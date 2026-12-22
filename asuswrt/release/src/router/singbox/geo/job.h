@@ -33,8 +33,10 @@ static Json *geo_info(int feeds)
 	static const char *const errors[]={"","clock","download","verify","convert","storage",
 		"install","check","interrupted"};
 	char version[13];
-	struct geo_marker active=feeds ? feeds_active(0) : geo_active(0);
+	/* Workers publish the active slot before reporting success. Read the
+	 * status first so a completion cannot be paired with the old slot. */
 	struct geo_status last=geo_last(feeds);
+	struct geo_marker active=feeds ? feeds_active(0) : geo_active(0);
 	if (feeds) feeds_version(version,active);
 	else geo_name(version,active.version);
 	Json *o=json_object_new_object();

@@ -117,9 +117,11 @@ with tempfile.TemporaryDirectory() as tmp:
         raise RuntimeError("worker did not finish")
     def manual():
         return request(dict(action="geo_update", revision=request()["revision"]))
-    def render():
+    def render(tag="CN"):
         call("render")
-        return Path(json.loads((runtime/"config.json").read_bytes())["route"]["rule_set"][0]["path"])
+        sets = json.loads((runtime/"config.json").read_bytes())["route"]["rule_set"]
+        assert {"dw-cn", "dw-cnip", "ls-cn", "dw-proxy"} <= {s["tag"] for s in sets}
+        return next(Path(s["path"]) for s in sets if s["tag"] == tag)
 
     clock(2026,12)
     assert request()["geo"]["source"]=="builtin"
@@ -129,7 +131,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not profile.exists() and not (root/"fetches").exists()
     request(dict(action="save",mode="both",port=7890,enabled=True,
                  outbound=dict(type="socks",version="5",server="example.org",server_port=1080)),notify=1)
-    assert call("geo_version").strip()=="0"
+    assert call("geo_version").strip()=="0" and not call("feeds_version").strip()
     request(dict(action="routing",routing=dict(enabled=True,fallback=-1,
                  rules=[dict(country="CN",target=0)])),notify=1)
     original=profile.read_bytes()
@@ -199,16 +201,16 @@ with tempfile.TemporaryDirectory() as tmp:
     for f in (SOURCE/"feeds").glob("*.srs"):
         (inputs/f.name).write_bytes(f.read_bytes())
     assert request()["feeds"]["state"]=="idle"
-    assert not call("feeds_version").strip()
+    assert call("feeds_version").strip()==request()["feeds"]["version"]
     assert request()["routing"].get("boost") is None
-    policy=dict(enabled=True,fallback=-1,rules=[],boost=[dict(source="dw-cn",target=0)])
-    for bad in [None, {}, [dict(source="../CN",target=0)], [dict(source="dw-cn",target=1234)],
-                [dict(source="dw-cn",target=0,url="test")], policy["boost"]*2]:
+    policy=dict(enabled=True,fallback=-1,rules=[])
+    for bad in [None, {}, [], [dict(source="dw-cn",target=0)], [dict(source="../CN",target=0)],
+                [dict(source="dw-cn",target=0,url="test")]]:
         request(dict(action="routing",routing=dict(policy,boost=bad)),False)
     assert profile.read_bytes()==original
     request(dict(action="routing",routing=policy),notify=1)
     original=profile.read_bytes()
-    assert render()==SOURCE/"feeds/dw-cn.srs"
+    assert render("dw-cn")==SOURCE/"feeds/dw-cn.srs"
     current=call("feeds_version").strip()
     assert current==request()["feeds"]["version"] and len(current)==12
     request(dict(action="feeds_update",url="https://example.com"),False)
@@ -226,8 +228,8 @@ with tempfile.TemporaryDirectory() as tmp:
     changed_info=done("updated",key="feeds")
     assert changed_info["version"]!=current and changed_info["source"]=="jffs"
     assert call("feeds_version").strip()==changed_info["version"]
-    assert render()==folder/"feeds-a/dw-cn.srs" and request()["geo"]==saved_geo
-    print("PASS source/target allowlist, independent daily check and manual supplemental switch")
+    assert render("dw-cn")==folder/"feeds-a/dw-cn.srs" and request()["geo"]==saved_geo
+    print("PASS automatic regional feeds, independent daily check and manual supplemental switch")
     live=(folder/"feeds.active").read_bytes()
     # The mock uses hard links to temporary staging only. The active slot
     # contains a separate copy, exactly as in production.
@@ -238,13 +240,13 @@ with tempfile.TemporaryDirectory() as tmp:
     request(dict(action="feeds_update"))
     done("failed","interrupted","feeds")
     (root/"interrupt").unlink()
-    assert (folder/"feeds.active").read_bytes()==live and render()==folder/"feeds-a/dw-cn.srs"
+    assert (folder/"feeds.active").read_bytes()==live and render("dw-cn")==folder/"feeds-a/dw-cn.srs"
     changed.write_bytes(packed)
     clock(2027,2,18)
     call("schedule_feeds")
     assert done("updated",key="feeds")["version"]==current
-    assert render()==folder/"feeds-b/dw-cn.srs" and profile.read_bytes()==original
+    assert render("dw-cn")==folder/"feeds-b/dw-cn.srs" and profile.read_bytes()==original
     (folder/"feeds-b/ls-cn.srs").write_bytes(b"broken")
-    assert render()==SOURCE/"feeds/dw-cn.srs"
+    assert render("dw-cn")==SOURCE/"feeds/dw-cn.srs"
     assert marker.read_bytes() and profile.read_bytes()==original
     print("PASS supplemental validation failure, interruption, timed recovery, slot damage and bundled fallback")

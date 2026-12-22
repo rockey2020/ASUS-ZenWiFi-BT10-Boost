@@ -139,6 +139,7 @@ def run(binary, original, geo, feeds):
         # namespace. Different names deliberately share one destination IP.
         names = {'www.baidu.com': TARGETS['other4.test'], 'www.google.com': TARGETS['other4.test'],
                  'a1.mzstatic.com': TARGETS['other4.test'], 'www.youtube.com': TARGETS['cn4.test'],
+                 'jp.google.com': TARGETS['jp4.test'],
                  'blocked.google.com': '0.0.0.0', 'local.baidu.com': LAN}
         RECORDS.update(names)
         RECORDS.update(TARGETS)
@@ -282,22 +283,15 @@ def run(binary, original, geo, feeds):
         print('PASS three provider tunnels, pinned domain nodes, no recursive queries or policy bypass')
         print('PASS multi-region A/AAAA prioritizes proxies over direct, then follows rule order')
 
-        # Send in reverse order to ensure that input order cannot change
-        # the precedence of colliding supplemental sources. Current is b.
-        def boost(proxy, cn, cnip, loyal, region, enabled=True):
-            sources = [('ls-cn', loyal), ('dw-cnip', cnip), ('dw-cn', cn), ('dw-proxy', proxy)]
-            supplemental = [dict(source=k, target=v) for k, v in sources if v is not None]
-            rules = [] if region is None else [dict(country='CN', target=region)]
-            request(cli, 'routing', routing=dict(enabled=enabled, fallback=a, rules=rules,
-                                                  boost=supplemental))
-
-        boost(-1, 0, 0, 0, None)
+        # One policy for DB-IP, DustinWin and Loyalsoldier. Current is b.
+        policy(True, -1, 0, a)
         with running(cli, binary):
             check('www.baidu.com', 'direct', proto='http')
             check('www.google.com', 'second')
             check('a1.mzstatic.com', 'second')  # dw-cn exact vs dw-proxy suffix
             check('www.youtube.com', 'second')  # domain proxy vs both CN IP sets
-            check(TARGETS['other4.test'], 'first')
+            check('jp.google.com', 'first')  # explicit JP before dw-proxy fallback
+            check(TARGETS['other4.test'], 'second')
             check(TARGETS['cn4.test'], 'direct')
             check(TARGETS['cn6.test'], 'direct')
             if transparent:
@@ -308,26 +302,32 @@ def run(binary, original, geo, feeds):
                 check('www.youtube.com', None, port)
         print('PASS DustinWin domain matches via HTTP/SOCKS, CN addresses, DNS rejection and private guards')
 
-        boost(a, b, a, -1, b)
+        policy(True, a, b, 0)
         with running(cli, binary):
-            check('a1.mzstatic.com', 'first')
+            # An overlap between the domain libraries and one between
+            # proxy domains and CN IPs must both follow the CN proxy.
+            check('a1.mzstatic.com', 'second')
+            check('www.youtube.com', 'second')
             check('www.baidu.com', 'second')
-            check(TARGETS['cn4.test'], 'first')  # dw-cnip outranks ls-cn and regional CN
-            check(TARGETS['cn6.test'], 'first')
-            if transparent:
-                check(TARGETS['cn4.test'], 'first', proto=None)
-        boost(None, None, 0, -1, a)
-        with running(cli, binary):
-            check(TARGETS['cn4.test'], 'second')  # ls-cn before region, proxy before direct
+            check('www.google.com', 'first')
+            check(TARGETS['cn4.test'], 'second')
             check(TARGETS['cn6.test'], 'second')
             if transparent:
                 check(TARGETS['cn4.test'], 'second', proto=None)
-        boost(None, None, 0, 0, b)
+        policy(True, 0, a, b)
         with running(cli, binary):
-            check(TARGETS['cn4.test'], 'second')  # regional proxy before both direct feeds
-        print('PASS overlapping DustinWin, Loyalsoldier and DB-IP sets obey proxy and source precedence')
+            check('a1.mzstatic.com', 'first')
+            check('www.youtube.com', 'first')  # direct fallback cannot override CN proxy
+            check('www.google.com', 'direct')
+            check('jp.google.com', 'second')
+        request(cli, 'routing', routing=dict(enabled=True, fallback=a, rules=[]))
+        with running(cli, binary):
+            check('www.baidu.com', 'first')
+            check('www.google.com', 'first')
+            check(TARGETS['cn4.test'], 'first')
+        print('PASS unified CN and fallback targets, source overlaps, explicit region before domain fallback')
 
-        boost(a, 0, 0, 0, 0, enabled=False)
+        policy(False, a, 0, a)
         with running(cli, binary):
             verify('second', 'second', 'second')
             check('www.baidu.com', 'second')

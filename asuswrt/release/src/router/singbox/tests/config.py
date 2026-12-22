@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cli = root/"test"
     sp.run(["cc","-Wall","-Wextra","-Werror","-std=gnu99",f'-DSB_ROOT="{root}"',
             f'-DSB_BINARY="{EXE}"',f'-DSB_GEO_DIR="{HERE.parent / "geo/rules"}"',
+            f'-DSB_FEEDS_DIR="{HERE.parent / "feeds"}"',
             "-include", HERE/"mock_entry.h", HERE/"config.c",HERE.parent/"config.c",
             "-o",cli,*shlex.split(flags), "-lssl", "-lcrypto"], check=True)
 
@@ -246,7 +247,7 @@ with tempfile.TemporaryDirectory() as tmp:
     policy = dict(enabled=True,fallback=-1,rules=[dict(country="CN",target=0),dict(country="JP",target=2)])
     def routes(rev, **changes):
         return dict(action="routing",revision=rev,routing={**policy, **changes})
-    for invalid in [routes(2,fallback=99),routes(2,rules=policy["rules"]*2),
+    for invalid in [routes(2,boost=[dict(source="dw-cn",target=2)]),routes(2,fallback=99),routes(2,rules=policy["rules"]*2),
                     routes(2,rules=[dict(country=c,target=0) for c in old["regions"][:65]]),
                     routes(2,rules=[dict(country="JP",target=9)]),
                     routes(2,rules=[dict(country="..",target=-1)]),routes(2,enabled=1)]:
@@ -255,13 +256,31 @@ with tempfile.TemporaryDirectory() as tmp:
     request(routes(2),notify=1)
     sp.run([cli,"render"],check=True)
     actual = json.loads(runtime.read_bytes())["route"]
-    assert [r["outbound"] for r in actual["rules"][-2:]] == ["proxy-2","direct"]
+    assert [(r["rule_set"], r["outbound"]) for r in actual["rules"] if "rule_set" in r] == [
+        ("JP","proxy-2"), ("dw-proxy","proxy"), ("CN","direct"),
+        ("dw-cn","direct"), ("dw-cnip","direct"), ("ls-cn","direct")]
     assert actual["final"] == "proxy"
     request(dict(action="delete",id=2,revision=3),False)
     request(routes(3,enabled=False),notify=1)
     request(dict(action="delete",id=2,revision=4),False)
     request(routes(4,enabled=False,rules=[]),notify=1)
+    # A legacy boost must neither change the effective target nor keep
+    # a deleted node alive. Reads are non-writing; the next save migrates.
+    r10 = json.loads(profile.read_bytes())
+    r10["routing"].update(enabled=True, boost=[dict(source="dw-cn",target=2),
+                                              dict(source="dw-proxy",target=0)])
+    profile.write_text(json.dumps(r10))
+    old_bytes = profile.read_bytes()
+    assert request()["routing"] == dict(enabled=True, fallback=-1, rules=[])
+    sp.run([cli,"render"],check=True)
+    clean = json.loads(runtime.read_bytes())
+    assert [(r["rule_set"],r["outbound"]) for r in clean["route"]["rules"] if "rule_set" in r] == [
+        ("dw-cn","proxy"), ("dw-cnip","proxy"), ("ls-cn","proxy"), ("dw-proxy","proxy")]
+    assert "proxy-2" not in {o["tag"] for o in clean["outbounds"]}
+    assert profile.read_bytes() == old_bytes
     request(dict(action="delete",id=2,revision=5))
+    assert "boost" not in json.loads(profile.read_bytes())["routing"]
+    print("PASS automatic feed targets, non-writing R10 migration and retired node references")
     assert request(dict(standby,revision=6))["id"] == 7
     print("PASS local rule validation, proxy precedence, active and dormant references and monotonic IDs")
 
@@ -276,7 +295,7 @@ with tempfile.TemporaryDirectory() as tmp:
                    fallback=0),notify=1)
     sp.run([cli,"render"],check=True)
     full = json.loads(runtime.read_bytes())
-    assert len(full["outbounds"]) == 65 and len(full["route"]["rule_set"]) == 64
+    assert len(full["outbounds"]) == 65 and len(full["route"]["rule_set"]) == 64 + 4
     profile.write_text('{"nodes":[]}')
     assert request()["unreadable"] and dns_mode()==-1
     request(req,False)

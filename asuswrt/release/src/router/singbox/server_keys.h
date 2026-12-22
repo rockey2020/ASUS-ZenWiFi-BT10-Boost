@@ -149,7 +149,10 @@ static int srv_ext(X509 *cert, int nid, const char *value)
 	return ok;
 }
 
-static int srv_tls(Json *item)
+/* A change of LAN address needs a new SAN and leaf fingerprint, but the
+ * validated private key and corresponding SPKI pin still identify this peer.
+ * Explicit resets and changes of WAN host always use a fresh key. */
+static int srv_tls(Json *item, int renew)
 {
 	const char *addr=str(item,"host");
 	struct in6_addr ip;
@@ -161,7 +164,10 @@ static int srv_tls(Json *item)
 		if (!isalnum((unsigned char)*p) && *p!='.' && *p!='-') return 0;
 	snprintf(san,sizeof(san),"%s:%s",literal ? "IP" : "DNS",addr);
 	uint64_t serial;
-	EVP_PKEY *key=srv_new_key(EVP_PKEY_EC);
+	BIO *old=renew ? BIO_new_mem_buf(str(item,"key"),-1) : NULL;
+	EVP_PKEY *key=renew ? (old ? PEM_read_bio_PrivateKey(old,NULL,NULL,"") : NULL)
+	                   : srv_new_key(EVP_PKEY_EC);
+	BIO_free(old);
 	X509 *cert=X509_new();
 	BIO *crt=BIO_new(BIO_s_mem()), *pem=BIO_new(BIO_s_mem());
 	/* A fresh router may still report the Unix epoch. Fixed UTC bounds also
@@ -177,6 +183,7 @@ static int srv_tls(Json *item)
 		srv_ext(cert,NID_key_usage,"critical,digitalSignature") &&
 		srv_ext(cert,NID_ext_key_usage,"serverAuth") && srv_ext(cert,NID_subject_alt_name,san) &&
 		X509_sign(cert,key,EVP_sha256())>0 && srv_pins(cert,pin,fingerprint) &&
+		(!renew || !strcmp(pin,str(item,"pin"))) &&
 		PEM_write_bio_X509(crt,cert) &&
 		PEM_write_bio_PrivateKey(pem,key,NULL,NULL,0,NULL,NULL);
 	if (ok) {
@@ -254,7 +261,7 @@ static int srv_generate(Json *item)
 {
 	const char *type=str(item,"type");
 	if (!strcmp(type,"reality")) return srv_uuid(item) && srv_reality(item);
-	if (!strcmp(type,"ws")) return srv_uuid(item) && srv_tls(item);
+	if (!strcmp(type,"ws")) return srv_uuid(item) && srv_tls(item,0);
 	if (strcmp(type,"hysteria2")) return 0;
 	char encoded[45];
 	unsigned char raw[32];
@@ -263,6 +270,6 @@ static int srv_generate(Json *item)
 	int ok=srv_key_put(item,"password",encoded);
 	OPENSSL_cleanse(encoded,sizeof(encoded));
 	OPENSSL_cleanse(raw,sizeof(raw));
-	return ok && srv_tls(item);
+	return ok && srv_tls(item,0);
 }
 #endif

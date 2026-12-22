@@ -15,8 +15,10 @@
 #include <unistd.h>
 
 #define GEO_BUILTIN 202612
-/* Fixed order is also the order of precedence for supplemental proxy rules. */
-#define SB_FEEDS "dw-proxy dw-cn dw-cnip ls-cn"
+/* Keep digest order stable across firmware updates, independently of routing. */
+#define SB_CN_FEEDS "dw-cn dw-cnip ls-cn"
+#define SB_PROXY_FEED "dw-proxy"
+#define SB_FEEDS SB_PROXY_FEED " " SB_CN_FEEDS
 #ifndef SB_FEEDS_DIR
 #define SB_FEEDS_DIR "/usr/share/sing-box/feeds"
 #endif

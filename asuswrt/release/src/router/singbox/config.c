@@ -255,7 +255,7 @@ static Json *read_profile(void)
 		json_object_put(o);
 		o = upgraded;
 	}
-	if (o && !valid_catalog(o)) {
+	if (o && (!retire_boost(o) || !valid_catalog(o))) {
 		json_object_put(o);
 		o = NULL;
 	}
@@ -369,7 +369,7 @@ int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_
 	if (geo_version) *geo_version=regional ? geo_active(0).version : 0;
 	if (feeds) {
 		*feeds=0;
-		if (regional && count(get(routing,"boost"))>0) feeds_version(feeds,feeds_active(0));
+		if (regional) feeds_version(feeds,feeds_active(0));
 	}
 	if (generation && number(o,"generation")) *generation = number(o,"generation");
 	*port = json_object_get_int(get(o,"port"));
@@ -571,7 +571,7 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 	return 1;
 }
 
-static int set_route(Json *route, int active, Json *rule, const char *name, const char *dir)
+static int set_route(Json *route, int active, int target, const char *name, const char *dir)
 {
 	char path[512],tag[32];
 	if (snprintf(path,sizeof(path),"%s/%s.srs",dir,name)>=(int)sizeof(path) || access(path,R_OK))
@@ -582,7 +582,7 @@ static int set_route(Json *route, int active, Json *rule, const char *name, cons
 	json_object_object_add(set,"path",json_object_new_string(path));
 	json_object_array_add(get(route,"rule_set"),set);
 	Json *choice=json_object_new_object();
-	node_tag(tag,sizeof(tag),number(rule,"target"),active,0);
+	node_tag(tag,sizeof(tag),target,active,0);
 	json_object_object_add(choice,"rule_set",json_object_new_string(name));
 	json_object_object_add(choice,"action",json_object_new_string("route"));
 	json_object_object_add(choice,"outbound",json_object_new_string(tag));
@@ -591,7 +591,7 @@ static int set_route(Json *route, int active, Json *rule, const char *name, cons
 }
 
 /* Always resolve through AdGuard and reject private/DNS destinations before
- * any optional domain/IP rule. The global mode never loads additional sets. */
+ * any regional domain/IP rule. The global mode never loads additional sets. */
 static int add_routes(Json *root, Json *profile)
 {
 	Json *policy = get(profile,"routing"), *nodes = get(profile,"nodes");
@@ -609,30 +609,32 @@ static int add_routes(Json *root, Json *profile)
 		if (!direct) return 0;
 		json_object_array_add(get(root,"outbounds"),direct);
 	}
-	node_tag(tag,sizeof(tag),number(policy,"fallback"),active,0);
+	int fallback=number(policy,"fallback"), cn=fallback;
+	node_tag(tag,sizeof(tag),fallback,active,0);
 	json_object_object_add(route,"final",json_object_new_string(tag));
-	int use_feeds=count(get(policy,"boost"))>0;
-	if (!count(rules) && !use_feeds) return 1;
 	json_object_object_add(route,"rule_set",json_object_new_array());
-	const char *extra=use_feeds ? feeds_slot(feeds_active(1).slot) : NULL;
+	const char *extra=feeds_slot(feeds_active(1).slot);
 	struct geo_marker active_db=geo_active(1);
 	const char *dir=active_db.slot<0 ? SB_GEO_DIR : geo_slot(active_db.slot);
-	/* A hostname may resolve to several countries. Explicit proxy routes
-	 * always precede direct routes. Within each group use the fixed list
-	 * of supplemental rules first, then the user's country order. */
+	/* Resolve before matching. Any proxy match wins over direct, including
+	 * mixed A/AAAA answers. Within each group explicit regions take priority,
+	 * then CN evidence, then the non-CN domain list. No extra user policy. */
 	for (int direct=0; direct<=1; ++direct) {
-		for (const char *p=SB_FEEDS; use_feeds && *p; p=set_next(p)) {
-			char name[16];
-			snprintf(name,sizeof(name),"%.*s",(int)strcspn(p," "),p);
-			Json *rule=boost_rule(policy,name);
-			if (rule && (number(rule,"target")==0)==direct &&
-			    !set_route(route,active,rule,name,extra)) return 0;
-		}
 		for (int i=0; i<count(rules); ++i) {
 			Json *rule=json_object_array_get_idx(rules,i);
-			if ((number(rule,"target")==0)==direct &&
-			    !set_route(route,active,rule,str(rule,"country"),dir)) return 0;
+			const char *country=str(rule,"country");
+			int target=number(rule,"target");
+			if (!strcmp(country,"CN")) cn=target;
+			if ((target==0)==direct && !set_route(route,active,target,country,dir)) return 0;
 		}
+		if ((cn==0)==direct) {
+			for (const char *p=SB_CN_FEEDS; *p; p=set_next(p)) {
+				char name[16];
+				snprintf(name,sizeof(name),"%.*s",(int)strcspn(p," "),p);
+				if (!set_route(route,active,cn,name,extra)) return 0;
+			}
+		}
+		if ((fallback==0)==direct && !set_route(route,active,fallback,SB_PROXY_FEED,extra)) return 0;
 	}
 	return 1;
 }
@@ -795,14 +797,14 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	copy_key(response,profile,"active");
 	copy_key(response,profile,"routing");
 	copy_key(response,profile,"revision");
-	json_object_object_add(response,"servers",srv_status());
+	json_object_object_add(response,"servers",srv_status(ip));
 	json_object_object_add(response,"regions",region_list());
 	json_object_object_add(response,"geo",geo_info(0));
 	json_object_object_add(response,"feeds",geo_info(1));
 	json_object_object_add(response,"version",json_object_new_string(SB_VERSION));
 	json_object_object_add(response,"running",json_object_new_boolean(running));
 	json_object_object_add(response,"failed",json_object_new_boolean(!running && !access(SB_RUNTIME "/failed",F_OK)));
-	json_object_object_add(response,"lan_ip",json_object_new_string(ip ? ip : ""));
+	json_object_object_add(response,"lan_ip",json_object_new_string(srv_lan_ip(ip) ? ip : ""));
 	json_object_object_add(response,"enabled",json_object_new_boolean(json_object_get_boolean(get(profile,"enabled"))));
 	json_object_object_add(response,"mode",json_object_new_string(profile ? str(profile,"mode") : "mixed"));
 	json_object_object_add(response,"port",json_object_new_int(profile ? json_object_get_int(get(profile,"port")) : 7890));

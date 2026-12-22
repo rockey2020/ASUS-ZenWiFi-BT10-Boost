@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the real BT10 server API and rendered configurations in a private directory."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,17 +17,17 @@ def test(root, binary):
     profile = root/'jffs/bt10-singbox/servers.json'
     runtime = root/'var/run/bt10-singbox/server/config.json'
 
-    def request(action='', event=0, ok=True, **args):
+    def request(action='', event=0, ok=True, lan='192.168.50.1', **args):
         if action.startswith('srv_'):
             args.setdefault('srv_revision', request()['servers']['revision'])
         data = json.dumps(dict(action=action, **args)) if action else 'get'
-        cmd, body = sp.check_output([cli, data], text=True).split('\n', 1)
+        cmd, body = sp.check_output([cli, data], env=dict(os.environ, LAN=lan), text=True).split('\n', 1)
         result = json.loads(body)
         assert result['ok'] is ok and int(cmd) == event, (action, result['error'], cmd)
         return result
 
-    def render(ok=True, wan='', iface=''):
-        rc = sp.call([cli, 'server_render'], env=dict(os.environ, WAN=wan, WAN_IF=iface))
+    def render(ok=True, wan='', iface='', lan='192.168.50.1'):
+        rc = sp.call([cli, 'server_render'], env=dict(os.environ, WAN=wan, WAN_IF=iface, LAN=lan))
         assert rc == 0 if ok else rc > 0
         if ok:
             assert stat.S_IMODE(runtime.stat().st_mode) == 0o600
@@ -50,7 +51,7 @@ def test(root, binary):
     request('srv_save', ok=False, id=0, server=hy, confirm_wan=False)
     request('srv_save', ok=False, id=0, server=ws, srv_revision=None)
     assert not profile.exists()
-    assert request('srv_save', id=0, server=ws)['id'] == 1
+    assert request('srv_save', id=0, server={k:v for k,v in ws.items() if k!='host'})['id'] == 1
     assert stat.S_IMODE(profile.stat().st_mode) == 0o600
     assert stat.S_IMODE(profile.parent.stat().st_mode) == 0o700
     render(False)
@@ -77,6 +78,41 @@ def test(root, binary):
     assert 'ip_is_private' not in str(config['route'])
     assert '127.0.0.0/8' in config['route']['rules'][3]['ip_cidr']
     print('PASS strict interface bindings, WAN offline, LAN, router, direct egress and AdGuard rules')
+
+    moved = '192.168.88.1'
+    before = profile.read_bytes()
+    old = json.loads(before)['items']
+    for missing in ('', 'not.an.ip', '0.0.0.0', '127.0.0.1', '255.255.255.255'):
+        status = request(lan=missing)
+        assert status['lan_ip'] == status['servers']['items'][0]['host'] == ''
+        request('srv_save', lan=missing, id=1, server=ws, ok=False)
+        request('srv_share', lan=missing, id=1, ok=False)
+        render(False, lan=missing)
+    public = request(lan=moved)['servers']['items']
+    assert [x['host'] for x in public] == [moved, hy['host'], reality['host']]
+    with (runtime.parents[1]/'lock').open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        render(False, lan=moved)
+    state = runtime.with_name('state')
+    state.touch()
+    request('srv_share', lan=moved, id=1, ok=False)
+    state.unlink()
+    assert profile.read_bytes() == before
+    current = render(lan=moved)['inbounds'][0]
+    new = json.loads(profile.read_bytes())['items']
+    assert old[1:] == new[1:] and current['listen'] == new[0]['host'] == moved
+    assert all(old[0][k] == new[0][k] for k in ('uuid','key','pin'))
+    assert old[0]['fingerprint'] != new[0]['fingerprint']
+    snapshot = profile.stat().st_ino
+    share = request('srv_share', lan=moved, id=1)
+    assert current['tls']['certificate'] == share['public_certificate'] == new[0]['certificate']
+    assert share['fingerprint'] == new[0]['fingerprint']
+    assert moved == share['node']['server'] == share['node']['tls']['server_name']
+    assert share['node']['transport']['headers']['Host'] == moved
+    assert render(lan=moved)['inbounds'][0] == current
+    assert profile.stat().st_ino == snapshot
+    render()
+    print('PASS LAN change, read-only status, write lock, TLS renewal with stable keys, unchanged WAN')
 
     client = dict(mode='mixed', enabled=True, port=7890)
     for item in json.loads(profile.read_bytes())['items']:
@@ -118,8 +154,22 @@ def test(root, binary):
     saved = request('srv_share', id=1)['node']
     request('srv_save', id=1, server=dict(ws, name='Main'), event=2)
     assert request('srv_share', id=1)['node'] == dict(saved, tag='Main')
-    request('srv_save', id=1, server=dict(ws, host='new.test'))
-    assert request('srv_share', id=1)['node']['tls'] != saved['tls']
+    request('srv_save', id=1, server=dict(ws, host='new.test'), ok=False)
+    request('srv_save', id=1, server=dict(ws, host=moved))
+    assert request('srv_share', id=1)['node'] == saved
+    offline = request('srv_share', lan=moved, id=1)
+    assert offline['node']['server'] == moved
+    assert offline['node']['uuid'] == saved['uuid']
+    assert request('srv_share', lan=moved, id=1) == offline
+    assert request('srv_share', id=1)['node'] == saved
+    # Reusing an address across the LAN/WAN boundary must not reuse its grants.
+    for scope in ('wan', 'lan'):
+        request('srv_save', id=1, server=dict(ws, scope=scope))
+        fresh = request('srv_share', id=1)['node']
+        assert fresh['server'] == saved['server'] and fresh['uuid'] != saved['uuid']
+        assert fresh['tls']['certificate_public_key_sha256'] != saved['tls']['certificate_public_key_sha256']
+        saved = fresh
+    print('PASS listener scope changes rotate credentials even at an identical address')
     request('save', outbound=saved, **dict(client, port=9443), ok=False)
     # Verify persistence for both hops. Only the SPKI pin goes to sing-box.
     relay = request('srv_share', id=2)
@@ -133,6 +183,9 @@ def test(root, binary):
         assert request('share', id=1, target=target)['node'] == expected
     sp.run([cli, 'render'], check=True)
     rendered = json.loads((root/'var/run/bt10-singbox/config.json').read_bytes())['outbounds']
+    sp.run([cli, 'render'], env=dict(os.environ, LAN=moved), check=True)
+    mixed = json.loads((root/'var/run/bt10-singbox/config.json').read_bytes())['inbounds'][0]
+    assert mixed['type'] == 'mixed' and mixed['listen'] == moved
     for hop, expected in zip(rendered[:2], [exit_node, via]):
         assert 'bt10_cert_sha256' not in hop and hop['tls'] == expected['tls']
     print('PASS both certificate fingerprints persist across saves and shares, runtime uses SPKI only')

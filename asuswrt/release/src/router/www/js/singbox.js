@@ -12,7 +12,7 @@
     const nodeDraft = () => edits || (editorOpen && !editing);
     const dirtyClient = () => nodeDraft() || routeEdits || accessEdits;
     const tests = new Map();
-    const boostSources = ["dw-proxy", "dw-cn", "dw-cnip", "ls-cn"];
+    let lanAddress = "";
     const databases = ["geo", "feeds"];
     const updating = new Set();
     const uuidType = t => t === "vmess" || t === "vless";
@@ -53,7 +53,8 @@
         el("restart").disabled = busy || !saved.outbound || !stop || dirty;
         el("toggle").textContent = stop ? "停用代理" : "启用代理";
         el("retry").disabled = pending;
-        for (const db of databases) el(db + "-check").disabled = busy || updating.has(db);
+        el("update-all").disabled = busy || updating.size > 0;
+        el("update-all").querySelector("span").textContent = updating.size ? "检查中…" : "检查更新";
         el("reset").hidden = !edits;
         const standby = !!saved && !!saved.active && editing !== saved.active;
         el("enable").parentElement.hidden = standby;
@@ -91,11 +92,27 @@
         else databaseStatus(db, states[info.state] || "", info.state === "current" || info.state === "updated" ? "success" : "info");
     }
 
+    // Never bind a LAN address to a profile or freeze it with an open draft.
+    function syncLan(ip) {
+        const address = ip && ip !== "0.0.0.0" ? ip : "";
+        if (address !== lanAddress && draft && draft.server && draft.server.scope === "lan") {
+            closeShare();
+            serverNotice("局域网地址已变化，请重新分享。");
+        }
+        lanAddress = address;
+        for (const output of [el("lan"), srv("lan")]) {
+            const text = address || "等待局域网连接";
+            if (output.textContent !== text) output.textContent = text;
+        }
+    }
+
     function showStatus(data) {
-        el("geo-check").hidden = !data.geo;
+        el("geo").hidden = !data.geo;
+        el("update-all").hidden = !data.geo && !data.feeds;
         showDatabase("geo", data.geo || {state:"idle", version:"DB-IP Country Lite"});
         el("feeds").hidden = !data.feeds;
         if (data.feeds) showDatabase("feeds", data.feeds);
+        else updating.delete("feeds");
         active = !!data.running;
         const state = el("state");
         el("version").textContent = data.version ? "v" + data.version : "";
@@ -105,7 +122,7 @@
         const node = data.outbound;
         el("active").textContent = node ?
             (node.tag || node.server) + " · " + node.type.toUpperCase() : active ? "没有可读取的节点配置" : "请先配置节点";
-        el("lan").value = data.lan_ip || "";
+        syncLan(data.lan_ip);
         el("mode-value").textContent = modes[data.mode] || modes.mixed;
         el("route-value").textContent = data.routing && data.routing.enabled ? "地区分流" : "全局代理";
         el("dns-value").textContent = data.unreadable && data.enabled ? "暂停解析" :
@@ -317,6 +334,7 @@
             "Cannot bootstrap proxy endpoint":"无法通过本机 AdGuard 解析当前节点或中转地址，未更改原设置。请检查域名或填写可用的 IP。",
             "First hop uses a reserved DNS port":"首跳不能使用路由器保留的 DNS 端口 53 或 853，请更换节点或中转端口。",
             "Only SOCKS5 is supported":"SOCKS 节点和中转仅支持 SOCKS5，以免上游域名解析循环。",
+            "LAN address unavailable":"路由器尚未获取局域网地址，请稍后重试。",
             "Invalid server settings":"请检查名称、地址、端口、握手域名或 WebSocket 路径。",
             "Invalid server request":"服务端请求无效，请重新读取。",
             "Server limit reached":"最多可保存 8 个服务端。",
@@ -439,7 +457,7 @@
             const name = label(outbound);
             const title = element("div", "sb-line");
             title.append(element("strong", "", name), element("span", "sb-node-id", "#" + id));
-            if (current) title.append(element("span", "sb-current", "当前节点"));
+
             const server = outbound.server.includes(":") ? "[" + outbound.server + "]" : outbound.server;
             const detail = outbound.type.toUpperCase() + " · " + server + ":" + outbound.server_port +
                 (relay ? " · 经 " + label(relay) + " 中转" : "");
@@ -457,7 +475,11 @@
             for (const [action, caption] of [["select", "切换"], ["test", "测试"], ["edit", "编辑"],
                 ["share", "分享"], ["delete", "删除"]]) {
                 const button = rowAction(action, caption, name);
-                button.disabled = current && action === "select";
+                if (current && action === "select") {
+                    const mark = element("span", "sb-selected", "当前节点");
+                    actions.append(mark);
+                    continue;
+                }
                 button.onclick = () => nodeAction(action, id, name);
                 actions.append(button);
             }
@@ -475,9 +497,9 @@
     function nodeAction(action, id, name) {
         if (!saved || pending || dirtyClient()) return;
         if (action === "delete") {
-            const {rules, fallback, boost = []} = saved.routing;
-            if (rules.concat(boost).some(rule => rule.target === id) || fallback === id) {
-                notice("流量策略仍在使用该节点。请先修改地区、补强规则或默认出口并保存。", true);
+            const {rules, fallback} = saved.routing;
+            if (rules.some(rule => rule.target === id) || fallback === id) {
+                notice("流量策略仍在使用该节点。请先修改对应地区或默认出口并保存。", true);
             } else if (saved.active === id && saved.nodes.length > 1) {
                 notice("请先切换到其他节点，再删除当前节点。", true);
             } else if (saved.active === id && (saved.enabled || active)) {
@@ -533,9 +555,8 @@
     let names;
     if (window.Intl && Intl.DisplayNames) names = new Intl.DisplayNames(["zh-CN"], {type:"region"});
 
-    function targets(select, target, optional = false) {
+    function targets(select, target) {
         select.options.length = 0;
-        if (optional) select.add(new Option("不启用", ""));
         select.add(new Option("代理 · 当前节点", "-1"));
         select.add(new Option("直连", "0"));
         for (const item of saved.nodes) {
@@ -548,13 +569,8 @@
         const rules = Array.from(el("rules").children, row => ({
             country:row.children[0].value, target:Number(row.children[1].value)
         }));
-        const policy = {enabled:el("route-form").elements.strategy.value === "regional",
+        return {enabled:el("route-form").elements.strategy.value === "regional",
             fallback:Number(el("fallback").value), rules};
-        const boost = boostSources.filter(source => val(source) !== "").map(source => ({
-            source, target:Number(val(source))
-        }));
-        if (boost.length) policy.boost = boost;
-        return policy;
     }
 
     function updateRouting() {
@@ -572,12 +588,7 @@
         el("add-rule").disabled = countries.size >= Math.min(saved.regions.length, 64);
         el("presets").hidden = !saved.regions.includes("CN");
         const previous = saved.routing;
-        const boost = draft.boost || [], original = previous.boost || [];
-        el("boost-count").textContent = boost.length + " / " + boostSources.length;
-        el("boost-clear").disabled = !boost.length;
         routeEdits = draft.enabled !== previous.enabled || draft.fallback !== previous.fallback ||
-            boost.length !== original.length || boost.some(rule => !original.some(prev =>
-                rule.source === prev.source && rule.target === prev.target)) ||
             draft.rules.length !== previous.rules.length || draft.rules.some((rule, i) =>
                 rule.country !== previous.rules[i].country || rule.target !== previous.rules[i].target);
         el("strategy-state").textContent = routeEdits ? "尚未保存" : "";
@@ -607,35 +618,22 @@
         return location;
     }
 
-    function showRouting({enabled, rules, fallback, boost = []}) {
+    function showRouting({enabled, rules, fallback}) {
         el("route-form").elements.strategy.value = enabled ? "regional" : "global";
         targets(el("fallback"), fallback);
-        el("boost").hidden = !saved.feeds;
-        for (const source of boostSources) {
-            const rule = boost.find(item => item.source === source);
-            targets(el(source), rule ? rule.target : "", true);
-        }
         el("rules").textContent = "";
         for (const rule of rules) addRule(rule);
         updateRouting();
     }
 
     function preset(target) {
-        const {rules, boost} = routing();
+        const {rules} = routing();
         if (rules.length && (rules.length !== 1 || rules[0].country !== "CN") &&
             !window.confirm("应用此预设会替换全部地区规则。确定继续？")) return;
-        showRouting({enabled:true, boost, fallback:target === 0 ? -1 : 0, rules:[{country:"CN", target}]});
+        showRouting({enabled:true, fallback:target === 0 ? -1 : 0, rules:[{country:"CN", target}]});
     }
 
-    for (const db of databases) el(db + "-check").onclick = () => send(db + "_update");
-    el("boost-preset").onclick = () => {
-        for (const source of boostSources) el(source).value = source === "dw-proxy" ? "-1" : "0";
-        updateRouting();
-    };
-    el("boost-clear").onclick = () => {
-        for (const source of boostSources) el(source).value = "";
-        updateRouting();
-    };
+    el("update-all").onclick = () => send("updates");
     el("bypass-cn").onclick = () => preset(0);
     el("proxy-cn").onclick = () => preset(-1);
     el("add-rule").onclick = () => {
@@ -661,7 +659,7 @@
         el("manual").hidden = mode() === "transparent";
         el("port").disabled = el("manual").hidden;
         accessEdits = mode() !== saved.mode || (!el("port").disabled && Number(val("port")) !== saved.port);
-        el("access-info").textContent = accessEdits ? "尚未保存 · 所有节点共用" : "适用于所有节点";
+        el("access-actions").hidden = !accessEdits;
         controls();
     }
 
@@ -825,7 +823,7 @@
 
     async function send(action, options = {}) {
         if (pending || !saved) return;
-        const db = databases.find(name => action === name + "_update");
+        const checking = action === "updates";
         const settings = action === "save" || action === "check" || action === "test";
         if (settings && !el("form").reportValidity()) return;
         if (action === "test") {
@@ -833,7 +831,7 @@
             catch (e) { notice(e.message,true); }
             return;
         }
-        if (!db) cancelProbe();
+        if (!checking) cancelProbe();
         ++generation;
         clearTimeout(timer);
         let delay = 10000;
@@ -846,10 +844,22 @@
             }
             pending = true;
             controls();
-            if (db) {
-                databaseStatus(db, "正在检查更新…");
-                await request(payload);
-                updating.add(db);
+            if (checking) {
+                // The two workers take separate locks. Submit sequentially because
+                // the CGI uses a single non-blocking configuration lock.
+                const errors = [];
+                for (const db of databases) {
+                    if (el(db).hidden) continue;
+                    databaseStatus(db, "正在检查更新…");
+                    try {
+                        await request({action:db + "_update"});
+                        updating.add(db);
+                    } catch (error) {
+                        errors.push((db === "geo" ? "DB-IP · " : "DustinWin / Loyalsoldier · ") + error.message);
+                        databaseStatus(db, error.message, "error");
+                    }
+                }
+                notice(errors.join("　"), errors.length > 0);
                 delay = 1000;
                 return;
             }
@@ -890,8 +900,7 @@
                 delay = 1800;
             }
         } catch (e) {
-            if (db) databaseStatus(db, e.message, "error");
-            else notice(e.message, true);
+            notice(e.message, true);
         } finally {
             pending = false;
             controls();
@@ -993,7 +1002,8 @@
             return;
         }
         const changed = !serverData || ["revision", "running", "failed", "applied", "wan_ready", "unreadable"]
-            .some(key => serverData[key] !== data[key]);
+            .some(key => serverData[key] !== data[key]) ||
+            data.items.some((entry, i) => entry.host !== (serverData.items[i] || {}).host);
         serverData = data;
         serverControls();
         serverAlert(data.unreadable ? "无法读取服务端配置，请检查 JFFS。" :
@@ -1024,7 +1034,7 @@
                 isWAN && !data.wan_ready ? "等待 WAN" : "等待启动";
             title.append(element("strong", "", item.name), element("span", isWAN ? "sb-node-id sb-wan" : "sb-node-id",
                 isWAN ? "公网" : "主局域网"), element("span", ready ? "sb-current" : "sb-node-id", status));
-            const detail = item.host + ":" + item.port + " · " + network(item);
+            const detail = (item.host ? item.host + ":" + item.port : "等待局域网连接") + " · " + network(item);
             info.append(title, element("p", "sb-server", serverTypes[item.type]), element("p", "sb-server", detail));
             info.title = item.name + "\n" + detail;
             const actions = element("div", "sb-line sb-node-actions");
@@ -1049,16 +1059,18 @@
         srv("path").required = type === "ws";
         srv("auth").textContent = reality ? "自动生成 UUID 和 Reality 密钥，使用 xtls-rprx-vision。握手域名应支持 TCP 443 上的 TLS 1.3。" :
             "BT10 自动生成" + (type === "ws" ? " UUID " : "强密码") + "和自签证书。分享的客户端配置会固定证书公钥。";
-        srv("warning").hidden = srv("scope").value !== "wan";
+        const lan = srv("scope").value === "lan";
+        srv("warning").hidden = srv("host-row").hidden = srv("host").disabled = lan;
+        srv("lan-row").hidden = !lan;
         srv("save").textContent = srv("enable").checked ? "保存并启用" : "保存";
     }
 
     function editServer(item) {
         serverNotice("");
-        serverDraft = {item, revision:serverData.revision, scope:item.scope,
-            hosts:{lan:val("lan"), wan:"", [item.scope]:item.host}};
+        serverDraft = {item, revision:serverData.revision};
+        srv("host").value = item.scope === "wan" ? item.host : "";
         srv("title").textContent = item.id ? "编辑服务端" : "创建服务端";
-        for (const key of ["name","type","port","scope","host","sni","path"]) srv(key).value = item[key] || "";
+        for (const key of ["name","type","port","scope","sni","path"]) srv(key).value = item[key] || "";
         if (!item.path) srv("path").value = "/connect";
         srv("enable").checked = !!item.enabled;
         srv("form").hidden = false;
@@ -1092,7 +1104,9 @@
             serverNotice(error.message, true);
         }
         try {
-            showServers((await request()).servers);
+            const data = await request();
+            syncLan(data.lan_ip);
+            showServers(data.servers);
         } catch (error) {
             serverAlert(error.message);
         } finally {
@@ -1103,7 +1117,7 @@
                 if (serverEpoch !== updated) return;
                 try {
                     const data = await request();
-                    if (serverEpoch === updated) showServers(data.servers);
+                    if (serverEpoch === updated) { syncLan(data.lan_ip); showServers(data.servers); }
                 } catch (_) { /* The regular status poll will retry. */ }
             }, 1800);
         }
@@ -1142,7 +1156,7 @@
     srv("new").onclick = () => {
         let port = 9443;
         while (serverData.items.some(item => item.port === port) || (saved && port === saved.port)) port += 1000;
-        editServer({id:0, type:"ws", scope:"lan", port, host:val("lan")});
+        editServer({id:0, type:"ws", scope:"lan", port});
     };
     srv("cancel").onclick = endServerEdit;
     srv("stop").onclick = () => {
@@ -1151,32 +1165,29 @@
         endServerEdit();
         serverSend("stop", {}, "已请求停用全部入口。");
     };
-    srv("scope").onchange = () => {
-        serverDraft.hosts[serverDraft.scope] = srv("host").value;
-        serverDraft.scope = srv("scope").value;
-        srv("host").value = serverDraft.hosts[serverDraft.scope];
-    };
     srv("form").onchange = serverFields;
     srv("form").onsubmit = event => {
         event.preventDefault();
         const item = serverDraft.item;
         const server = {enabled:srv("enable").checked, port:Number(srv("port").value)};
-        for (const key of ["name","type","scope","host"]) server[key] = srv(key).value.trim();
+        for (const key of ["name","type","scope"]) server[key] = srv(key).value.trim();
+        if (server.scope === "wan") server.host = srv("host").value.trim();
+        else if (!lanAddress) return serverNotice("等待路由器获取局域网地址后再保存。", true);
         if (server.type === "ws") server.path = srv("path").value.trim();
         if (server.type === "reality") server.sni = srv("sni").value.trim();
         if (!server.name || new TextEncoder().encode(server.name).length > 64)
             return serverNotice("请输入名称，最多 64 个 UTF-8 字节。", true);
-        if (!server.host || !/^[a-zA-Z0-9.-]+$/.test(server.host))
+        if (server.scope === "wan" && (!server.host || !/^[a-zA-Z0-9.-]+$/.test(server.host)))
             return serverNotice("请填写分享域名或 IPv4 地址，无需协议或端口。", true);
         if (server.type === "ws" && !/^\/[A-Za-z0-9/_.~-]*$/.test(server.path))
             return serverNotice("路径必须以 / 开头，仅支持英文字母、数字和 / _ . ~ -。", true);
         if (server.type === "reality" && !/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(server.sni))
             return serverNotice("请填写支持 TLS 1.3 的公网握手域名。", true);
-        if (server.sni && server.sni.toLowerCase() === server.host.toLowerCase())
+        if (server.sni && server.host && server.sni.toLowerCase() === server.host.toLowerCase())
             return serverNotice("握手域名必须与分享地址不同。", true);
         const payload = {id:item.id, server};
-        if (item.id && (server.type !== item.type || server.host !== item.host) &&
-            !window.confirm("更换协议或分享地址会重置凭据，所有设备都需重新导入配置。确定继续？")) return;
+        if (item.id && (server.type !== item.type || server.scope !== item.scope || (server.scope === "wan" && server.host !== item.host)) &&
+            !window.confirm("更换协议、监听范围或公网分享地址会重置凭据，所有设备都需重新导入配置。确定继续？")) return;
         if (!server.enabled || confirmWAN(server, payload)) serverSend("save", payload, "服务端已保存。请通过“分享”获取客户端配置。");
     };
 

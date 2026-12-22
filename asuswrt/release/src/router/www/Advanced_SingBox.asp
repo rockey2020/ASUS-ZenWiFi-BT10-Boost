@@ -114,36 +114,21 @@
 <label><input type="radio" name="strategy" value="global" checked><span>全局代理</span></label>
 <label><input type="radio" name="strategy" value="regional"><span>地区分流</span></label>
 </div>
-<p id="sb-global">公网流量走当前节点。已保存的地区和补强规则将暂停生效。</p>
+<p id="sb-global">公网流量统一走当前节点。切回地区分流可继续使用已保存的规则。</p>
 <div id="sb-regional" hidden>
-<p>按目标 IP 选择出口。“当前节点”跟随切换，固定节点保持不变。</p>
+<p>只需为每个地区选择一次出口，IP 和域名规则会自动跟随。</p>
 <div class="sb-line sb-toolbar" id="sb-presets">
-<button type="button" id="sb-bypass-cn">中国大陆直连，其余代理</button>
-<button type="button" id="sb-proxy-cn">中国大陆代理，其余直连</button>
+<span>快速设置</span>
+<button type="button" id="sb-bypass-cn">大陆直连，其余代理</button>
+<button type="button" id="sb-proxy-cn">大陆代理，其余直连</button>
 </div>
 <div class="sb-line sb-between">
 <h3>地区规则<span id="sb-rule-count"></span></h3>
 <button type="button" id="sb-add-rule">添加地区</button>
 </div>
 <div id="sb-rules"></div>
-<label id="sb-default">其他地区和未知 IP<select id="sb-fallback"></select></label>
-<p>IP 归属可能与实际位置不同。</p>
-<div id="sb-boost" hidden>
-<div class="sb-line sb-between sb-toolbar">
-<h3>规则补强<span id="sb-boost-count"></span></h3>
-<div class="sb-line">
-<button type="button" id="sb-boost-preset">大陆直连，代理域名走当前节点</button>
-<button type="button" id="sb-boost-clear">清空补强</button>
-</div>
-</div>
-<div class="sb-grid">
-<label>DustinWin · 代理域名<select id="sb-dw-proxy"></select></label>
-<label>DustinWin · 中国大陆域名<select id="sb-dw-cn"></select></label>
-<label>DustinWin · 中国大陆 IP<select id="sb-dw-cnip"></select></label>
-<label>Loyalsoldier · 中国大陆 IP<select id="sb-ls-cn"></select></label>
-</div>
-<p>代理优先于直连，同类先匹配补强规则。域名规则仅用于含域名的手动代理请求。</p>
-</div>
+<label id="sb-default">其他地区及未知地址<select id="sb-fallback"></select></label>
+<p class="sb-note">同一请求命中多个地区时，代理优先于直连。域名匹配适用于携带域名的手动代理请求。</p>
 </div>
 <div class="sb-line sb-sticky" id="sb-route-actions" hidden>
 <button type="button" id="sb-route-reset">撤销修改</button>
@@ -152,28 +137,20 @@
 </fieldset>
 </section>
 <section id="sb-updates">
-<h2>规则库更新</h2>
-<div id="sb-geo" class="sb-database">
-<div class="sb-line sb-between sb-toolbar">
-<h3>地区 IP 库<span id="sb-geo-version"></span></h3>
-<button type="button" id="sb-geo-check" aria-label="立即检查地区 IP 库" disabled>立即检查</button>
+<div class="sb-line sb-between">
+<h2>规则库</h2>
+<button type="button" id="sb-update-all" disabled>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-2 7M20 4v6h-6"/></svg><span>检查更新</span>
+</button>
 </div>
-<div class="sb-line sb-db-result" id="sb-geo-result">
-<p id="sb-geo-status" role="status"></p>
-<p id="sb-geo-time"></p>
+<p>地区分流运行期间，路由器校时后每天自动检查所有来源。</p>
+<div class="sb-database" id="sb-geo">
+<div><a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">DB-IP</a><span id="sb-geo-version"></span></div>
+<div class="sb-db-result"><p id="sb-geo-status" role="status"></p><p id="sb-geo-time"></p></div>
 </div>
-<p>启用代理并使用地区分流时，路由器校时后每天自动检查，按月更新。<a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a></p>
-</div>
-<div id="sb-feeds" class="sb-database" hidden>
-<div class="sb-line sb-between sb-toolbar">
-<h3>补强规则库<span id="sb-feeds-version"></span></h3>
-<button type="button" id="sb-feeds-check" aria-label="立即检查补强规则库" disabled>立即检查</button>
-</div>
-<div class="sb-line sb-db-result">
-<p id="sb-feeds-status" role="status"></p>
-<p id="sb-feeds-time"></p>
-</div>
-<p>使用地区分流并启用至少一项补强规则时，代理运行且校时完成后，每天检查 <a href="https://github.com/DustinWin/ruleset_geodata" target="_blank" rel="noopener noreferrer">DustinWin</a> 和 <a href="https://github.com/Loyalsoldier/geoip" target="_blank" rel="noopener noreferrer">Loyalsoldier</a> 的更新。</p>
+<div class="sb-database" id="sb-feeds" hidden>
+<div><a href="https://github.com/DustinWin/ruleset_geodata" target="_blank" rel="noopener noreferrer">DustinWin</a> · <a href="https://github.com/Loyalsoldier/geoip" target="_blank" rel="noopener noreferrer">Loyalsoldier</a><span id="sb-feeds-version"></span></div>
+<div class="sb-db-result"><p id="sb-feeds-status" role="status"></p><p id="sb-feeds-time"></p></div>
 </div>
 </section>
 </form>
@@ -186,16 +163,20 @@
 <label><input type="radio" name="mode" value="transparent"><span>透明代理</span></label>
 <label><input type="radio" name="mode" value="both"><span>同时启用</span></label>
 </div>
-<p id="sb-auto" hidden>主局域网设备无需设置。按流量策略处理公网 IPv4 和 IPv6 的 TCP 和 UDP 流量。节点需支持 UDP，内网和 DHCP 保留原有路径。</p>
+<p id="sb-auto" hidden>主局域网设备自动接入。公网 TCP 和 UDP 流量按策略转发，内网流量保持直连。</p>
 <div id="sb-manual">
-<label>局域网地址<input id="sb-lan" readonly></label>
+<div class="sb-lan-info">
+<span>主局域网地址</span>
+<output id="sb-lan" aria-live="polite">正在获取…</output>
+<small>自动跟随路由器</small>
+</div>
 <label>代理端口<input id="sb-port" type="number" min="1024" max="65535" value="7890" required></label>
-<p>主局域网内的设备可以使用此地址和端口连接 HTTP 或 SOCKS5 代理，无需登录。</p>
+<p>手动接入时，在设备上使用此地址和端口连接 HTTP 或 SOCKS5 代理。主局域网内无需认证。</p>
 </div>
 <p id="sb-access-empty" hidden>请先保存一个节点，再调整全局接入方式。</p>
 </section>
-<div class="sb-actions">
-<span id="sb-access-info">适用于所有节点</span>
+<div class="sb-actions" id="sb-access-actions" hidden>
+<span id="sb-access-info">修改将应用到所有节点</span>
 <div class="sb-line">
 <button type="button" id="sb-access-reset">撤销修改</button>
 <button type="submit" class="sb-primary" id="sb-access-save">保存接入设置</button>
@@ -210,7 +191,7 @@
 <div><dt>故障保护</dt><dd>代理故障时暂停上游查询，避免 DNS 泄漏。</dd></div>
 <div><dt>IP 地址</dt><dd>华硕 DHCP</dd></div>
 </dl>
-<p>域名节点在启用前解析。重启代理可刷新地址，地址失效时可改填 IP 或先停用再启用。</p>
+<p>节点域名在启用代理前解析。重启代理可刷新节点地址。</p>
 </section>
 </form>
 <form id="sb-form" autocomplete="off" hidden>
@@ -357,7 +338,8 @@
 <option value="wan">公网 · 主 WAN IPv4</option>
 </select></label>
 <label>监听端口<span id="sb-srv-network">TCP</span><input id="sb-srv-port" type="number" required min="1024" max="65535" placeholder="1024 – 65535"></label>
-<label>分享地址<input id="sb-srv-host" maxlength="253" required autocapitalize="off" spellcheck="false" placeholder="域名或 IPv4 地址"></label>
+<div class="sb-lan-info" id="sb-srv-lan-row"><span>局域网分享地址</span><output id="sb-srv-lan" aria-live="polite">正在获取…</output><small>地址变化后请重新分享</small></div>
+<label id="sb-srv-host-row" hidden>公网分享地址<input disabled id="sb-srv-host" maxlength="253" required autocapitalize="off" spellcheck="false" placeholder="域名或 IPv4 地址"></label>
 <label id="sb-srv-sni-row" hidden>握手域名 (SNI)<span>TCP 443</span><input id="sb-srv-sni" maxlength="253" placeholder="支持 TLS 1.3 的公网域名" autocapitalize="off" spellcheck="false"></label>
 <label id="sb-srv-path-row">WebSocket 路径<input id="sb-srv-path" maxlength="128" placeholder="/connect" autocapitalize="off" spellcheck="false"></label>
 </div>

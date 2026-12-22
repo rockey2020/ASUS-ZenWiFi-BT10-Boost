@@ -66,7 +66,9 @@ def handshake(stack, root):
 
 def create(cli, exporter=None):
     revision = 0
-    env = dict(os.environ, LAN=LAN, WAN='', WAN_IF='')
+    # Simulate a change of LAN between setup and startup. The three real
+    # handshakes below must use the new address and the original credentials.
+    env = dict(os.environ, LAN='192.168.88.1', WAN='', WAN_IF='')
 
     def request(action, ident, **params):
         req = dict(action=action, id=ident, srv_revision=revision, **params)
@@ -77,22 +79,36 @@ def create(cli, exporter=None):
 
     ids = {}
     for port, kind in enumerate(KINDS, 41000):
-        options = dict(name=kind, type=kind, scope='lan', host=LAN, port=port, enabled=True)
+        options = dict(name=kind, type=kind, scope='lan', port=port, enabled=True)
         if kind == 'reality':
             options['sni'] = HOST
         elif kind == 'ws':
             options['path'] = '/test'
         saved = request('srv_save', 0, server=options)
         ids[kind], revision = saved['id'], saved['srv_revision']
+    before = {k: request('srv_share', v) for k, v in ids.items()}
+    assert all(item['node']['server'] == env['LAN'] for item in before.values())
+    env['LAN'] = LAN
     sp.run([cli, 'server_render'], check=True, env=env)
     config = cli.parent/'var/run/bt10-singbox/server/config.json'
     listeners = json.loads(config.read_bytes())['inbounds']
     assert len(listeners) == len(ids)
     assert all(i['listen'] == LAN and i['bind_interface'] == 'br0' for i in listeners)
+    nodes = {}
+    for kind, ident in ids.items():
+        original = before[kind]
+        current = request('srv_share', ident)
+        node = nodes[kind] = current['node']
+        assert node['server'] == LAN
+        for key in ('uuid','password'):
+            assert node.get(key) == original['node'].get(key)
+        if kind == 'reality':
+            assert node['tls'] == original['node']['tls']
+        else:
+            assert current['fingerprint'] != original['fingerprint']
+            assert node['tls']['certificate_public_key_sha256'] == original['node']['tls']['certificate_public_key_sha256']
     if exporter:
         nodes = exporter(cli, ids, listeners)
-    else:
-        nodes = {k: request('srv_share', v)['node'] for k, v in ids.items()}
     return config, nodes
 
 

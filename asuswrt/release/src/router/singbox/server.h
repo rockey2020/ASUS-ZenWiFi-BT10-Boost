@@ -24,6 +24,14 @@ static int srv_wan(Json *o)
 	return !strcmp(str(o,"scope"),"wan");
 }
 
+static int srv_lan_ip(const char *ip)
+{
+	struct in_addr addr;
+	if (!ip || inet_pton(AF_INET,ip,&addr)!=1) return 0;
+	unsigned first=ntohl(addr.s_addr)>>24;
+	return first && first!=127 && first<224;
+}
+
 /* Only a bare DNS name or IPv4 address can be advertised. Neither one can
  * select a listen address, an interface, or an executable argument. */
 static int srv_host(Json *o, const char *field, int dns_only)
@@ -107,6 +115,20 @@ static Json *srv_read(void)
 		return NULL;
 	}
 	return o;
+}
+
+static int srv_store(Json *profile)
+{
+	return srv_valid(profile) && strlen(encode(profile))<=PROFILE_MAX &&
+	       private_dir(SB_DIR) && !replace(SB_SERVER_PROFILE,profile);
+}
+
+/* Only called for existing, validated LAN items. Don't rotate a password,
+ * UUID or key just because the main bridge moved to a different subnet. */
+static int srv_readdress(Json *o, const char *ip)
+{
+	return srv_lan_ip(ip) && srv_key_put(o,"host",ip) &&
+	       (!strcmp(str(o,"type"),"reality") || srv_tls(o,1));
 }
 
 static void srv_plan(Json *profile, struct sb_server_plan *plan)
@@ -254,8 +276,22 @@ int sb_server_render(const struct sb_server_plan *plan, const char *lan_ip,
 {
 	struct sb_server_plan current;
 	Json *profile=srv_read(), *root=srv_base();
-	int result=-1;
-	if (!profile) goto done;
+	int result=-1, lock=-1, changed=0;
+	if (!profile || !plan || plan->count<1 || plan->count>SB_SERVER_MAX) goto done;
+	/* Only serialize with CGI writes when the LAN endpoint actually
+	 * changed. Re-read under the lock so a concurrent save cannot be lost. */
+	for (int i=0;i<plan->count;i++) {
+		const struct sb_server_port *e=&plan->entries[i];
+		if (e->wan) continue;
+		if (!srv_lan_ip(lan_ip)) goto done;
+		if (!strcmp(str(srv_find(profile,e->id),"host"),lan_ip)) continue;
+		if (!private_dir(SB_RUNTIME) || (lock=open(SB_RUNTIME "/lock",
+		    O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600))<0 || flock(lock,LOCK_EX|LOCK_NB)) goto done;
+		json_object_put(profile);
+		profile=srv_read();
+		if (!profile) goto done;
+		break;
+	}
 	srv_plan(profile,&current);
 	if (memcmp(plan,&current,sizeof(current))) goto done;
 	for (int i=0;i<current.count;i++) {
@@ -268,17 +304,24 @@ int sb_server_render(const struct sb_server_plan *plan, const char *lan_ip,
 		    strspn(iface,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_.")!=strlen(iface) ||
 		    inet_pton(AF_INET,ip,&addr)!=1 || !(ntohl(addr.s_addr)>>24) ||
 		    ntohl(addr.s_addr)>>24==127 || ntohl(addr.s_addr)>>24>=224) goto done;
-		srv_inbound(root,srv_find(profile,e->id),ip,iface);
+		Json *entry=srv_find(profile,e->id);
+		if (!e->wan && strcmp(ip,str(entry,"host"))) {
+			if (lock<0 || !srv_readdress(entry,ip)) goto done;
+			changed=1;
+		}
+		srv_inbound(root,entry,ip,iface);
 	}
+	if (changed && !srv_store(profile)) goto done;
 	if (count(get(root,"inbounds")) && private_dir(SB_RUNTIME) && private_dir(SB_SERVER_DIR))
 		result=replace(SB_SERVER_CONFIG,root);
 done:
+	if (lock>=0) close(lock);
 	if (profile) json_object_put(profile);
 	json_object_put(root);
 	return result;
 }
 
-static Json *srv_status(void)
+static Json *srv_status(const char *ip)
 {
 	Json *profile=srv_read(), *out=json_object_new_object(), *list=json_object_new_array();
 	Json *items=get(profile,"items");
@@ -292,6 +335,8 @@ static Json *srv_status(void)
 		json_object_object_foreach(entry,k,v) {
 			if (word(k,"id " SRV_FIELDS)) json_object_object_add(pub,k,json_object_get(v));
 		}
+		/* Status polling is read-only, even for a disabled LAN entry. */
+		if (!srv_wan(entry)) srv_string(pub,"host",srv_lan_ip(ip) ? ip : "");
 		if (srv_on(entry)) active++;
 		json_object_array_add(list,pub);
 	}
@@ -350,6 +395,21 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 	Json *items=get(profile,"items"), *old=srv_find(profile,id);
 	if (id && !old) { *err="Server not found"; goto done; }
 	if (!strcmp(action,"srv_share")) {
+		if (!srv_wan(old)) {
+			if (!srv_lan_ip(ip)) { *err="LAN address unavailable"; goto done; }
+			if (strcmp(str(old,"host"),ip)) {
+				/* Wait for the watchdog to replace an old live listener.
+				 * Offline entries can refresh their leaf under the CGI lock. */
+				if (srv_on(old) && !access(SB_SERVER_STATE,F_OK)) {
+					*err="LAN address unavailable";
+					goto done;
+				}
+				if (!srv_readdress(old,ip) || !srv_store(profile)) {
+					*err="Could not save server settings";
+					goto done;
+				}
+			}
+		}
 		out=json_object_new_object();
 		put_number(out,"id",id);
 		json_object_object_add(out,"node",srv_outbound(old));
@@ -375,9 +435,17 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 		}
 		json_object_object_add(profile,"items",remain);
 	} else {
-		if (save && (!fields(edit,SRV_FIELDS) || !srv_options(edit))) {
+		if (save) {
 			*err="Invalid server settings";
-			goto done;
+			if (!fields(edit,SRV_FIELDS)) goto done;
+			if (!strcmp(str(edit,"scope"),"lan")) {
+				/* Accept an old UI's IPv4 snapshot, never use it as an endpoint. */
+				if (get(edit,"host") && (!text_ok(get(edit,"host"),15) ||
+				    !srv_lan_ip(str(edit,"host")))) goto done;
+				if (!srv_lan_ip(ip)) { *err="LAN address unavailable"; goto done; }
+				srv_string(edit,"host",ip);
+			}
+			if (!srv_options(edit)) goto done;
 		}
 		if (!id && count(items)>=SB_SERVER_MAX) { *err="Server limit reached"; goto done; }
 		Json *o=save ? edit : old;
@@ -393,12 +461,24 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 		}
 		if (!id) id=rev;
 		if (save) put_number(o,"id",id);
+		if (!srv_wan(o) && (reset || srv_on(o)) && !srv_lan_ip(ip)) {
+			*err="LAN address unavailable";
+			goto done;
+		}
+		if (reset && !srv_wan(o)) srv_string(o,"host",ip);
 		if (reset || !old || strcmp(str(old,"type"),str(o,"type")) ||
-		    strcmp(str(old,"host"),str(o,"host"))) {
+		    srv_wan(old)!=srv_wan(o) || (srv_wan(o) && strcmp(str(old,"host"),str(o,"host")))) {
 			if (!srv_generate(o)) { *err="Server key generation failed"; goto done; }
-		} else if (save) {
-			json_object_object_foreach(old,k,v) {
-				if (word(k,SRV_SECRETS)) json_object_object_add(o,k,json_object_get(v));
+		} else {
+			if (save) {
+				json_object_object_foreach(old,k,v) {
+					if (word(k,SRV_SECRETS)) json_object_object_add(o,k,json_object_get(v));
+				}
+			}
+			if (!srv_wan(o) && (save || srv_on(o)) && strcmp(str(old,"host"),ip) &&
+			    !srv_readdress(o,ip)) {
+				*err="Server key generation failed";
+				goto done;
 			}
 		}
 		if (save || reset || srv_on(o)) {
@@ -414,8 +494,7 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 	}
 	put_number(profile,"revision",rev);
 	if (affected) put_number(profile,"generation",rev);
-	if (!srv_valid(profile) || strlen(encode(profile))>PROFILE_MAX ||
-	    !private_dir(SB_DIR) || replace(SB_SERVER_PROFILE,profile)) {
+	if (!srv_store(profile)) {
 		*err="Could not save server settings";
 		goto done;
 	}
