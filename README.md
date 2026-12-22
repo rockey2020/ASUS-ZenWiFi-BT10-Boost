@@ -2,12 +2,12 @@
 
 基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/) 的 BT10 定制固件。主路由用 **AdGuard Home** 处理 DNS 和广告过滤，由华硕 DHCP 分配地址。内核默认启用 **BBR + FQ**。可选用 **sing-box** 代理上网或从外网连回家，sing-box 代理和回家服务端的公网入口默认关闭。
 
-**[下载最新测试固件 R19（.pkgtb · 62.06 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r19/BT10_3.0.0.6_102_39437-sb11410r19_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r19) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r19/BT10_3.0.0.6_102_39437-sb11410r19_Boost_nand_squashfs.pkgtb.sha256) · [验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r19/BT10-R19-validation.md)
+**[下载最新测试固件 R20（.pkgtb · 62.08 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r20/BT10_3.0.0.6_102_39437-sb11410r20_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r20) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r20/BT10_3.0.0.6_102_39437-sb11410r20_Boost_nand_squashfs.pkgtb.sha256) · [验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r20/BT10-R20-validation.md)
 
 > [!WARNING]
-> **R19 仅供 BT10 测试。** 尚未在实机验证原厂验签、刷写、启动和恢复。安装前请备份配置、[核对空间](docs/updates.md#固件空间)并准备[原厂恢复方案](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。若设备拒绝校验，请停止安装。
-
-**R20 本地测试版**在 **外部网络 (WAN) → 互联网连接 → DNS** 新增 [AdGuard Home 管理入口](docs/network.md#adguard-home-管理入口)。公网可访问 HTTP 端口 `17300`，默认账号和密码均为 `admin`。请先断开 WAN，在华硕后台改密后再联网。上方 R19 无此入口。
+> **刷机前请断开 WAN 网线。** R20 的 AdGuard Home 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请从可信局域网登录华硕 HTTPS 后台，在 **外部网络 (WAN) → 互联网连接 → DNS** [修改账号和密码](docs/network.md#adguard-home-管理入口)，确认新密码可用后再联网。面板使用明文 HTTP，请勿在不可信网络直接登录。
+>
+> **仅供 BT10 测试。** 尚未在实机验证原厂验签、刷写、启动和恢复。安装前请备份配置、[核对空间](docs/updates.md#固件空间)并准备[原厂恢复方案](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。若设备拒绝校验，请停止安装。
 
 ## 首次使用
 
