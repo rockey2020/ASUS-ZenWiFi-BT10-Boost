@@ -1,7 +1,6 @@
 /* Private helpers for config.c. Node IDs are never array indexes, tags or paths.
  * Old single-node profiles are normalized in memory on read. */
 #include "geo/regions.h"
-#define SB_NODE_LIMIT 32
 #define SB_RULE_LIMIT 64
 #define SB_MAX_ID 2147483646
 

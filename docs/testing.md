@@ -68,6 +68,11 @@ python3 singbox/tests/core_unpack.py
 python3 singbox/tests/core_lifecycle.py
 python3 singbox/tests/core_activation.py
 python3 singbox/tests/config.py "$SING_BOX"
+python3 singbox/tests/outbound.py "$SING_BOX"
+node singbox/tests/links.js
+python3 singbox/tests/outbound_ui.py "$SING_BOX"
+# 可在命令末尾追加 ARMv7 主程序路径，通过 qemu-arm 验证相同的连接
+python3 singbox/tests/transport_network.py "$SING_BOX"
 python3 singbox/tests/server.py "$SING_BOX"
 python3 singbox/tests/server_keys.py "$SING_BOX"
 python3 singbox/tests/server_network.py "$SING_BOX"

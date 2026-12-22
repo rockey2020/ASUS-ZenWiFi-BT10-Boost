@@ -197,14 +197,20 @@ def run(binary, original, geo, feeds):
         def socks(host, port):
             return dict(type='socks', version='5', server=host, server_port=port)
 
-        def add(exit_node, **extra):
-            return request(cli, 'save', id=0, enabled=True, mode='both' if transparent else 'mixed',
-                           port=PORT, outbound=exit_node, **extra)['id']
-
-        a = add(socks('first.test', first.server_address[1]))
+        # Boot a saved pair of legacy SOCKS nodes. New drafts only accept
+        # VLESS and Hysteria 2. Resolve the active names via the actual API.
+        a,b = 1,2
+        profile=cli.parent/'jffs/bt10-singbox/profile.json'
+        profile.parent.mkdir(mode=0o700, exist_ok=True)
+        profile.write_text(json.dumps(dict(enabled=False, mode='both' if transparent else 'mixed',
+            port=PORT, active=a, revision=2, generation=2, routing=dict(enabled=False, fallback=-1, rules=[]),
+            nodes=[dict(id=a, outbound=socks('first.test', first.server_address[1])),
+                   dict(id=b, outbound=socks('exit.test', EXIT[1]),
+                        relay=socks('relay.test', second.server_address[1]))])))
+        profile.chmod(0o600)
+        request(cli, 'start')
         assert ('first.test', 1) in dns.seen, dns.seen
         active_hosts = {'first.test'}
-        b = add(socks('exit.test', EXIT[1]), relay=socks('relay.test', second.server_address[1]))
         saved = request(cli)
         assert a != b and saved['active'] == a and not saved['routing']['enabled']
         assert {'CN', 'JP'} <= set(saved['regions'])

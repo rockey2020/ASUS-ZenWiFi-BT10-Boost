@@ -44,10 +44,15 @@ def render(work, binary, upstream_port):
             SOURCE / 'tests/config.c', SOURCE / 'config.c', *shlex.split(flags),
             "-lssl", "-lcrypto", "-lresolv", '-o', cli],
            check=True)
-    payload = dict(action='save', enabled=True, mode='mixed', port=PORT,
+    payload = dict(enabled=False, mode='mixed', port=PORT,
                    outbound=dict(type='socks', server='upstream.test',
                                  server_port=upstream_port, version='5'))
-    event, response = sp.check_output([cli, json.dumps(payload)], text=True).split('\n', 1)
+    # Simulate an existing SOCKS profile upgraded to the two-protocol editor.
+    profile = work/'jffs/bt10-singbox/profile.json'
+    profile.parent.mkdir(mode=0o700)
+    profile.write_text(json.dumps(payload))
+    profile.chmod(0o600)
+    event, response = sp.check_output([cli, json.dumps(dict(action='start'))], text=True).split('\n', 1)
     assert event == '1' and json.loads(response)['ok'], response
     sp.run([cli, 'render'], check=True)
     config = work / 'var/run/bt10-singbox/config.json'

@@ -117,6 +117,13 @@ def run(binary, original):
             payload = dict(action='test',enabled=True,mode='both',port=7890,outbound=entry)
             if double:
                 payload.update(outbound=exit_node,relay=entry)
+            # An existing saved SOCKS pair can still be probed. It cannot be
+            # introduced via an unsaved draft or modified by a probe.
+            profile = root/'jffs/bt10-singbox/profile.json'
+            profile.parent.mkdir(mode=0o700,exist_ok=True)
+            profile.write_text(json.dumps({k:v for k,v in payload.items() if k!='action'}))
+            profile.chmod(0o600)
+            saved = profile.read_bytes()
             before = time.monotonic()
             start = request(payload)
             assert start['ok'] and start['pending'] and start['id'] > 0, start
@@ -147,7 +154,7 @@ def run(binary, original):
                 assert 7.5 < time.monotonic() - before < 10
             else:
                 assert result['error'] == 'Connection test failed', result
-            assert not (root/'jffs/bt10-singbox/profile.json').exists()
+            assert profile.read_bytes()==saved
             assert not (run_dir/'config.json').exists()
             assert not list(run_dir.glob('probe.*'))
             assert not any(k in (run_dir/'test.json').read_text() for k in ['outbound','relay','password'])

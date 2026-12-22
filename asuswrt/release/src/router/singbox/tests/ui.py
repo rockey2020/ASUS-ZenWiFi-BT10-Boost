@@ -51,7 +51,7 @@ def json_flags(root):
     return ["-I", src, *(src / (m + ".c") for m in modules.split())]
 
 
-def test(browser, root):
+def test(browser, root, editor_test=None):
     (root / "var/run").mkdir(parents=True)
     (root / "jffs").mkdir()
     cli = root / "cli"
@@ -124,6 +124,10 @@ def test(browser, root):
                     for hop in ("outbound", "relay"):
                         for key in ("password", "uuid"):
                             assert (item.get(hop) or {}).get(key, MASK) == MASK
+                        node = item.get(hop) or {}
+                        assert node.get("obfs", {}).get("password", MASK) == MASK
+                        for name, value in node.get("transport", {}).get("headers", {}).items():
+                            assert name.lower() == "host" or value == MASK
             route.fulfill(json=response)
         elif path == "Advanced_SingBox.asp":
             html = re.sub(r"<%.*?%>", "", (ROOT / path).read_text())
@@ -258,6 +262,12 @@ def test(browser, root):
         with page.expect_response("**/singbox.cgi"):
             page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         page.wait_for_function("document.querySelector('#sb-edit').disabled === false")
+
+    if editor_test:
+        editor_test(page, profile, post, load, share, edit, calls)
+        assert not errors, errors
+        page.close()
+        return
 
     # The test executable is supplied locally. Simulate the firmware worker
     # without touching a release endpoint or leaking a node draft in a POST.
@@ -616,34 +626,35 @@ def test(browser, root):
     print("PASS stale server edit/share rejection and eight-server limit")
 
     click("new")
-    for bad in ('{"dns":{}}', '{"type":"http","server":"example.net","server_port":443,"dns":{}}',
-                "trojan://pass@a.example:443?allowInsecure=1", "ss://invalid",
-                f"vless://{UUID}@a.example:8443?type=grpc", "https://example.net/subscription"):
-        load(bad, False)
     vm = dict(add="example.net", port=443, id=UUID, aid=0, tls="tls", net="ws", path="/ws", host="example.net")
+    retired = [
+        json.dumps(dict(type="socks", server="example.net", server_port=1080, username="test", password="p@ss?# +")),
+        json.dumps(dict(type="http", server="example.net", server_port=443, tls=dict(enabled=True))),
+        "vmess://" + encoded(json.dumps(vm)),
+        "ss://" + encoded("aes-256-gcm:example") + "@example.net:443#东京%2001",
+        "trojan://example@[2001:db8::1]:443?sni=example.net",
+        "socks://" + encoded("u:p:a") + "@example.net:1080",
+        "socks5://example.net:1080",
+        "https://example.net:8443",
+    ]
+    for bad in (*retired, '{"dns":{}}', '{"type":"vless","server":"example.net","server_port":443,"dns":{}}',
+                "hy2://pass@a.example:443?allowInsecure=1", "ss://invalid",
+                f"vless://{UUID}@a.example:8443?type=xhttp", "https://example.net/subscription"):
+        load(bad, False)
+    click("add-relay")
+    for bad in retired:
+        load(bad, False, relay=True)
+    click("remove-relay")
     samples = {
-        "socks": json.dumps(dict(type="socks", server="example.net", server_port=1080,
-                                 username="test:name", password="p@ss?# +")),
-        "http": json.dumps(dict(type="http", server="2001:db8::2", server_port=443,
-                                tls=dict(enabled=True, server_name="proxy.example.net", alpn=["h2","http/1.1"]),
-                                username="test", password="密碼+@")),
-        "vmess": "vmess://" + encoded(json.dumps(vm)),
-        "shadowsocks": "ss://" + encoded("aes-256-gcm:example") + "@example.net:443#东京%2001",
         "hysteria2": "hy2://example@example.net:443?sni=example.net",
-        "trojan": "trojan://example@[2001:db8::1]:443?sni=example.net",
         "vless": f"vless://{UUID}@example.net:443?type=ws&security=tls&sni=example.net&path=%2Fvpn&host=example.net"
     }
+    standby = json.dumps(dict(type="hysteria2", server="2001:db8::2", server_port=443, password="密碼+@",
+                              tls=dict(enabled=True, server_name="proxy.example.net", alpn=["h3"])))
     public_key = base64.urlsafe_b64encode(bytes(range(1, 33))).decode().rstrip("=")
     load("hy2://user:p%3Ass@example.net/?peer=example.net")
     hy = post("check")["outbound"]
     assert hy["server_port"] == 443 and hy["password"] == "user:p:ss" and hy["tls"]["server_name"] == "example.net"
-    for auth in ("u:p:a", ":"):
-        socks = "socks://" + encoded(auth) + "@example.net:1080"
-        load(socks)
-        click("share")
-        click("reveal")
-        assert variant("socks") == socks
-        click("dismiss")
     for bad in ("sni=a&peer=b", "security=none&publicKey=abc", "shortId=abcd", "type=raw&host=a&path=/",
                 "security=none&serverName=a", "security=reality&pbk=a&publicKey=b"):
         load(f"vless://{UUID}@example.net:443?" + bad, False)
@@ -655,7 +666,7 @@ def test(browser, root):
     load(f"vless://{UUID}@example.net:443?type=raw&serverName=example.net"
          f"&flow=xtls-rprx-vision&fingerprint=chrome&publicKey={public_key}&shortId=01234567")
     assert post("check")["outbound"] == reality
-    print("PASS v2ray SOCKS Base64 with and without credentials, Hysteria userinfo, Reality aliases and conflict rejection")
+    print("PASS retired protocols blocked for exit and relay imports, Hysteria userinfo, Reality aliases and conflict rejection")
     load(share())
     assert post("check")["outbound"] == reality
     for address, canonical in [("2001:0db8:0:0:0:0:0:1", "2001:db8::1"),
@@ -676,7 +687,7 @@ def test(browser, root):
         assert post("check")["outbound"] == expected
         expect(sb("message")).to_contain_text("配置检查通过")
         assert not profile.exists()
-    print("PASS seven protocol round-trips by link and QR, native sing-box check and rejected unsafe inputs")
+    print("PASS VLESS and Hysteria 2 round-trips by link and QR, native sing-box check and rejected unsafe inputs")
     click("import")
     click("camera")
     expect(sb("import-error")).to_contain_text("HTTPS")
@@ -768,20 +779,20 @@ def test(browser, root):
     status.clear()
     print("PASS mode selection, port conflicts, saved UUID reuse, TLS/WS/endpoint re-entry, service control")
     edit(first)
-    load(samples["shadowsocks"])
+    load(f"vless://{UUID}@example.net:443?security=tls&type=tcp&sni=example.net")
     sb("tag").fill('<img src=x onerror="window.xss=1">')
     post("save")
     expect(sb("active")).to_contain_text("<img")
     assert not page.evaluate("window.xss")
     edit(first)
     sb("tag").fill("东京 01")
-    assert post("save")["outbound"]["password"] == MASK
-    assert stored_node()["outbound"]["password"] == "example"
+    assert post("save")["outbound"]["uuid"] == MASK
+    assert stored_node()["outbound"]["uuid"] == UUID
     edit(first)
     text = share()
-    assert text.startswith("ss://") and calls[-1] == dict(action="share", target="outbound", id=first, revision=reads[-1]["revision"])
+    assert text.startswith("vless://") and calls[-1] == dict(action="share", target="outbound", id=first, revision=reads[-1]["revision"])
     click("add-relay")
-    load(samples["socks"].replace("example.net", "relay.example.net"), relay=True)
+    load("hy2://p%40ss%3F%23%20%2B@relay.example.net:443?sni=relay.example.net", relay=True)
     expect(sb("reenter")).to_contain_text("更换中转")
     count = len(calls)
     click("check")
@@ -791,7 +802,7 @@ def test(browser, root):
     expect(sb("relay-secret")).to_have_value("")
     edit(first)
     relay_link = share(True)
-    assert relay_link.startswith("socks5://") and calls[-1] == dict(action="share", target="relay", id=first, revision=reads[-1]["revision"])
+    assert relay_link.startswith("hysteria2://") and calls[-1] == dict(action="share", target="relay", id=first, revision=reads[-1]["revision"])
     assert post("check")["relay"]["password"] == MASK
     # A standalone exit must not request or expose the relay's credentials.
     count = len(calls)
@@ -870,7 +881,7 @@ def test(browser, root):
     expect(sb("source")).to_have_value(chain)
     page.locator("#sb-import-form [type=submit]").click()
     expect(sb("relay-fields")).to_be_visible()
-    expect(sb("secret")).to_have_value("example")
+    expect(sb("secret")).to_have_value(UUID)
     expect(sb("relay-secret")).to_have_value("p@ss?# +")
     expect(sb("source")).to_have_value("")
     pair = post("check")
@@ -906,10 +917,10 @@ def test(browser, root):
     expect(sb("regional")).to_be_hidden()
     count = len(calls)
     click("import-new")
-    sb("source").fill(samples["http"])
+    sb("source").fill(standby)
     page.locator("#sb-import-form [type=submit]").click()
     expect(sb("form")).to_be_visible()
-    expect(sb("type")).to_have_value("http")
+    expect(sb("type")).to_have_value("hysteria2")
     expect(sb("enable")).to_be_hidden()
     expect(sb("secret")).to_have_value("密碼+@")
     page.once("dialog", lambda d: d.accept())
@@ -923,7 +934,7 @@ def test(browser, root):
     expect(sb("secret")).to_have_attribute("placeholder", "")
     expect(page.locator('[name="strategy"][value="global"]')).to_be_disabled()
     expect(action(first, "edit")).to_be_disabled()
-    load(samples["http"])
+    load(standby)
     sb("tag").fill("香港 02")
     assert post("save")["id"] == 0
     second = reads[-1]["nodes"][1]["id"]
@@ -936,7 +947,7 @@ def test(browser, root):
     count = len(calls)
     # Search filters the rows without changing the active node or exposing credentials.
     for query, hit, miss in (("RELAY.example", first, second), ("香港", second, first),
-                             ("2001:db8", second, first), ("shadowsocks", first, second)):
+                             ("2001:db8", second, first), ("vless", first, second)):
         sb("search").fill(query)
         expect(row(hit)).to_be_visible()
         expect(row(miss)).to_be_hidden()
@@ -969,7 +980,7 @@ def test(browser, root):
     assert len(calls) == count
     click("reveal")
     expect(sb("code")).to_be_visible()
-    assert sb("link").input_value().startswith("https://")
+    assert sb("link").input_value().startswith("hysteria2://")
     assert calls[-1] == dict(action="share", target="outbound", id=second, revision=reads[-1]["revision"])
     click("dismiss")
     expect(sb("form")).to_be_hidden()
@@ -991,7 +1002,7 @@ def test(browser, root):
     sb("tag").fill("香港 03")
     assert post("save")["id"] == second
     assert stored_node(second)["outbound"]["password"] == "密碼+@"
-    assert stored_node(first)["outbound"]["password"] == "example"
+    assert stored_node(first)["outbound"]["uuid"] == UUID
     assert reads[-1]["active"] == first and reads[-1]["enabled"]
     # Access changes must target the active node, never the last edited one.
     nodes = json.loads(profile.read_bytes())["nodes"]
@@ -999,7 +1010,7 @@ def test(browser, root):
     sb("port").fill("7890")
     request = post("access-save", "save")
     assert request["id"] == first and request["enabled"]
-    assert all(request[key]["password"] == MASK for key in ("outbound", "relay"))
+    assert request["outbound"]["uuid"] == request["relay"]["password"] == MASK
     assert json.loads(profile.read_bytes())["nodes"] == nodes
     click("client-tab")
     print("PASS independent access settings, active relay preserved after editing a standby node")
@@ -1209,7 +1220,7 @@ def test(browser, root):
                 assert page.locator(".sb-mobile").bounding_box()["y"] >= 0
                 expect(sb("srv-state" if view == "srv" else "state")).to_be_in_viewport()
 
-    sb("active").evaluate("(el) => {el.textContent = '台北'.repeat(10) + ' · SHADOWSOCKS'}")
+    sb("active").evaluate("(el) => {el.textContent = '台北'.repeat(10) + ' · HYSTERIA2'}")
     assert_widths("route", "route-form")
     for view, control in (("access", "port"), ("srv", "srv-new"), ("client", "new")):
         click(view + "-tab")
@@ -1471,6 +1482,15 @@ def test(browser, root):
     page.reload()
     click("client-tab")
     expect(sb("nodes").locator(".sb-node")).to_have_count(32)
+    # Retired protocols survive upgrades and can still be exported, but
+    # cannot be selected when editing or importing another node.
+    expect(action(1, "edit")).to_be_disabled()
+    action(1, "share").click()
+    click("reveal")
+    expect(sb("code")).to_be_visible()
+    assert sb("link").input_value().startswith("socks5://node1.example.net:443")
+    click("dismiss")
+    assert json.loads(profile.read_bytes()) == catalog
     expect(sb("new")).to_be_disabled()
     expect(sb("import-new")).to_be_disabled()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -1507,8 +1527,12 @@ def test(browser, root):
     page.close()
 
 
-if __name__ == "__main__":
+def run(editor_test=None):
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as runner:
         chromium = runner.chromium.launch(executable_path=shutil.which("chromium"))
-        test(chromium, Path(tmp))
+        test(chromium, Path(tmp), editor_test)
         chromium.close()
+
+
+if __name__ == "__main__":
+    run()

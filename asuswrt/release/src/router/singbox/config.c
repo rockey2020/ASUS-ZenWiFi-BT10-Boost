@@ -20,9 +20,11 @@
 
 typedef struct json_object Json;
 #define MASK "********"
-/* Only routing needs the larger request budget (64 full-length domains). */
+/* Keep the old limit on small actions. Rules and node pairs with ALPN
+ * lists or HTTP headers may use the full HTTP request budget. */
 #define ITEM_REQUEST_MAX 12288
-#define PROFILE_MAX (ITEM_REQUEST_MAX * 40)
+/* Budget for each saved pair plus policy and catalog metadata. */
+#define PROFILE_MAX (SB_REQUEST_MAX * (SB_NODE_LIMIT + 2))
 
 static Json *get(Json *o, const char *name)
 {
@@ -86,7 +88,18 @@ static int host(const char *s)
 	return 1;
 }
 
-static int valid_tls(Json *tls)
+static int valid_pins(Json *pins)
+{
+	if (!json_object_is_type(pins,json_type_array) || json_object_array_length(pins)!=1) return 0;
+	Json *pin=json_object_array_get_idx(pins,0);
+	if (!text_ok(pin,44)) return 0;
+	const char *value=json_object_get_string(pin);
+	return strlen(value)==44 && value[43]=='=' && strchr("AEIMQUYcgkosw048",value[42]) &&
+	       strspn(value,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")==43;
+}
+
+/* Retain the legacy schema for reading existing catalogs only. */
+static int legacy_tls(Json *tls)
 {
 	Json *utls = get(tls, "utls"), *reality = get(tls, "reality"), *alpn = get(tls, "alpn");
 	size_t i;
@@ -102,15 +115,7 @@ static int valid_tls(Json *tls)
 	    !text_ok(get(reality,"public_key"),128) ||
 	    (get(reality,"short_id") && !text_ok(get(reality,"short_id"),16)))) return 0;
 	Json *pins = get(tls,"certificate_public_key_sha256");
-	if (pins) {
-		if (reality || !json_object_get_boolean(get(tls,"enabled")) ||
-		    !json_object_is_type(pins,json_type_array) || json_object_array_length(pins)!=1) return 0;
-		Json *pin=json_object_array_get_idx(pins,0);
-		if (!text_ok(pin,44)) return 0;
-		const char *value=json_object_get_string(pin);
-		if (strlen(value)!=44 || value[43]!='=' || !strchr("AEIMQUYcgkosw048",value[42]) ||
-		    strspn(value,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")!=43) return 0;
-	}
+	if (pins && (reality || !json_object_get_boolean(get(tls,"enabled")) || !valid_pins(pins))) return 0;
 	if (alpn) {
 		if (!json_object_is_type(alpn,json_type_array) || json_object_array_length(alpn)>8) return 0;
 		for (i=0; i < (size_t)json_object_array_length(alpn); ++i)
@@ -133,7 +138,7 @@ static int valid_cert_fingerprint(Json *o)
 	return 1;
 }
 
-static int valid_outbound(Json *o)
+static int legacy_outbound(Json *o)
 {
 	const char *type = str(o, "type");
 	Json *tls = get(o,"tls"), *ws = get(o,"transport"), *hdr = get(ws,"headers");
@@ -146,7 +151,7 @@ static int valid_outbound(Json *o)
 			if (!integer(v,0,65535)) return 0;
 		} else if (!text_ok(v,1024)) return 0;
 	}
-	if (tls && !valid_tls(tls)) return 0;
+	if (tls && !legacy_tls(tls)) return 0;
 	if (get(o,"bt10_cert_sha256") && !valid_cert_fingerprint(o)) return 0;
 	if (ws && (!fields(ws,"type path headers") || !text_ok(get(ws,"type"),8) ||
 	    strcmp(str(ws,"type"),"ws") || (get(ws,"path") && !text_ok(get(ws,"path"),1024)) ||
@@ -156,6 +161,13 @@ static int valid_outbound(Json *o)
 	if (!strcmp(type,"shadowsocks") && !*str(o,"method")) return 0;
 	if (word(type,"vless vmess") && !*str(o,"uuid")) return 0;
 	return 1;
+}
+
+#include "outbound.h"
+
+static int valid_outbound(Json *o)
+{
+	return client_outbound(o) || legacy_outbound(o);
 }
 
 static int mode_of(Json *o)
@@ -180,9 +192,11 @@ static const char *chain_error(Json *profile)
 {
 	Json *out = get(profile,"outbound"), *relay = get(profile,"relay");
 	if (!relay) return NULL;
-	if (same_endpoint(relay,out)) return "Relay and outbound must differ";
-	if (!strcmp(str(out,"type"),"hysteria2") && !strcmp(str(relay,"type"),"http"))
-		return "Hysteria2 requires a UDP-capable relay";
+	if (overlapping_endpoints(relay,out)) return "Relay and outbound must differ";
+	if (uses_quic(out)) {
+		if (!strcmp(str(relay,"type"),"http") || !supports_network(relay,"udp"))
+			return "QUIC requires a UDP-capable relay";
+	} else if (!supports_network(relay,"tcp")) return "Relay must support TCP";
 	return NULL;
 }
 
@@ -458,7 +472,7 @@ static const char *entry_error(Json *pair)
 static int entry_addresses(Json *profile, int resolve, int refresh)
 {
 	Json *pair = find_node(profile,number(profile,"active"));
-	if (!pair || entry_error(pair)) return 0;
+	if (!pair || entry_error(pair) || !supports_network(get(pair,"outbound"),"tcp")) return 0;
 	Json *nodes[] = {get(pair,"outbound"),get(pair,"relay")};
 	Json *entry = json_object_new_object();
 	for (int i=0; i<2 && nodes[i]; ++i) {
@@ -812,6 +826,15 @@ static void redact(Json *out)
 {
 	if (get(out,"password"))
 		json_object_object_add(out,"password",json_object_new_string(MASK));
+	Json *obfs=get(out,"obfs"), *headers=get(get(out,"transport"),"headers");
+	if (get(obfs,"password")) json_object_object_add(obfs,"password",json_object_new_string(MASK));
+	if (headers) {
+		/* An arbitrary vendor-specific header can carry a credential. */
+		json_object_object_foreach(headers,k,v) {
+			(void)v;
+			if (strcasecmp(k,"Host")) json_object_object_add(headers,k,json_object_new_string(MASK));
+		}
+	}
 	if (get(out,"uuid"))
 		json_object_object_add(out,"uuid",json_object_new_string(MASK));
 }
@@ -832,21 +855,36 @@ static int same(Json *a, Json *b)
 static int same_peer(Json *out, Json *old)
 {
 	return same_endpoint(out,old) && !strcmp(str(out,"username"),str(old,"username")) &&
-	       same(get(old,"tls"),get(out,"tls")) && same(get(old,"transport"),get(out,"transport")) &&
+	       same(get(old,"server_ports"),get(out,"server_ports")) &&
+	       same(get(old,"obfs"),get(out,"obfs")) && same(get(old,"tls"),get(out,"tls")) &&
+	       same(get(old,"transport"),get(out,"transport")) &&
 	       same(get(old,"bt10_cert_sha256"),get(out,"bt10_cert_sha256"));
 }
 
-static int reuse_credentials(Json *out, Json *old)
+static int restore_secret(Json *obj, Json *old, const char *key, int *reused)
 {
-	static const char *const secrets[] = {"password","uuid",NULL};
-	const char *const *key;
-	for (key=secrets; *key; ++key) {
-		if (strcmp(str(out,*key),MASK)) continue;
-		/* A masked token is never a credential for a different destination. */
-		if (!*str(old,*key) || !same_peer(out,old)) return 0;
-		json_object_object_add(out,*key,json_object_get(get(old,*key)));
-	}
+	if (strcmp(str(obj,key),MASK)) return 1;
+	if (!get(old,key)) return 0;
+	*reused=1;
+	json_object_object_add(obj,key,json_object_get(get(old,key)));
 	return 1;
+}
+
+static int reuse_credentials(Json *out, Json *old, int *reused)
+{
+	if (!restore_secret(out,old,"password",reused) || !restore_secret(out,old,"uuid",reused) ||
+	    !restore_secret(get(out,"obfs"),get(old,"obfs"),"password",reused)) return 0;
+	Json *headers=get(get(out,"transport"),"headers");
+	if (headers) {
+		Json *previous=get(get(old,"transport"),"headers");
+		json_object_object_foreach(headers,k,v) {
+			(void)v;
+			if (strcasecmp(k,"Host") && !restore_secret(headers,previous,k,reused)) return 0;
+		}
+	}
+	/* Never pass a restored credential to a different endpoint. Compare
+	 * the complete transport after restoring any masked header arrays. */
+	return !*reused || same_peer(out,old);
 }
 
 static Json *status_response(Json *profile, const char *ip, int running)
@@ -901,12 +939,17 @@ static const char *prepare_draft(Json *p, Json *saved)
 	if (!err) err=entry_error(p);
 	if (err) return err;
 	Json *out = get(p,"outbound"), *relay = get(p,"relay");
-	if (relay && !same_peer(relay,get(saved,"relay")) &&
-	    (!strcmp(str(out,"password"),MASK) || !strcmp(str(out,"uuid"),MASK)))
-		return "Re-enter outbound credentials after changing the relay";
-	if (!reuse_credentials(out,get(saved,"outbound")) ||
-	    (relay && !reuse_credentials(relay,get(saved,"relay"))))
+	int reused=0, via_reused=0;
+	if (!reuse_credentials(out,get(saved,"outbound"),&reused) ||
+	    (relay && !reuse_credentials(relay,get(saved,"relay"),&via_reused)))
 		return "Re-enter credentials after changing the node or TLS settings";
+	if (relay && reused && !same_peer(relay,get(saved,"relay")))
+		return "Re-enter outbound credentials after changing the relay";
+	/* A stored legacy pair may still be tested or passed unchanged when
+	 * saving service settings. A draft must never introduce one. */
+	if ((!client_outbound(out) || (relay && !client_outbound(relay))) &&
+	    (!same(out,get(saved,"outbound")) || !same(relay,get(saved,"relay"))))
+		return "Only VLESS and Hysteria 2 are supported for new or edited nodes";
 	return NULL;
 }
 
@@ -982,7 +1025,7 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	}
 	if (strlen(body) > SB_REQUEST_MAX || !(p = parse(body)) ||
 	    !text_ok(get(p,"action"),12) ||
-	    (strlen(body)>ITEM_REQUEST_MAX && strcmp(str(p,"action"),"routing"))) {
+	    (strlen(body)>ITEM_REQUEST_MAX && !word(str(p,"action"),"routing save test check"))) {
 		err = "Invalid JSON request";
 		goto done;
 	}
@@ -1127,7 +1170,10 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		goto done;
 	}
 	if (!enabled) json_object_object_del(catalog,"entry");
-	else if (affected && !entry_addresses(catalog,1,word(action,"start restart"))) {
+	else if (affected && !supports_network(get(find_node(catalog,number(catalog,"active")),"outbound"),"tcp")) {
+		err = "Active outbound must support TCP for AdGuard Home";
+		goto done;
+	} else if (affected && !entry_addresses(catalog,1,word(action,"start restart"))) {
 		err = "Cannot bootstrap proxy endpoint";
 		goto done;
 	}

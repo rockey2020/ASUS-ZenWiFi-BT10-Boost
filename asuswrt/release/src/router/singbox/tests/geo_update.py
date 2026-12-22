@@ -138,7 +138,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert done("current")["version"]=="2026-12"
     assert not profile.exists() and not (root/"fetches").exists()
     request(dict(action="save",mode="both",port=7890,enabled=True,
-                 outbound=dict(type="socks",version="5",server="example.org",server_port=1080)),notify=1)
+                 outbound=dict(type="vless",uuid="e90dfacb-84ff-4369-8c96-a22cb4bda7ed",server="example.org",server_port=1080)),notify=1)
     assert call("geo_version").strip()=="0" and not call("feeds_version").strip()
     request(dict(action="routing",routing=dict(enabled=True,fallback=-1,
                  rules=[dict(country="CN",target=0)])),notify=1)

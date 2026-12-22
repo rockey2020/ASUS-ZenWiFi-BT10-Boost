@@ -11,6 +11,7 @@
 #define SB_DOH_COUNT 4
 #define SB_DOH_RESERVED(p) ((p) >= SB_DOH_PORT && (p) < SB_DOH_PORT + SB_DOH_COUNT)
 #define SB_REQUEST_MAX 32768
+#define SB_NODE_LIMIT 32
 #define SB_BYPASS_MAX 64
 struct sb_bypass {
 	int count;

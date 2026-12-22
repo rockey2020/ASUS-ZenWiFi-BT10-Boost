@@ -255,56 +255,108 @@
 <p id="sb-edit-note"></p>
 <div id="sb-fields">
 <div class="sb-grid">
-<label>出站协议
-<select id="sb-type">
-<option value="socks">SOCKS5</option>
-<option value="http">HTTP</option>
-<option value="shadowsocks">Shadowsocks</option>
-<option value="trojan">Trojan</option>
+<label>出站协议<select id="sb-type">
 <option value="vless">VLESS</option>
-<option value="vmess">VMess</option>
 <option value="hysteria2">Hysteria 2</option>
-</select>
-</label>
+</select></label>
 <label>节点名称<span>可选</span><input id="sb-tag" maxlength="64" placeholder="自定义名称"></label>
 <label>服务器地址<input id="sb-server" maxlength="253" required autocapitalize="off" spellcheck="false" placeholder="域名或 IP 地址"></label>
 <label>服务器端口<input id="sb-server-port" type="number" required min="1" max="65535" placeholder="1 – 65535"></label>
-<label id="sb-user-row">用户名<span>可选</span><input id="sb-user" spellcheck="false" autocapitalize="off"></label>
-<label id="sb-method-row" hidden>加密方式<select id="sb-method">
-<option>aes-128-gcm</option>
-<option>aes-256-gcm</option>
-<option>chacha20-ietf-poly1305</option>
-<option>2022-blake3-aes-128-gcm</option>
-<option>2022-blake3-aes-256-gcm</option>
-<option>2022-blake3-chacha20-poly1305</option>
-</select></label>
-<label id="sb-secret-row"><b id="sb-secret-title">密码</b><span id="sb-secret-hint">可选</span>
+<label id="sb-secret-row"><b id="sb-secret-title">UUID</b><span id="sb-secret-hint"></span>
 <input type="password" id="sb-secret" maxlength="1024" autocomplete="new-password" spellcheck="false"></label>
-<label id="sb-security-row" hidden>加密方式<select id="sb-security">
-<option>auto</option><option>aes-128-gcm</option><option>chacha20-poly1305</option><option>none</option>
+<label id="sb-transport-row">传输方式<select id="sb-transport">
+<option value="tcp">TCP</option><option value="ws">WebSocket</option><option value="http">HTTP / HTTP/2</option>
+<option value="grpc">gRPC</option><option value="httpupgrade">HTTPUpgrade</option><option value="quic">QUIC</option>
 </select></label>
-<label id="sb-aid-row" hidden>Alter ID<input id="sb-aid" type="number" min="0" max="65535" value="0"></label>
-<label id="sb-transport-row" hidden>传输方式<select id="sb-transport">
-<option value="tcp">TCP</option><option value="ws">WebSocket</option>
+<div id="sb-hy-transport" hidden>传输方式<div class="sb-field">QUIC · TLS 1.3</div></div>
+<label id="sb-path-row" hidden>请求路径<input id="sb-path" maxlength="1024" placeholder="/" spellcheck="false"></label>
+<label id="sb-host-row" hidden>Host<input id="sb-host" placeholder="默认使用服务器地址" spellcheck="false"></label>
+<label id="sb-http-method-row" hidden>HTTP 方法<input id="sb-http-method" maxlength="128" placeholder="由内核选择" spellcheck="false"></label>
+<label id="sb-service-name-row" hidden>gRPC 服务名<input id="sb-service-name" maxlength="1024" placeholder="Service Name" spellcheck="false"></label>
+<label id="sb-max-early-data-row" hidden>提前数据上限<span>字节</span><input id="sb-max-early-data" type="number" min="0" max="65535" placeholder="0"></label>
+<label id="sb-early-data-header-name-row" hidden>提前数据请求头<input id="sb-early-data-header-name" maxlength="128" placeholder="Sec-WebSocket-Protocol" spellcheck="false"></label>
+<label id="sb-idle-timeout-row" hidden>空闲超时<input id="sb-idle-timeout" placeholder="例如 30s"></label>
+<label id="sb-ping-timeout-row" hidden>探测超时<input id="sb-ping-timeout" placeholder="例如 15s"></label>
+<label id="sb-permit-without-stream-row" class="sb-check" hidden><input id="sb-permit-without-stream" type="checkbox">无活动流时仍探测（仅完整 gRPC 内核）</label>
+<label id="sb-headers-row" class="sb-wide" hidden>额外请求头<span>每行一条，重复名称可传多个值</span>
+<textarea id="sb-headers" rows="2" placeholder="User-Agent: MyClient" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea></label>
+<label id="sb-server-ports-row" class="sb-wide" hidden>端口跳跃<span>填写后可省略上方单端口</span>
+<input id="sb-server-ports" placeholder="例如 443, 20000-30000" spellcheck="false"></label>
+<label id="sb-hop-interval-row" hidden>跳跃间隔<input id="sb-hop-interval" placeholder="30s"></label>
+<label id="sb-hop-interval-max-row" hidden>最大间隔<span>随机跳跃</span><input id="sb-hop-interval-max" placeholder="留空使用固定间隔"></label>
+<label id="sb-up-mbps-row" hidden>上传带宽<span>Mbps</span><input id="sb-up-mbps" type="number" min="0" max="10000" placeholder="自动，最高 10000"></label>
+<label id="sb-down-mbps-row" hidden>下载带宽<span>Mbps</span><input id="sb-down-mbps" type="number" min="0" max="10000" placeholder="自动，最高 10000"></label>
+<label id="sb-obfs-row" hidden>混淆方式<select id="sb-obfs"><option value="">关闭</option><option value="salamander">Salamander</option><option value="gecko">Gecko</option></select></label>
+<label id="sb-obfs-password-row" hidden>混淆密码<input type="password" id="sb-obfs-password" maxlength="1024" autocomplete="new-password" spellcheck="false"></label>
+<label id="sb-min-packet-size-row" hidden>最小包长<span>字节</span><input id="sb-min-packet-size" type="number" min="1" max="65535" placeholder="512"></label>
+<label id="sb-max-packet-size-row" hidden>最大包长<span>字节</span><input id="sb-max-packet-size" type="number" min="1" max="65535" placeholder="1200"></label>
+</div>
+<div class="sb-grid sb-security">
+<label id="sb-tls-row">连接安全<select id="sb-tls">
+<option value="off">关闭 TLS</option><option value="tls">TLS</option><option value="reality">REALITY</option>
 </select></label>
 <label id="sb-flow-row" hidden>流控<select id="sb-flow">
 <option value="">无</option><option>xtls-rprx-vision</option>
 </select></label>
-<label id="sb-path-row" hidden>WebSocket 路径<input id="sb-path" placeholder="/"></label>
-<label id="sb-host-row" hidden>WebSocket Host<span>可选</span><input id="sb-host" spellcheck="false"></label>
-<label id="sb-tls-row" hidden>连接安全<select id="sb-tls">
-<option value="off">关闭 TLS</option><option value="tls">TLS</option><option value="reality">Reality</option>
-</select></label>
-<label id="sb-sni-row" hidden>服务器名称 (SNI)<input id="sb-sni" placeholder="默认使用服务器地址" spellcheck="false"></label>
-<label id="sb-alpn-row" hidden>ALPN<span>可选</span><input id="sb-alpn" placeholder="h2, http/1.1" spellcheck="false"></label>
-<label id="sb-pin-row" hidden>证书公钥 SHA-256<span>固定公钥</span><input id="sb-pin" readonly spellcheck="false"></label>
-<label id="sb-cert-hash-row" hidden>证书 SHA-256<span>分享时保留</span><input id="sb-cert-hash" readonly spellcheck="false"></label>
+<label id="sb-sni-row" hidden>服务器名称 (SNI)<input id="sb-sni" maxlength="253" placeholder="默认使用服务器地址" spellcheck="false"></label>
 <label id="sb-fp-row" hidden>uTLS 指纹<select id="sb-fp">
 <option value="">默认</option><option>chrome</option><option>firefox</option><option>safari</option><option>edge</option>
+<option>ios</option><option>android</option><option>360</option><option>qq</option><option>random</option><option>randomized</option>
 </select></label>
-<label id="sb-key-row" hidden>Reality 公钥<input id="sb-key" spellcheck="false"></label>
-<label id="sb-sid-row" hidden>Short ID<input id="sb-sid" spellcheck="false"></label>
+<label id="sb-key-row" hidden>REALITY 公钥<input id="sb-key" spellcheck="false" autocapitalize="off"></label>
+<label id="sb-sid-row" hidden>Short ID<input id="sb-sid" maxlength="16" spellcheck="false"></label>
+<label id="sb-alpn-preset-row" hidden>ALPN<select id="sb-alpn-preset">
+<option value="">自动协商</option>
+<option>h2</option><option>http/1.1</option><option>h3</option>
+<option value="h2,http/1.1">h2, http/1.1</option><option value="http/1.1,h2">http/1.1, h2</option>
+<option value="h3,h2">h3, h2</option><option value="h3,h2,http/1.1">h3, h2, http/1.1</option>
+<option value="custom">自定义顺序…</option>
+</select></label>
+<label id="sb-alpn-row" hidden>自定义 ALPN<span>按优先级用逗号分隔</span><input id="sb-alpn" placeholder="例如 h2, http/1.1" spellcheck="false" autocapitalize="off"></label>
+<p id="sb-quic-note" class="sb-wide" hidden>QUIC 使用 TLS 1.3，不启用 uTLS 和 REALITY。</p>
+<p id="sb-alpn-note" class="sb-wide" hidden></p>
 </div>
+<details id="sb-tls-extra" class="sb-policy sb-options" hidden>
+<summary>TLS 高级设置<span>证书与握手</span></summary>
+<div class="sb-grid">
+<label id="sb-pin-row" class="sb-wide">证书公钥 SHA-256<span>SPKI</span><input id="sb-pin" spellcheck="false" placeholder="Base64 编码的公钥摘要" autocapitalize="off"></label>
+<label id="sb-cert-hash-row" class="sb-wide" hidden>证书 SHA-256<span>随分享链接保留</span><input id="sb-cert-hash" readonly spellcheck="false"></label>
+<label id="sb-min-version-row">最低 TLS 版本<select id="sb-min-version"><option value="">默认</option><option>1.0</option><option>1.1</option><option>1.2</option><option>1.3</option></select></label>
+<label id="sb-max-version-row">最高 TLS 版本<select id="sb-max-version"><option value="">默认</option><option>1.0</option><option>1.1</option><option>1.2</option><option>1.3</option></select></label>
+<label id="sb-handshake-timeout-row">握手超时<input id="sb-handshake-timeout" placeholder="例如 10s"></label>
+<label id="sb-disable-sni-row" class="sb-check"><input id="sb-disable-sni" type="checkbox">不发送 SNI</label>
+<label id="sb-cipher-suites-row" class="sb-wide">密码套件<span>TLS 1.2 及以下</span><input id="sb-cipher-suites" spellcheck="false" placeholder="多个名称用逗号分隔"></label>
+<label id="sb-curve-preferences-row" class="sb-wide">椭圆曲线偏好<input id="sb-curve-preferences" spellcheck="false" placeholder="例如 X25519, P256"></label>
+</div>
+</details>
+<details id="sb-advanced" class="sb-policy sb-options">
+<summary>网络与性能<span id="sb-network-label">UDP 封装与多路复用</span></summary>
+<div class="sb-grid">
+<label>允许的流量<select id="sb-network"><option value="">TCP + UDP</option><option value="tcp">仅 TCP</option><option value="udp">仅 UDP</option></select></label>
+<label id="sb-packet-encoding-row">UDP 封装<select id="sb-packet-encoding">
+<option value="auto">默认 (XUDP)</option><option value="xudp">XUDP</option><option value="packetaddr">PacketAddr</option><option value="">关闭</option>
+</select></label>
+<p id="sb-network-note" class="sb-wide" hidden>AdGuard Home 的上游 DoH 需要 TCP。仅 UDP 的节点不能作为启用代理时的当前出口。</p>
+<label id="sb-mux-row">多路复用<select id="sb-mux">
+<option value="">关闭</option><option>h2mux</option><option>smux</option><option>yamux</option>
+</select></label>
+<label id="sb-padding-row" class="sb-check" hidden><input id="sb-padding" type="checkbox">填充数据包</label>
+<label id="sb-max-connections-row" hidden>最大连接数<input id="sb-max-connections" type="number" min="0" max="65535" placeholder="自动"></label>
+<label id="sb-min-streams-row" hidden>每条连接最少流数<input id="sb-min-streams" type="number" min="0" max="65535" placeholder="自动"></label>
+<label id="sb-max-streams-row" hidden>每条连接最多流数<input id="sb-max-streams" type="number" min="0" max="65535" placeholder="与前两项互斥"></label>
+<label id="sb-bbr-profile-row" hidden>BBR 策略<select id="sb-bbr-profile">
+<option value="">默认</option><option value="standard">标准</option><option value="conservative">保守</option><option value="aggressive">激进</option></select></label>
+<label id="sb-initial-packet-size-row" hidden>QUIC 初始包长<span>字节</span><input id="sb-initial-packet-size" type="number" min="1200" max="65535"></label>
+<label id="sb-max-concurrent-streams-row" hidden>最大并发流数<input id="sb-max-concurrent-streams" type="number" min="0" max="65535"></label>
+<label id="sb-quic-idle-timeout-row" hidden>QUIC 空闲超时<input id="sb-quic-idle-timeout" placeholder="例如 30s"></label>
+<label id="sb-keep-alive-period-row" hidden>保活间隔<input id="sb-keep-alive-period" placeholder="例如 10s"></label>
+<label id="sb-stream-receive-window-row" hidden>流接收窗口<input id="sb-stream-receive-window" placeholder="字节或带单位，例如 4 MB"></label>
+<label id="sb-connection-receive-window-row" hidden>连接接收窗口<input id="sb-connection-receive-window" placeholder="字节或带单位，例如 8 MB"></label>
+<label id="sb-disable-path-mtu-discovery-row" class="sb-check" hidden><input type="checkbox" id="sb-disable-path-mtu-discovery">关闭路径 MTU 探测</label>
+<label id="sb-disable-chrome-parrot-row" class="sb-check" hidden><input type="checkbox" id="sb-disable-chrome-parrot">关闭 Chrome QUIC 模拟</label>
+<label id="sb-brutal-debug-row" class="sb-check" hidden><input type="checkbox" id="sb-brutal-debug">记录 Brutal 调试信息</label>
+</div>
+</details>
 <p id="sb-reenter" hidden>连接信息已更改，请重新输入凭据。</p>
 </div>
 </section>
@@ -401,7 +453,7 @@
 <dialog id="sb-dialog" aria-labelledby="sb-import-title">
 <form id="sb-import-form" autocomplete="off">
 <h2 id="sb-import-title">导入单个节点</h2>
-<p>粘贴分享链接或单个出站 JSON。BT10 和 Hiddify 双跳链接会同时填入出口和中转。</p>
+<p>粘贴 VLESS 或 Hysteria 2 分享链接或单个出站 JSON。BT10 和 Hiddify 双跳链接会同时填入出口和中转。</p>
 <div class="sb-scan-tools">
 <input id="sb-image" type="file" accept="image/png,image/jpeg,image/webp" hidden>
 <button type="button" id="sb-upload">
@@ -414,7 +466,7 @@
 <p>图片支持 PNG、JPG、WebP，最大 8 MiB。相机扫码需要 HTTPS。</p>
 <video id="sb-video" muted playsinline hidden></video>
 <p id="sb-scan-status" role="status" hidden></p>
-<textarea id="sb-source" placeholder="在这里粘贴链接或 JSON" rows="4" maxlength="24576" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
+<textarea id="sb-source" placeholder="在这里粘贴链接或 JSON" rows="4" maxlength="131072" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
 <label id="sb-import-cert-row" hidden>配套的公开证书（PEM，最大 2 KiB）。路由器会核对指纹，仅保存公钥校验值和指纹。
 <input type="file" accept=".crt,.pem,.cer" id="sb-import-cert"></label>
 <p id="sb-import-error" role="alert" hidden></p>

@@ -281,118 +281,258 @@
             Object.keys(a).every(k => Object.prototype.hasOwnProperty.call(b, k) && sameValue(a[k], b[k]));
     }
 
+    const editableType = t => t === "vless" || t === "hysteria2";
+    const editablePair = item => editableType(item.outbound.type) && (!item.relay || editableType(item.relay.type));
+
     function sameEndpoint(a, b) {
-        return !!a && !!b && ["type", "server", "server_port", "username", "tls", "transport", "bt10_cert_sha256"]
+        return !!a && !!b && ["type", "server", "server_port", "server_ports", "username", "tls", "transport", "obfs", "bt10_cert_sha256"]
             .every(key => sameValue(a[key], b[key]));
     }
+
+    const listFields = s => s.split(/[,，]/).map(v => v.trim());
+    const joinFields = list => Array.isArray(list) ? list.join(", ") : list || "";
+    const headerValues = o => o.transport && o.transport.headers || {};
+    const hasMaskedSecret = o => o.password === mask || o.uuid === mask ||
+        (o.obfs && o.obfs.password === mask) || Object.values(headerValues(o)).includes(mask);
 
     function editor(prefix, target) {
         const el = name => document.getElementById("sb-" + prefix + name);
         const val = name => el(name).value.trim();
-        let keepSecret = false;
+        const original = () => selectedNode() && selectedNode()[target];
+        const hyOptions = ["up-mbps", "down-mbps", "bbr-profile", "initial-packet-size", "max-concurrent-streams",
+            "keep-alive-period", "stream-receive-window", "connection-receive-window",
+            "disable-path-mtu-discovery", "disable-chrome-parrot", "brutal-debug"];
+        const tlsOptions = ["min-version", "max-version", "disable-sni", "handshake-timeout", "cipher-suites", "curve-preferences"];
+        const muxOptions = ["max-connections", "min-streams", "max-streams", "padding"];
+        const httpOptions = ["max-early-data", "early-data-header-name", "service-name", "idle-timeout", "ping-timeout", "permit-without-stream"];
+        const key = name => name.replace(/-/g, "_");
+        let keepSecret = false, keepObfs = false, loaded = {};
 
         function row(name, visible, required) {
             el(name + "-row").hidden = !visible;
             el(name).disabled = !visible;
-            el(name).required = visible && !!required;
+            el(name).required = !!visible && !!required;
         }
 
         function adjust() {
-            const t = val("type"), sock = optionalAuth(t);
-            const ws = supportsWS(t) && val("transport") === "ws";
-            const hasTLS = tlsOnly(t) || uuidType(t) || t === "http";
-            if (tlsOnly(t)) el("tls").value = "tls";
-            if (t !== "vless" && val("tls") === "reality") el("tls").value = "tls";
-            el("tls").querySelector('[value="reality"]').disabled = t !== "vless";
-            const tls = hasTLS && val("tls") !== "off", reality = tls && val("tls") === "reality";
-            row("user", sock);
-            row("method", t === "shadowsocks");
-            row("security", t === "vmess");
-            row("aid", t === "vmess");
-            row("transport", supportsWS(t));
-            row("path", ws);
-            row("host", ws);
-            row("flow", t === "vless" && !ws && tls);
-            row("tls", hasTLS && !tlsOnly(t));
+            const hy = val("type") === "hysteria2", tr = hy ? "" : val("transport");
+            const quic = hy || tr === "quic", grpc = tr === "grpc", http = tr === "http";
+            const path = ["ws","http","httpupgrade"].includes(tr);
+            const hops = hy && !!val("server-ports"), gecko = hy && val("obfs") === "gecko";
+            row("transport", !hy);
+            el("hy-transport").hidden = !hy;
+            row("path", path);
+            row("host", path);
+            el("host").placeholder = http ? "多个主机用逗号分隔" : "默认使用服务器地址";
+            row("headers", path);
+            row("max-early-data", tr === "ws");
+            row("early-data-header-name", tr === "ws");
+            row("http-method", http);
+            row("service-name", grpc);
+            row("idle-timeout", grpc || http);
+            row("ping-timeout", grpc || http);
+            row("permit-without-stream", grpc);
+            row("server-ports", hy);
+            el("server-port").required = !hops;
+            el("server-port").placeholder = hops ? "默认取首个跳跃端口" : "1 – 65535";
+            row("hop-interval", hops);
+            row("hop-interval-max", hops);
+            row("obfs", hy);
+            row("obfs-password", hy && !!val("obfs"));
+            row("min-packet-size", gecko);
+            row("max-packet-size", gecko);
+            row("quic-idle-timeout", hy);
+            for (const name of hyOptions) row(name, hy);
+
+            if (quic) el("tls").value = "tls";
+            el("quic-note").hidden = tr !== "quic";
+            const tls = val("tls") !== "off", reality = val("tls") === "reality";
+            row("tls", !hy);
+            for (const opt of el("tls").options) opt.disabled = quic && opt.value !== "tls";
             row("sni", tls, reality);
-            row("alpn", tls);
-            row("pin", !!val("pin"));
-            row("cert-hash", !!val("cert-hash"));
-            row("fp", tls && t !== "hysteria2", reality);
+            row("alpn-preset", tls);
+            row("alpn", tls && val("alpn-preset") === "custom", true);
+            const auto = quic ? "h3" : grpc || http ? "h2" : path ? "http/1.1" : "";
+            el("alpn-preset").options[0].textContent = auto ? "自动 · " + auto : "自动协商";
+            el("alpn-note").hidden = !tls || !auto || !val("alpn-preset");
+            el("alpn-note").textContent = "此传输通常使用 " + auto + "。自定义协商顺序需与服务端一致。";
+            el("tls-extra").hidden = !tls;
+            for (const name of tlsOptions) row(name, tls && !(name === "disable-sni" && reality));
+            for (const opt of el("max-version").options) opt.disabled = quic && !!opt.value && opt.value !== "1.3";
+            row("pin", tls && !reality);
+            row("cert-hash", tls && !reality && !!val("cert-hash"));
+            row("fp", tls && !quic, reality);
             row("key", reality, true);
             row("sid", reality);
             if (reality && !val("fp")) el("fp").value = "chrome";
-            el("secret-title").textContent = uuidType(t) ? "UUID" : "密码";
+            row("flow", tr === "tcp" && tls);
+            const vision = !el("flow").disabled && !!val("flow");
+            row("mux", !hy && !vision);
+            for (const name of muxOptions) row(name, !hy && !vision && !!val("mux"));
+            row("packet-encoding", !hy);
+            el("network-label").textContent = hy ? "QUIC 与拥塞控制" : vision ? "UDP 封装" : "UDP 封装与多路复用";
+            el("network-note").hidden = val("network") !== "udp";
+            el("secret-title").textContent = hy ? "密码" : "UUID";
+            el("secret-hint").textContent = hy ? "也支持 用户名:密码" : "";
             const same = mayReuse();
-            el("secret").required = !same && (!sock || !!el("user").value);
+            el("secret").required = !same;
             el("secret").placeholder = same ? "留空沿用已保存的凭据" : "";
-            el("secret-hint").textContent = sock && !same && !el("user").value ? "可选" : "";
+            const reusableObfs = same && keepObfs;
+            el("obfs-password").required = !el("obfs-password").disabled && !reusableObfs;
+            el("obfs-password").placeholder = reusableObfs ? "留空沿用混淆密码" : "";
             el("reenter").hidden = !keepSecret || same || !!el("secret").value;
         }
 
         function fill(o, fromRouter) {
-            const tls = o.tls || {}, ws = o.transport || {}, reality = tls.reality || {};
+            if (!editableType(o.type)) o = {};
+            loaded = o;
+            const tls = o.tls || {}, tr = o.transport || {}, reality = tls.reality || {};
+            const mux = o.multiplex || {}, obfs = o.obfs || {}, headers = headerValues(o);
             const secret = o.password || o.uuid || "";
             keepSecret = fromRouter && secret === mask;
+            keepObfs = fromRouter && obfs.password === mask;
+            const alpn = (tls.alpn || []).join(",");
+            const preset = Array.from(el("alpn-preset").options).find(x => x.value !== "custom" && x.value === alpn);
+            const host = tr.type === "ws" && typeof headers.Host === "string";
+            const lines = [];
+            for (const name of Object.keys(headers)) {
+                if (host && name === "Host") continue;
+                for (const v of [].concat(headers[name])) lines.push(name + ": " + v);
+            }
             const values = {
-                type: o.type || "socks", tag: o.tag, server: o.server, "server-port": o.server_port,
-                user: o.username, secret: keepSecret ? "" : secret, method: o.method || "aes-128-gcm",
-                security: o.security || "auto", aid: o.alter_id || "0", transport: ws.type || "tcp",
-                path: ws.path, host: ws.headers && ws.headers.Host, flow: o.flow,
-                tls: !tls.enabled ? "off" : reality.enabled ? "reality" : "tls",
-                sni: tls.server_name, alpn: (tls.alpn || []).join(", "),
-                fp: tls.utls && tls.utls.enabled && tls.utls.fingerprint,
-                key: reality.public_key, sid: reality.short_id,
-                pin: tls.certificate_public_key_sha256 && tls.certificate_public_key_sha256[0],
-                "cert-hash": o.bt10_cert_sha256
+                type:o.type || "vless", tag:o.tag, server:o.server, "server-port":o.server_port, secret:keepSecret ? "" : secret,
+                transport:tr.type || "tcp", path:tr.path, host:host ? headers.Host : joinFields(tr.host),
+                headers:lines.join("\n"), "http-method":tr.method, flow:o.flow, network:joinFields(o.network),
+                "packet-encoding":o.packet_encoding === undefined ? "auto" : o.packet_encoding,
+                mux:mux.enabled ? mux.protocol || "h2mux" : "",
+                "server-ports":(o.server_ports || []).map(range => range.replace(":", "-")).join(", "),
+                "hop-interval":o.hop_interval, "hop-interval-max":o.hop_interval_max,
+                "quic-idle-timeout":o.idle_timeout, obfs:obfs.type, "obfs-password":keepObfs ? "" : obfs.password,
+                "min-packet-size":obfs.min_packet_size, "max-packet-size":obfs.max_packet_size,
+                tls:!tls.enabled ? "off" : reality.enabled ? "reality" : "tls",
+                sni:tls.server_name, "alpn-preset":preset ? preset.value : "custom", alpn:joinFields(tls.alpn),
+                fp:tls.utls && tls.utls.enabled && tls.utls.fingerprint,
+                key:reality.public_key, sid:reality.short_id,
+                pin:tls.certificate_public_key_sha256 && tls.certificate_public_key_sha256[0],
+                "cert-hash":o.bt10_cert_sha256
             };
-            for (const k of Object.keys(values)) el(k).value = values[k] || "";
+            for (const [fields, source] of [[hyOptions,o], [tlsOptions,tls], [muxOptions,mux], [httpOptions,tr]])
+                for (const name of fields) values[name] = source[key(name)];
+            for (const [name, v] of Object.entries(values)) {
+                if (el(name).type === "checkbox") el(name).checked = !!v;
+                else el(name).value = v == null ? "" : Array.isArray(v) ? joinFields(v) : v;
+            }
+            el("pin").readOnly = !!o.bt10_cert_sha256;
+            el("advanced").open = el("tls-extra").open = false;
         }
 
-        function outbound() {
-            const t = val("type"), o = {type:t, server:val("server"), server_port:Number(val("server-port"))};
-            if (val("tag")) o.tag = val("tag");
-            if (optionalAuth(t) && el("user").value) o.username = el("user").value;
-            if (t === "socks") o.version = "5";
-            if (t === "shadowsocks") o.method = val("method");
-            if (t === "vmess") {
-                o.security = val("security");
-                o.alter_id = Number(val("aid"));
-            }
-            if (!el("flow").disabled && val("flow")) o.flow = val("flow");
-            if (!el("sni").disabled) {
-                const tls = o.tls = {enabled:true};
-                if (val("sni")) tls.server_name = val("sni");
-                if (val("pin")) tls.certificate_public_key_sha256 = [val("pin")];
-                if (val("cert-hash")) o.bt10_cert_sha256 = val("cert-hash");
-                if (val("alpn")) tls.alpn = val("alpn").split(",").map(x => x.trim()).filter(Boolean);
-                if (!el("fp").disabled && val("fp")) tls.utls = {enabled:true, fingerprint:val("fp")};
-                if (val("tls") === "reality") {
-                    tls.reality = {enabled:true, public_key:val("key"), short_id:val("sid")};
+        // Read only currently applicable options. Preserve explicit zero, false and
+        // single-element arrays when a node is edited without changing those fields.
+        function collect(dest, fields, source = {}) {
+            for (const name of fields) {
+                const input = el(name), value = val(name), k = key(name);
+                if (input.disabled) continue;
+                if (input.type === "checkbox") {
+                    if (input.checked || source[k] === false) dest[k] = input.checked;
+                } else if (value) {
+                    if (input.type === "number" || (name.endsWith("-window") && /^\d+$/.test(value))) dest[k] = Number(value);
+                    else if (name === "cipher-suites" || name === "curve-preferences") dest[k] = listFields(value);
+                    else dest[k] = value;
                 }
             }
-            if (!el("path").disabled) {
-                o.transport = {type:"ws", path:val("path") || "/"};
-                if (val("host")) o.transport.headers = {Host:val("host")};
+        }
+
+        function transport(type, strict) {
+            const tr = {type}, old = loaded.transport || {};
+            collect(tr, httpOptions, old);
+            if (!el("http-method").disabled && val("http-method")) tr.method = val("http-method");
+            if (type === "grpc" && (el("service-name").value || old.service_name === ""))
+                tr.service_name = el("service-name").value;
+            if (el("path").disabled) return tr;
+            if (el("path").value || old.path === "") tr.path = el("path").value;
+            const headers = Object.create(null), host = el("host").value;
+            if (host) {
+                if (type === "ws") headers.Host = host;
+                else tr.host = type === "http" ? listFields(host) : host;
+            }
+            for (const line of el("headers").value.split("\n")) {
+                if (!line.trim()) continue;
+                const split = line.indexOf(":"), name = line.slice(0, split).trim();
+                const value = line.slice(split + 1).replace(/^ /, "");
+                if (strict) {
+                    requireValue(split > 0 && name && !/^(?:__proto__|prototype|constructor)$/i.test(name), "每行请求头请填写“名称: 值”。");
+                    requireValue(!host || name.toLowerCase() !== "host", "请勿重复填写 Host 和同名请求头。");
+                }
+                if (headers[name] !== undefined) headers[name] = [].concat(headers[name], value);
+                else headers[name] = Array.isArray(headerValues(loaded)[name]) ? [value] : value;
+            }
+            if (Object.keys(headers).length) tr.headers = headers;
+            return tr;
+        }
+
+        function outbound(strict = false) {
+            const t = val("type"), o = {type:t, server:val("server"), server_port:Number(val("server-port"))};
+            if (el("tag").value) o.tag = el("tag").value;
+            if (val("network")) o.network = val("network");
+            if (t === "vless") {
+                if (!el("flow").disabled && val("flow")) o.flow = val("flow");
+                if (val("packet-encoding") !== "auto") o.packet_encoding = val("packet-encoding");
+                if (!el("mux").disabled && val("mux")) {
+                    o.multiplex = {enabled:true, protocol:val("mux")};
+                    collect(o.multiplex, muxOptions, loaded.multiplex);
+                }
+                if (val("transport") !== "tcp") o.transport = transport(val("transport"), strict);
+            } else {
+                collect(o, hyOptions, loaded);
+                if (val("quic-idle-timeout")) o.idle_timeout = val("quic-idle-timeout");
+                if (val("server-ports")) {
+                    o.server_ports = listFields(val("server-ports")).map(range => {
+                        const pair = range.match(/^(\d+)(?:\s*[:-]\s*(\d+))?$/);
+                        return pair ? pair[1] + ":" + (pair[2] || pair[1]) : range;
+                    });
+                    if (!val("server-port")) o.server_port = Number(o.server_ports[0].split(":")[0]);
+                    collect(o, ["hop-interval","hop-interval-max"]);
+                }
+                if (val("obfs")) {
+                    o.obfs = {type:val("obfs"), password:el("obfs-password").value || (keepObfs ? mask : "")};
+                    collect(o.obfs, ["min-packet-size","max-packet-size"]);
+                }
+            }
+            if (!el("sni").disabled) {
+                const tls = o.tls = {enabled:true};
+                collect(tls, tlsOptions, loaded.tls);
+                if (val("sni")) tls.server_name = val("sni");
+                if (!el("pin").disabled && val("pin")) tls.certificate_public_key_sha256 = [val("pin")];
+                if (!el("cert-hash").disabled && val("cert-hash")) o.bt10_cert_sha256 = val("cert-hash");
+                const preset = val("alpn-preset");
+                if (preset) tls.alpn = listFields(preset === "custom" ? val("alpn") : preset);
+                if (!el("fp").disabled && val("fp")) tls.utls = {enabled:true, fingerprint:val("fp")};
+                if (val("tls") === "reality") {
+                    tls.reality = {enabled:true, public_key:val("key")};
+                    if (val("sid") || (loaded.tls && loaded.tls.reality && loaded.tls.reality.short_id === ""))
+                        tls.reality.short_id = val("sid");
+                }
             }
             return o;
         }
 
         function mayReuse() {
-            return keepSecret && sameEndpoint(outbound(), selectedNode() && selectedNode()[target]);
+            return keepSecret && sameEndpoint(outbound(), original());
         }
 
         function node() {
-            const o = outbound(), secret = el("secret").value;
+            const o = outbound(true), secret = el("secret").value;
             requireValue(!val("pin") || (o.tls && !o.tls.reality), "此节点已固定证书公钥，请保留 TLS 或重新导入节点。");
-            requireValue(o.server, "请填写服务器地址。");
-            requireValue(secret !== mask, "请填写真实凭据。沿用已保存的凭据时请留空。");
-            requireValue(!keepSecret || secret || mayReuse(), "连接信息已更改，请重新输入该节点的凭据。");
-            if (secret || mayReuse()) o[uuidType(o.type) ? "uuid" : "password"] = secret || mask;
-            return o;
+            requireValue(o.server && editableType(o.type), "请填写服务器地址并检查协议。");
+            requireValue(secret !== mask && (!o.obfs || el("obfs-password").value !== mask), "请填写真实凭据。沿用已保存的密码时请留空。");
+            o[o.type === "vless" ? "uuid" : "password"] = secret || mask;
+            requireValue(!hasMaskedSecret(o) || mayReuse(), "连接信息已更改，请重新输入节点凭据、混淆密码及已隐藏的请求头。");
+            return validateNode(o, true);
         }
 
         function changeType(input) {
+            if (input === el("transport") && val("transport") === "quic" && val("max-version"))
+                el("max-version").value = "1.3";
             if (input === el("type")) {
                 fill({type:val("type"), tag:val("tag"), server:val("server"), server_port:val("server-port")}, false);
             }
@@ -434,7 +574,8 @@
         const payload = {action, id:editing, enabled, mode:saved.mode, port:saved.port, outbound:o};
         if (chained()) {
             payload.relay = relay.node();
-            requireValue(sameEndpoint(payload.relay, selectedNode() && selectedNode().relay) || (o.password !== mask && o.uuid !== mask),
+            checkHops(o, payload.relay);
+            requireValue(sameEndpoint(payload.relay, selectedNode() && selectedNode().relay) || !hasMaskedSecret(o),
                 "请重新输入出口凭据，或重新导入完整的出口节点。");
         }
         return payload;
@@ -454,6 +595,7 @@
             opts.method = "POST";
             opts.headers["Content-Type"] = "application/json";
             opts.body = JSON.stringify(body);
+            requireValue(new TextEncoder().encode(opts.body).length <= 32768, "配置超过 32 KiB，请精简节点参数或规则。");
         }
         let result;
         try {
@@ -474,6 +616,8 @@
             "Invalid public certificate":"无法解析公开证书，请选择单个 PEM 证书。",
             "Cannot bootstrap proxy endpoint":"无法通过本机 AdGuard 解析当前节点或中转地址，未更改原设置。请检查域名或填写可用的 IP。",
             "First hop uses a reserved DNS port":"首跳不能使用路由器保留的 DNS 端口 53 或 853，请更换节点或中转端口。",
+            "Active outbound must support TCP for AdGuard Home":"当前出口必须支持 TCP，才能连接 AdGuard Home 上游 DoH。",
+            "Only VLESS and Hysteria 2 are supported for new or edited nodes":"请检查 VLESS 或 Hysteria 2 的协议参数。",
             "Only SOCKS5 is supported":"SOCKS 节点和中转仅支持 SOCKS5，以免上游域名解析循环。",
             "LAN address unavailable":"路由器尚未获取局域网地址，请稍后重试。",
             "Invalid server settings":"请检查名称、地址、端口、握手域名或 WebSocket 路径。",
@@ -506,7 +650,8 @@
             "Connection test timed out":"连接超时，请检查节点和网络状态。",
             "Re-enter outbound credentials after changing the relay":"中转节点已更改，请重新输入出口节点的凭据。",
             "Relay and outbound must differ":"中转节点和出口节点不能相同。",
-            "Hysteria2 requires a UDP-capable relay":"Hysteria 2 需要支持 UDP 的中转，无法使用 HTTP 中转。",
+            "QUIC requires a UDP-capable relay":"Hysteria 2 和 VLESS QUIC 需要支持 UDP 的中转。",
+            "Relay must support TCP":"请使用支持 TCP 的中转节点。",
             "Invalid node, mode, port or unsupported option":"请检查节点、代理模式和端口，或移除不支持的选项。",
             "Re-enter credentials after changing the node or TLS settings":"节点或 TLS 设置已更改，请重新输入凭据。",
             "Service busy or runtime directory unavailable":"服务正忙或运行目录不可用，请稍后重试。",
@@ -625,6 +770,10 @@
                     actions.append(mark);
                     continue;
                 }
+                if (action === "edit" && !editablePair({outbound,relay})) {
+                    button.disabled = true;
+                    button.title = "旧协议仅保留使用和分享。请新建 VLESS 或 Hysteria 2 节点。";
+                }
                 button.onclick = () => nodeAction(action, id, name);
                 actions.append(button);
             }
@@ -662,6 +811,7 @@
         if (action === "share") shareDialog(exit, saved.nodes.find(item => item.id === id));
         else if (action === "test") testConnection(storedPayload(id,"test"), id);
         else {
+            if (id && !editablePair(saved.nodes.find(item => item.id === id))) return;
             editing = id;
             editorOpen = true;
             restore();
@@ -1598,11 +1748,120 @@
         requireValue(obj && typeof obj === "object" && !Array.isArray(obj), "节点格式错误。");
         const allowed = keys.split(" ");
         for (const k of Object.keys(obj)) {
-            requireValue(allowed.includes(k) && obj[k] != null, "包含不支持的选项，请检查配置。");
+            requireValue(k && allowed.includes(k) && obj[k] != null, "包含不支持的选项，请检查配置。");
             if (typeof obj[k] === "string") {
                 requireValue(!/[\x00-\x1f\x7f]/.test(obj[k]), "节点字段中包含控制字符。");
             }
         }
+    }
+
+    // JSON.parse keeps the last duplicate key. Reject ambiguous JSON before
+    // using it in a link, including escaped aliases such as "t\u0079pe".
+    function nodeJSON(text) {
+        const value = JSON.parse(text), stack = [];
+        const token = /"(?:[^"\\]|\\.)*"(\s*:)?|[{}]/g;
+        let match;
+        while ((match = token.exec(text))) {
+            if (match[0] === "{") stack.push(new Set());
+            else if (match[0] === "}") stack.pop();
+            else if (match[1]) {
+                const key = JSON.parse(match[0].slice(0, -match[1].length));
+                const names = stack[stack.length - 1];
+                requireValue(!names.has(key), "节点 JSON 中有重复字段。");
+                names.add(key);
+            }
+        }
+        return value;
+    }
+
+    const tlsExtras = "min_version max_version disable_sni handshake_timeout cipher_suites curve_preferences";
+    const transportExtras = "headers idle_timeout ping_timeout permit_without_stream";
+    const hyExtras = "hop_interval_max bbr_profile disable_chrome_parrot brutal_debug idle_timeout keep_alive_period " +
+        "stream_receive_window connection_receive_window max_concurrent_streams initial_packet_size disable_path_mtu_discovery";
+    const obfsExtras = "min_packet_size max_packet_size";
+
+    // Keep the ordinary link usable by other clients. Encode only the fields
+    // without a portable URI spelling, never duplicate the endpoint or auth.
+    function linkExtras(o) {
+        function select(obj, names) {
+            const result = {};
+            for (const key of names.split(" ")) if (obj && key in obj) result[key] = obj[key];
+            return result;
+        }
+        const extra = select(o, "network " + (o.type === "vless" ? "multiplex" : hyExtras));
+        for (const [key, names] of [["tls", tlsExtras], ["transport", transportExtras], ["obfs", obfsExtras]]) {
+            const data = select(o[key], names);
+            if (key === "transport" && data.headers && o.transport.type === "ws" && typeof data.headers.Host === "string") {
+                data.headers = {...data.headers};
+                delete data.headers.Host;
+                if (!Object.keys(data.headers).length) delete data.headers;
+            }
+            if (Object.keys(data).length) extra[key] = data;
+        }
+        return extra;
+    }
+
+    function applyLinkExtras(o, encoded) {
+        requireValue(/^[a-z0-9_-]+$/i.test(encoded), "BT10 扩展格式有误。");
+        const extra = nodeJSON(base64(encoded));
+        fields(extra, "tls network " + (o.type === "vless" ? "transport multiplex" : "obfs " + hyExtras));
+        for (const [key, names] of [["tls", tlsExtras], ["transport", transportExtras], ["obfs", obfsExtras]]) {
+            if (!(key in extra)) continue;
+            fields(extra[key], names);
+            requireValue(o[key] && Object.keys(extra[key]).length, "扩展参数与链接中的协议或传输方式不符。");
+            if (key === "transport" && extra[key].headers && o[key].headers) {
+                requireValue(typeof extra[key].headers === "object" && !Array.isArray(extra[key].headers) &&
+                    !Object.keys(extra[key].headers).some(k => k.toLowerCase() === "host"), "分享链接中有重复的 Host。");
+                extra[key].headers = {...extra[key].headers, ...o[key].headers};
+            }
+            Object.assign(o[key], extra[key]);
+            delete extra[key];
+        }
+        Object.assign(o, extra);
+    }
+
+    function readTransport(o, q) {
+        const type = q.type || "tcp";
+        const options = {
+            tcp:"", ws:"path host ed eh", http:"path host method", httpupgrade:"path host",
+            grpc:"serviceName mode", quic:"quicSecurity key"
+        };
+        requireValue(Object.prototype.hasOwnProperty.call(options, type), "不支持此传输方式。");
+        for (const key of "path host ed eh method serviceName mode quicSecurity key".split(" ")) {
+            requireValue(!(key in q) || options[type].split(" ").includes(key), "传输参数与传输方式不符。");
+        }
+        if (type === "tcp") return;
+        const tr = o.transport = {type};
+        if ("path" in q) tr.path = q.path;
+        if ("host" in q) {
+            if (type === "ws") tr.headers = {Host:q.host};
+            else tr.host = type === "http" ? q.host.split(",") : q.host;
+        }
+        if ("method" in q) tr.method = q.method;
+        if ("serviceName" in q) tr.service_name = q.serviceName;
+        if ("ed" in q) tr.max_early_data = linkNumber(q.ed);
+        if ("eh" in q) tr.early_data_header_name = q.eh;
+        requireValue(!q.mode || q.mode === "gun", "不支持此 gRPC 模式。");
+        requireValue((!q.quicSecurity || q.quicSecurity === "none") && !q.key, "QUIC 不支持额外加密。");
+    }
+
+    function linkNumber(value) {
+        requireValue(/^\d+$/.test(value) && Number.isSafeInteger(Number(value)), "请检查链接中的数值。");
+        return Number(value);
+    }
+
+    function readHysteria(o, q) {
+        if ("obfs" in q || "obfs-password" in q) o.obfs = {type:q.obfs, password:q["obfs-password"]};
+        if ("mport" in q) {
+            o.server_ports = q.mport.split(",").map(part => {
+                const match = /^(\d{1,5})(?:[:-](\d{1,5}))?$/.exec(part);
+                requireValue(match, "请检查 Hysteria 2 跳跃端口。");
+                return match[1] + ":" + (match[2] || match[1]);
+            });
+        }
+        if ("hop-interval" in q) o.hop_interval = /^\d+$/.test(q["hop-interval"]) ? q["hop-interval"] + "s" : q["hop-interval"];
+        if ("upmbps" in q) o.up_mbps = linkNumber(q.upmbps);
+        if ("downmbps" in q) o.down_mbps = linkNumber(q.downmbps);
     }
 
     function vmessLink(text) {
@@ -1624,7 +1883,7 @@
 
     function linkedNode(o, q, proof, pem) {
         const security = q.security || (tlsOnly(o.type) ? "tls" : "none");
-        requireValue(["tls", "none", "reality"].includes(security), "不支持此连接安全选项。");
+        requireValue(["tls", "none", "reality"].includes(security) && (!tlsOnly(o.type) || security === "tls"), "不支持此连接安全选项。");
         requireValue(security === "reality" || !(q.pbk || q.sid), "Reality 参数与安全设置不符。");
         requireValue(security !== "none" || !(q.sni || q.alpn || q.fp), "请明确指定 TLS 或 Reality。");
         if ("pinSHA256" in q || "pcs" in q || "bt10spki" in q || pem !== undefined) {
@@ -1651,23 +1910,35 @@
             const tls = o.tls = {enabled:true};
             if (q.sni) tls.server_name = q.sni;
             if (q.bt10spki) tls.certificate_public_key_sha256 = [q.bt10spki];
-            if (q.alpn) tls.alpn = q.alpn.split(",");
+            if (q.alpn) {
+                requireValue(!/[^\x20-\x7e]/.test(q.alpn), "ALPN 仅支持可见 ASCII 字符。");
+                tls.alpn = q.alpn.split(",").map(a => a.trim());
+            }
             if (q.fp || security === "reality") tls.utls = {enabled:true, fingerprint:q.fp || "chrome"};
             if (security === "reality") {
-                tls.reality = {enabled:true, public_key:q.pbk, short_id:q.sid || ""};
+                tls.reality = {enabled:true, public_key:q.pbk};
+                if ("sid" in q) tls.reality.short_id = q.sid;
             }
         }
-        requireValue(!q.type || ["tcp", "ws"].includes(q.type), "仅支持 TCP 和 WebSocket 传输。");
-        if (q.type === "ws") {
+        if (o.type === "vless") {
+            readTransport(o, q);
+            if ("packetEncoding" in q) o.packet_encoding = q.packetEncoding;
+            if ("flow" in q) o.flow = q.flow;
+        } else if (o.type === "hysteria2") {
+            readHysteria(o, q);
+        } else if (q.type === "ws") {
             o.transport = {type:"ws", path:q.path || "/"};
             if (q.host) o.transport.headers = {Host:q.host};
         }
-        if (q.flow) o.flow = q.flow;
+        if ("bt10" in q) applyLinkExtras(o, q.bt10);
         return o;
     }
 
     function encode64(text, urlSafe) {
-        const encoded = btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+        const bytes = new TextEncoder().encode(text);
+        let data = "";
+        for (let i = 0; i < bytes.length; i += 16384) data += String.fromCharCode(...bytes.subarray(i, i + 16384));
+        const encoded = btoa(data);
         return urlSafe ? encoded.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : encoded;
     }
 
@@ -1677,15 +1948,15 @@
 
     function exportLink(o) {
         validateNode(o);
-        const tls = o.tls || {}, reality = tls.reality, ws = o.transport;
-        const host = ws && ws.headers && ws.headers.Host;
+        const tls = o.tls || {}, reality = tls.reality, tr = o.transport;
+        const host = tr && tr.type === "ws" && tr.headers && tr.headers.Host;
         const fp = tls.utls && tls.utls.fingerprint;
         const alpn = tls.alpn && tls.alpn.join(",");
         if (o.type === "vmess") {
             const vm = {
                 v:"2", ps:o.tag || "", add:o.server, port:String(o.server_port), id:o.uuid,
-                aid:String(o.alter_id || 0), scy:o.security || "auto", net:ws ? "ws" : "tcp",
-                type:"none", host, path:ws && ws.path, tls:tls.enabled ? "tls" : "",
+                aid:String(o.alter_id || 0), scy:o.security || "auto", net:tr ? tr.type : "tcp",
+                type:"none", host, path:tr && tr.path, tls:tls.enabled ? "tls" : "",
                 sni:tls.server_name, alpn, fp
             };
             return "vmess://" + encode64(JSON.stringify(vm), false);
@@ -1706,16 +1977,38 @@
         if (o.type === "vless") q.set("encryption", "none");
         if (o.type === "vless" || o.type === "trojan") {
             q.set("security", reality ? "reality" : tls.enabled ? "tls" : "none");
-            q.set("type", ws ? "ws" : "tcp");
+            q.set("type", tr ? tr.type : "tcp");
             if (reality) q.set("headerType", "none");
         }
         if (o.type === "hysteria2") {
             q.set("security", "tls");
             q.set("insecure", "0");
         }
-        if (o.flow) q.set("flow", o.flow);
-        if (ws) q.set("path", ws.path || "/");
-        if (host) q.set("host", host);
+        if ("flow" in o) q.set("flow", o.flow);
+        if ("packet_encoding" in o) q.set("packetEncoding", o.packet_encoding);
+        if (tr) {
+            if ("path" in tr) q.set("path", tr.path);
+            if (typeof host === "string") q.set("host", host);
+            if (tr.host) q.set("host", Array.isArray(tr.host) ? tr.host.join(",") : tr.host);
+            if ("service_name" in tr) q.set("serviceName", tr.service_name);
+            if ("method" in tr) q.set("method", tr.method);
+            if ("max_early_data" in tr) q.set("ed", tr.max_early_data);
+            if ("early_data_header_name" in tr) q.set("eh", tr.early_data_header_name);
+        }
+        if (o.type === "hysteria2") {
+            if (o.server_ports) q.set("mport", o.server_ports.map(x => x.replace(":", "-")).join(","));
+            if (o.hop_interval) q.set("hop-interval", o.hop_interval);
+            if ("up_mbps" in o) q.set("upmbps", o.up_mbps);
+            if ("down_mbps" in o) q.set("downmbps", o.down_mbps);
+            if (o.obfs) {
+                q.set("obfs", o.obfs.type);
+                q.set("obfs-password", o.obfs.password);
+            }
+        }
+        if (o.type === "vless" || o.type === "hysteria2") {
+            const extra = linkExtras(o);
+            if (Object.keys(extra).length) q.set("bt10", encode64(JSON.stringify(extra), true));
+        }
         if (tls.server_name) q.set("sni", tls.server_name);
         if (tls.certificate_public_key_sha256) {
             if (o.bt10_cert_sha256) {
@@ -1728,7 +2021,7 @@
         if (fp) q.set("fp", fp);
         if (reality) {
             q.set("pbk", reality.public_key);
-            if (reality.short_id) q.set("sid", reality.short_id);
+            if ("short_id" in reality) q.set("sid", reality.short_id);
         }
         const server = o.server.includes(":") ? "[" + o.server + "]" : o.server;
         return proto + "://" + (user ? user + "@" : "") + server + ":" + o.server_port +
@@ -1738,6 +2031,16 @@
     }
 
     function shareLink(text, proof) {
+        // URLSearchParams would replace malformed UTF-8 with U+FFFD.
+        decodeURIComponent(text);
+        // The official Hysteria URI permits a port list directly after the
+        // hostname. Temporarily substitute the first port for the URL parser.
+        let ranges;
+        text = text.replace(/^(hy(?:steria)?2:\/\/[^/?#@]*@(?:\[[\da-f:.]+\]|[\w.-]+):)(\d{1,5})([-,][\d,-]+)(?=[/?#]|$)/i,
+            (_, prefix, first, rest) => {
+                ranges = first + rest;
+                return prefix + first;
+            });
         // URL strips tabs and line breaks, potentially turning a second credential into a display name.
         requireValue(!/[\x00-\x1f\x7f]| -> |:\/\/.*:\/\//.test(text), "请一次导入一个节点。");
         if (text.startsWith("vmess://")) return vmessLink(text);
@@ -1774,22 +2077,40 @@
             requireValue(q[k] === undefined, "分享链接中有重复参数。");
             q[k] = v;
         }
+        if (ranges) {
+            requireValue(!("mport" in q), "分享链接中有重复的跳跃端口。");
+            q.mport = ranges;
+        }
         // Normalize equivalent names, never let an alias override an explicit value.
         for (const [alias, key] of [["peer","sni"], ["serverName","sni"], ["publicKey","pbk"],
-                ["shortId","sid"], ["fingerprint","fp"], ["pinsha256","pinSHA256"]]) {
+                ["shortId","sid"], ["fingerprint","fp"], ["pinsha256","pinSHA256"],
+                ["packet_encoding","packetEncoding"], ["packet-encoding","packetEncoding"],
+                ["service_name","serviceName"], ["max_early_data","ed"], ["early_data_header_name","eh"],
+                ["ports","mport"], ["server_ports","mport"], ["obfs_password","obfs-password"],
+                ["hop_interval","hop-interval"], ["hopInterval","hop-interval"],
+                ["up_mbps","upmbps"], ["down_mbps","downmbps"], ["allowInsecure","insecure"]]) {
             if (!(alias in q)) continue;
             requireValue(!(key in q), "分享链接中有重复参数。");
             q[key] = q[alias];
             delete q[alias];
         }
         if (q.type === "raw") q.type = "tcp";
-        requireValue(q.type === "ws" || !(q.host || q.path), "Host 和路径需要 WebSocket 传输。");
+        if (q.type === "h2") q.type = "http";
         if (q.pbk && !("security" in q)) q.security = "reality";
         const pem = q.cert;
         delete q.cert;
-        fields(q, "type security encryption flow sni fp pbk sid alpn host path insecure allowInsecure headerType pinSHA256 pcs bt10spki");
+        const common = "security sni alpn insecure pinSHA256 pcs bt10spki bt10";
+        if (type === "vless") {
+            fields(q, common + " type encryption flow fp pbk sid host path headerType method ed eh serviceName mode " +
+                "packetEncoding quicSecurity key");
+        } else if (type === "hysteria2") {
+            fields(q, common + " obfs obfs-password mport hop-interval upmbps downmbps");
+        } else {
+            // For completeLink's internal round trip of saved legacy profiles.
+            fields(q, "type security sni fp alpn host path");
+        }
         requireValue((!q.encryption || q.encryption === "none") && (!q.headerType || q.headerType === "none")
-            && [q.insecure, q.allowInsecure].every(x => !x || x === "0" || x === "false"),
+            && (!("insecure" in q) || q.insecure === "0" || q.insecure === "false"),
             "不支持此加密选项或跳过证书验证。");
         if (type === "shadowsocks") {
             const credentials = url.password ? user + ":" + decodeURIComponent(url.password) :
@@ -1806,10 +2127,14 @@
                 requireValue(!q.security || q.security === "tls", "HTTPS 代理必须启用 TLS。");
                 q.security = "tls";
             }
-        } else if (type === "hysteria2" && url.password) {
-            o.password = user + ":" + password;
+        } else if (type === "hysteria2") {
+            // Preserve the separator even for a userpass with an empty password.
+            const auth = text.slice(text.indexOf("://") + 3).split(/[/?#]/)[0];
+            requireValue(auth.includes("@"), "缺少 Hysteria 2 密码。");
+            o.password = decodeURIComponent(auth.slice(0, auth.lastIndexOf("@")));
         } else {
-            requireValue(!url.password, "凭据中的特殊字符需要 URL 编码。");
+            requireValue(!url.password && !(type === "vless" && /^vless:\/\/[^@]*:/i.test(text.split("@")[0])),
+                "凭据中的特殊字符需要 URL 编码。");
             o[type === "vless" ? "uuid" : "password"] = user;
         }
         return linkedNode(o, q, proof, pem);
@@ -1824,14 +2149,22 @@
     }
 
     function checkHops(outbound, via) {
-        requireValue(outbound.type !== via.type || canonicalHost(outbound.server) !== canonicalHost(via.server) ||
-            outbound.server_port !== via.server_port, "出口和中转不能是同一个节点。");
-        requireValue(outbound.type !== "hysteria2" || via.type !== "http", "Hysteria 2 需要支持 UDP 的中转节点。");
+        if (outbound.type === via.type && canonicalHost(outbound.server) === canonicalHost(via.server)) {
+            const ranges = n => n.server_ports ? n.server_ports.map(r => r.split(":").map(Number)) :
+                [[n.server_port, n.server_port]];
+            const peer = ranges(via);
+            requireValue(!ranges(outbound).some(([lo, hi]) => peer.some(([left, right]) => lo <= right && left <= hi)),
+                "出口和中转不能是同一个节点。请检查端口及跳跃范围是否重叠。");
+        }
+        const quic = outbound.type === "hysteria2" || (outbound.transport && outbound.transport.type === "quic");
+        const network = quic ? "udp" : "tcp";
+        requireValue(!(quic && via.type === "http") && (!via.network || [].concat(via.network).includes(network)),
+            "此出口需要支持 " + network.toUpperCase() + " 的中转节点。");
     }
 
     function importNode(text, proof) {
-        requireValue(text.length > 0 && text.length <= 24576, "请检查节点长度。");
-        if (text.startsWith("{")) return validateNode(JSON.parse(text));
+        requireValue(text.length > 0 && text.length <= (text.startsWith("{") ? 24576 : 131072), "请检查节点长度。");
+        if (text.startsWith("{")) return importedNode(nodeJSON(text));
         requireValue(!/[\x00-\x1f\x7f]/.test(text), "请逐条导入节点，双跳请使用完整双跳链接。");
         if (text.includes(" -> ")) {
             const parts = text.split(" -> ");
@@ -1839,6 +2172,7 @@
             text = "bt10://chain?" + new URLSearchParams({v:"1", outbound:parts[0], relay:parts[1]});
         }
         if (text.startsWith("bt10://")) {
+            decodeURIComponent(text);
             const url = new URL(text);
             const params = url.searchParams;
             requireValue(importer === exit && text.startsWith("bt10://chain?") && !url.hash &&
@@ -1847,7 +2181,7 @@
             // Only two ordinary proxy URIs. No nested profiles, rules, or server-side fetches.
             function hop(name) {
                 try {
-                    return validateNode(shareLink(params.get(name)));
+                    return importedLink(params.get(name));
                 } catch (e) {
                     if (e instanceof NeedCertificate) throw new Error("请分别导入带证书的节点，或使用 BT10 完整双跳链接。");
                     throw e;
@@ -1858,70 +2192,246 @@
             checkHops(outbound, via);
             return {outbound, relay:via};
         }
-        return validateNode(shareLink(text, proof));
+        return importedLink(text, proof);
     }
 
-    function validateNode(o) {
-        const t = o.type, tls = o.tls, ws = o.transport;
+    function importedLink(text, proof) {
+        requireValue(/^(?:vless|hy2|hysteria2):\/\//i.test(text), "仅支持导入 VLESS 或 Hysteria 2 节点。");
+        return importedNode(shareLink(text, proof));
+    }
+
+    function importedNode(o) {
+        requireValue(o && ["vless", "hysteria2"].includes(o.type), "仅支持导入 VLESS 或 Hysteria 2 节点。");
+        // sing-box accepts a scalar for Listable values. Normalize the editor's
+        // representation only on import, never modify an existing saved node.
+        function asList(obj, names) {
+            for (const key of names.split(" ")) if (obj && typeof obj[key] === "string") obj[key] = [obj[key]];
+        }
+        asList(o.tls, "alpn cipher_suites curve_preferences certificate_public_key_sha256");
+        asList(o, "server_ports");
+        // Native Hysteria 2 also accepts ranges without a primary port.
+        if (o.type === "hysteria2" && !("server_port" in o) && Array.isArray(o.server_ports) &&
+            typeof o.server_ports[0] === "string") o.server_port = Number(o.server_ports[0].split(":")[0]);
+        if (o.transport && o.transport.type === "http") asList(o.transport, "host");
+        if (typeof o.bt10_cert_sha256 === "string") o.bt10_cert_sha256 = o.bt10_cert_sha256.toUpperCase();
+        if (o.tls && o.tls.insecure === false) delete o.tls.insecure;
+        if (o.tls && o.tls.enabled === false && Object.keys(o.tls).length === 1) delete o.tls;
+        if (o.multiplex && o.multiplex.enabled === false && Object.keys(o.multiplex).length === 1) delete o.multiplex;
+        if (o.multiplex && o.multiplex.enabled === true && !("protocol" in o.multiplex)) o.multiplex.protocol = "h2mux";
+        validateNode(o);
+        if (Array.isArray(o.network)) {
+            if (o.network.length === 1) o.network = o.network[0];
+            else delete o.network;
+        }
+        return o;
+    }
+
+    function nodeString(value, max, empty = false) {
+        return typeof value === "string" && (empty || value.length > 0) && !/[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(value) &&
+            new TextEncoder().encode(value).length <= max;
+    }
+
+    function validNodeList(list, check) {
+        return Array.isArray(list) && list.length > 0 && list.length <= 32 && list.every(check);
+    }
+
+    function nodeNumbers(o, names, min, max) {
+        for (const k of names.split(" ")) {
+            requireValue(!(k in o) || (Number.isInteger(o[k]) && o[k] >= min && o[k] <= max),
+                "请检查 " + k + "，范围为 " + min + " 至 " + max + "。");
+        }
+    }
+
+    function nodeFlags(o, names) {
+        for (const k of names.split(" ")) requireValue(!(k in o) || typeof o[k] === "boolean", k + " 必须为布尔值。");
+    }
+
+    function durationMS(value) {
+        const parts = typeof value === "string" && /^([1-9][0-9]*)(ms|s|m|h)$/.exec(value);
+        const ms = parts && Number(parts[1]) * ({ms:1, s:1000, m:60000, h:3600000})[parts[2]];
+        requireValue(Number.isSafeInteger(ms) && Number(parts[1]) <= 2147483647 && ms <= 9223372036854, "时长须为正整数和单位 ms、s、m 或 h。");
+        return ms;
+    }
+
+    function nodeHost(value) {
+        if (!nodeString(value, 253)) return false;
+        if (!value.includes(":")) return /^[A-Za-z0-9.-]+$/.test(value);
+        if (!/^[0-9a-f:.]+$/i.test(value)) return false;
+        try { canonicalHost(value); return true; }
+        catch (_) { return false; }
+    }
+
+    function validateTransport(tr, allowMask) {
+        const names = {
+            ws:"path headers max_early_data early_data_header_name", http:"host path method headers idle_timeout ping_timeout",
+            httpupgrade:"host path headers", grpc:"service_name idle_timeout ping_timeout permit_without_stream", quic:""
+        };
+        const token = s => nodeString(s, 128) && /^[!#$%&'*+.^_`|~a-z0-9-]+$/i.test(s);
+        requireValue(typeof tr.type === "string" && Object.prototype.hasOwnProperty.call(names, tr.type), "不支持此传输方式。");
+        fields(tr, "type " + names[tr.type]);
+        for (const key of ["path", "service_name"]) {
+            if (key in tr) requireValue(nodeString(tr[key], 1024, true), "请检查传输路径或服务名。");
+        }
+        for (const key of ["method", "early_data_header_name"]) {
+            if (key in tr) requireValue(token(tr[key]), "请检查 HTTP 方法或早期数据头名称。");
+        }
+        if ("host" in tr) {
+            const hosts = tr.type === "http" ? tr.host : [tr.host];
+            requireValue(validNodeList(hosts, s => nodeString(s, 256) && !/[\s,]/.test(s)), "请检查传输 Host。");
+        }
+        nodeNumbers(tr, "max_early_data", 0, 65535);
+        nodeFlags(tr, "permit_without_stream");
+        for (const key of ["idle_timeout", "ping_timeout"]) if (key in tr) durationMS(tr[key]);
+        if ("headers" in tr) {
+            const headers = tr.headers, seen = new Set();
+            requireValue(typeof headers === "object" && !Array.isArray(headers) && Object.keys(headers).length <= 32,
+                "传输请求头必须为对象，最多 32 组。");
+            for (const [key, value] of Object.entries(headers)) {
+                const name = key.toLowerCase(), list = Array.isArray(value) ? value : [value];
+                requireValue(name !== "host" || tr.type === "ws", "请在专用 Host 栏填写主机名。");
+                requireValue(token(key) && !seen.has(name) && !["__proto__", "constructor", "prototype"].includes(name) &&
+                    validNodeList(list, s => nodeString(s, 2048, true) && (allowMask || s !== mask)),
+                    "请求头名称重复、格式错误或值已隐藏。");
+                seen.add(name);
+            }
+        }
+    }
+
+    function validateTLS(tls, type, quic) {
+        fields(tls, "enabled server_name utls reality alpn certificate_public_key_sha256 " + tlsExtras);
+        requireValue((type === "http" || supportsWS(type) || type === "hysteria2") && tls.enabled === true &&
+            (!("server_name" in tls) || nodeHost(tls.server_name)), "请检查 TLS 和服务器名称。");
+        nodeFlags(tls, "disable_sni");
+        if ("handshake_timeout" in tls) durationMS(tls.handshake_timeout);
+        for (const key of ["min_version", "max_version"]) {
+            requireValue(!(key in tls) || ["1.0","1.1","1.2","1.3"].includes(tls[key]), "请检查 TLS 版本。");
+        }
+        requireValue(!(tls.min_version > tls.max_version), "TLS 最低版本不能超过最高版本。");
+        requireValue(!quic || (!tls.utls && !tls.reality && (!tls.max_version || tls.max_version === "1.3")),
+            "QUIC 需要 TLS 1.3，不支持 uTLS 或 Reality。");
+        for (const key of ["alpn", "curve_preferences", "cipher_suites"]) {
+            if (!(key in tls)) continue;
+            const list = tls[key];
+            requireValue(validNodeList(list, s => typeof s === "string" && /^[\x21-\x2b\x2d-\x7e]{1,255}$/.test(s)) &&
+                new Set(list).size === list.length, "请检查 " + key + "，最多 32 项，不能重复或包含空格和逗号。");
+            if (key === "curve_preferences") {
+                const curves = list.map(s => s.toUpperCase());
+                requireValue(curves.every(s => ["P256","P384","P521","X25519","X25519MLKEM768"].includes(s)) &&
+                    new Set(curves).size === curves.length, "请检查 TLS 曲线。");
+            }
+            if (key === "cipher_suites") requireValue(list.every(s => s.length <= 128), "请检查 TLS 密码套件。");
+        }
+        if ("certificate_public_key_sha256" in tls) {
+            const pins = tls.certificate_public_key_sha256;
+            requireValue((type === "vless" || type === "hysteria2") && !tls.reality &&
+                Array.isArray(pins) && pins.length === 1 && typeof pins[0] === "string" &&
+                /^[A-Za-z0-9+/]{43}=$/.test(pins[0]) && btoa(atob(pins[0])) === pins[0],
+                "请提供单个 Base64 格式的证书公钥 SHA-256。");
+        }
+        if ("utls" in tls) {
+            fields(tls.utls, "enabled fingerprint");
+            requireValue(tls.utls.enabled === true && tls.utls.fingerprint && validOption("fp", tls.utls.fingerprint),
+                "不支持此 uTLS 指纹。");
+        }
+        if ("reality" in tls) {
+            const r = tls.reality;
+            fields(r, "enabled public_key short_id");
+            requireValue(type === "vless" && r.enabled === true && tls.utls && tls.server_name && !tls.disable_sni &&
+                typeof r.public_key === "string" && /^[a-z0-9_-]{43}$/i.test(r.public_key) &&
+                (!("short_id" in r) || (typeof r.short_id === "string" && /^(?:[a-f0-9]{2}){0,8}$/i.test(r.short_id))),
+                "请检查 Reality 的服务器名称、指纹、公钥和 Short ID。");
+        }
+    }
+
+    function validateHysteria(o, allowMask) {
+        if ("server_ports" in o) {
+            const previous = [];
+            requireValue(validNodeList(o.server_ports, range => {
+                const pair = typeof range === "string" && /^(\d{1,5}):(\d{1,5})$/.exec(range);
+                if (!pair) return false;
+                const a = Number(pair[1]), b = Number(pair[2]);
+                if (previous.some(([low, high]) => a <= high && b >= low)) return false;
+                previous.push([a, b]);
+                return a > 0 && a <= b && b <= 65535 &&
+                    ![53, 853, 17891, 17892, 17893, 17894].some(p => p >= a && p <= b);
+            }), "请检查跳跃端口，最多 32 段，不能重叠或包含 DNS 和内部服务端口。");
+        }
+        if ("hop_interval" in o || "hop_interval_max" in o) {
+            const low = "hop_interval" in o ? durationMS(o.hop_interval) : 30000;
+            requireValue(o.server_ports && low >= 1000 && (!("hop_interval_max" in o) || durationMS(o.hop_interval_max) >= low),
+                "请设置跳跃端口并检查跳跃间隔，最小间隔为 1 秒。");
+        }
+        if ("obfs" in o) {
+            const obfs = o.obfs;
+            fields(obfs, "type password" + (obfs.type === "gecko" ? " " + obfsExtras : ""));
+            requireValue(["salamander", "gecko"].includes(obfs.type) && nodeString(obfs.password, 1024) &&
+                (allowMask || obfs.password !== mask), "请检查混淆方式和混淆密码。");
+            nodeNumbers(obfs, obfsExtras, 1, 65535);
+            requireValue((obfs.min_packet_size || 512) <= (obfs.max_packet_size || 1200), "Gecko 包大小范围有误。");
+        }
+        requireValue(!("bbr_profile" in o) || ["standard", "conservative", "aggressive"].includes(o.bbr_profile),
+            "请检查 BBR 配置。");
+        nodeNumbers(o, "up_mbps down_mbps", 0, 10000);
+        nodeNumbers(o, "initial_packet_size", 1200, 65535);
+        nodeNumbers(o, "max_concurrent_streams", 0, 65535);
+        nodeFlags(o, "brutal_debug disable_chrome_parrot disable_path_mtu_discovery");
+        for (const key of ["idle_timeout", "keep_alive_period"]) if (key in o) durationMS(o[key]);
+        for (const key of ["stream_receive_window", "connection_receive_window"]) {
+            const v = o[key];
+            const size = typeof v === "string" && /^([1-9]\d*) ?([KMG]?B)$/.exec(v);
+            const bytes = size ? Number(size[1]) * (1024 ** ["B","KB","MB","GB"].indexOf(size[2])) : v;
+            requireValue(!(key in o) || (Number.isInteger(bytes) && bytes > 0 && bytes <= 2147483647), "请检查 QUIC 接收窗口。");
+        }
+    }
+
+    function validateNode(o, allowMask = false) {
+        const t = o.type, tls = o.tls, tr = o.transport;
         const strings = {
             socks:"username password version", http:"username password", shadowsocks:"method password",
-            hysteria2:"password", trojan:"password", vless:"uuid flow", vmess:"uuid security"
+            hysteria2:"password", trojan:"password", vless:"uuid flow packet_encoding", vmess:"uuid security"
         };
-        requireValue(validOption("type", t), "请提供单个支持的出站节点。");
-        fields(o, "type tag server server_port tls transport bt10_cert_sha256 " + strings[t] + (t === "vmess" ? " alter_id" : ""));
+        requireValue(typeof t === "string" && Object.prototype.hasOwnProperty.call(strings, t), "请提供单个支持的出站节点。");
+        const extras = t === "vless" ? " network multiplex" : t === "vmess" ? " alter_id" :
+            t === "hysteria2" ? " network server_ports hop_interval up_mbps down_mbps obfs " + hyExtras : "";
+        fields(o, "type tag server server_port tls transport bt10_cert_sha256 " + strings[t] + extras);
         if ("bt10_cert_sha256" in o) {
             requireValue(tls && tls.certificate_public_key_sha256 && validFingerprint(o.bt10_cert_sha256),
                 "证书指纹必须与证书公钥校验值一起导入。");
         }
         for (const key of ("tag server " + strings[t]).split(" ")) {
-            requireValue(!(key in o) || typeof o[key] === "string", "节点字段应为字符串。");
+            requireValue(!(key in o) || nodeString(o[key], 1024, true), "节点字段应为长度不超过 1024 字节的文本。");
         }
-        requireValue(o.server && o.server.length <= 253 &&
-            (/^[A-Za-z0-9.-]+$/.test(o.server) || (/^[0-9a-f:.]+$/i.test(o.server) && o.server.includes(":"))) &&
-            Number.isInteger(o.server_port) && o.server_port >= 1 && o.server_port <= 65535,
+        requireValue(nodeHost(o.server) && Number.isInteger(o.server_port) && o.server_port >= 1 && o.server_port <= 65535,
             "请检查服务器地址和端口。");
-        requireValue((optionalAuth(t) || o.uuid || o.password) && o.uuid !== mask && o.password !== mask,
+        requireValue((optionalAuth(t) || o.uuid || o.password) && (allowMask || (o.uuid !== mask && o.password !== mask)),
             "无法导入缺失或已隐藏的凭据。");
         requireValue(!o.version || o.version === "5", "仅支持 SOCKS5。");
-        if (t === "shadowsocks") requireValue(validOption("method", o.method), "不支持此加密方式。");
-        if (o.security) requireValue(validOption("security", o.security), "不支持此加密方式。");
-        if ("alter_id" in o) requireValue(Number.isInteger(o.alter_id), "Alter ID 必须为整数。");
-        if (o.flow) requireValue(validOption("flow", o.flow) && !ws && tls && tls.enabled, "流控配置无效。");
-        if (tlsOnly(t)) requireValue(tls && tls.enabled, "此协议必须启用 TLS。");
-        if (tls) {
-            fields(tls, "enabled server_name utls reality alpn certificate_public_key_sha256");
-            if ("certificate_public_key_sha256" in tls) {
-                const pins = tls.certificate_public_key_sha256;
-                requireValue((t === "vless" || t === "hysteria2") && !tls.reality &&
-                    Array.isArray(pins) && pins.length === 1 && typeof pins[0] === "string" &&
-                    /^[A-Za-z0-9+/]{43}=$/.test(pins[0]) && btoa(atob(pins[0])) === pins[0],
-                    "请提供单个 Base64 格式的证书公钥 SHA-256。");
-            }
-            requireValue((t === "http" || supportsWS(t) || t === "hysteria2") && tls.enabled === true &&
-                (!tls.server_name || typeof tls.server_name === "string"), "请检查 TLS 配置。");
-            if (tls.alpn) requireValue(Array.isArray(tls.alpn) &&
-                tls.alpn.every(a => typeof a === "string" && !/[\s,]/.test(a)), "请检查 ALPN。");
-            if (tls.utls) {
-                fields(tls.utls, "enabled fingerprint");
-                requireValue(t !== "hysteria2" && tls.utls.enabled === true &&
-                    validOption("fp", tls.utls.fingerprint), "不支持此 uTLS 指纹。");
-            }
-            if (tls.reality) {
-                fields(tls.reality, "enabled public_key short_id");
-                requireValue(t === "vless" && tls.reality.enabled === true &&
-                    typeof tls.reality.public_key === "string" && tls.reality.public_key &&
-                    (!tls.reality.short_id || typeof tls.reality.short_id === "string"), "请检查 Reality 配置。");
-            }
+        if (t === "shadowsocks") requireValue(o.method, "缺少加密方式。");
+        if ("alter_id" in o) nodeNumbers(o, "alter_id", 0, 65535);
+        if ("network" in o) {
+            const net = Array.isArray(o.network) ? o.network : [o.network];
+            requireValue(net.length && net.every(v => v === "tcp" || v === "udp") && new Set(net).size === net.length,
+                "网络类型应为 TCP、UDP 或两者。");
         }
-        if (ws) {
-            fields(ws, "type path headers");
-            requireValue(supportsWS(t) && ws.type === "ws" && (!ws.path || typeof ws.path === "string"),
-                "请检查 WebSocket 配置。");
-            if (ws.headers) {
-                fields(ws.headers, "Host");
-                requireValue(typeof ws.headers.Host === "string", "请检查 WebSocket Host。");
-            }
+        if ("packet_encoding" in o) requireValue(["", "xudp", "packetaddr"].includes(o.packet_encoding), "不支持此 UDP 编码。");
+        if ("multiplex" in o) {
+            const mux = o.multiplex;
+            fields(mux, "enabled protocol max_connections min_streams max_streams padding");
+            requireValue(mux.enabled === true && ["h2mux", "smux", "yamux"].includes(mux.protocol) &&
+                !(mux.max_streams && (mux.max_connections || mux.min_streams)), "请检查多路复用协议和并发上限。");
+            nodeNumbers(mux, "max_connections min_streams max_streams", 0, 65535);
+            nodeFlags(mux, "padding");
         }
+        if (o.flow) requireValue(o.flow === "xtls-rprx-vision" && !tr && tls && tls.enabled && !o.multiplex,
+            "Vision 仅支持 TCP 与 TLS 或 Reality，不能启用多路复用。");
+        if ("transport" in o) {
+            requireValue(t === "vless" || (supportsWS(t) && tr.type === "ws"), "此协议不支持该传输方式。");
+            validateTransport(tr, allowMask);
+        }
+        const quic = t === "hysteria2" || (tr && tr.type === "quic");
+        if (tlsOnly(t) || quic) requireValue(tls && tls.enabled, "此协议必须启用 TLS。");
+        if ("tls" in o) validateTLS(tls, t, quic);
+        if (t === "hysteria2") validateHysteria(o, allowMask);
         return o;
     }
 
@@ -2152,7 +2662,7 @@
 
     function shareDialog(editor, stored) {
         const fields = el(editor === exit ? "fields" : "relay-fields");
-        if (!stored) for (const control of fields.querySelectorAll("input, select")) {
+        if (!stored) for (const control of fields.querySelectorAll("input, select, textarea")) {
             if (!control.reportValidity()) return;
         }
         try {
@@ -2178,15 +2688,22 @@
     el("dismiss").onclick = closeShare;
     share.onclose = () => { if (!share.open) clearShare(); };
     async function revealedNode(current, target, original) {
-        const node = {...original};
-        const key = uuidType(node.type) ? "uuid" : "password";
-        if (node[key] === mask) {
-            const response = await request({action:"share", target, id:current.id, revision:current.revision});
-            requireValue(current.id === response.id && sameEndpoint(node, response.node) &&
-                response.node[key] && response.node[key] !== mask,
-                "节点信息已变化，请关闭后重新读取。");
-            node[key] = response.node[key];
+        if (!hasMaskedSecret(original)) return original;
+        const response = await request({action:"share", target, id:current.id, revision:current.revision});
+        const clear = response.node;
+        requireValue(current.id === response.id && clear && !hasMaskedSecret(clear),
+            "节点信息已变化，请关闭后重新读取。");
+        // Compare with the masked form before using any of the returned secrets.
+        const masked = JSON.parse(JSON.stringify(clear));
+        if (masked.obfs) masked.obfs.password = mask;
+        for (const name of Object.keys(headerValues(masked))) {
+            if (name.toLowerCase() !== "host") masked.transport.headers[name] = mask;
         }
+        requireValue(sameEndpoint(original, masked), "节点信息已变化，请关闭后重新读取。");
+        const node = {...original};
+        for (const key of ["uuid", "password"]) if (node[key] === mask) node[key] = clear[key];
+        if (node.obfs) node.obfs = clear.obfs;
+        if (node.transport) node.transport = clear.transport;
         return node;
     }
 
@@ -2238,7 +2755,12 @@
         return uri.href.replace(/\+/g, "%20");
     }
 
+    function usesExtension(node) {
+        return editableType(node.type) && Object.keys(linkExtras(node)).length > 0;
+    }
+
     function supportsStandard(node) {
+        if (usesExtension(node)) return false;
         return !(node.tls && node.tls.certificate_public_key_sha256) || !!node.bt10_cert_sha256;
     }
 
@@ -2290,7 +2812,8 @@
             } else {
                 text = clientLink(node, format, draft.certificate);
                 message = {
-                    full: node.bt10_cert_sha256 ? "兼容 BT10 回导，包含证书指纹和公钥校验值。" :
+                    full: usesExtension(node) ? "含 BT10 扩展参数。请用 BT10 回导，其他客户端可能忽略高级设置。" :
+                        node.bt10_cert_sha256 ? "兼容 BT10 回导，包含证书指纹和公钥校验值。" :
                         "链接与二维码包含同一份完整连接信息。",
                     standard: "使用客户端原生参数。重导回 BT10 请选通用链接。",
                     nekobox: "链接包含公开证书。仅适用于支持 cert 参数的客户端。",
@@ -2299,7 +2822,7 @@
                 }[format];
                 if (draft.relay) message = (hop === "relay" ? "仅含中转。" : "仅含出口。") + message;
             }
-            requireValue(text && text.length <= 24576, "链接过长，请分开分享节点。");
+            requireValue(text && text.length <= 131072, "链接过长，请分开分享节点。");
             el("share-detail").textContent = message;
             link.value = text;
             el("copy").hidden = false;
@@ -2321,7 +2844,8 @@
         let choices;
         if (hop === "pair") {
             choices = [["full", "BT10 · 完整双跳"], ["lines", "批量导入 · 每行一个节点"]];
-            if ([draft.outbound, draft.relay].every(n => !n.tls || (!n.tls.certificate_public_key_sha256 &&
+            if ([draft.outbound, draft.relay].some(usesExtension)) choices.pop();
+            else if ([draft.outbound, draft.relay].every(n => !n.tls || (!n.tls.certificate_public_key_sha256 &&
                 !(n.type === "http" && (n.tls.alpn || n.tls.utls)))))
                 choices.push(["hiddify", "Hiddify · 双跳文本"]);
         } else choices = formatOptions(draft[hop], draft.certificate);
@@ -2368,7 +2892,7 @@
                 const relayDraft = pair && (current.stored ? current.stored.relay : relay.node());
                 if (pair) {
                     requireValue(current.stored || sameEndpoint(relayDraft, selectedNode() && selectedNode().relay) ||
-                        (current.node.password !== mask && current.node.uuid !== mask),
+                        !hasMaskedSecret(current.node),
                         "中转已变化，请重新输入出口凭据后再分享双跳。");
                 }
                 node = await revealedNode(current, current.target, current.node);

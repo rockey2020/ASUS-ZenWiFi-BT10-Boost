@@ -43,23 +43,47 @@ with tempfile.TemporaryDirectory() as tmp:
     password = 'private-secret-123'
     uuid = "e90dfacb-84ff-4369-8c96-a22cb4bda7ed"
     tls = dict(enabled=True,server_name="proxy.example.org")
-    valid = [
+    retired = [
         dict(type="socks",version="5",username="test",password=password),
         dict(type="http",tls=tls),
         dict(type="shadowsocks",method="aes-128-gcm",password=password),
         dict(type="vmess",uuid=uuid,security="auto",alter_id=0),
-        dict(type="vless",uuid=uuid,tls=tls,transport={"type":"ws","path":"/app","headers":{"Host":"proxy.example.org"}}),
         dict(type="trojan",password=password,tls=tls),
+    ]
+    valid = [
+        dict(type="vless",uuid=uuid,tls=tls,transport={"type":"ws","path":"/app","headers":{"Host":"proxy.example.org"}}),
         dict(type="hysteria2",password=password,tls=tls)
     ]
     req = dict(action="check",mode="both",enabled=True,port=7890)
     for node in valid:
         request(dict(req,outbound={**base,**node}))
     assert not profile.exists() and not runtime.exists()
-    print("PASS all 7 outbound types accepted by sing-box check without saving")
+    profile.parent.mkdir(mode=0o700)
+    for retired_node in retired:
+        old_peer = dict(retired_node,server="192.0.2.10",server_port=443)
+        for action in ("save","test","check"):
+            request(dict(req,action=action,outbound=old_peer),False)
+            request(dict(req,action=action,outbound={**base,**valid[0]},relay=old_peer),False)
+        assert not profile.exists()
+        profile.write_text(json.dumps(dict(mode="both",enabled=True,port=7890,outbound=old_peer)))
+        profile.chmod(0o600)
+        saved = profile.read_bytes()
+        status = request()
+        assert not status.get("unreadable") and password not in json.dumps(status) and uuid not in json.dumps(status)
+        assert request(dict(action="share",target="outbound"))["node"]==old_peer
+        request(dict(req,outbound=status["outbound"]))
+        request(dict(req,action="save",outbound=dict(old_peer,server="192.0.2.11")),False)
+        assert profile.read_bytes()==saved
+        sp.run([cli,"render"],check=True)
+        sp.run([EXE,"check","-c",runtime],check=True)
+        request(dict(action="stop"),notify=-1)
+        request(dict(action="delete",id=1))
+        assert request()["nodes"]==[]
+        profile.unlink()
+    print("PASS only VLESS/Hysteria 2 drafts, existing five legacy protocols still readable and runnable")
 
     for mode, bits in [("mixed",1),("transparent",2),("both",3)]:
-        node = {**base,**valid[0]}
+        node = {**base,**valid[-1]}
         req.update(action="save", mode=mode, outbound=node)
         request(req,notify=1)
         assert sp.check_output([cli,"settings"],text=True).strip()==f"1 {bits} 7890"
@@ -117,10 +141,11 @@ with tempfile.TemporaryDirectory() as tmp:
         request(dict(req, outbound=dict(node,server_port=port)),False)
         request(dict(req, relay=dict(node,server="192.0.2.18",server_port=port)),False)
     for version in ("4","4a"):
-        request(dict(req,outbound=dict(node,version=version)),False)
-        request(dict(req,relay=dict(node,server="192.0.2.18",version=version)),False)
+        socks4={**base, **retired[0], "version":version}
+        request(dict(req,outbound=socks4),False)
+        request(dict(req,relay=dict(socks4,server="192.0.2.18")),False)
         incompatible=json.loads(saved)
-        incompatible["nodes"][0]["outbound"]["version"]=version
+        incompatible["nodes"][0]["outbound"]=socks4
         profile.write_text(json.dumps(incompatible))
         assert dns_mode()==1 and sp.run([cli,"render"]).returncode
         profile.write_bytes(saved)
@@ -152,8 +177,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # Explicit export is per-node. Status and error responses must never
     # expose either saved credential, even if the other endpoint is missing.
-    relay = dict(type="socks",version="5",server="relay.example.org",
-                 server_port=1080,username="relay",password="relay-secret-456")
+    relay = dict(type="hysteria2",tls=tls,server="relay.example.org",
+                 server_port=1080,password="relay-secret-456")
     def share(target, ok=True):
         return request({"action":"share","target":target},ok)
     assert share("outbound")["node"] == node
@@ -202,7 +227,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "relay" not in request()
     assert json.loads(runtime.read_bytes())["outbounds"] == [dict(node,tag="proxy",domain_resolver="entry")]
     share("relay",False)
-    print("PASS isolated node export, seven relay and exit protocols, masked reuse, route guards and relay removal")
+    print("PASS isolated node export, two relay and exit protocols, masked reuse, route guards and relay removal")
 
     # First read after upgrading a real R2 file must not rewrite JFFS, and
     # adding a standby must not change the watchdog's runtime generation.

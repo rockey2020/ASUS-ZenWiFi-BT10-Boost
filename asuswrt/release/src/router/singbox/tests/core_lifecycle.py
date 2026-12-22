@@ -263,7 +263,7 @@ def exercise(root):
     print("PASS manual upgrade, low-space single archive replacement, offline restart on upgraded version")
 
     request("save", enabled=True, mode="both", port=7890, expected_notify=1,
-            outbound=dict(type="socks", version="5", server="203.0.113.2", server_port=1080))
+            outbound=dict(type="vless", uuid="e90dfacb-84ff-4369-8c96-a22cb4bda7ed", server="203.0.113.2", server_port=1080))
     profile = disk / "profile.json"
     saved = profile.read_bytes()
     with archive.open("r+b") as f:

@@ -523,3 +523,17 @@
   #sb .sb-actions .sb-line { gap:4px; }
   #sb .sb-modes { gap:2px; }
 }
+
+/* Both the exit and the relay use the same fields. */
+#sb :is(#sb-fields, #sb-relay-fields) .sb-grid > * { min-width:0; }
+#sb .sb-wide { grid-column:1 / -1; }
+#sb .sb-options:first-of-type { margin-top:20px; }
+#sb .sb-options summary + .sb-grid { margin-top:0; }
+#sb .sb-grid label.sb-check { display:flex; gap:10px; align-items:center; cursor:pointer; }
+#sb #sb-form .sb-grid .sb-check input[type=checkbox] { flex:none; width:18px; height:18px; min-height:0; margin:0; padding:0; accent-color:var(--accent); }
+#sb #sb-form .sb-grid textarea { height:auto; resize:vertical; font:14px/1.6 ui-monospace,monospace; }
+#sb #sb-form .sb-grid input[readonly] { color:var(--muted); }
+#sb #sb-form .sb-grid .sb-field { color:var(--muted); }
+@media (max-width: 420px) {
+  #sb .sb-options summary span { max-width:46%; text-align:right; }
+}

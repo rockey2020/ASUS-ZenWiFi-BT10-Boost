@@ -17,14 +17,16 @@ import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
+from uuid import UUID
 
 import doh
 from smoke import ANSWER, LOCAL, PACKAGE, question, udp_ports
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(PACKAGE.parent / 'singbox/tests'))
-from regions_network import PORT, SOURCE, Relay, build, fixture, network, request, running
+from regions_network import PORT, SOURCE, build, fixture, network, request, running
+
+USER = UUID('e90dfacb-84ff-4369-8c96-a22cb4bda7ed')
 
 
 def config(work):
@@ -90,22 +92,42 @@ class StrictDoH(doh.DoH):
         super().do_GET()
 
 
-class Proxy(Relay):
-    """Accept CONNECT locally. No request made by a node can leave this process."""
+class Proxy(socketserver.BaseRequestHandler):
+    """Consume one or two VLESS TCP requests locally, then terminate DoH TLS."""
+    def handshake(self):
+        # VLESS can include the TLS ClientHello in its first write. Read only
+        # the header from the raw socket so wrap_socket gets all TLS bytes.
+        def read(size):
+            buf = bytearray()
+            while len(buf) < size:
+                part = self.request.recv(size - len(buf))
+                assert part
+                buf.extend(part)
+            return bytes(buf)
+
+        assert read(17) == b'\x00' + USER.bytes
+        assert read(2) == b'\x00\x01'  # no add-ons, TCP
+        port = int.from_bytes(read(2), 'big')
+        kind = read(1)[0]
+        if kind == 2:
+            host = read(read(1)[0]).decode('ascii')
+        else:
+            assert kind == 1
+            host = socket.inet_ntoa(read(4))
+        self.request.sendall(b'\x00\x00')
+        return host, port
+
     def handle(self):
-        self.connection.settimeout(8)
+        self.request.settimeout(8)
         peer = self.server
         if peer.down:
             peer.refused += 1
             return
-        # Keep nested CONNECTs together even for concurrent DoH requests.
-        self.server = SimpleNamespace(seen=[])
-        self.handshake()
+        chain = [self.handshake()]
         if peer.relay:
-            self.handshake()
-        chain = self.server.seen
+            chain.append(self.handshake())
         peer.seen.append(chain)
-        with peer.tls.wrap_socket(self.connection, server_side=True) as conn:
+        with peer.tls.wrap_socket(self.request, server_side=True) as conn:
             assert chain[-1] == (conn.sni, 443), chain
             assert conn.sni in doh.HOSTS
             StrictDoH(conn, self.client_address, peer)
@@ -211,13 +233,13 @@ def test(box, agh, original):
             return s
 
         def add(port, **extra):
-            node = dict(type='socks', version='5', server=LOCAL, server_port=port)
+            node = dict(type='vless', uuid=str(USER), server=LOCAL, server_port=port)
             return request(cli, 'save', id=0, enabled=True, mode='mixed', port=PORT,
                            outbound=node, **extra)['id']
 
         first, second = endpoint(False), endpoint(True)
         a = add(first.server_address[1])
-        b = add(1080, relay=dict(type='socks', version='5', server=LOCAL,
+        b = add(1080, relay=dict(type='vless', uuid=str(USER), server=LOCAL,
                                  server_port=second.server_address[1]))
         assert a != b and request(cli)['active'] == a
         request(cli, 'routing', routing=dict(enabled=True, fallback=0, rules=[]))

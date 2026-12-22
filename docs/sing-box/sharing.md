@@ -23,6 +23,8 @@
 
 ## 链接与二维码
 
+客户端只导入 VLESS 和 Hysteria 2。原有其他协议仍可导出。常用参数写入标准链接，额外请求头、多路复用或 QUIC 高级选项等通过 `bt10` 扩展保留。含扩展的链接应使用 BT10 导入，第三方客户端可能忽略这些字段。二维码和链接都含完整凭据，请勿公开。
+
 点 **分享 → 显示链接和二维码**，选择接收端支持的格式。复制的链接、屏幕上的二维码和下载的 PNG 同步变化。窗口 60 秒后自动关闭，已复制或下载的内容仍然有效。分享不含服务端私钥或路由器管理密码。
 
 | BT10 上创建的服务端 | 通用链接和二维码包含的客户端参数 |
@@ -42,7 +44,7 @@
 | BT10、支持通用 URI 的客户端 | 首选 **通用链接 · 完整参数**。BT10 回导时能保留指纹及公钥校验值。 | BT10 页面、配置接口和 sing-box 联通测试 |
 | Mihomo v1.19.35 | 使用通用链接或 **v2rayN / Mihomo** 格式。使用文件代理提供器时，每个节点一行。 | 用内核读取原始 URI，Reality、WS + TLS 和 Hysteria 2 两种格式共六组连接均通过，错误 UUID 或证书指纹被拒绝 |
 | Hysteria 2 官方客户端 v2.14.1 | 对自签入口同时下载 **Hysteria 2 配置** 和 **公开证书**。保留证书文件名，放在同一目录，在该目录运行 `hysteria client -c bt10-hysteria2.json`。本机 SOCKS5 监听 127.0.0.1:1080。 | 已验证下载文件和 `hy2://` 短前缀配合证书连接。单独的 URI 无法让官方客户端信任自签证书 |
-| v2rayN、v2rayNG | VLESS 或 Hysteria 2 可选对应的 v2rayN 格式。SOCKS5 可选 `socks://`，凭据使用 Base64URL。 | 根据[桌面版](https://github.com/2dust/v2rayN/blob/c7d410653685b9a656335ac69690d40bf219d141/v2rayN/ServiceLib/Handler/Fmt/Hysteria2Fmt.cs#L165-L185)和[安卓版](https://github.com/2dust/v2rayNG/blob/master/V2rayNG/app/src/main/java/com/v2ray/ang/fmt/SocksFmt.kt)解析代码适配，未做客户端实机测试 |
+| v2rayN、v2rayNG | VLESS 或 Hysteria 2 可选对应的 v2rayN 格式。历史 SOCKS5 节点可选 `socks://`，凭据使用 Base64URL。 | 根据[桌面版](https://github.com/2dust/v2rayN/blob/c7d410653685b9a656335ac69690d40bf219d141/v2rayN/ServiceLib/Handler/Fmt/Hysteria2Fmt.cs#L165-L185)和[安卓版](https://github.com/2dust/v2rayNG/blob/master/V2rayNG/app/src/main/java/com/v2ray/ang/fmt/SocksFmt.kt)解析代码适配，未做客户端实机测试 |
 | NekoBox for Android | BT10 创建的 VLESS + WS + TLS 可选 **内嵌公开证书**，通过 `cert` 携带 PEM。 | 核对了[解析代码](https://github.com/MatsuriDayo/NekoBoxForAndroid/blob/main/app/src/main/java/io/nekohasekai/sagernet/fmt/v2ray/V2RayFmt.kt#L163-L185)，未做客户端实机测试 |
 | Hiddify | 在支持的双跳节点中选择 **Hiddify · 双跳文本**，整行粘贴 `出口链接 -> 中转链接`。导入后核对两跳均已识别，实际顺序为 BT10 → 中转 → 出口。 | 核对了[解析顺序](https://github.com/hiddify/ray2sing/blob/40ebfb01df1186cca3ed270aeabdea28137e7654/ray2sing/convert.go#L198-L250)并测试 BT10 回导，未做 Hiddify 实机测试。含固定公钥等无法确认可保留的选项时不提供此格式 |
 
