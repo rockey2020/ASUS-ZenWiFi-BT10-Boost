@@ -963,7 +963,8 @@ int do_dns_detect(int wan_unit)
 	alarm(timeout);
 
 #ifdef RTCONFIG_DUALWAN
-	if (backup_det) {
+	/* BT10 probes also use the local resolver, even on a backup WAN. */
+	if (backup_det && !bt10_adguard_enabled()) {
 		// use first dns server of wanX_dns
 		struct in_addr dns_server;
 		struct sockaddr_in dns_server_sock;
