@@ -1,4 +1,4 @@
-/* Main-LAN sing-box service for BT10. Only PID 1 may change the process.
+/* Independent sing-box client and server for BT10. Only PID 1 may change the process.
  * No proxy credentials or user-controlled strings go into iptables or argv. */
 #include "rc.h"
 #include "../singbox/config.h"
@@ -34,6 +34,27 @@ static int sb_read(struct sb_instance *s)
 	return f_read(SB_STATE, s, sizeof(*s)) == sizeof(*s) && s->pid > 1;
 }
 
+static int sb_lan(struct in_addr *address, struct in_addr *netmask)
+{
+	unsigned ip, mask;
+	if (!bt10_adguard_enabled() || !nvram_match("lan_ifname", "br0") ||
+	    inet_pton(AF_INET, nvram_safe_get("lan_ipaddr"), address) != 1 ||
+	    inet_pton(AF_INET, nvram_safe_get("lan_netmask"), netmask) != 1)
+		return 0;
+	ip = ntohl(address->s_addr);
+	mask = ntohl(netmask->s_addr);
+	return mask && !(~mask & (~mask + 1)) && (ip & ~mask) &&
+	       (ip & ~mask) != ~mask && (ip >> 24) && (ip >> 24) != 127 && (ip >> 24) < 224;
+}
+
+static int sb_on_bridge(const struct ifaddrs *it, struct in_addr ip, struct in_addr mask)
+{
+	return it->ifa_addr && it->ifa_netmask && (it->ifa_flags & IFF_UP) &&
+	       it->ifa_addr->sa_family == AF_INET && !strcmp(it->ifa_name, "br0") &&
+	       ((struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr == ip.s_addr &&
+	       ((struct sockaddr_in *)it->ifa_netmask)->sin_addr.s_addr == mask.s_addr;
+}
+
 /* Require the configured address and netmask to belong to the live bridge.
  * Rebuild the IPv6 bypass list if a delegated prefix changes. */
 static int sb_addresses(struct sb_instance *s)
@@ -50,9 +71,7 @@ static int sb_addresses(struct sb_instance *s)
 		int bits = 0, i;
 		if (!it->ifa_addr || !it->ifa_netmask || !(it->ifa_flags & IFF_UP))
 			continue;
-		if (it->ifa_addr->sa_family == AF_INET && !strcmp(it->ifa_name, "br0") &&
-		    ((struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr == s->ip.s_addr &&
-		    ((struct sockaddr_in *)it->ifa_netmask)->sin_addr.s_addr == s->mask.s_addr)
+		if (sb_on_bridge(it, s->ip, s->mask))
 			lan = 1;
 		if (!s->v6 || it->ifa_addr->sa_family != AF_INET6)
 			continue;
@@ -77,18 +96,10 @@ static int sb_wanted(struct sb_instance *s)
 {
 	struct stat st;
 	int enabled;
-	unsigned ip, mask;
 
-	if (!bt10_adguard_enabled() || !nvram_match("lan_ifname", "br0") ||
-	    stat(SB_PROFILE, &st) || !S_ISREG(st.st_mode) ||
+	if (stat(SB_PROFILE, &st) || !S_ISREG(st.st_mode) ||
 	    sb_settings(&enabled, &s->mode, &s->port, &s->revision, &s->geo_version,s->feeds) || !enabled ||
-	    inet_pton(AF_INET, nvram_safe_get("lan_ipaddr"), &s->ip) != 1 ||
-	    inet_pton(AF_INET, nvram_safe_get("lan_netmask"), &s->mask) != 1)
-		return 0;
-	ip = ntohl(s->ip.s_addr);
-	mask = ntohl(s->mask.s_addr);
-	if (!mask || (~mask & (~mask + 1)) || !(ip & ~mask) ||
-	    (ip & ~mask) == ~mask || !(ip >> 24) || (ip >> 24) == 127 || (ip >> 24) >= 224)
+	    !sb_lan(&s->ip, &s->mask))
 		return 0;
 	if (!s->revision) s->revision = st.st_ino; /* Legacy single-node profile. */
 	return sb_addresses(s);
@@ -295,6 +306,8 @@ static int sb_healthy(const struct sb_instance *s)
 	return 1;
 }
 
+static void srv_reapply(void);
+
 void bt10_singbox_reapply(const char *path)
 {
 	struct sb_instance s;
@@ -304,9 +317,11 @@ void bt10_singbox_reapply(const char *path)
 	int routes = !strcmp(path, "routes");
 	int lock;
 
+	if (all || v4 || routes)
+		srv_reapply();
 	if ((!all && !v4 && !v6 && !routes) || (lock = file_lock(SB_LOCK)) < 0)
 		return;
-	if (!sb_read(&s) || !sb_owned(s.pid))
+	if (!sb_read(&s) || !sb_process(s.pid, SB_CONFIG))
 		goto done;
 	if (routes) {
 		if ((s.routes & 1) && !sb_policy(0) && sb_rule(0, "add"))
@@ -374,7 +389,7 @@ static int sb_ready(const struct sb_instance *s)
 	const char *any6 = "00000000000000000000000000000000";
 
 	snprintf(addr, sizeof(addr), "%08X", s->ip.s_addr);
-	if (!sb_owned(s->pid) || ((s->mode & SB_MIXED) &&
+	if (!sb_process(s->pid, SB_CONFIG) || ((s->mode & SB_MIXED) &&
 	    !sb_socket(s->pid, "/proc/net/tcp", addr, s->port, 10)))
 		return 0;
 	if (!(s->mode & SB_TRANSPARENT))
@@ -383,17 +398,19 @@ static int sb_ready(const struct sb_instance *s)
 	       sb_socket(s->pid, "/proc/net/udp6", any6, SB_TRANSPARENT_PORT, 7);
 }
 
-static void sb_terminate(pid_t pid)
+static void sb_terminate(pid_t pid, const char *config)
 {
 	int i;
-	if (!sb_owned(pid))
+	if (!sb_process(pid, config))
 		return;
 	kill(pid, SIGTERM);
-	for (i = 0; i < 20 && sb_owned(pid); ++i)
+	for (i = 0; i < 20 && sb_process(pid, config); ++i)
 		usleep(50000);
-	if (sb_owned(pid))
+	if (sb_process(pid, config))
 		kill(pid, SIGKILL);
 }
+
+#include "bt10_server.h"
 
 static void sb_stop(void)
 {
@@ -401,7 +418,7 @@ static void sb_stop(void)
 	if (sb_read(&s)) {
 		unlink(SB_STATE);
 		sb_clear(&s);
-		sb_terminate(s.pid);
+		sb_terminate(s.pid, SB_CONFIG);
 	}
 	unlink(SB_RETRY);
 	unlink(SB_FAILED);
@@ -430,7 +447,7 @@ void start_bt10_singbox(void)
 		sb_stop();
 		goto done;
 	}
-	if (sb_read(&old) && sb_same(&old, &s) && sb_owned(old.pid) && !f_exists(SB_RETRY))
+	if (sb_read(&old) && sb_same(&old, &s) && sb_process(old.pid, SB_CONFIG) && !f_exists(SB_RETRY))
 		goto done;
 	sb_stop();
 	if (!inet_ntop(AF_INET, &s.ip, ip, sizeof(ip)) || sb_render(ip) ||
@@ -450,7 +467,7 @@ void start_bt10_singbox(void)
 
 error:
 	sb_clear(&s);
-	sb_terminate(s.pid);
+	sb_terminate(s.pid, SB_CONFIG);
 	unlink(SB_STATE ".next");
 	unlink(SB_CONFIG);
 	f_write_string(SB_FAILED, "1", 0, 0600);
@@ -468,12 +485,13 @@ void check_bt10_singbox(void)
 
 	if (f_exists("/tmp/reboot"))
 		return;
+	srv_check();
 	running = sb_read(&live);
 	if (!sb_wanted(&want)) {
 		if (running || f_exists(SB_FAILED))
 			notify_rc("stop_singbox");
 		retry_after = 0;
-	} else if (running && sb_same(&want, &live) && sb_owned(live.pid) && !f_exists(SB_RETRY)) {
+	} else if (running && sb_same(&want, &live) && sb_process(live.pid, SB_CONFIG) && !f_exists(SB_RETRY)) {
 		retry_after = 0;
 		if (want.geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want.feeds[0]!=0);
 		if ((live.mode & SB_TRANSPARENT) && now >= next_probe) {

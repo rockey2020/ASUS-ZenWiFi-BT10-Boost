@@ -2,7 +2,7 @@
 
 本项目基于 [华硕 ZenWiFi BT10 官方 GPL 源码](asuswrt/)，在 BT10 作为主路由时使用 **AdGuard Home 处理 DNS 和广告过滤**。华硕原有的 dnsmasq 继续分配 IP 地址。AP 模式和 AiMesh 子节点不启动这套 DNS 服务。
 
-主路由可在 **VPN → sing-box** 中配置透明代理和手动 HTTP/SOCKS5 代理，也可同时开启。服务默认关闭。首次启用后默认使用全局代理，可另行配置地区分流。
+主路由可在 **VPN → sing-box** 中配置透明代理和手动 HTTP/SOCKS5 代理，也可同时开启。服务默认关闭。首次启用后默认使用全局代理，可另行配置地区分流。也可独立创建 VLESS + Reality、VLESS + WS + TLS 或 Hysteria 2 服务端，从外网连接回家。公网入口默认关闭。
 
 **仅供 BT10 测试。** 在独立构建副本中完成过 NAND SquashFS 镜像打包。未在真机上验证原厂升级校验、分区容量、启动、硬件加速或恢复能力。自编包可能被原厂管理界面拒绝。安装前请备份配置、确认实际可用空间并准备原厂恢复方案，若设备拒绝校验请停止安装。
 
@@ -53,6 +53,29 @@
 - HTTPS 上的 DoH、客户端自行建立的外部加密隧道、分流时未经过 BT10 的请求、同一二层网络中直接访问其他设备的流量不在端口重定向范围内。启用严格私人 DNS 的客户端可能因 853 被阻断而无法解析。
 
 ## sing-box 代理
+
+### 用 sing-box 从外网连接回家
+
+在主路由的 **VPN → sing-box → 服务端** 点 **创建服务端**。可保存 8 个入口，无需先建出口节点。新入口默认停用，监听范围默认为主局域网。建议先在家用另一台设备测试。
+
+**每个入口共用一套凭据。** 通过认证的设备可访问路由器能够到达的家庭网络、NAS、路由器的 LAN 管理地址和公网。服务端不按设备、网段或带宽限制这些访问，管理页和 NAS 自身的登录验证仍然有效。回连通过代理转发 TCP/UDP，不分配家庭 DHCP 地址，也不转发局域网广播。若需分别撤销授权，请为不同设备创建独立入口。
+
+| 协议 | 入站端口 | 需要填写的参数 |
+|---|---|---|
+| VLESS + Reality | TCP | 可通过 443 端口访问、支持 TLS 1.3 的可信公网握手域名，需与分享地址不同。自动生成 UUID、密钥对和短 ID |
+| VLESS + WS + TLS | TCP | 以 `/` 开头的 WebSocket 路径。自动生成 UUID 和独立自签证书 |
+| Hysteria 2 | UDP | 自动生成随机口令和独立自签证书 |
+
+1. 填写名称、分享地址和端口。端口范围为 1024–65535，请避开管理端口、代理入口及其他服务。内网测试填路由器的 LAN IPv4。外网连接选择 **公网 · 主 WAN IPv4**，分享地址填公网 IPv4 或指向该地址的 DDNS 域名。勾选 **保存后启用此入口** 并确认才开放公网。公网入口只绑定主 WAN，掉线后等待恢复。切换到公网后请用手机蜂窝网络验证。
+2. 若上级路由器执行 NAT，需将对应的 TCP 或 UDP 端口按相同端口号转发到 BT10。运营商级 NAT 下可能无法直接入站。程序不申请公网地址，也不自动开启 UPnP。
+3. 在列表中点 **分享**，确认权限后导入链接、二维码或单个 sing-box 出站 JSON。自签证书的公钥校验值随 JSON 导出。第三方客户端对链接中的校验参数支持不一，优先使用支持 `certificate_public_key_sha256` 的客户端及 JSON。请核对指纹并保持证书验证开启。
+4. **分享内容等同于访问凭据。** 泄露时立即停用入口或重置凭据，并重新分发。更换协议或分享地址也会生成新凭据。启停或修改运行中的入口会重启服务端并中断其他回连。客户端节点和分流设置独立保存，不受影响。点 **全部停用** 可关闭所有服务端入口。
+
+回连流量由路由器直接发出，遵循路由器自身的路由和 VPN 策略，不经过 sing-box 客户端的地区分流。目标域名和隧道内 TCP/UDP 53 查询交给本机 AdGuard Home，853 端口与回环服务不转发。客户端本地 DNS、应用自带的 DoH 或其他加密隧道无法由这些规则强制接管。
+
+持久配置 `/jffs/bt10-singbox/servers.json` 和临时运行配置 `/var/run/bt10-singbox/server/config.json` 含明文密钥，文件权限 0600，目录权限 0700。普通列表不返回凭据。自动生成的证书有效期为 2025-01-01 至 2045-01-01 UTC，用于兼容开机尚未校时的设备，使用独立密钥，不复用华硕管理证书。
+
+### 配置客户端
 
 1. 通过可信的 HTTPS 连接登录主路由，进入 **VPN → sing-box**。AP 和 AiMesh 子节点不启用此服务。
 2. 点 **新增节点**，手动填写**出口节点**，或点 **导入节点**，通过分享链接、单个 sing-box 出站 JSON、相机或二维码图片填入表单。支持 SOCKS5、HTTP、Shadowsocks、Trojan、VLESS、VMess 和 Hysteria2。TLS、WebSocket 等选项以表单为准，不接收订阅、整份配置或自定义路由。导入后核对地址和端口，再决定是否使用。
@@ -138,7 +161,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R5 时保留 39437 原厂固件余量约 7.9–9.9 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.6–3.6 MiB。保留 R1 或 R2 时预计短缺 11.9–13.8 MiB，保留 R3 或 R4 时预计短缺 15.4–17.4 MiB，保留两份 R5 时预计短缺 16.0–17.9 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
+含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R6 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留两份 R6 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -185,6 +208,9 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 
 ```bash
 python3 singbox/tests/config.py "$SING_BOX"
+python3 singbox/tests/server.py "$SING_BOX"
+python3 singbox/tests/server_keys.py "$SING_BOX"
+python3 singbox/tests/server_network.py "$SING_BOX"
 python3 singbox/tests/proxy.py "$SING_BOX"
 SB_TEST_TPROXY=1 python3 singbox/tests/regions_network.py "$SING_BOX"
 python3 singbox/tests/rc_network.py "$SING_BOX"

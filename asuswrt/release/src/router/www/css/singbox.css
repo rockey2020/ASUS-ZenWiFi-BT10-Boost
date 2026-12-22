@@ -37,10 +37,10 @@
 #sb .sb-heading { gap: 15px; }
 #sb .sb-heading p { margin-top: 6px; flex-wrap: wrap; gap: 4px 10px; }
 #sb-version { font: 12px ui-monospace, monospace; color: var(--accent); }
-#sb-state { display: flex; gap: 7px; align-items: center; }
-#sb-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-#sb-state[data-state="running"] { color: var(--green); }
-#sb-state[data-state="error"], #sb #sb-reenter, #sb #sb-import-error { color: #ffbdab; }
+#sb header [data-state] { display: flex; gap: 7px; align-items: center; }
+#sb header [data-state]::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+#sb header [data-state="running"] { color: var(--green); }
+#sb header [data-state="error"], #sb #sb-reenter, #sb #sb-import-error { color: #ffbdab; }
 #sb svg { width: 18px; height: 18px; flex: none; }
 #sb .sb-cube { width: 50px; height: 50px; }
 #sb svg:not(.sb-cube) {
@@ -131,11 +131,11 @@
 }
 #sb .sb-modes input:focus-visible + span { outline: 2px solid white; outline-offset: 2px; }
 #sb .sb-actions label { cursor: pointer; }
-#sb-enable { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+#sb-enable, #sb-srv-enable { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 #sb .sb-actions { background: #192c3c; border-radius: 0 0 8px 8px; }
-#sb #sb-failed, #sb #sb-message { background: #1b4650; padding: 12px 26px; color: #adfff0; }
+#sb :is(#sb-failed, #sb-message, #sb-srv-message, #sb-srv-alert) { background: #1b4650; padding: 12px 26px; color: #adfff0; }
 #sb #sb-failed a { color: inherit; text-decoration: underline; }
-#sb #sb-failed, #sb #sb-message[data-alert="error"] { background: #4e3033; color: #ffdbcf; }
+#sb :is(#sb-failed, #sb-message[data-alert="error"], #sb-srv-alert, #sb-srv-message[data-alert="error"]) { background: #4e3033; color: #ffdbcf; }
 #sb #sb-retry { display: inline-flex; margin-left: 12px; }
 #sb dialog {
   position: fixed;
@@ -161,7 +161,7 @@
   #sb { width: 100%; max-width: 760px; margin: auto; border-radius: 0; }
 }
 @media (max-width: 580px) {
-  #sb :is(header, section, .sb-actions, #sb-message, #sb-failed, dialog) { padding: 16px; }
+  #sb :is(header, section, .sb-actions, #sb-message, #sb-failed, #sb-srv-alert, #sb-srv-message, dialog) { padding: 16px; }
   #sb header { align-items: flex-start; flex-direction: column; gap: 14px; }
   #sb header > .sb-line { width: 100%; }
   #sb header button, #sb .sb-actions button { flex: 1; }
@@ -210,7 +210,7 @@
   #sb dialog { padding: 16px; }
 }
 
-#sb #sb-nodes { margin-top: 12px; max-height: 385px; overflow-y: auto; }
+#sb :is(#sb-nodes, #sb-srv-list) { margin-top: 12px; max-height: 385px; overflow-y: auto; }
 #sb :is(#sb-empty, #sb-draft, #sb-global, #sb-regional p, #sb-route-actions) { margin-top: 12px; }
 #sb :is(#sb-draft, #sb-strategy-state) { color: var(--accent); }
 #sb #sb-editor { scroll-margin-top: 10px; }
@@ -265,4 +265,28 @@
   #sb #sb-boost .sb-line .sb-line button { flex: auto; }
   #sb #sb-feeds h3 { flex: 1; }
   #sb #sb-feeds-version { display: block; margin: 4px 0 0; font-size: 12px; }
+}
+
+#sb .sb-tabs { gap: 0; border-bottom: 1px solid var(--line); }
+#sb .sb-tabs button {
+  flex: 1;
+  gap: 9px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  color: var(--muted);
+  padding: 12px;
+}
+#sb .sb-tabs button[aria-pressed=true] { color: var(--accent); background: #203d51; box-shadow: inset 0 -2px var(--accent); }
+#sb #sb-srv :is(#sb-srv-info, #sb-srv-auth, #sb-srv-warning, #sb-srv-error) { margin-top: 12px; }
+#sb #sb-srv-empty { margin-top: 19px; padding: 25px 12px; text-align: center; border: 1px dashed #47657b; border-radius: 6px; }
+#sb :is(#sb-srv-warning, #sb-srv-error, .sb-wan) { color: #ffbdab; }
+#sb #sb-srv-form { scroll-margin-top: 10px; }
+#sb #sb-srv-export textarea { height: auto; font: 13px/1.5 ui-monospace, monospace; resize: vertical; }
+#sb #sb-srv-export .sb-line { margin-top: 8px; }
+#sb #sb-srv-export button { flex: auto; padding: 6px 10px; }
+#sb #sb-srv-list .sb-node-actions button { padding: 5px 8px; }
+@media (max-width: 720px) {
+  #sb #sb-srv-list .sb-node-actions { gap: 5px; }
+  #sb #sb-srv-list .sb-node-actions button { flex: 1 0 auto; padding: 5px 3px; }
 }

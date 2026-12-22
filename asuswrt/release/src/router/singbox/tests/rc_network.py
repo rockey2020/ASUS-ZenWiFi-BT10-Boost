@@ -22,6 +22,7 @@ import time
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent
 LAN = '192.168.50.1'
+WAN = '192.168.52.1'
 PUBLIC = '93.184.216.34'
 PUBLIC6 = '2606:4700:4700::1111'
 LAN6 = '2a01:db8:50::1'
@@ -37,6 +38,19 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1],"start")) start_bt10_singbox();
     else if (!strcmp(argv[1],"stop")) stop_bt10_singbox();
     else if (!strcmp(argv[1],"check")) check_bt10_singbox();
+    else if (!strcmp(argv[1],"server_start")) start_bt10_server();
+    else if (!strcmp(argv[1],"server_stop")) stop_bt10_server();
+    else if (!strcmp(argv[1],"server_pid")) {
+        struct srv_instance s;
+        if (srv_read(&s) && srv_ready(&s)) printf("%d\n",s.live.pid);
+    }
+    else if (!strcmp(argv[1],"api")) {
+        int notify;
+        char *response = sb_request(getenv("BODY"),nvram_safe_get("lan_ipaddr"),0,80,443,&notify);
+        if (!response) return 1;
+        printf("%d\n%s\n",notify,response);
+        free(response);
+    }
     else if (!strcmp(argv[1],"pid")) {
         struct sb_instance s;
         if (sb_read(&s) && sb_ready(&s)) printf("%d\n",s.pid);
@@ -123,13 +137,15 @@ def probe(host, port, mode):
         elif mode == 'transparent':
             sock.sendall(b'forwarded\n')
             assert sock.recv(100) == b'echo:forwarded\n'
+        else:
+            assert mode == 'open'
 
 
 def main(work, original):
     assert os.stat('/proc/self/ns/net').st_ino != int(original)
     root = Path(work)
     profile = root / 'jffs/bt10-singbox/profile.json'
-    profile.parent.mkdir(parents=True)
+    profile.parent.mkdir(parents=True, mode=0o700)
     (root / 'var/run').mkdir(parents=True)
     cmd = root / 'controller'
     def rc(action, **env):
@@ -155,6 +171,12 @@ def main(work, original):
     def routes(family):
         return sp.check_output(['ip',family,'rule','show'], text=True)
     failed = root / 'var/run/bt10-singbox/failed'
+    server_dir = failed.parent / 'server'
+    def server_api(expected=0, **body):
+        event, result = rc('api', **({'BODY': json.dumps(body)} if body else {})).split('\n', 1)
+        result = json.loads(result)
+        assert int(event) == expected and result['ok'], (event, result.get('error'))
+        return result
     def clean():
         assert MARK not in view() and MARK not in view(True) and not rc('pid')
         for family in ('-4','-6'):
@@ -172,6 +194,7 @@ def main(work, original):
         guest = peer(stack, 'br52', 51)
         wan = peer(stack, 'wan0', 52)
         stack.callback(rc, 'stop')
+        stack.callback(rc, 'server_stop')
         rc('start')
         clean()
         save('both')
@@ -270,6 +293,113 @@ def main(work, original):
         clean()
         assert not rc('check') and not failed.exists()
         print('PASS firewall reload, duplicate suppression, crash recovery, mode updates, disable and cleanup')
+
+        # Create servers through the real API with no client profile.
+        profile.unlink()
+        ids = []
+        for revision, (scope, typ) in enumerate([('lan','ws'), ('wan','ws'), ('wan','hysteria2')]):
+            server = dict(name='test-' + str(revision), type=typ, scope=scope,
+                          port=34567 + revision, host=scope + '.example.org', enabled=True)
+            if typ == 'ws':
+                server['path'] = '/connect'
+            reply = server_api(2, action='srv_save', srv_revision=revision, id=0, server=server,
+                               **({'confirm_wan':True} if scope == 'wan' else {}))
+            assert reply['srv_revision'] == revision+1
+            ids.append(reply['id'])
+        def server_down():
+            assert MARK+'SRV' not in view() and not rc('server_pid')
+            assert not (server_dir/'config.json').exists() and not (server_dir/'state').exists()
+        for invalid in ({'REPEATER':'1'}, {'IFACE':'wan0'}, {'LAN':'192.168.50.3'}):
+            rc('server_start', **invalid)
+            server_down()
+        for failure in ({'FAIL_RESTORE':'1'}, {'WAN_ADMIN_PORT':'34568'}, {'SSH_PORT':'34568'}):
+            rc('server_start', **failure)
+            server_down()
+            assert (server_dir/'failed').exists()
+        with socket.socket() as occupied:
+            occupied.bind((WAN,34568))
+            occupied.listen()
+            rc('server_start')
+            server_down()
+        run('iptables','-P','INPUT','DROP')
+        rc('server_start', WAN_OFFLINE='1')
+        status = server_api()['servers']
+        assert status['running'] and not status['wan_ready'] and not status['failed']
+        assert not rc('check', WAN_OFFLINE='1') and rc('server_pid')
+        check(lan, LAN,34567,'open')
+        check(guest, LAN,34567,'blocked')
+        check(wan, LAN,34567,'blocked')
+        assert '34568' not in view() and '34569' not in view()
+        for invalid in ({'WAN_IP':'0.0.0.0'}, {'WAN_IP':'192.168.52.3'}, {'WAN_IF':'br0'}, {'WAN_IF':'wan+'}):
+            assert not rc('check', **invalid)
+        assert rc('check') == 'restart_sbserver'
+        rc('server_start')
+        pid = rc('server_pid')
+        assert pid and not rc('check') and server_api()['servers']['wan_ready']
+        assert all((server_dir/name).stat().st_mode & 0o777 == 0o600 for name in ('state','config.json'))
+        rc('server_start')
+        assert rc('server_pid') == pid
+        run('iptables-restore', input='*filter\n:INPUT DROP [0:0]\nCOMMIT\n', text=True)
+        for path in ('/tmp/filter_rules','firewall','routes'):
+            rc(path)
+        rules = view()
+        assert rules.count('-j BT10_SB_SRV') == 1 and rules.count('-j ACCEPT') == 3, rules
+        for iface, addr, proto, port in [('br0',LAN,'tcp',34567), ('wan0',WAN,'tcp',34568), ('wan0',WAN,'udp',34569)]:
+            accept = next(line for line in rules.splitlines() if f'--dport {port} -j ACCEPT' in line)
+            assert f'-d {addr}/32' in accept and f'-i {iface} ' in accept and f'-p {proto} ' in accept
+        check(lan, LAN,34567,'open')
+        check(wan, WAN,34568,'open')
+        check(lan, WAN,34568,'blocked')
+        check(guest, WAN,34568,'blocked')
+        print('PASS independent LAN and WAN, TCP/UDP scope, port ownership, offline LAN and firewall reload')
+        new_ip = '192.168.52.9'
+        run('ip','address','add',new_ip+'/24','dev','wan0')
+        rc('routes', WAN_IP=new_ip)
+        assert MARK+'SRV' not in view() and rc('check', WAN_IP=new_ip) == 'restart_sbserver'
+        rc('server_start', WAN_IP=new_ip)
+        assert rc('server_pid') and rc('server_pid') != pid
+        check(wan, new_ip,34568,'open')
+        check(wan, WAN,34568,'blocked')
+        assert rc('check', REPEATER='1') == 'stop_sbserver'
+        assert MARK+'SRV' not in view()
+        rc('server_stop')
+        server_down()
+        rc('server_start')
+        os.kill(int(rc('server_pid')), signal.SIGKILL)
+        time.sleep(.2)
+        assert rc('check') == 'restart_sbserver' and MARK+'SRV' not in view()
+        rc('server_start')
+        assert rc('server_pid')
+        run('iptables','-P','INPUT','ACCEPT')
+        save('mixed')
+        rc('start')
+        client = rc('pid')
+        assert client and not rc('check')
+        # A recycled PID identifying the client must never be signalled by the server.
+        os.kill(int(rc('server_pid')), signal.SIGKILL)
+        with (server_dir/'state').open('r+b') as state:
+            state.write(int(client).to_bytes(4,sys.byteorder))
+        rc('server_stop')
+        server_down()
+        assert rc('pid') == client
+        rc('server_start')
+        for revision, ident in enumerate(ids, start=3):
+            last = revision == 5
+            server_api(-2 if last else 2, action='srv_toggle', srv_revision=revision, id=ident, enabled=False)
+            assert rc('check') == ('stop_sbserver' if last else 'restart_sbserver')
+            rc('server_stop' if last else 'server_start')
+            if revision == 3:
+                assert rc('check', WAN_OFFLINE='1') == 'stop_sbserver'
+                rc('server_start', WAN_OFFLINE='1')
+                server_down()
+                assert not rc('check', WAN_OFFLINE='1') and rc('check') == 'restart_sbserver'
+                rc('server_start')
+        server_down()
+        assert rc('pid') == client and not rc('check')
+        check(lan, LAN,7890,'mixed')
+        rc('stop')
+        clean()
+        print('PASS server WAN rebind, AP transition, watchdog, client coexistence, PID reuse and cleanup')
 
 
 if __name__ == '__main__':

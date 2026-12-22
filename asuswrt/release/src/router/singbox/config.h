@@ -20,7 +20,24 @@
 #define SB_BINARY "/usr/sbin/sing-box"
 #endif
 
+#define SB_SERVER_MAX 8
+#define SB_SERVER_DIR SB_RUNTIME "/server"
+#define SB_SERVER_STATE SB_SERVER_DIR "/state"
+#define SB_SERVER_CONFIG SB_SERVER_DIR "/config.json"
+#define SB_SERVER_FAILED SB_SERVER_DIR "/failed"
+#define SB_SERVER_PROFILE SB_DIR "/servers.json"
+struct sb_server_port { int id, port, wan, tcp, udp; };
+struct sb_server_plan {
+	int revision, count;
+	struct sb_server_port entries[SB_SERVER_MAX];
+};
+struct sb_server_live { pid_t pid; int revision; int wan_ready; };
+int sb_server_settings(struct sb_server_plan *plan);
+int sb_server_render(const struct sb_server_plan *plan, const char *lan_ip,
+                     const char *wan_ip, const char *wan_if);
+
 int sb_owned(pid_t pid);
+int sb_process(pid_t pid, const char *config);
 int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version, char *feeds);
 void sb_geo_schedule(int feeds);
 int sb_render(const char *lan_ip);

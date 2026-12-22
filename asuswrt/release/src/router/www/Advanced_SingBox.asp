@@ -50,14 +50,23 @@
 </svg>
 <div>
 <div class="sb-line"><h1>sing-box</h1><span id="sb-version"></span></div>
-<p class="sb-line"><span id="sb-state" role="status">读取中</span><span id="sb-active"></span></p>
+<p class="sb-line" id="sb-client-summary"><span id="sb-state" role="status">读取中</span><span id="sb-active"></span></p>
+<p class="sb-line" id="sb-srv-summary" hidden><span id="sb-srv-state" role="status">读取中</span><span id="sb-srv-active"></span></p>
 </div>
 </div>
-<div class="sb-line">
+<div class="sb-line" id="sb-client-tools">
 <button id="sb-restart" disabled>重启</button>
 <button id="sb-toggle" class="sb-primary" disabled>启用代理</button>
 </div>
+<div class="sb-line" id="sb-srv-tools" hidden><button id="sb-srv-stop" disabled>全部停用</button></div>
 </header>
+<nav class="sb-line sb-tabs" aria-label="sing-box 功能">
+<button id="sb-client-tab" aria-pressed="true" aria-controls="sb-client">
+<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>客户端</button>
+<button id="sb-srv-tab" aria-pressed="false" aria-controls="sb-srv">
+<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h1M7 17.5h1"/></svg>服务端</button>
+</nav>
+<div id="sb-client">
 <div id="sb-failed" role="alert" hidden>
 请检查节点配置和端口占用情况，再尝试重启代理。可在<a href="/Main_LogStatus_Content.asp">系统日志</a>中查看启动记录。
 </div>
@@ -221,6 +230,7 @@
 </select></label>
 <label id="sb-sni-row" hidden>服务器名称 (SNI)<input id="sb-sni" placeholder="默认使用服务器地址" spellcheck="false"></label>
 <label id="sb-alpn-row" hidden>ALPN<span>可选</span><input id="sb-alpn" placeholder="h2, http/1.1" spellcheck="false"></label>
+<label id="sb-pin-row" hidden>证书公钥 SHA-256<span>固定公钥</span><input id="sb-pin" readonly spellcheck="false"></label>
 <label id="sb-fp-row" hidden>uTLS 指纹<select id="sb-fp">
 <option value="">默认</option><option>chrome</option><option>firefox</option><option>safari</option><option>edge</option>
 </select></label>
@@ -270,6 +280,55 @@
 </div>
 </fieldset>
 </form>
+</div>
+<div id="sb-srv" hidden>
+<div id="sb-srv-alert" role="alert" hidden></div>
+<div id="sb-srv-message" role="status" hidden></div>
+<section>
+<div class="sb-line sb-between sb-toolbar">
+<h2>服务端列表<span id="sb-srv-count"></span></h2>
+<button id="sb-srv-new" class="sb-primary" disabled>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>创建服务端
+</button>
+</div>
+<p id="sb-srv-info">通过 BT10 连接回家。持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。服务端独立运行，DNS 由 AdGuard Home 处理。</p>
+<p id="sb-srv-empty" hidden>尚未创建服务端。新入口默认停用，选择主局域网即可先在家中测试。</p>
+<fieldset id="sb-srv-library" disabled><div id="sb-srv-list" role="list" aria-label="已保存的服务端"></div></fieldset>
+</section>
+<form id="sb-srv-form" autocomplete="off" hidden>
+<fieldset id="sb-srv-fields">
+<section>
+<h2 id="sb-srv-title">创建服务端</h2>
+<div class="sb-grid">
+<label>名称<input id="sb-srv-name" maxlength="64" placeholder="例如 家庭宽带" required></label>
+<label>协议<select id="sb-srv-type">
+<option value="reality">VLESS + Reality</option>
+<option value="ws" selected>VLESS + WS + TLS</option>
+<option value="hysteria2">Hysteria 2</option>
+</select></label>
+<label>监听范围<select id="sb-srv-scope">
+<option value="lan">主局域网 · IPv4</option>
+<option value="wan">公网 · 主 WAN IPv4</option>
+</select></label>
+<label>监听端口<span id="sb-srv-network">TCP</span><input id="sb-srv-port" type="number" required min="1024" max="65535" placeholder="1024 – 65535"></label>
+<label>分享地址<input id="sb-srv-host" maxlength="253" required autocapitalize="off" spellcheck="false" placeholder="域名或 IPv4 地址"></label>
+<label id="sb-srv-sni-row" hidden>握手域名 (SNI)<span>TCP 443</span><input id="sb-srv-sni" maxlength="253" placeholder="支持 TLS 1.3 的公网域名" autocapitalize="off" spellcheck="false"></label>
+<label id="sb-srv-path-row">WebSocket 路径<input id="sb-srv-path" maxlength="128" placeholder="/connect" autocapitalize="off" spellcheck="false"></label>
+</div>
+<p id="sb-srv-auth"></p>
+<p id="sb-srv-warning" hidden>启用后将开放主 WAN 的监听端口。分享地址请填写公网 IPv4 或 DDNS 域名。若上级路由器执行 NAT，请将同一端口转发到 BT10。</p>
+<p id="sb-srv-error" role="alert" hidden></p>
+</section>
+<div class="sb-actions">
+<label><input id="sb-srv-enable" type="checkbox">保存后启用此入口</label>
+<div class="sb-line">
+<button id="sb-srv-cancel" type="button">取消</button>
+<button id="sb-srv-save" type="submit" class="sb-primary">保存</button>
+</div>
+</div>
+</fieldset>
+</form>
+</div>
 <dialog id="sb-dialog" aria-labelledby="sb-import-title">
 <form id="sb-import-form" autocomplete="off">
 <h2 id="sb-import-title">导入单个节点</h2>
@@ -297,11 +356,24 @@
 <dialog id="sb-share-dialog" aria-labelledby="sb-share-title">
 <h2 id="sb-share-title">分享节点</h2>
 <p id="sb-share-name"></p>
-<p class="sb-warning">链接和二维码可能包含密码或 UUID，拿到它们的人可以使用该节点。仅向可信的人分享。</p>
+<p id="sb-srv-permission" class="sb-warning" hidden>持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。</p>
+<p class="sb-warning">分享内容可能包含密码或 UUID，拿到它们的人可以使用该节点。仅向可信的人分享。</p>
 <div id="sb-share-content" hidden>
 <canvas id="sb-code" aria-label="节点二维码"></canvas>
 <textarea id="sb-link" readonly rows="3" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="节点分享链接"></textarea>
-<p>60 秒后自动关闭。已复制的链接仍会保留在剪贴板中。</p>
+<div id="sb-srv-export" hidden>
+<div id="sb-srv-cert" hidden>
+<p>自签证书的 SHA-256 指纹如下。部分客户端不支持链接中的指纹，请优先导入固定公钥的 JSON，切勿关闭证书验证。</p>
+<textarea id="sb-srv-fingerprint" readonly rows="2" autocomplete="off" spellcheck="false" aria-label="证书 SHA-256 指纹"></textarea>
+</div>
+<textarea id="sb-srv-json" aria-label="sing-box 客户端出站 JSON" readonly rows="4" autocomplete="off" spellcheck="false" hidden></textarea>
+<div class="sb-line">
+<button id="sb-srv-copy-pin">复制指纹</button>
+<button id="sb-srv-copy-json">复制出站 JSON</button>
+<button id="sb-srv-download-json">下载出站 JSON</button>
+</div>
+</div>
+<p>60 秒后自动关闭。剪贴板和已保存的文件请自行妥善保管。</p>
 </div>
 <p id="sb-share-status" role="status" hidden></p>
 <div class="sb-line">

@@ -10,7 +10,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -83,7 +83,11 @@ def test(browser, root):
                 assert req.headers["content-type"] == "application/json"
                 calls.append(req.post_data_json)
                 body = calls[-1]
-                if body["action"] != "result":
+                if body["action"].startswith("srv_"):
+                    assert "revision" not in body and type(body["srv_revision"]) is int
+                    assert ("id" in body) == (body["action"] != "srv_stop")
+                    assert "outbound" not in body and "relay" not in body
+                elif body["action"] != "result":
                     assert type(body["revision"]) is int
                     if body["action"] in ("check", "test", "save", "share", "select", "delete"):
                         assert type(body["id"]) is int
@@ -104,6 +108,8 @@ def test(browser, root):
                 reads.append(response)
                 response.update(status)
                 assert event == "0"
+                for entry in response["servers"]["items"]:
+                    assert not (entry.keys() - {"id", "name", "type", "enabled", "scope", "host", "port", "path", "sni"})
                 for item in [response, *response["nodes"]]:
                     for hop in ("outbound", "relay"):
                         for key in ("password", "uuid"):
@@ -184,6 +190,205 @@ def test(browser, root):
         expect(sb("link")).to_have_value("")
         assert sb("code").evaluate("c => c.width") == 1
         return text
+
+    def poll():
+        with page.expect_response("**/singbox.cgi"):
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("document.querySelector('#sb-edit').disabled === false")
+
+    def server_action(server_id, action):
+        return sb("srv-list").locator(f'[data-id="{server_id}"] [data-action="{action}"]')
+
+    def server_post(button, action, error=False):
+        with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/singbox.cgi")) as request:
+            (sb(button) if isinstance(button, str) else button).click()
+        result = request.value.json()
+        assert result["ok"] != error, result.get("error")
+        assert calls[-1]["action"] == "srv_" + action
+        if action != "share":
+            expect(sb("srv-save") if error else sb("srv-new")).to_be_enabled()
+            if not error:
+                assert reads[-1]["servers"]["revision"] == result["srv_revision"]
+        return result
+
+    def server_share(server_id, kind):
+        count = len(calls)
+        server_action(server_id, "share").click()
+        expect(sb("srv-permission")).to_contain_text("路由器管理地址")
+        expect(sb("link")).to_have_value("")
+        expect(sb("srv-json")).to_have_value("")
+        assert len(calls) == count
+        answer = server_post("reveal", "share")
+        expect(sb("code")).to_be_visible()
+        text = sb("link").input_value()
+        assert sb("code").evaluate("""async c => {
+            const blob = await new Promise(resolve => c.toBlob(resolve));
+            return SBQR.file(new File([blob], "node.png", {type:"image/png"}));
+        }""") == text
+        node = answer["node"]
+        assert json.loads(sb("srv-json").input_value()) == node
+        assert not (node["tls"].keys() & {"private_key", "key", "insecure", "certificate"})
+        params = parse_qs(urlsplit(text).query)
+        if kind == "reality":
+            assert params["security"] == ["reality"] and params["flow"] == ["xtls-rprx-vision"]
+            assert params["pbk"] == [node["tls"]["reality"]["public_key"]]
+            assert "private_key" not in node["tls"]["reality"]
+            expect(sb("srv-copy-pin")).not_to_be_visible()
+        else:
+            assert params["bt10spki"] == node["tls"]["certificate_public_key_sha256"]
+            assert params["pinSHA256"] == [answer["fingerprint"]]
+            expect(sb("srv-fingerprint")).to_have_value(answer["fingerprint"])
+            click("srv-copy-pin")
+            expect(sb("share-status")).to_contain_text("证书指纹已复制")
+        click("srv-copy-json")
+        expect(sb("share-status")).to_contain_text("出站 JSON 已复制")
+        with page.expect_download() as download:
+            click("srv-download-json")
+        assert json.loads(download.value.path().read_bytes()) == node
+        click("dismiss")
+        for name in ["link", "srv-fingerprint", "srv-json"]:
+            expect(sb(name)).to_have_value("")
+        assert sb("code").evaluate("c => c.width") == 1
+        return text, node
+
+    expect(sb("srv")).not_to_be_visible()
+    sb("tag").fill("客户端草稿")
+    sb("secret").fill("draft-password")
+    click("srv-tab")
+    expect(sb("srv-active")).to_have_text("公网入口已关闭")
+    expect(sb("srv-empty")).to_be_visible()
+    click("srv-new")
+    expect(sb("srv-enable")).not_to_be_checked()
+    expect(sb("srv-scope")).to_have_value("lan")
+    expect(sb("srv-host")).to_have_value("192.168.50.1")
+    sb("srv-name").fill("主局域网")
+    click("client-tab")
+    expect(sb("tag")).to_have_value("客户端草稿")
+    click("srv-tab")
+    expect(sb("srv-name")).to_have_value("主局域网")
+    sb("srv-port").fill("8443")
+    server_post("srv-save", "save", error=True)
+    expect(sb("srv-error")).to_be_visible()
+    sb("srv-port").fill("9443")
+    ws_id = server_post("srv-save", "save")["id"]
+    assert "confirm_wan" not in calls[-1] and not calls[-1]["server"]["enabled"]
+    assert "draft-password" not in json.dumps(calls[-1])
+    server_post(server_action(ws_id, "toggle"), "toggle")
+    assert calls[-1]["enabled"] and "confirm_wan" not in calls[-1]
+    server_action(ws_id, "edit").click()
+    sb("srv-path").fill("/home")
+    server_post("srv-save", "save")
+    assert reads[-1]["servers"]["items"][0]["path"] == "/home"
+    click("client-tab")
+    expect(sb("secret")).to_have_value("draft-password")
+    click("reset")
+    click("srv-tab")
+    print("PASS default-off LAN server, management port rejection, edit, toggle and separate client/server drafts")
+
+    def cancel_wan(button):
+        count = len(calls)
+        prompts = []
+        def cancel(dialog):
+            prompts.append(dialog.message)
+            dialog.dismiss()
+        page.once("dialog", cancel)
+        button.click()
+        assert len(calls) == count and len(prompts) == 1
+        assert "主 WAN" in prompts[0] and "路由器管理地址" in prompts[0]
+
+    click("srv-new")
+    sb("srv-type").select_option("reality")
+    sb("srv-scope").select_option("wan")
+    expect(sb("srv-host")).to_have_value("")
+    sb("srv-name").fill("旅行设备")
+    sb("srv-host").fill("home.example.net")
+    sb("srv-sni").fill("www.example.org")
+    sb("srv-enable").check()
+    cancel_wan(sb("srv-save"))
+    page.once("dialog", lambda d: d.accept())
+    real_id = server_post("srv-save", "save")["id"]
+    assert calls[-1]["confirm_wan"] is True and "path" not in calls[-1]["server"]
+    expect(sb("srv-active")).to_contain_text("待连接")
+    click("srv-new")
+    sb("srv-name").fill("随身手机")
+    sb("srv-type").select_option("hysteria2")
+    expect(sb("srv-network")).to_have_text("UDP")
+    sb("srv-scope").select_option("wan")
+    sb("srv-host").fill("home.example.net")
+    hy_id = server_post("srv-save", "save")["id"]
+    assert "confirm_wan" not in calls[-1] and "sni" not in calls[-1]["server"]
+    cancel_wan(server_action(hy_id, "toggle"))
+    page.once("dialog", lambda d: d.accept())
+    server_post(server_action(hy_id, "toggle"), "toggle")
+    assert calls[-1]["confirm_wan"] is True
+    page.set_viewport_size({"width": 320, "height": 640})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    # The native CLI only stores settings. Model PID 1 applying them with WAN down and back up.
+    live = status["servers"] = dict(reads[-1]["servers"], running=True, applied=True, wan_ready=False)
+    poll()
+    expect(sb("srv-state")).to_have_text("部分运行")
+    expect(sb("srv-list").locator(f'[data-id="{ws_id}"]')).to_contain_text("运行中")
+    expect(sb("srv-list").locator(f'[data-id="{real_id}"]')).to_contain_text("等待 WAN")
+    live.update(wan_ready=True)
+    poll()
+    expect(sb("srv-state")).to_have_text("运行中")
+    expect(sb("srv-active")).to_have_text("公网入口已开放")
+    del status["servers"]
+    page.once("dialog", lambda d: d.accept())
+    server_post("srv-stop", "stop")
+    assert not any(i["enabled"] for i in reads[-1]["servers"]["items"])
+    print("PASS WAN creation and toggle confirmations, Reality TCP, Hysteria 2 UDP, stop all and 320px layout")
+
+    for server_id, kind in [(ws_id, "ws"), (real_id, "reality"), (hy_id, "hysteria2")]:
+        text, node = server_share(server_id, kind)
+        page.set_viewport_size({"width": 1100, "height": 960})
+        click("client-tab")
+        if kind != "reality":
+            load(re.sub(r"&bt10spki=[^&#]*", "", text), False)
+        for source in (text, json.dumps(node)):
+            load(source)
+            assert post("check")["outbound"] == node
+        click("reset")
+        click("srv-tab")
+    page.once("dialog", lambda d: d.accept())
+    server_post(server_action(hy_id, "reset"), "reset")
+    renewed = server_share(hy_id, "hysteria2")[1]
+    assert renewed["password"] != node["password"] and renewed["tls"] != node["tls"]
+    # A concurrent admin rotating credentials must invalidate both the open draft and share confirmation.
+    def remote(action, **params):
+        body = dict(action="srv_" + action, srv_revision=reads[-1]["servers"]["revision"], **params)
+        result = json.loads(sp.check_output([cli, json.dumps(body)]).split(b"\n", 1)[1])
+        assert result["ok"], result["error"]
+        poll()
+        return result["id"]
+
+    server_action(ws_id, "edit").click()
+    sb("srv-path").fill("/stale")
+    remote("reset", id=ws_id)
+    server_post("srv-save", "save", error=True)
+    expect(sb("srv-error")).to_contain_text("其他页面")
+    expect(sb("srv-path")).to_have_value("/stale")
+    click("srv-cancel")
+    server_action(ws_id, "share").click()
+    remote("reset", id=ws_id)
+    server_post("reveal", "share", error=True)
+    expect(sb("share-status")).to_contain_text("其他页面")
+    expect(sb("srv-json")).to_have_value("")
+    click("dismiss")
+    more = [remote("save", id=0, server=dict(type="ws", scope="lan", enabled=False, port=port,
+                   name="入口" + str(port), host="192.168.50.1", path="/test")) for port in range(12000, 12005)]
+    expect(sb("srv-count")).to_have_text("8 / 8")
+    expect(sb("srv-new")).to_be_disabled()
+    for server_id in more:
+        remote("delete", id=server_id)
+    for server_id in [ws_id, real_id, hy_id]:
+        page.once("dialog", lambda d: d.accept())
+        server_post(server_action(server_id, "delete"), "delete")
+    expect(sb("srv-empty")).to_be_visible()
+    click("client-tab")
+    assert not errors, errors
+    print("PASS three confirmed shares, QR decode, pinned URI and outbound JSON round-trips, key rotation and deletion")
+    print("PASS stale server edit/share rejection and eight-server limit")
 
     for bad in ('{"dns":{}}', '{"type":"http","server":"example.net","server_port":443,"dns":{}}',
                 "trojan://pass@a.example:443?allowInsecure=1", "ss://invalid",
@@ -325,11 +530,6 @@ def test(browser, root):
 
     def action(node_id, verb):
         return row(node_id).locator(f'[data-action="{verb}"]')
-
-    def poll():
-        with page.expect_response("**/singbox.cgi"):
-            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
-        page.wait_for_function("document.querySelector('#sb-edit').disabled === false")
 
     expect(sb("nodes").locator(".sb-node")).to_have_count(1)
     expect(row(first)).to_have_attribute("aria-current", "true")

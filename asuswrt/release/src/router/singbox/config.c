@@ -87,7 +87,7 @@ static int valid_tls(Json *tls)
 {
 	Json *utls = get(tls, "utls"), *reality = get(tls, "reality"), *alpn = get(tls, "alpn");
 	size_t i;
-	if (!fields(tls, "enabled server_name utls reality alpn") ||
+	if (!fields(tls, "enabled server_name utls reality alpn certificate_public_key_sha256") ||
 	    !json_object_is_type(get(tls,"enabled"), json_type_boolean)) return 0;
 	if (get(tls,"server_name") && (!text_ok(get(tls,"server_name"),253) ||
 	    !host(str(tls,"server_name")))) return 0;
@@ -98,6 +98,16 @@ static int valid_tls(Json *tls)
 	    !json_object_is_type(get(reality,"enabled"), json_type_boolean) ||
 	    !text_ok(get(reality,"public_key"),128) ||
 	    (get(reality,"short_id") && !text_ok(get(reality,"short_id"),16)))) return 0;
+	Json *pins = get(tls,"certificate_public_key_sha256");
+	if (pins) {
+		if (reality || !json_object_get_boolean(get(tls,"enabled")) ||
+		    !json_object_is_type(pins,json_type_array) || json_object_array_length(pins)!=1) return 0;
+		Json *pin=json_object_array_get_idx(pins,0);
+		if (!text_ok(pin,44)) return 0;
+		const char *value=json_object_get_string(pin);
+		if (strlen(value)!=44 || value[43]!='=' || !strchr("AEIMQUYcgkosw048",value[42]) ||
+		    strspn(value,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")!=43) return 0;
+	}
 	if (alpn) {
 		if (!json_object_is_type(alpn,json_type_array) || json_object_array_length(alpn)>8) return 0;
 		for (i=0; i < (size_t)json_object_array_length(alpn); ++i)
@@ -282,6 +292,24 @@ int sb_owned(pid_t pid)
 	       a.st_ino == b.st_ino && a.st_dev == b.st_dev;
 }
 
+/* The client, server and connection-test process all run the same binary.
+ * Only signal the instance created with this service's configuration. */
+int sb_process(pid_t pid, const char *config)
+{
+	static const char prefix[] = SB_BINARY "\0run\0-c";
+	char path[48], cmd[sizeof(prefix) + sizeof(SB_SERVER_CONFIG) + 1];
+	size_t len = sizeof(prefix) + strlen(config) + 1;
+
+	snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+	if (len >= sizeof(cmd) || !sb_owned(pid)) return 0;
+	int fd=open(path,O_RDONLY|O_CLOEXEC);
+	if (fd<0) return 0;
+	ssize_t n=read(fd,cmd,sizeof(cmd));
+	close(fd);
+	return n == (ssize_t)len &&
+	       !memcmp(cmd, prefix, sizeof(prefix)) && !memcmp(cmd + sizeof(prefix), config, strlen(config) + 1);
+}
+
 int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version, char *feeds)
 {
 	Json *o = read_profile();
@@ -458,10 +486,9 @@ int sb_render(const char *lan_ip)
 
 /* No shell or client-supplied file names. Keep checker diagnostics private:
  * some upstream error messages quote parts of the user's outbound. */
-static int check(Json *profile, const char *ip)
+static int check_config(Json *config)
 {
 	char tmp[] = SB_RUNTIME "/check.XXXXXX";
-	Json *config = runtime(profile,ip);
 	int status = 0, ok = 0, i;
 	pid_t pid;
 	if (!config) return 0;
@@ -504,6 +531,13 @@ static int check(Json *profile, const char *ip)
 	unlink(tmp);
 	return ok;
 }
+
+static int check(Json *profile, const char *ip)
+{
+	return check_config(runtime(profile,ip));
+}
+
+#include "server.h"
 
 static void redact(Json *out)
 {
@@ -563,6 +597,7 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	copy_key(response,profile,"active");
 	copy_key(response,profile,"routing");
 	copy_key(response,profile,"revision");
+	json_object_object_add(response,"servers",srv_status());
 	json_object_object_add(response,"regions",region_list());
 	json_object_object_add(response,"geo",geo_info(0));
 	json_object_object_add(response,"feeds",geo_info(1));
@@ -675,6 +710,10 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		err = "Service busy or runtime directory unavailable";
 		goto done;
 	}
+	if (!strncmp(action,"srv_",4)) {
+		result=srv_request(p,lan_ip,http_port,https_port,notify,&err);
+		goto done;
+	}
 	catalog = read_profile();
 	if (!catalog) {
 		if (!strcmp(action,"stop") && fields(p,"action revision")) {
@@ -738,6 +777,8 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 			int port = number(p,"port");
 			if ((mode_of(p)&SB_MIXED) && (port == http_port || port == https_port))
 				err = "Port is used by router management";
+			else if ((mode_of(p)&SB_MIXED) && srv_port_reserved(port))
+				err = "Server port already in use";
 			else if (!check(p,lan_ip)) err = "sing-box check failed. Verify node and TLS settings";
 			goto done;
 		}
@@ -759,6 +800,10 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	int enabled = json_object_get_boolean(get(catalog,"enabled"));
 	if (enabled && (mode_of(catalog)&SB_MIXED) && (port == http_port || port == https_port)) {
 		err = "Port is used by router management";
+		goto done;
+	}
+	if (affected && strcmp(action,"stop") && (mode_of(catalog)&SB_MIXED) && srv_port_reserved(port)) {
+		err = "Server port already in use";
 		goto done;
 	}
 	if ((draft_check && !check(p,lan_ip)) ||

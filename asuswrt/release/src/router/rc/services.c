@@ -12994,6 +12994,7 @@ start_services(void)
 #endif
 #ifdef BT10
 	start_bt10_singbox();
+	start_bt10_server();
 #endif
 	/* Link-up LAN ports after DHCP server ready. */
 	start_lan_port(0);
@@ -13500,6 +13501,7 @@ stop_services(void)
 	stop_dnsmasq();
 #endif
 #ifdef BT10
+	stop_bt10_server();
 	stop_bt10_singbox();
 	stop_bt10_adguard();
 #endif
@@ -19507,6 +19509,11 @@ check_ddr_done:
 	{
 		if (action & RC_SERVICE_STOP) stop_bt10_singbox();
 		if (action & RC_SERVICE_START) start_bt10_singbox();
+	}
+	else if (strcmp(script, "sbserver") == 0)
+	{
+		if (action & RC_SERVICE_STOP) stop_bt10_server();
+		if (action & RC_SERVICE_START) start_bt10_server();
 	}
 	else if (strcmp(script, "adguardhome") == 0)
 	{

@@ -136,6 +136,7 @@
             row("tls", hasTLS && !tlsOnly(t));
             row("sni", tls, reality);
             row("alpn", tls);
+            row("pin", !!val("pin"));
             row("fp", tls && t !== "hysteria2", reality);
             row("key", reality, true);
             row("sid", reality);
@@ -160,7 +161,8 @@
                 tls: !tls.enabled ? "off" : reality.enabled ? "reality" : "tls",
                 sni: tls.server_name, alpn: (tls.alpn || []).join(", "),
                 fp: tls.utls && tls.utls.enabled && tls.utls.fingerprint,
-                key: reality.public_key, sid: reality.short_id
+                key: reality.public_key, sid: reality.short_id,
+                pin: tls.certificate_public_key_sha256 && tls.certificate_public_key_sha256[0]
             };
             for (const k of Object.keys(values)) el(k).value = values[k] || "";
         }
@@ -179,6 +181,7 @@
             if (!el("sni").disabled) {
                 const tls = o.tls = {enabled:true};
                 if (val("sni")) tls.server_name = val("sni");
+                if (val("pin")) tls.certificate_public_key_sha256 = [val("pin")];
                 if (val("alpn")) tls.alpn = val("alpn").split(",").map(x => x.trim()).filter(Boolean);
                 if (!el("fp").disabled && val("fp")) tls.utls = {enabled:true, fingerprint:val("fp")};
                 if (val("tls") === "reality") {
@@ -198,6 +201,7 @@
 
         function node() {
             const o = outbound(), secret = el("secret").value;
+            requireValue(!val("pin") || (o.tls && !o.tls.reality), "此节点已固定证书公钥，请保留 TLS 或重新导入节点。");
             requireValue(o.server, "请填写服务器地址。");
             requireValue(secret !== mask, "请填写真实凭据。沿用已保存的凭据时请留空。");
             requireValue(!keepSecret || secret || mayReuse(), "连接信息已更改，请重新输入该节点的凭据。");
@@ -263,7 +267,7 @@
         const opts = {headers:{"X-BT10-SingBox":"1"}, cache:"no-store",
             credentials:"same-origin", redirect:"error", signal:controller.signal};
         if (body) {
-            if (body.action !== "result" && saved && Number.isInteger(saved.revision)) {
+            if (body.action !== "result" && !body.action.startsWith("srv_") && saved && Number.isInteger(saved.revision)) {
                 body.revision = saved.revision;
             }
             opts.method = "POST";
@@ -281,6 +285,18 @@
             clearTimeout(timeout);
         }
         const messages = {
+            "Invalid server settings":"请检查名称、地址、端口、握手域名或 WebSocket 路径。",
+            "Invalid server request":"服务端请求无效，请重新读取。",
+            "Server limit reached":"最多可保存 8 个服务端。",
+            "Server not found":"找不到该服务端，请重新读取。",
+            "Server port already in use":"监听端口已被使用，请换一个端口。",
+            "Confirm WAN access":"请重新确认是否开放公网入口。",
+            "Server key generation failed":"凭据生成失败，请检查路由器时间和存储空间。",
+            "Server configuration check failed":"配置检查失败，请检查协议、端口和地址。",
+            "Server profile unreadable":"无法读取服务端配置，请检查 JFFS。",
+            "Could not save server settings":"无法保存服务端配置，请检查 JFFS 剩余空间。",
+            "Server changed, reload first":"服务端已在其他页面修改，请取消编辑后重试。",
+            "Server command failed":"操作失败，请检查服务端状态和系统日志。",
             "Configuration changed, reload first":"配置已在其他页面更新。请保留需要的修改，刷新页面后重试。",
             "Node not found":"找不到该节点，请刷新页面。",
             "Node limit reached":"最多可保存 32 个节点。",
@@ -567,11 +583,12 @@
     async function read() {
         if (pending || document.hidden) return;
         clearTimeout(timer);
-        const id = ++generation;
+        const id = ++generation, srvEpoch = serverEpoch;
         try {
             const data = await request();
             if (id !== generation) return;
             showStatus(data);
+            if (srvEpoch === serverEpoch && !serverBusy) showServers(data.servers);
             refresh(data);
             if (data.error) notice(data.error, true);
             else if (!el("retry").hidden) notice("");
@@ -579,6 +596,7 @@
             if (id !== generation) return;
             el("state").textContent = "读取失败";
             el("state").dataset.state = "error";
+            if (srvEpoch === serverEpoch && !serverBusy) serverAlert(e.message);
             notice(e.message, true, true);
         } finally {
             if (id === generation) {
@@ -702,6 +720,236 @@
         change();
     };
 
+    // Server operations have a separate revision, request lifetime and editor.
+    // A client draft (including unsaved credentials) never enters an inbound request.
+    let serverData, serverDraft, serverBusy = false, serverEpoch = 0;
+    const srv = name => el("srv-" + name);
+    const serverTypes = {reality:"VLESS + Reality", ws:"VLESS + WS + TLS", hysteria2:"Hysteria 2"};
+    const network = item => item.type === "hysteria2" ? "UDP" : "TCP";
+
+    function panel(name) {
+        for (const key of ["client", "srv"]) {
+            for (const suffix of ["", "-summary", "-tools"]) el(key + suffix).hidden = name !== key;
+            el(key + "-tab").setAttribute("aria-pressed", String(name === key));
+        }
+    }
+    el("client-tab").onclick = () => panel("client");
+    srv("tab").onclick = () => panel("srv");
+
+    function serverControls() {
+        const busy = !serverData || serverData.unreadable || serverBusy || !!serverDraft;
+        srv("fields").disabled = serverBusy;
+        srv("library").disabled = busy;
+        srv("new").disabled = busy || serverData.items.length >= 8;
+        srv("stop").disabled = !serverData || serverBusy ||
+            !(serverData.unreadable || serverData.running || serverData.items.some(item => item.enabled));
+    }
+
+    function serverAlert(text) {
+        srv("alert").hidden = !text;
+        srv("alert").textContent = text;
+    }
+
+    function serverNotice(text, error = false) {
+        const target = serverDraft ? srv("error") : srv("message");
+        target.textContent = text;
+        target.hidden = !text;
+        target.dataset.alert = error ? "error" : "info";
+        if (text) target.scrollIntoView({block:"nearest"});
+    }
+
+    function showServers(data) {
+        if (!data) {
+            serverAlert("无法读取服务端状态，请检查固件版本。");
+            return;
+        }
+        const changed = !serverData || ["revision", "running", "failed", "applied", "wan_ready", "unreadable"]
+            .some(key => serverData[key] !== data[key]);
+        serverData = data;
+        serverControls();
+        serverAlert(data.unreadable ? "无法读取服务端配置，请检查 JFFS。" :
+            data.failed ? "服务端启动失败，请检查端口、接口和系统日志。" : "");
+        if (!changed) return;
+        const items = data.items, enabled = items.filter(item => item.enabled);
+        const wan = enabled.filter(item => item.scope === "wan").length;
+        const failed = data.failed || data.unreadable, running = data.running && data.applied;
+        const state = srv("state");
+        state.dataset.state = failed ? "error" : running ? "running" : "stopped";
+        state.textContent = data.unreadable ? "读取失败" : data.failed ? "启动失败" :
+            wan && !data.wan_ready ? (running ? "部分运行" : "等待 WAN") : running ? "运行中" : enabled.length ? "等待启动" :
+                data.running ? "正在停用" : "已停用";
+        srv("active").textContent = data.wan_ready ? "公网入口已开放" : data.unreadable ? "请检查服务端状态" :
+            wan ? "公网入口待连接" : "公网入口已关闭";
+        srv("count").textContent = items.length + " / 8";
+        srv("empty").hidden = !!items.length || data.unreadable;
+        const list = srv("list"), scroll = list.scrollTop;
+        list.textContent = "";
+        for (const item of items) {
+            const row = element("div", "sb-node");
+            row.setAttribute("role", "listitem");
+            row.dataset.id = item.id;
+            const info = element("div", "sb-node-info"), title = element("div", "sb-line");
+            const isWAN = item.scope === "wan";
+            const ready = item.enabled && running && (!isWAN || data.wan_ready);
+            const status = !item.enabled ? "已停用" : failed ? "异常" : ready ? "运行中" :
+                isWAN && !data.wan_ready ? "等待 WAN" : "等待启动";
+            title.append(element("strong", "", item.name), element("span", isWAN ? "sb-node-id sb-wan" : "sb-node-id",
+                isWAN ? "公网" : "主局域网"), element("span", ready ? "sb-current" : "sb-node-id", status));
+            const detail = item.host + ":" + item.port + " · " + network(item);
+            info.append(title, element("p", "sb-server", serverTypes[item.type]), element("p", "sb-server", detail));
+            info.title = item.name + "\n" + detail;
+            const actions = element("div", "sb-line sb-node-actions");
+            for (const [action, text] of [["toggle", item.enabled ? "停用" : "启用"], ["edit","编辑"],
+                ["share","分享"], ["reset","重置密钥"], ["delete","删除"]]) {
+                const button = element("button", "", text);
+                button.dataset.action = action;
+                button.onclick = () => serverAction(action, item);
+                actions.append(button);
+            }
+            row.append(info, actions);
+            list.append(row);
+        }
+        list.scrollTop = scroll;
+    }
+
+    function serverFields() {
+        const type = srv("type").value, reality = type === "reality";
+        srv("network").textContent = network({type});
+        srv("sni-row").hidden = srv("sni").disabled = !reality;
+        srv("path-row").hidden = srv("path").disabled = type !== "ws";
+        srv("sni").required = reality;
+        srv("path").required = type === "ws";
+        srv("auth").textContent = reality ? "自动生成 UUID 和 Reality 密钥，使用 xtls-rprx-vision。握手域名应支持 TCP 443 上的 TLS 1.3。" :
+            "BT10 自动生成" + (type === "ws" ? " UUID " : "强密码") + "和自签证书。分享的客户端配置会固定证书公钥。";
+        srv("warning").hidden = srv("scope").value !== "wan";
+        srv("save").textContent = srv("enable").checked ? "保存并启用" : "保存";
+    }
+
+    function editServer(item) {
+        serverNotice("");
+        serverDraft = {item, revision:serverData.revision};
+        srv("title").textContent = item.id ? "编辑服务端" : "创建服务端";
+        for (const key of ["name","type","port","scope","host","sni","path"]) srv(key).value = item[key] || "";
+        if (!item.path) srv("path").value = "/connect";
+        srv("enable").checked = !!item.enabled;
+        srv("form").hidden = false;
+        serverNotice("");
+        serverFields();
+        serverControls();
+        srv("form").scrollIntoView({block:"nearest"});
+        srv("name").focus();
+    }
+
+    function endServerEdit() {
+        serverDraft = null;
+        srv("form").hidden = true;
+        serverControls();
+    }
+
+    async function serverSend(action, options, message) {
+        if (serverBusy) return;
+        const revision = serverDraft ? serverDraft.revision : serverData.revision;
+        ++serverEpoch;
+        serverBusy = true;
+        serverControls();
+        serverNotice("");
+        let accepted = false;
+        try {
+            await request({action:"srv_" + action, srv_revision:revision, ...options});
+            accepted = true;
+            if (serverDraft) endServerEdit();
+            serverNotice(message);
+        } catch (error) {
+            serverNotice(error.message, true);
+        }
+        try {
+            showServers((await request()).servers);
+        } catch (error) {
+            serverAlert(error.message);
+        } finally {
+            serverBusy = false;
+            serverControls();
+            const updated = ++serverEpoch;
+            if (accepted) setTimeout(async () => {
+                if (serverEpoch !== updated) return;
+                try {
+                    const data = await request();
+                    if (serverEpoch === updated) showServers(data.servers);
+                } catch (_) { /* The regular status poll will retry. */ }
+            }, 1800);
+        }
+    }
+
+    function confirmWAN(item, payload) {
+        if (item.scope !== "wan") return true;
+        if (!window.confirm("确认在主 WAN IPv4 开放 " + network(item) + " " + item.port + " 端口？\n" +
+            "持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。")) return false;
+        payload.confirm_wan = true;
+        return true;
+    }
+
+    function serverAction(action, item) {
+        if (serverBusy || serverDraft) return;
+        const payload = {id:item.id};
+        if (action === "edit") editServer(item);
+        if (action === "toggle") {
+            payload.enabled = !item.enabled;
+            if (!payload.enabled || confirmWAN(item, payload)) serverSend(action, payload, "已提交入口状态变更。");
+        }
+        if (action === "delete" && window.confirm("确定删除服务端“" + item.name + "”及其凭据？原有连接将中断。"))
+            serverSend(action, payload, "服务端已删除。");
+        if (action === "reset" && window.confirm("确定重置“" + item.name + "”的全部凭据？所有设备都需要重新导入配置。"))
+            serverSend(action, payload, "凭据已重置，请重新分享配置。");
+        if (action === "share") {
+            clearShare();
+            draft = {server:item, id:item.id, revision:serverData.revision};
+            el("share-title").textContent = "分享服务端";
+            el("share-name").textContent = item.name + " · " + serverTypes[item.type] + (item.enabled ? "" : " · 已停用");
+            srv("permission").hidden = false;
+            share.showModal();
+        }
+    }
+
+    srv("new").onclick = () => {
+        let port = 9443;
+        while (serverData.items.some(item => item.port === port) || (saved && port === saved.port)) port += 1000;
+        editServer({id:0, type:"ws", scope:"lan", port, host:val("lan")});
+    };
+    srv("cancel").onclick = endServerEdit;
+    srv("stop").onclick = () => {
+        if (!window.confirm("确定停用全部服务端入口？所有服务端连接将中断。" +
+            (serverDraft ? "当前服务端草稿会被丢弃。" : ""))) return;
+        endServerEdit();
+        serverSend("stop", {}, "已请求停用全部入口。");
+    };
+    srv("scope").onchange = () => {
+        srv("host").value = srv("scope").value === serverDraft.item.scope ? serverDraft.item.host :
+            srv("scope").value === "lan" ? val("lan") : "";
+    };
+    srv("form").onchange = serverFields;
+    srv("form").onsubmit = event => {
+        event.preventDefault();
+        const item = serverDraft.item;
+        const server = {enabled:srv("enable").checked, port:Number(srv("port").value)};
+        for (const key of ["name","type","scope","host"]) server[key] = srv(key).value.trim();
+        if (server.type === "ws") server.path = srv("path").value.trim();
+        if (server.type === "reality") server.sni = srv("sni").value.trim();
+        if (!server.name || new TextEncoder().encode(server.name).length > 64)
+            return serverNotice("请输入名称，最多 64 个 UTF-8 字节。", true);
+        if (!server.host || !/^[a-zA-Z0-9.-]+$/.test(server.host))
+            return serverNotice("请填写分享域名或 IPv4 地址，无需协议或端口。", true);
+        if (server.type === "ws" && !/^\/[A-Za-z0-9/_.~-]*$/.test(server.path))
+            return serverNotice("路径必须以 / 开头，仅支持英文字母、数字和 / _ . ~ -。", true);
+        if (server.type === "reality" && !/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(server.sni))
+            return serverNotice("请填写支持 TLS 1.3 的公网握手域名。", true);
+        if (server.sni && server.sni.toLowerCase() === server.host.toLowerCase())
+            return serverNotice("握手域名必须与分享地址不同。", true);
+        const payload = {id:item.id, server};
+        if (item.id && (server.type !== item.type || server.host !== item.host) &&
+            !window.confirm("更换协议或分享地址会重置凭据，所有设备都需重新导入配置。确定继续？")) return;
+        if (!server.enabled || confirmWAN(server, payload)) serverSend("save", payload, "服务端已保存。请通过“分享”获取客户端配置。");
+    };
+
     // Parse locally. Never send a subscription URL, full config, or raw link to the router.
     function base64(text) {
         const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
@@ -732,9 +980,14 @@
     function linkedNode(o, q) {
         const security = q.security || (tlsOnly(o.type) ? "tls" : "none");
         requireValue(["tls", "none", "reality"].includes(security), "不支持此连接安全选项。");
+        if ("pinSHA256" in q || "bt10spki" in q) {
+            requireValue(security === "tls" && q.bt10spki && (!("pinSHA256" in q) || validFingerprint(q.pinSHA256)),
+                "此链接缺少可用的证书公钥，请导入固定公钥的 sing-box 出站 JSON。");
+        }
         if (security !== "none") {
             const tls = o.tls = {enabled:true};
             if (q.sni) tls.server_name = q.sni;
+            if (q.bt10spki) tls.certificate_public_key_sha256 = [q.bt10spki];
             if (q.alpn) tls.alpn = q.alpn.split(",");
             if (q.fp || security === "reality") tls.utls = {enabled:true, fingerprint:q.fp || "chrome"};
             if (security === "reality") {
@@ -755,7 +1008,11 @@
         return urlSafe ? encoded.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : encoded;
     }
 
-    function exportLink(o) {
+    function validFingerprint(text) {
+        return typeof text === "string" && /^(?:[0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(text);
+    }
+
+    function exportLink(o, fingerprint) {
         validateNode(o);
         const tls = o.tls || {}, reality = tls.reality, ws = o.transport;
         const host = ws && ws.headers && ws.headers.Host;
@@ -792,6 +1049,10 @@
         if (ws) q.set("path", ws.path || "/");
         if (host) q.set("host", host);
         if (tls.server_name) q.set("sni", tls.server_name);
+        if (tls.certificate_public_key_sha256) {
+            if (fingerprint) q.set("pinSHA256", fingerprint);
+            q.set("bt10spki", tls.certificate_public_key_sha256[0]);
+        }
         if (alpn) q.set("alpn", alpn);
         if (fp) q.set("fp", fp);
         if (reality) {
@@ -829,7 +1090,7 @@
             requireValue(q[k] === undefined, "分享链接中有重复参数。");
             q[k] = v;
         }
-        fields(q, "type security encryption flow sni fp pbk sid alpn host path insecure allowInsecure headerType");
+        fields(q, "type security encryption flow sni fp pbk sid alpn host path insecure allowInsecure headerType pinSHA256 bt10spki");
         requireValue((!q.encryption || q.encryption === "none") && (!q.headerType || q.headerType === "none")
             && [q.insecure, q.allowInsecure].every(x => !x || x === "0" || x === "false"),
             "不支持此加密选项或跳过证书验证。");
@@ -889,7 +1150,14 @@
         if (o.flow) requireValue(validOption("flow", o.flow) && !ws && tls && tls.enabled, "流控配置无效。");
         if (tlsOnly(t)) requireValue(tls && tls.enabled, "此协议必须启用 TLS。");
         if (tls) {
-            fields(tls, "enabled server_name utls reality alpn");
+            fields(tls, "enabled server_name utls reality alpn certificate_public_key_sha256");
+            if ("certificate_public_key_sha256" in tls) {
+                const pins = tls.certificate_public_key_sha256;
+                requireValue((t === "vless" || t === "hysteria2") && !tls.reality &&
+                    Array.isArray(pins) && pins.length === 1 && typeof pins[0] === "string" &&
+                    /^[A-Za-z0-9+/]{43}=$/.test(pins[0]) && btoa(atob(pins[0])) === pins[0],
+                    "请提供单个 Base64 格式的证书公钥 SHA-256。");
+            }
             requireValue((t === "http" || supportsWS(t) || t === "hysteria2") && tls.enabled === true &&
                 (!tls.server_name || typeof tls.server_name === "string"), "请检查 TLS 配置。");
             if (tls.alpn) requireValue(Array.isArray(tls.alpn) &&
@@ -1061,6 +1329,8 @@
         clearTimeout(shareTimer);
         draft = null;
         link.value = "";
+        srv("fingerprint").value = srv("json").value = "";
+        srv("export").hidden = srv("permission").hidden = srv("json").hidden = true;
         code.width = code.height = 1;
         el("share-name").textContent = "";
         el("share-content").hidden = el("copy").hidden = el("download").hidden = true;
@@ -1100,17 +1370,36 @@
         if (!current) return;
         el("reveal").disabled = true;
         try {
-            const node = {...current.node};
+            let node = {...current.node}, fingerprint;
+            if (current.server) {
+                const response = await request({action:"srv_share", id:current.id, srv_revision:current.revision});
+                if (draft !== current || !share.open) return;
+                node = validateNode(response.node);
+                const item = current.server;
+                fingerprint = response.fingerprint;
+                requireValue(response.id === item.id && node.server === item.host && node.server_port === item.port &&
+                    node.type === (item.type === "hysteria2" ? "hysteria2" : "vless") && node.tls &&
+                    (item.type === "reality" ? node.tls.reality && node.tls.server_name === item.sni &&
+                        node.flow === "xtls-rprx-vision" : node.tls.certificate_public_key_sha256 &&
+                        validFingerprint(fingerprint) && (item.type !== "ws" || node.transport && node.transport.path === item.path)),
+                    "服务端配置或证书信息已变化，请关闭后重新读取。");
+            }
             const key = uuidType(node.type) ? "uuid" : "password";
-            if (node[key] === mask) {
+            if (!current.server && node[key] === mask) {
                 const response = await request({action:"share", target:current.target, id:current.id});
                 if (draft !== current || !share.open) return;
                 requireValue(current.id === response.id && sameEndpoint(node, response.node) && response.node[key] && response.node[key] !== mask,
                     "节点信息已变化，请关闭后重新读取。");
                 node[key] = response.node[key];
             }
-            const text = exportLink(node);
+            const text = exportLink(node, fingerprint);
             requireValue(text.length <= 24576, "链接过长，无法分享。");
+            if (current.server) {
+                srv("export").hidden = false;
+                srv("json").value = JSON.stringify(node, null, 2);
+                srv("cert").hidden = srv("copy-pin").hidden = !fingerprint;
+                srv("fingerprint").value = fingerprint || "";
+            }
             el("reveal").hidden = true;
             el("share-content").hidden = el("copy").hidden = false;
             link.value = text;
@@ -1134,20 +1423,33 @@
         a.href = code.toDataURL("image/png");
         a.click();
     };
-    el("copy").onclick = async () => {
+    srv("download-json").onclick = () => {
+        if (!srv("json").value) return;
+        const a = document.createElement("a");
+        a.download = "sing-box-outbound.json";
+        a.href = URL.createObjectURL(new Blob([srv("json").value], {type:"application/json"}));
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+    async function copyField(input, label) {
         const current = draft;
         try {
-            await navigator.clipboard.writeText(link.value);
-            if (current === draft) shareStatus("分享链接已复制。");
+            await navigator.clipboard.writeText(input.value);
+            if (current === draft) shareStatus(label + "已复制。");
         } catch (_) {
             if (current !== draft) return;
-            link.focus();
-            link.select();
+            input.hidden = false;
+            input.focus();
+            input.select();
             let copied = false;
             try { copied = document.execCommand("copy"); } catch (_) {}
-            shareStatus(copied ? "分享链接已复制。" : "链接已选中，请手动复制。", !copied);
+            if (copied && input === srv("json")) input.hidden = true;
+            shareStatus(copied ? label + "已复制。" : label + "已选中，请手动复制。", !copied);
         }
-    };
+    }
+    el("copy").onclick = () => copyField(link, "分享链接");
+    srv("copy-json").onclick = () => copyField(srv("json"), "出站 JSON ");
+    srv("copy-pin").onclick = () => copyField(srv("fingerprint"), "证书指纹");
     window.addEventListener("pagehide", () => {
         stopCamera();
         closeShare();

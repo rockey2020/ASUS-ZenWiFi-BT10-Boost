@@ -20,6 +20,20 @@
 #define ipv6_enabled() (!getenv("NO_IPV6"))
 #define uptime() 100L
 #define notify_rc(x) puts(x)
+#define WAN_UNIT_FIRST 0
+#define WAN_UNIT_MAX 2
+static int wan_primary_ifunit(void) { return 0; }
+static int is_wan_connect(int unit) { return !unit && !getenv("WAN_OFFLINE"); }
+static const char *get_wan_ifname(int unit) { return getenv("WAN_IF") ?: "wan0"; }
+static const char *get_wanip(void) { return getenv("WAN_IP") ?: "192.168.52.1"; }
+static int nvram_get_int(const char *key)
+{
+	if (!strcmp(key, "misc_http_x")) return !!getenv("WAN_ADMIN_PORT");
+	if (!strcmp(key, "misc_httpsport_x")) return atoi(getenv("WAN_ADMIN_PORT") ?: "0");
+	if (!strcmp(key, "sshd_enable")) return !!getenv("SSH_PORT");
+	if (!strcmp(key, "sshd_port")) return atoi(getenv("SSH_PORT") ?: "0");
+	return 0;
+}
 static int nvram_match(const char *key, const char *val)
 {
 	return !strcmp(key,"lan_ifname") && !strcmp(getenv("IFACE") ?: "br0",val);
