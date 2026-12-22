@@ -13,6 +13,7 @@
 #define SB_RETRY SB_RUNTIME "/reload"
 #define SB_LOCK "bt10_singbox"
 #define SB_IN "BT10_SB_IN"
+#define SB_ACL "BT10_SB_ACL"
 #define SB_TP "BT10_SB_TP"
 #define SB_MARK "0x08000000/0x08000000"
 #define SB_TABLE "17890"
@@ -27,6 +28,7 @@ struct sb_instance {
 	char feeds[13];
 	char prefix[SB_MAX_PREFIX][INET6_ADDRSTRLEN + 8];
 	struct in_addr ip, mask;
+	struct sb_bypass bypass;
 };
 
 static int sb_read(struct sb_instance *s)
@@ -98,7 +100,7 @@ static int sb_wanted(struct sb_instance *s)
 	int enabled;
 
 	if (stat(SB_PROFILE, &st) || !S_ISREG(st.st_mode) ||
-	    sb_settings(&enabled, &s->mode, &s->port, &s->revision, &s->geo_version,s->feeds) || !enabled ||
+	    sb_settings(&enabled, &s->mode, &s->port, &s->revision, &s->geo_version, s->feeds, &s->bypass) || !enabled ||
 	    !sb_lan(&s->ip, &s->mask))
 		return 0;
 	if (!s->revision) s->revision = st.st_ino; /* Legacy single-node profile. */
@@ -107,9 +109,22 @@ static int sb_wanted(struct sb_instance *s)
 
 static int sb_same(const struct sb_instance *a, const struct sb_instance *b)
 {
-	return !strcmp(a->feeds,b->feeds) && a->geo_version == b->geo_version && a->v6 == b->v6 && !memcmp(a->prefix, b->prefix, sizeof(a->prefix)) &&
+	return !memcmp(&a->bypass, &b->bypass, sizeof(a->bypass)) &&
+	       !memcmp(a->feeds, b->feeds, sizeof(a->feeds)) && a->geo_version == b->geo_version &&
+	       a->v6 == b->v6 && a->count == b->count && !memcmp(a->prefix, b->prefix, sizeof(a->prefix)) &&
 	       a->revision == b->revision && a->mode == b->mode && a->port == b->port &&
 	       a->ip.s_addr == b->ip.s_addr && a->mask.s_addr == b->mask.s_addr;
+}
+
+/* Use the Ethernet source on br0, independent of DHCP or temporary IPv6
+ * addresses. Only format six validated bytes, never profile text. */
+static void sb_devices(FILE *fp, const struct sb_instance *s, const char *chain, const char *action)
+{
+	for (int i = 0; i < s->bypass.count; ++i) {
+		const unsigned char *mac = s->bypass.mac[i];
+		fprintf(fp, "-A %s -m mac --mac-source %02X:%02X:%02X:%02X:%02X:%02X -j %s\n",
+		        chain, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], action);
+	}
 }
 
 /* Source must arrive on the primary bridge. Skip local addresses (including
@@ -141,6 +156,7 @@ static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const ch
 	}
 	fprintf(fp, "-A " SB_TP " -p tcp -m multiport --dports 53,853 -j RETURN\n");
 	fprintf(fp, "-A " SB_TP " -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\n");
+	sb_devices(fp, s, SB_TP, "RETURN");
 	fprintf(fp, "-A " SB_TP " -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
 	fprintf(fp, "-A " SB_TP " -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
 }
@@ -152,17 +168,24 @@ static void sb_input(FILE *fp, const struct sb_instance *s, int v6, const char *
 	const char *proto[] = { "tcp", "udp", NULL };
 	int i;
 
+	if (!v6 && (s->mode & SB_MIXED)) {
+		/* Scan the device list only for connections to the mixed listener.
+		 * Excluded clients must not be able to opt back in over HTTP/SOCKS. */
+		if (s->bypass.count) {
+			sb_devices(fp, s, SB_ACL, "DROP");
+			fprintf(fp, "-A " SB_ACL " -j ACCEPT\n");
+		}
+		for (i = 0; proto[i]; ++i) {
+			fprintf(fp, "-A " SB_IN " -i br0 -s %s/%s -d %s -p %s --dport %d -j %s\n",
+			        ip, mask, ip, proto[i], s->port, s->bypass.count ? SB_ACL : "ACCEPT");
+			fprintf(fp, "-A " SB_IN " -d %s -p %s --dport %d -j DROP\n", ip, proto[i], s->port);
+		}
+	}
 	if (s->mode & SB_TRANSPARENT) {
+		/* Always check access to the local mixed port before accepting marks. */
 		fprintf(fp, "-A " SB_IN " -i br0 -m mark --mark " SB_MARK " -j ACCEPT\n");
 		for (i = 0; proto[i]; ++i)
 			fprintf(fp, "-A " SB_IN " -p %s --dport %d -j DROP\n", proto[i], SB_TRANSPARENT_PORT);
-	}
-	if (!v6 && (s->mode & SB_MIXED)) {
-		for (i = 0; proto[i]; ++i) {
-			fprintf(fp, "-A " SB_IN " -i br0 -s %s/%s -d %s -p %s --dport %d -j ACCEPT\n",
-			        ip, mask, ip, proto[i], s->port);
-			fprintf(fp, "-A " SB_IN " -d %s -p %s --dport %d -j DROP\n", ip, proto[i], s->port);
-		}
 	}
 }
 
@@ -179,7 +202,9 @@ static int sb_apply(const struct sb_instance *s, int v6, int mangle)
 		return 0;
 	if (v6 && mangle && !s->v6)
 		return 0;
-	if (!inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)) ||
+	if (s->bypass.count < 0 || s->bypass.count > SB_BYPASS_MAX ||
+	    s->count < 0 || s->count > SB_MAX_PREFIX ||
+	    !inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)) ||
 	    !inet_ntop(AF_INET, &s->mask, mask, sizeof(mask)) ||
 	    !(fp = fopen(SB_RULES, "w")))
 		return -1;
@@ -190,6 +215,8 @@ static int sb_apply(const struct sb_instance *s, int v6, int mangle)
 			fprintf(fp, "-A PREROUTING -i br0 -j " SB_TP "\n");
 	} else {
 		fprintf(fp, "*filter\n:" SB_IN " - [0:0]\n");
+		if (!v6 && (s->mode & SB_MIXED) && s->bypass.count)
+			fprintf(fp, ":" SB_ACL " - [0:0]\n");
 		sb_input(fp, s, v6, ip, mask);
 		if (eval(cmd, "-C", "INPUT", "-j", SB_IN))
 			fprintf(fp, "-I INPUT -j " SB_IN "\n");
@@ -254,6 +281,10 @@ static void sb_clear(const struct sb_instance *s)
 		eval(cmd, "-D", "INPUT", "-j", SB_IN);
 		eval(cmd, "-F", SB_IN);
 		eval(cmd, "-X", SB_IN);
+		if (!v6 && (s->mode & SB_MIXED) && s->bypass.count) {
+			eval(cmd, "-F", SB_ACL);
+			eval(cmd, "-X", SB_ACL);
+		}
 	}
 }
 
@@ -286,8 +317,27 @@ static int sb_healthy(const struct sb_instance *s)
 	int v6, found;
 	FILE *fp;
 
+	/* A firewall refresh can leave the jump intact but empty its target.
+	 * Check both paths to the MAC list as well as its final verdict. */
+	if ((s->mode & SB_MIXED) && s->bypass.count) {
+		char ip[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN], lan[2*INET_ADDRSTRLEN], port[6];
+		if (!inet_ntop(AF_INET,&s->ip,ip,sizeof(ip)) || !inet_ntop(AF_INET,&s->mask,mask,sizeof(mask)))
+			return 0;
+		snprintf(lan,sizeof(lan),"%s/%s",ip,mask);
+		snprintf(port,sizeof(port),"%u",(unsigned short)s->port);
+		if (eval("iptables","-C","INPUT","-j",SB_IN) || eval("iptables","-C",SB_ACL,"-j","ACCEPT"))
+			return 0;
+		for (int udp=0; udp<2; ++udp)
+			if (eval("iptables","-C",SB_IN,"-i","br0","-s",lan,"-d",ip,"-p",udp ? "udp" : "tcp",
+			         "--dport",port,"-j",SB_ACL))
+				return 0;
+	}
+	if (!(s->mode & SB_TRANSPARENT))
+		return 1;
 	for (v6 = 0; v6 <= s->v6; v6++) {
 		if (!sb_policy(v6) ||
+		    eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", SB_TP,
+		         "-p", "tcp", "-m", "multiport", "--dports", "53,853", "-j", "RETURN") ||
 		    eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", "PREROUTING",
 		         "-i", "br0", "-j", SB_TP))
 			return 0;
@@ -307,6 +357,7 @@ static int sb_healthy(const struct sb_instance *s)
 }
 
 static void srv_reapply(void);
+static void sb_terminate(pid_t pid, const char *config);
 
 void bt10_singbox_reapply(const char *path)
 {
@@ -329,8 +380,12 @@ void bt10_singbox_reapply(const char *path)
 		goto done;
 	}
 	if (all ? (sb_apply(&s, 0, 0) || sb_apply(&s, 1, 0) ||
-	            sb_apply(&s, 0, 1) || sb_apply(&s, 1, 1)) : sb_apply(&s, v6, 0))
+	            sb_apply(&s, 0, 1) || sb_apply(&s, 1, 1)) : sb_apply(&s, v6, 0)) {
+		/* A filter reload may already have removed the mixed port ACL. */
+		if (s.bypass.count && (s.mode & SB_MIXED))
+			sb_terminate(s.pid, SB_CONFIG);
 		f_write_string(SB_RETRY, "1", 0, 0600);
+	}
 done:
 	file_unlock(lock);
 }
@@ -426,8 +481,8 @@ static void sb_stop(void)
 	struct sb_instance s;
 	if (sb_read(&s)) {
 		unlink(SB_STATE);
-		sb_clear(&s);
 		sb_terminate(s.pid, SB_CONFIG);
+		sb_clear(&s);
 	}
 	unlink(SB_RETRY);
 	unlink(SB_FAILED);
@@ -476,8 +531,8 @@ void start_bt10_singbox(void)
 	goto done;
 
 error:
-	sb_clear(&s);
 	sb_terminate(s.pid, SB_CONFIG);
+	sb_clear(&s);
 	unlink(SB_STATE ".next");
 	unlink(SB_CONFIG);
 	f_write_string(SB_FAILED, "1", 0, 0600);
@@ -505,7 +560,7 @@ void check_bt10_singbox(void)
 	} else if (running && sb_same(&want, &live) && sb_ready(&live) && !f_exists(SB_RETRY)) {
 		retry_after = 0;
 		if (want.geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want.feeds[0]!=0);
-		if ((live.mode & SB_TRANSPARENT) && now >= next_probe) {
+		if (((live.mode & SB_TRANSPARENT) || live.bypass.count) && now >= next_probe) {
 			next_probe = now + 30;
 			if (!sb_healthy(&live)) {
 				f_write_string(SB_RETRY, "1", 0, 0600);

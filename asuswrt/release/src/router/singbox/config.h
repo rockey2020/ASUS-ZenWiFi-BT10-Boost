@@ -10,7 +10,12 @@
 #define SB_DOH_PORT 17891
 #define SB_DOH_COUNT 3
 #define SB_DOH_RESERVED(p) ((p) >= SB_DOH_PORT && (p) < SB_DOH_PORT + SB_DOH_COUNT)
-#define SB_REQUEST_MAX 12288
+#define SB_REQUEST_MAX 32768
+#define SB_BYPASS_MAX 64
+struct sb_bypass {
+	int count;
+	unsigned char mac[SB_BYPASS_MAX][6];
+};
 #ifndef SB_ROOT
 #define SB_ROOT ""
 #endif
@@ -41,7 +46,8 @@ int sb_server_render(const struct sb_server_plan *plan, const char *lan_ip,
 
 int sb_owned(pid_t pid);
 int sb_process(pid_t pid, const char *config);
-int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version, char *feeds);
+int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version,
+                char *feeds, struct sb_bypass *bypass);
 void sb_geo_schedule(int feeds);
 int sb_render(const char *lan_ip);
 int sb_dns_mode(void);

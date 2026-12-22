@@ -20,6 +20,28 @@
     const supportsWS = t => uuidType(t) || t === "trojan";
     const tlsOnly = t => t === "hysteria2" || t === "trojan";
 
+    // Native focus scrolling cannot see sticky overlays. Recheck after layout,
+    // including the first edit that makes the save bar appear.
+    function keepFocusVisible() {
+        requestAnimationFrame(() => {
+            const item = document.activeElement;
+            if (!item || !item.closest("#sb") || item.closest("dialog,.sb-actions,.sb-sticky")) return;
+            const rect = item.getBoundingClientRect();
+            const x = rect.left + rect.width / 2;
+            for (const y of [rect.top + 1, rect.bottom - 1]) {
+                const cover = document.elementFromPoint(x,y);
+                if (cover && cover.closest(".sb-actions,.sb-sticky,#sb-message,#sb-srv-message,#sb-failed,#sb-srv-alert") &&
+                    !cover.contains(item) && !item.contains(cover)) {
+                    item.scrollIntoView({block:"center"});
+                    break;
+                }
+            }
+        });
+    }
+    const workspace = document.getElementById("sb");
+    workspace.addEventListener("focusin",keepFocusVisible);
+    workspace.addEventListener("input",keepFocusVisible);
+
     function requireValue(test, message) {
         if (!test) throw new Error(message);
     }
@@ -354,6 +376,8 @@
             "Switch to another node first":"请先切换到其他节点。",
             "Stop the proxy first":"请先停用代理。",
             "Invalid region or target":"地区或出口无效，请检查分流规则。",
+            "Invalid device list":"请检查设备 MAC 地址，最多可关闭 64 台设备。",
+            "Invalid custom rule":"请检查自定义域名和 IP 段，最多可设置 64 条规则。",
             "Invalid node or action":"节点或操作无效，请检查配置。",
             "Profile is unreadable":"无法读取已保存的配置，请检查 JFFS。",
             "No saved node to share":"没有可分享的已保存节点，请重新读取。",
@@ -417,6 +441,8 @@
     };
 
     const symbols = {
+        up:"M12 20V4m-7 7 7-7 7 7",
+        down:"M12 4v16m-7-7 7 7 7-7",
         edit:"M15 5l4 4M4 16 17 3l4 4L8 20l-5 1 1-5ZM13 21h8",
         share:"M8 11l8-5M8 13l8 5M8 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
         delete:"M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
@@ -565,12 +591,226 @@
         select.value = String(target);
     }
 
+    // Only MAC exceptions are persistent. Names and DHCP leases come from ASUS.
+    let bypass = new Set(), clients = new Map(), clientStatus = "";
+    function deviceMAC(text) {
+        const value = String(text).trim().toUpperCase().replace(/-/g, ":");
+        const mac = /^[A-F\d]{12}$/.test(value) ? value.match(/../g).join(":") : value;
+        return /^[A-F\d][02468ACE](:[A-F\d]{2}){5}$/.test(mac) && mac !== "00:00:00:00:00:00" ? mac : "";
+    }
+
+    function filterDevices() {
+        const query = val("device-search").toLowerCase(), mac = deviceMAC(query);
+        let hits = 0;
+        for (const row of el("devices").children) {
+            row.hidden = !!query && row.dataset.mac !== mac && !row.firstElementChild.textContent.toLowerCase().includes(query);
+            if (!row.hidden) hits++;
+        }
+        const add = el("device-add");
+        add.hidden = !!hits || !mac;
+        add.disabled = bypass.size >= 64;
+        let status = clientStatus || (!hits ? "暂无在线设备。" : "");
+        if (!hits && query) {
+            status = "未找到设备，请检查名称、IP 或 MAC 地址。";
+            if (mac) status = add.disabled ? "已关闭 64 台设备，请先启用一台。" : "可按此 MAC 地址添加离线设备。";
+        }
+        el("device-status").textContent = status;
+    }
+
+    function showDevices() {
+        const list = el("devices"), rows = new Map(clients);
+        for (const mac of [...(saved.routing.bypass || []), ...bypass]) {
+            if (!rows.has(mac)) rows.set(mac, {name:"未检测到的设备"});
+        }
+        list.textContent = "";
+        for (const [mac, {name,ip}] of rows) {
+            const row = element("label", "sb-device"), info = element("span","sb-device-info");
+            const toggle = element("input"), state = element("span");
+            row.dataset.mac = mac;
+            info.append(element("b", "", name), element("small", "", (ip ? ip + " · " : "") + mac));
+            toggle.type = "checkbox";
+            toggle.setAttribute("role", "switch");
+            toggle.setAttribute("aria-label", "代理 · " + name + " · " + mac);
+            toggle.checked = !bypass.has(mac);
+            const status = () => { state.textContent = toggle.checked ? "启用" : "关闭"; };
+            status();
+            toggle.onchange = event => {
+                event.stopPropagation();
+                if (toggle.checked) bypass.delete(mac);
+                else if (bypass.size < 64) bypass.add(mac);
+                else {
+                    toggle.checked = true;
+                    notice("最多可关闭 64 台设备，请先启用一台。", true);
+                    return;
+                }
+                status();
+                updateStrategy();
+            };
+            row.append(info, state, toggle);
+            list.append(row);
+        }
+        filterDevices();
+    }
+
+    function refreshDevices() {
+        const refresh = el("device-refresh");
+        if (refresh.disabled || !saved) return;
+        refresh.disabled = true;
+        clientStatus = "正在读取设备…";
+        filterDevices();
+        let timer = setTimeout(() => finish(), 9000);
+        function finish(data) {
+            if (!timer) return;
+            clearTimeout(timer);
+            timer = null;
+            refresh.disabled = false;
+            const records = data && Array.isArray(data.maclist) && data.maclist;
+            clientStatus = records ? "" : "无法刷新列表。可手动输入 MAC 地址，已保存的设置会保留。";
+            if (records) {
+                clients.clear();
+                for (const key of records) {
+                    const item = data[key];
+                    if (!item || Number(item.isOnline) !== 1 || Number(item.isGateway) || Number(item.amesh_isRe) ||
+                        (item.sdn_type !== "MAINFH" && (Number(item.isGN) > 0 || Number(item.sdn_idx) > 0))) continue;
+                    const mac = deviceMAC(item.mac || key);
+                    if (!mac) continue;
+                    const name = String(item.nickName || "").trim() || String(item.name || "").trim() || "未知设备";
+                    clients.set(mac, {name, ip:item.ip});
+                }
+            }
+            if (saved) showDevices();
+        }
+        try {
+            if (window.httpApi.hookGetAsync)
+                window.httpApi.hookGetAsync({data:"get_clientlist", success:finish, error:() => finish()});
+            else finish(window.httpApi.hookGet("get_clientlist",true));
+        } catch (_) { finish(); }
+    }
+    el("device-policy").ontoggle = () => { if (el("device-policy").open) refreshDevices(); };
+    el("device-refresh").onclick = refreshDevices;
+    el("device-search").oninput = filterDevices;
+    el("device-search").onkeydown = event => {
+        if (event.key === "Enter") event.preventDefault();
+    };
+    el("device-add").onclick = () => {
+        const mac = deviceMAC(val("device-search"));
+        if (!mac || bypass.size >= 64) return;
+        bypass.add(mac);
+        showDevices();
+        updateStrategy();
+    };
+
+    // Match the firmware's canonical form. Never turn a host inside a subnet
+    // into a broader rule by silently clearing its host bits.
+    function destination(text) {
+        const [host, prefix, ...extra] = text.trim().split("/");
+        const bad = "请输入域名、IPv4、IPv6 或 CIDR 网段，无需协议和端口。";
+        requireValue(host && !extra.length, bad);
+        let address = host, units, size;
+        if (host.includes(":")) {
+            requireValue(/^[a-f\d.:]+$/i.test(host), bad);
+            try { address = canonicalHost(host).slice(1,-1); }
+            catch (_) { throw new Error("请检查 IPv6 地址。"); }
+            const [left,right] = address.split("::");
+            const a = left ? left.split(":") : [], b = right ? right.split(":") : [];
+            units = [...a, ...Array(8-a.length-b.length).fill("0"), ...b].map(part => parseInt(part,16));
+            requireValue(!units.slice(0,5).every(n => !n) || units[5] !== 65535, "请使用原始 IPv4 地址。");
+            size = 16;
+        } else if (/^[\d.]+$/.test(host)) {
+            const parts = host.split(".");
+            requireValue(parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part)<256),
+                "请检查 IPv4 地址。");
+            units = parts.map(Number);
+            size = 8;
+        } else {
+            requireValue(prefix === undefined && !/[\s@%\\?#]/.test(host), bad);
+            let value;
+            try { value = new URL("http://" + host).hostname.replace(/\.$/,""); }
+            catch (_) { throw new Error(bad); }
+            const labels = value.split(".");
+            requireValue(value.length <= 253 && labels.length > 1 && /[a-z]/.test(labels[labels.length-1]) &&
+                labels.every(label => /^[a-z\d]([a-z\d-]{0,61}[a-z\d])?$/.test(label)), bad);
+            return value;
+        }
+        if (prefix === undefined) return address;
+        const width = units.length * size, bits = Number(prefix);
+        requireValue(/^[1-9]\d{0,2}$/.test(prefix) && bits <= width, "网段前缀长度应为 1 至 " + width + "。");
+        requireValue(units.every((part,i) => !(part % (2 ** Math.min(size,Math.max(0,(i+1)*size-bits))))),
+            "请填写网段的起始地址，例如 192.0.2.0/24。");
+        return bits === width ? address : address + "/" + bits;
+    }
+
+    function addCustom({value = "", target = 0} = {}) {
+        const list = el("custom"), row = element("div","sb-custom-rule");
+        const field = element("input","sb-field"), select = element("select");
+        field.value = value;
+        field.spellcheck = false;
+        field.placeholder = "example.com 或 192.0.2.0/24";
+        field.setAttribute("aria-label","域名、IP 或 CIDR 网段");
+        select.setAttribute("aria-label","自定义出口");
+        select.add(new Option("直连","0"));
+        select.add(new Option("代理 · 当前节点","-1"));
+        select.value = String(target);
+        const actions = element("div","sb-order"), error = element("p");
+        error.setAttribute("role","alert");
+        error.hidden = true;
+        field.oninput = () => {
+            error.textContent = "";
+            error.hidden = true;
+            field.removeAttribute("aria-invalid");
+            updateStrategy();
+        };
+        for (const [action,title] of [["up","上移"],["down","下移"],["delete","移除"]]) {
+            const button = rowAction(action, title, "自定义规则");
+            button.onclick = () => {
+                const next = row.nextElementSibling, prev = row.previousElementSibling;
+                if (action === "delete") row.remove();
+                else if (action === "up" && prev) list.insertBefore(row,prev);
+                else if (action === "down" && next) list.insertBefore(next,row);
+                updateCustom();
+                updateStrategy();
+                if (action === "delete") (next || prev ? (next || prev).firstElementChild : el("add-custom")).focus();
+                else (button.disabled ? field : button).focus();
+            };
+            actions.append(button);
+        }
+        row.append(field,select,actions,error);
+        list.append(row);
+        return field;
+    }
+
+    function updateCustom() {
+        const rows = el("custom").children;
+        for (const [index,row] of Array.from(rows).entries()) {
+            row.querySelector('[data-action=up]').disabled = index === 0;
+            row.querySelector('[data-action=down]').disabled = index === rows.length-1;
+            row.lastElementChild.id = "sb-rule-error-" + index;
+            row.firstElementChild.setAttribute("aria-describedby",row.lastElementChild.id);
+        }
+        el("custom-count").textContent = rows.length + " / 64";
+        el("add-custom").disabled = rows.length >= 64;
+    }
+    el("add-custom").onclick = () => {
+        if (el("custom").children.length >= 64) return;
+        const input = addCustom();
+        updateCustom();
+        updateStrategy();
+        input.focus();
+    };
+
     function routing() {
         const rules = Array.from(el("rules").children, row => ({
             country:row.children[0].value, target:Number(row.children[1].value)
         }));
-        return {enabled:el("route-form").elements.strategy.value === "regional",
+        const custom = Array.from(el("custom").children, row => ({
+            value:row.children[0].value.trim(), target:Number(row.children[1].value)
+        }));
+        const draft = {enabled:el("route-form").elements.strategy.value === "regional",
             fallback:Number(el("fallback").value), rules};
+        // Omitted fields preserve old clients' settings. Explicit [] clears them.
+        if (custom.length || saved.routing.custom) draft.custom = custom;
+        if (bypass.size || saved.routing.bypass) draft.bypass = Array.from(bypass);
+        return draft;
     }
 
     function updateRouting() {
@@ -587,12 +827,19 @@
         el("rule-count").textContent = draft.rules.length + " / 64";
         el("add-rule").disabled = countries.size >= Math.min(saved.regions.length, 64);
         el("presets").hidden = !saved.regions.includes("CN");
+        updateStrategy(draft);
+    }
+
+    function updateStrategy(draft = routing()) {
+        el("device-count").textContent = bypass.size ? "已关闭 " + bypass.size + " 台" : "全部设备已启用";
         const previous = saved.routing;
+        const excluded = previous.bypass || [];
         routeEdits = draft.enabled !== previous.enabled || draft.fallback !== previous.fallback ||
-            draft.rules.length !== previous.rules.length || draft.rules.some((rule, i) =>
-                rule.country !== previous.rules[i].country || rule.target !== previous.rules[i].target);
+            !sameValue(draft.rules, previous.rules) || !sameValue(draft.custom || [], previous.custom || []) ||
+            bypass.size !== excluded.length || excluded.some(mac => !bypass.has(mac));
         el("strategy-state").textContent = routeEdits ? "尚未保存" : "";
         el("route-actions").hidden = !routeEdits;
+        if (routeEdits) keepFocusVisible();
         controls();
     }
 
@@ -618,7 +865,16 @@
         return location;
     }
 
-    function showRouting({enabled, rules, fallback}) {
+    function showRouting({enabled, rules, fallback, custom = [], bypass:excluded = []}) {
+        bypass = new Set(excluded);
+        showDevices();
+        el("custom").textContent = "";
+        for (const rule of custom) addCustom(rule);
+        updateCustom();
+        showRegions(enabled, rules, fallback);
+    }
+
+    function showRegions(enabled, rules, fallback) {
         el("route-form").elements.strategy.value = enabled ? "regional" : "global";
         targets(el("fallback"), fallback);
         el("rules").textContent = "";
@@ -630,7 +886,7 @@
         const {rules} = routing();
         if (rules.length && (rules.length !== 1 || rules[0].country !== "CN") &&
             !window.confirm("应用此预设会替换全部地区规则。确定继续？")) return;
-        showRouting({enabled:true, fallback:target === 0 ? -1 : 0, rules:[{country:"CN", target}]});
+        showRegions(true, [{country:"CN", target}], target === 0 ? -1 : 0);
     }
 
     el("update-all").onclick = () => send("updates");
@@ -648,10 +904,32 @@
         showRouting(saved.routing);
         notice("");
     };
-    el("route-form").onchange = updateRouting;
+    el("route-form").onchange = event => {
+        if (event.target.name === "strategy" || event.target.classList.contains("sb-country")) updateRouting();
+        else updateStrategy();
+    };
     el("route-form").onsubmit = event => {
         event.preventDefault();
-        send("routing", {routing:routing()});
+        if (!routeEdits || pending || el("route-edit").disabled) return;
+        const policy = routing(), seen = new Set();
+        for (const [i,rule] of (policy.custom || []).entries()) {
+            const row = el("custom").children[i], field = row.firstElementChild, error = row.lastElementChild;
+            try {
+                rule.value = destination(rule.value);
+                requireValue(!seen.has(rule.value), "此目标已存在，请合并重复规则。");
+                seen.add(rule.value);
+                field.removeAttribute("aria-invalid");
+                error.hidden = true;
+            } catch (e) {
+                el("custom-policy").open = true;
+                error.textContent = e.message;
+                error.hidden = false;
+                field.setAttribute("aria-invalid","true");
+                field.focus();
+                return;
+            }
+        }
+        send("routing", {routing:policy});
     };
 
     function accessChanged() {

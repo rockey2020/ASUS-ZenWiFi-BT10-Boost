@@ -114,7 +114,7 @@
 <label><input type="radio" name="strategy" value="global" checked><span>全局代理</span></label>
 <label><input type="radio" name="strategy" value="regional"><span>地区分流</span></label>
 </div>
-<p id="sb-global">公网流量统一走当前节点。切回地区分流可继续使用已保存的规则。</p>
+<p id="sb-global">启用代理的设备默认走当前节点。切回地区分流可继续使用已保存的地区规则。</p>
 <div id="sb-regional" hidden>
 <p>只需为每个地区选择一次出口，IP 和域名规则会自动跟随。</p>
 <div class="sb-line sb-toolbar" id="sb-presets">
@@ -128,8 +128,30 @@
 </div>
 <div id="sb-rules"></div>
 <label id="sb-default">其他地区及未知地址<select id="sb-fallback"></select></label>
-<p class="sb-note">同一请求命中多个地区时，代理优先于直连。域名匹配适用于携带域名的手动代理请求。</p>
+<p class="sb-note">同一请求命中多个地区时，代理优先于直连。</p>
 </div>
+<details class="sb-policy" id="sb-device-policy">
+<summary>设备代理<span id="sb-device-count"></span></summary>
+<p>主局域网设备默认启用代理，包括新设备。关闭后，设备跳过透明代理，手动代理端口也会拒绝连接，请在设备上关闭手动代理。DNS 仍由 AdGuard Home 处理。</p>
+<div class="sb-line sb-filter">
+<input type="search" class="sb-field" id="sb-device-search" aria-label="搜索设备名称、IP 或输入 MAC 地址" placeholder="搜索设备或输入 MAC" maxlength="128" spellcheck="false">
+<button type="button" id="sb-device-refresh">刷新</button>
+</div>
+<p class="sb-note" id="sb-device-status" role="status"></p>
+<div id="sb-devices" aria-label="设备代理开关" role="group"></div>
+<button type="button" id="sb-device-add" hidden>关闭此 MAC 的代理</button>
+<p class="sb-note">按 MAC 地址识别，最多关闭 64 台。设备不在列表时可输入 MAC 地址，例如 02:AA:BB:CC:DD:EE。使用随机 MAC 的设备换址后需重新设置。</p>
+</details>
+<details class="sb-policy" id="sb-custom-policy">
+<summary>自定义分流<span id="sb-custom-count"></span></summary>
+<p>全局代理和地区分流都适用。启用代理的设备先按下列顺序匹配，首条命中即生效，未命中时沿用上方策略。</p>
+<div class="sb-line sb-between sb-policy-title">
+<h3>域名或 IP 段</h3>
+<button type="button" id="sb-add-custom">添加规则</button>
+</div>
+<div id="sb-custom"></div>
+<p class="sb-note">域名自动覆盖子域名，无需通配符。可匹配手动代理传入的域名和透明代理能识别的 HTTP、TLS、QUIC 域名。无法识别时按 IP 匹配。支持单个 IPv4、IPv6 地址及 CIDR 网段。</p>
+</details>
 <div class="sb-line sb-sticky" id="sb-route-actions" hidden>
 <button type="button" id="sb-route-reset">撤销修改</button>
 <button type="submit" class="sb-primary" id="sb-route-save">保存策略</button>
@@ -163,7 +185,7 @@
 <label><input type="radio" name="mode" value="transparent"><span>透明代理</span></label>
 <label><input type="radio" name="mode" value="both"><span>同时启用</span></label>
 </div>
-<p id="sb-auto" hidden>主局域网设备自动接入。公网 TCP 和 UDP 流量按策略转发，内网流量保持直连。</p>
+<p id="sb-auto" hidden>启用代理的主局域网设备自动接入。公网 TCP 和 UDP 流量按策略转发，内网流量保持直连。</p>
 <div id="sb-manual">
 <div class="sb-lan-info">
 <span>主局域网地址</span>
@@ -171,7 +193,7 @@
 <small>自动跟随路由器</small>
 </div>
 <label>代理端口<input id="sb-port" type="number" min="1024" max="65535" value="7890" required></label>
-<p>手动接入时，在设备上使用此地址和端口连接 HTTP 或 SOCKS5 代理。主局域网内无需认证。</p>
+<p>启用代理的主局域网设备可使用此地址和端口连接 HTTP 或 SOCKS5 代理，无需认证。</p>
 </div>
 <p id="sb-access-empty" hidden>请先保存一个节点，再调整全局接入方式。</p>
 </section>

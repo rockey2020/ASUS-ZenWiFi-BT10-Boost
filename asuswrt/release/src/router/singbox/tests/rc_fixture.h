@@ -42,7 +42,7 @@ static int nvram_match(const char *key, const char *val)
 }
 static const char *nvram_safe_get(const char *key)
 {
-	return !strcmp(key,"lan_ipaddr") ? (getenv("LAN") ?: "192.168.50.1") : "255.255.255.0";
+	return !strcmp(key,"lan_ipaddr") ? (getenv("LAN") ?: "192.168.123.1") : "255.255.255.0";
 }
 static int f_read(const char *path, void *b, int n)
 {

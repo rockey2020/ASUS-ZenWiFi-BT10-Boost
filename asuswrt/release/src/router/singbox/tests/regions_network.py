@@ -4,7 +4,8 @@
 Run python3 -B regions_network.py /path/to/sing-box [geo-directory [feeds-directory]].
 Requires Linux user/network namespaces, iproute2, curl, cc, json-c and OpenSSL.
 The optional paths select installed geo and feeds rule sets for firmware tests.
-SB_TEST_TPROXY=1 also exercises IPv4 TCP interception using iptables-legacy.
+SB_TEST_TPROXY=1 also exercises IPv4 TCP interception and, with an HTTP/3
+capable curl, UDP interception using iptables-legacy.
 All public IPs below are local fixtures in a namespace without internet access.
 """
 from contextlib import ExitStack, contextmanager
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import time
 
-from probe import Relay
+from probe import DEST as TLS_HOST, Relay, server_certs
 from proxy import DNS, LAN, PORT, RECORDS, SOURCE, fixture, network
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +34,7 @@ TARGETS = {
 }
 EXIT = ('127.0.0.2', 1080)
 WEB = 8181
+TLS_WEB = WEB + 1
 
 
 class SplitDNS(DNS):
@@ -60,10 +62,19 @@ class Destination(Relay):
             self.handshake()
             if self.server.path == 'second':
                 self.handshake()
-        assert self.rfile.readline(4096).startswith(b'GET ')
-        while self.rfile.readline(4096).strip():
+        if self.server.seen[-1][1] == TLS_WEB:
+            with self.tls.wrap_socket(self.connection, server_side=True) as tls:
+                with tls.makefile('rb') as reader, tls.makefile('wb') as writer:
+                    self.respond(reader, writer)
+        else:
+            self.respond(self.rfile, self.wfile)
+
+    def respond(self, reader, writer):
+        assert reader.readline(4096).startswith(b'GET ')
+        while reader.readline(4096).strip():
             pass
-        self.wfile.write(b'HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n' + self.server.path.encode())
+        marker = self.server.path.encode()
+        writer.write(b'HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n' % len(marker) + marker)
 
 
 def build(root, binary, geo, feeds, *, loopback_dns=False):
@@ -97,6 +108,9 @@ def request(cli, action=None, **params):
 def running(cli, binary):
     sp.run([cli, 'render'], check=True)
     config = cli.parent/'var/run/bt10-singbox/config.json'
+    # On slower routers or under QEMU the mixed socket can be ready several
+    # ticks before the last DoH tunnel. Wait for every TCP listener.
+    required = {item['listen_port'] for item in json.loads(config.read_bytes())['inbounds']}
     with tempfile.TemporaryFile(mode='w+') as log:
         proc = sp.Popen([binary, 'run', '-c', config], cwd=cli.parent, stdout=log, stderr=sp.STDOUT)
         try:
@@ -104,13 +118,15 @@ def running(cli, binary):
                 if proc.poll() is not None:
                     log.seek(0)
                     raise RuntimeError('sing-box exited: ' + log.read())
-                sockets = Path('/proc/net/tcp').read_text().splitlines()[1:]
-                if any(row.split()[1].endswith(f':{PORT:04X}') and row.split()[3] == '0A'
-                       for row in sockets):
+                ready = {int(row.split()[1].split(':')[-1], 16)
+                         for table in ('tcp', 'tcp6')
+                         for row in Path('/proc/net', table).read_text().splitlines()[1:]
+                         if row.split()[3] == '0A'}
+                if required <= ready:
                     break
                 time.sleep(.02)
             else:
-                raise RuntimeError('mixed listener did not start')
+                raise RuntimeError(f'listeners did not start: {required - ready}')
             yield
             assert proc.poll() is None
         finally:
@@ -128,12 +144,16 @@ def run(binary, original, geo, feeds):
         cli = build(Path(stack.enter_context(tempfile.TemporaryDirectory())), binary, geo, feeds, loopback_dns=True)
         transparent = os.getenv('SB_TEST_TPROXY') == '1'
         if transparent:
-            # Both namespaces are isolated. Our TCP destinations are already
+            trust, contexts = server_certs(cli.parent)
+            Destination.tls = contexts['good']
+            quic = 'HTTP3' in sp.check_output(['curl', '--version'], text=True)
+            # Both namespaces are isolated. Our destinations are already
             # local to lo, so PREROUTING needs no additional policy route.
             sp.run([*ns, 'ip', 'route', 'add', 'default', 'via', LAN], check=True)
-            sp.run(['iptables-legacy', '-t', 'mangle', '-A', 'PREROUTING', '-i', 'br0',
-                    '-p', 'tcp', '--dport', str(WEB), '-j', 'TPROXY', '--on-port', '17890'],
-                   check=True, env=dict(os.environ, XTABLES_LOCKFILE=str(cli.parent/'xtables.lock')))
+            for proto in (['tcp', 'udp'] if quic else ['tcp']):
+                sp.run(['iptables-legacy', '-t', 'mangle', '-A', 'PREROUTING', '-i', 'br0',
+                        '-p', proto, '--dport', f'{WEB}:{TLS_WEB}', '-j', 'TPROXY', '--on-port', '17890'],
+                       check=True, env=dict(os.environ, XTABLES_LOCKFILE=str(cli.parent/'xtables.lock')))
         dns = fixture(stack, socketserver.UDPServer(('127.0.0.1', 53), SplitDNS))
         # These real rule names receive only synthetic answers in the isolated
         # namespace. Different names deliberately share one destination IP.
@@ -164,6 +184,8 @@ def run(binary, original, geo, feeds):
             for port in [53, 853]:
                 listener(TARGETS[endpoint], port, 'direct')
         listener(LAN, WEB, 'direct')
+        if transparent:
+            listener(TARGETS['other4.test'], TLS_WEB, 'direct')
 
         def proxy(path):
             peer = fixture(stack, socketserver.ThreadingTCPServer(('127.0.0.1', 0), Destination))
@@ -187,17 +209,27 @@ def run(binary, original, geo, feeds):
         assert a != b and saved['active'] == a and not saved['routing']['enabled']
         assert {'CN', 'JP'} <= set(saved['regions'])
 
-        def check(name, path, port=WEB, proto='socks5h'):
+        def check(name, path, port=WEB, proto='socks5h', *, header=None):
             for seen in (dns.seen, direct, first.seen, second.seen):
                 seen.clear()
             host = f'[{name}]' if ':' in name else name
             url = f'{proto}://{LAN}:{PORT}' if proto else ''
+            options = ['-H', 'Host: ' + header] if header else []
+            target_url = f'http://{host}:{port}/'
+            if port == TLS_WEB:
+                options = ['--cacert', trust, '--resolve', f'{TLS_HOST}:{port}:{host}']
+                target_url = f'https://{TLS_HOST}:{port}/'
             result = sp.run([*ns, 'curl', '-q', '-gfsS', '--max-time', '5', '--noproxy', '',
-                             '--proxy', url, f'http://{host}:{port}/'],
+                             '--proxy', url, *options, target_url],
                             capture_output=True, timeout=7)
             records = [direct, first.seen, second.seen]
-            event = (name, path, port, result.returncode, result.stderr, records, dns.seen)
+            event = (name, header, path, port, result.returncode, result.stderr, records, dns.seen)
+            name = name.lower().rstrip('.')
             assert not active_hosts.intersection(q[0] for q in dns.seen), event
+            if header or port == TLS_WEB:
+                # Routing should not turn an untrusted Host or SNI into a
+                # new destination, trigger a lookup, or replace a SOCKS name.
+                assert not any(q[0] == (header or TLS_HOST).lower() for q in dns.seen), event
             if (name.endswith('.test') or name in names) and port == WEB:
                 assert any(q[0] == name for q in dns.seen), event
             if path is None:
@@ -332,11 +364,90 @@ def run(binary, original, geo, feeds):
             verify('second', 'second', 'second')
             check('www.baidu.com', 'second')
             check('www.google.com', 'second')
+            if transparent:
+                check(TARGETS['other4.test'], 'second', TLS_WEB, proto=None)
             config = json.loads((cli.parent/'var/run/bt10-singbox/config.json').read_bytes())
             assert 'rule_set' not in config['route']
         print('PASS disabling regional routing restores global proxy and unloads supplemental files')
         if transparent:
             print('PASS IPv4 TCP TPROXY interception across global, regional and supplemental policies')
+
+        # Specific domains overlap broader suffixes and IPs deliberately.
+        # The selected rule decides only the egress; the original IP stays intact.
+        names.update({'override.test': TARGETS['other4.test'], 'cdn.override.test': TARGETS['cn4.test'],
+                      'proxy.override.test': TARGETS['cn4.test'], 'notoverride.test': TARGETS['other4.test'],
+                      'ipfirst.test': TARGETS['jp4.test']})
+        RECORDS.update(names)
+        custom = [dict(value=value, target=target) for value, target in (
+            ('proxy.override.test', -1), ('override.test', 0), (TLS_HOST, 0),
+            ('dns.cloudflare.com', 0), ('dns.google', 0), ('doh.opendns.com', 0), ('google.com', 0),
+            ('filtered.test', 0), ('local.test', 0), ('absent.test', -1),
+            ('133.11.1.0/24', 0), ('ipfirst.test', -1), ('223.5.5.5', -1),
+            ('2400:3200::/48', -1), ('2001:200::1', 0), ('2001:4860:4860::/64', 0))]
+        for enabled in (False, True):
+            rules = [dict(country='CN', target=0), dict(country='JP', target=a)]
+            request(cli, 'routing', routing=dict(enabled=enabled, fallback=-1, rules=rules, custom=custom))
+            with running(cli, binary):
+                check_tunnel('second')
+                check('override.test', 'direct', proto='http')
+                check('OVERRIDE.test.', 'direct')
+                check('cdn.override.test', 'direct')
+                check('proxy.override.test', 'second')
+                check('notoverride.test', 'second')
+                check('www.google.com', 'direct')
+                check('ipfirst.test', 'direct', header='proxy.override.test')
+                for name in TARGETS:
+                    path = 'direct' if name.startswith('jp') or name == 'other6.test' else 'second'
+                    check(name, path)
+                    check(TARGETS[name], path, proto='http')
+                for blocked in ('filtered.test', 'local.test', 'absent.test'):
+                    check(blocked, None)
+                for port in (53, 853):
+                    check(TARGETS['cn4.test'], None, port)
+                    check('cdn.override.test', None, port)
+                if transparent:
+                    ip = TARGETS['other4.test']
+                    check(ip, 'direct', proto=None, header='cdn.OVERRIDE.test')
+                    check(TARGETS['jp4.test'], 'second', proto=None, header='proxy.override.test')
+                    check(ip, 'second', proto=None, header='www.baidu.com')
+                    check(ip, 'direct', TLS_WEB, proto=None)
+                    check(TARGETS['jp4.test'], 'direct', proto=None)
+                    if quic and not enabled:
+                        # Only the hostname can select direct for this IP.
+                        # The UDP origin deliberately stays silent; verify
+                        # sing-box forwarded the Initial from its own socket.
+                        dns.seen.clear()
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+                            sink.bind((ip, TLS_WEB))
+                            sink.settimeout(2)
+                            sp.run([*ns, 'curl', '-q', '--http3-only', '--max-time', '1', '--proxy', '',
+                                    '--resolve', f'{TLS_HOST}:{TLS_WEB}:{ip}', f'https://{TLS_HOST}:{TLS_WEB}/'],
+                                   capture_output=True, timeout=4)
+                            hello, (peer, _) = sink.recvfrom(65535)
+                            assert len(hello) >= 1200 and peer == ip and not dns.seen, (peer, dns.seen)
+                        print('PASS QUIC Initial routed by SNI, no extra DNS lookup or UDP destination change')
+            print('PASS ordered custom rules, IPv4/IPv6, AGH guards and forced DoH in',
+                  'regional mode' if enabled else 'global mode')
+        if transparent:
+            print('PASS HTTP Host and TLS SNI route without rewriting the original TCP destination')
+
+        # Move a domain before the overlapping CIDR and switch the active
+        # node. A regional edit from an older page must not drop the list.
+        priority = [dict(value='ipfirst.test', target=-1), dict(value='133.11.1.0/24', target=0)]
+        request(cli, 'routing', routing=dict(enabled=False, fallback=-1, rules=[], custom=priority))
+        request(cli, 'select', id=a)
+        active_hosts = {'first.test'}
+        policy(True, 0, 0, 0)
+        with running(cli, binary):
+            check_tunnel('first')
+            check('ipfirst.test', 'first')
+            check(TARGETS['jp4.test'], 'direct')
+        request(cli, 'routing', routing=dict(enabled=True, fallback=0, rules=[], custom=[]))
+        with running(cli, binary):
+            check('ipfirst.test', 'direct')
+            config = json.loads((cli.parent/'var/run/bt10-singbox/config.json').read_bytes())
+            assert not any(rule.get('action') == 'sniff' for rule in config['route']['rules'])
+        print('PASS custom rule reordering, active node switch, legacy edit and explicit removal')
 
 
 if __name__ == '__main__':

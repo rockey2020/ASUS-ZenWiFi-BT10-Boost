@@ -89,10 +89,12 @@ static int retire_boost(Json *catalog)
 	return 1;
 }
 
-static int valid_routing(Json *catalog, Json *routing)
+#include "policy.h"
+
+static int valid_regions(Json *catalog, Json *routing)
 {
 	Json *rules = get(routing,"rules");
-	if (!fields(routing,"enabled rules fallback") || count(rules)<0 ||
+	if (!fields(routing,"enabled rules fallback custom bypass") || count(rules)<0 ||
 	    count(rules)>SB_RULE_LIMIT || !valid_target(catalog,get(routing,"fallback")) ||
 	    !json_object_is_type(get(routing,"enabled"),json_type_boolean)) return 0;
 	for (int i=0; i<count(rules); ++i) {
@@ -133,7 +135,9 @@ static int valid_catalog(Json *p)
 		    number(node,"id")>number(p,"revision") ||
 		    node!=find_node(p,number(node,"id")) || !valid_pair(node) || chain_error(node)) return 0;
 	}
-	return valid_routing(p,get(p,"routing"));
+	Json *policy=get(p,"routing");
+	return valid_regions(p,policy) && valid_bypass(get(policy,"bypass")) &&
+	       valid_custom(get(policy,"custom"));
 }
 
 static Json *region_list(void)

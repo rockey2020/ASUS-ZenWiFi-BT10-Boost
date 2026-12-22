@@ -29,19 +29,28 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1],"schedule_feeds")) { sb_geo_schedule(1); return 0; }
 	if (!strcmp(argv[1],"feeds_version")) {
 		char feeds[13];
-		if (sb_settings(&enabled,&mode,&port,NULL,NULL,feeds)) return 1;
+		if (sb_settings(&enabled,&mode,&port,NULL,NULL,feeds,NULL)) return 1;
 		puts(feeds);
 		return 0;
 	}
 	if (!strcmp(argv[1],"geo_version")) {
 		int version;
-		if (sb_settings(&enabled,&mode,&port,NULL,&version,NULL)) return 1;
+		if (sb_settings(&enabled,&mode,&port,NULL,&version,NULL,NULL)) return 1;
 		printf("%d\n",version);
 		return 0;
 	}
 	if (!strcmp(argv[1],"settings")) {
-		if (sb_settings(&enabled,&mode,&port,NULL,NULL,NULL)) return 1;
+		if (sb_settings(&enabled,&mode,&port,NULL,NULL,NULL,NULL)) return 1;
 		printf("%d %d %d\n",enabled,mode,port);
+		return 0;
+	}
+	if (!strcmp(argv[1],"bypass")) {
+		struct sb_bypass devices;
+		if (sb_settings(&enabled,&mode,&port,NULL,NULL,NULL,&devices)) return 1;
+		for (int i=0; i<devices.count; ++i) {
+			const unsigned char *m=devices.mac[i];
+			printf("%02X:%02X:%02X:%02X:%02X:%02X\n",m[0],m[1],m[2],m[3],m[4],m[5]);
+		}
 		return 0;
 	}
 	result = sb_request(!strcmp(argv[1],"get") ? NULL : argv[1],ip,0,8080,8443,&notify);

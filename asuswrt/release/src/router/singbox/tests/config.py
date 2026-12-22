@@ -253,6 +253,64 @@ with tempfile.TemporaryDirectory() as tmp:
                     routes(2,rules=[dict(country="..",target=-1)]),routes(2,enabled=1)]:
         request(invalid,False)
     assert profile.read_bytes() == stored
+    # Each rejected edit must leave DNS, the running generation, and JFFS untouched.
+    assert sp.check_output([cli,"bypass"]) == b""
+    devices = [f"02:00:00:00:01:{i:02X}" for i in range(65)]
+    for bad in (False, {}, [None], devices, ["00:00:00:00:00:00"], ["01:02:03:04:05:06"],
+                ["ff:ff:ff:ff:ff:ff"], ["02:00:00:00:00"], ["02:00:00:00:00:0g"],
+                [devices[0]+"\n"], [devices[1]+"\x00"], [devices[12],devices[12].lower()]):
+        assert request(routes(2,bypass=bad), False)["error"] == "Invalid device list"
+    def custom(value, target=0):
+        return dict(value=value, target=target)
+    for invalid in ("", " ", ".com", "example", "a..org", "bad-.com", "-test.org", "a.123",
+                    "a"*64+".com", "bad.example:443", "http://a.org", "a.org/b", "*", "*.test",
+                    "a.org\0b", "127.300.0.1", "1.2.3.4/0", "8.8.8.1/24", "9.8.0.0/016",
+                    "8.0.0.0/-1", "8.0.0.0/33", "2001:db8::/129", "::/0", "2001::1/64",
+                    "::ffff:10.0.0.1", "fe80::1%br0", "a::/64/128", "1.1.1.1/", None):
+        assert request(routes(2,custom=[custom(invalid)]),False)["error"]=="Invalid custom rule"
+    for invalid in ({}, [False], [custom("a.org",True)], [custom("a.org",2)],
+                    [custom("x.org", -2)], [dict(custom("a.org"),action="route")],
+                    [custom("x.org"),custom("X.ORG.",-1)], [custom("8.8.8.8"),custom("8.8.8.8/32")],
+                    [custom("2001::1/128"),custom("2001:0::1")],
+                    [custom(f"x{i}.com") for i in range(65)]):
+        assert request(routes(2,custom=invalid),False)["error"]=="Invalid custom rule"
+    assert profile.read_bytes()==stored and dns_mode()==1
+    print("PASS reject invalid or duplicate MAC, suffix, IPv4/IPv6 networks and unsafe policy targets")
+
+    custom_list=[custom("Video.Test."),custom("2001:0:0::/48",-1),custom("8.8.8.8/32")]
+    request(routes(2,enabled=False,bypass=[devices[12].lower()],custom=custom_list),notify=1)
+    assert request()["routing"]["custom"]==[custom("video.test"),custom("2001::/48",-1),custom("8.8.8.8")]
+    assert request()["routing"]["bypass"]==[devices[12]]
+    assert sp.check_output([cli,"bypass"],text=True).strip()==devices[12]
+    sp.run([cli,"render"],check=True)
+    rendered=json.loads(runtime.read_bytes())
+    assert "rule_set" not in rendered["route"] and rendered["route"]["final"]=="proxy"
+    assert [x["tag"] for x in rendered["outbounds"]].count("direct")==1
+    matching=rendered["route"]["rules"]
+    assert matching[0]["inbound"]==["doh-0","doh-1","doh-2"]
+    assert [r["action"] for r in matching[1:5]]==["reject","resolve","reject","reject"]
+    if any(x["type"]=="tproxy" for x in rendered["inbounds"]):
+        assert matching[5]["action"]=="sniff" and matching[5]["inbound"]=="tproxy"
+    assert [r["outbound"] for r in matching[-3:]]==["direct","proxy","direct"]
+    request(routes(2,custom=[]),False)
+    request(routes(3),notify=1)  # Cached old UI only changes regions.
+    assert request()["routing"]["bypass"]==[devices[12]]
+    assert len(request()["routing"]["custom"])==3
+    request(routes(4,bypass=[],custom=[]),notify=1)
+    assert sp.check_output([cli,"bypass"])==b""
+    sp.run([cli,"render"],check=True)
+    assert "sniff" not in runtime.read_text()
+    large=[custom(f"{i:02d}." + ("a"*61+".")*4+"io") for i in range(64)]
+    request(routes(5,bypass=devices[:64],custom=large),notify=1)
+    assert len(request()["routing"]["custom"])==64
+    assert sp.check_output([cli,"bypass"],text=True).splitlines()==devices[:64]
+    damaged=json.loads(profile.read_bytes())
+    damaged["routing"]["bypass"][0]="invalid"
+    profile.write_text(json.dumps(damaged))
+    assert request()["unreadable"] and dns_mode()==-1
+    assert sp.run([cli,"render"]).returncode and sp.run([cli,"bypass"]).returncode
+    profile.write_bytes(stored)
+    print("PASS device and custom policies persist, normalize, clear, survive legacy edits and fail closed")
     request(routes(2),notify=1)
     sp.run([cli,"render"],check=True)
     actual = json.loads(runtime.read_bytes())["route"]

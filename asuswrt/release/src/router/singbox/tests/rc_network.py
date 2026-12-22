@@ -9,6 +9,7 @@ from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import signal
 import socket
@@ -21,11 +22,11 @@ import time
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent
-LAN = '192.168.50.1'
+LAN = '192.168.123.1'
 WAN = '192.168.52.1'
 PUBLIC = '93.184.216.34'
 PUBLIC6 = '2606:4700:4700::1111'
-LAN6 = '2a01:db8:50::1'
+LAN6 = '2a01:db8:123::1'
 MARK = 'BT10_SB_'
 run = lambda *cmd, **kw: sp.run(cmd, check=True, **kw)
 
@@ -62,7 +63,7 @@ int main(int argc, char **argv) {
     if not flags:
         flags = sp.check_output(['pkg-config', '--cflags', '--libs', 'json-c'], text=True)
     run('cc', '-Wall', '-Werror', '-Wno-sign-compare', '-I', HERE, '-I', SOURCE.parent / 'rc',
-        f'-DSB_ROOT="{work}"', f'-DSB_BINARY="{binary}"', '-x', 'c', '-', SOURCE / 'config.c',
+        f'-DSB_ROOT="{work}"', f'-DSB_BINARY="{binary}"', '-x', 'c', '-', '-x', 'none', SOURCE / 'config.c',
         *shlex.split(flags), "-lssl", "-lcrypto", '-o', work / 'controller', input=code, text=True)
 
 
@@ -111,6 +112,27 @@ class Relay(socketserver.StreamRequestHandler):
                 srv.sendto(data[:end+2] + b'echo:' + data[end+2:], peer)
 
 
+def direct_echo():
+    """Run on the isolated WAN peer. Responses distinguish ordinary forwarding from the relay."""
+    sockets = []
+    for family, host in ((socket.AF_INET, PUBLIC), (socket.AF_INET6, PUBLIC6)):
+        for typ in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            sock = socket.socket(family, typ)
+            sock.bind((host, 443))
+            if typ == socket.SOCK_STREAM:
+                sock.listen()
+            sockets.append(sock)
+    print('ready', flush=True)
+    while True:
+        for sock in select.select(sockets, [], [])[0]:
+            if sock.type == socket.SOCK_STREAM:
+                with sock.accept()[0] as client:
+                    client.sendall(b'direct:' + client.recv(2048))
+            else:
+                data, peer = sock.recvfrom(2048)
+                sock.sendto(b'direct:' + data, peer)
+
+
 def probe(host, port, mode):
     if mode.startswith('udp'):
         with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -121,7 +143,8 @@ def probe(host, port, mode):
             except OSError:
                 assert mode == 'udp-blocked', (host, port, mode)
                 return
-            assert mode == 'udp' and data == b'echo:forwarded' and peer[:2] == (host,int(port))
+            expected = b'direct:' if mode == 'udp-direct' else b'echo:'
+            assert mode != 'udp-blocked' and data == expected + b'forwarded' and peer[:2] == (host,int(port))
         return
     try:
         sock = socket.create_connection((host, int(port)), timeout=.4)
@@ -134,9 +157,10 @@ def probe(host, port, mode):
         if mode == 'mixed':
             sock.sendall(b'\x05\x01\x00')
             assert sock.recv(2) == b'\x05\x00'
-        elif mode == 'transparent':
+        elif mode in ('transparent', 'direct'):
             sock.sendall(b'forwarded\n')
-            assert sock.recv(100) == b'echo:forwarded\n'
+            expected = b'direct:' if mode == 'direct' else b'echo:'
+            assert sock.recv(100) == expected + b'forwarded\n'
         else:
             assert mode == 'open'
 
@@ -190,7 +214,7 @@ def main(work, original):
         relay.seen = []
         threading.Thread(target=relay.serve_forever,daemon=True).start()
         stack.callback(relay.shutdown)
-        lan = peer(stack, 'br0', 50)
+        lan = peer(stack, 'br0', 123)
         guest = peer(stack, 'br52', 51)
         wan = peer(stack, 'wan0', 52)
         stack.callback(rc, 'stop')
@@ -241,7 +265,7 @@ def main(work, original):
             check(ns, LAN6,17890,'blocked')
         assert len(relay.seen) == 4
         assert rc('check', REPEATER='1') == 'stop_singbox'
-        assert rc('check', LAN='192.168.50.3') == 'stop_singbox'
+        assert rc('check', LAN='192.168.123.3') == 'stop_singbox'
         print('PASS disabled, AP, LAN change, port collision, WAN/guest isolation, TCP transparent, DNS exceptions')
         for table, path in [('filter','/tmp/filter_rules'),('mangle','firewall')]:
             run('iptables-restore', input=f'*{table}\nCOMMIT\n', text=True)
@@ -259,6 +283,8 @@ def main(work, original):
             ('ip','-4','rule','del','pref','60'),
             ('ip','-6','rule','del','pref','60'),
             ('ip','-4','route','del','local','default','dev','lo','table','17890'),
+            ('ip6tables','-t','mangle','-F','BT10_SB_TP'),
+            ('iptables','-t','mangle','-F','BT10_SB_TP'),
             ('ip6tables','-t','mangle','-F'),
             ('iptables','-t','mangle','-F'),
         ]:
@@ -294,12 +320,85 @@ def main(work, original):
         assert not rc('check') and not failed.exists()
         print('PASS firewall reload, duplicate suppression, crash recovery, mode updates, disable and cleanup')
 
+        # Put the test addresses behind WAN. A blocked or simply dropped request
+        # cannot be mistaken for a successful direct connection.
+        for family, public, router, width, knob in [
+            ('-4', PUBLIC, '192.168.52.2', 32, 'ipv4/ip_forward'),
+            ('-6', PUBLIC6, '2a01:db8:52::2', 128, 'ipv6/conf/all/forwarding')
+        ]:
+            (Path('/proc/sys/net') / knob).write_text('1\n')
+            run(*wan, 'ip', family, 'addr', 'add', f'{public}/{width}', 'dev', 'client',
+                *(['nodad'] if family == '-6' else []))
+            run('ip', family, 'route', 'add', public, 'via', router, 'dev', 'wan0')
+        echo = stack.enter_context(sp.Popen([*wan, sys.executable, '-B', __file__, 'direct'],
+                                           stdout=sp.PIPE, text=True))
+        stack.callback(echo.terminate)
+        assert echo.stdout.readline().strip() == 'ready'
+        mac = json.loads(sp.check_output([*lan, 'ip', '-j', 'link', 'show', 'client']))[0]['address']
+        def devices(exceptions):
+            policy = dict(enabled=False, fallback=-1, rules=[], bypass=exceptions)
+            server_api(1, action='routing', routing=policy, revision=server_api()['revision'])
+            assert rc('check') == 'restart_singbox'
+            rc('start')
+            assert rc('pid') and not rc('check')
+        def paths(enabled):
+            check(lan, LAN, 7890, 'mixed' if enabled else 'blocked')
+            for host in (PUBLIC, PUBLIC6):
+                check(lan, host, 443, 'transparent' if enabled else 'direct')
+                check(lan, host, 443, 'udp' if enabled else 'udp-direct')
+        save('both')
+        rc('start')
+        paths(True)
+        previous = rc('pid')
+        devices([mac])
+        assert rc('pid') != previous
+        paths(False)
+        for tool in ('iptables', 'ip6tables'):
+            run(tool + '-restore', input='*mangle\nCOMMIT\n*filter\nCOMMIT\n', text=True)
+        rc('firewall')
+        rc('firewall')
+        for v6 in (False, True):
+            assert view(v6).lower().count('--mac-source ' + mac) == (1 if v6 else 2)
+        paths(False)
+        # Another device reusing the exact IPv4 and IPv6 addresses must still be proxied.
+        alias = '02:00:00:00:00:42'
+        run(*lan, 'ip', 'link', 'set', 'client', 'address', alias)
+        for address in ('192.168.123.2', '2a01:db8:123::2'):
+            run('ip', 'neigh', 'replace', address, 'lladdr', alias, 'dev', 'br0')
+        paths(True)
+        devices([mac, alias] + [f'02:11:22:33:44:{i:02X}' for i in range(62)])
+        paths(False)
+        rc('/tmp/filter_rules', FAIL_RESTORE='1')
+        assert not rc('pid') and rc('check') == 'restart_singbox'
+        rc('start')
+        paths(False)
+        devices([])
+        assert '--mac-source' not in view() and '--mac-source' not in view(True)
+        paths(True)
+        rc('stop')
+        clean()
+        save('mixed')
+        rc('start')
+        devices([alias])
+        check(lan, LAN, 7890, 'blocked')
+        for chain in ('BT10_SB_IN', 'BT10_SB_ACL'):
+            run('iptables', '-F', chain)
+            assert rc('check') == 'restart_singbox', chain
+            rc('start')
+            assert rc('pid') and not rc('check'), chain
+            check(lan, LAN, 7890, 'blocked')
+        rc('stop')
+        clean()
+        print('PASS per-MAC IPv4/IPv6 TCP/UDP direct paths, mixed ACL, address reuse, reload and opt-in', flush=True)
+
         # Create servers through the real API with no client profile.
         profile.unlink()
         ids = []
         for revision, (scope, typ) in enumerate([('lan','ws'), ('wan','ws'), ('wan','hysteria2')]):
             server = dict(name='test-' + str(revision), type=typ, scope=scope,
-                          port=34567 + revision, host=scope + '.example.org', enabled=True)
+                          port=34567 + revision, enabled=True)
+            if scope == 'wan':
+                server['host'] = 'wan.example.org'
             if typ == 'ws':
                 server['path'] = '/connect'
             reply = server_api(2, action='srv_save', srv_revision=revision, id=0, server=server,
@@ -309,7 +408,7 @@ def main(work, original):
         def server_down():
             assert MARK+'SRV' not in view() and not rc('server_pid')
             assert not (server_dir/'config.json').exists() and not (server_dir/'state').exists()
-        for invalid in ({'REPEATER':'1'}, {'IFACE':'wan0'}, {'LAN':'192.168.50.3'}):
+        for invalid in ({'REPEATER':'1'}, {'IFACE':'wan0'}, {'LAN':'192.168.123.3'}):
             rc('server_start', **invalid)
             server_down()
         for failure in ({'FAIL_RESTORE':'1'}, {'WAN_ADMIN_PORT':'34568'}, {'SSH_PORT':'34568'}):
@@ -405,6 +504,8 @@ def main(work, original):
 if __name__ == '__main__':
     if sys.argv[1] == 'probe':
         probe(*sys.argv[2:])
+    elif sys.argv[1] == 'direct':
+        direct_echo()
     elif sys.argv[1] == 'run':
         main(*sys.argv[2:])
     else:

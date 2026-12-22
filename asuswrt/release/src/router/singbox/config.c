@@ -20,7 +20,9 @@
 
 typedef struct json_object Json;
 #define MASK "********"
-#define PROFILE_MAX (SB_REQUEST_MAX * 40)
+/* Only routing needs the larger request budget (64 full-length domains). */
+#define ITEM_REQUEST_MAX 12288
+#define PROFILE_MAX (ITEM_REQUEST_MAX * 40)
 
 static Json *get(Json *o, const char *name)
 {
@@ -358,13 +360,26 @@ int sb_process(pid_t pid, const char *config)
 	       !memcmp(cmd, prefix, sizeof(prefix)) && !memcmp(cmd + sizeof(prefix), config, strlen(config) + 1);
 }
 
-int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version, char *feeds)
+int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version,
+                char *feeds, struct sb_bypass *bypass)
 {
 	Json *o = read_profile();
 	if (!o) return -1;
 	*enabled = json_object_get_boolean(get(o,"enabled"));
 	*mode = mode_of(o);
 	Json *routing=get(o,"routing");
+	if (bypass) {
+		Json *list = get(routing,"bypass");
+		memset(bypass,0,sizeof(*bypass));
+		/* read_profile validated and bounded each MAC before this conversion. */
+		for (int i=0; i<count(list); ++i) {
+			if (!parse_mac(json_object_array_get_idx(list,i),bypass->mac[i])) {
+				json_object_put(o);
+				return -1;
+			}
+			bypass->count++;
+		}
+	}
 	int regional=json_object_get_boolean(get(routing,"enabled"));
 	if (geo_version) *geo_version=regional ? geo_active(0).version : 0;
 	if (feeds) {
@@ -584,30 +599,82 @@ static int set_route(Json *route, int active, int target, const char *name, cons
 	Json *choice=json_object_new_object();
 	node_tag(tag,sizeof(tag),target,active,0);
 	json_object_object_add(choice,"rule_set",json_object_new_string(name));
+	/* A custom suffix enables sniffing. Never let the newly visible name
+	 * change which unrelated transparent flows match the old domain feeds. */
+	if (!strcmp(name,"dw-cn") || !strcmp(name,SB_PROXY_FEED))
+		json_object_object_add(choice,"inbound",json_object_new_string("mixed"));
 	json_object_object_add(choice,"action",json_object_new_string("route"));
 	json_object_object_add(choice,"outbound",json_object_new_string(tag));
 	json_object_array_add(get(route,"rules"),choice);
 	return 1;
 }
 
-/* Always resolve through AdGuard and reject private/DNS destinations before
- * any regional domain/IP rule. The global mode never loads additional sets. */
+static int is_network(const char *value)
+{
+	return strchr(value,'/') || literal_ip(value);
+}
+
+/* These rules follow the forced DoH route, DNS/private guards and AGH lookup.
+ * Sniff metadata on transparent flows only. Never rewrite the destination or
+ * trust an HTTP Host header in place of the explicit mixed-proxy address. */
+static int custom_routes(Json *root, Json *profile, Json *custom, int *direct)
+{
+	Json *rules=get(get(root,"route"),"rules");
+	if (mode_of(profile)&SB_TRANSPARENT) {
+		for (int i=0; i<count(custom); ++i) {
+			if (is_network(str(json_object_array_get_idx(custom,i),"value"))) continue;
+			Json *sniff=parse("{\"inbound\":\"tproxy\",\"action\":\"sniff\","
+			                  "\"sniffer\":[\"http\",\"tls\",\"quic\"],\"timeout\":\"300ms\"}");
+			if (!sniff) return 0;
+			json_object_array_add(rules,sniff);
+			break;
+		}
+	}
+	for (int i=0; i<count(custom); ++i) {
+		Json *item=json_object_array_get_idx(custom,i);
+		const char *value=str(item,"value");
+		int proxy=number(item,"target")==-1;
+		Json *rule=json_object_new_object();
+		if (!rule) return 0;
+		if (is_network(value)) {
+			json_object_object_add(rule,"ip_cidr",json_object_new_string(value));
+		} else {
+			/* An absolute DNS name can include a final root dot. */
+			char fqdn[255];
+			snprintf(fqdn,sizeof(fqdn),"%s.",value);
+			Json *suffixes=json_object_new_array();
+			json_object_array_add(suffixes,json_object_new_string(value));
+			json_object_array_add(suffixes,json_object_new_string(fqdn));
+			json_object_object_add(rule,"domain_suffix",suffixes);
+		}
+		json_object_object_add(rule,"action",json_object_new_string("route"));
+		json_object_object_add(rule,"outbound",json_object_new_string(proxy ? "proxy" : "direct"));
+		json_object_array_add(rules,rule);
+		if (!proxy) *direct=1;
+	}
+	return 1;
+}
+
+/* The global mode honors explicit exceptions but never loads regional sets. */
 static int add_routes(Json *root, Json *profile)
 {
 	Json *policy = get(profile,"routing"), *nodes = get(profile,"nodes");
 	Json *route = get(root,"route"), *rules = get(policy,"rules");
 	int active = number(profile,"active");
 	char tag[32];
-	if (!json_object_get_boolean(get(policy,"enabled"))) return 1;
+	int regional=json_object_get_boolean(get(policy,"enabled"));
+	int needs_direct=regional && referenced(policy,0);
+	if (!custom_routes(root,profile,get(policy,"custom"),&needs_direct)) return 0;
+	if (needs_direct) {
+		Json *direct = parse("{\"type\":\"direct\",\"tag\":\"direct\"}");
+		if (!direct) return 0;
+		json_object_array_add(get(root,"outbounds"),direct);
+	}
+	if (!regional) return 1;
 	for (int i=0; i<count(nodes); ++i) {
 		Json *node = json_object_array_get_idx(nodes,i);
 		int id = number(node,"id");
 		if (id!=active && referenced(policy,id) && !add_pair(root,node,id,active)) return 0;
-	}
-	if (referenced(policy,0)) {
-		Json *direct = parse("{\"type\":\"direct\",\"tag\":\"direct\"}");
-		if (!direct) return 0;
-		json_object_array_add(get(root,"outbounds"),direct);
 	}
 	int fallback=number(policy,"fallback"), cn=fallback;
 	node_tag(tag,sizeof(tag),fallback,active,0);
@@ -859,7 +926,13 @@ static const char *apply_change(Json *catalog, Json *p, const char *action, int 
 		*draft_check = *id!=number(catalog,"active") &&
 			!(json_object_get_boolean(get(policy,"enabled")) && referenced(policy,*id));
 	} else if (!strcmp(action,"routing") && fields(p,"action routing")) {
-		if (!valid_routing(catalog,get(p,"routing"))) return "Invalid region or target";
+		Json *next=get(p,"routing");
+		if (!valid_regions(catalog,next)) return "Invalid region or target";
+		/* A cached older WebUI only edits regions. Clearing a list requires []. */
+		if (!get(next,"bypass")) copy_key(next,policy,"bypass");
+		if (!get(next,"custom")) copy_key(next,policy,"custom");
+		if (!valid_bypass(get(next,"bypass"))) return "Invalid device list";
+		if (!valid_custom(get(next,"custom"))) return "Invalid custom rule";
 		copy_key(catalog,p,"routing");
 	} else if (word(action,"select delete") && fields(p,"action id") && get(p,"id") && *id) {
 		if (!strcmp(action,"select")) {
@@ -899,7 +972,8 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		goto done;
 	}
 	if (strlen(body) > SB_REQUEST_MAX || !(p = parse(body)) ||
-	    !text_ok(get(p,"action"),12)) {
+	    !text_ok(get(p,"action"),12) ||
+	    (strlen(body)>ITEM_REQUEST_MAX && strcmp(str(p,"action"),"routing"))) {
 		err = "Invalid JSON request";
 		goto done;
 	}

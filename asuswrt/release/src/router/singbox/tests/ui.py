@@ -1140,6 +1140,99 @@ def test(browser, root):
     page.evaluate("document.querySelector('#tabMenu').parentElement.style.marginTop = ''")
     assert not errors, errors
     print("PASS literal tag rendering, password masking and responsive widths")
+
+    # Every selector in the editors and dialogs needs the same inset focus
+    # indicator and chevron gutter, including dynamically created rows.
+    page.keyboard.press("Tab")
+    for control in (countries.first, countries.last, sb("fallback")):
+        control.focus()
+        assert control.evaluate("""el => {
+            const css = getComputedStyle(el);
+            return css.outlineStyle !== "none" && parseFloat(css.outlineOffset) <= -parseFloat(css.outlineWidth);
+        }""")
+    assert page.locator("#sb select").evaluate_all("""items => items.every(el => {
+        const css = getComputedStyle(el);
+        return css.appearance === 'none' && css.backgroundImage !== 'none' && parseFloat(css.paddingRight) >= 34;
+    })""")
+    print("PASS shared select gutters and unclipped focus at both ends of the region list")
+
+    # Simulate the ASUS network map, including names supplied by LAN devices.
+    page.evaluate("""() => {
+        const mac = "02:00:00:00:12:34";
+        window.httpApi = {hookGetAsync(q) {
+            if (q.data !== "get_clientlist") throw new Error("wrong hook");
+            q.success({maclist:[mac, "guest", "gateway"],
+                [mac]:{mac:mac.toLowerCase(), isOnline:"1", ip:"192.168.123.36", nickName:"<img> TV"},
+                guest:{mac:"02:00:00:00:12:35", isOnline:1, sdn_idx:2},
+                gateway:{mac:"02:00:00:00:12:36", isOnline:1, isGateway:1}});
+        }};
+    }""")
+    previous = reads[-1]["routing"]
+    expect(sb("device-count")).to_have_text("全部设备已启用")
+    sb("device-policy").locator("summary").click()
+    switches = sb("devices").get_by_role("switch")
+    expect(switches).to_have_count(1)
+    expect(switches.first).to_be_checked()
+    expect(sb("devices")).to_contain_text("<img> TV")
+    expect(sb("devices").locator("img")).to_have_count(0)
+    switches.first.uncheck()
+    sb("device-search").fill("ff:ff:ff:ff:ff:ff")
+    expect(sb("device-add")).to_be_hidden()
+    sb("device-search").fill("02-aa-bb-cc-dd-ee")
+    click("device-add")
+    sb("device-search").fill("")
+    expect(switches).to_have_count(2)
+    page.evaluate("() => { httpApi.hookGetAsync = q => q.error(); }")
+    click("device-refresh")
+    expect(sb("device-status")).to_contain_text("无法刷新")
+    expect(switches.first).not_to_be_checked()
+    expect(switches.last).not_to_be_checked()
+    sb("custom-policy").locator("summary").click()
+    values = sb("custom").locator("input")
+    for value in ("EXAMPLE.com.", "192.0.2.0/24", "2001:db8::/32"):
+        click("add-custom")
+        values.last.fill(value)
+    sb("custom").locator("select").first.select_option("-1")
+    sb("custom").locator("[data-action=up]").last.click()
+    expect(values.last).to_have_value("192.0.2.0/24")
+    page.once("dialog", lambda dialog: dialog.accept())
+    click("bypass-cn")
+    global_proxy.click()
+    with page.expect_response("**/singbox.cgi"):
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    assert_widths("custom", "custom")
+    before = profile.read_bytes()
+    for bad in ("example.COM", "192.0.2.1/24", "::ffff:192.0.2.5", "https://example.com"):
+        values.last.fill(bad)
+        click("route-save")
+        expect(values.last).to_be_focused()
+        expect(values.last).to_have_attribute("aria-invalid","true")
+        assert before == profile.read_bytes()
+    values.last.fill("192.0.2.0/24")
+    applied = post("route-save", "routing")["routing"]
+    assert applied["bypass"] == ["02:00:00:00:12:34","02:AA:BB:CC:DD:EE"]
+    assert applied["custom"] == [dict(value="example.com",target=-1), dict(value="2001:db8::/32",target=0),
+                                 dict(value="192.0.2.0/24",target=0)]
+    assert not applied["enabled"] and applied == reads[-1]["routing"]
+    switches.first.check()
+    values.first.fill("change.example")
+    click("route-reset")
+    expect(values.first).to_have_value("example.com")
+    expect(switches.first).not_to_be_checked()
+    for toggle in switches.all():
+        toggle.check()
+    for _ in applied["custom"]:
+        sb("custom").locator("[data-action=delete]").first.click()
+    cleared = post("route-save", "routing")["routing"]
+    assert cleared["bypass"] == cleared["custom"] == []
+    assert not any(reads[-1]["routing"].get(k) for k in ("bypass","custom"))
+    # Restore the earlier regional policy via an independent administrator.
+    restore = dict(action="routing", routing=previous, revision=reads[-1]["revision"])
+    assert '"ok":true' in sp.check_output([cli, json.dumps(restore)], text=True)
+    poll()
+    sb("custom-policy").locator("summary").click()
+    sb("device-policy").locator("summary").click()
+    print("PASS per-device defaults, offline MAC, custom policy order, validation, presets, atomic save and clear")
     sb("rules").locator("button").nth(2).click()
     sb("fallback").select_option("-1")
     post("route-save", "routing")
