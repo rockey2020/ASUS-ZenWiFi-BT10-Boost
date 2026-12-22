@@ -1,0 +1,109 @@
+# 回归测试
+
+[返回首页](../README.md) · [构建与组件来源](build.md) · [更新与存储](updates.md)
+
+## 固件更新限制与发布脚本
+
+在仓库根目录运行。以下测试使用离线数据，依赖 Linux、Python 3 和 C 编译器，无需连接路由器。第一项检查 R19 的旧设置、强制升级标志、更新命令和下载类别，后两项检查主程序与规则发布。
+
+```bash
+python3 -B tools/test-bt10-update-policy.py
+python3 -B tools/test-bt10-core-publisher.py
+python3 -B tools/test-bt10-rules-publisher.py
+```
+
+## AdGuard Home 与网络
+
+在 Linux x86_64 上从仓库根目录运行。测试使用主机版 AdGuard Home 和本地模拟上游。网络测试需要 OpenSSL、`iproute2`、`ping`、`sysctl`、`iptables-nft`、`ip6tables-nft`、C 编译器及允许 `unshare -Urn` 的 Linux 环境，规则只写入临时网络命名空间。
+
+```bash
+set -e
+cd asuswrt/release/src/router
+testdir=$(mktemp -d)
+sh adguardhome/install.sh "$testdir/rootfs"
+export BT10_AGH_SHARE="$testdir/rootfs/usr/share/adguardhome"
+python3 adguardhome/tests/startup.py
+python3 adguardhome/tests/dns_switch.py
+python3 adguardhome/tests/dhcp/test.py
+python3 adguardhome/tests/vpn.py
+python3 adguardhome/tests/failback.py
+curl -fL https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/AdGuardHome_linux_amd64.tar.gz -o "$testdir/agh.tgz"
+echo "a0c599480f511178abec1fe1c05a7a7656a9772611618f1968243bd62ccabd2e  $testdir/agh.tgz" | sha256sum -c -
+tar -xzf "$testdir/agh.tgz" -C "$testdir"
+export ADGUARD_HOME="$testdir/AdGuardHome/AdGuardHome"
+python3 adguardhome/tests/doh.py "$ADGUARD_HOME"
+python3 adguardhome/tests/smoke.py "$testdir/AdGuardHome/AdGuardHome"
+python3 adguardhome/tests/network.py "$testdir/AdGuardHome/AdGuardHome"
+```
+
+- [启动测试](../asuswrt/release/src/router/adguardhome/tests/startup.py) 验证首次规则复制、更新保留和首次校时地址选择。[DoH 测试](../asuswrt/release/src/router/adguardhome/tests/doh.py) 在隔离网络中用测试证书模拟 3 个上游和 6 个引导地址，检查 DNSSEC 请求标志、速率设置、日志和统计周期，以及实际写入。
+- [DHCP 回归测试](../asuswrt/release/src/router/adguardhome/tests/dhcp/test.py) 提取实际的华硕配置生成函数并模拟 NVRAM，检查主路由的出厂默认值、普通启动、恢复出厂和 HTTPS 证书地址参数。可额外传入主机版 dnsmasq 路径，用 `--test` 检查生成的配置。
+- [解析和过滤测试](../asuswrt/release/src/router/adguardhome/tests/smoke.py) 检查配置、正常域名、广告域名、DNS 协议、DHCP 端口和管理接口访问限制。
+- [网络测试](../asuswrt/release/src/router/adguardhome/tests/network.py) 用实际监听地址和防火墙生成函数测试主网、访客网、WAN 桥和模拟 VPN 接口，核查服务中断、移除 NAT 后的 53、853 和对照端口。主机单组命名空间把测试进程组映射为 0，仅用于客户端路径验证。
+- [VPN 配置测试](../asuswrt/release/src/router/adguardhome/tests/vpn.py) 核对 PPTP、IPsec、WireGuard 的地址和 DNS 配置，以及 OpenVPN 自定义推送中的旧版 DNS、DNS6 和新版 `dns server` 选项。[双 WAN 测试](../asuswrt/release/src/router/adguardhome/tests/failback.py) 用两条隔离链路验证回切逻辑和路由清理。
+- 可运行 `python3 adguardhome/tests/dhcp/ipv6.py /path/to/dnsmasq` 验证真实 RA 和 DHCPv6 报文。程序需支持 DHCPv6 和 RA，使用 ARM 二进制时可传入调用 QEMU 的可执行包装脚本。
+
+## ARM 目标验证
+
+从上述 `router` 目录运行以下命令。`IPTABLES_DIR` 指向交叉编译的 `iptables-1.4.x` 目录或包含 `usr/sbin/xtables-multi` 和 `usr/lib/xtables` 的安装目录。`ARM_SYSROOT` 为 ARM softfp 工具链的 sysroot。
+
+```bash
+bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM_SYSROOT"
+```
+
+该脚本检查目标程序解析 IPv4/IPv6、TCP/UDP、REDIRECT、owner 和 IPsec policy 参数的行为。规则实际生效还依赖内核。交叉验收在隔离的 ARMv7 Linux 6.12 虚拟机中使用 BT10 的 `rc` 启动器、iptables 安装包和 AdGuard Home，分别用 IPv4、IPv6 模拟上游验证主网、访客网及本机解析，并检查服务暂停、退出及 NAT 清空后的行为。BT10 的 Linux 4.19 内核验证范围为编译、符号和规则接口兼容性。另在隔离环境验证了 WireGuard 和 OpenVPN 隧道、PPTP 模拟接口和 IPsec ESP 数据包。未验证 PPTP 实际拨号、IKE 协商、Instant Guard 官方客户端或真机启动。
+
+## sing-box 客户端与服务端
+
+在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 和 OpenSSL 开发包、openssl 命令、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。安装 Segno、zxing-cpp 和 Pillow 可运行二维码独立交叉验证。分享回连测试需要 zxing-cpp 和 Pillow，使用 Chromium 导出 PNG，从二维码独立重建客户端并在隔离网络连接服务端。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY、策略路由及 MAC 匹配。
+
+```bash
+# ADGUARD_HOME 指向上面解压的主机版 AdGuard Home，联动测试需要 iptables-legacy-restore
+python3 adguardhome/tests/dns_proxy.py "$SING_BOX" "$ADGUARD_HOME"
+# 主程序下载测试需要 libcurl、json-c、OpenSSL 和 zlib 开发包
+python3 singbox/tests/core_fetch.py
+python3 singbox/tests/core_unpack.py
+python3 singbox/tests/core_lifecycle.py
+python3 singbox/tests/core_activation.py
+python3 singbox/tests/config.py "$SING_BOX"
+python3 singbox/tests/server.py "$SING_BOX"
+python3 singbox/tests/server_keys.py "$SING_BOX"
+python3 singbox/tests/server_network.py "$SING_BOX"
+python3 singbox/tests/proxy.py "$SING_BOX"
+SB_TEST_TPROXY=1 python3 singbox/tests/regions_network.py "$SING_BOX"
+python3 singbox/tests/rc_network.py "$SING_BOX"
+python3 singbox/tests/ui.py "$SING_BOX"
+python3 singbox/tests/qr.py
+python3 singbox/tests/share_network.py "$SING_BOX"
+python3 singbox/tests/probe.py "$SING_BOX"
+```
+
+使用下列可选测试验证第三方客户端互通。将 `MIHOMO` 和 `HYSTERIA` 指向[主机版 Mihomo](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) 和 [Hysteria 2 官方 CLI](https://github.com/apernet/hysteria/releases/tag/app%2Fv2.14.1)。测试在隔离的 Linux 网络命名空间中创建临时凭据和服务端，无需配置真实节点。
+
+```bash
+python3 -B singbox/tests/mihomo_network.py "$SING_BOX" "$MIHOMO"
+python3 -B singbox/tests/hysteria_client.py "$SING_BOX" "$HYSTERIA"
+```
+
+## 地区库与补强规则
+
+仍在 `asuswrt/release/src/router` 下运行。使用主机版 sing-box、libcurl、zlib、OpenSSL、json-c 的开发文件和 Python 3。将 `DBIP_CSV` 指向 [复现说明](../asuswrt/release/src/router/singbox/geo/SOURCES.md) 中固定的 2026-12 CSV.gz 文件。测试在临时目录中回放归档和模拟月份，无需等待下月，也不会改动真实设备的时间。
+
+```bash
+python3 -B singbox/feeds/verify.py "$SING_BOX"
+python3 -B singbox/tests/feeds.py
+python3 -B singbox/tests/geo_fetch.py
+python3 -B singbox/tests/geo_convert.py "$SING_BOX" "$DBIP_CSV"
+python3 -B singbox/tests/geo_update.py "$SING_BOX" "$DBIP_CSV"
+```
+
+### 本地复现规则发布
+
+回到仓库根目录，将 `DIST` 指向已有的 `bt10-rules` 分支检出目录。运行[发布脚本](../tools/publish-bt10-rules.py)会更新该目录的文件，不会提交或推送。请勿从空目录重新生成已有分支，否则会丢失补强规则版本记录。
+
+```bash
+python3 tools/publish-bt10-rules.py "$DIST" dbip
+python3 tools/publish-bt10-rules.py "$DIST" feeds
+```
+
+[IP Geolocation by DB-IP](https://db-ip.com/)
