@@ -20,7 +20,7 @@ BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建�
 sh tools/check-bt10-bbr.sh "$HOME/bt10-build/asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19/.config"
 ```
 
-在已运行 R14 至 R16 的 BT10 上，无参数运行[只读检查脚本](tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
+在已运行 R14 至 R17 的 BT10 上，无参数运行[只读检查脚本](tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
 
 ```sh
 cat /proc/sys/net/ipv4/tcp_congestion_control
@@ -40,7 +40,7 @@ tc qdisc show
 | --- | --- | --- |
 | ASUSWRT | 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 压缩包](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
 | AdGuard Home | v1.0.3，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) · [本仓库内的程序、对应源码和配置](asuswrt/release/src/router/adguardhome/) |
-| sing-box | 首次联网安装 v1.14.10，可单独升级稳定版 | [官方发行版](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) · [二进制、源码与校验说明](asuswrt/release/src/router/singbox/SOURCES.md) |
+| sing-box | 首次通过 jsDelivr 安装 v1.14.10，可单独升级稳定版 | [官方发行版](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) · [二进制、源码与校验说明](asuswrt/release/src/router/singbox/SOURCES.md) |
 | 地区分流 | DB-IP Country Lite，内置 2026-12，按月更新，250 个国家和地区 | [IP Geolocation by DB-IP](https://db-ip.com/) · [离线规则、CC BY 4.0 授权及复现方法](asuswrt/release/src/router/singbox/geo/SOURCES.md) |
 | 分流补强 | DustinWin 代理域名、中国大陆域名及 IP，Loyalsoldier 中国大陆 IP | [快照来源、许可证与复现方法](asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 | DNS 过滤规则 | 五份 2026-12-22 核对的快照 | [来源记录](asuswrt/release/src/router/adguardhome/SOURCES.txt) · [校验值](asuswrt/release/src/router/adguardhome/SHA256SUMS) |
@@ -100,12 +100,15 @@ tc qdisc show
 
 在主路由上打开 **VPN → sing-box**。**节点管理** 用于切换、测试和分享节点，**流量策略** 决定哪些设备和目的地址走代理，**接入设置** 决定设备如何使用代理，**服务端** 用于从外网连接回家。
 
-### 主程序安装与独立升级（R16）
+### 主程序安装与独立升级（R17）
 
-- **首次安装**。主路由联网并完成校时后，即使代理开关关闭，也会从 SagerNet 的 GitHub Release 下载官方 Linux ARMv7 v1.14.10。代理和公网入口仍按原设置启停。固件内保留 AdGuard Home、五份过滤列表、250 个地区规则集、DustinWin 和 Loyalsoldier 的四份补强规则、管理界面和配置工具。
-- **单独升级**。打开页面顶部的 **主程序 → 检查更新**。发现更新后点 **升级** 并确认版本。路由器仅接受较新的正式版，下载前再次核对官方版本、文件大小和 SHA-256，解包后检查架构、版本、功能和现有运行配置。试运行时会重启正在使用的客户端和服务端，连接可能短暂中断。健康检查失败会尝试回退，请核对版本和运行状态。升级保留节点、分流和服务端设置，无需刷固件。
-- **离线重启**。主程序在内存中执行。系统优先在 `/jffs/bt10-singbox/` 保存一份经校验的压缩包和版本记录。初版约 22.86 MiB，另留 8 MiB 给其他数据。重启时校验并恢复缓存。若提示只在内存中运行，请释放空间后点 **重试缓存**。未能缓存或更换缓存时断电，重启可能恢复旧版本或需联网重下。
-- **网络故障**。首次下载失败后会定期重试，也可点 **重新下载**。如果已有启用的代理配置，主程序缺失期间会保持 DNS 保护，通过预设 IP 直连 GitHub 的 HTTPS 下载端点，继续校验证书与摘要。预设 IP 变化或 GitHub 不可达可能导致下载失败。主动停用代理会恢复直连 DoH。主程序恢复后再启用即可。
+- **首次安装**。主路由联网并完成校时后，即使代理开关关闭，也会自动从 [jsDelivr](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/sing-box-1.14.10-linux-armv7.xz) 下载 sing-box 1.14.10。安装后沿用原来的代理与服务端开关。主程序安装、检查版本和升级均只请求 `cdn.jsdelivr.net`，禁止跳转。路由器无需直连 GitHub 即可完成这三项操作。
+- **单独升级**。打开页面顶部的 **主程序 → 检查更新**。发现较新的正式版后点 **升级** 并确认。下载器会再次核对[发布清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)，检查压缩包与原版程序的 SHA-256、架构、版本、功能和现有运行配置。试运行时重启正在使用的客户端和服务端，连接可能短暂中断。健康检查失败会尝试回退。保留节点、分流和服务端设置。
+- **离线重启**。系统在 `/jffs/bt10-singbox/` 保存一份经校验的 XZ 和版本记录。重启时从缓存解压到内存。R16 留下的完整 1.14.10 缓存可离线继续使用。若提示仅内存运行，请释放空间后点 **重试缓存**。未能缓存或更换缓存时断电，重启可能恢复旧版本或需要重新下载。
+- **网络故障**。首次下载失败会定期重试，也可点 **重新下载**。已有启用的代理配置但主程序缺失时，路由器保持 DNS 保护，通过预设 IPv4 地址访问 jsDelivr，继续验证 TLS 证书、域名及摘要。预设地址变化、校时失败或 CDN 不可达仍可能导致下载失败。主动停用代理会恢复直连 DoH。
+- **版本同步**。[发布任务](.github/workflows/bt10-core.yml)每天检查上游稳定版，通过 GitHub Actions 校验、无损压缩并同步至 [bt10-core 分支](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-core)。发布任务和 CDN 缓存会带来延迟。路由器不会自动安装新版本。首版摘要固定在固件内，后续升级依赖发布分支和 CDN 的可信性。详见[发布说明](asuswrt/release/src/router/singbox/SOURCES.md)。
+
+此次更换下载源仅涉及主程序。AdGuard Home、五份过滤列表、250 个地区规则集和四份补强规则仍内置。定时更新沿用各自的来源，其中部分补强规则更新仍需访问 GitHub。
 
 <details>
 <summary>查看节点列表、分流和接入设置</summary>
@@ -268,11 +271,11 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-### R16 固件体积与升级空间
+### R17 固件体积与升级空间
 
-BT10 的 NAND SquashFS 测试包从 R15 的 80,771,532 字节（77.03 MiB）缩小到 **65,087,948 字节（62.07 MiB）**，减少 14.96 MiB。只有 sing-box 主程序改为联网安装。地区库、补强规则、广告过滤列表和 AdGuard Home 仍内置。分区大小不变。
+BT10 的 NAND SquashFS 测试包为 **65,092,044 字节（62.08 MiB）**。R16 为 62.07 MiB，R15 为 77.03 MiB。R17 保留 R16 的联网安装方式，增加 XZ 解码和原缓存兼容。地区库、补强规则、广告过滤列表和 AdGuard Home 仍内置。分区大小不变。
 
-按默认 50 MiB JFFS 卷计算，初次缓存前需要约 30.86 MiB 可用空间。当前主程序归档与两套已更新的地区及补强规则合计约 31.75 MiB，文件系统和其他数据还会占用空间。用 `df -k /jffs` 核对，升级后等界面显示“已保存离线缓存”再重启。首次联网安装或升级前检查可用内存至少 144 MiB，离线恢复前检查至少 112 MiB。
+按默认 50 MiB JFFS 卷计算，R17 初次缓存约 13.87 MiB 的 XZ 包前需有约 21.87 MiB 可用空间，含写入前检查的 8 MiB 余量。新归档与两套已更新的地区及补强规则合计约 22.76 MiB，文件系统和其他数据还会占用空间。用 `df -k /jffs` 核对，升级后等界面显示“已保存离线缓存”再重启。首次联网安装或升级前检查可用内存至少 144 MiB，离线恢复前检查至少 112 MiB。
 
 沿用 R15 的无损压缩方案。
 
@@ -280,7 +283,7 @@ BT10 的 NAND SquashFS 测试包从 R15 的 80,771,532 字节（77.03 MiB）缩�
 - [主机构建工具](asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs/)对 1 MiB 的 SquashFS 数据块试用多组 XZ 参数和 ARM BCJ 过滤，逐块保留最短结果。BT10 的内核增加相应的解码支持。该步骤会增加主机打包耗时。
 - [内置地区规则](asuswrt/release/src/router/singbox/geo/SOURCES.md)保留 SRS v2 和 zlib 格式，使用存储块交给外层 XZ 压缩。安装脚本核对原文件哈希和每个文件的解码内容。JFFS 上的定时更新仍使用原有格式。
 
-256 MiB NAND 还需容纳引导、系统数据、JFFS、UBI 管理开销和旧固件。按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各额外 1 MiB 估算，三种块与页大小组合下，保留 39437 原厂固件并写入 R16 预计余 31.99–34.39 MiB，保留 R14 预计余 6.05–8.36 MiB，保留 R15 预计余 15.74–18.04 MiB。估算不保证设备接受镜像或可以启动。实际还要看分区、坏块、卷预留和写入顺序。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查。切勿删除系统卷或绕过升级校验。
+256 MiB NAND 还需容纳引导、系统数据、JFFS、UBI 管理开销和旧固件。按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各额外 1 MiB 估算，三种块与页大小组合下，保留 39437 原厂固件并写入 R17 预计余 31.99–34.39 MiB，保留 R14 预计余 6.05–8.36 MiB，保留 R15 预计余 15.74–18.04 MiB，保留 R16 预计余 30.52–32.94 MiB。估算不保证设备接受镜像或可以启动。实际还要看分区、坏块、卷预留和写入顺序。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查。切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 

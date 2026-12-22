@@ -2628,8 +2628,9 @@ bt10-geo-update: $(addprefix $(BT10_GEO)/,update.c fetch.c feeds.c convert.c sto
 		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 
 BT10_CORE := ../singbox/core
-bt10-core: $(addprefix $(BT10_CORE)/,worker.c fetch.c unpack.c state.h fetch.h unpack.h) ../singbox/config.h $(BT10_GEO)/store.h $(BT10_GEO)/regions.h
-	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/curl/include -I$(TOP)/zlib -I$(TOP)/openssl/include \
+BT10_XZ := $(addprefix $(LINUXDIR)/lib/xz/,xz_crc32.c xz_dec_stream.c xz_dec_lzma2.c xz_dec_bcj.c xz_private.h xz_stream.h xz_lzma2.h)
+bt10-core: $(addprefix $(BT10_CORE)/,worker.c fetch.c unpack.c legacy.c state.h fetch.h unpack.h xz/xz_config.h) ../singbox/config.h $(BT10_GEO)/store.h $(BT10_GEO)/regions.h $(BT10_XZ) $(LINUXDIR)/include/linux/xz.h
+	$(CC) $(CFLAGS) -std=gnu99 -I$(BT10_CORE)/xz -idirafter $(LINUXDIR)/include -I$(TOP)/json-c -I$(TOP)/curl/include -I$(TOP)/zlib -I$(TOP)/openssl/include \
 		$(filter %.c,$^) -o $@ -L$(TOP)/curl/lib/.libs -L$(TOP)/zlib -L$(TOP)/openssl \
 		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 

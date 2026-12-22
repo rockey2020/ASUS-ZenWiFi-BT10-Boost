@@ -48,7 +48,9 @@ int core_latest(struct core_asset *a)
     a->size=CORE_BASE_SIZE;
     if (!strcmp(a->version,SB_VERSION)) strcpy(a->digest,CORE_BASE_SHA);
     else memset(a->digest,'a',64);
+    strcpy(a->program,CORE_BASE_PROGRAM);
     if (getenv("CHANGED")) a->digest[0]='b';
+    if (getenv("CHANGED_PROGRAM")) a->program[0]='b';
     return 0;
 }
 
@@ -125,13 +127,13 @@ def exercise(root):
     sdk = os.getenv("JSON_C_FLAGS") or sp.check_output(
         ["pkg-config", "--cflags", "--libs", "json-c"], text=True)
     sp.run([*flags, "-DCORE_TEST_FS", "-I", CORE, CORE / "worker.c", root / "fake.c",
-            "-Wl,--wrap=rename", "-Wl,--wrap=statvfs", "-o", worker], check=True)
+            CORE / "legacy.c", "-lcrypto", "-lz", "-Wl,--wrap=rename", "-Wl,--wrap=statvfs", "-o", worker], check=True)
     sp.run([*flags, "-I", HERE, root / "entry.c", SRC / "config.c", *shlex.split(sdk),
             "-lssl", "-lcrypto", "-o", cli], check=True)
     run = root / "var/run/bt10-singbox"
     core = run / "core"
     disk = root / "jffs/bt10-singbox"
-    archive, binary = disk / "core.tar.gz", core / "sing-box"
+    archive, binary = disk / "core.xz", core / "sing-box"
     events, stall = root / "events", root / "stall"
 
     def call(body, **env):
@@ -221,7 +223,7 @@ def exercise(root):
     request("core_upgrade", ok=False, version=BASE)
     request("core_upgrade", ok=False, version="1.15.0")
     request("core_upgrade", ok=False, version=NEXT, digest="a"*64)
-    for env in ({"LATEST": "1.14.12"}, {"CHANGED": "1"}):
+    for env in ({"LATEST": "1.14.12"}, {"CHANGED": "1"}, {"CHANGED_PROGRAM": "1"}):
         request("core_upgrade", version=NEXT, env=env)
         assert not done(BASE, "failed", "verify")["latest"]
         request("core_upgrade", ok=False, version=NEXT)

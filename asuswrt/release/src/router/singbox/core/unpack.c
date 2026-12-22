@@ -1,75 +1,55 @@
-/* Streaming reader for the official sing-box linux-armv7 release archive.
- * Archive names are compared as data, never passed to the filesystem. */
+/* A release is one XZ stream containing the original ARM executable.
+ * Both the transport bytes and the decoded program have trusted digests. */
 #include "unpack.h"
+#include "../config.h"
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/xz.h>
 #include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <zlib.h>
 
-#define MAX_ARCHIVE (32UL * 1024 * 1024)
 #define MAX_PROGRAM (96UL * 1024 * 1024)
-#define RECORD 512
+#define MAX_DICT (8UL * 1024 * 1024)
+#define CHUNK 32768
 
 struct reader {
-	int fd, ended;
-	unsigned long left;
 	EVP_MD_CTX *hash;
-	z_stream z;
-	unsigned char input[32768];
+	struct xz_dec *decoder;
+	unsigned char input[CHUNK], output[CHUNK];
 };
 
-/* Request whole tar records. Reject partial records, extra gzip members and
- * bytes after the gzip trailer. Include every input byte in the digest. */
-static int records(struct reader *r, unsigned char *buf, unsigned len)
+static int verify(EVP_MD_CTX *hash, const char *expected)
 {
-	r->z.next_out=buf;
-	r->z.avail_out=len;
-	while (r->z.avail_out) {
-		if (r->ended) return r->z.avail_out==len ? 0 : -2;
-		if (!r->z.avail_in && r->left) {
-			size_t n=r->left<sizeof(r->input) ? r->left : sizeof(r->input);
-			ssize_t got=read(r->fd,r->input,n);
-			if (got<0 && errno==EINTR) continue;
-			if (got<0) return -1;
-			if (!got) return -2;
-			if (EVP_DigestUpdate(r->hash,r->input,got)!=1) return -1;
-			r->left-=got;
-			r->z.next_in=r->input;
-			r->z.avail_in=got;
-		}
-		int rc=inflate(&r->z,Z_NO_FLUSH);
-		if (rc==Z_STREAM_END) {
-			if (r->z.avail_in || r->left) return -2;
-			r->ended=1;
-		} else if (rc!=Z_OK) return rc==Z_MEM_ERROR ? -1 : -2;
-	}
-	return 1;
+	unsigned char digest[32];
+	char hex[65];
+	if (EVP_DigestFinal_ex(hash,digest,NULL)!=1) return -1;
+	for (int i=0;i<32;++i) snprintf(hex+2*i,3,"%02x",digest[i]);
+	return strcmp(hex,expected) ? -2 : 0;
 }
 
-static int zeros(const unsigned char *p, size_t n)
+/* Verify the cached package before passing it to the decoder. The same
+ * descriptor stays open through both passes. */
+static int check_archive(struct reader *r, int in, const struct core_asset *a)
 {
-	while (n--) if (*p++) return 0;
-	return 1;
-}
-
-/* Release headers use octal fields, with NUL and/or space padding. */
-static long octal(const unsigned char *p, size_t n)
-{
-	long v=0;
-	if (!n || *p<'0' || *p>'7') return -1;
-	while (n && *p>='0' && *p<='7') {
-		if (v > (long)MAX_PROGRAM/8) return -1;
-		v=v*8+(*p++-'0');
-		--n;
+	if (EVP_DigestInit_ex(r->hash,EVP_sha256(),NULL)!=1) return -1;
+	unsigned long pos=0;
+	while (pos<a->size) {
+		size_t want=a->size-pos<CHUNK ? a->size-pos : CHUNK;
+		ssize_t got=pread(in,r->input,want,pos);
+		if (got<0 && errno==EINTR) continue;
+		if (got<0) return -1;
+		if (!got) return -2;
+		/* XZ Embedded also supports streams without a checksum. Require CRC32. */
+		if (pos<=7 && pos+got>7 && r->input[7-pos]!=1) return -2;
+		if (EVP_DigestUpdate(r->hash,r->input,got)!=1) return -1;
+		pos+=got;
 	}
-	for (; n; --n, ++p) if (*p && *p!=32) return -1;
-	return v;
+	return verify(r->hash,a->digest);
 }
 
 static int arm_program(const unsigned char *b, unsigned long size)
@@ -99,95 +79,80 @@ static int write_all(int fd, const unsigned char *p, size_t n)
 	return 0;
 }
 
-static int extract(struct reader *r, const char *version, int out)
+static int extract(struct reader *r, int in, int out, const struct core_asset *a)
 {
-	unsigned char buf[16384];
-	char prefix[96];
-	int prefix_len=snprintf(prefix,sizeof(prefix),"sing-box-%s-linux-armv7/",version);
-	if (prefix_len<=0 || prefix_len>=(int)sizeof(prefix)) return -2;
-	int padding=0, seen=0;
+	struct xz_buf b={.in=r->input,.out=r->output,.out_size=CHUNK};
+	unsigned char header[sizeof(Elf32_Ehdr)];
+	unsigned long left=a->size, total=0;
+	if (EVP_DigestInit_ex(r->hash,EVP_sha256(),NULL)!=1) return -1;
 	for (;;) {
-		int got=records(r,buf,RECORD);
-		if (got<0) return got;
-		if (!got) return padding>=2 && (seen&1) ? 0 : -2;
-		if (zeros(buf,RECORD)) {
-			if (++padding>128) return -2;
-			continue;
+		if (b.in_pos==b.in_size && left) {
+			ssize_t got=read(in,r->input,left<CHUNK ? left : CHUNK);
+			if (got<0 && errno==EINTR) continue;
+			if (got<0) return -1;
+			if (!got) return -2;
+			left-=got;
+			b.in_pos=0;
+			b.in_size=got;
 		}
-		long sum=0;
-		for (int i=0; i<RECORD; ++i) sum+=i>=148 && i<156 ? ' ' : buf[i];
-		size_t len=strnlen((char *)buf,100);
-		if (padding || sum!=octal(buf+148,8) || memcmp(buf+257,"ustar",5) ||
-		    !zeros(buf+157,100) || !zeros(buf+345,167) ||
-		    len>=100 || !zeros(buf+len,100-len) || memcmp(buf,prefix,prefix_len))
-			return -2;
-		const char *name=(char *)buf+prefix_len;
-		long size=octal(buf+124,12);
-		if (size<0 || size>(long)MAX_PROGRAM) return -2;
-		if (buf[156]=='5' && !*name && !size && !(seen&2)) {
-			seen|=2;
-			continue;
+		b.out_pos=0;
+		enum xz_ret status=xz_dec_run(r->decoder,&b);
+		if (status!=XZ_OK && status!=XZ_STREAM_END) return -2;
+		if (b.out_pos>MAX_PROGRAM-total) return -2;
+		if (total<sizeof(header)) {
+			size_t need=sizeof(header)-total;
+			memcpy(header+total,b.out,b.out_pos<need ? b.out_pos : need);
 		}
-		if (buf[156]!='0' && buf[156]!=0) return -2;
-		int program=!strcmp(name,"sing-box");
-		if (program && !(seen&1) && size>0) seen|=1;
-		else if (!strcmp(name,"LICENSE") && !(seen&4) && size<=128*1024) seen|=4;
-		else return -2;
-		for (long left=size; left>0;) {
-			unsigned n=left<(long)sizeof(buf) ? (unsigned)left : sizeof(buf);
-			unsigned padded=(n+RECORD-1)/RECORD*RECORD;
-			got=records(r,buf,padded);
-			if (got!=1) return got<0 ? got : -2;
-			if (!zeros(buf+n,padded-n)) return -2;
-			if (program) {
-				if (left==size && !arm_program(buf,size)) return -2;
-				if (write_all(out,buf,n)) return -1;
-			}
-			left-=n;
-		}
+		if (EVP_DigestUpdate(r->hash,b.out,b.out_pos)!=1 ||
+		    write_all(out,b.out,b.out_pos)) return -1;
+		total+=b.out_pos;
+		if (status==XZ_STREAM_END) break;
 	}
+	if (left || b.in_pos!=b.in_size || !arm_program(header,total)) return -2;
+	return verify(r->hash,a->program);
 }
 
 int core_unpack(const char *archive, const char *dest, const struct core_asset *asset)
 {
-	if (!archive || !dest || !asset || !asset->size || asset->size>MAX_ARCHIVE ||
+	if (!archive || !dest || !asset || !asset->size || asset->size>CORE_ARCHIVE_MAX ||
 	    strnlen(asset->digest,sizeof(asset->digest))!=64 ||
+	    strnlen(asset->program,sizeof(asset->program))!=64 ||
 	    !asset->version[0] || !memchr(asset->version,0,sizeof(asset->version)) ||
-	    asset->version[strspn(asset->version,"0123456789.")]) return -2;
-	struct reader *r=calloc(1,sizeof(*r));
-	if (!r) return -1;
-	int rc=-1, out=-1;
+	    asset->version[strspn(asset->version,"0123456789.")] ||
+	    (!strcmp(asset->version,SB_VERSION) && strcmp(asset->program,CORE_BASE_PROGRAM)))
+		return -2;
+
+	int in=open(archive,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+	if (in<0) return -1;
 	struct stat st;
-	r->fd=open(archive,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
-	if (r->fd<0 || fstat(r->fd,&st)) goto done;
+	struct reader *r=calloc(1,sizeof(*r));
+	int rc=-1;
+	if (!r || fstat(in,&st)) goto done;
 	if (!S_ISREG(st.st_mode) || st.st_size!=(off_t)asset->size) {
 		rc=-2;
 		goto done;
 	}
-	r->left=asset->size;
 	r->hash=EVP_MD_CTX_new();
-	if (!r->hash || EVP_DigestInit_ex(r->hash,EVP_sha256(),NULL)!=1 ||
-	    inflateInit2(&r->z,MAX_WBITS+16)!=Z_OK) goto done;
-	out=open(dest,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-	if (out>=0) {
-		rc=extract(r,asset->version,out);
-		if (!rc) {
-			unsigned char digest[32];
-			char hex[65];
-			if (EVP_DigestFinal_ex(r->hash,digest,NULL)!=1) rc=-1;
-			else {
-				for (int i=0;i<32;++i) snprintf(hex+2*i,3,"%02x",digest[i]);
-				if (strcmp(hex,asset->digest)) rc=-2;
-			}
-		}
-		if (!rc && (fchmod(out,0500) || fsync(out))) rc=-1;
-		if (close(out) && !rc) rc=-1;
-		if (rc) unlink(dest);
-	}
-	inflateEnd(&r->z);
+	if (!r->hash) goto done;
+	rc=check_archive(r,in,asset);
+	if (rc) goto done;
+
+	rc=-1;
+	xz_crc32_init();
+	r->decoder=xz_dec_init(XZ_PREALLOC,MAX_DICT);
+	if (!r->decoder) goto done;
+	int out=open(dest,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+	if (out<0) goto done;
+	rc=extract(r,in,out,asset);
+	if (!rc && (fchmod(out,0500) || fsync(out))) rc=-1;
+	if (close(out) && !rc) rc=-1;
+	if (rc) unlink(dest);
 done:
-	if (r->fd>=0) close(r->fd);
-	EVP_MD_CTX_free(r->hash);
-	free(r);
+	close(in);
+	if (r) {
+		xz_dec_end(r->decoder);
+		EVP_MD_CTX_free(r->hash);
+		free(r);
+	}
 	return rc;
 }

@@ -123,7 +123,7 @@
         const upgrade = newerCore(version, latest);
         const percent = Math.round(Math.max(0, Math.min(100, Number(core.progress) || 0)));
         const errors = {
-            network:"下载服务连接失败，请检查网络后重试。",
+            network:"无法连接 jsDelivr，请检查网络后重试。",
             verify:"文件校验失败，请重新下载。",
             storage:"无法写入缓存，请检查 JFFS 剩余空间及写入权限。",
             memory:"可用内存不足，请释放内存后重试。",
@@ -157,7 +157,7 @@
             failed && (error === "dns" || error === "network") ?
                 "可先重新下载。若仍失败，可停用代理让 DNS 临时直连，重新下载后再启用代理。" :
                 "DNS 正在等待主程序。路由器会自动尝试通过预设 IP 下载，无需停用代理。" :
-            missing ? "首次联网后自动下载主程序。地区库和补强规则已内置。" :
+            missing ? "首次联网后通过 jsDelivr 自动下载主程序。地区库和补强规则已内置。" :
             !cached ? "当前版本仅保存在内存中，重启后可能恢复旧版本或需要重新下载。" :
             "已保存离线缓存。升级仅更换主程序，保留节点、服务端和分流设置。";
         if (!previous || previous.state !== state || previous.error !== error || previous.version !== version)

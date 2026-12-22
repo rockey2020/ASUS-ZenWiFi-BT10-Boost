@@ -14,7 +14,9 @@
 #define CONFIG_LOCK SB_RUNTIME "/lock"
 #define VERSION_OUTPUT CORE_RUN "/version-output"
 
-static const struct core_asset initial={SB_VERSION,CORE_BASE_SHA,CORE_BASE_SIZE};
+static const struct core_asset initial={SB_VERSION,CORE_BASE_SHA,CORE_BASE_SIZE,CORE_BASE_PROGRAM};
+static const struct core_asset r16={"1.14.10",CORE_R16_SHA,CORE_R16_SIZE,CORE_BASE_PROGRAM};
+int core_unpack_r16(const char *,const char *,const struct core_asset *);
 
 static void publish(int phase, int error, int progress)
 {
@@ -79,8 +81,8 @@ static int cache_root(void)
 	return (!mkdir(SB_DIR,0700) || errno==EEXIST) && geo_private(SB_DIR);
 }
 
-/* Keep 8 MiB free for the rule updater. A 50 MiB JFFS often cannot hold
- * two 23 MiB archives. Only reclaim the old one after a successful live
+/* Check for 8 MiB of headroom for rule updates. If two archives won't
+ * fit, reclaim the old one only after a successful live
  * trial, keeping a temporary RAM backup until the new copy is synced. */
 static int persist(const struct core_asset *a)
 {
@@ -91,17 +93,19 @@ static int persist(const struct core_asset *a)
 	if (statvfs(SB_DIR,&fs)) return 0;
 	uint64_t avail=(uint64_t)fs.f_bavail*fs.f_frsize;
 	int moved=0;
+	const char *old=core_r16_cached(&initial) ? CORE_R16_CACHE : CORE_CACHE;
 	if (avail<a->size+8*MIB) {
-		if (!safe_archive(CORE_CACHE,&st) || avail+st.st_size<a->size+8*MIB ||
-		    !enough_memory(48) || !copy_file(CORE_CACHE,SPARE) || unlink(CORE_CACHE)) return 0;
+		if (!safe_archive(old,&st) || avail+st.st_size<a->size+8*MIB ||
+		    !enough_memory(48) || !copy_file(old,SPARE) || unlink(old)) return 0;
 		moved=1;
 	}
 	int ok=copy_file(ARCHIVE,PENDING) && !rename(PENDING,CORE_CACHE);
 	if (!ok) {
 		unlink(PENDING);
-		if (moved) copy_file(SPARE,CORE_CACHE);
+		if (moved) copy_file(SPARE,old);
 	} else {
 		ok=geo_publish(CORE_META,a,sizeof(*a));
+		if (ok) unlink(CORE_R16_CACHE);
 	}
 	int fd=open(SB_DIR,O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
 	if (fd<0) return 0;
@@ -221,14 +225,16 @@ static int manage(const char *mode, const char *version)
 		struct core_asset saved;
 		if (geo_private(SB_DIR) && core_read(CORE_META,&saved)) a=saved;
 		struct stat st;
-		if (core_cached(&a) && safe_archive(CORE_CACHE,&st)) {
+		int legacy=core_r16_cached(&a);
+		const char *cached=legacy ? CORE_R16_CACHE : CORE_CACHE;
+		if (core_cached(&a) && safe_archive(cached,&st)) {
 			if (!enough_memory(112)) return C_MEMORY;
-			int rc=core_unpack(CORE_CACHE,CORE_NEXT,&a);
+			int rc=legacy ? core_unpack_r16(cached,CORE_NEXT,&r16) : core_unpack(cached,CORE_NEXT,&a);
 			if (!rc) return activate(&a,0);
 			if (rc==-1) return C_MEMORY;
 			/* A corrupt archive must not satisfy a later "cached" test
 			 * simply because its size still matches the release. */
-			unlink(CORE_CACHE);
+			unlink(cached);
 		}
 		if (!strcmp(mode,"--restore")) return C_CLOCK;
 	}

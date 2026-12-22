@@ -1,10 +1,14 @@
 #ifndef BT10_CORE_FETCH_H
 #define BT10_CORE_FETCH_H
 
+#define CORE_BASE_PROGRAM "661a57d858cfd91d46ab56d03ff9454e1d42fea0706697fd217fbbc80c0d6165"
+#define CORE_ARCHIVE_MAX (20UL * 1024 * 1024)
+
 struct core_asset {
 	char version[32]; /* x.y.z */
 	char digest[65];  /* lowercase SHA-256, without the algorithm prefix */
 	unsigned long size;
+	char program[65]; /* SHA-256 of the unmodified executable */
 };
 
 /* Worker-only. 0 success, -1 transfer/I/O failure, -2 invalid metadata or data. */

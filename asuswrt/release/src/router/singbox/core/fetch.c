@@ -14,12 +14,13 @@
 #ifndef CORE_CA_FILE
 #define CORE_CA_FILE "/rom/etc/ssl/certs/ca-certificates.crt"
 #endif
-#define RELEASE_API "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-#define RELEASE_BASE "https://github.com/SagerNet/sing-box/releases/download/v"
-#define ASSET_HOST "https://release-assets.githubusercontent.com/"
-#define FILE_NAME "sing-box-%s-linux-armv7.tar.gz"
-#define META_LIMIT (1024 * 1024)
-#define ARCHIVE_LIMIT (32UL * 1024 * 1024)
+/* Only the small distribution branch is served. Release attachments are
+ * not repository files, and the upstream gzip exceeds the CDN file limit. */
+#define RELEASE_BASE "https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/"
+#define RELEASE_API RELEASE_BASE "latest.json"
+#define FILE_NAME "sing-box-%s-linux-armv7.xz"
+#define META_LIMIT 2048
+#define ARCHIVE_LIMIT CORE_ARCHIVE_MAX
 
 static int valid_version(const char *p)
 {
@@ -54,30 +55,19 @@ static const char *string(struct json_object *o, const char *name)
 
 static int describe(struct json_object *release, struct core_asset *out)
 {
-	struct json_object *draft=field(release,"draft",json_type_boolean);
-	struct json_object *pre=field(release,"prerelease",json_type_boolean);
-	struct json_object *list=field(release,"assets",json_type_array);
-	const char *tag=string(release,"tag_name");
-	if (!draft || !pre || json_object_get_boolean(draft) || json_object_get_boolean(pre) ||
-	    !list || *tag!='v' || !valid_version(tag+1)) return -2;
-
+	const char *version=string(release,"version");
+	const char *digest=string(release,"sha256");
+	const char *program=string(release,"program_sha256");
+	struct json_object *size=field(release,"size",json_type_int);
+	if (!valid_version(version) || !valid_digest(digest) || !valid_digest(program) ||
+	    !size || json_object_get_int64(size)<=0 || json_object_get_int64(size)>(int64_t)ARCHIVE_LIMIT ||
+	    strcmp(string(release,"arch"),"linux-armv7") || strcmp(string(release,"format"),"xz") ||
+	    json_object_object_length(release)!=6) return -2;
 	struct core_asset a={0};
-	char name[96];
-	strcpy(a.version,tag+1); /* three numeric parts of at most six digits */
-	snprintf(name,sizeof(name),FILE_NAME,a.version);
-	size_t n=json_object_array_length(list);
-	for (size_t i=0; i<n; ++i) {
-		struct json_object *item=json_object_array_get_idx(list,i);
-		if (strcmp(name,string(item,"name"))) continue;
-		struct json_object *size=field(item,"size",json_type_int);
-		const char *digest=string(item,"digest");
-		if (a.size || !size || strcmp(string(item,"state"),"uploaded") ||
-		    json_object_get_int64(size)<=0 || json_object_get_int64(size)>(int64_t)ARCHIVE_LIMIT ||
-		    strncmp(digest,"sha256:",7) || !valid_digest(digest+7)) return -2;
-		a.size=json_object_get_int(size);
-		memcpy(a.digest,digest+7,sizeof(a.digest));
-	}
-	if (!a.size) return -2;
+	strcpy(a.version,version);
+	strcpy(a.digest,digest);
+	strcpy(a.program,program);
+	a.size=json_object_get_int(size);
 	*out=a;
 	return 0;
 }
@@ -86,7 +76,7 @@ struct sink {
 	CURL *curl;
 	char *metadata;
 	int fd, invalid, percent;
-	size_t used, limit, skipped;
+	size_t used, limit;
 	EVP_MD_CTX *sha;
 	void (*report)(int);
 };
@@ -101,11 +91,6 @@ static size_t receive(char *bytes, size_t size, size_t count, void *data)
 	}
 	size_t n=size*count;
 	if (curl_easy_getinfo(s->curl,CURLINFO_RESPONSE_CODE,&code)) return 0;
-	if (code>=300 && code<400) {
-		/* A redirect may include a small HTML body. Never write or hash it. */
-		s->skipped+=n;
-		return s->skipped<=16384 ? n : 0;
-	}
 	if (code!=200) return 0;
 	if (s->metadata) {
 		if (memchr(bytes,0,n)) {
@@ -152,9 +137,8 @@ static int transfer(const char *url, struct sink *s, int bootstrap)
 	CURL *c=s->curl=curl_easy_init();
 	if (!c) goto done;
 	if (bootstrap) {
-		hosts=curl_slist_append(NULL,"github.com:443:140.82.113.3");
-		if (!hosts || !curl_slist_append(hosts,"release-assets.githubusercontent.com:443:"
-		    "185.199.111.133,185.199.108.133,185.199.109.133,185.199.110.133") ||
+		hosts=curl_slist_append(NULL,"cdn.jsdelivr.net:443:104.16.179.112,104.16.180.112");
+		if (!hosts ||
 		    curl_easy_setopt(c,CURLOPT_RESOLVE,hosts) ||
 		    curl_easy_setopt(c,CURLOPT_IPRESOLVE,CURL_IPRESOLVE_V4) ||
 		    curl_easy_setopt(c,CURLOPT_RESOLVER_START_FUNCTION,no_lookup)) goto done;
@@ -178,26 +162,12 @@ static int transfer(const char *url, struct sink *s, int bootstrap)
 	    curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,receive) ||
 	    curl_easy_setopt(c,CURLOPT_WRITEDATA,s)) goto done;
 
-	for (int hop=0; hop<2; ++hop) {
-		long code=0;
-		CURLcode err=curl_easy_perform(c);
-		if (err==CURLE_FILESIZE_EXCEEDED || err==CURLE_PARTIAL_FILE || s->invalid) {
-			ret=-2;
-			break;
-		}
-		if (err || curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code)) break;
-		if (code==200) {
-			ret=s->used ? 0 : -2;
-			break;
-		}
-		/* Inspect the resolved URL before libcurl opens the next connection.
-		 * The fixed host plus trailing slash excludes ports and userinfo. */
-		char *location=NULL;
-		if (s->metadata || hop || s->used || (code!=302 && code!=307) ||
-		    curl_easy_getinfo(c,CURLINFO_REDIRECT_URL,&location) || !location ||
-		    strncmp(location,ASSET_HOST,sizeof(ASSET_HOST)-1) || strlen(location)>8192 ||
-		    curl_easy_setopt(c,CURLOPT_URL,location)) break;
-	}
+	long code=0;
+	CURLcode err=curl_easy_perform(c);
+	if (err==CURLE_FILESIZE_EXCEEDED || err==CURLE_PARTIAL_FILE || s->invalid)
+		ret=-2;
+	else if (!err && !curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code) && code==200 && s->used)
+		ret=0;
 done:
 	if (c) curl_easy_cleanup(c);
 	curl_slist_free_all(hosts);
@@ -233,7 +203,7 @@ static int fetch(const struct core_asset *a, int fd, void (*progress)(int), int 
 	struct stat st;
 	if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size || lseek(fd,0,SEEK_CUR)!=0) return -1;
 	char url[192];
-	snprintf(url,sizeof(url),RELEASE_BASE "%s/" FILE_NAME,a->version,a->version);
+	snprintf(url,sizeof(url),RELEASE_BASE FILE_NAME,a->version);
 	struct sink s={.fd=fd,.limit=a->size,.sha=EVP_MD_CTX_new(),.report=progress};
 	if (!s.sha) return -1;
 	int ret=EVP_DigestInit_ex(s.sha,EVP_sha256(),NULL)==1 ? transfer(url,&s,bootstrap) : -1;

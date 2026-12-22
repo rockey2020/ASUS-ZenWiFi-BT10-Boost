@@ -1,0 +1,42 @@
+name: Publish BT10 sing-box updates
+
+on:
+  schedule:
+    - cron: '27 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bt10-core-publisher
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'rockey2020/ASUS-ZenWiFi-BT10-Boost' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the publisher
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Check out the distribution branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: bt10-core
+          path: dist
+      - name: Verify and package the latest stable ARMv7 release
+        run: python3 tools/publish-bt10-core.py dist
+      - name: Publish verified files together
+        working-directory: dist
+        run: |
+          set -eu
+          if git diff --quiet -- latest.json; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- latest.json sing-box-*.json sing-box-*-linux-armv7.xz sing-box-*.tar.gz
+          git commit -m "Publish verified BT10 sing-box $(python3 -c 'import json; print(json.load(open("latest.json"))["version"])')"
+          git push origin HEAD:refs/heads/bt10-core

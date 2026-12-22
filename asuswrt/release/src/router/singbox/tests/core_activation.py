@@ -92,6 +92,7 @@ int main(int argc, char **argv)
     assert(worker>=0);
     struct core_asset request={.version="99.1.0",.size=100};
     memset(request.digest,'a',64);
+    memset(request.program,'b',64);
     if (CASE("malformed")) request.size=0;
     assert(geo_publish(CORE_REQUEST,&request,sizeof(request)));
     if (CASE("cancel")) assert(!unlink(CORE_REQUEST));
