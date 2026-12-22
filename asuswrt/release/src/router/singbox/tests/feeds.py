@@ -1,186 +1,166 @@
 #!/usr/bin/env python3
-"""Loopback HTTPS tests of the fixed GitHub endpoints and SRS download integrity.
+"""Loopback HTTPS tests of the BT10 jsDelivr SRS updater with real libcurl.
 
-Run python3 -B singbox/tests/feeds.py. To replay the upstream data, append the
-paths of the two GitHub API responses (DustinWin, Loyalsoldier) followed by
-dw-cn.srs, dw-cnip.srs, dw-proxy.srs and ls-cn.srs in that order.
-Use JSON_C_FLAGS to override the host json-c package. GEO_CC, GEO_FEED_FLAGS
-and GEO_RUNNER allow cross-compilation and emulation.
+Optionally pass feeds.json alongside its feeds/<sha256>.srs directory.
+GEO_CC, GEO_FEED_FLAGS and GEO_RUNNER select the SDK and ARM emulator.
 """
 import hashlib
-import http.server
 import json
 import os
 from pathlib import Path
-import shlex
-import ssl
 import stat
-import subprocess as sp
 import sys
 import tempfile
-import threading
 import zlib
 
-GEO = Path(__file__).resolve().parents[1]/"geo"
-API = "api.github.com"
-RAW = "raw.githubusercontent.com"
-TAG = "sing-box-ruleset"
-DW = "/DustinWin/ruleset_geodata/"
-META = ["/repos"+DW+"releases/tags/"+TAG,
-        "/repos/Loyalsoldier/geoip/contents/srs/cn.srs?ref=release"]
+from geo_fetch import BASE, CDN
+
+INDEX = BASE + "feeds.json"
 NAMES = ["dw-cn.srs", "dw-cnip.srs", "dw-proxy.srs", "ls-cn.srs"]
-PATHS = [DW+TAG+"/"+name[3:] for name in NAMES[:3]]+["/Loyalsoldier/geoip/release/srs/cn.srs"]
-# Redirect only TCP to the test service. URL, Host and TLS checks stay intact.
-WRAPPER = r"""
-#include <curl/curl.h>
-#include <stdio.h>
+MAIN = r"""
 #include "feeds.h"
-CURLcode __real_curl_easy_perform(CURL *);
-CURLcode __wrap_curl_easy_perform(CURL *curl) {
-    struct curl_slist *to = curl_slist_append(NULL,"::127.0.0.1:" PORT);
-    if (!to || curl_easy_setopt(curl, CURLOPT_CONNECT_TO, to)) return CURLE_FAILED_INIT;
-    CURLcode r = __real_curl_easy_perform(curl);
-    curl_slist_free_all(to);
-    return r;
-}
 int main(int argc, char **argv) {
-    if (argc != 2) return 1;
-    printf("%d",feeds_fetch(argv[1]));
+    if (argc != 4) return 1;
+    int revision = 0;
+    int result = feeds_fetch(argv[1], *argv[2] ? argv[2] : NULL, atoi(argv[3]), &revision);
+    printf("%d %d", result, revision);
     return 0;
 }
 """
 
 
-def metadata(payloads):
-    assets = [dict(name=name[3:], size=len(data), digest="sha256:"+hashlib.sha256(data).hexdigest())
-              for name, data in zip(NAMES[:3], payloads)]
-    data = payloads[-1]
-    oid = hashlib.sha1(f"blob {len(data)}\0".encode()+data).hexdigest()
-    return [json.dumps(dict(tag_name=TAG, assets=assets)).encode(),
-            json.dumps(dict(path="srs/cn.srs", type="file", size=len(data),
-                            download_url="https://"+RAW+PATHS[-1], sha=oid)).encode()]
+def metadata(files, revision=2):
+    return dict(revision=revision, files={
+        name: dict(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        for name, data in zip(NAMES, files)})
 
 
-class Origin(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_GET(self):
-        seen.append((self.headers["Host"], self.path))
-        data, status = replies.get(self.path, (b"", 404))
-        self.send_response(status)
-        if len(data)<2*1024*1024: self.send_header("Content-Length", str(len(data)))
-        if status == 302:
-            self.send_header("Location", "https://"+RAW+"/other")
-        self.end_headers()
-        try:
-            self.wfile.write(data)
-        except OSError:
-            pass  # the client aborts on oversized content
-
-
-with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 0), Origin) as server:
-    root = Path(tmp)
-    stage = root/"stage"
+def check(root, cdn):
+    stage, active = root/"stage", root/"active"
     stage.mkdir(mode=0o700)
-    ca, key, source, test = [root/name for name in ("trust", "key", "main.c", "feeds")]
-    sp.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
-            "-subj","/CN="+API,"-addext",f"subjectAltName=DNS:{API},DNS:{RAW}",
-            "-keyout",key,"-out",ca], check=True, stderr=sp.DEVNULL)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(ca, key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    source.write_text(WRAPPER)
-    flags = os.getenv("GEO_FEED_FLAGS")
-    if not flags:
-        sdk = os.getenv("JSON_C_FLAGS") or sp.check_output(
-            ["pkg-config","--cflags","--libs","json-c"],text=True)
-        flags = sdk+" "+sp.check_output(
-            ["pkg-config","--cflags","--libs","libcurl","openssl","zlib"],text=True)
-    sp.run([*shlex.split(os.getenv("GEO_CC", "cc")), "-std=gnu99", "-Os", "-Wall", "-Wextra", "-Werror",
-            "-I",GEO,f'-DGEO_CA_FILE="{ca}"',f'-DPORT="{server.server_port}"',source,GEO/"feeds.c",
-            "-o",test,"-Wl,--wrap=curl_easy_perform",*shlex.split(flags)],check=True)
-    seen, replies = [], {}
+    active.mkdir(mode=0o700)
 
-    def feed(files, index=None):
-        replies.clear()
-        for path, data in zip(META+PATHS, (index or metadata(files))+files):
-            replies[path] = data, 200
+    def feed(files, revision=2, manifest=None):
+        cdn.replies.clear()
+        if manifest is None:
+            manifest = json.dumps(metadata(files, revision)).encode()
+        cdn.replies[INDEX] = manifest, 200, True
+        for data in files:
+            path = BASE + "feeds/" + hashlib.sha256(data).hexdigest() + ".srs"
+            cdn.replies[path] = data, 200, True
+        return list(cdn.replies)
 
-    def run(expected, existing=None):
-        seen.clear()
-        env = dict(os.environ, https_proxy="https://127.0.0.1:1", no_proxy="", NO_PROXY="")
-        result = sp.check_output([*shlex.split(os.getenv("GEO_RUNNER","")),test,stage],
-                                 text=True,timeout=35,env=env)
-        assert result == str(expected), (result,expected,seen)
-        if expected:
-            assert sorted(stage.iterdir()) == (existing or []), list(stage.iterdir())
-        else:
-            assert seen == [(API,p) for p in META]+[(RAW,p) for p in PATHS], seen
-            for name, path in zip(NAMES,PATHS):
+    def run(expected, requests, current=1, src="", revision=2, tls_error=False):
+        before = {f:f.read_bytes() for f in stage.iterdir()}
+        snapshot = {f:f.read_bytes() for f in active.iterdir()}
+        cdn.run(f"{expected} {revision if expected >= 0 else 0}", requests,
+                stage, src, str(current), tls_error=tls_error)
+        assert snapshot == {f:f.read_bytes() for f in active.iterdir()}
+        if expected == 0:
+            info = json.loads(cdn.replies[INDEX][0])["files"]
+            for name in NAMES:
+                path = BASE + "feeds/" + info[name]["sha256"] + ".srs"
                 file = stage/name
-                assert file.read_bytes() == replies[path][0]
+                assert file.read_bytes() == cdn.replies[path][0]
                 assert stat.S_IMODE(file.stat().st_mode) == 0o600
+                if (active/name).exists():
+                    assert not file.samefile(active/name)
                 file.unlink()
+        assert before == {f:f.read_bytes() for f in stage.iterdir()}, list(stage.iterdir())
 
-    # Minimal envelopes exercise the download checks. Actual sing-box parsing
+    # Minimal envelopes exercise download checks. Actual sing-box parsing
     # is tested separately with genuine rule sets.
-    fixture = [b"SRS\x02"+zlib.compress(bytes([1,0,selector])+b"srs payload")
-               for selector in (2,6,2,6)]
-    feed(fixture)
-    run(0)
+    fixture = [b"SRS\x02"+zlib.compress(bytes([1,0,selector])+name.encode())
+               for selector, name in zip((2,6,2,6), NAMES)]
+    paths = feed(fixture)
+    run(0, paths)
     old = stage/NAMES[2]
     old.write_bytes(b"old")
-    run(-1,[old])
-    assert old.read_bytes()==b"old"
+    run(-1, paths[:4])
     old.unlink()
-    print("PASS six fixed requests, TLS verification, proxy ignored, private files and no overwrite")
+    stage.chmod(0o755)
+    run(-1, [])
+    stage.chmod(0o700)
+    print("PASS five fixed jsDelivr paths, TLS, proxy ignored, private staging and no overwrite")
 
-    dw, ls = metadata(fixture)
-    duplicate = json.loads(dw)
-    duplicate["assets"].append(duplicate["assets"][0])
-    for first, second in [(dw.replace(TAG.encode(),b"other"),ls),
-                          (json.dumps(duplicate).encode(),ls), (dw+b"garbage",ls),
-                          (dw.replace(b"sha256:",b"sha512:"),ls),
-                          (dw.replace(b"cnip.srs",b"cnip.json"),ls),
-                          (dw,ls.replace(b"srs/cn.srs",b"srs/hk.srs")),
-                          (dw,ls.replace(b"https:",b"http:"))]:
-        feed(fixture,[first,second])
-        run(-2)
-        assert len(seen)<=2
-    print("PASS invalid metadata, wrong source, duplicate and absent release assets rejected")
+    for name, data in zip(NAMES, fixture):
+        (active/name).write_bytes(data)
+    run(1, [INDEX], src=active)
+    run(1, [INDEX], 2, active)
+    run(-2, [INDEX], 3, active)
+    run(-2, [INDEX], 2)  # cannot prove that equal revisions have the same content
+    for i in range(len(NAMES)):
+        (active/NAMES[i]).write_bytes(fixture[i][:-1]+bytes([fixture[i][-1]^1]))
+        run(-2, [INDEX], 2, active)
+        run(0, [INDEX, paths[i+1]], 1, active)
+        (active/NAMES[i]).write_bytes(fixture[i])
+    changed = fixture[:2] + [b"SRS\x02"+zlib.compress(b"\x01\x00\x02new payload")] + fixture[3:]
+    updated = feed(changed, 3)
+    run(0, [INDEX, updated[3]], 2, active, 3)
+    cdn.replies[updated[3]] = b"", 503, True
+    run(-1, [INDEX, updated[3]], 2, active)
+    print("PASS unchanged files skipped, only changes fetched, rollback and same-version changes blocked")
 
-    for i in range(4):
-        feed(fixture)
-        replies[PATHS[i]] = fixture[i][:-1]+b"x", 200
-        run(-2)
-    for invalid in [b"garbage "*4,fixture[1],fixture[0][:-1],fixture[0]+b"junk",
+    paths = feed(fixture)
+    page = cdn.replies[INDEX][0]
+    cdn.failures(paths, run)
+    cdn.replies[INDEX] = page.ljust(4096), 200, False
+    run(0, paths)
+
+    def reject(doc):
+        cdn.replies[INDEX] = doc if isinstance(doc, bytes) else json.dumps(doc).encode(), 200, True
+        run(-2, [INDEX])
+
+    for rev in (-1, 0, 1, True, "2", 2.5, None, 2**31, 2**32+2):
+        reject(metadata(fixture, rev))
+    for doc in (b"{", b"[]", page+b"{}", page+b"\0", b'{"revision":1,'+page[1:],
+                page.replace(b'"size":', b'"size":0,"size":', 1),
+                page.replace(b"ls-cn.srs", b"../cn.srs"),
+                page.replace(b"dw-proxy.srs", b"dw-cn.srs"),
+                dict(metadata(fixture), url="https://example.org/")):
+        reject(doc)
+    for name in NAMES:
+        doc = metadata(fixture)
+        del doc["files"][name]
+        reject(doc)
+        for wrong in [dict(size=False), dict(size=15), dict(size="16"), dict(size=2*1024**2+1),
+                      dict(sha256=None), dict(sha256="g"*64), dict(sha256="B"*64),
+                      dict(sha256="b"*63), dict(sha256="b"*64+"\0"), dict(url="file")]:
+            doc = metadata(fixture)
+            doc["files"][name].update(wrong)
+            reject(doc)
+    print("PASS strict revision, filenames, object sizes, digest syntax and duplicate key checks")
+
+    for i, original in enumerate(fixture):
+        paths = feed(fixture)
+        for body in (original[:-1], original[:-1]+bytes([original[-1]^1]), original+b"X"):
+            for length in (True, False):
+                cdn.replies[paths[i+1]] = body, 200, length
+                run(-2, paths[:i+2])
+    for invalid in [b"garbage "*4, fixture[1], fixture[0][:-1], fixture[0]+b"junk",
+                    b"SRS\x03"+fixture[0][4:],
                     b"SRS\x02"+zlib.compress(b"\1\0\2"+bytes(4*1024*1024))]:
-        feed([invalid]+fixture[1:])
-        run(-2)
-    print("PASS release SHA-256, Git blob ID, SRS selector, zlib integrity and expansion limits")
-
-    for path in META+PATHS:
-        for status in (206,302,404):
-            feed(fixture)
-            replies[path] = b"ignored",status
-            run(-1)
-            assert seen[-1][1]==path
-    for path in (META[0],PATHS[2]):
-        feed(fixture)
-        replies[path] = bytes(2*1024*1024+1),200
-        run(-1)
-    print("PASS redirects, HTTP failures and oversized downloads leave no partial files")
+        paths = feed([invalid]+fixture[1:])
+        run(-2, paths[:2])
+    print("PASS SHA-256, length, SRS selector and version, zlib integrity and expansion limits")
 
     if len(sys.argv)>1:
-        assert len(sys.argv)==7
-        saved = [Path(f).read_bytes() for f in sys.argv[1:]]
-        feed(saved[2:], saved[:2])
-        run(0)
-        print("PASS replayed both GitHub API responses and all four original SRS downloads")
-    ca.write_text("bad CA")
-    run(-1)
-    assert not seen
-    print("PASS invalid CA failed closed")
-    server.shutdown()
+        assert len(sys.argv)==2
+        manifest = Path(sys.argv[1])
+        raw = manifest.read_bytes()
+        doc = json.loads(raw)
+        files = [(manifest.parent/"feeds"/(doc["files"][name]["sha256"]+".srs")).read_bytes()
+                 for name in NAMES]
+        paths = feed(files, manifest=raw)
+        run(0, paths, revision=doc["revision"])
+        for name, data in zip(NAMES, files):
+            (active/name).write_bytes(data)
+        run(1, [INDEX], doc["revision"], active, doc["revision"])
+        print("PASS replayed jsDelivr manifest and original DustinWin and Loyalsoldier SRS files")
+    cdn.bad_tls(INDEX, run)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        with CDN(Path(temp), "feeds.c", MAIN, os.getenv("GEO_FEED_FLAGS")) as server:
+            check(Path(temp), server)

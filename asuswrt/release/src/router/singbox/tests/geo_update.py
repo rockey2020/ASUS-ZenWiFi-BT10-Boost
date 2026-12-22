@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -37,7 +38,14 @@ FETCH = r'''
 #include <string.h>
 #include "fetch.h"
 #include "feeds.h"
-int feeds_fetch(const char *stage) {
+int feeds_fetch(const char *stage, const char *active, int current, int *next) {
+    (void)active;
+    const char *revision=getenv("UNCHANGED_REVISION");
+    if (revision) {
+        *next=atoi(revision);
+        return *next<current ? -2 : 1;
+    }
+    *next=current+1;
     const char *names[]={"dw-proxy","dw-cn","dw-cnip","ls-cn",NULL};
     if (!access(SB_ROOT "/interrupt",F_OK)) _exit(42);
     for (int i=0;names[i];i++) {
@@ -218,18 +226,43 @@ with tempfile.TemporaryDirectory() as tmp:
     call("schedule_feeds")
     assert done("current",key="feeds")["source"]=="builtin"
     assert not (folder/"feeds.active").exists()
+    # A -> B -> A when an edge misses B. Save the new revision only,
+    # both for the read-only snapshot and for writable slots.
+    feeds_marker=folder/"feeds.active"
+    def unchanged(revision,slot):
+        env["UNCHANGED_REVISION"]=str(revision)
+        request(dict(action="feeds_update"))
+        done("current",key="feeds")
+        stamp=feeds_marker.stat()
+        saved=feeds_marker.read_bytes()
+        assert struct.unpack_from("=ii",saved)==(revision,slot)
+        request(dict(action="feeds_update"))
+        done("current",key="feeds")
+        assert feeds_marker.stat().st_ino==stamp.st_ino
+        env["UNCHANGED_REVISION"]=str(revision-1)
+        request(dict(action="feeds_update"))
+        done("failed","verify","feeds")
+        assert feeds_marker.read_bytes()==saved
+        del env["UNCHANGED_REVISION"]
     changed=inputs/"dw-cn.srs"
     packed=changed.read_bytes()
     changed.write_bytes(packed[:4]+zlib.compress(zlib.decompress(packed[4:]),1))
     assert changed.read_bytes()!=packed
     call("schedule_feeds")
     assert request()["feeds"]["state"]=="current"
+    unchanged(5,-1)
+    assert render("dw-cn")==SOURCE/"feeds/dw-cn.srs"
     request(dict(action="feeds_update"))
     changed_info=done("updated",key="feeds")
     assert changed_info["version"]!=current and changed_info["source"]=="jffs"
     assert call("feeds_version").strip()==changed_info["version"]
     assert render("dw-cn")==folder/"feeds-a/dw-cn.srs" and request()["geo"]==saved_geo
     print("PASS automatic regional feeds, independent daily check and manual supplemental switch")
+    live_rule=folder/"feeds-a/dw-cn.srs"
+    inode=live_rule.stat().st_ino
+    unchanged(8,0)
+    assert live_rule.stat().st_ino==inode
+    print("PASS higher revision with identical rule bytes, no repeated marker writes, stale revisions rejected")
     live=(folder/"feeds.active").read_bytes()
     # The mock uses hard links to temporary staging only. The active slot
     # contains a separate copy, exactly as in production.
@@ -248,5 +281,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert render("dw-cn")==folder/"feeds-b/dw-cn.srs" and profile.read_bytes()==original
     (folder/"feeds-b/ls-cn.srs").write_bytes(b"broken")
     assert render("dw-cn")==SOURCE/"feeds/dw-cn.srs"
+    saved=feeds_marker.read_bytes()
+    env["UNCHANGED_REVISION"]="3"
+    request(dict(action="feeds_update"))
+    done("failed","verify","feeds")
+    assert feeds_marker.read_bytes()==saved
     assert marker.read_bytes() and profile.read_bytes()==original
     print("PASS supplemental validation failure, interruption, timed recovery, slot damage and bundled fallback")

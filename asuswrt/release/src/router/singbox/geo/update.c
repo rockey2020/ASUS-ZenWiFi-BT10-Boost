@@ -159,9 +159,32 @@ static int update(int *state)
 	}
 	if (!ensure_dir(job->stage) || !clear_sets(job->stage)) return GEO_STORAGE;
 	struct geo_marker next={.version=job==&extra ? 1 : month,.slot=0};
+	/* Even a temporarily unreadable collection must not become our staging
+	 * slot. Only a missing marker permits choosing the initial slot. */
+	struct geo_marker raw={0};
+	struct stat st;
+	if (!lstat(job->marker,&st)) {
+		if (!geo_private(SB_DIR) || !geo_read(job->marker,&raw,sizeof(raw)) ||
+		    (raw.slot!=0 && raw.slot!=1 && !(job==&extra && raw.slot==-1))) return GEO_STORAGE;
+		next.slot=raw.slot==0;
+	} else if (errno!=ENOENT) return GEO_STORAGE;
 	int ret;
 	if (job==&extra) {
-		ret=feeds_fetch(job->stage);
+		int revision;
+		ret=feeds_fetch(job->stage,feeds_slot(current.slot),current.version,&revision);
+		if (ret>=0 && raw.version>revision) return GEO_VERIFY;
+		if (ret==1) {
+			/* A -> B -> A can skip B entirely. Remember the highest
+			 * verified revision even when no rule bytes changed. */
+			if (revision>current.version) {
+				current.version=revision;
+				if (!ensure_dir(SB_DIR) ||
+				    !geo_publish(job->marker,&current,sizeof(current))) return GEO_INSTALL;
+			}
+			*state=GEO_CURRENT;
+			return GEO_OK;
+		}
+		if (!ret) next.version=revision;
 		if (ret) return ret==-2 ? GEO_VERIFY : GEO_DOWNLOAD;
 		if (!geo_digest(job->stage,NULL,next.digest)) return GEO_CHECK;
 		if (!memcmp(current.digest,next.digest,sizeof(next.digest))) {
@@ -178,15 +201,6 @@ static int update(int *state)
 		unlink(ARCHIVE);
 		if (memcmp(expected,actual,sizeof(actual))) return GEO_VERIFY;
 	}
-	/* Even a temporarily unreadable collection must not become our staging
-	 * slot. Only a missing marker permits choosing the initial slot. */
-	struct geo_marker raw;
-	struct stat st;
-	if (!lstat(job->marker,&st)) {
-		if (!geo_private(SB_DIR) || !geo_read(job->marker,&raw,sizeof(raw)) ||
-		    (raw.slot!=0 && raw.slot!=1)) return GEO_STORAGE;
-		next.slot=!raw.slot;
-	} else if (errno!=ENOENT) return GEO_STORAGE;
 	if (job==&dbip && !geo_digest(job->stage,&next,next.digest)) return GEO_CHECK;
 	if (!check_sets()) return GEO_CHECK;
 	if (geo_month(time(NULL))!=month) return GEO_CLOCK;

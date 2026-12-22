@@ -1,0 +1,60 @@
+name: Publish BT10 routing rules
+
+on:
+  schedule:
+    - cron: '41 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bt10-rules-publisher
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'rockey2020/ASUS-ZenWiFi-BT10-Boost' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the publisher and firmware region list
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/publish-bt10-rules.py
+            /asuswrt/release/src/router/singbox/geo/regions.h
+          persist-credentials: false
+      - name: Check out the distribution branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: bt10-rules
+          path: dist
+      - name: Verify the monthly DB-IP database
+        id: dbip
+        continue-on-error: true
+        timeout-minutes: 4
+        run: python3 tools/publish-bt10-rules.py dist dbip
+      - name: Verify the DustinWin and Loyalsoldier set
+        id: feeds
+        continue-on-error: true
+        timeout-minutes: 8
+        run: python3 tools/publish-bt10-rules.py dist feeds
+      - name: Publish successful collections atomically
+        working-directory: dist
+        env:
+          DBIP: ${{ steps.dbip.outcome }}
+          FEEDS: ${{ steps.feeds.outcome }}
+        run: |
+          set -eu
+          if [ "$DBIP" = success ]; then git add -- dbip.json dbip/; fi
+          if [ "$FEEDS" = success ]; then git add -- feeds.json feeds/; fi
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Publish verified BT10 routing rules'
+          git push origin HEAD:refs/heads/bt10-rules
+      - name: Report rejected updates
+        if: steps.dbip.outcome != 'success' || steps.feeds.outcome != 'success'
+        run: exit 1

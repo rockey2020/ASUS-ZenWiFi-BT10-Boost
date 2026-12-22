@@ -58,7 +58,23 @@ version 2 for the fields present here. For Loyalsoldier the script places
 the ordered lines of `text/cn.txt` in one version 1 `ip_cidr` rule. The
 result is identical to the published SRS version 1 file.
 
-## Fetching the same upstream files
+## Runtime updates in R18
+
+The [publisher](../../../../../../tools/publish-bt10-rules.py) checks both upstreams
+and mirrors one complete set per revision. The initial revision 2 corresponds
+to the four bundled files. Keep `FEEDS_BUILTIN` in sync when refreshing the
+snapshot. Existing version 1 JFFS slots remain readable. A device downloads
+[feeds.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/feeds.json)
+and only the changed `feeds/<sha256>.srs` objects from jsDelivr over HTTPS.
+It rejects redirects, stale revisions, same-revision changes to valid data,
+and incomplete or mismatched objects. The worker verifies the combined
+candidate before switching slots. The two manifests are independent.
+If the device skips an intermediate update and returns to identical content,
+it advances only the revision marker. See the
+[distribution branch](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-rules)
+for the corresponding DustinWin JSON sources and license texts.
+
+## Fetching the same upstream files for offline reproduction
 
 Run from this directory while the upstream commits are available. The
 publishers may replace generated branch history. The archived source

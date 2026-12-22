@@ -70,11 +70,15 @@ can also request a check. Neither the watchdog nor the web server performs
 the network transfer. A separate worker holds the same nonblocking lock for
 both entry points and stops after five minutes.
 
-The worker uses the [official release page](https://db-ip.com/db/download/ip-to-country-lite)
-and a fixed HTTPS download path on `download.db-ip.com` for the current UTC
-month. It does not follow redirects. Both connections require a trusted
-certificate. The publisher's SHA-1 for the uncompressed CSV is an additional
-transfer check. It does not authenticate the publisher independently of TLS.
+Starting with R18, only the [publisher](../../../../../../tools/publish-bt10-rules.py)
+reads the [official release page](https://db-ip.com/db/download/ip-to-country-lite)
+and the monthly CSV archive on `download.db-ip.com`. The router fetches
+[dbip.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/dbip.json)
+and `dbip/<sha256>.csv.gz` from that same jsDelivr branch. It checks the UTC
+month, compressed length, SHA-256 of the archive and the upstream SHA-1 of
+the uncompressed CSV. All transfers require HTTPS and reject redirects.
+The manifest and data share a trust boundary. A stale month, incomplete
+CDN publication or failed check leaves the previous rules in use.
 The archive is limited to 12 MiB compressed and 64 MiB uncompressed.
 The parser checks gzip integrity, sequential address coverage for both
 families, the supported country list and range counts. An unexpected format

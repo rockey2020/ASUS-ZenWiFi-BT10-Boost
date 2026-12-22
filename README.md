@@ -20,7 +20,7 @@ BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建�
 sh tools/check-bt10-bbr.sh "$HOME/bt10-build/asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19/.config"
 ```
 
-在已运行 R14 至 R17 的 BT10 上，无参数运行[只读检查脚本](tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
+在已运行 R14 至 R18 的 BT10 上，无参数运行[只读检查脚本](tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
 
 ```sh
 cat /proc/sys/net/ipv4/tcp_congestion_control
@@ -100,7 +100,7 @@ tc qdisc show
 
 在主路由上打开 **VPN → sing-box**。**节点管理** 用于切换、测试和分享节点，**流量策略** 决定哪些设备和目的地址走代理，**接入设置** 决定设备如何使用代理，**服务端** 用于从外网连接回家。
 
-### 主程序安装与独立升级（R17）
+### 主程序安装与独立升级（R17 起）
 
 - **首次安装**。主路由联网并完成校时后，即使代理开关关闭，也会自动从 [jsDelivr](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/sing-box-1.14.10-linux-armv7.xz) 下载 sing-box 1.14.10。安装后沿用原来的代理与服务端开关。主程序安装、检查版本和升级均只请求 `cdn.jsdelivr.net`，禁止跳转。路由器无需直连 GitHub 即可完成这三项操作。
 - **单独升级**。打开页面顶部的 **主程序 → 检查更新**。发现较新的正式版后点 **升级** 并确认。下载器会再次核对[发布清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)，检查压缩包与原版程序的 SHA-256、架构、版本、功能和现有运行配置。试运行时重启正在使用的客户端和服务端，连接可能短暂中断。健康检查失败会尝试回退。保留节点、分流和服务端设置。
@@ -108,7 +108,7 @@ tc qdisc show
 - **网络故障**。首次下载失败会定期重试，也可点 **重新下载**。已有启用的代理配置但主程序缺失时，路由器保持 DNS 保护，通过预设 IPv4 地址访问 jsDelivr，继续验证 TLS 证书、域名及摘要。预设地址变化、校时失败或 CDN 不可达仍可能导致下载失败。主动停用代理会恢复直连 DoH。
 - **版本同步**。[发布任务](.github/workflows/bt10-core.yml)每天检查上游稳定版，通过 GitHub Actions 校验、无损压缩并同步至 [bt10-core 分支](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-core)。发布任务和 CDN 缓存会带来延迟。路由器不会自动安装新版本。首版摘要固定在固件内，后续升级依赖发布分支和 CDN 的可信性。详见[发布说明](asuswrt/release/src/router/singbox/SOURCES.md)。
 
-此次更换下载源仅涉及主程序。AdGuard Home、五份过滤列表、250 个地区规则集和四份补强规则仍内置。定时更新沿用各自的来源，其中部分补强规则更新仍需访问 GitHub。
+从 R18 起，DB-IP、DustinWin 和 Loyalsoldier 的自动与手动更新也只访问 jsDelivr。固件内仍有 250 份地区规则和 4 份补强规则，安装好 sing-box 后即可离线使用。AdGuard Home 与五份广告过滤列表继续内置，更新渠道保持原样。
 
 <details>
 <summary>查看节点列表、分流和接入设置</summary>
@@ -193,9 +193,11 @@ tc qdisc show
 
 在 **VPN → sing-box → 流量策略 → 规则库** 查看当前版本、上次检查时间和结果。点一次 **检查更新** 就会检查 DB-IP、DustinWin 和 Loyalsoldier。各组单独显示结果，任一组失败时保留该组原有可用数据。检查更新不会保存草稿或切换节点。
 
-- DustinWin 与 Loyalsoldier 的四份规则每天一起检查。页面显示组合版本。更新通过 HTTPS 比对 DustinWin 发布清单的 SHA-256 和 Loyalsoldier 的 Git 文件标识，检查 SRS 格式并在内容变化时调用 `sing-box check`。全部成功后才切换目录。持久目录为 `/jffs/bt10-singbox/feeds-a` 与 `feeds-b`，写入前要求至少 8 MiB 可用空间。
+- **路由器只访问 jsDelivr**。[DB-IP 月度清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/dbip.json)和[补强规则清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/feeds.json)分开发布。文件路径由 SHA-256 确定。路由器验证 HTTPS 证书、域名、文件大小和摘要，拒绝重定向。CDN 不可用时继续使用现有规则，无需直连 GitHub 或 DB-IP 官网。
+- **补强规则**。DustinWin 与 Loyalsoldier 的四份规则一起检查，页面显示组合版本。只下载本地摘要不匹配的文件。若新版本与已有内容一致，只更新版本记录，重复检查同一版本不写入闪存。内容变化时先验证 SRS 格式并运行 `sing-box check`，四份全部通过后才切换。持久目录为 `/jffs/bt10-singbox/feeds-a` 与 `feeds-b`，写入新规则前要求至少 8 MiB 可用空间。
 - 使用地区分流、代理正常运行并完成系统校时后，路由器自动检查。首次满足条件时检查一次，此后每隔 24 小时检查。DB-IP Country Lite 按月发布，路由器按 UTC 判断月份。当月库已安装时只在本地核对，无需重复下载或写入 JFFS。全局代理或停用服务时不自动下载。
-- 新月份从 DB-IP 官网读取当月 CSV 的校验值并下载压缩包。路由器通过本机 DNS 解析这两个站点，使用 HTTPS 验证服务器证书。更新器不接收自定义网址，不上传节点或访问记录。若当月尚未发布、站点格式变化、连接失败或校验未通过，保留原库，下次自动检查时重试。
+- **DB-IP**。进入新月份后，更新器仅接受当月清单并下载对应的压缩包，另按上游公布的 SHA-1 核验解压后的 CSV。若当月数据尚未同步、连接失败或校验未通过，保留原库，下次自动检查时重试。
+- **发布与缓存**。[GitHub Actions](.github/workflows/bt10-rules.yml) 计划每天北京时间 16:41 运行[发布脚本](tools/publish-bt10-rules.py)，核验 DB-IP 数据与覆盖范围、DustinWin 发布摘要和 Loyalsoldier 的 Git 文件标识。每组独立处理，成功的数据同步至 [bt10-rules 分支](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-rules)。分支保留上一期 DB-IP 和最近八个历史补强版本，供尚未刷新清单的 CDN 节点使用。同步和缓存刷新可能延迟。清单和对象来自同一 CDN，摘要用于检查文件完整性，发布分支与 CDN 仍须可信。
 - 更新器在内存盘解压转换并分批运行 `sing-box check`。两套地区文件轮流保存在 `/jffs/bt10-singbox/geo-a` 与 `geo-b`，每套约 4 MiB，写入备用目录前要求至少 8 MiB 可用空间。全部文件校验通过后，原子切换版本记录。切勿手动编辑这些文件。校验发现当前库损坏会回退至固件内置库。
 - **生效时可能短暂断开代理连接**。使用地区分流时，系统检测到新版本后重新启动 sing-box。全局代理无需重启。更新不改变节点、策略、AdGuard Home 或华硕 DHCP 的设置。重启路由器保留已更新的库，上次检查时间与临时状态会清空。
 
@@ -271,11 +273,11 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-### R17 固件体积与升级空间
+### R18 固件体积与升级空间
 
-BT10 的 NAND SquashFS 测试包为 **65,092,044 字节（62.08 MiB）**。R16 为 62.07 MiB，R15 为 77.03 MiB。R17 保留 R16 的联网安装方式，增加 XZ 解码和原缓存兼容。地区库、补强规则、广告过滤列表和 AdGuard Home 仍内置。分区大小不变。
+BT10 的 NAND SquashFS 测试包为 **65,092,044 字节（62.08 MiB）**。R17 为 62.08 MiB，R16 为 62.07 MiB。R18 采用 jsDelivr 更新规则，保留 R17 的主程序安装与缓存方式。地区库、补强规则、广告过滤列表和 AdGuard Home 仍内置。分区大小不变。
 
-按默认 50 MiB JFFS 卷计算，R17 初次缓存约 13.87 MiB 的 XZ 包前需有约 21.87 MiB 可用空间，含写入前检查的 8 MiB 余量。新归档与两套已更新的地区及补强规则合计约 22.76 MiB，文件系统和其他数据还会占用空间。用 `df -k /jffs` 核对，升级后等界面显示“已保存离线缓存”再重启。首次联网安装或升级前检查可用内存至少 144 MiB，离线恢复前检查至少 112 MiB。
+按默认 50 MiB JFFS 卷计算，R18 初次缓存约 13.87 MiB 的 XZ 包前需有约 21.87 MiB 可用空间，含写入前检查的 8 MiB 余量。新归档与两套已更新的地区及补强规则合计约 22.76 MiB，文件系统和其他数据还会占用空间。用 `df -k /jffs` 核对，升级后等界面显示“已保存离线缓存”再重启。首次联网安装或升级前检查可用内存至少 144 MiB，离线恢复前检查至少 112 MiB。
 
 沿用 R15 的无损压缩方案。
 
@@ -283,7 +285,7 @@ BT10 的 NAND SquashFS 测试包为 **65,092,044 字节（62.08 MiB）**。R16 �
 - [主机构建工具](asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs/)对 1 MiB 的 SquashFS 数据块试用多组 XZ 参数和 ARM BCJ 过滤，逐块保留最短结果。BT10 的内核增加相应的解码支持。该步骤会增加主机打包耗时。
 - [内置地区规则](asuswrt/release/src/router/singbox/geo/SOURCES.md)保留 SRS v2 和 zlib 格式，使用存储块交给外层 XZ 压缩。安装脚本核对原文件哈希和每个文件的解码内容。JFFS 上的定时更新仍使用原有格式。
 
-256 MiB NAND 还需容纳引导、系统数据、JFFS、UBI 管理开销和旧固件。按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各额外 1 MiB 估算，三种块与页大小组合下，保留 39437 原厂固件并写入 R17 预计余 31.99–34.39 MiB，保留 R14 预计余 6.05–8.36 MiB，保留 R15 预计余 15.74–18.04 MiB，保留 R16 预计余 30.52–32.94 MiB。估算不保证设备接受镜像或可以启动。实际还要看分区、坏块、卷预留和写入顺序。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查。切勿删除系统卷或绕过升级校验。
+256 MiB NAND 还需容纳引导、系统数据、JFFS、UBI 管理开销和旧固件。按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各额外 1 MiB 估算，三种块与页大小组合下，保留 39437 原厂固件并写入 R18 预计余 31.99–34.39 MiB，保留 R14 预计余 6.05–8.36 MiB，保留 R15 预计余 15.74–18.04 MiB，保留 R16 预计余 30.52–32.94 MiB，保留 R17 预计余 30.52–32.94 MiB。估算不保证设备接受镜像或可以启动。实际还要看分区、坏块、卷预留和写入顺序。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查。切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -358,7 +360,7 @@ python3 -B singbox/tests/mihomo_network.py "$SING_BOX" "$MIHOMO"
 python3 -B singbox/tests/hysteria_client.py "$SING_BOX" "$HYSTERIA"
 ```
 
-### IP 库更新回归
+### IP 库和补强规则更新回归
 
 使用主机版 sing-box、libcurl、zlib、OpenSSL、json-c 的开发文件和 Python 3。将 `DBIP_CSV` 指向 [复现说明](asuswrt/release/src/router/singbox/geo/SOURCES.md) 中固定的 2026-12 CSV.gz 文件。测试在临时目录中回放归档和模拟月份，无需等待下月，也不会改动真实设备的时间。
 
@@ -369,6 +371,8 @@ python3 -B singbox/tests/geo_fetch.py
 python3 -B singbox/tests/geo_convert.py "$SING_BOX" "$DBIP_CSV"
 python3 -B singbox/tests/geo_update.py "$SING_BOX" "$DBIP_CSV"
 ```
+
+在仓库根目录运行 `python3 -B tools/test-bt10-rules-publisher.py` 可离线测试发布脚本。也可用 `python3 tools/publish-bt10-rules.py "$DIST" dbip` 和 `python3 tools/publish-bt10-rules.py "$DIST" feeds` 分别更新本地的 `bt10-rules` 检出目录。脚本不会自行提交或推送。不要从空目录重新生成已有分支，否则会丢失补强规则的版本记录。
 
 ## 许可证
 

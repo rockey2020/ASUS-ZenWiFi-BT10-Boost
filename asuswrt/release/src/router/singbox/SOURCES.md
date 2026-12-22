@@ -2,7 +2,9 @@
 
 SagerNet published this stable release on 2026-12-18. The BT10 firmware uses
 the unmodified, statically linked Linux ARMv7 executable with CGO disabled.
-R17 retains the upstream license, management UI and rule sets in the image.
+R17 and R18 retain the upstream license, management UI and rule sets in the image.
+R18 uses a separate jsDelivr branch for [DB-IP](geo/SOURCES.md)
+and [supplemental rule updates](feeds/SOURCES.md).
 The release and source archives in this directory are build verification and
 reproducibility inputs. Neither archive nor the executable is packaged in the
 firmware. The router downloads the pinned release at first connectivity,
