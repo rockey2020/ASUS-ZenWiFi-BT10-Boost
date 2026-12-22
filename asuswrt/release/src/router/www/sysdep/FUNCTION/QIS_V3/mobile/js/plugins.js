@@ -2301,6 +2301,11 @@ function startDetectLinkInternet(){
 }
 
 function startLiveUpdate(){
+	if(systemVariable.productid === "BT10"){
+		systemVariable.isNewFw = 0;
+		systemVariable.webs_state_update = "1";
+		return;
+	}
 	var CheckTime = "";
 	var TimeDiff = "";
 	if(!systemVariable.linkInternet){

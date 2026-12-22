@@ -15590,6 +15590,30 @@ retry_prepare_cert_in_etc:
 }
 #endif	/* RTCONFIG_HTTPS */
 
+#ifdef BT10
+/* Reject the entire online upgrade transaction before stop_upgrade can
+ * tear down services. A verified local upload uses upgrade on its own. */
+static int bt10_online_upgrade(const char *events)
+{
+	char copy[256], *rest = copy, *entry;
+	strlcpy(copy, events, sizeof(copy));
+	while ((entry = strsep(&rest, ";")) != NULL) {
+		char *name = strtok_r(entry, " ", &entry);
+		if (!name) continue;
+		if (!strncmp(name, "start_", 6)) name += 6;
+		else if (!strncmp(name, "stop_", 5)) name += 5;
+		else if (!strncmp(name, "restart_", 8)) name += 8;
+
+		if (!strncmp(name, "webs_", 5) || !strcmp(name, "revert_fw") ||
+		    !strcmp(name, "rollback_upgrade") || !strcmp(name, "release_note") ||
+		    !strcmp(name, "revertfw_release_note") || !strcmp(name, "fw_check") ||
+		    !strcmp(name, "firmware_webs_update") || !strcmp(name, "firmware_check_update"))
+			return 1;
+	}
+	return 0;
+}
+#endif
+
 void handle_notifications(void)
 {
 	char nv[256], nvtmp[32], *cmd[8], *script;
@@ -15613,6 +15637,13 @@ void handle_notifications(void)
 	// maximum rc_service strlen is 256
 	strlcpy(nv, nvram_safe_get("rc_service"), sizeof(nv));
 	nvram_set("last_rc_service", nv);
+#ifdef BT10
+	if (bt10_online_upgrade(nv)) {
+		nvram_set("rc_service", "");
+		nvram_set("rc_service_pid", "");
+		return;
+	}
+#endif
 	nvptr = nv;
 again:
 	nvp = strsep(&nvptr, ";");
@@ -16296,7 +16327,9 @@ again:
 #ifndef RTCONFIG_PIPEFW
 			int sw = 0, r, ai_done = 0;
 			char upgrade_file[64] = "/tmp/linux.trx";
+#ifndef BT10
 			char *webs_state_info = nvram_safe_get("webs_state_info");
+#endif
 			char ai_upgrade_file[128] = "firmware/aisom.swu", webs_state_ai_info[64] = {0}, abs_ai_upgrade_file[128] = {0};
 			snprintf(webs_state_ai_info, sizeof(webs_state_ai_info), "%s", nvram_safe_get("webs_state_ai_info"));
 			snprintf(abs_ai_upgrade_file, sizeof(abs_ai_upgrade_file), "/ai/%s", ai_upgrade_file);
@@ -16359,6 +16392,7 @@ again:
 
 			limit_page_cache_ratio(90);
 
+#ifndef BT10
 			/* /tmp/linux.trx has the priority */
 			if (!f_exists(upgrade_file) && strlen(webs_state_info) > 5) {
 				snprintf(upgrade_file, sizeof(upgrade_file),
@@ -16371,6 +16405,7 @@ again:
 					webs_state_info+5);
 				_dprintf("upgrade file : %s \n", upgrade_file);
 			}
+#endif /* !BT10 */
 			/* flash it if exists */
 			if (f_exists(upgrade_file)) {
 				pre_firmware_upgrade(upgrade_file);
@@ -19154,7 +19189,11 @@ check_ddr_done:
 	}
 #endif
 #endif
-	else if(!strncmp(script, "webs_", 5) || !strncmp(script, "gobi_", 5))
+	else if (
+#ifndef BT10
+		!strncmp(script, "webs_", 5) ||
+#endif
+		!strncmp(script, "gobi_", 5))
 	{
 		if(action & RC_SERVICE_START) {
 #ifdef RTCONFIG_UIDEBUG // Left for UI debug
@@ -19169,7 +19208,7 @@ check_ddr_done:
 			start_script(count, cmd);
 		}
 	}
-#ifdef RTCONFIG_REVERTFW
+#if defined(RTCONFIG_REVERTFW) && !defined(BT10)
 	else if(strcmp(script, "revert_fw") == 0)
 	{
 		if(action & RC_SERVICE_START) {
@@ -19186,7 +19225,7 @@ check_ddr_done:
 		}
 	}
 #endif
-#ifdef RTCONFIG_ROLLBACKFW
+#if defined(RTCONFIG_ROLLBACKFW) && !defined(BT10)
 	else if(strcmp(script, "rollback_upgrade") == 0)
 	{
 		snprintf(nvtmp, sizeof(nvtmp), "rollback_upgrade.sh");
@@ -19202,7 +19241,7 @@ check_ddr_done:
 			upgrade_aqr113c_fw();
 	}
 #endif
-#ifdef RTCONFIG_REVERTFW
+#if defined(RTCONFIG_REVERTFW) && !defined(BT10)
 	else if(strcmp(script, "revert_fw") == 0)
 	{
 		if(action & RC_SERVICE_START) {
@@ -21403,6 +21442,7 @@ _dprintf("test 2. turn off the USB power during %d seconds.\n", reset_seconds[re
 		if(action&RC_SERVICE_STOP) stop_cfgsync();
 		if(action&RC_SERVICE_START) start_cfgsync();
 	}
+#ifndef BT10
 	else if (strcmp(script, "release_note")==0)
 	{
 		snprintf(nvtmp, sizeof(nvtmp), "webs_note.sh");
@@ -21414,8 +21454,9 @@ _dprintf("test 2. turn off the USB power during %d seconds.\n", reset_seconds[re
 		if(action&RC_SERVICE_STOP) stop_fw_check();
 		if(action&RC_SERVICE_START) start_fw_check();
 	}
+#endif /* !BT10 */
 #endif
-#ifdef RTCONFIG_REVERTFW
+#if defined(RTCONFIG_REVERTFW) && !defined(BT10)
 	else if (strcmp(script, "revertfw_release_note")==0)
 	{
 		snprintf(nvtmp, sizeof(nvtmp), "revert_note.sh");
@@ -21888,7 +21929,7 @@ _dprintf("test 2. turn off the USB power during %d seconds.\n", reset_seconds[re
 #endif
 	}
 #endif
-#ifdef RTCONFIG_CFGSYNC
+#if defined(RTCONFIG_CFGSYNC) && !defined(BT10)
 	else if (strcmp(script, "firmware_webs_update") == 0)
 	{
 		if (action & RC_SERVICE_STOP) stop_firmware_webs_update();
@@ -25528,6 +25569,7 @@ void stop_cfgsync(void)
 		killall_tk("cfg_client");
 }
 
+#ifndef BT10
 void start_fw_check(void)
 {
 	char *cmd[] = {"/usr/sbin/webs_update.sh", NULL};
@@ -25559,6 +25601,8 @@ void stop_firmware_webs_update(void)
 {
 	killall("firmware_webs_update", SIGTERM);
 }
+
+#endif /* !BT10 */
 
 void send_event_to_cfgmnt(int event_id)
 {

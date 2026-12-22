@@ -1054,12 +1054,13 @@ async function PolicyStatus() {
     const asus_pp_support = ui_support.asus_pp;
 
     const nvram_data = await httpApi.nvramGet([
-        'TM_EULA', 'TM_EULA_time', 'preferred_lang', 'ASUS_PP_AutoWebUpgradeDisable'
+        'TM_EULA', 'TM_EULA_time', 'preferred_lang', 'ASUS_PP_AutoWebUpgradeDisable', 'productid'
     ], true);
 
     policy_status.TM = nvram_data.TM_EULA;
     policy_status.TM_time = nvram_data.TM_EULA_time;
     policy_status.Policy_lang = nvram_data.preferred_lang;
+    policy_status.manualFirmwareOnly = nvram_data.productid === "BT10";
     policy_status.ASUS_PP_AutoWebUpgradeDisable = nvram_data.ASUS_PP_AutoWebUpgradeDisable;
     policy_status.ASUS_PP_support = asus_pp_support;
     policy_status.isFetchDone = true;
@@ -2163,10 +2164,10 @@ class PolicyModalComponent {
                     this.agreeBtn.appendChild(this.loadingImg);
                     setTimeout(() => {
                         httpApi.privateEula.set("1", async () => {
-                            if (this.securityUpdate) {
+                            if (!this.policyStatus.manualFirmwareOnly && this.securityUpdate) {
                                 await httpApi.securityUpdate.set(1);
                             }
-                            if (this.websUpdate) {
+                            if (!this.policyStatus.manualFirmwareOnly && this.websUpdate) {
                                 if (this.policyStatus.ASUS_PP_AutoWebUpgradeDisable !== "1") {
                                     await httpApi.nvramSet({
                                         "webs_update_enable": 1, "action_mode": "apply", "rc_service": "saveNvram"
@@ -3477,8 +3478,8 @@ class QisPolicyPageComponent {
 
                     applyBtn.innerHTML = Get_Component_btnLoading();
                     httpApi.privateEula.set("1", function () {
-                        httpApi.securityUpdate.set(1);
-                        if (policyStatus.ASUS_PP_AutoWebUpgradeDisable !== "1") {
+                        if (!policyStatus.manualFirmwareOnly) httpApi.securityUpdate.set(1);
+                        if (!policyStatus.manualFirmwareOnly && policyStatus.ASUS_PP_AutoWebUpgradeDisable !== "1") {
                             httpApi.nvramSet({
                                 "webs_update_enable": 1,
                                 "action_mode": "apply",

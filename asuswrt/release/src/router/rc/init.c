@@ -23586,6 +23586,7 @@ NO_USB_CAP:
 	add_rc_support("no_finiwl");
 #endif
 
+#ifndef BT10
 #ifdef RTCONFIG_FORCE_AUTO_UPGRADE
 	add_rc_support("fupgrade");
 #endif
@@ -23602,6 +23603,7 @@ NO_USB_CAP:
 #ifdef RTCONFIG_ROLLBACKFW
 	add_rc_support("rbkfw");
 #endif
+#endif /* !BT10 */
 
 #ifdef RTCONFIG_AMAS
 	add_rc_support("amas");
@@ -23857,6 +23859,33 @@ NO_USB_CAP:
 	return 0;
 } // end of init_nvram
 
+#ifdef BT10
+/* Apply after ASUS policy initialization and on watchdog ticks. A settings
+ * restore or AiMesh sync can reintroduce old flags. Do not commit NVRAM
+ * from the watchdog, and do not change the user's privacy agreements. */
+void bt10_disable_online_updates(void)
+{
+	static const char *const switches[] = {
+		"webs_update_enable", "webs_update_beta", "auto_upgrade",
+		"webs_state_flag", "webs_state_dl"
+	};
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(switches); ++i)
+		if (!nvram_match(switches[i], "0"))
+			nvram_set(switches[i], "0");
+
+	/* The two keys are resolved just as in libwebapi's get_security_update.
+	 * Keep the local AHS and ASD engines and the independent DPI service. */
+	for (i = ASUS_NV_PP_1; i <= ASUS_NV_PP_2; ++i) {
+		char key[32] = {0};
+		if (webapi_get_b(i, key, sizeof(key)) > 0 && key[0] &&
+		    !nvram_match(key, "0"))
+			nvram_set(key, "0");
+	}
+}
+#endif
+
 int init_nvram2(void)
 {
 	unsigned char ea[ETHER_ADDR_LEN];
@@ -23867,7 +23896,7 @@ int init_nvram2(void)
 	char word[256],fetch[30], *next;
         int unit;
 #endif
-#ifdef RTCONFIG_AUTO_FW_UPGRADE
+#if defined(RTCONFIG_AUTO_FW_UPGRADE) && !defined(BT10)
 	int rand_hr, rand_min;
 	char tmp_time_str[35] = {0};
 #endif
@@ -24121,7 +24150,7 @@ int init_nvram2(void)
 	}
 //	if(get_ASUS_privacy_policy_state(ASUS_PP_AUTOUPGRADE) == 0)
 //		nvram_set("webs_update_enable", "0");
-#ifdef RTCONFIG_AUTO_FW_UPGRADE
+#if defined(RTCONFIG_AUTO_FW_UPGRADE) && !defined(BT10)
 	/* To setup a random time 2-6 am */
 	rand_hr = get_urand_num(4);
 	rand_hr = rand_hr + 2;
@@ -24244,6 +24273,14 @@ int init_nvram2(void)
 
 	detect_vul_scan();
 	init_asus_pp_eula();
+#ifdef BT10
+	bt10_disable_online_updates();
+	nvram_unset("webs_state_info");
+	nvram_unset("webs_state_REQinfo");
+	nvram_unset("webs_state_url");
+	nvram_unset("webs_update_trigger");
+	nvram_unset("webs_notif_flag");
+#endif
 
 	return 0;
 }  // end of init_nvram2

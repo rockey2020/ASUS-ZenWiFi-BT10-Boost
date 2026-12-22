@@ -587,7 +587,7 @@ var notification = {
 			notification.acpw = 0;
 
 		var noti_upgrade_flag = 0;
-		if(amesh_support && ameshRouter_support && aimesh_system_new_fw_flag) {
+		if(based_modelid !== "BT10" && amesh_support && ameshRouter_support && aimesh_system_new_fw_flag) {
 			notification.array[1] = 'noti_upgrade';
 			noti_upgrade_flag = 1;
 			notification.desc[1] = '<#ASUSGATE_note2#>';
@@ -605,7 +605,7 @@ var notification = {
 				notification.clickCallBack[21] = "location.href = 'AiMesh.asp'";
 			}
 		}
-		if(noti_upgrade_flag == 0 && (webs_state_flag == 1 || webs_state_flag == 2)){
+		if(based_modelid !== "BT10" && noti_upgrade_flag == 0 && (webs_state_flag == 1 || webs_state_flag == 2)){
 			notification.array[1] = 'noti_upgrade';
 			noti_upgrade_flag = 1;
 			notification.desc[1] = '<#ASUSGATE_note2#>';

@@ -1355,7 +1355,7 @@ apply.submitQIS = function(){
 		// $.get("http://localhost:55555/connectTo?ssid=" + qisPostData.wl0_ssid + "&password=" + qisPostData.wl0_wpa_psk);
 
 		var nextPage = (function(){
-			if(systemVariable.isNewFw != 0){
+			if(systemVariable.productid !== "BT10" && systemVariable.isNewFw != 0){
 				return goTo.Update;
 			}
 			else{
@@ -1460,6 +1460,9 @@ apply.submitQIS = function(){
 		$("#wan_pppoe_passwd").showTextHint("<#QKSet_Internet_Setup_fail_reason2#>");
 		goTo.loadPage("pppoe_setting", true);
 	}
+	else if(systemVariable.productid === "BT10"){
+		updateChanges();
+	}
 	else if(linkInternet && isSupport("fupgrade")){
 		var errCount = 0;
 
@@ -1491,6 +1494,7 @@ apply.submitQIS = function(){
 }
 
 apply.update = function(){
+	if(systemVariable.productid === "BT10") return;
 	$(".btn_upgrade_apply").html(Get_Component_btnLoading);
 
 	setTimeout(function(){
@@ -2492,7 +2496,7 @@ abort.amasbundle = function(){
 		}
 	}
 	else
-		if(systemVariable.isNewFw != 0 && isSupport("amas_bdl") && !(navigator.userAgent.match(/ASUSMultiSiteManager/) || navigator.userAgent.match(/ASUSExpertSiteManager/))){
+		if(systemVariable.productid !== "BT10" && systemVariable.isNewFw != 0 && isSupport("amas_bdl") && !(navigator.userAgent.match(/ASUSMultiSiteManager/) || navigator.userAgent.match(/ASUSExpertSiteManager/))){
 			goTo.Update();
 		}
 		else{
@@ -4523,6 +4527,7 @@ goTo.PhoneAsWAN = function(){
 }
 
 goTo.Update = function(){
+	if(systemVariable.productid === "BT10") return goTo.Finish();
 	var applyBtn = (systemVariable.isNewFw == 2) ? "<#CTL_UpgradeNow#>" : "<#CTL_upgrade#>";
 	var abortBtn = (systemVariable.isNewFw == 2) ? "<#CTL_UpgradeNight#>" : "<#CTL_Cancel#>";
 
@@ -4624,6 +4629,10 @@ function sendMessageToSiteManager() {
 		const http_passwd = $("#http_passwd").val();
 
 		const asyncMessageRelatedNvram = async () => {
+			if(systemVariable.productid === "BT10"){
+				const data = await httpApi.nvramGet(["et0macaddr", "reboot_time"]);
+				return { ...data, webs_state_flag: "0", webs_state_info: "", webs_state_level: "0" };
+			}
 			return await httpApi.nvramGet(["et0macaddr", 'webs_state_flag', 'webs_state_info', 'webs_state_level', 'reboot_time']);
 		}
 
