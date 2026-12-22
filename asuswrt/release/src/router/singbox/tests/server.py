@@ -87,11 +87,22 @@ def test(root, binary):
         for field in ('uuid', 'password', 'short_id', 'private_key', 'key', 'pin', 'certificate'):
             if field in item:
                 assert item[field] not in str(request()['servers'])
-                if field in ('private_key', 'key', 'certificate'):
+                if field in ('private_key', 'key'):
                     assert item[field] not in str(share)
+        assert 'PRIVATE KEY' not in str(share)
+        assert 'certificate' not in node['tls']
+        assert share.get('public_certificate') == item.get('certificate')
         if item['type'] != 'reality':
             assert node['tls']['certificate_public_key_sha256'] == [item['pin']]
             assert share['fingerprint'] == item['fingerprint']
+            before = profile.read_bytes()
+            proof = request('cert_pin', certificate=share['public_certificate'])
+            assert proof['pin'] == item['pin'] and proof['fingerprint'] == item['fingerprint']
+            for invalid in (None, {}, item['key'], item['certificate'] * 2,
+                            item['certificate'] + item['key'], '-----BEGIN CERTIFICATE-----\nQQ==\n-----END CERTIFICATE-----\n'):
+                request('cert_pin', certificate=invalid, ok=False)
+            request('cert_pin', certificate=item['certificate'], id=1, ok=False)
+            assert profile.read_bytes() == before
             bad = dict(node, tls=dict(node['tls'], certificate_public_key_sha256=['bad']))
             request('check', ok=False, outbound=bad, **client)
         request('srv_reset', id=sid, event=2)

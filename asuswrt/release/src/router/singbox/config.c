@@ -724,6 +724,28 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		goto done;
 	}
 	strcpy(action,str(p,"action")); /* Validated length above. */
+	if (!strcmp(action,"cert_pin")) {
+		/* A third-party URI may pin only the leaf. Derive the SPKI from
+		 * one supplied public certificate, without fetching or saving it. */
+		if (!fields(p,"action revision certificate") ||
+		    !srv_pem_ok(p,"certificate","-----BEGIN CERTIFICATE-----\n","-----END CERTIFICATE-----\n")) {
+			err = "Invalid public certificate";
+			goto done;
+		}
+		BIO *bio = BIO_new_mem_buf(str(p,"certificate"),-1);
+		X509 *cert = bio ? PEM_read_bio_X509(bio,NULL,NULL,NULL) : NULL;
+		char pin[45], fingerprint[96];
+		if (cert && X509_get0_pubkey(cert) && srv_pins(cert,pin,fingerprint)) {
+			result = json_object_new_object();
+			json_object_object_add(result,"pin",json_object_new_string(pin));
+			json_object_object_add(result,"fingerprint",json_object_new_string(fingerprint));
+		} else {
+			err = "Invalid public certificate";
+		}
+		X509_free(cert);
+		BIO_free(bio);
+		goto done;
+	}
 	if (!strcmp(action,"result")) {
 		result = probe_result(p,&err);
 		goto done;

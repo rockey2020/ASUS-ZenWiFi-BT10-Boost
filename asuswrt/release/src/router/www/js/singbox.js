@@ -296,6 +296,7 @@
             clearTimeout(timeout);
         }
         const messages = {
+            "Invalid public certificate":"无法解析公开证书，请选择单个 PEM 证书。",
             "Invalid server settings":"请检查名称、地址、端口、握手域名或 WebSocket 路径。",
             "Invalid server request":"服务端请求无效，请重新读取。",
             "Server limit reached":"最多可保存 8 个服务端。",
@@ -988,12 +989,21 @@
         }, {type:v.net, path:v.path, host:v.host, security:v.tls, sni:v.sni, alpn:v.alpn, fp:v.fp});
     }
 
-    function linkedNode(o, q) {
+    class NeedCertificate extends Error {
+        constructor(pem) {
+            super("请提供链接对应的公开证书，或改用 BT10 通用链接。");
+            this.pem = pem;
+        }
+    }
+
+    function linkedNode(o, q, proof, pem) {
         const security = q.security || (tlsOnly(o.type) ? "tls" : "none");
         requireValue(["tls", "none", "reality"].includes(security), "不支持此连接安全选项。");
-        if ("pinSHA256" in q || "pcs" in q || "bt10spki" in q) {
-            requireValue(security === "tls" && q.bt10spki && (!("pcs" in q) || o.type === "vless"),
-                "此链接缺少可用的证书公钥，请导入固定公钥的 sing-box 出站 JSON。");
+        requireValue(security === "reality" || !(q.pbk || q.sid), "Reality 参数与安全设置不符。");
+        requireValue(security !== "none" || !(q.sni || q.alpn || q.fp), "请明确指定 TLS 或 Reality。");
+        if ("pinSHA256" in q || "pcs" in q || "bt10spki" in q || pem !== undefined) {
+            requireValue(security === "tls" && ["vless","hysteria2"].includes(o.type) &&
+                (!("bt10spki" in q) || q.bt10spki), "请检查证书校验参数。");
             for (const key of ["pinSHA256", "pcs"]) {
                 if (!(key in q)) continue;
                 const value = q[key];
@@ -1001,6 +1011,14 @@
                 const hash = value.toUpperCase().replace(/:/g, "").match(/../g).join(":");
                 requireValue(!o.bt10_cert_sha256 || o.bt10_cert_sha256 === hash, "链接中的证书指纹不一致。");
                 o.bt10_cert_sha256 = hash;
+            }
+            if (!q.bt10spki || pem !== undefined) {
+                requireValue(o.bt10_cert_sha256 && (pem === undefined || pem),
+                    "缺少完整的证书或证书 SHA-256 指纹。");
+                if (!proof) throw new NeedCertificate(pem);
+                requireValue(proof.fingerprint === o.bt10_cert_sha256 && (!q.bt10spki || proof.pin === q.bt10spki),
+                    "公开证书与链接中的指纹或公钥不匹配。");
+                q.bt10spki = proof.pin;
             }
         }
         if (security !== "none") {
@@ -1076,7 +1094,7 @@
         if (tls.certificate_public_key_sha256) {
             if (o.bt10_cert_sha256) {
                 q.set("pinSHA256", o.bt10_cert_sha256);
-                if (o.type === "vless") q.set("pcs", o.bt10_cert_sha256.replace(/:/g, "").toLowerCase());
+                q.set("pcs", o.bt10_cert_sha256.replace(/:/g, "").toLowerCase());
             }
             q.set("bt10spki", tls.certificate_public_key_sha256[0]);
         }
@@ -1093,7 +1111,9 @@
             (o.tag ? "#" + encodeURIComponent(o.tag) : "");
     }
 
-    function shareLink(text) {
+    function shareLink(text, proof) {
+        // URL strips tabs and line breaks, potentially turning a second credential into a display name.
+        requireValue(!/[\x00-\x1f\x7f]| -> |:\/\/.*:\/\//.test(text), "请一次导入一个节点。");
         if (text.startsWith("vmess://")) return vmessLink(text);
         if (text.startsWith("ss://") && !text.split("#")[0].includes("@")) {
             const [encoded, tag] = text.slice(5).split("#");
@@ -1109,15 +1129,38 @@
         const type = proto === "ss" ? "shadowsocks" : proto === "hy2" ? "hysteria2" :
             proto === "socks5" ? "socks" : proto === "https" ? "http" : proto;
         requireValue(["vless", "trojan", "hysteria2", "shadowsocks", "socks", "http"].includes(type) &&
-            (!url.pathname || url.pathname === "/") && url.port, "请提供带端口的单个节点链接，不支持订阅网址。");
+            (!url.pathname || url.pathname === "/") && (url.port || type === "hysteria2"),
+            "请提供带端口的单个节点链接，不支持订阅网址。");
         const o = {type:type, server:url.hostname.replace(/^\[|\]$/g, ""),
-            server_port:Number(url.port), tag:decodeURIComponent(url.hash.slice(1))};
-        const user = decodeURIComponent(url.username);
+            server_port:Number(url.port || 443), tag:decodeURIComponent(url.hash.slice(1))};
+        let user = decodeURIComponent(url.username);
+        let password = decodeURIComponent(url.password);
+        if (proto === "socks" && user && !url.password && !text.slice(8).split("@")[0].includes(":")) {
+            // v2rayN and v2rayNG use base64url(user:password) under socks://.
+            const auth = base64(user);
+            const split = auth.indexOf(":");
+            requireValue(split > 0 || auth === ":", "无法解析 SOCKS5 凭据。");
+            user = auth.slice(0, split);
+            password = auth.slice(split + 1);
+        }
         const q = Object.create(null);
         for (const [k, v] of url.searchParams) {
             requireValue(q[k] === undefined, "分享链接中有重复参数。");
             q[k] = v;
         }
+        // Normalize equivalent names, never let an alias override an explicit value.
+        for (const [alias, key] of [["peer","sni"], ["serverName","sni"], ["publicKey","pbk"],
+                ["shortId","sid"], ["fingerprint","fp"], ["pinsha256","pinSHA256"]]) {
+            if (!(alias in q)) continue;
+            requireValue(!(key in q), "分享链接中有重复参数。");
+            q[key] = q[alias];
+            delete q[alias];
+        }
+        if (q.type === "raw") q.type = "tcp";
+        requireValue(q.type === "ws" || !(q.host || q.path), "Host 和路径需要 WebSocket 传输。");
+        if (q.pbk && !("security" in q)) q.security = "reality";
+        const pem = q.cert;
+        delete q.cert;
         fields(q, "type security encryption flow sni fp pbk sid alpn host path insecure allowInsecure headerType pinSHA256 pcs bt10spki");
         requireValue((!q.encryption || q.encryption === "none") && (!q.headerType || q.headerType === "none")
             && [q.insecure, q.allowInsecure].every(x => !x || x === "0" || x === "false"),
@@ -1132,16 +1175,18 @@
         } else if (optionalAuth(type)) {
             if (type === "socks") o.version = "5";
             if (user) o.username = user;
-            if (url.password) o.password = decodeURIComponent(url.password);
+            if (password) o.password = password;
             if (proto === "https") {
                 requireValue(!q.security || q.security === "tls", "HTTPS 代理必须启用 TLS。");
                 q.security = "tls";
             }
+        } else if (type === "hysteria2" && url.password) {
+            o.password = user + ":" + password;
         } else {
             requireValue(!url.password, "凭据中的特殊字符需要 URL 编码。");
             o[type === "vless" ? "uuid" : "password"] = user;
         }
-        return linkedNode(o, q);
+        return linkedNode(o, q, proof, pem);
     }
 
     function validOption(id, value) {
@@ -1158,8 +1203,15 @@
         requireValue(outbound.type !== "hysteria2" || via.type !== "http", "Hysteria 2 需要支持 UDP 的中转节点。");
     }
 
-    function importNode(text) {
+    function importNode(text, proof) {
         requireValue(text.length > 0 && text.length <= 24576, "请检查节点长度。");
+        if (text.startsWith("{")) return validateNode(JSON.parse(text));
+        requireValue(!/[\x00-\x1f\x7f]/.test(text), "请逐条导入节点，双跳请使用完整双跳链接。");
+        if (text.includes(" -> ")) {
+            const parts = text.split(" -> ");
+            requireValue(parts.length === 2 && parts.every(s => /^\S+:\/\/\S+$/.test(s)), "请检查双跳链接。");
+            text = "bt10://chain?" + new URLSearchParams({v:"1", outbound:parts[0], relay:parts[1]});
+        }
         if (text.startsWith("bt10://")) {
             const url = new URL(text);
             const params = url.searchParams;
@@ -1167,13 +1219,20 @@
                 Array.from(params).length === 3 && params.get("v") === "1" &&
                 params.get("outbound") && params.get("relay"), "请从出口节点导入完整的 BT10 双跳链接。");
             // Only two ordinary proxy URIs. No nested profiles, rules, or server-side fetches.
-            const outbound = validateNode(shareLink(params.get("outbound")));
-            const via = validateNode(shareLink(params.get("relay")));
+            function hop(name) {
+                try {
+                    return validateNode(shareLink(params.get(name)));
+                } catch (e) {
+                    if (e instanceof NeedCertificate) throw new Error("请分别导入带证书的节点，或使用 BT10 完整双跳链接。");
+                    throw e;
+                }
+            }
+            const outbound = hop("outbound");
+            const via = hop("relay");
             checkHops(outbound, via);
             return {outbound, relay:via};
         }
-        const o = text.startsWith("{") ? JSON.parse(text) : shareLink(text);
-        return validateNode(o);
+        return validateNode(shareLink(text, proof));
     }
 
     function validateNode(o) {
@@ -1274,11 +1333,18 @@
 
     function scanned(text) {
         stopCamera();
+        resetCertificate();
         try {
             const decoded = importNode(text.trim());
             el("source").value = text.trim();
             scanStatus(decoded.relay ? "已识别双跳链接。将同时填入出口和中转。" : "已识别节点。请核对内容后填入表单。");
-        } catch (_) {
+        } catch (e) {
+            if (e instanceof NeedCertificate) {
+                el("source").value = text.trim();
+                el("import-cert-row").hidden = !!e.pem;
+                scanStatus(e.pem ? "已识别内嵌公开证书，填入时会核对指纹。" : e.message);
+                return;
+            }
             importFailure("二维码中没有可用的节点或双跳链接。");
         }
     }
@@ -1352,15 +1418,43 @@
             if (id === scanId) importFailure("无法使用相机，请检查权限或改用图片识别。");
         }
     };
+    function resetCertificate() {
+        el("import-cert").value = "";
+        el("import-cert-row").hidden = true;
+        importError.hidden = true;
+    }
+    el("source").oninput = () => {
+        resetCertificate();
+        const text = val("source");
+        if (/^(vless|hy2|hysteria2):\/\//i.test(text) && /[?&](pcs|pinsha256)=/i.test(text) &&
+            !/[?&](bt10spki|cert)=/.test(text)) el("import-cert-row").hidden = false;
+    };
     dialog.onclose = () => {
         stopCamera();
         el("source").value = "";
-        importError.hidden = true;
+        resetCertificate();
     };
-    el("import-form").onsubmit = event => {
+    el("import-form").onsubmit = async event => {
         event.preventDefault();
+        stopCamera();
+        const id = scanId, text = val("source"), file = el("import-cert").files[0];
+        const stale = () => !dialog.open || id !== scanId || text !== val("source") || file !== el("import-cert").files[0];
         try {
-            const node = importNode(val("source"));
+            let node;
+            try {
+                node = importNode(text);
+            } catch (e) {
+                if (!(e instanceof NeedCertificate)) throw e;
+                el("import-cert-row").hidden = !!e.pem;
+                requireValue(e.pem || file, e.message);
+                requireValue(e.pem || file.size <= 2048, "公开证书最大 2 KiB。");
+                const certificate = (e.pem || await file.text()).replace(/\r\n/g, "\n").trim() + "\n";
+                if (stale()) return;
+                requireValue(certificate.length <= 2048 && publicPEM(certificate), "请只提供一个 PEM 公开证书，不能包含私钥。");
+                const proof = await request({action:"cert_pin", certificate});
+                if (stale()) return;
+                node = importNode(text, proof);
+            }
             if (node.relay) {
                 exit.fill(node.outbound, false);
                 setRelay(true);
@@ -1370,7 +1464,7 @@
             change();
             notice(node.relay ? "已填入出口和中转节点。请核对两跳配置。" : "已填入节点。请核对服务器和端口，再检查或保存配置。");
         } catch (e) {
-            importFailure(e.constructor === Error ? e.message : "无法解析，请检查分享链接或出站 JSON。");
+            if (!stale()) importFailure(e.constructor === Error ? e.message : "无法解析，请检查分享链接或出站 JSON。");
         }
     };
 
@@ -1386,6 +1480,10 @@
     function clearShare() {
         clearTimeout(shareTimer);
         draft = null;
+        el("share-options").hidden = el("share-hop-row").hidden = true;
+        el("share-hop").replaceChildren();
+        el("share-format").replaceChildren();
+        el("download-cert").hidden = el("download-hy2").hidden = el("hy2-help").hidden = true;
         link.value = "";
         srv("fingerprint").value = srv("json").value = "";
         srv("export").hidden = srv("permission").hidden = srv("json").hidden = true;
@@ -1464,6 +1562,140 @@
         return text;
     }
 
+    // The default URI is lossless on BT10. Other clients can require a
+    // specific query dialect, or a different encoding of the userinfo.
+    function clientLink(node, format, certificate) {
+        const full = completeLink(node);
+        if (format === "full") return full;
+        if (format === "socks") {
+            const address = node.server.includes(":") ? "[" + node.server + "]" : node.server;
+            const auth = encode64((node.username || "") + ":" + (node.password || ""), true);
+            const text = "socks://" + auth + "@" + address + ":" + node.server_port +
+                (node.tag ? "#" + encodeURIComponent(node.tag) : "");
+            const parsed = shareLink(text);
+            requireValue(parsed.username === node.username && parsed.password === node.password,
+                "此账号不适合 Base64 SOCKS 格式。");
+            return text;
+        }
+        const uri = new URL(full);
+        const q = uri.searchParams;
+        // Never omit the only pin. Client-specific variants require the
+        // full leaf fingerprint before dropping the BT10-specific SPKI.
+        if (q.has("bt10spki")) {
+            requireValue(q.has("pcs") && q.has("pinSHA256"), "缺少证书指纹，请使用完整链接。");
+            q.delete("bt10spki");
+        }
+        if (node.type === "vless") {
+            q.delete("headerType");
+            q.delete("pinSHA256");
+            if (format === "nekobox") q.set("cert", certificate);
+        } else if (format === "hy2") {
+            uri.protocol = "hy2:";
+            q.delete("security");
+            // Some parsers enable insecure mode when only pinSHA256 is present.
+        }
+        return uri.href.replace(/\+/g, "%20");
+    }
+
+    function supportsStandard(node) {
+        return !(node.tls && node.tls.certificate_public_key_sha256) || !!node.bt10_cert_sha256;
+    }
+
+    function formatOptions(node, certificate) {
+        const choices = [["full", "通用链接 · 完整参数"]];
+        if (supportsStandard(node)) {
+            if (node.type === "vless" && (node.bt10_cert_sha256 || node.tls && node.tls.reality)) {
+                choices.push(["standard", "VLESS · v2rayN / Mihomo"]);
+                if (certificate && node.transport) choices.push(["nekobox", "NekoBox · 内嵌公开证书"]);
+            }
+            if (node.type === "hysteria2") {
+                if (node.bt10_cert_sha256) choices.push(["standard", "Hysteria 2 · v2rayN / Mihomo"]);
+                choices.push(["hy2", "Hysteria 2 · hy2:// 短前缀"]);
+            }
+        }
+        if (node.type === "socks" && (!node.username && !node.password ||
+                node.username && !node.username.includes(":") && node.password))
+            choices.push(["socks", "SOCKS · v2rayN / v2rayNG"]);
+        return choices;
+    }
+
+    function setChoices(select, choices) {
+        select.replaceChildren(...choices.map(([value, label]) => new Option(label, value)));
+        select.value = choices[0][0];
+    }
+
+    function updateShareFormat() {
+        if (!draft || !draft.outbound) return;
+        const hop = val("share-hop"), format = val("share-format");
+        const node = draft[hop];
+        code.width = code.height = 1;
+        code.hidden = el("download").hidden = el("copy").hidden = true;
+        link.value = "";
+        shareStatus("");
+        try {
+            let text, message;
+            if (hop === "pair") {
+                const exitURI = completeLink(draft.outbound), relayURI = completeLink(draft.relay);
+                if (format === "full") {
+                    text = "bt10://chain?" + new URLSearchParams({v:"1", outbound:exitURI, relay:relayURI});
+                    message = "包含两套凭据。其他客户端可切换到单独的出口或中转。";
+                } else if (format === "hiddify") {
+                    text = exitURI + " -> " + relayURI;
+                    message = "请粘贴整行到 Hiddify，核对两跳均已识别，连接顺序为中转 → 出口。";
+                } else {
+                    text = exitURI + "\n" + relayURI;
+                    message = "可批量粘贴为两个独立节点。请在客户端指定第二个节点为中转。";
+                }
+            } else {
+                text = clientLink(node, format, draft.certificate);
+                message = {
+                    full: node.bt10_cert_sha256 ? "兼容 BT10 回导，包含证书指纹和公钥校验值。" :
+                        "链接与二维码包含同一份完整连接信息。",
+                    standard: "使用客户端原生参数。重导回 BT10 请选通用链接。",
+                    nekobox: "链接包含公开证书。仅适用于支持 cert 参数的客户端。",
+                    hy2: "短前缀链接，适合要求 hy2:// 的客户端。",
+                    socks: "账号和密码按 SOCKS 分享格式编码，请妥善保管。"
+                }[format];
+                if (draft.relay) message = (hop === "relay" ? "仅含中转。" : "仅含出口。") + message;
+            }
+            requireValue(text && text.length <= 24576, "链接过长，请分开分享节点。");
+            el("share-detail").textContent = message;
+            link.value = text;
+            el("copy").hidden = false;
+            try {
+                window.SBQR.draw(code, text);
+                code.hidden = el("download").hidden = false;
+            } catch (_) {
+                shareStatus("二维码生成失败或内容过长，请复制完整链接。", true);
+            }
+        } catch (e) {
+            el("share-detail").textContent = "";
+            shareStatus(e.constructor === Error ? e.message : "无法转换此链接格式。", true);
+        }
+    }
+
+    function updateShareHop() {
+        if (!draft || !draft.outbound) return;
+        const hop = val("share-hop");
+        let choices;
+        if (hop === "pair") {
+            choices = [["full", "BT10 · 完整双跳"], ["lines", "批量导入 · 每行一个节点"]];
+            if ([draft.outbound, draft.relay].every(n => !n.tls || (!n.tls.certificate_public_key_sha256 &&
+                !(n.type === "http" && (n.tls.alpn || n.tls.utls)))))
+                choices.push(["hiddify", "Hiddify · 双跳文本"]);
+        } else choices = formatOptions(draft[hop], draft.certificate);
+        setChoices(el("share-format"), choices);
+        el("share-format-row").hidden = choices.length === 1;
+        el("share-options").hidden = choices.length === 1 && !draft.relay;
+        updateShareFormat();
+    }
+    el("share-hop").onchange = updateShareHop;
+    el("share-format").onchange = updateShareFormat;
+
+    function publicPEM(text) {
+        return /^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n$/.test(text);
+    }
+
     el("reveal").onclick = async () => {
         const current = draft;
         if (!current) return;
@@ -1478,6 +1710,8 @@
                 node = validateNode(response.node);
                 const item = current.server;
                 fingerprint = response.fingerprint;
+                if (fingerprint && publicPEM(response.public_certificate))
+                    current.certificate = response.public_certificate;
                 requireValue(response.id === item.id && node.server === item.host && node.server_port === item.port &&
                     node.type === (item.type === "hysteria2" ? "hysteria2" : "vless") && node.tls &&
                     (item.type === "reality" ? node.tls.reality && node.tls.server_name === item.sni &&
@@ -1501,32 +1735,29 @@
                 if (pair) via = await revealedNode(current, "relay", relayDraft);
                 if (draft !== current || !share.open) return;
             }
-            let text = completeLink(fingerprint ? {...node, bt10_cert_sha256:fingerprint} : node);
+            const outbound = fingerprint ? {...node, bt10_cert_sha256:fingerprint} : node;
+            completeLink(outbound);
             if (pair) {
                 checkHops(node, via);
-                text = "bt10://chain?" + new URLSearchParams({v:"1", outbound:text, relay:completeLink(via)});
+                completeLink(via);
             }
-            requireValue(text.length <= 24576, "链接过长，无法分享。");
+            current.outbound = outbound;
+            current.relay = via;
             if (current.server) {
                 srv("export").hidden = false;
                 srv("json").value = JSON.stringify(node, null, 2);
                 srv("cert").hidden = srv("copy-pin").hidden = !fingerprint;
                 srv("fingerprint").value = fingerprint || "";
+                el("download-cert").hidden = !current.certificate;
+                el("download-hy2").hidden = el("hy2-help").hidden = !current.certificate || node.type !== "hysteria2";
             }
             el("chain-choice").hidden = el("reveal").hidden = true;
-            el("share-detail").textContent = pair ? "BT10 双跳 · 含出口和中转的完整连接信息" :
-                current.server ? (fingerprint ? "包含认证信息、证书指纹和公钥校验值" :
-                    "包含 UUID、流控、SNI、浏览器指纹、Reality 公钥和短 ID") : "单节点 · 包含完整连接信息";
-            el("share-content").hidden = el("copy").hidden = false;
-            link.value = text;
-            code.hidden = el("download").hidden = true;
+            el("share-hop-row").hidden = !pair;
+            setChoices(el("share-hop"), pair ?
+                [["pair", "出口和中转"], ["outbound", "仅出口"], ["relay", "仅中转"]] : [["outbound", "当前节点"]]);
+            el("share-content").hidden = false;
+            updateShareHop();
             shareTimer = setTimeout(closeShare, 60000);
-            try {
-                window.SBQR.draw(code, text);
-                code.hidden = el("download").hidden = false;
-            } catch (_) {
-                shareStatus("二维码生成失败或内容过长，请复制分享链接。", true);
-            }
         } catch (e) {
             if (draft !== current) return;
             el("include-relay").disabled = false;
@@ -1540,13 +1771,29 @@
         a.href = code.toDataURL("image/png");
         a.click();
     };
-    srv("download-json").onclick = () => {
-        if (!srv("json").value) return;
+    function downloadFile(name, data, mime = "application/json") {
         const a = document.createElement("a");
-        a.download = "sing-box-outbound.json";
-        a.href = URL.createObjectURL(new Blob([srv("json").value], {type:"application/json"}));
+        a.download = name;
+        a.href = URL.createObjectURL(new Blob([data], {type:mime}));
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+    srv("download-json").onclick = () => {
+        if (srv("json").value) downloadFile("sing-box-outbound.json", srv("json").value);
+    };
+    function certName() {
+        return "bt10-" + draft.outbound.bt10_cert_sha256.replace(/:/g, "").slice(0, 16) + ".crt";
+    }
+    el("download-cert").onclick = () => {
+        if (draft && draft.outbound && draft.certificate)
+            downloadFile(certName(), draft.certificate, "application/x-pem-file");
+    };
+    el("download-hy2").onclick = () => {
+        if (!draft || !draft.certificate || !draft.outbound || draft.outbound.type !== "hysteria2") return;
+        downloadFile("bt10-hysteria2.json", JSON.stringify({
+            server:completeLink(draft.outbound), tls:{ca:certName(), insecure:false},
+            socks5:{listen:"127.0.0.1:1080"}
+        }, null, 2));
     };
     async function copyField(input, label) {
         const current = draft;

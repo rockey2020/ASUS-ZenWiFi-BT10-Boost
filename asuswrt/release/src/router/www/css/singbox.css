@@ -207,6 +207,11 @@
 #sb #sb-chain-choice label { display: flex; gap: 8px; align-items: center; }
 #sb #sb-chain-note { margin: 6px 0 0; color: #ffbdab; }
 #sb #sb-share-detail { color: #70e3dd; overflow-wrap: anywhere; }
+#sb #sb-share-options { display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0 8px; }
+#sb #sb-share-options label { flex: 1 1 190px; min-width: 0; }
+#sb #sb-share-options select { width: 100%; margin-top: 5px; }
+#sb #sb-import-cert { display: block; max-width: 100%; margin-top: 6px; }
+#sb #sb-hy2-help { margin: 7px 0; }
 #sb textarea#sb-link { height: auto; min-height: 80px; font: 14px/1.5 ui-monospace, monospace; resize: vertical; }
 @media (max-width: 580px) {
   #sb :is(.sb-toolbar, .sb-scan-tools, dialog, #sb-connect) button { padding: 6px 10px; }

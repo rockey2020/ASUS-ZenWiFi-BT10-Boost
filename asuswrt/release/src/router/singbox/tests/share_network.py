@@ -69,12 +69,30 @@ def outbound(kind, payload, listener):
         assert args['path'] == '/test' and args['host'] == url.hostname
         out['transport'] = dict(type=args['type'], path=args['path'], headers={'Host': args['host']})
     else:
-        assert args.keys() == {'security', 'alpn', 'insecure', 'sni', 'pinSHA256', 'bt10spki'}
+        assert args.keys() == {'security', 'alpn', 'insecure', 'sni', 'pinSHA256', 'pcs', 'bt10spki'}
+        assert args['pcs'] == digest.hex()
         assert url.path == '/' and args['alpn'] == 'h3' and args['insecure'] == '0'
     return out
 
 
-def share(www, cli, ids, listeners):
+def read_qr(page, variant=None):
+    """Read the downloaded PNG independently and restore the default format."""
+    selector = page.locator('#sb-share-format')
+    if variant:
+        selector.select_option(variant)
+    page.locator('#sb-copy').click()
+    with page.expect_download() as download:
+        page.locator('#sb-download').click()
+    with Image.open(download.value.path()) as image:
+        qr = zxingcpp.read_barcode(image)
+        assert qr is not None and qr.bytes == page.locator('#sb-link').input_value().encode('utf-8')
+        assert qr.bytes == page.evaluate('window.copied').encode('utf-8')
+    if variant:
+        selector.select_option('full')
+    return qr.bytes
+
+
+def share(www, cli, ids, listeners, payloads=None, inspect=None):
     """Serve the actual management page and native CGI handler locally."""
     assets = {name: www/name for name in ('Advanced_SingBox.asp', 'js/singbox.js', 'css/singbox.css')}
     assets['js/sbqr/sbqr.js'] = SOURCE/'qr/sbqr.js' if www == SOURCE.parent/'www' else www/'js/sbqr/sbqr.js'
@@ -111,23 +129,31 @@ def share(www, cli, ids, listeners):
         page.goto('http://router.asus.com/Advanced_SingBox.asp')
         page.locator('#sb-srv-tab').click()
 
-        def capture(ident):
+        def capture(ident, kind=None):
             row = page.locator(f'#sb-srv-list [data-id="{ident}"]')
             row.locator('[data-action="share"]').click()
             page.locator('#sb-reveal').click()
-            page.locator('#sb-copy').click()
-            with page.expect_download() as download:
-                page.locator('#sb-download').click()
-            with Image.open(download.value.path()) as image:
-                qr = zxingcpp.read_barcode(image)
-                assert qr is not None and qr.bytes == page.locator('#sb-link').input_value().encode('utf-8')
-                assert qr.bytes == page.evaluate('window.copied').encode('utf-8')
+            raw = read_qr(page)
+            if kind == 'ws':
+                args = dict(parse_qsl(urlsplit(read_qr(page, 'nekobox').decode()).query))
+                pem = args['cert']
+                assert pem.count('BEGIN CERTIFICATE') == 1 and 'PRIVATE KEY' not in pem
+                assert hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest() == args['pcs']
+                expected = dict(parse_qsl(urlsplit(raw.decode()).query))
+                for key in ('path', 'host', 'sni', 'security', 'alpn', 'pcs'):
+                    assert args[key] == expected[key]
+                print('PASS NekoBox QR contains matching leaf certificate, WS fields and fingerprint')
+            if kind and inspect:
+                inspect(kind, page)
             page.locator('#sb-dismiss').click()
-            return qr.bytes
+            return raw
 
         for kind, ident in ids.items():
             listener, = [s for s in listeners if s['tag'] == f'server-{ident}']
-            nodes[kind] = outbound(kind, capture(ident), listener)
+            raw = capture(ident, kind)
+            if payloads is not None:
+                payloads[kind] = raw
+            nodes[kind] = outbound(kind, raw, listener)
             print('PASS', kind, 'PNG, clipboard and displayed link byte-identical, independently parsed')
 
         # Exercise the longest allowed WS form with characters that require

@@ -354,6 +354,10 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 		put_number(out,"id",id);
 		json_object_object_add(out,"node",srv_outbound(old));
 		srv_string(out,"fingerprint",str(old,"fingerprint"));
+		/* Official Hysteria clients also require a trusted leaf. Only expose
+		 * the validated public certificate in this explicit share response. */
+		if (strcmp(str(old,"type"),"reality"))
+			srv_string(out,"public_certificate",str(old,"certificate"));
 		*err=NULL;
 		goto done;
 	}

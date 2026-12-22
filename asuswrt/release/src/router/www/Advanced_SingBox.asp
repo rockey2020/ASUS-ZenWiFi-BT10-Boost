@@ -333,7 +333,7 @@
 <dialog id="sb-dialog" aria-labelledby="sb-import-title">
 <form id="sb-import-form" autocomplete="off">
 <h2 id="sb-import-title">导入单个节点</h2>
-<p>粘贴节点链接、BT10 双跳链接或单个 sing-box 出站 JSON，也可以在本机识别二维码。双跳链接会同时填入出口和中转。</p>
+<p>粘贴单个链接、BT10 或 Hiddify 双跳链接、单个 sing-box 出站 JSON，也可以在本机识别二维码。双跳链接会同时填入出口和中转。</p>
 <div class="sb-scan-tools">
 <input id="sb-image" type="file" accept="image/png,image/jpeg,image/webp" hidden>
 <button type="button" id="sb-upload">
@@ -347,6 +347,8 @@
 <video id="sb-video" muted playsinline hidden></video>
 <p id="sb-scan-status" role="status" hidden></p>
 <textarea id="sb-source" rows="5" maxlength="24576" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
+<label id="sb-import-cert-row" hidden>配套的公开证书（PEM，最大 2 KiB）。路由器会核对指纹，仅保存公钥校验值和指纹。
+<input type="file" accept=".crt,.pem,.cer" id="sb-import-cert"></label>
 <p id="sb-import-error" role="alert" hidden></p>
 <div class="sb-line">
 <button id="sb-cancel" type="button">取消</button>
@@ -364,13 +366,22 @@
 </div>
 <p class="sb-warning">分享内容可能包含密码或 UUID，拿到它们的人可以使用该节点。仅向可信的人分享。</p>
 <div id="sb-share-content" hidden>
+<div id="sb-share-options" hidden>
+<label id="sb-share-hop-row" hidden>分享内容<select id="sb-share-hop"></select></label>
+<label id="sb-share-format-row">链接格式<select id="sb-share-format"></select></label>
+</div>
 <p id="sb-share-detail"></p>
 <canvas id="sb-code" aria-label="节点二维码"></canvas>
 <textarea id="sb-link" readonly rows="3" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="节点分享链接"></textarea>
 <div id="sb-srv-export" hidden>
 <div id="sb-srv-cert" hidden>
-<p>链接和二维码均含证书指纹及公钥校验值。如果客户端不识别这些参数，请使用下方固定公钥的出站 JSON。请勿跳过证书验证。</p>
+<p>请核对证书指纹。客户端不支持固定指纹时，可使用公开证书或 sing-box 出站 JSON。请勿跳过证书验证。</p>
 <textarea id="sb-srv-fingerprint" readonly rows="2" autocomplete="off" spellcheck="false" aria-label="证书 SHA-256 指纹"></textarea>
+<div class="sb-line">
+<button id="sb-download-cert" hidden>下载公开证书</button>
+<button id="sb-download-hy2" hidden>下载 Hysteria 2 配置</button>
+</div>
+<p id="sb-hy2-help" hidden>官方客户端需要两份文件。请将证书和配置放在同一目录，在该目录加载配置。SOCKS5 仅监听本机 127.0.0.1:1080。</p>
 </div>
 <textarea id="sb-srv-json" aria-label="sing-box 客户端出站 JSON" readonly rows="4" autocomplete="off" spellcheck="false" hidden></textarea>
 <div class="sb-line">

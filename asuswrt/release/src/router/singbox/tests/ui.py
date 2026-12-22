@@ -148,9 +148,12 @@ def test(browser, root):
     expect(sb("toggle")).to_be_disabled()
     print("PASS BT10-only VPN tab and initial state")
 
-    def load(source, valid=True, relay=False):
+    def load(source, valid=True, relay=False, certificate=None):
         click("relay-import" if relay else "import")
         sb("source").fill(source)
+        if certificate:
+            expect(sb("import-cert")).to_be_visible()
+            sb("import-cert").set_input_files(dict(name="public.pem", mimeType="text/plain", buffer=certificate.encode()))
         page.locator("#sb-import-form [type=submit]").click()
         if not valid:
             expect(sb("import-error")).to_be_visible()
@@ -211,6 +214,28 @@ def test(browser, root):
                 assert reads[-1]["servers"]["revision"] == result["srv_revision"]
         return result
 
+    def variant(fmt):
+        if sb("share-format").input_value() != fmt:
+            sb("share-format").select_option(fmt)
+        value = sb("link").input_value()
+        assert value and sb("code").evaluate("""async c => {
+            const blob = await new Promise(resolve => c.toBlob(resolve));
+            return SBQR.file(new File([blob], "node.png", {type:"image/png"}));
+        }""") == value
+        # The HTTP management page uses execCommand and a selected textarea.
+        page.evaluate("""() => {
+            window.copied = null;
+            document.addEventListener("copy", () => {
+                const input = document.activeElement;
+                window.copied = input.value.slice(input.selectionStart, input.selectionEnd);
+            }, {once:true});
+        }""")
+        click("copy")
+        assert page.evaluate("window.copied") == value
+        return value
+
+    formats = {}
+
     def server_share(server_id, kind):
         count = len(calls)
         server_action(server_id, "share").click()
@@ -240,6 +265,27 @@ def test(browser, root):
             expect(sb("srv-fingerprint")).to_have_value(answer["fingerprint"])
             click("srv-copy-pin")
             expect(sb("share-status")).to_contain_text("证书指纹已复制")
+        standard = variant("standard")
+        q = parse_qs(urlsplit(standard).query)
+        assert "bt10spki" not in q and "headerType" not in q
+        if kind == "reality":
+            assert q["pbk"] == params["pbk"] and q["sid"] == params["sid"]
+            expect(sb("download-cert")).not_to_be_visible()
+        else:
+            assert q["pcs"] == [answer["fingerprint"].replace(":", "").lower()]
+            with page.expect_download() as cert:
+                click("download-cert")
+            pem = cert.value.path().read_text()
+            assert pem == answer["public_certificate"] and "PRIVATE KEY" not in pem
+            alt = variant("nekobox" if kind == "ws" else "hy2")
+            alt_params = parse_qs(urlsplit(alt).query)
+            if kind == "ws":
+                assert alt_params["cert"] == [pem] and "pinSHA256" not in q
+            else:
+                assert alt.startswith("hy2://") and alt_params["pinSHA256"] == params["pinSHA256"]
+                assert alt_params["pcs"] == q["pcs"] and alt_params["insecure"] == ["0"]
+            formats[kind] = (standard, alt, pem)
+        assert variant("full") == text
         click("srv-copy-json")
         expect(sb("share-status")).to_contain_text("出站 JSON 已复制")
         with page.expect_download() as download:
@@ -345,6 +391,16 @@ def test(browser, root):
         click("client-tab")
         if kind != "reality":
             load(re.sub(r"&bt10spki=[^&#]*", "", text), False)
+            standard, alt, pem = formats[kind]
+            load(standard, certificate=pem)
+            import_pin = post("check")["outbound"]
+            assert import_pin["tls"] == node["tls"] and share() == text
+            load(alt, certificate=None if kind == "ws" else pem)
+            assert post("check")["outbound"] == import_pin
+            if kind == "hysteria2":
+                load(standard, False, certificate=formats["ws"][2])
+                load(standard, False, certificate=pem + pem)
+                load(alt.replace("&pcs=", "&pcs=00"), False, certificate=pem)
         for source in (text, json.dumps(node)):
             load(source)
             expected = dict(node)
@@ -392,6 +448,7 @@ def test(browser, root):
     expect(sb("srv-empty")).to_be_visible()
     click("client-tab")
     assert not errors, errors
+    print("PASS third-party QR, clipboard, embedded and separate PEM, wrong or multiple certificate rejection")
     print("PASS three confirmed shares, QR decode, pinned URI and outbound JSON round-trips, key rotation and deletion")
     print("PASS stale server edit/share rejection and eight-server limit")
 
@@ -413,11 +470,28 @@ def test(browser, root):
         "vless": f"vless://{UUID}@example.net:443?type=ws&security=tls&sni=example.net&path=%2Fvpn&host=example.net"
     }
     public_key = base64.urlsafe_b64encode(bytes(range(1, 33))).decode().rstrip("=")
+    load("hy2://user:p%3Ass@example.net/?peer=example.net")
+    hy = post("check")["outbound"]
+    assert hy["server_port"] == 443 and hy["password"] == "user:p:ss" and hy["tls"]["server_name"] == "example.net"
+    for auth in ("u:p:a", ":"):
+        socks = "socks://" + encoded(auth) + "@example.net:1080"
+        load(socks)
+        click("share")
+        click("reveal")
+        assert variant("socks") == socks
+        click("dismiss")
+    for bad in ("sni=a&peer=b", "security=none&publicKey=abc", "shortId=abcd", "type=raw&host=a&path=/",
+                "security=none&serverName=a", "security=reality&pbk=a&publicKey=b"):
+        load(f"vless://{UUID}@example.net:443?" + bad, False)
     load(f"vless://{UUID}@example.net:443?type=tcp&security=reality&sni=example.net"
          f"&flow=xtls-rprx-vision&fp=chrome&pbk={public_key}&sid=01234567")
     reality = post("check")["outbound"]
     assert reality["flow"] == "xtls-rprx-vision"
     assert reality["tls"]["reality"] == dict(enabled=True, public_key=public_key, short_id="01234567")
+    load(f"vless://{UUID}@example.net:443?type=raw&serverName=example.net"
+         f"&flow=xtls-rprx-vision&fingerprint=chrome&publicKey={public_key}&shortId=01234567")
+    assert post("check")["outbound"] == reality
+    print("PASS v2ray SOCKS Base64 with and without credentials, Hysteria userinfo, Reality aliases and conflict rejection")
     load(share())
     assert post("check")["outbound"] == reality
     for address, canonical in [("2001:0db8:0:0:0:0:0:1", "2001:db8::1"),
@@ -547,6 +621,12 @@ def test(browser, root):
     assert (parts.scheme, parts.netloc, parts.path, parts.fragment) == ("bt10", "chain", "", "")
     assert parse_qs(parts.query, keep_blank_values=True, strict_parsing=True) == {
         "v": ["1"], "outbound": [text], "relay": [relay_link]}
+    lines = variant("lines")
+    hiddify = variant("hiddify")
+    assert lines == text + "\n" + relay_link and hiddify == text + " -> " + relay_link
+    for target, value in (("relay", relay_link), ("outbound", text), ("pair", chain)):
+        sb("share-hop").select_option(target)
+        assert variant("full") == value
     with page.expect_download() as download:
         click("download")
     qr = download.value
@@ -554,6 +634,9 @@ def test(browser, root):
     click("dismiss")
     expect(sb("link")).to_have_value("")
     load(chain, valid=False, relay=True)
+    load(lines, valid=False)
+    load(chain + "%0A" + relay_link, valid=False)
+    load(hiddify, valid=False, relay=True)
     same_hop = re.sub(r"relay=[^&]*", "relay=" + re.search(r"outbound=([^&]+)", chain)[1], chain)
     for bad in (same_hop, chain + "&v=1", chain.replace("v=1", "v=2"), re.sub(r"relay=[^&]*", "relay=", chain),
                 re.sub(r"outbound=[^&]*", "outbound=", chain), chain + "&dns=8.8.8.8"):
@@ -572,6 +655,9 @@ def test(browser, root):
     expect(sb("source")).to_have_value("")
     pair = post("check")
     assert all(pair[k] == stored_node(first)[k] for k in ("outbound", "relay"))
+    load(hiddify)
+    assert post("check") == pair
+    print("PASS Hiddify hop order, per-hop QR, multiline batch export and rejection in single-node inputs")
     assert profile.read_bytes() == original
     print("PASS complete two-hop QR and URI, single-hop opt-out, missing hop and stale revision")
     previous = profile.read_bytes()

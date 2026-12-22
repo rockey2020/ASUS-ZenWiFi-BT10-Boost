@@ -120,16 +120,31 @@
 
 **复制的链接、屏幕上的二维码和下载的 PNG 包含同一份连接信息。** 分享前，页面会试着从链接还原节点，并用本地扫码器核对生成的二维码。节点已变更、凭据缺失或双跳信息不完整时，不会输出半条链路。单张二维码容量上限为 2,953 字节，超长时请复制原始链接，程序不会截短密码或删除参数。
 
-| BT10 上创建的服务端 | 链接和二维码包含的客户端参数 |
+| BT10 上创建的服务端 | 通用链接和二维码包含的客户端参数 |
 |---|---|
 | VLESS + Reality | 地址、端口、名称、UUID、TCP、加密方式、流控、SNI、浏览器指纹、Reality 公钥及短 ID |
 | VLESS + WS + TLS | 地址、端口、名称、UUID、加密方式、TLS、SNI、Host、WS 路径、ALPN、证书指纹（`pcs` 和 `pinSHA256`）与公钥固定值（`bt10spki`） |
-| Hysteria 2 | 地址、端口、名称、口令、TLS、SNI、ALPN、`insecure=0`、证书指纹（`pinSHA256`）及公钥固定值（`bt10spki`） |
+| Hysteria 2 | 地址、端口、名称、口令、TLS、SNI、ALPN、`insecure=0`、证书指纹（`pinSHA256` 和 `pcs`）及公钥固定值（`bt10spki`） |
 
 - 选择 **分享 → 显示链接和二维码**。领取者能使用该节点的权限。60 秒后窗口自动关闭，已复制或下载的内容仍需保密。路由器不会把服务端私钥或管理密码写入分享内容。
 - 入口使用自签证书时，证书指纹与公钥固定值是不同的校验值。BT10 通过链接或扫码导入后会保存两者，再次分享仍保留。纯 sing-box 出站 JSON 只携带公钥固定值，无法从它推算整张证书的指纹。已由旧版本保存且缺少证书指纹的节点，请从服务端重新分享并导入一次。
-- **双跳分享**默认将两套凭据放在同一个 `bt10://chain` 链接中。在另一台支持此格式的 BT10 上通过 **导入出口节点** 扫码或粘贴，即可恢复出口和中转。单节点协议没有统一的双跳格式。给第三方应用分享时，可以取消 **同时分享中转节点**，然后单独分享中转，按应用支持的方式组合。
-- 单节点使用各协议的分享链接。不同客户端支持的参数不同，尤其是自签证书校验。若客户端忽略指纹或要求独立的证书信任设置，请使用支持公钥固定的客户端导入服务端提供的出站 JSON，保持证书验证开启。
+
+#### 第三方客户端
+
+选择 **VPN → sing-box → 分享 → 显示链接和二维码**，再按接收端选择 **链接格式**。切换格式会同时更新文本、复制内容和二维码。
+
+| 接收端 | 推荐操作 | 验证范围 |
+|---|---|---|
+| BT10、支持通用 URI 的客户端 | 首选 **通用链接 · 完整参数**。BT10 回导时能保留指纹及公钥校验值。 | BT10 页面、配置接口和 sing-box 联通测试 |
+| Mihomo v1.19.35 | 使用通用链接或 **v2rayN / Mihomo** 格式。使用文件代理提供器时，每个节点一行。 | 用内核读取原始 URI，Reality、WS + TLS 和 Hysteria 2 两种格式共六组连接均通过，错误 UUID 或证书指纹被拒绝 |
+| Hysteria 2 官方客户端 v2.14.1 | 对自签入口同时下载 **Hysteria 2 配置** 和 **公开证书**。保留证书文件名，放在同一目录，在该目录运行 `hysteria client -c bt10-hysteria2.json`。本机 SOCKS5 监听 127.0.0.1:1080。 | 已验证下载文件和 `hy2://` 短前缀配合证书连接。单独的 URI 无法让官方客户端信任自签证书 |
+| v2rayN、v2rayNG | VLESS 或 Hysteria 2 可选对应的 v2rayN 格式。SOCKS5 可选 `socks://`，凭据使用 Base64URL。 | 根据[桌面版](https://github.com/2dust/v2rayN/blob/c7d410653685b9a656335ac69690d40bf219d141/v2rayN/ServiceLib/Handler/Fmt/Hysteria2Fmt.cs#L165-L185)和[安卓版](https://github.com/2dust/v2rayNG/blob/master/V2rayNG/app/src/main/java/com/v2ray/ang/fmt/SocksFmt.kt)解析代码适配，未做客户端实机测试 |
+| NekoBox for Android | BT10 创建的 VLESS + WS + TLS 可选 **内嵌公开证书**，通过 `cert` 携带 PEM。 | 核对了[解析代码](https://github.com/MatsuriDayo/NekoBoxForAndroid/blob/main/app/src/main/java/io/nekohasekai/sagernet/fmt/v2ray/V2RayFmt.kt#L163-L185)，未做客户端实机测试 |
+| Hiddify | 在支持的双跳节点中选择 **Hiddify · 双跳文本**，整行粘贴 `出口链接 -> 中转链接`。导入后核对两跳均已识别，实际顺序为 BT10 → 中转 → 出口。 | 核对了[解析顺序](https://github.com/hiddify/ray2sing/blob/40ebfb01df1186cca3ed270aeabdea28137e7654/ray2sing/convert.go#L198-L250)并测试 BT10 回导，未做 Hiddify 实机测试。含固定公钥等无法确认可保留的选项时不提供此格式 |
+
+**双跳分享**默认把两套凭据放在一个 `bt10://chain` 链接中。可在另一台 BT10 的 **导入出口节点** 恢复两跳。也可分别选择 **仅出口** 或 **仅中转** 独立扫码，或用 **批量导入** 复制两行。批量导入只创建两个独立节点，需要在接收端手动设置中转。BT10 单节点输入框会拒绝多行，以免把下一行的凭据写进节点名。
+
+核对**证书校验值**时，请区分两种指纹。BT10 专用的 `bt10spki` 表示证书公钥的 SHA-256，`pcs` 和 `pinSHA256` 表示整张证书的 SHA-256。第三方格式保留接收端支持的校验字段。BT10 收到只有证书指纹的单节点链接时，可选取与指纹匹配的公开证书（单个 PEM，最大 2 KiB）。路由器在本地从证书计算公钥校验值，不存储导入的 PEM，也不联网获取证书。证书不匹配或含私钥时拒绝导入。请保持证书验证开启，核对第三方客户端实际保留的校验设置。不要将自签证书安装为系统根证书，也不要将带有凭据的链接交给在线转换网站。
 
 - **相机扫码** 需要浏览器信任的 HTTPS 管理页和相机权限。也可选 **识别图片**，支持 8 MiB 以内的 PNG、JPEG、WebP，最长边 8192 像素且总像素不超过 1600 万。二维码在浏览器本机生成和解码，不使用外部识别服务。见 [二维码组件来源与校验](asuswrt/release/src/router/singbox/qr/SOURCES.md)。
 
@@ -173,7 +188,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R7 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留 R6 或再保留一份 R7 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
+含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R8 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留 R6、R7 或另一份 R8 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -230,6 +245,13 @@ python3 singbox/tests/ui.py "$SING_BOX"
 python3 singbox/tests/qr.py
 python3 singbox/tests/share_network.py "$SING_BOX"
 python3 singbox/tests/probe.py "$SING_BOX"
+```
+
+使用下列可选测试验证第三方客户端互通。将 `MIHOMO` 和 `HYSTERIA` 指向[主机版 Mihomo](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) 和 [Hysteria 2 官方 CLI](https://github.com/apernet/hysteria/releases/tag/app%2Fv2.14.1)。测试在隔离的 Linux 网络命名空间中创建临时凭据和服务端，无需配置真实节点。
+
+```bash
+python3 -B singbox/tests/mihomo_network.py "$SING_BOX" "$MIHOMO"
+python3 -B singbox/tests/hysteria_client.py "$SING_BOX" "$HYSTERIA"
 ```
 
 ### IP 库更新回归
