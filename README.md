@@ -2,7 +2,7 @@
 
 本项目基于 [华硕 ZenWiFi BT10 官方 GPL 源码](asuswrt/)，在 BT10 作为主路由时使用 **AdGuard Home 处理 DNS 和广告过滤**。华硕原有的 dnsmasq 继续分配 IP 地址。AP 模式和 AiMesh 子节点不启动这套 DNS 服务。
 
-这是源码集成版本。已验证内核和路由控制模块的交叉编译、AdGuard Home 安装及隔离网络中的 DNS 行为。完整固件打包、分区容量、签名、启动及 BT10 真机联网仍需验证。
+这是源码集成版本。已交叉编译 U-Boot、Linux 4.19 内核及模块，成功链接 ARM 版路由控制程序 `rc`。已验证 AdGuard Home 的安装和隔离网络中的 DNS 行为。完整固件打包、分区容量、签名、启动及 BT10 真机联网仍需验证。
 
 ## 版本与来源
 
@@ -52,6 +52,10 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 [准备脚本](tools/prepare-bt10.sh) 复制本地 Git 的当前提交，恢复 Git 未保存的空目录，并在副本里替换固定工具链路径。未提交的修改不会被复制。主机 GCC 14 及以上版本会使用兼容旧源码的主机编译参数。构建入口为 `asuswrt/release/src-rt-5.04behnd.4916` 下的 `make SHELL=/bin/bash bt10`。华硕的构建过程会改写文件和 Git 标签，建议保留独立副本。
 
+### 已验证的构建范围
+
+在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含 IPv4 和 IPv6 的 REDIRECT 支持。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。以上是分阶段验证，尚未完成从干净检出到整机镜像的全流程构建。
+
 ## 运行回归测试
 
 在 Linux x86_64 上从仓库根目录运行。测试使用主机版 AdGuard Home 和本地模拟上游。网络测试需要 `iproute2`、`iptables-nft`、`ip6tables-nft`、C 编译器及允许 `unshare -Urn` 的 Linux 环境，规则只写入临时网络命名空间。
@@ -71,7 +75,7 @@ python3 adguardhome/tests/network.py "$testdir/AdGuardHome/AdGuardHome"
 
 - [DHCP 回归测试](asuswrt/release/src/router/adguardhome/tests/dhcp/test.py) 提取实际的华硕配置生成函数并模拟 NVRAM。可额外传入主机版 dnsmasq 路径，用 `--test` 检查生成的配置。
 - [解析和过滤测试](asuswrt/release/src/router/adguardhome/tests/smoke.py) 检查配置、正常域名、广告域名、DNS 协议、DHCP 端口和管理接口访问限制。
-- [网络测试](asuswrt/release/src/router/adguardhome/tests/network.py) 使用 [监听逻辑](asuswrt/release/src/router/rc/bt10_adguard.c) 和 [防火墙规则](asuswrt/release/src/router/rc/firewall.c)，覆盖主网、访客网、外网桥 `br101`、手动指定的 DNS 以及服务停止后的行为。
+- [网络测试](asuswrt/release/src/router/adguardhome/tests/network.py) 使用 [监听逻辑](asuswrt/release/src/router/rc/bt10_adguard.c) 和 [防火墙规则](asuswrt/release/src/router/rc/firewall.c)，覆盖主网、访客网、外网桥 `br101`、手动指定的 DNS 以及服务停止后的行为。测试还会在隔离环境删除 NAT 规则并检查防火墙计数器，确认 53 和 853 端口被阻断、对照端口仍能转发。
 
 ## 许可证
 

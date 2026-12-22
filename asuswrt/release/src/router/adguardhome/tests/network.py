@@ -3,6 +3,8 @@
 from contextlib import ExitStack
 from pathlib import Path
 import os
+import re
+import socket
 import subprocess as sp
 import sys
 import tempfile
@@ -85,7 +87,44 @@ def peer(stack, interface, subnet):
     return ns
 
 
-def main(binary):
+def forward_probe():
+    # The WAN peer is connected and routable. Port 10053 is the positive
+    # control, so disabling forwarding cannot accidentally pass this test.
+    for family, addr in [(socket.AF_INET, "192.168.30.2"), (socket.AF_INET6, "fd00:30::2")]:
+        for port in (10053, 53, 853):
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.sendto(b"test", (addr, port))
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.setblocking(False)
+                sock.connect_ex((addr, port))
+
+
+def test_forward_filter(lan, guest):
+    # Simulate a missing NAT table. Exercise the actual FORWARD rules with
+    # both kinds of DNS traffic and check kernel packet counters.
+    for entry in ("ipv4/ip_forward", "ipv6/conf/all/forwarding"):
+        (Path("/proc/sys/net") / entry).write_text("1\n")
+    for tool in ("iptables-nft", "ip6tables-nft"):
+        run(tool, "-t", "nat", "-F")
+        for device in ("br0", "br52"):
+            for proto in ("udp", "tcp"):
+                run(tool, "-A", "FORWARD", "-i", device, "-p", proto, "--dport", "10053", "-j", "ACCEPT")
+        run(tool, "-Z", "FORWARD")
+    for ns in (lan, guest):
+        run(*ns, sys.executable, "-B", __file__, "probe", "forward")
+    for tool in ("iptables-nft-save", "ip6tables-nft-save"):
+        rules = sp.check_output([tool, "-c", "-t", "filter"], text=True)
+        for device in ("br0", "br52"):
+            for proto in ("udp", "tcp"):
+                for port, action in ((10053, "ACCEPT"), (53, "DROP"), (853, "DROP")):
+                    expected = (rf"^\[[1-9]\d*:\d+\] -A FORWARD -i {device} -p {proto} "
+                                rf".*--dport {port} -j {action}$")
+                    assert re.search(expected, rules, re.M), (expected, rules)
+
+
+def main(binary, original_netns):
+    if os.stat("/proc/self/ns/net").st_ino == int(original_netns):
+        raise RuntimeError("refusing to run outside an isolated network namespace")
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         work = Path(tmp)
         os.environ["XTABLES_LOCKFILE"] = str(work / "xtables.lock")
@@ -134,10 +173,14 @@ def main(binary):
         agh.terminate()
         agh.wait(timeout=10)
         run(*lan, sys.executable, "-B", __file__, "probe", "offline")
-        print("PASS: LAN and guest IPv4/IPv6, TCP/UDP, direct and custom DNS, WAN denied, fail closed")
+        test_forward_filter(lan, guest)
+        print("PASS: LAN and guest IPv4/IPv6, TCP/UDP, direct and custom DNS, WAN denied, "
+              "fail closed, no forwarding of 53/853 without NAT")
 
 
 def probe(group):
+    if group == "forward":
+        return forward_probe()
     for tcp in (False, True):
         if group in ("wan", "offline"):
             for addr in (["192.168.10.1", "fd00:10::1"] if group == "wan" else ["192.0.2.53", "2001:db8::53"]):
@@ -157,7 +200,7 @@ if __name__ == "__main__":
     elif len(sys.argv) == 2:
         # Never set up interfaces, routes, or netfilter in the caller's namespace.
         run("unshare", "-Urn", sys.executable, "-B", "-c",
-            "from network import main; import sys; main(sys.argv[1])",
-            Path(sys.argv[1]).resolve(strict=True), cwd=HERE)
+            "from network import main; import sys; main(sys.argv[1], sys.argv[2])",
+            Path(sys.argv[1]).resolve(strict=True), str(os.stat("/proc/self/ns/net").st_ino), cwd=HERE)
     else:
         sys.exit(f"Usage: {sys.argv[0]} /path/to/AdGuardHome")
