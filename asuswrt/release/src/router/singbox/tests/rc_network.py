@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
         flags = sp.check_output(['pkg-config', '--cflags', '--libs', 'json-c'], text=True)
     run('cc', '-Wall', '-Werror', '-Wno-sign-compare', '-I', HERE, '-I', SOURCE.parent / 'rc',
         f'-DSB_ROOT="{work}"', f'-DSB_BINARY="{binary}"', '-x', 'c', '-', SOURCE / 'config.c',
-        *shlex.split(flags), '-o', work / 'controller', input=code, text=True)
+        *shlex.split(flags), "-lssl", "-lcrypto", '-o', work / 'controller', input=code, text=True)
 
 
 def peer(stack, name, subnet):

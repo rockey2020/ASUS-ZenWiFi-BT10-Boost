@@ -28455,6 +28455,7 @@ static char *sb_reply;
 static void sb_input(char *url, FILE *stream, int len, char *boundary)
 {
 	char *body = NULL;
+	pid_t service_pid = 0;
 	int notify;
 	free(sb_reply);
 	sb_reply = NULL;
@@ -28470,7 +28471,9 @@ static void sb_input(char *url, FILE *stream, int len, char *boundary)
 		}
 	}
 	sb_reply = sb_request(body, nvram_safe_get("lan_ipaddr"),
-	                      f_exists(SB_RUNTIME "/state") && pids("sing-box"),
+	                      /* Ignore the temporary connection test process. */
+	                      f_read(SB_STATE, &service_pid, sizeof(service_pid)) == sizeof(service_pid) &&
+	                      sb_owned(service_pid),
 	                      nvram_get_int("http_lanport"), nvram_get_int("https_lanport"), &notify);
 	free(body);
 	if (notify && notify_rc(notify > 0 ? "restart_singbox" : "stop_singbox")) {

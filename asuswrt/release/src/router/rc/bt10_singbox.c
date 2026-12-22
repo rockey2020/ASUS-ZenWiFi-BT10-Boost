@@ -9,7 +9,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
-#define SB_STATE SB_RUNTIME "/state"
 #define SB_RULES SB_RUNTIME "/rules"
 #define SB_RETRY SB_RUNTIME "/reload"
 #define SB_LOCK "bt10_singbox"
@@ -22,7 +21,7 @@
 
 /* Local, volatile record. Changes to the profile use atomic replacement. */
 struct sb_instance {
-	pid_t pid;
+	pid_t pid; /* First field is also read by httpd. */
 	ino_t revision;
 	int mode, port, v6, routes, count;
 	char prefix[SB_MAX_PREFIX][INET6_ADDRSTRLEN + 8];
@@ -32,16 +31,6 @@ struct sb_instance {
 static int sb_read(struct sb_instance *s)
 {
 	return f_read(SB_STATE, s, sizeof(*s)) == sizeof(*s) && s->pid > 1;
-}
-
-static int sb_owned(pid_t pid)
-{
-	char path[48];
-	struct stat a, b;
-
-	snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
-	return pid > 1 && !stat(path, &a) && !stat(SB_BINARY, &b) &&
-	       a.st_ino == b.st_ino && a.st_dev == b.st_dev;
 }
 
 /* Require the configured address and netmask to belong to the live bridge.

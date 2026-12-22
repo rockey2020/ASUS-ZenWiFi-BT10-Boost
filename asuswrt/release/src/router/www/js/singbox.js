@@ -4,7 +4,7 @@
     const val = name => el(name).value.trim();
     const mode = () => el("form").elements.mode.value;
     const mask = "********";
-    let saved = null, active = false, pending = false, generation = 0, timer, keepSecret = false, edits = false;
+    let saved = null, active = false, pending = false, generation = 0, timer, edits = false;
     const uuidType = t => t === "vmess" || t === "vless";
     const optionalAuth = t => t === "socks" || t === "http";
     const supportsWS = t => uuidType(t) || t === "trojan";
@@ -47,113 +47,174 @@
         el("lan").value = data.lan_ip || "";
     }
 
-    function row(name, visible, required) {
-        el(name + "-row").hidden = !visible;
-        el(name).disabled = !visible;
-        el(name).required = visible && !!required;
+    // Both hops use identical protocol validation and isolated secret state.
+    for (const child of el("fields").children) {
+        const clone = child.cloneNode(true);
+        for (const item of [clone, ...clone.querySelectorAll("[id]")]) {
+            if (item.id) item.id = item.id.replace(/^sb-/, "sb-relay-");
+        }
+        el("relay-fields").appendChild(clone);
+    }
+
+    function sameEndpoint(a, b) {
+        return !!a && !!b && ["type", "server", "server_port", "username", "tls", "transport"].every(
+            key => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+    }
+
+    function editor(prefix, target) {
+        const el = name => document.getElementById("sb-" + prefix + name);
+        const val = name => el(name).value.trim();
+        let keepSecret = false;
+
+        function row(name, visible, required) {
+            el(name + "-row").hidden = !visible;
+            el(name).disabled = !visible;
+            el(name).required = visible && !!required;
+        }
+
+        function adjust() {
+            const t = val("type"), sock = optionalAuth(t);
+            const ws = supportsWS(t) && val("transport") === "ws";
+            const hasTLS = tlsOnly(t) || uuidType(t) || t === "http";
+            if (tlsOnly(t)) el("tls").value = "tls";
+            if (t !== "vless" && val("tls") === "reality") el("tls").value = "tls";
+            el("tls").querySelector('[value="reality"]').disabled = t !== "vless";
+            const tls = hasTLS && val("tls") !== "off", reality = tls && val("tls") === "reality";
+            row("user", sock);
+            row("method", t === "shadowsocks");
+            row("security", t === "vmess");
+            row("aid", t === "vmess");
+            row("transport", supportsWS(t));
+            row("path", ws);
+            row("host", ws);
+            row("flow", t === "vless" && !ws && tls);
+            row("tls", hasTLS && !tlsOnly(t));
+            row("sni", tls, reality);
+            row("alpn", tls);
+            row("fp", tls && t !== "hysteria2", reality);
+            row("key", reality, true);
+            row("sid", reality);
+            if (reality && !val("fp")) el("fp").value = "chrome";
+            el("secret-title").textContent = uuidType(t) ? "UUID" : "密码";
+            const same = mayReuse();
+            el("secret").required = !same && (!sock || !!el("user").value);
+            el("secret").placeholder = same ? "留空沿用已保存的凭据" : "";
+            el("secret-hint").textContent = sock && !same && !el("user").value ? "可选" : "";
+            el("reenter").hidden = !keepSecret || same || !!el("secret").value;
+        }
+
+        function fill(o, fromRouter) {
+            const tls = o.tls || {}, ws = o.transport || {}, reality = tls.reality || {};
+            const secret = o.password || o.uuid || "";
+            keepSecret = fromRouter && secret === mask;
+            const values = {
+                type: o.type || "socks", tag: o.tag, server: o.server, "server-port": o.server_port,
+                user: o.username, secret: keepSecret ? "" : secret, method: o.method || "aes-128-gcm",
+                security: o.security || "auto", aid: o.alter_id || "0", transport: ws.type || "tcp",
+                path: ws.path, host: ws.headers && ws.headers.Host, flow: o.flow,
+                tls: !tls.enabled ? "off" : reality.enabled ? "reality" : "tls",
+                sni: tls.server_name, alpn: (tls.alpn || []).join(", "),
+                fp: tls.utls && tls.utls.enabled && tls.utls.fingerprint,
+                key: reality.public_key, sid: reality.short_id
+            };
+            for (const k of Object.keys(values)) el(k).value = values[k] || "";
+        }
+
+        function outbound() {
+            const t = val("type"), o = {type:t, server:val("server"), server_port:Number(val("server-port"))};
+            if (val("tag")) o.tag = val("tag");
+            if (optionalAuth(t) && el("user").value) o.username = el("user").value;
+            if (t === "socks") o.version = "5";
+            if (t === "shadowsocks") o.method = val("method");
+            if (t === "vmess") {
+                o.security = val("security");
+                o.alter_id = Number(val("aid"));
+            }
+            if (!el("flow").disabled && val("flow")) o.flow = val("flow");
+            if (!el("sni").disabled) {
+                const tls = o.tls = {enabled:true};
+                if (val("sni")) tls.server_name = val("sni");
+                if (val("alpn")) tls.alpn = val("alpn").split(",").map(x => x.trim()).filter(Boolean);
+                if (!el("fp").disabled && val("fp")) tls.utls = {enabled:true, fingerprint:val("fp")};
+                if (val("tls") === "reality") {
+                    tls.reality = {enabled:true, public_key:val("key"), short_id:val("sid")};
+                }
+            }
+            if (!el("path").disabled) {
+                o.transport = {type:"ws", path:val("path") || "/"};
+                if (val("host")) o.transport.headers = {Host:val("host")};
+            }
+            return o;
+        }
+
+        function mayReuse() {
+            return keepSecret && sameEndpoint(outbound(), saved && saved[target]);
+        }
+
+        function node() {
+            const o = outbound(), secret = el("secret").value;
+            requireValue(o.server, "请填写服务器地址。");
+            requireValue(secret !== mask, "请填写真实凭据。沿用已保存的凭据时请留空。");
+            requireValue(!keepSecret || secret || mayReuse(), "连接信息已更改，请重新输入该节点的凭据。");
+            if (secret || mayReuse()) o[uuidType(o.type) ? "uuid" : "password"] = secret || mask;
+            return o;
+        }
+
+        function changeType(input) {
+            if (input === el("type")) {
+                fill({type:val("type"), tag:val("tag"), server:val("server"), server_port:val("server-port")}, false);
+            }
+        }
+        return {fill, adjust, node, outbound, changeType, mayReuse, target};
+    }
+
+    const exit = editor("", "outbound"), relay = editor("relay-", "relay");
+    const chained = () => !el("relay-fields").disabled;
+    const label = (node, fallback) => node.tag || node.server || fallback;
+
+    function setRelay(enabled) {
+        el("relay-tools").hidden = el("relay-fields").hidden = el("relay-fields").disabled = !enabled;
+        el("add-relay").hidden = enabled;
+        el("relay-note").textContent = enabled ?
+            "中转节点先接收流量，再连接出口节点。使用 UDP 时请确认两端均支持。" :
+            "添加后，路由器会先连接中转节点，再通过它连接出口节点。";
     }
 
     function adjust() {
-        const t = val("type"), sock = optionalAuth(t);
-        const ws = supportsWS(t) && val("transport") === "ws";
-        const hasTLS = tlsOnly(t) || uuidType(t) || t === "http";
-        if (tlsOnly(t)) el("tls").value = "tls";
-        if (t !== "vless" && val("tls") === "reality") el("tls").value = "tls";
-        el("tls").querySelector('[value="reality"]').disabled = t !== "vless";
-        const tls = hasTLS && val("tls") !== "off", reality = tls && val("tls") === "reality";
         el("auto").hidden = mode() === "mixed";
         el("manual").hidden = mode() === "transparent";
         el("port").disabled = el("manual").hidden;
-        row("user", sock);
-        row("method", t === "shadowsocks");
-        row("security", t === "vmess");
-        row("aid", t === "vmess");
-        row("transport", supportsWS(t));
-        row("path", ws);
-        row("host", ws);
-        row("flow", t === "vless" && !ws && tls);
-        row("tls", hasTLS && !tlsOnly(t));
-        row("sni", tls, reality);
-        row("alpn", tls);
-        row("fp", tls && t !== "hysteria2", reality);
-        row("key", reality, true);
-        row("sid", reality);
-        if (reality && !val("fp")) el("fp").value = "chrome";
-        el("secret-title").textContent = uuidType(t) ? "UUID" : "密码";
-        const same = mayReuse();
-        el("secret").required = !same && (!sock || !!el("user").value);
-        el("secret").placeholder = same ? "留空沿用已保存的凭据" : "";
-        el("secret-hint").textContent = sock && !same && !el("user").value ? "可选" : "";
-        el("reenter").hidden = !keepSecret || same || !!el("secret").value;
+        exit.adjust();
+        relay.adjust();
+        const via = relay.outbound();
+        el("via").hidden = !chained();
+        el("via").textContent = label(via, "中转节点");
+        el("exit").textContent = label(exit.outbound(), "出口节点");
+        const changedRelay = chained() && !sameEndpoint(via, saved && saved.relay);
+        const prompt = changedRelay && exit.mayReuse() && !el("secret").value;
+        el("reenter").textContent = prompt ?
+            "添加或更换中转后，请重新输入出口凭据或重新导入完整的出口节点。" :
+            "连接信息已更改，请重新输入凭据。";
+        if (prompt) el("reenter").hidden = false;
         controls();
     }
 
-    function fill(o, fromRouter) {
-        const tls = o.tls || {}, ws = o.transport || {}, reality = tls.reality || {};
-        const secret = o.password || o.uuid || "";
-        keepSecret = fromRouter && secret === mask;
-        const values = {
-            type: o.type || "socks", tag: o.tag, server: o.server, "server-port": o.server_port,
-            user: o.username, secret: keepSecret ? "" : secret, method: o.method || "aes-128-gcm",
-            security: o.security || "auto", aid: o.alter_id || "0", transport: ws.type || "tcp",
-            path: ws.path, host: ws.headers && ws.headers.Host, flow: o.flow,
-            tls: !tls.enabled ? "off" : reality.enabled ? "reality" : "tls",
-            sni: tls.server_name, alpn: (tls.alpn || []).join(", "),
-            fp: tls.utls && tls.utls.enabled && tls.utls.fingerprint,
-            key: reality.public_key, sid: reality.short_id
-        };
-        for (const k of Object.keys(values)) el(k).value = values[k] || "";
-        adjust();
-    }
-
-    function outbound() {
-        const t = val("type"), o = {type:t, server:val("server"), server_port:Number(val("server-port"))};
-        if (val("tag")) o.tag = val("tag");
-        if (optionalAuth(t) && el("user").value) o.username = el("user").value;
-        if (t === "socks") o.version = "5";
-        if (t === "shadowsocks") o.method = val("method");
-        if (t === "vmess") {
-            o.security = val("security");
-            o.alter_id = Number(val("aid"));
-        }
-        if (!el("flow").disabled && val("flow")) o.flow = val("flow");
-        if (!el("sni").disabled) {
-            const tls = o.tls = {enabled:true};
-            if (val("sni")) tls.server_name = val("sni");
-            if (val("alpn")) tls.alpn = val("alpn").split(",").map(x => x.trim()).filter(Boolean);
-            if (!el("fp").disabled && val("fp")) tls.utls = {enabled:true, fingerprint:val("fp")};
-            if (val("tls") === "reality") {
-                tls.reality = {enabled:true, public_key:val("key"), short_id:val("sid")};
-            }
-        }
-        if (!el("path").disabled) {
-            o.transport = {type:"ws", path:val("path") || "/"};
-            if (val("host")) o.transport.headers = {Host:val("host")};
-        }
-        return o;
-    }
-
-    function mayReuse() {
-        if (!keepSecret) return false;
-        const o = outbound(), old = saved.outbound;
-        return old && ["type", "server", "server_port", "username", "tls", "transport"].every(
-            key => JSON.stringify(o[key]) === JSON.stringify(old[key]));
-    }
-
     function profile(action) {
-        const o = outbound(), secret = el("secret").value;
-        requireValue(o.server, "请填写服务器地址。");
-        requireValue(secret !== mask, "请填写真实凭据。沿用已保存的凭据时请留空。");
-        requireValue(!keepSecret || secret || mayReuse(), "连接信息已更改，请重新输入凭据。");
-        if (secret || mayReuse()) o[uuidType(o.type) ? "uuid" : "password"] = secret || mask;
+        const o = exit.node();
         const port = mode() === "transparent" ? saved.port || 7890 : Number(val("port"));
         requireValue(port !== 17300 && port !== 17890, "此端口已被路由器保留，请换一个端口。");
-        return {action:action, enabled:el("enable").checked, mode:mode(), port:port, outbound:o};
+        const payload = {action, enabled:el("enable").checked, mode:mode(), port, outbound:o};
+        if (chained()) {
+            payload.relay = relay.node();
+            requireValue(sameEndpoint(payload.relay, saved.relay) || (o.password !== mask && o.uuid !== mask),
+                "请重新输入出口凭据，或重新导入完整的出口节点。");
+        }
+        return payload;
     }
 
-    async function request(body) {
+    async function request(body, timeoutMs = 20000) {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 20000);
+        const timeout = setTimeout(() => controller.abort(), timeoutMs);
         const opts = {headers:{"X-BT10-SingBox":"1"}, cache:"no-store",
             credentials:"same-origin", redirect:"error", signal:controller.signal};
         if (body) {
@@ -172,6 +233,14 @@
             clearTimeout(timeout);
         }
         const messages = {
+            "No saved node to share":"没有可分享的已保存节点，请重新读取。",
+            "Test result expired":"测试结果已过期，请重新测试。",
+            "Test already running":"正在测试连接，请稍后重试。",
+            "Connection test failed":"连接失败，请检查出口、中转、DNS 和网络状态。",
+            "Connection test timed out":"连接超时，请检查节点和网络状态。",
+            "Re-enter outbound credentials after changing the relay":"中转节点已更改，请重新输入出口节点的凭据。",
+            "Relay and outbound must differ":"中转节点和出口节点不能相同。",
+            "Hysteria2 requires a UDP-capable relay":"Hysteria 2 需要支持 UDP 的中转，无法使用 HTTP 中转。",
             "Invalid node, mode, port or unsupported option":"请检查节点、代理模式和端口，或移除不支持的选项。",
             "Re-enter credentials after changing the node or TLS settings":"节点或 TLS 设置已更改，请重新输入凭据。",
             "Service busy or runtime directory unavailable":"服务正忙或运行目录不可用，请稍后重试。",
@@ -189,7 +258,10 @@
         el("form").elements.mode.value = saved.mode || "mixed";
         el("enable").checked = !!saved.enabled;
         el("port").value = saved.port || 7890;
-        fill(saved.outbound || {}, true);
+        setRelay(!!saved.relay);
+        relay.fill(saved.relay || {}, true);
+        exit.fill(saved.outbound || {}, true);
+        adjust();
     }
 
     function schedule(delay) {
@@ -222,9 +294,38 @@
         }
     }
 
+    function testStatus(text, error = false) {
+        el("test-result").textContent = text;
+        el("test-result").dataset.alert = error ? "error" : "info";
+        el("test-result").hidden = !text;
+    }
+
+    async function testConnection(payload) {
+        const deadline = Date.now() + 16000;
+        testStatus("正在测试连接…");
+        el("test-label").textContent = "测试中…";
+        try {
+            let result = await request(payload, 16000);
+            const id = result.id;
+            while (result.pending) {
+                requireValue(Number.isInteger(id) && id > 0 && result.id === id, "测试编号无效，请重新测试。");
+                await new Promise(resolve => setTimeout(resolve, 500));
+                const remaining = deadline - Date.now();
+                requireValue(remaining > 0, "连接测试超时。");
+                result = await request({action:"result", id}, remaining);
+            }
+            requireValue(Number.isFinite(result.latency_ms) && result.latency_ms >= 0, "未能取得测试耗时。");
+            testStatus("连接成功 · " + result.latency_ms + " ms");
+        } catch (e) {
+            testStatus(Date.now() >= deadline ? "连接测试超时。" : e.message, true);
+        } finally {
+            el("test-label").textContent = "测试连接";
+        }
+    }
+
     async function send(action) {
         if (pending || !saved) return;
-        const settings = action === "save" || action === "check";
+        const settings = action === "save" || action === "check" || action === "test";
         if (settings && !el("form").reportValidity()) return;
         ++generation;
         clearTimeout(timer);
@@ -233,6 +334,11 @@
             const payload = settings ? profile(action) : {action:action};
             pending = true;
             controls();
+            if (action === "test") {
+                notice("");
+                await testConnection(payload);
+                return;
+            }
             notice("正在处理…");
             await request(payload);
             if (action === "check") {
@@ -244,7 +350,8 @@
                     el("enable").checked = false;
                 } else {
                     edits = false;
-                    el("secret").value = "";
+                    el("secret").value = el("relay-secret").value = "";
+                    testStatus("");
                 }
                 notice(action === "save" ? "配置已保存。" : "已发送服务请求。");
                 await read();
@@ -261,13 +368,25 @@
 
     function change(event) {
         edits = true;
-        if (event.target === el("type")) {
-            fill({type:val("type"), tag:val("tag"), server:val("server"), server_port:val("server-port")}, false);
+        if (event && event.target) {
+            exit.changeType(event.target);
+            relay.changeType(event.target);
         }
+        testStatus("");
         notice("");
         adjust();
     }
 
+    el("add-relay").onclick = () => {
+        setRelay(true);
+        change();
+        el("relay-type").focus();
+    };
+    el("remove-relay").onclick = () => {
+        setRelay(false);
+        relay.fill({}, false);
+        change();
+    };
 
     // Parse locally. Never send a subscription URL, full config, or raw link to the router.
     function base64(text) {
@@ -317,6 +436,60 @@
         return o;
     }
 
+    function encode64(text, urlSafe) {
+        const encoded = btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+        return urlSafe ? encoded.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") : encoded;
+    }
+
+    function exportLink(o) {
+        validateNode(o);
+        const tls = o.tls || {}, reality = tls.reality, ws = o.transport;
+        const host = ws && ws.headers && ws.headers.Host;
+        const fp = tls.utls && tls.utls.fingerprint;
+        const alpn = tls.alpn && tls.alpn.join(",");
+        if (o.type === "vmess") {
+            const vm = {
+                v:"2", ps:o.tag || "", add:o.server, port:String(o.server_port), id:o.uuid,
+                aid:String(o.alter_id || 0), scy:o.security || "auto", net:ws ? "ws" : "tcp",
+                type:"none", host, path:ws && ws.path, tls:tls.enabled ? "tls" : "",
+                sni:tls.server_name, alpn, fp
+            };
+            return "vmess://" + encode64(JSON.stringify(vm), false);
+        }
+        let proto = o.type, user;
+        const q = new URLSearchParams();
+        if (optionalAuth(o.type)) {
+            proto = o.type === "socks" ? "socks5" : tls.enabled ? "https" : "http";
+            user = encodeURIComponent(o.username || "");
+            if (o.password) user += ":" + encodeURIComponent(o.password);
+        } else if (o.type === "shadowsocks") {
+            proto = "ss";
+            user = o.method.startsWith("2022-") ?
+                o.method + ":" + encodeURIComponent(o.password) : encode64(o.method + ":" + o.password, true);
+        } else {
+            user = encodeURIComponent(o.uuid || o.password);
+        }
+        if (o.type === "vless") q.set("encryption", "none");
+        if (o.type === "vless" || o.type === "trojan") {
+            q.set("security", reality ? "reality" : tls.enabled ? "tls" : "none");
+            q.set("type", ws ? "ws" : "tcp");
+        }
+        if (o.flow) q.set("flow", o.flow);
+        if (ws) q.set("path", ws.path || "/");
+        if (host) q.set("host", host);
+        if (tls.server_name) q.set("sni", tls.server_name);
+        if (alpn) q.set("alpn", alpn);
+        if (fp) q.set("fp", fp);
+        if (reality) {
+            q.set("pbk", reality.public_key);
+            if (reality.short_id) q.set("sid", reality.short_id);
+        }
+        const server = o.server.includes(":") ? "[" + o.server + "]" : o.server;
+        return proto + "://" + (user ? user + "@" : "") + server + ":" + o.server_port +
+            (q.toString() ? "?" + q.toString().replace(/\+/g, "%20") : "") +
+            (o.tag ? "#" + encodeURIComponent(o.tag) : "");
+    }
+
     function shareLink(text) {
         if (text.startsWith("vmess://")) return vmessLink(text);
         if (text.startsWith("ss://") && !text.split("#")[0].includes("@")) {
@@ -326,11 +499,14 @@
             requireValue(split > 0, "无法解析 Shadowsocks 链接。");
             text = "ss://" + encodeURIComponent(data.slice(0, split)) + data.slice(split) + "#" + (tag || "");
         }
-        const url = new URL(text);
-        const proto = url.protocol.slice(0, -1);
-        const type = proto === "ss" ? "shadowsocks" : proto === "hy2" ? "hysteria2" : proto;
-        requireValue(["vless", "trojan", "hysteria2", "shadowsocks"].includes(type),
-            "请使用支持的分享链接，或粘贴单个 sing-box 出站 JSON。");
+        // Preserve explicit 80/443 ports and the original host for HTTP proxy URIs.
+        const web = /^https?:\/\//i.test(text);
+        const url = new URL(web ? text.replace(/^http/i, "proxy") : text);
+        const proto = web ? text.slice(0, text.indexOf(":")).toLowerCase() : url.protocol.slice(0, -1);
+        const type = proto === "ss" ? "shadowsocks" : proto === "hy2" ? "hysteria2" :
+            proto === "socks5" ? "socks" : proto === "https" ? "http" : proto;
+        requireValue(["vless", "trojan", "hysteria2", "shadowsocks", "socks", "http"].includes(type) &&
+            (!url.pathname || url.pathname === "/") && url.port, "请提供带端口的单个节点链接，不支持订阅网址。");
         const o = {type:type, server:url.hostname.replace(/^\[|\]$/g, ""),
             server_port:Number(url.port), tag:decodeURIComponent(url.hash.slice(1))};
         const user = decodeURIComponent(url.username);
@@ -350,6 +526,14 @@
             requireValue(i > 0, "无法解析 Shadowsocks 凭据。");
             o.method = credentials.slice(0, i);
             o.password = credentials.slice(i + 1);
+        } else if (optionalAuth(type)) {
+            if (type === "socks") o.version = "5";
+            if (user) o.username = user;
+            if (url.password) o.password = decodeURIComponent(url.password);
+            if (proto === "https") {
+                requireValue(!q.security || q.security === "tls", "HTTPS 代理必须启用 TLS。");
+                q.security = "tls";
+            }
         } else {
             requireValue(!url.password, "凭据中的特殊字符需要 URL 编码。");
             o[type === "vless" ? "uuid" : "password"] = user;
@@ -362,7 +546,12 @@
     }
 
     function importNode(text) {
+        requireValue(text.length > 0 && text.length <= 24576, "请检查节点长度。");
         const o = text.startsWith("{") ? JSON.parse(text) : shareLink(text);
+        return validateNode(o);
+    }
+
+    function validateNode(o) {
         const t = o.type, tls = o.tls, ws = o.transport;
         const strings = {
             socks:"username password version", http:"username password", shadowsocks:"method password",
@@ -373,7 +562,9 @@
         for (const key of ("tag server " + strings[t]).split(" ")) {
             requireValue(!(key in o) || typeof o[key] === "string", "节点字段应为字符串。");
         }
-        requireValue(o.server && Number.isInteger(o.server_port) && o.server_port >= 1 && o.server_port <= 65535,
+        requireValue(o.server && o.server.length <= 253 &&
+            (/^[A-Za-z0-9.-]+$/.test(o.server) || (/^[0-9a-f:.]+$/i.test(o.server) && o.server.includes(":"))) &&
+            Number.isInteger(o.server_port) && o.server_port >= 1 && o.server_port <= 65535,
             "请检查服务器地址和端口。");
         requireValue((optionalAuth(t) || o.uuid || o.password) && o.uuid !== mask && o.password !== mask,
             "无法导入缺失或已隐藏的凭据。");
@@ -413,10 +604,120 @@
         return o;
     }
 
-    const dialog = el("dialog"), importError = el("import-error");
-    el("import").onclick = () => dialog.showModal();
+    const dialog = el("dialog"), video = el("video"), importError = el("import-error");
+    let importer, scanId = 0, stream, scanTimer;
+
+    function importDialog(editor) {
+        importer = editor;
+        el("import-title").textContent = editor === exit ? "导入出口节点" : "导入中转节点";
+        dialog.showModal();
+    }
+
+    function scanStatus(text) {
+        el("scan-status").textContent = text;
+        el("scan-status").hidden = !text;
+    }
+
+    function stopCamera() {
+        scanId++;
+        clearTimeout(scanTimer);
+        if (stream) stream.getTracks().forEach(track => track.stop());
+        stream = null;
+        video.srcObject = null;
+        video.hidden = true;
+        el("camera-label").textContent = "相机扫码";
+        el("camera").disabled = false;
+        scanStatus("");
+    }
+
+    function importFailure(message) {
+        stopCamera();
+        importError.hidden = false;
+        importError.textContent = message;
+    }
+
+    function scanned(text) {
+        stopCamera();
+        try {
+            importNode(text.trim());
+            el("source").value = text.trim();
+            scanStatus("已识别节点。请核对内容后填入表单。");
+        } catch (_) {
+            importFailure("二维码中没有受支持的单个节点。");
+        }
+    }
+
+    el("import").onclick = () => importDialog(exit);
+    el("relay-import").onclick = () => importDialog(relay);
     el("cancel").onclick = () => dialog.close();
+    el("upload").onclick = () => {
+        stopCamera();
+        el("image").click();
+    };
+    el("image").onchange = async () => {
+        const file = el("image").files[0];
+        el("image").value = "";
+        if (!file) return;
+        stopCamera();
+        const id = scanId;
+        importError.hidden = true;
+        scanStatus("正在识别图片…");
+        try {
+            const text = await window.SBQR.file(file);
+            if (scanId === id && dialog.open) scanned(text);
+        } catch (e) {
+            if (scanId === id && dialog.open) {
+                importFailure(e.constructor === Error ? e.message : "图片识别失败，请选择清晰的二维码图片。");
+            }
+        }
+    };
+    el("camera").onclick = async () => {
+        if (stream) {
+            stopCamera();
+            return;
+        }
+        stopCamera();
+        const id = scanId;
+        if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            importFailure("相机需要在支持扫码的浏览器中通过 HTTPS 打开。也可以使用图片识别。");
+            return;
+        }
+        importError.hidden = true;
+        el("camera").disabled = true;
+        scanStatus("请允许使用相机。");
+        try {
+            const media = await navigator.mediaDevices.getUserMedia({
+                audio:false, video:{facingMode:{ideal:"environment"}}
+            });
+            if (id !== scanId || !dialog.open || document.hidden) {
+                media.getTracks().forEach(track => track.stop());
+                return;
+            }
+            stream = media;
+            video.srcObject = media;
+            video.hidden = false;
+            await video.play();
+            if (id !== scanId) return;
+            el("camera-label").textContent = "停止扫码";
+            el("camera").disabled = false;
+            scanStatus("请将二维码对准镜头。");
+            const frame = () => {
+                if (id !== scanId || !dialog.open) return;
+                try {
+                    const text = window.SBQR.frame(video);
+                    if (text) scanned(text);
+                    else scanTimer = setTimeout(frame, 200);
+                } catch (_) {
+                    importFailure("相机识别失败，请使用图片识别。");
+                }
+            };
+            frame();
+        } catch (_) {
+            if (id === scanId) importFailure("无法使用相机，请检查权限或改用图片识别。");
+        }
+    };
     dialog.onclose = () => {
+        stopCamera();
         el("source").value = "";
         importError.hidden = true;
     };
@@ -424,29 +725,140 @@
         event.preventDefault();
         try {
             const node = importNode(val("source"));
-            edits = true;
-            fill(node, false);
+            importer.fill(node, false);
             dialog.close();
+            change();
             notice("已填入节点。请核对服务器和端口，再检查或保存配置。");
         } catch (e) {
-            importError.hidden = false;
-            importError.textContent = e.constructor === Error ? e.message : "无法解析，请检查分享链接或出站 JSON。";
+            importFailure(e.constructor === Error ? e.message : "无法解析，请检查分享链接或出站 JSON。");
         }
     };
 
+    const share = el("share-dialog"), link = el("link"), code = el("code");
+    let draft, shareTimer;
+
+    function shareStatus(text, error = false) {
+        el("share-status").hidden = !text;
+        el("share-status").dataset.alert = error ? "error" : "info";
+        el("share-status").textContent = text;
+    }
+
+    function clearShare() {
+        clearTimeout(shareTimer);
+        draft = null;
+        link.value = "";
+        code.width = code.height = 1;
+        el("share-name").textContent = "";
+        el("share-content").hidden = el("copy").hidden = el("download").hidden = true;
+        el("reveal").hidden = el("reveal").disabled = false;
+        shareStatus("");
+    }
+
+    function closeShare() {
+        clearShare();
+        if (share.open) share.close();
+    }
+
+    function shareDialog(editor) {
+        const fields = el(editor === exit ? "fields" : "relay-fields");
+        for (const control of fields.querySelectorAll("input, select")) {
+            if (!control.reportValidity()) return;
+        }
+        try {
+            clearShare();
+            const node = editor.node();
+            const name = label(node, "");
+            draft = {target:editor.target, node};
+            el("share-title").textContent = editor === exit ? "分享出口节点" : "分享中转节点";
+            el("share-name").textContent = name + " · " + node.type.toUpperCase();
+            share.showModal();
+        } catch (e) {
+            notice(e.message, true);
+        }
+    }
+
+    el("share").onclick = () => shareDialog(exit);
+    el("relay-share").onclick = () => shareDialog(relay);
+    el("dismiss").onclick = closeShare;
+    share.onclose = clearShare;
+    el("reveal").onclick = async () => {
+        const current = draft;
+        if (!current) return;
+        el("reveal").disabled = true;
+        try {
+            const node = {...current.node};
+            const key = uuidType(node.type) ? "uuid" : "password";
+            if (node[key] === mask) {
+                const response = await request({action:"share", target:current.target});
+                if (draft !== current || !share.open) return;
+                requireValue(sameEndpoint(node, response.node) && response.node[key] && response.node[key] !== mask,
+                    "节点信息已变化，请关闭后重新读取。");
+                node[key] = response.node[key];
+            }
+            const text = exportLink(node);
+            requireValue(text.length <= 24576, "链接过长，无法分享。");
+            el("reveal").hidden = true;
+            el("share-content").hidden = el("copy").hidden = false;
+            link.value = text;
+            code.hidden = el("download").hidden = true;
+            shareTimer = setTimeout(closeShare, 60000);
+            try {
+                window.SBQR.draw(code, text);
+                code.hidden = el("download").hidden = false;
+            } catch (_) {
+                shareStatus("二维码生成失败或内容过长，请复制分享链接。", true);
+            }
+        } catch (e) {
+            if (draft !== current) return;
+            el("reveal").disabled = false;
+            shareStatus(e.constructor === Error ? e.message : "无法生成分享链接，请检查节点信息。", true);
+        }
+    };
+    el("download").onclick = () => {
+        const a = document.createElement("a");
+        a.download = "sing-box-node.png";
+        a.href = code.toDataURL("image/png");
+        a.click();
+    };
+    el("copy").onclick = async () => {
+        const current = draft;
+        try {
+            await navigator.clipboard.writeText(link.value);
+            if (current === draft) shareStatus("分享链接已复制。");
+        } catch (_) {
+            if (current !== draft) return;
+            link.focus();
+            link.select();
+            let copied = false;
+            try { copied = document.execCommand("copy"); } catch (_) {}
+            shareStatus(copied ? "分享链接已复制。" : "链接已选中，请手动复制。", !copied);
+        }
+    };
+    window.addEventListener("pagehide", () => {
+        stopCamera();
+        closeShare();
+        if (dialog.open) dialog.close();
+    });
+
     el("form").addEventListener("input", change);
     el("form").addEventListener("submit", e => {e.preventDefault(); send("save");});
+    el("test").onclick = () => send("test");
     el("check").onclick = () => send("check");
     el("restart").onclick = () => send("restart");
     el("toggle").onclick = () => send(saved.enabled || active ? "stop" : "start");
     el("retry").onclick = read;
     el("reset").onclick = () => {
         restore();
+        testStatus("");
         notice("");
     };
 
     document.addEventListener("visibilitychange", () => {
-        if (document.hidden) clearTimeout(timer);
+        if (document.hidden) {
+            clearTimeout(timer);
+            stopCamera();
+            closeShare();
+        }
         else read();
     });
     window.addEventListener("load", function () {

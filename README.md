@@ -53,14 +53,23 @@
 ## sing-box 代理
 
 1. 通过可信的 HTTPS 连接登录主路由，进入 **VPN → sing-box**。AP 和 AiMesh 子节点不启用此服务。
-2. 手动填写节点或导入分享链接、单个 sing-box 出站 JSON。可用协议为 SOCKS5、HTTP、Shadowsocks、Trojan、VLESS、VMess 和 Hysteria2。一次保存一个节点。支持的 TLS、WebSocket 等选项以表单为准，不接收整份配置、订阅或自定义路由。
-3. 选择代理模式，点 **检查配置**。它会运行设备上的 `sing-box check`，无法证明节点在线或账号有效。确认后勾选 **保存后启用代理** 并保存。此后可以在页面查看状态、停用或重启服务，重启路由器时保留开关状态。
+2. 手动填写**出口节点**，或点 **导入节点**，通过分享链接、单个 sing-box 出站 JSON、相机或二维码图片填入表单。支持 SOCKS5、HTTP、Shadowsocks、Trojan、VLESS、VMess 和 Hysteria2。TLS、WebSocket 等选项以表单为准，不接收订阅、整份配置或自定义路由。导入后核对地址和端口，再决定是否使用。
+3. 需要两跳时点 **添加中转** 并填写或导入一个前置节点。路径为 **BT10 → 中转节点 → 出口节点 → 目标**。移除中转即可恢复单跳。两个节点应使用不同端点。UDP 要求两跳均支持，HTTP 中转无法承载 Hysteria2。增加或更换中转时，已隐藏的出口凭据需要重新输入。
+4. 选择模式，点 **检查配置** 验证本地配置，再点 **测试连接**。路由器临时启动仅监听回环的测试进程，经当前表单中的单跳或双跳访问 [Google 的 HTTPS 204 测试端点](https://www.gstatic.com/generate_204)，由本机 AdGuard Home 解析。仅证书、主机名和 HTTP 204 均通过时显示耗时。计时包含 HTTPS 请求及响应，不含临时进程启动。总超时约 8 秒。测试不保存表单、不切换当前代理，也不检查 UDP 性能。若该地址被过滤或设备时间错误，测试可能失败。
+5. 勾选 **保存后启用代理** 并保存，可在页面查看状态、停用或重启。重启路由器时保留开关和节点信息。旧版单节点配置无需手动迁移。
+
+### 分享和识别二维码
+
+- 点相应节点的 **分享**，确认后可复制链接或下载 PNG。出口和中转分别分享，一张码只含一个节点。二维码容量有限，内容过长时可直接复制链接。链接和图片可能包含完整密码或 UUID，请仅交给可信接收方。窗口会在 60 秒后关闭，已保存的图片或剪贴板内容需自行保管。
+- **相机扫码** 需要浏览器信任的 HTTPS 管理页和相机权限。也可选 **识别图片**，支持 8 MiB 以内的 PNG、JPEG、WebP，最长边 8192 像素且总像素不超过 1600 万。二维码在浏览器本机生成和解码，不使用外部识别服务。见 [二维码组件来源与校验](asuswrt/release/src/router/singbox/qr/SOURCES.md)。
+
+### 流量范围
 
 | 模式 | 实际范围 |
 | --- | --- |
 | 手动代理 | 客户端填入页面显示的主路由 LAN IPv4 地址和端口，默认 `7890`，同一端口提供 HTTP 和 SOCKS5。主局域网内无需额外认证，请仅在可信网络使用。 |
 | 透明代理 | 主局域网 `br0` 设备经路由器访问公网的 IPv4、IPv6 TCP 和 UDP 流量由 TPROXY 接管。UDP 需要节点支持，普通 HTTP 出站不支持 UDP。 |
-| 同时启用 | 两种入口共用同一节点。手动连接到 LAN 地址的请求不会再次被透明规则接管。 |
+| 同时启用 | 两种入口共用相同的出口和可选中转。手动连接到 LAN 地址的请求不会再次被透明规则接管。 |
 
 - 透明代理不接管路由器本身发起的连接、独立网桥的访客网络和 VLAN、组播、内网、DHCP、IPsec 的 UDP 500/4500、53 和 853 端口。同一主网桥内的 SSID 无法单独排除。使用节点时，其外层连接仍按路由器的出口策略转发。原厂 VPN 的按客户端分流不能保证继续作用于代理发出的连接。切换后应新建连接测试。固件在 WAN 或 QoS 重配后恢复代理规则，并在透明模式下每 30 秒检查策略路由和钩子。规则缺失至恢复之间，流量可能按原有路径直连。
 - 代理按需将节点域名和目标域名交给本机 AdGuard Home 解析，不开放第二个 DNS 端口。手动代理拒绝转发内网地址及 53、853 端口。直接用 IP 的请求没有可供过滤的域名，客户端自带 DoH 或加密隧道仍有可能绕过域名过滤。
@@ -137,13 +146,15 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 
 ### sing-box 回归
 
-在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 开发包、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY 及策略路由。
+在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 和 OpenSSL 开发包、openssl 命令、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。安装 Segno、zxing-cpp 和 Pillow 可运行二维码独立交叉验证。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY 及策略路由。
 
 ```bash
 python3 singbox/tests/config.py "$SING_BOX"
 python3 singbox/tests/proxy.py "$SING_BOX"
 python3 singbox/tests/rc_network.py "$SING_BOX"
 python3 singbox/tests/ui.py "$SING_BOX"
+python3 singbox/tests/qr.py
+python3 singbox/tests/probe.py "$SING_BOX"
 ```
 
 ## 许可证

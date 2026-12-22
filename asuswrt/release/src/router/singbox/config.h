@@ -1,6 +1,8 @@
 #ifndef BT10_SINGBOX_CONFIG_H
 #define BT10_SINGBOX_CONFIG_H
 
+#include <sys/types.h>
+
 #define SB_VERSION "1.14.10"
 #define SB_MIXED 1
 #define SB_TRANSPARENT 2
@@ -10,6 +12,7 @@
 #define SB_ROOT ""
 #endif
 #define SB_RUNTIME SB_ROOT "/var/run/bt10-singbox"
+#define SB_STATE SB_RUNTIME "/state"
 #define SB_CONFIG SB_RUNTIME "/config.json"
 #define SB_DIR SB_ROOT "/jffs/bt10-singbox"
 #define SB_PROFILE SB_DIR "/profile.json"
@@ -17,6 +20,7 @@
 #define SB_BINARY "/usr/sbin/sing-box"
 #endif
 
+int sb_owned(pid_t pid);
 int sb_settings(int *enabled, int *mode, int *port);
 int sb_render(const char *lan_ip);
 

@@ -40,7 +40,7 @@ def render(work, binary, upstream_port):
         ['pkg-config', '--cflags', '--libs', 'json-c'], text=True)
     cli = work / 'profile'
     sp.run(['cc', '-std=gnu99', f'-DSB_ROOT="{work}"', f'-DSB_BINARY="{binary}"',
-            SOURCE / 'tests/config.c', SOURCE / 'config.c', *shlex.split(flags), '-o', cli],
+            SOURCE / 'tests/config.c', SOURCE / 'config.c', *shlex.split(flags), "-lssl", "-lcrypto", '-o', cli],
            check=True)
     payload = dict(action='save', enabled=True, mode='mixed', port=PORT,
                    outbound=dict(type='socks', server='upstream.test',

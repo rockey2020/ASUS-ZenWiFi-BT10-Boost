@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cli = root/"test"
     sp.run(["cc","-Wall","-Wextra","-Werror","-std=gnu99",f'-DSB_ROOT="{root}"',
             f'-DSB_BINARY="{EXE}"',HERE/"config.c",HERE.parent/"config.c",
-            "-o",cli,*shlex.split(flags)], check=True)
+            "-o",cli,*shlex.split(flags), "-lssl", "-lcrypto"], check=True)
 
     def request(req="get", expected=True, notify=0):
         data = json.dumps(req) if isinstance(req,dict) else req
@@ -101,3 +101,55 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request()["enabled"] is (event==1)
     assert sp.run([cli,"render"]).returncode
     print("PASS masks, forbidden options, conflicts, invalid input, atomic rollback, start/stop/restart")
+
+    # Explicit export is per-node. Status and error responses must never
+    # expose either saved credential, even if the other endpoint is missing.
+    relay = dict(type="socks",version="5",server="relay.example.org",
+                 server_port=1080,username="relay",password="relay-secret-456")
+    def share(target, ok=True):
+        return request({"action":"share","target":target},ok)
+    assert share("outbound")["node"] == node
+    share("relay",False)
+    for invalid in [{"action":"share"}, {"action":"share","target":"profile"},
+                    {"action":"share","target":"outbound","other":True},
+                    {"action":"result","id":0}, {"action":"result","id":42}]:
+        obj = request(invalid,False)
+        assert password not in json.dumps(obj)
+    request(dict(req,relay=relay,outbound=masked),False)
+    assert not request()["enabled"]
+    chain = dict(req,relay=relay)
+    for out in valid:
+        request(dict(chain,action="check",outbound={**base,**out}))
+    for first in valid:
+        request(dict(chain,action="check",relay={**base,**first,"server":"relay.example.org"}))
+    request(chain,notify=1)
+    saved = profile.read_bytes()
+    reply = request()
+    for secret in (password,relay["password"]):
+        assert secret not in json.dumps(reply)
+    assert reply["outbound"]["password"] == reply["relay"]["password"] == "********"
+    assert share("relay")["node"] == relay and share("outbound")["node"] == node
+    sp.run([cli,"render"],check=True)
+    current = json.loads(runtime.read_bytes())
+    exit_node, via = current["outbounds"]
+    assert exit_node == dict(node,tag="proxy",detour="relay",domain_resolver="adguard")
+    assert via == dict(relay,tag="relay")
+    assert current["route"]["final"] == "proxy"
+    assert current["dns"]["final"] == "adguard"
+    again = dict(chain,outbound=reply["outbound"],relay=reply["relay"])
+    for bad in [dict(again,relay=dict(relay,server="other.test")), dict(chain,relay=node),
+                dict(chain,relay=None),dict(chain,relay={}),dict(chain,relay=dict(relay,detour="proxy")),
+                dict(chain,relay=dict(relay,domain_resolver="dns")),
+                dict(chain,relay=dict(reply["relay"],server_port=80)),
+                dict(chain,relay=dict(relay,type="http"),outbound={**base,**valid[-1]})]:
+        result = request(bad,False)
+        assert password not in json.dumps(result) and relay["password"] not in json.dumps(result)
+    assert profile.read_bytes()==saved
+    request(dict(again,relay=dict(reply["relay"],tag="new name")),notify=1)
+    assert share("relay")["node"]["password"] == relay["password"]
+    request(dict(req,outbound=masked),notify=1)
+    sp.run([cli,"render"],check=True)
+    assert "relay" not in request()
+    assert json.loads(runtime.read_bytes())["outbounds"] == [dict(node,tag="proxy")]
+    share("relay",False)
+    print("PASS isolated node export, seven relay and exit protocols, masked reuse, route guards and relay removal")

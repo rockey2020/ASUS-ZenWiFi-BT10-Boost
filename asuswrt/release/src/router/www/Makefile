@@ -332,6 +332,12 @@ else
 		./gendict.pl $(BUILD_NAME) $$F $(INSTALLDIR)/www/$$F; \
 	done
 endif
+ifeq ($(BUILD_NAME),BT10)
+	# Install the pinned local QR bundle after ASUS comment/dictionary processing.
+	cd $(TOP)/singbox/qr && sha256sum -c SHA256SUMS
+	install -d $(INSTALLDIR)/www/js/sbqr
+	install -m 0644 $(TOP)/singbox/qr/sbqr.js $(INSTALLDIR)/www/js/sbqr/
+endif
 	echo " WWW FOR $(BUILD_NAME)"
 
 	rm -rf $(INSTALLDIR)/www/images/New_ui/asustitle_ie6.png

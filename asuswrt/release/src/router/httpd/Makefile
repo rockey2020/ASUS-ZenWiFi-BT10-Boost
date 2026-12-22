@@ -398,7 +398,7 @@ endif
 ifeq ($(BUILD_NAME),BT10)
 .DEFAULT_GOAL := all
 OBJS += bt10_singbox_config.o
-bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h
+bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/probe.h ../singbox/probe_job.h
 	$(CC) $(CFLAGS) -I$(TOP)/json-c -o $@ -c $<
 web.o httpd.o: ../singbox/config.h
 endif

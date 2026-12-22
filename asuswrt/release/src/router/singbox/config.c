@@ -1,4 +1,4 @@
-/* Shared by BT10 httpd and rc. The browser controls one outbound, never the
+/* Shared by BT10 httpd and rc. The browser controls the exit and an optional first hop, never the
  * listeners, DNS policy, executable arguments, paths, or kernel routes. */
 #include "config.h"
 #include <arpa/inet.h>
@@ -14,6 +14,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
+#include <strings.h>
 
 typedef struct json_object Json;
 #define MASK "********"
@@ -137,13 +139,32 @@ static int mode_of(Json *o)
 	return 0;
 }
 
+/* Only the firmware may assign tags and wire the detour. Old profiles have no
+ * relay. A null/empty node, nested detour or an identical endpoint is invalid. */
+static int same_endpoint(Json *a, Json *b)
+{
+	return a && b && !strcasecmp(str(a,"server"),str(b,"server")) &&
+	       !strcmp(str(a,"type"),str(b,"type")) &&
+	       json_object_get_int(get(a,"server_port")) == json_object_get_int(get(b,"server_port"));
+}
+
+static const char *chain_error(Json *profile)
+{
+	Json *out = get(profile,"outbound"), *relay = get(profile,"relay");
+	if (!relay) return NULL;
+	if (same_endpoint(relay,out)) return "Relay and outbound must differ";
+	if (!strcmp(str(out,"type"),"hysteria2") && !strcmp(str(relay,"type"),"http"))
+		return "Hysteria2 requires a UDP-capable relay";
+	return NULL;
+}
+
 static int valid_profile(Json *o)
 {
 	int p = json_object_get_int(get(o,"port"));
-	return fields(o,"enabled mode port outbound") && mode_of(o) &&
+	return fields(o,"enabled mode port outbound relay") && mode_of(o) &&
 		text_ok(get(o,"mode"),16) && json_object_is_type(get(o,"enabled"),json_type_boolean) &&
 		integer(get(o,"port"),1024,65535) && p != 17300 && p != SB_TRANSPARENT_PORT &&
-		valid_outbound(get(o,"outbound"));
+		valid_outbound(get(o,"outbound")) && (!get(o,"relay") || valid_outbound(get(o,"relay")));
 }
 
 static Json *parse(const char *data)
@@ -169,13 +190,13 @@ static int private_dir(const char *dir)
 	       S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077);
 }
 
-static Json *read_profile(void)
+static Json *read_private_json(const char *path)
 {
 	char *buf;
 	FILE *fp;
 	struct stat st;
 	Json *o = NULL;
-	int fd = open(SB_PROFILE,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+	int fd = open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
 	if (fd < 0) return NULL;
 	if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
 	    (st.st_mode & 077) || st.st_size <= 0 || st.st_size > PROFILE_MAX ||
@@ -188,7 +209,13 @@ static Json *read_profile(void)
 	    !memchr(buf,0,st.st_size)) o = parse(buf);
 	free(buf);
 	fclose(fp);
-	if (o && !valid_profile(o)) {
+	return o;
+}
+
+static Json *read_profile(void)
+{
+	Json *o = read_private_json(SB_PROFILE);
+	if (o && (!valid_profile(o) || chain_error(o))) {
 		json_object_put(o);
 		o = NULL;
 	}
@@ -229,6 +256,16 @@ static int replace(const char *dst, Json *o)
 	if (!rename(tmp,dst)) return 0;
 	unlink(tmp);
 	return -1;
+}
+
+int sb_owned(pid_t pid)
+{
+	char path[48];
+	struct stat a, b;
+
+	snprintf(path, sizeof(path), "/proc/%d/exe", (int)pid);
+	return pid > 1 && !stat(path, &a) && !stat(SB_BINARY, &b) &&
+	       a.st_ino == b.st_ino && a.st_dev == b.st_dev;
 }
 
 int sb_settings(int *enabled, int *mode, int *port)
@@ -287,6 +324,19 @@ static Json *runtime(Json *profile, const char *ip)
 	}
 	json_object_object_add(out,"tag",json_object_new_string("proxy"));
 	json_object_array_add(get(root,"outbounds"),out);
+	if (get(profile,"relay")) {
+		Json *relay = parse(encode(get(profile,"relay")));
+		if (!relay) {
+			json_object_put(root);
+			return NULL;
+		}
+		json_object_object_add(relay,"tag",json_object_new_string("relay"));
+		json_object_array_add(get(root,"outbounds"),relay);
+		json_object_object_add(out,"detour",json_object_new_string("relay"));
+		/* A detour normally delegates name resolution to the first hop.
+		 * Keep even the exit server lookup on our local AdGuard Home. */
+		json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
+	}
 	return root;
 }
 
@@ -376,6 +426,12 @@ static int same(Json *a, Json *b)
 	return 1;
 }
 
+static int same_peer(Json *out, Json *old)
+{
+	return same_endpoint(out,old) && !strcmp(str(out,"username"),str(old,"username")) &&
+	       same(get(old,"tls"),get(out,"tls")) && same(get(old,"transport"),get(out,"transport"));
+}
+
 static int reuse_credentials(Json *out, Json *old)
 {
 	static const char *const secrets[] = {"password","uuid",NULL};
@@ -383,13 +439,7 @@ static int reuse_credentials(Json *out, Json *old)
 	for (key=secrets; *key; ++key) {
 		if (strcmp(str(out,*key),MASK)) continue;
 		/* A masked token is never a credential for a different destination. */
-		if (!old || !*str(old,*key) ||
-		    strcmp(str(out,"server"),str(old,"server")) ||
-		    strcmp(str(out,"type"),str(old,"type")) ||
-		    strcmp(str(out,"username"),str(old,"username")) ||
-		    json_object_get_int(get(out,"server_port")) != json_object_get_int(get(old,"server_port")) ||
-		    !same(get(old,"tls"),get(out,"tls")) ||
-		    !same(get(old,"transport"),get(out,"transport"))) return 0;
+		if (!*str(old,*key) || !same_peer(out,old)) return 0;
 		json_object_object_add(out,*key,json_object_get(get(old,*key)));
 	}
 	return 1;
@@ -400,6 +450,11 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	Json *out = get(profile,"outbound");
 	Json *response = json_object_new_object();
 	if (out) redact(out);
+	Json *relay = get(profile,"relay");
+	if (relay) {
+		redact(relay);
+		json_object_object_add(response,"relay",json_object_get(relay));
+	}
 	json_object_object_add(response,"version",json_object_new_string(SB_VERSION));
 	json_object_object_add(response,"running",json_object_new_boolean(running));
 	json_object_object_add(response,"failed",json_object_new_boolean(!running && !access(SB_RUNTIME "/failed",F_OK)));
@@ -410,6 +465,9 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	json_object_object_add(response,"outbound",out ? json_object_get(out) : NULL);
 	return response;
 }
+
+#include "probe.h"
+#include "probe_job.h"
 
 char *sb_request(const char *body, const char *lan_ip, int running,
                  int http_port, int https_port, int *notify)
@@ -429,21 +487,48 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		err = "Invalid JSON request";
 		goto done;
 	}
+	action = str(p,"action");
+	if (!strcmp(action,"result")) {
+		result = probe_result(p,&err);
+		goto done;
+	}
 	if (!private_dir(SB_RUNTIME) || (lock=open(SB_RUNTIME "/lock",
 	    O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600))<0 || flock(lock,LOCK_EX|LOCK_NB)) {
 		err = "Service busy or runtime directory unavailable";
 		goto done;
 	}
 	old = read_profile();
-	action = str(p,"action");
+	if (!strcmp(action,"share")) {
+		/* The normal GET always masks secrets. This authenticated POST exports
+		 * only the explicitly selected node, never a chain or runtime config. */
+		const char *target = str(p,"target");
+		if (!fields(p,"action target") || !text_ok(get(p,"target"),8) ||
+		    !word(target,"outbound relay") || !get(old,target)) {
+			err = "No saved node to share";
+		} else {
+			result = json_object_new_object();
+			json_object_object_add(result,"node",json_object_get(get(old,target)));
+		}
+		goto done;
+	}
+	int testing = !strcmp(action,"test");
 	int validate_only = !strcmp(action,"check");
-	if (validate_only || !strcmp(action,"save")) {
+	if (testing || validate_only || !strcmp(action,"save")) {
 		json_object_object_del(p,"action");
 		if (!valid_profile(p)) {
 			err = "Invalid node, mode, port or unsupported option";
 			goto done;
 		}
-		if (!reuse_credentials(get(p,"outbound"),get(old,"outbound"))) {
+		err = chain_error(p);
+		if (err) goto done;
+		Json *out = get(p,"outbound"), *relay = get(p,"relay");
+		if (relay && !same_peer(relay,get(old,"relay")) &&
+		    (!strcmp(str(out,"password"),MASK) || !strcmp(str(out,"uuid"),MASK))) {
+			err = "Re-enter outbound credentials after changing the relay";
+			goto done;
+		}
+		if (!reuse_credentials(out,get(old,"outbound")) ||
+		    (relay && !reuse_credentials(relay,get(old,"relay")))) {
 			err = "Re-enter credentials after changing the node or TLS settings";
 			goto done;
 		}
@@ -459,6 +544,10 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		json_object_object_add(p,"enabled",json_object_new_boolean(enabled));
 	} else {
 		err = "Unknown action";
+		goto done;
+	}
+	if (testing) {
+		result = start_probe(p,lan_ip,&err);
 		goto done;
 	}
 	port = json_object_get_int(get(p,"port"));

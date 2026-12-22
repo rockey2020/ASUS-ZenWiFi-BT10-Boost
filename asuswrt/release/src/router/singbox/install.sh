@@ -11,6 +11,7 @@ case $1 in
 esac
 CDPATH='' cd "$(dirname "$0")"
 sha256sum -c SHA256SUMS
+(cd qr && sha256sum -c SHA256SUMS)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' INT TERM HUP
@@ -25,3 +26,4 @@ fi
 install -d "$dest/usr/sbin" "$dest/usr/share/sing-box"
 install -m 0755 "$tmp/$archive/sing-box" "$dest/usr/sbin/sing-box"
 install -m 0644 LICENSE "$dest/usr/share/sing-box/LICENSE"
+install -m 0644 qr/LICENSES.txt "$dest/usr/share/sing-box/qr-LICENSES.txt"

@@ -1,0 +1,24 @@
+# BT10 local QR codec
+
+The router serves `sbqr.js` to the signed-in browser. Encoding, image decoding
+and video frame processing run locally. The codec accepts no URLs or remote
+resources. Node parsing and camera permission management belong to the caller.
+
+The bundle uses [@paulmillr/qr 0.3.0](https://www.npmjs.com/package/@paulmillr/qr/v/0.3.0)
+under the [MIT license](LICENSES.txt). Its published Git revision is
+[afff28ee80154207a3dda46ca552f1028a4f0fa6](https://github.com/paulmillr/qr/tree/afff28ee80154207a3dda46ca552f1028a4f0fa6).
+Only the encoder and decoder are bundled. A short patch in `rebuild.sh`
+recognizes UTF-8 ECI 26 from third-party QR apps and rejects other ECI values.
+The original reader does not support ECI segments.
+
+Firmware builds consume the prebuilt files after checking [SHA256SUMS](SHA256SUMS).
+For a manual rebuild, run `./rebuild.sh` on Linux x86_64 with curl, tar,
+GNU sed and sha256sum. It downloads the published QR and esbuild 0.28.2
+archives, verifies both SHA-256 digests and bundles [the local wrapper](sbqr-entry.mjs).
+The esbuild executable is used only during regeneration. The original
+downloads were also checked against both npm SHA-512 integrity values.
+
+Run `python3 ../tests/qr.py` with Playwright and Chromium. Add Segno,
+zxing-cpp and Pillow for cross-checks with independent QR implementations.
+An optional script path runs the same checks on an installed firmware copy.
+The video test uses a real browser MediaStream captured from a canvas.

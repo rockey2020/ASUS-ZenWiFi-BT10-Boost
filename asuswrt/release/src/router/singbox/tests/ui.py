@@ -56,12 +56,12 @@ def test(browser, root):
     (root / "jffs").mkdir()
     cli = root / "cli"
     sp.run(["cc", "-std=gnu99", f'-DSB_ROOT="{root}"', f'-DSB_BINARY="{EXE}"',
-            HERE / "config.c", HERE.parent / "config.c", "-o", cli, *json_flags(root)], check=True)
+            HERE / "config.c", HERE.parent / "config.c", "-o", cli, *json_flags(root), "-lssl", "-lcrypto"], check=True)
     profile = root / "jffs/bt10-singbox/profile.json"
     menu = (ROOT / "require/modules/menuTree.js").read_text()
     page = browser.new_page(viewport={"width": 1100, "height": 960})
     page.set_default_timeout(4500)
-    calls, errors, reads, status = [], [], [], {}
+    calls, errors, reads, status, probes = [], [], [], {}, []
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def serve(route):
@@ -74,18 +74,26 @@ def test(browser, root):
             if req.method == "POST":
                 assert req.headers["content-type"] == "application/json"
                 calls.append(req.post_data_json)
+                # Never issue an outbound network request from a browser UI test.
+                if calls[-1]["action"] in ("test", "result"):
+                    route.fulfill(json=probes.pop(0))
+                    return
             event, output = sp.check_output([cli, req.post_data or "get"], text=True).split("\n", 1)
             response = json.loads(output)
             if req.method == "GET":
                 reads.append(response)
                 response.update(status)
                 assert event == "0"
-                for key in ("password", "uuid"):
-                    assert (response["outbound"] or {}).get(key, MASK) == MASK
+                for hop in ("outbound", "relay"):
+                    for key in ("password", "uuid"):
+                        assert (response.get(hop) or {}).get(key, MASK) == MASK
             route.fulfill(json=response)
         elif path == "Advanced_SingBox.asp":
             html = re.sub(r"<%.*?%>", "", (ROOT / path).read_text())
             route.fulfill(body=html, content_type="text/html; charset=utf-8")
+        elif path == "js/sbqr/sbqr.js":
+            path = ROOT / path if ROOT != WWW else HERE.parent / "qr/sbqr.js"
+            route.fulfill(path=path, content_type="text/javascript")
         elif path == "state.js":
             route.fulfill(body=SHELL + menu, content_type="text/javascript")
         elif path.endswith(".js") and path != "js/singbox.js":
@@ -113,8 +121,8 @@ def test(browser, root):
     expect(sb("toggle")).to_be_disabled()
     print("PASS BT10-only VPN tab and initial state")
 
-    def load(source, valid=True):
-        click("import")
+    def load(source, valid=True, relay=False):
+        click("relay-import" if relay else "import")
         sb("source").fill(source)
         page.locator("#sb-import-form [type=submit]").click()
         if not valid:
@@ -132,14 +140,38 @@ def test(browser, root):
         assert calls[-1]["action"] == (action or button)
         return calls[-1]
 
+    def share(relay=False, check_qr=True):
+        count = len(calls)
+        click("relay-share" if relay else "share")
+        expect(sb("share-dialog")).to_be_visible()
+        expect(sb("link")).to_have_value("")
+        assert len(calls) == count
+        click("reveal")
+        expect(sb("link")).to_be_visible()
+        text = sb("link").input_value()
+        assert text and MASK not in text
+        if check_qr:
+            expect(sb("code")).to_be_visible()
+            assert sb("code").evaluate("""async c => {
+                const blob = await new Promise(resolve => c.toBlob(resolve));
+                return SBQR.file(new File([blob], "node.png", {type:"image/png"}));
+            }""") == text
+        click("dismiss")
+        expect(sb("link")).to_have_value("")
+        assert sb("code").evaluate("c => c.width") == 1
+        return text
+
     for bad in ('{"dns":{}}', '{"type":"http","server":"example.net","server_port":443,"dns":{}}',
                 "trojan://pass@a.example:443?allowInsecure=1", "ss://invalid",
                 f"vless://{UUID}@a.example:8443?type=grpc", "https://example.net/subscription"):
         load(bad, False)
     vm = dict(add="example.net", port=443, id=UUID, aid=0, tls="tls", net="ws", path="/ws", host="example.net")
     samples = {
-        "socks": json.dumps(dict(type="socks", server="example.net", server_port=1080)),
-        "http": json.dumps(dict(type="http", server="example.net", server_port=443, tls=dict(enabled=True))),
+        "socks": json.dumps(dict(type="socks", server="example.net", server_port=1080,
+                                 username="test:name", password="p@ss?# +")),
+        "http": json.dumps(dict(type="http", server="2001:db8::2", server_port=443,
+                                tls=dict(enabled=True, server_name="proxy.example.net", alpn=["h2","http/1.1"]),
+                                username="test", password="密碼+@")),
         "vmess": "vmess://" + encoded(json.dumps(vm)),
         "shadowsocks": "ss://" + encoded("aes-256-gcm:example") + "@example.net:443#东京%2001",
         "hysteria2": "hy2://example@example.net:443?sni=example.net",
@@ -152,13 +184,27 @@ def test(browser, root):
     reality = post("check")["outbound"]
     assert reality["flow"] == "xtls-rprx-vision"
     assert reality["tls"]["reality"] == dict(enabled=True, public_key=public_key, short_id="01234567")
+    load(share())
+    assert post("check")["outbound"] == reality
     for protocol, source in samples.items():
         load(source)
         expect(sb("type")).to_have_value(protocol)
-        assert post("check")["outbound"]["type"] == protocol
+        expected = post("check")["outbound"]
+        assert expected["type"] == protocol
+        count = len(calls)
+        text = share()
+        assert len(calls) == count
+        load(text)
+        assert post("check")["outbound"] == expected
         expect(sb("message")).to_contain_text("配置检查通过")
         assert not profile.exists()
-    print("PASS seven protocol imports, native sing-box check, rejected unsafe/unsupported inputs")
+    print("PASS seven protocol round-trips by link and QR, native sing-box check and rejected unsafe inputs")
+    click("import")
+    click("camera")
+    expect(sb("import-error")).to_contain_text("HTTPS")
+    sb("image").set_input_files({"name":"invalid.png","mimeType":"image/png","buffer":b"bad"})
+    expect(sb("import-error")).to_be_visible()
+    click("cancel")
     sb("enable").check()
     sb("port").fill("17300")
     count = len(calls)
@@ -201,6 +247,53 @@ def test(browser, root):
     sb("tag").fill("东京 01")
     assert post("save")["outbound"]["password"] == MASK
     assert json.loads(profile.read_bytes())["outbound"]["password"] == "example"
+    text = share()
+    assert text.startswith("ss://") and calls[-1] == {"action":"share", "target":"outbound"}
+    click("add-relay")
+    load(samples["socks"].replace("example.net", "relay.example.net"), relay=True)
+    expect(sb("reenter")).to_contain_text("更换中转")
+    count = len(calls)
+    click("check")
+    assert count == len(calls)
+    load(text)
+    assert post("save")["relay"]["password"] == "p@ss?# +"
+    expect(sb("relay-secret")).to_have_value("")
+    relay_link = share(True)
+    assert relay_link.startswith("socks5://") and calls[-1] == {"action":"share", "target":"relay"}
+    assert post("check")["relay"]["password"] == MASK
+    # Test an uploaded code through the same form submit path as a pasted link.
+    click("share")
+    click("reveal")
+    expect(sb("code")).to_be_visible()
+    with page.expect_download() as download:
+        click("download")
+    qr = download.value
+    assert qr.suggested_filename.endswith(".png")
+    click("dismiss")
+    click("import")
+    sb("image").set_input_files({"name":"node.png","mimeType":"image/png","buffer":qr.path().read_bytes()})
+    expect(sb("scan-status")).to_contain_text("已识别节点")
+    expect(sb("source")).to_have_value(text)
+    page.locator("#sb-import-form [type=submit]").click()
+    expect(sb("secret")).to_have_value("example")
+    expect(sb("source")).to_have_value("")
+    previous = profile.read_bytes()
+    count = len(calls)
+    probes.extend([dict(ok=True,pending=True,id=51), dict(ok=True,pending=True,id=51),
+                   dict(ok=True,latency_ms=84)])
+    click("test")
+    expect(sb("test-result")).to_contain_text("84 ms")
+    assert calls[count]["action"] == "test" and "relay" in calls[count]
+    assert calls[count + 1:] == [dict(action="result",id=51)] * 2
+    probes.extend([dict(ok=True,pending=True,id=52),dict(ok=False,error="Connection test failed")])
+    click("test")
+    expect(sb("test-result")).to_contain_text("连接失败")
+    assert profile.read_bytes() == previous
+    click("remove-relay")
+    assert "relay" not in post("check")
+    click("reset")
+    expect(sb("relay-fields")).to_be_visible()
+    print("PASS masked sharing with confirmation, QR download/upload, relay add/remove and async test feedback")
     # Emulate state.js browser_compatibility() without its desktop banner.
     page.evaluate("""() => {
         const td = document.querySelector('#tabMenu').parentElement;
@@ -235,6 +328,61 @@ def test(browser, root):
     status.clear()
     post("toggle", "stop")
     expect(sb("state")).to_have_text("已停用")
+    # HTTPS uses the real camera-handling and frame decoder with a generated
+    # video track. No physical camera, permissions, network or QR service.
+    page.goto(SOURCE.replace("http://", "https://"))
+    expect(sb("state")).to_have_text("已停用")
+    page.evaluate("""text => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 360;
+        let jobs = 0;
+        window.testTracks = [];
+        Object.defineProperty(navigator, "mediaDevices", {value:{
+            getUserMedia: async () => {
+                const stream = canvas.captureStream(5);
+                testTracks.push(stream.getVideoTracks()[0]);
+                if (++jobs === 1) {
+                    SBQR.draw(canvas, text);
+                    // Trigger a frame even if the consumer starts a little later.
+                    setTimeout(() => SBQR.draw(canvas, text), 120);
+                } else {
+                    canvas.width = 360;
+                    canvas.getContext('2d').fillRect(0,0,360,360);
+                    if (jobs === 3) await new Promise(resolve => window.allowCamera = resolve);
+                }
+                return stream;
+            }
+        }});
+    }""", relay_link)
+    click("relay-import")
+    click("camera")
+    expect(sb("scan-status")).to_contain_text("已识别节点")
+    expect(sb("source")).to_have_value(relay_link)
+    assert page.evaluate('testTracks[0].readyState') == "ended"
+    click("cancel")
+    click("import")
+    click("camera")
+    expect(sb("video")).to_be_visible()
+    click("cancel")
+    page.wait_for_function("testTracks[1].readyState === 'ended'")
+    click("import")
+    click("camera")
+    page.wait_for_function("testTracks.length === 3")
+    click("cancel")
+    page.evaluate("window.allowCamera()")
+    page.wait_for_function("testTracks[2].readyState === 'ended'")
+    expect(sb("video")).not_to_be_visible()
+    page.set_viewport_size({"width":320,"height":480})
+    click("share")
+    click("reveal")
+    expect(sb("link")).to_be_visible()
+    assert sb("link").bounding_box()["height"] >= 80
+    assert sb("share-dialog").evaluate("d => d.scrollWidth <= d.clientWidth && d.clientHeight <= 480")
+    sb("copy").scroll_into_view_if_needed()
+    expect(sb("copy")).to_be_in_viewport()
+    click("dismiss")
+    page.set_viewport_size({"width":1100,"height":960})
+    print("PASS QR camera import, cancellation, late media permission and 320px sharing dialog")
     page.clock.install()
     page.evaluate("""() => {
         Object.defineProperty(document, 'hidden', {value:true, configurable:true});

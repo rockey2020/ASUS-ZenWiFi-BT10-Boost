@@ -16,6 +16,7 @@
 <script src="/general.js"></script>
 <script src="/help.js"></script>
 <script src="/js/httpApi.js"></script>
+<script defer src="/js/sbqr/sbqr.js"></script>
 <script defer src="/js/singbox.js"></script>
 </head>
 <body class="bg" onunload="unload_body()">
@@ -84,12 +85,18 @@
 </div>
 </section>
 <section>
-<div class="sb-line sb-between">
-<h2>代理节点</h2>
+<div class="sb-line sb-between sb-toolbar">
+<h2>出口节点</h2>
+<div class="sb-line">
+<button id="sb-share" type="button">
+<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="18" cy="19" r="3"/><path d="m9 11 6-4m-6 6 6 4"/></svg>分享
+</button>
 <button id="sb-import" type="button">
 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>导入节点
 </button>
 </div>
+</div>
+<div id="sb-fields">
 <div class="sb-grid">
 <label>出站协议
 <select id="sb-type">
@@ -140,6 +147,37 @@
 <label id="sb-sid-row" hidden>Short ID<input id="sb-sid" spellcheck="false"></label>
 </div>
 <p id="sb-reenter" hidden>连接信息已更改，请重新输入凭据。</p>
+</div>
+</section>
+<section>
+<div class="sb-line sb-between sb-toolbar">
+<h2>中转节点<span>可选</span></h2>
+<button type="button" id="sb-add-relay">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>添加中转
+</button>
+<div class="sb-line" id="sb-relay-tools" hidden>
+<button type="button" id="sb-relay-share">分享</button>
+<button type="button" id="sb-relay-import">导入</button>
+<button type="button" id="sb-remove-relay">移除</button>
+</div>
+</div>
+<p id="sb-relay-note">添加后，路由器会先连接中转节点，再通过它连接出口节点。</p>
+<fieldset id="sb-relay-fields" hidden disabled></fieldset>
+</section>
+<section id="sb-connect">
+<div class="sb-line sb-between">
+<h2>连接路径</h2>
+<button type="button" id="sb-test">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg><span id="sb-test-label">测试连接</span>
+</button>
+</div>
+<div id="sb-chain">
+<span>BT10</span>
+<span id="sb-via" hidden></span>
+<span id="sb-exit"></span>
+</div>
+<p id="sb-test-result" role="status" hidden></p>
+<p>通过当前填写的节点访问 www.gstatic.com/generate_204，测量 HTTPS 请求耗时。测试不会保存配置或切换代理。</p>
 </section>
 <div class="sb-actions">
 <label><input id="sb-enable" type="checkbox">保存后启用代理</label>
@@ -154,14 +192,43 @@
 <dialog id="sb-dialog" aria-labelledby="sb-import-title">
 <form id="sb-import-form" autocomplete="off">
 <h2 id="sb-import-title">导入单个节点</h2>
-<p>粘贴单个 sing-box 出站 JSON 或节点链接。支持 Shadowsocks、Trojan、VLESS、VMess 和 Hysteria 2。</p>
-<textarea id="sb-source" rows="6" maxlength="8192" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
+<p>粘贴节点链接或单个 sing-box 出站 JSON，也可以在本机识别二维码。支持表单中的七种协议。</p>
+<div class="sb-scan-tools">
+<input id="sb-image" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+<button type="button" id="sb-upload">
+<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg>识别图片
+</button>
+<button type="button" id="sb-camera">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6m0-3h18"/></svg><span id="sb-camera-label">相机扫码</span>
+</button>
+</div>
+<p>图片支持 PNG、JPG、WebP，最大 8 MiB。相机扫码需要 HTTPS。</p>
+<video id="sb-video" muted playsinline hidden></video>
+<p id="sb-scan-status" role="status" hidden></p>
+<textarea id="sb-source" rows="5" maxlength="24576" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
 <p id="sb-import-error" role="alert" hidden></p>
 <div class="sb-line">
 <button id="sb-cancel" type="button">取消</button>
 <button type="submit" class="sb-primary">填入表单</button>
 </div>
 </form>
+</dialog>
+<dialog id="sb-share-dialog" aria-labelledby="sb-share-title">
+<h2 id="sb-share-title">分享节点</h2>
+<p id="sb-share-name"></p>
+<p class="sb-warning">链接和二维码可能包含密码或 UUID，拿到它们的人可以使用该节点。仅向可信的人分享。</p>
+<div id="sb-share-content" hidden>
+<canvas id="sb-code" aria-label="节点二维码"></canvas>
+<textarea id="sb-link" readonly rows="3" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="节点分享链接"></textarea>
+<p>60 秒后自动关闭。已复制的链接仍会保留在剪贴板中。</p>
+</div>
+<p id="sb-share-status" role="status" hidden></p>
+<div class="sb-line">
+<button id="sb-dismiss" autofocus>关闭</button>
+<button id="sb-reveal" class="sb-primary">显示链接和二维码</button>
+<button id="sb-download" hidden>保存二维码</button>
+<button id="sb-copy" class="sb-primary" hidden>复制链接</button>
+</div>
 </dialog>
 </main>
 </td>

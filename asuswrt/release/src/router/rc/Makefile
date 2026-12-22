@@ -2614,7 +2614,7 @@ endif
 
 ifeq ($(BUILD_NAME),BT10)
 bt10_singbox.o: ../singbox/config.h
-bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h
+bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/probe.h ../singbox/probe_job.h
 	@echo " [rc] CC $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 endif
