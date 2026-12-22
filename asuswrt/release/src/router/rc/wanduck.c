@@ -1113,6 +1113,10 @@ int do_backup_ping_detect(int wan_unit)
 	int ret = 0;
 
 	strlcpy(target, nvram_safe_get("wandog_target"), sizeof(target));
+	/* A numeric ICMP target also works when DNS is unavailable. Ignore
+	 * stale ping settings in DNS-only mode. No DNS query goes to this IP. */
+	if (bt10_adguard_enabled() && (!wandog_enable || !*target))
+		strlcpy(target, "1.1.1.1", sizeof(target));
 	snprintf(wan_prefix, sizeof(wan_prefix), "wan%d_", wan_unit);
 
 	if (op_resolve(target, &res) < 0)
@@ -1125,11 +1129,52 @@ int do_backup_ping_detect(int wan_unit)
 		if (paddr)
 			break;
 	}
+	freeaddrinfo(res);
 
 	if (paddr) {
 		// add route
 		strlcpy(wan_ifname, get_wan_ifname(wan_unit), sizeof(wan_ifname));
 		strlcpy(wan_gateway, nvram_pf_safe_get(wan_prefix, "gateway"), sizeof(wan_gateway));
+		if (bt10_adguard_enabled()) {
+			struct in_addr gw;
+			unsigned int ifindex = if_nametoindex(wan_ifname);
+			char source[INET_ADDRSTRLEN];
+			/* A temporary route in main would divert unrelated traffic. */
+			char table[] = "10530";
+			char *gateway = NULL;
+
+			if (!ifindex || !_getifaddr(wan_ifname, AF_INET, 0, source, sizeof(source)) ||
+			    !strcmp(wan_ifname, get_wan_ifname(wan_primary_ifunit())) ||
+			    !strcmp(addr, "0.0.0.0") || !strncmp(addr, "127.", 4))
+				return 0;
+			if (*wan_gateway) {
+				if (inet_pton(AF_INET, wan_gateway, &gw) != 1)
+					return 0;
+				if (gw.s_addr != INADDR_ANY)
+					gateway = wan_gateway;
+			}
+			if (eval("ip", "route", "add", addr, "table", table, "dev", wan_ifname,
+				 gateway ? "via" : NULL, gateway, "onlink"))
+				return 0;
+			if (!eval("ip", "rule", "add", "pref", "5", "to", addr,
+				  "oif", wan_ifname, "lookup", table)) {
+				/* The reverse-path lookup for the reply has no bound
+				 * oif. Keep strict rp_filter enabled on the candidate. */
+				if (!eval("ip", "rule", "add", "pref", "5", "from", source,
+					  "to", addr, "lookup", table)) {
+					ret = eval("ping", "-c1", "-w2", "-s32", "-I", wan_ifname, addr) == 0;
+					eval("ip", "rule", "del", "pref", "5", "from", source,
+					     "to", addr, "lookup", table);
+				}
+				eval("ip", "rule", "del", "pref", "5", "to", addr,
+				     "oif", wan_ifname, "lookup", table);
+			}
+			eval("ip", "route", "del", addr, "table", table, "dev", wan_ifname);
+			/* BusyBox can continue unbound if the device disappears. */
+			if (if_nametoindex(wan_ifname) != ifindex)
+				return 0;
+			return ret;
+		}
 		route = route_exist(wan_ifname, 0, addr, wan_gateway, "255.255.255.255");
 		if (route == 0)
 			route_add(wan_ifname, 0, addr, wan_gateway, "255.255.255.255");
@@ -1157,6 +1202,11 @@ int do_backup_ping_detect(int wan_unit)
 int detect_backup_internet(int wan_unit)
 {
 	int dns_ret, ping_ret;
+
+	/* Local DNS may be cached or use the active line. Only a probe
+	 * bound to the candidate can confirm connectivity for failback. */
+	if (bt10_adguard_enabled() && dnsprobe_enable)
+		return do_backup_ping_detect(wan_unit) > 0 ? CONNED : DISCONN;
 
 	dns_ret = (dnsprobe_enable) ? do_dns_detect(wan_unit) : -1;
 	ping_ret = (wandog_enable) ? do_backup_ping_detect(wan_unit) : -1;

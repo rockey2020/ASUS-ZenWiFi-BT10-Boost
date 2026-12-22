@@ -1225,64 +1225,138 @@ void write_yandexdns_filter6(FILE *fp, char *lan_if, char *lan_ip)
 
 #ifdef BT10
 /* Install last with -I, ahead of VPN, captive portal and DNAT rules.
- * PREROUTING only sees clients, never AdGuard Home's own upstream queries. */
+ * Use the LAN IP on point-to-point and IPsec paths: their incoming interface
+ * may have no local IPv4 address, or (for IPsec) may be a WAN interface. */
+static char bt10_dns_proto[][4] = { "udp", "tcp" };
+
+#ifdef RTCONFIG_IPSEC_SERVER
+static int bt10_ipsec_dns_enabled(void)
+{
+#ifdef RTCONFIG_INSTANT_GUARD
+	if (nvram_get_int("ipsec_ig_enable"))
+		return 1;
+#endif
+	return nvram_get_int("ipsec_server_enable");
+}
+#endif
+
+static int bt10_vpn_dns_match(const char **matches)
+{
+	int n = 0;
+#ifdef RTCONFIG_ACCEL_PPTPD
+	if (nvram_get_int("pptpd_enable"))
+		matches[n++] = "-i pptp+";
+#endif
+#ifdef RTCONFIG_IPSEC_SERVER
+	if (bt10_ipsec_dns_enabled())
+		matches[n++] = "-m policy --dir in --pol ipsec";
+#endif
+	return n;
+}
+
 static void bt10_dns_nat(FILE *fp)
 {
-	char names[MTLAN_MAXINUM + 1][IFNAMSIZ];
-	int i, n;
+	char names[BT10_DNS_IF_MAX][IFNAMSIZ];
+	const char *vpn[2], *lan;
+	struct in_addr addr;
+	int i, j, n, count;
 
 	if (!bt10_adguard_enabled())
 		return;
 	n = bt10_dns_interfaces(names);
-	for (i = 0; i < n; ++i) {
-		fprintf(fp, "-I PREROUTING -i %s -p udp --dport 53 -j REDIRECT --to-ports 53\n", names[i]);
-		fprintf(fp, "-I PREROUTING -i %s -p tcp --dport 53 -j REDIRECT --to-ports 53\n", names[i]);
+	count = bt10_vpn_dns_match(vpn);
+	lan = nvram_safe_get("lan_ipaddr");
+	if (inet_pton(AF_INET, lan, &addr) != 1 || !addr.s_addr)
+		lan = NULL;
+	for (i = 0; i < 2; i++) {
+		const char *proto = bt10_dns_proto[i];
+		for (j = 0; j < n; j++) {
+			/* A new VPN peer can query before the listener refresh. */
+			if (lan && strncmp(names[j], "br", 2))
+				fprintf(fp, "-I PREROUTING -i %s -p %s --dport 53 -j DNAT --to-destination %s\n", names[j], proto, lan);
+			else
+				fprintf(fp, "-I PREROUTING -i %s -p %s --dport 53 -j REDIRECT --to-ports 53\n", names[j], proto);
+		}
+		if (lan)
+			for (j = 0; j < count; j++)
+				fprintf(fp, "-I PREROUTING %s -p %s --dport 53 -j DNAT --to-destination %s\n", vpn[j], proto, lan);
+		fprintf(fp, "-I OUTPUT -p %s --dport 53 -m owner ! --gid-owner %d -j REDIRECT --to-ports 53\n", proto, BT10_AGH_GID);
 	}
 }
 
 #ifdef RTCONFIG_IPV6
 static void bt10_dns_nat6(void)
 {
-	char names[MTLAN_MAXINUM + 1][IFNAMSIZ];
-	int i, n;
-
-	if (!bt10_adguard_enabled())
-		return;
-	n = bt10_dns_interfaces(names);
-	for (i = 0; i < n; ++i) {
-		if (eval("ip6tables", "-t", "nat", "-I", "PREROUTING", "-i", names[i], "-p", "udp",
-		         "--dport", "53", "-j", "REDIRECT", "--to-ports", "53") ||
-		    eval("ip6tables", "-t", "nat", "-I", "PREROUTING", "-i", names[i], "-p", "tcp",
-		         "--dport", "53", "-j", "REDIRECT", "--to-ports", "53"))
-			syslog(LOG_ERR, "BT10: failed to redirect IPv6 DNS on %s", names[i]);
-	}
-}
-#endif
-
-static void bt10_dns_filter(FILE *fp)
-{
-	char names[MTLAN_MAXINUM + 1][IFNAMSIZ];
-	const char *proto[] = { "udp", "tcp" };
+	char names[BT10_DNS_IF_MAX][IFNAMSIZ], gid[12];
 	int i, j, n;
 
 	if (!bt10_adguard_enabled())
 		return;
 	n = bt10_dns_interfaces(names);
-	for (i = 0; i < 2; i++) {
-		fprintf(fp, "-I INPUT -p %s --dport 53 -j DROP\n", proto[i]);
-		fprintf(fp, "-I INPUT -i lo -p %s --dport 53 -j ACCEPT\n", proto[i]);
-		for (j = 0; j < n; j++) {
-			/* Keep DNS local even when NAT is unavailable. Deny standard DoT/DoQ. */
-			fprintf(fp, "-I FORWARD -i %s -p %s --dport 53 -j DROP\n", names[j], proto[i]);
-			fprintf(fp, "-I FORWARD -i %s -p %s --dport 853 -j DROP\n", names[j], proto[i]);
-			fprintf(fp, "-I INPUT -i %s -p %s --dport 53 -j ACCEPT\n", names[j], proto[i]);
+	snprintf(gid, sizeof(gid), "%d", BT10_AGH_GID);
+	for (i = 0; i < 2; ++i) {
+		char *proto = bt10_dns_proto[i];
+		for (j = 0; j < n; ++j)
+			if (eval("ip6tables", "-t", "nat", "-I", "PREROUTING", "-i", names[j],
+			         "-p", proto, "--dport", "53", "-j", "REDIRECT", "--to-ports", "53"))
+				syslog(LOG_ERR, "BT10: failed to redirect IPv6 %s DNS on %s", proto, names[j]);
+#ifdef RTCONFIG_IPSEC_SERVER
+		if (bt10_ipsec_dns_enabled()) {
+			struct in6_addr addr;
+			char *lan = nvram_safe_get("ipv6_rtr_addr");
+			if (inet_pton(AF_INET6, lan, &addr) == 1 && !IN6_IS_ADDR_UNSPECIFIED(&addr) &&
+			    eval("ip6tables", "-t", "nat", "-I", "PREROUTING", "-m", "policy",
+			         "--dir", "in", "--pol", "ipsec", "-p", proto, "--dport", "53",
+			         "-j", "DNAT", "--to-destination", lan))
+				syslog(LOG_ERR, "BT10: failed to redirect IPv6 %s DNS for IPsec", proto);
 		}
+#endif
+		if (eval("ip6tables", "-t", "nat", "-I", "OUTPUT", "-p", proto, "--dport", "53",
+		         "-m", "owner", "!", "--gid-owner", gid, "-j", "REDIRECT", "--to-ports", "53"))
+			syslog(LOG_ERR, "BT10: failed to redirect local IPv6 %s DNS", proto);
+	}
+}
+#endif
+
+static void bt10_dns_client(FILE *fp, const char *match, const char *proto)
+{
+	/* Even if a NAT rule cannot be installed, do not forward DNS externally. */
+	fprintf(fp, "-I FORWARD %s -p %s --dport 53 -j DROP\n", match, proto);
+	fprintf(fp, "-I FORWARD %s -p %s --dport 853 -j DROP\n", match, proto);
+	fprintf(fp, "-I INPUT %s -p %s --dport 53 -j ACCEPT\n", match, proto);
+}
+
+static void bt10_dns_filter(FILE *fp, int ipv6)
+{
+	char names[BT10_DNS_IF_MAX][IFNAMSIZ], match[IFNAMSIZ + 4];
+	const char *vpn[2];
+	int i, j, n, count;
+
+	if (!bt10_adguard_enabled())
+		return;
+	n = bt10_dns_interfaces(names);
+	count = bt10_vpn_dns_match(vpn);
+	for (i = 0; i < 2; i++) {
+		const char *proto = bt10_dns_proto[i];
+		/* After OUTPUT REDIRECT the hook may retain the original egress
+		 * device. Inspect the translated destination, not the device. */
+		fprintf(fp, "-I OUTPUT ! -d %s -p %s --dport 53 -m owner ! --gid-owner %d -j DROP\n",
+			ipv6 ? "::1" : "127.0.0.1", proto, BT10_AGH_GID);
+		fprintf(fp, "-I OUTPUT ! -o lo -p %s --dport 853 -m owner ! --gid-owner %d -j DROP\n", proto, BT10_AGH_GID);
+		fprintf(fp, "-I INPUT -p %s --dport 53 -j DROP\n", proto);
+		fprintf(fp, "-I INPUT -i lo -p %s --dport 53 -j ACCEPT\n", proto);
+		for (j = 0; j < n; j++) {
+			snprintf(match, sizeof(match), "-i %s", names[j]);
+			bt10_dns_client(fp, match, proto);
+		}
+		for (j = 0; j < count; j++)
+			bt10_dns_client(fp, vpn[j], proto);
 	}
 }
 #else
 #define bt10_dns_nat(fp)    ((void)0)
 #define bt10_dns_nat6()     ((void)0)
-#define bt10_dns_filter(fp) ((void)0)
+#define bt10_dns_filter(fp, ipv6) ((void)0)
 #endif
 
 #ifdef RTCONFIG_REDIRECT_DNAME
@@ -3116,6 +3190,8 @@ start_default_filter(int lanunit)
 		fprintf(fp, "-A %s -j %s\n", SDN_FILTER_FORWARD_CHAIN, SDN_INTERNAL_ACCESS_CHAIN);
 #endif
 
+	/* Keep local DNS enforcement during LAN bring-up and firewall rebuilds. */
+	bt10_dns_filter(fp, 0);
 	fprintf(fp, "COMMIT\n\n");
 	fclose(fp);
 
@@ -3181,6 +3257,8 @@ start_default_filter(int lanunit)
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 
+	if (ipv6_enabled())
+		bt10_dns_filter(fp, 1);
 	fprintf(fp, "COMMIT\n\n");
 	fclose(fp);
 
@@ -6102,7 +6180,7 @@ TRACE_PT("write wl filter\n");
 
 	// extra filter
 	write_extra_filter(fp);
-	bt10_dns_filter(fp);
+	bt10_dns_filter(fp, 0);
 
 	fprintf(fp, "COMMIT\n\n");
 	if (fp) fclose(fp);
@@ -6118,7 +6196,7 @@ TRACE_PT("write wl filter\n");
 	{
 		// extra filter
 		write_extra_filter6(fp_ipv6);
-		bt10_dns_filter(fp_ipv6);
+		bt10_dns_filter(fp_ipv6, 1);
 
 		fprintf(fp_ipv6, "COMMIT\n\n");
 		if (fp_ipv6) fclose(fp_ipv6);
@@ -7963,7 +8041,7 @@ TRACE_PT("write wl filter\n");
 
 	// extra filter
 	write_extra_filter(fp);
-	bt10_dns_filter(fp);
+	bt10_dns_filter(fp, 0);
 
 	fprintf(fp, "COMMIT\n\n");
 	if (fp) fclose(fp);
@@ -7979,7 +8057,7 @@ TRACE_PT("write wl filter\n");
 	{
 		// extra filter
 		write_extra_filter6(fp_ipv6);
-		bt10_dns_filter(fp_ipv6);
+		bt10_dns_filter(fp_ipv6, 1);
 
 		fprintf(fp_ipv6, "COMMIT\n\n");
 		if (fp_ipv6) fclose(fp_ipv6);

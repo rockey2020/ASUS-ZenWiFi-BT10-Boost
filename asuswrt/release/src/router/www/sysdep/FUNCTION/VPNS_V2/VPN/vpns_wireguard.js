@@ -103,7 +103,7 @@ function Get_Component_Setup_Client_WGS(_wgsc_unit){
 						nvramSet_obj.wgs_lanaccess = wgs_settings.wgs_lanaccess;
 						nvramSet_obj.wgs_addr = wgs_settings.wgs_addr;
 						nvramSet_obj.wgs_port = wgs_settings.wgs_port;
-						nvramSet_obj.wgs_dns = wgs_settings.wgs_dns;
+						nvramSet_obj.wgs_dns = bt10AdGuardHome ? "1" : wgs_settings.wgs_dns;
 						nvramSet_obj.wgs_nat6 = wgs_settings.wgs_nat6;
 						nvramSet_obj.wgs_psk = wgs_settings.wgs_psk;
 						nvramSet_obj.wgs_alive = wgs_settings.wgs_alive;
@@ -825,7 +825,7 @@ function set_apply_btn_status_WGS(_obj){
 				nvramSet_obj.wgs_lanaccess = ($(_obj).find("#wgs_lanaccess").hasClass("on") ? "1" : "0");
 				nvramSet_obj.wgs_addr = $(_obj).find("#wgs_addr").val();
 				nvramSet_obj.wgs_port = $(_obj).find("#wgs_port").val();
-				nvramSet_obj.wgs_dns = ($(_obj).find("#wgs_dns").hasClass("on") ? "1" : "0");
+				nvramSet_obj.wgs_dns = (bt10AdGuardHome || $(_obj).find("#wgs_dns").hasClass("on") ? "1" : "0");
 				nvramSet_obj.wgs_nat6 = ($(_obj).find("#wgs_nat6").hasClass("on") ? "1" : "0");
 				nvramSet_obj.wgs_psk = ($(_obj).find("#wgs_psk").hasClass("on") ? "1" : "0");
 				nvramSet_obj.wgs_alive = $(_obj).find("#wgs_alive").val();
@@ -937,7 +937,7 @@ function Get_Component_Setting_Profile_WGS(_type){
 
 	var $detail_adv = $("<div>").attr("detail_mode","2").appendTo($content_container);
 	var wgs_dns_parm = {"title":"<#ParentalCtrl_allow#> DNS", "type":"switch", "id":"wgs_dns"};
-	Get_Component_Switch(wgs_dns_parm).appendTo($detail_adv);
+	if(!bt10AdGuardHome) Get_Component_Switch(wgs_dns_parm).appendTo($detail_adv);
 
 	var wgs_nat6_parm = {"title":"<#Enable_NAT#> - IPv6", "type":"switch", "id":"wgs_nat6"};
 	Get_Component_Switch(wgs_nat6_parm).appendTo($detail_adv);

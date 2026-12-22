@@ -1694,7 +1694,7 @@ function updateVpnServerClientAccess(_obj) {
 		$(_obj).find("#vpn_server_client_access .radio_container").removeClass("selected").filter("[value='0']").addClass("selected");
 		$(_obj).find("#vpn_server_client_access .radio_container").filter("[value='2']").hide();
 	}
-	else if(vpn_server_plan == "1" && vpn_server_rgw == "1" && vpn_server_x_dns == "1" && vpn_server_pdns == "1") {
+	else if(vpn_server_plan == "1" && vpn_server_rgw == "1" && (bt10AdGuardHome || (vpn_server_x_dns == "1" && vpn_server_pdns == "1"))) {
 		$(_obj).find("#vpn_server_client_access .radio_container").removeClass("selected").filter("[value='1']").addClass("selected");
 		$(_obj).find("#vpn_server_client_access .radio_container").filter("[value='2']").hide();
 	}
@@ -1746,7 +1746,7 @@ function set_apply_btn_status_OpenVPN(_obj){
 				var vpn_serverx_dns_temp = "";
 				for (var i = 1; i < 3; i += 1) {
 					if (i == settings.vpn_server_unit) {
-						if ($(_obj).find("#vpn_server_x_dns").hasClass("on"))
+						if (bt10AdGuardHome || $(_obj).find("#vpn_server_x_dns").hasClass("on"))
 							vpn_serverx_dns_temp += ""+i+",";
 					} else {
 						if (settings.vpn_serverx_dns.indexOf(''+(i)) >= 0)
@@ -1784,7 +1784,7 @@ function set_apply_btn_status_OpenVPN(_obj){
 				nvramSet_obj.vpn_server_ccd = ($(_obj).find("#vpn_server_ccd").hasClass("on") ? "1" : "0");
 				nvramSet_obj.vpn_server_c2c = ($(_obj).find("#vpn_server_c2c").hasClass("on") ? "1" : "0");
 				nvramSet_obj.vpn_server_ccd_excl = ($(_obj).find("#vpn_server_ccd_excl").hasClass("on") ? "1" : "0");
-				nvramSet_obj.vpn_server_pdns = ($(_obj).find("#vpn_server_pdns").hasClass("on") ? "1" : "0");
+				nvramSet_obj.vpn_server_pdns = (bt10AdGuardHome || $(_obj).find("#vpn_server_pdns").hasClass("on") ? "1" : "0");
 				nvramSet_obj.vpn_server_rgw = ($(_obj).find("#vpn_server_rgw").hasClass("on") ? "1" : "0");
 				nvramSet_obj.vpn_server_custom = $(_obj).find("#vpn_server_custom").val();
 				nvramSet_obj.vpn_server_igncrt = ($(_obj).find("#vpn_server_igncrt").hasClass("on") ? "1" : "0");
@@ -1971,16 +1971,18 @@ function Get_Component_Setting_Profile_OpenVPN(_type){
 	var vpn_server_proto_parm = {"title": "<#IPConnection_VServerProto_itemname#>", "id": "vpn_server_proto", "options": vpn_server_proto_options, "openHint":"32_5"};
 	Get_Component_Custom_Select(vpn_server_proto_parm).appendTo($detail_adv_standard);
 
-	var vpn_server_x_dns_parm = {"title":"<#vpn_openvpn_ResponseDNS#>", "type":"switch", "id":"vpn_server_x_dns", "openHint":"32_15"};
-	Get_Component_Switch(vpn_server_x_dns_parm).appendTo($detail_adv_standard)
-		.find("#" + vpn_server_x_dns_parm.id + "").click(function(e){
-			e = e || event;
-			e.stopPropagation();
-			update_visibility($content_container);
-		});
+	if(!bt10AdGuardHome){
+		var vpn_server_x_dns_parm = {"title":"<#vpn_openvpn_ResponseDNS#>", "type":"switch", "id":"vpn_server_x_dns", "openHint":"32_15"};
+		Get_Component_Switch(vpn_server_x_dns_parm).appendTo($detail_adv_standard)
+			.find("#" + vpn_server_x_dns_parm.id + "").click(function(e){
+				e = e || event;
+				e.stopPropagation();
+				update_visibility($content_container);
+			});
 
-	var vpn_server_pdns_parm = {"title":"<#vpn_openvpn_AdvDNS#>", "type":"switch", "id":"vpn_server_pdns", "openHint":"32_16", "container_id":"server_pdns"};
-	Get_Component_Switch(vpn_server_pdns_parm).appendTo($detail_adv_standard);
+		var vpn_server_pdns_parm = {"title":"<#vpn_openvpn_AdvDNS#>", "type":"switch", "id":"vpn_server_pdns", "openHint":"32_16", "container_id":"server_pdns"};
+		Get_Component_Switch(vpn_server_pdns_parm).appendTo($detail_adv_standard);
+	}
 
 	var vpn_server_cipher_options = [{"text":"Default (BF-CBC)","value":"default"},{"text":"None","value":"none"}];
 	for(var i = 0; i < ciphersarray.length; i += 1){

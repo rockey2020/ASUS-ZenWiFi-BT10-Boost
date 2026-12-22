@@ -21,13 +21,14 @@ def run(*args, **kwargs):
     return sp.run(args, check=True, text=True, **kwargs)
 
 
-def compile_fixture(work):
+def compile_fixture(work, arm_cc=None):
     # Use the production listener and firewall functions with a minimal rc API.
     service = (RC / "bt10_adguard.c").read_text()
     fw = (RC / "firewall.c").read_text()
     code = """
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <net/if.h>
 #include <unistd.h>
@@ -35,13 +36,30 @@ def compile_fixture(work):
 #include <sys/wait.h>
 #define RTCONFIG_IPV6
 #define BT10
+#define RTCONFIG_WIREGUARD
+#define RTCONFIG_OPENVPN
+#define RTCONFIG_ACCEL_PPTPD
+#define RTCONFIG_IPSEC_SERVER
+#define RTCONFIG_INSTANT_GUARD
 #define MTLAN_MAXINUM 4
 typedef struct { int enable; struct { char ifname[IFNAMSIZ]; } nw_t; } MTLAN_T;
 static MTLAN_T nets[] = {{1, {"br0"}}, {1, {"br52"}}, {0, {"br101"}}, {1, {"br+"}}};
 #define INIT_MTLAN(s) nets
 #define FREE_MTLAN(p) ((void)0)
 #define get_mtlan(p, n) (*(n) = 4)
-#define nvram_safe_get(k) "br0"
+static int nvram_get_int(const char *key) {
+    const char *role = getenv("IPSEC_ROLE");
+    if (!strcmp(key, "ipsec_server_enable")) return !role || !strcmp(role, "server");
+    if (!strcmp(key, "ipsec_ig_enable")) return role && !strcmp(role, "ig");
+    if (!strcmp(key, "ipsec_client_enable")) return role && !strcmp(role, "client");
+    return 1;
+}
+static const char *nvram_safe_get(const char *k) {
+    if (!strcmp(k, "lan_ifname")) return "br0";
+    if (!strcmp(k, "lan_ipaddr")) return "192.168.10.1";
+    if (!strcmp(k, "ipv6_rtr_addr")) return "fd00:10::1";
+    return "";
+}
 #define bt10_adguard_enabled() 1
 #define eval(bin, ...) apply((char *[]){"ip6tables-nft", __VA_ARGS__, NULL})
 static int apply(char **cmd) {
@@ -51,20 +69,40 @@ static int apply(char **cmd) {
     return pid < 0 || waitpid(pid, &status, 0) < 0 || status;
 }
 """
+    header = (RC / "rc.h").read_text()
+    consts = header[header.index("#define BT10_AGH_GID"):header.index("extern int bt10_dns_interfaces")]
+    if arm_cc:
+        code = code.replace('"ip6tables-nft"', '"ip6tables"')
+    else:
+        # unshare -Urn maps a single group. These client tests use it for AGH.
+        # The ARM guest fixture runs the unmodified service GID and launcher.
+        consts = re.sub(r"(BT10_AGH_GID )\d+", r"\g<1>0", consts)
+    code += consts
     code += service[service.index("#include <arpa"):service.index("static int current_listeners")]
     code += fw[fw.index("#ifdef BT10\n/* Install last with -I"):fw.index("#ifdef RTCONFIG_REDIRECT_DNAME\nvoid redirect_nat_setting(")]
     code += """
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--filter6")) {
+        bt10_dns_filter(stdout, 1);
+        return 0;
+    }
     char hosts[4096];
     if (listeners(hosts, sizeof(hosts))) return 1;
     puts(hosts);
     bt10_dns_nat(stdout);
     puts("FILTER");
-    bt10_dns_filter(stdout);
+    bt10_dns_filter(stdout, 0);
     bt10_dns_nat6();
 }
 """
-    run("cc", "-x", "c", "-", "-o", work / "rules", input=code)
+    if arm_cc:
+        code = code.replace("int main(int argc, char **argv) {", """
+int bt10_adguard_exec(void);
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--launch")) return bt10_adguard_exec();
+""")
+        code += service[service.index("int bt10_adguard_exec(void)"):service.index("void start_bt10_adguard(void)")]
+    run(arm_cc or "cc", "-x", "c", "-", "-o", work / "rules", input=code)
 
 
 def peer(stack, interface, subnet):
@@ -129,10 +167,18 @@ def main(binary, original_netns):
         work = Path(tmp)
         os.environ["XTABLES_LOCKFILE"] = str(work / "xtables.lock")
         compile_fixture(work)
+        for role in ("server", "ig", "client", "off"):
+            result = sp.check_output([work / "rules", "--filter6"], text=True,
+                                     env=dict(os.environ, IPSEC_ROLE=role))
+            assert ("--pol ipsec" in result) == (role in ("server", "ig")), role
         run("ip", "link", "set", "lo", "up")
         lan = peer(stack, "br0", 10)
         guest = peer(stack, "br52", 20)
         wan = peer(stack, "br101", 30)
+        wg = peer(stack, "wgs1", 40)
+        pptp = peer(stack, "pptp10", 50)
+        ovpn = peer(stack, "tun21", 60)
+        run("ip", "addr", "add", "10.6.0.1/32", "dev", "wgs1")
         for _ in range(60):
             if "tentative" not in sp.check_output(["ip", "-6", "addr"], text=True):
                 break
@@ -144,8 +190,9 @@ def main(binary, original_netns):
         assert "192.168.30.1" not in hosts and "fd00:30::1" not in hosts, hosts
         print("DNS listeners", hosts, flush=True)
         assert "br101" not in output and "br+" not in output, output
-        for cmd in ["iptables-nft-restore", "ip6tables-nft-restore"]:
-            run(cmd, input="*filter\n" + rules + "COMMIT\n")
+        rules6 = sp.check_output([work / "rules", "--filter6"], text=True)
+        run("iptables-nft-restore", input="*filter\n" + rules + "COMMIT\n")
+        run("ip6tables-nft-restore", input="*filter\n" + rules6 + "COMMIT\n")
         run("iptables-nft-restore", input="*nat\n" + nat + "COMMIT\n")
 
         template = (HERE.parent / "AdGuardHome.yaml").read_text()
@@ -169,12 +216,14 @@ def main(binary, original_netns):
 
         for ns, subnet in [(lan, 10), (guest, 20)]:
             run(*ns, sys.executable, "-B", __file__, "probe", str(subnet))
+        for ns, role in [(wg, "wg"), (pptp, "pptp"), (ovpn, "ovpn")]:
+            run(*ns, sys.executable, "-B", __file__, "probe", role)
         run(*wan, sys.executable, "-B", __file__, "probe", "wan")
         agh.terminate()
         agh.wait(timeout=10)
         run(*lan, sys.executable, "-B", __file__, "probe", "offline")
         test_forward_filter(lan, guest)
-        print("PASS: LAN and guest IPv4/IPv6, TCP/UDP, direct and custom DNS, WAN denied, "
+        print("PASS: LAN, guest, WireGuard, OpenVPN, PPTP IPv4, IPv6 where available, TCP/UDP, direct and custom DNS, WAN denied, "
               "fail closed, no forwarding of 53/853 without NAT")
 
 
@@ -182,7 +231,13 @@ def probe(group):
     if group == "forward":
         return forward_probe()
     for tcp in (False, True):
-        if group in ("wan", "offline"):
+        if group in ("wg", "pptp", "ovpn"):
+            endpoints = {"wg": ["10.6.0.1", "fd00:40::1", "2001:db8::53"],
+                         "pptp": ["192.168.10.1"],
+                         "ovpn": ["192.168.60.1", "fd00:60::1", "2001:db8::53"]}
+            for addr in endpoints[group] + ["192.168.30.2"]:
+                assert resolve(addr, 53, tcp, "doubleclick.net") == "0.0.0.0", (group, addr, tcp)
+        elif group in ("wan", "offline"):
             for addr in (["192.168.10.1", "fd00:10::1"] if group == "wan" else ["192.0.2.53", "2001:db8::53"]):
                 try:
                     resolve(addr, 53, tcp, "doubleclick.net")

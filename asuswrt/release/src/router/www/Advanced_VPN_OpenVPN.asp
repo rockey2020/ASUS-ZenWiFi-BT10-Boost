@@ -164,6 +164,8 @@ if (typeof array_ipv6_s46_ports === "undefined") {
 }
 
 function initial(){
+	if(bt10AdGuardHome)
+		$("input[name=vpn_server_x_dns],input[name=vpn_server_pdns]").attr("disabled", true).closest("tr").hide();
 	var current_server_igncrt = "<% nvram_get("vpn_server_igncrt"); %>";
 	var currentcipher = "<% nvram_get("vpn_server_cipher"); %>";
 
@@ -732,7 +734,7 @@ function applyRule(){
 				tmp_value = "";
 				for (var i = 1; i < 3; i += 1) {
 					if (i == openvpn_unit) {
-						if (getRadioValue(document.form.vpn_server_x_dns) == 1)
+						if (bt10AdGuardHome || getRadioValue(document.form.vpn_server_x_dns) == 1)
 							tmp_value += ""+i+",";
 					} else {
 						if (document.form.vpn_serverx_dns.value.indexOf(''+(i)) >= 0)
@@ -1066,7 +1068,7 @@ function update_visibility(){
 	showhide("server_ccd_excl", ccd);
 	showhide("openvpn_client_table", ccd);
 	showhide("openvpn_clientlist_Block", ccd);	
-	showhide("server_pdns", ((auth == "tls") && (dns == 1)));
+	showhide("server_pdns", (!bt10AdGuardHome && (auth == "tls") && (dns == 1)));
 	showhide("server_dhcp",((auth == "tls") && (iface == "tap")));
 	showhide("server_range", ((dhcp == 0) && (auth == "tls") && (iface == "tap")));
 	showhide("server_tls_crypto_text", (auth == "tls"));		//add by Viz

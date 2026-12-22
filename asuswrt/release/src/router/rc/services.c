@@ -2150,8 +2150,12 @@ void start_dnsmasq(void)
 				(*value && *p ? value : "0.0.0.0"),
 				(*value && *p && *value2 && *p2 ? "," : ""),
 				(*value2 && *p2 ? value2 : ""));
-		} else
-			fprintf(fp, "dhcp-option=lan,option6:23,[::]\n");
+		} else {
+			/* Multi-prefix DHCPv6 Information Requests only carry the
+			 * interface tag, not necessarily the address-range tag. */
+			fprintf(fp, "dhcp-option=%s,option6:23,%s\n",
+				adguard ? lan_ifname : "lan", adguard ? "[fe80::]" : "[::]");
+		}
 
 		/* LAN Domain */
 		value = nvram_conf_safe_get("lan_domain");

@@ -65,6 +65,9 @@ endif
 
 pf4_build_mod := $(filter-out webmon, ${pf4_build_mod})
 pf6_build_mod := $(filter-out webmon, ${pf6_build_mod})
+ifneq ($(BUILD_NAME),BT10)
+pf6_build_mod := $(filter-out REDIRECT, ${pf6_build_mod})
+endif
 pf4_build_mod := $(filter-out @blacklist_modules@,${pf4_build_mod})
 pf6_build_mod := $(filter-out @blacklist_modules@,${pf6_build_mod})
 pfx_objs      := $(patsubst %,libxt_%.o,${pfx_build_mod})

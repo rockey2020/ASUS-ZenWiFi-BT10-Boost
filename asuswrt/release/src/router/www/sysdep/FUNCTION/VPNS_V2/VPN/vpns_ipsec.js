@@ -820,8 +820,8 @@ function validate_format_IPSec(_obj, _validField){
 		}
 
 		var $ipsec_dns1 = $(_obj).find("#ipsec_dns1");
-		$ipsec_dns1.val($ipsec_dns1.val().replace(/\s+/g, ''));//remove space
-		if($ipsec_dns1.val() != ""){
+		if(!bt10AdGuardHome) $ipsec_dns1.val($ipsec_dns1.val().replace(/\s+/g, ''));//remove space
+		if(!bt10AdGuardHome && $ipsec_dns1.val() != ""){
 			var isValid_dns1 = valid_block_chars($ipsec_dns1.val(), [">", "<"]);
 			if(isValid_dns1.isError){
 				$ipsec_dns1.show_validate_hint(isValid_dns1.errReason);
@@ -837,8 +837,8 @@ function validate_format_IPSec(_obj, _validField){
 		}
 
 		var $ipsec_dns2 = $(_obj).find("#ipsec_dns2");
-		$ipsec_dns2.val($ipsec_dns2.val().replace(/\s+/g, ''));//remove space
-		if($ipsec_dns2.val() != ""){
+		if(!bt10AdGuardHome) $ipsec_dns2.val($ipsec_dns2.val().replace(/\s+/g, ''));//remove space
+		if(!bt10AdGuardHome && $ipsec_dns2.val() != ""){
 			var isValid_dns2 = valid_block_chars($ipsec_dns2.val(), [">", "<"]);
 			if(isValid_dns2.isError){
 				$ipsec_dns2.show_validate_hint(isValid_dns2.errReason);
@@ -1024,7 +1024,7 @@ function set_apply_btn_status_IPSec(_obj){
 				profile_1.dpd = $(_obj).find("#ipsec_dpd").val();
 				profile_1.local_public_interface = $(_obj).find("#select_ipsec_local_public_interface").children(".selected").attr("value");
 				profile_1.virtual_subnet = $(_obj).find("#ipsec_clients_start").val();
-				var samba_list = "<" + $(_obj).find("#ipsec_dns1").val() + "<" + $(_obj).find("#ipsec_dns2").val()
+				var samba_list = (bt10AdGuardHome ? "<<" : "<" + $(_obj).find("#ipsec_dns1").val() + "<" + $(_obj).find("#ipsec_dns2").val())
 					 + "<" + $(_obj).find("#ipsec_wins1").val() + "<" + $(_obj).find("#ipsec_wins2").val();
 				profile_1.samba_list = samba_list;
 
@@ -1291,17 +1291,19 @@ function Get_Component_Setting_Profile_IPSec(_type){
 			return validator.isIPAddr(this, event);
 		});
 
-	var ipsec_dns1_parm = {"title":"<#IPConnection_x_DNSServer1_itemname#>", "type":"text", "id":"ipsec_dns1", "maxlength":15};
-	Get_Component_Input(ipsec_dns1_parm).appendTo($detail_adv)
-		.find("#" + ipsec_dns1_parm.id + "").unbind("keypress").keypress(function(){
-		return validator.isIPAddr(this, event);
-	});
+	if(!bt10AdGuardHome){
+		var ipsec_dns1_parm = {"title":"<#IPConnection_x_DNSServer1_itemname#>", "type":"text", "id":"ipsec_dns1", "maxlength":15};
+		Get_Component_Input(ipsec_dns1_parm).appendTo($detail_adv)
+			.find("#" + ipsec_dns1_parm.id + "").unbind("keypress").keypress(function(){
+			return validator.isIPAddr(this, event);
+		});
 
-	var ipsec_dns2_parm = {"title":"<#IPConnection_x_DNSServer2_itemname#>", "type":"text", "id":"ipsec_dns2", "maxlength":15};
-	Get_Component_Input(ipsec_dns2_parm).appendTo($detail_adv)
-		.find("#" + ipsec_dns2_parm.id + "").unbind("keypress").keypress(function(){
-		return validator.isIPAddr(this, event);
-	});
+		var ipsec_dns2_parm = {"title":"<#IPConnection_x_DNSServer2_itemname#>", "type":"text", "id":"ipsec_dns2", "maxlength":15};
+		Get_Component_Input(ipsec_dns2_parm).appendTo($detail_adv)
+			.find("#" + ipsec_dns2_parm.id + "").unbind("keypress").keypress(function(){
+			return validator.isIPAddr(this, event);
+		});
+	}
 
 	var ipsec_wins1_parm = {"title":"<#IPConnection_x_WINSServer1_itemname#>", "type":"text", "id":"ipsec_wins1", "maxlength":15};
 	Get_Component_Input(ipsec_wins1_parm).appendTo($detail_adv)

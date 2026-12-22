@@ -2570,7 +2570,12 @@ extern int dsld_main(int argc, char **argv);
 #endif
 
 #ifdef BT10
+/* AGH runs with its own primary group so that only its sockets can send
+ * upstream DNS. Leave the uid unchanged for port 53 and the root-owned workdir. */
+#define BT10_AGH_GID 45353
+#define BT10_DNS_IF_MAX (MTLAN_MAXINUM + 5) /* LAN, SDNs and four VPN server slots */
 extern int bt10_dns_interfaces(char names[][IFNAMSIZ]);
+extern int bt10_adguard_exec(void);
 #endif
 
 //services.c

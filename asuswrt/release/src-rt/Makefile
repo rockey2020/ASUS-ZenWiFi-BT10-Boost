@@ -6695,6 +6695,8 @@ fi;
 	if [ "$(BUILD_NAME)" = "BT10" ]; then \
 		sed -i "/CONFIG_NETFILTER_XT_TARGET_REDIRECT\>/d" $(1); \
 		echo "CONFIG_NETFILTER_XT_TARGET_REDIRECT=y" >>$(1); \
+		sed -i "/CONFIG_NETFILTER_XT_MATCH_OWNER\>/d" $(1); \
+		echo "CONFIG_NETFILTER_XT_MATCH_OWNER=y" >>$(1); \
 	fi;
 	if [ "$(OPENVPN)" = "y" ]; then \
 		sed -i "/CONFIG_TUN\>/d" $(1); \

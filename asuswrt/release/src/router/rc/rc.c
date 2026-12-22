@@ -3795,6 +3795,13 @@ int main(int argc, char **argv)
 	base = strrchr(argv[0], '/');
 	base = base ? base + 1 : argv[0];
 
+#ifdef BT10
+	/* The PID 1 service manager starts the helper with fixed arguments. */
+	if (argc == 2 && !strcmp(base, "rc") && !strcmp(argv[1], "--bt10-adguard") &&
+	    getppid() == 1 && geteuid() == 0)
+		return bt10_adguard_exec();
+#endif
+
 #if 0
 	if (strcmp(base, "rc") == 0) {
 		if (argc < 2) return 1;

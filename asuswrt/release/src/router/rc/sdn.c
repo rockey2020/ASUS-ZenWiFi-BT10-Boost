@@ -752,7 +752,9 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 			}
 			else
 			{
-				fprintf(fp, "dhcp-option=%s,option6:23,[::]\n", pmtl->nw_t.ifname);
+				/* A ULA-only SDN has no global address for dnsmasq's [::] placeholder. */
+				fprintf(fp, "dhcp-option=%s,option6:23,%s\n",
+					pmtl->nw_t.ifname, adguard ? "[fe80::]" : "[::]");
 			}
 		}
 #endif

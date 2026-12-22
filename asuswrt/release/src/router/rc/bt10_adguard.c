@@ -38,6 +38,17 @@ int bt10_dns_interfaces(char names[][IFNAMSIZ])
 	}
 	if (net)
 		FREE_MTLAN(net);
+	/* These names belong to VPN servers, not WAN tunnels (wgc*, tun1*).
+	 * Preinstall rules on the reserved names, including before the first
+	 * connection. Only interfaces actually up will supply bind addresses. */
+#ifdef RTCONFIG_WIREGUARD
+	strcpy(names[n++], "wgs1");
+	strcpy(names[n++], "wgs2");
+#endif
+#ifdef RTCONFIG_OPENVPN
+	strcpy(names[n++], "tun21");
+	strcpy(names[n++], "tap21");
+#endif
 	return n;
 }
 
@@ -48,7 +59,7 @@ static int listeners(char *out, size_t size)
 	struct ifaddrs *list, *it;
 	char addr[INET6_ADDRSTRLEN];
 	size_t used;
-	char names[MTLAN_MAXINUM + 1][IFNAMSIZ];
+	char names[BT10_DNS_IF_MAX][IFNAMSIZ];
 	int n, i, count = bt10_dns_interfaces(names);
 
 	if (getifaddrs(&list) < 0)
@@ -140,10 +151,19 @@ void stop_bt10_adguard(void)
 		killall_tk("AdGuardHome");
 }
 
+/* Never change PID 1's group or exempt every uid 0 process from filtering. */
+int bt10_adguard_exec(void)
+{
+	if (setgid(BT10_AGH_GID) == 0)
+		execl("/usr/sbin/AdGuardHome", "AdGuardHome", "-c", CONFIG, "-w", WORK,
+		      "--no-check-update", (char *)NULL);
+	syslog(LOG_ERR, "AdGuard Home launcher: %s", strerror(errno));
+	return 1;
+}
+
 void start_bt10_adguard(void)
 {
-	char *argv[] = { "/usr/sbin/AdGuardHome", "-c", CONFIG, "-w", WORK,
-	                 "--no-check-update", NULL };
+	char *argv[] = { "/sbin/rc", "--bt10-adguard", NULL };
 	char hosts[4096];
 	pid_t pid;
 

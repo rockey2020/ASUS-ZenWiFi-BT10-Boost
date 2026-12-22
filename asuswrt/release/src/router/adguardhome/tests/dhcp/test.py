@@ -83,7 +83,7 @@ class DHCP(unittest.TestCase):
             self.assertIn("port=0", lines)
             self.assertNotRegex(text, r"198\.51\.100\.|2001:db8:|172\.26\.23\.3|servers-file=|dnssec|address=/")
             options = [line for line in lines if re.match(r"dhcp-option=.*?,(6|option6:23),", line)]
-            expected = [f"dhcp-option={tag},option6:23,[::]"]
+            expected = [f"dhcp-option={iface},option6:23,[fe80::]"]
             if dhcp4:
                 expected.append(f"dhcp-option={tag},6,{net}.1")
             self.assertCountEqual(options, expected)
