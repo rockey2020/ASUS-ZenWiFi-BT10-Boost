@@ -19511,6 +19511,10 @@ check_ddr_done:
 		if (action & RC_SERVICE_START) start_bt10_singbox();
 		else if (action & RC_SERVICE_STOP) start_bt10_adguard();
 	}
+	else if (strcmp(script, "sbcore") == 0)
+	{
+		if (action & RC_SERVICE_START) apply_bt10_core();
+	}
 	else if (strcmp(script, "sbserver") == 0)
 	{
 		if (action & RC_SERVICE_STOP) stop_bt10_server();

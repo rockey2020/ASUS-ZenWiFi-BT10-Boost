@@ -2587,6 +2587,7 @@ extern void start_bt10_adguard(void);
 extern void stop_bt10_adguard(void);
 extern void check_bt10_adguard(void);
 extern void start_bt10_singbox(void);
+extern void apply_bt10_core(void);
 extern int bt10_singbox_dns_ready(void);
 extern void stop_bt10_singbox(void);
 extern void start_bt10_server(void);

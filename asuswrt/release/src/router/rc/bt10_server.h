@@ -199,6 +199,9 @@ void stop_bt10_server(void)
 
 void start_bt10_server(void)
 {
+#ifdef SB_MANAGED_CORE
+	if (bt10_adguard_enabled() && access(SB_BINARY,X_OK)) return;
+#endif
 	char *argv[] = { SB_BINARY, "run", "-c", SB_SERVER_CONFIG, NULL };
 	char ip[INET_ADDRSTRLEN], wan[INET_ADDRSTRLEN] = "";
 	struct srv_instance s = {0}, old, current = {0};

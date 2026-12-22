@@ -70,7 +70,7 @@ def test(browser, root):
     page = browser.new_page(viewport={"width": 1100, "height": 960})
     page.set_default_timeout(4500)
     calls, errors, reads, status, probes = [], [], [], {}, []
-    geo_replies, feed_replies = [], []
+    geo_replies, feed_replies, core_replies = [], [], []
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def serve(route):
@@ -84,6 +84,11 @@ def test(browser, root):
                 assert req.headers["content-type"] == "application/json"
                 calls.append(req.post_data_json)
                 body = calls[-1]
+                if body["action"].startswith("core_"):
+                    expected, reply = core_replies.pop(0)
+                    assert body == expected, body
+                    route.fulfill(json=reply)
+                    return
                 if body["action"].startswith("srv_"):
                     assert "revision" not in body and type(body["srv_revision"]) is int
                     assert ("id" in body) == (body["action"] != "srv_stop")
@@ -253,6 +258,82 @@ def test(browser, root):
         with page.expect_response("**/singbox.cgi"):
             page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         page.wait_for_function("document.querySelector('#sb-edit').disabled === false")
+
+    # The test executable is supplied locally. Simulate the firmware worker
+    # without touching a release endpoint or leaking a node draft in a POST.
+    def core_post(verb, reply):
+        expected = dict(action="core_" + verb)
+        if verb == "upgrade":
+            expected["version"] = status["core"]["latest"]
+            page.once("dialog", lambda d: d.accept())
+        core_replies.append((expected, reply))
+        with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/singbox.cgi")):
+            click("core-" + verb)
+        assert calls[-1] == expected
+        expect(sb("edit")).to_be_enabled()
+
+    page.set_viewport_size({"width":320, "height":640})
+    sb("tag").fill("测试主程序更新")
+    sb("secret").fill("private-draft")
+    status["core"] = core = dict(version="",latest="",state="missing",error="",cached=False,progress=0)
+    poll()
+    expect(sb("version")).to_have_text("未安装")
+    expect(sb("core")).to_be_visible()
+    expect(sb("core-note")).to_contain_text("首次联网")
+    core.update(state="downloading", progress=43)
+    core_post("install",dict(ok=True,core=core))
+    expect(sb("core-progress")).to_have_js_property("value",43)
+    expect(sb("core-install")).to_be_hidden()
+    core.update(state="failed",error="verify")
+    poll()
+    expect(sb("core-error")).to_contain_text("校验失败")
+    core.update(version="1.14.10",latest="1.14.11",cached=False,error="cache")
+    poll()
+    expect(sb("core-install")).to_have_text("重试缓存")
+    expect(sb("core-check")).to_be_visible()
+    expect(sb("core-upgrade")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    core.update(state="ready",cached=True,error="",latest="")
+    core_post("install",dict(ok=True,core=core))
+    expect(sb("core-check")).to_be_enabled()
+    core_post("check",dict(ok=False,error="Core update busy"))
+    poll()
+    expect(sb("core-error")).to_contain_text("稍后重试")
+    core.update(state="checking")
+    core_post("check",dict(ok=True,core=core))
+    expect(sb("core-check")).to_be_disabled()
+    core.update(state="ready",latest="1.14.9")
+    poll()
+    expect(sb("core-upgrade")).to_be_hidden()
+    core.update(latest="1.14.11")
+    poll()
+    expect(sb("core-status")).to_contain_text("1.14.11")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    count = len(calls)
+    page.once("dialog",lambda d: d.dismiss())
+    click("core-upgrade")
+    assert len(calls) == count
+    core.update(state="applying")
+    core_post("upgrade",dict(ok=True,core=core))
+    expect(sb("core-status")).to_contain_text("应用")
+    core.update(state="failed",error="rollback")
+    poll()
+    expect(sb("core-error")).to_contain_text("恢复原版本")
+    core.update(state="ready",version="1.14.11",error="")
+    poll()
+    expect(sb("version")).to_have_text("v1.14.11")
+    expect(sb("core-status")).to_contain_text("已是最新")
+    expect(sb("core-upgrade")).to_be_hidden()
+    click("core-open")
+    poll()
+    expect(sb("core")).to_be_hidden()
+    expect(sb("tag")).to_have_value("测试主程序更新")
+    expect(sb("secret")).to_have_value("private-draft")
+    assert not profile.exists() and not core_replies and not errors, errors
+    status.pop("core")
+    poll()
+    page.set_viewport_size({"width":1100,"height":960})
+    print("PASS independent core install, version confirmation, no downgrade, progress, rollback, cache retry, 320px and draft isolation")
 
     def server_action(server_id, action):
         return sb("srv-list").locator(f'[data-id="{server_id}"] [data-action="{action}"]')
@@ -1357,7 +1438,12 @@ def test(browser, root):
     # view, with the correct upstream status and without rewriting JFFS.
     original = profile.read_bytes()
     profile.write_bytes(b"bad data")
+    status["core"] = dict(version="", latest="", state="waiting", error="", cached=False, progress=0)
     page.reload()
+    expect(sb("core-note")).to_contain_text("无需停用代理")
+    status["core"].update(state="failed",error="dns")
+    poll()
+    expect(sb("core-note")).to_contain_text("DNS 临时直连")
     expect(sb("message")).to_contain_text("DNS 已暂停")
     expect(sb("dns-value")).to_contain_text("暂停")
     expect(sb("toggle")).to_have_text("停用代理")
@@ -1367,6 +1453,7 @@ def test(browser, root):
     expect(sb("dns-value")).to_contain_text("直连")
     expect(sb("toggle")).to_be_disabled()
     assert int(sp.check_output([cli, "dns_mode"])) == 0 and profile.read_bytes() == b"bad data"
+    status.pop("core")
     profile.write_bytes(original)
     print("PASS DNS overview, damaged profile recovery and temporary direct upstream without overwriting JFFS")
 

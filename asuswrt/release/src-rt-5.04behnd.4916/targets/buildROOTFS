@@ -26,7 +26,7 @@ function mksquashfs_img()
 local compressor="$HOSTTOOLS_DIR/mksquashfs"
 local cpu_limit=900
 local bt10_opts=()
-if [[ "$BUILD_NAME" == BT10 && -x "$TARGET_FS/usr/sbin/sing-box" && "$BRCM_IKOS" != y ]]; then
+if [[ "$BUILD_NAME" == BT10 && -x "$TARGET_FS/usr/sbin/bt10-core" && "$BRCM_IKOS" != y ]]; then
     # Check the decoder and prepare the host tool before starting background jobs.
     grep -qx 'CONFIG_XZ_DEC_ARM=y' "$BUILD_DIR/kernel/linux-4.19/.config" || {
         echo "BT10 requires built-in XZ ARM BCJ support" >&2

@@ -25,7 +25,9 @@ struct sb_bypass {
 #define SB_DIR SB_ROOT "/jffs/bt10-singbox"
 #define SB_PROFILE SB_DIR "/profile.json"
 #ifndef SB_BINARY
-#define SB_BINARY "/usr/sbin/sing-box"
+#define SB_MANAGED_CORE 1
+#define SB_BINARY SB_RUNTIME "/core/sing-box"
+void sb_core_schedule(int synced);
 #endif
 
 #define SB_SERVER_MAX 8

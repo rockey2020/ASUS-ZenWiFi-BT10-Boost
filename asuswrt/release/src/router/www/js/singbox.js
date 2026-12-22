@@ -75,6 +75,7 @@
         el("restart").disabled = busy || !saved.outbound || !stop || dirty;
         el("toggle").textContent = stop ? "停用代理" : "启用代理";
         el("retry").disabled = pending;
+        for (const button of el("core-actions").children) button.disabled = pending || coreBusy();
         el("update-all").disabled = busy || updating.size > 0;
         el("update-all").querySelector("span").textContent = updating.size ? "检查中…" : "检查更新";
         el("reset").hidden = !edits;
@@ -84,6 +85,118 @@
         el("test").disabled = !!probe;
         for (const button of el("nodes").querySelectorAll('[data-action="test"]')) button.disabled = !!probe;
     }
+
+    // The executable is shared by the client and server. It has its own
+    // lifecycle, independent of either profile's revision and edit buffers.
+    let core = null;
+    const coreBusy = () => core && ["checking", "downloading", "applying"].includes(core.state);
+    function expandCore(open) {
+        el("core-open").setAttribute("aria-expanded", String(open));
+        el("core").hidden = !open;
+    }
+    el("core-open").onclick = () => expandCore(el("core").hidden);
+
+    function newerCore(installed, latest) {
+        if (![installed, latest].every(v => typeof v === "string" && /^\d+\.\d+\.\d+$/.test(v))) return false;
+        const current = installed.split(".").map(Number), next = latest.split(".").map(Number);
+        const i = next.findIndex((n,j) => n !== current[j]);
+        return i >= 0 && next[i] > current[i];
+    }
+
+    function coreError(message) {
+        el("core-error").textContent = message;
+        el("core-error").hidden = !message;
+    }
+
+    function showCore(info, enabled, legacyVersion) {
+        el("core-open").hidden = !info;
+        if (!info) {
+            core = null;
+            expandCore(false);
+            el("version").textContent = legacyVersion ? "v" + legacyVersion : "";
+            return;
+        }
+        const previous = core;
+        core = info;
+        const {version, latest, state, error, cached} = core;
+        const busy = coreBusy(), missing = !version, failed = state === "failed" || !!error;
+        const upgrade = newerCore(version, latest);
+        const percent = Math.round(Math.max(0, Math.min(100, Number(core.progress) || 0)));
+        const errors = {
+            network:"下载服务连接失败，请检查网络后重试。",
+            verify:"文件校验失败，请重新下载。",
+            storage:"无法写入缓存，请检查 JFFS 剩余空间及写入权限。",
+            memory:"可用内存不足，请释放内存后重试。",
+            check:"主程序未通过兼容性检查，请查看系统日志。",
+            busy:"主程序正在处理其他任务，请稍后重试。",
+            dns:"通过预设 IP 下载失败，请检查网络后重试。",
+            interrupted:"上次操作已中断，请重试。",
+            rollback:"新版本未能启动，已尝试恢复原版本。请核对版本和运行状态。",
+            cache:"主程序可用，但未保存离线缓存。重启前请重试缓存。",
+            clock:"路由器尚未完成校时，请稍后重试。"
+        };
+        el("version").textContent = version ? "v" + version : "未安装";
+        el("core-open").querySelector("span").textContent = busy ? "进度" :
+            failed ? "查看详情" : missing ? "安装" : upgrade ? "可升级" : "主程序";
+        el("core-open").dataset.alert = failed ? "error" : "";
+        if ((missing && (!previous || previous.version)) || (busy && !previous) ||
+            (failed && (!previous || previous.state !== state || previous.error !== error))) expandCore(true);
+        const activity = {
+            checking:missing || percent === 100 ? "正在校验主程序…" : "正在检查更新…",
+            downloading:"正在下载主程序 · " + percent + "%",
+            applying:"正在校验并应用主程序…", waiting:"等待路由器联网和校时"
+        };
+        const installed = missing ? "尚未安装" : "当前版本 v" + version;
+        const available = upgrade ? " · 可升级至 v" + latest :
+            version && version === latest && !failed ? " · 已是最新版本" : "";
+        const summary = activity[state] || installed + available;
+        if (el("core-status").textContent !== summary) el("core-status").textContent = summary;
+        el("core-progress").hidden = state !== "downloading";
+        el("core-progress").value = percent;
+        el("core-note").textContent = missing && enabled ?
+            failed && (error === "dns" || error === "network") ?
+                "可先重新下载。若仍失败，可停用代理让 DNS 临时直连，重新下载后再启用代理。" :
+                "DNS 正在等待主程序。路由器会自动尝试通过预设 IP 下载，无需停用代理。" :
+            missing ? "首次联网后自动下载主程序。地区库和补强规则已内置。" :
+            !cached ? "当前版本仅保存在内存中，重启后可能恢复旧版本或需要重新下载。" :
+            "已保存离线缓存。升级仅更换主程序，保留节点、服务端和分流设置。";
+        if (!previous || previous.state !== state || previous.error !== error || previous.version !== version)
+            coreError(failed ? errors[error] || "操作失败，请查看系统日志后重试。" : "");
+        el("core-install").hidden = busy || !!(version && cached);
+        el("core-install").textContent = !missing ? "重试缓存" : failed ? "重新下载" : "立即下载";
+        el("core-install").classList.toggle("sb-primary", missing);
+        el("core-check").hidden = missing;
+        el("core-upgrade").hidden = !upgrade || busy;
+    }
+
+    async function coreAction(action) {
+        if (!core || !saved || pending || coreBusy()) return;
+        const payload = {action};
+        if (action === "core_upgrade") {
+            if (!newerCore(core.version, core.latest) ||
+                !window.confirm("将 sing-box 主程序从 v" + core.version + " 升级至 v" + core.latest +
+                    "？\n已启用的代理和服务端会自动重启，连接可能短暂中断。保留所有设置。")) return;
+            payload.version = core.latest;
+        }
+        ++generation;
+        clearTimeout(timer);
+        pending = true;
+        controls();
+        coreError("");
+        try {
+            const result = await request(payload);
+            if (result.core) showCore(result.core, saved.enabled);
+        } catch (error) {
+            coreError(error.message);
+        } finally {
+            pending = false;
+            controls();
+            schedule(500);
+        }
+    }
+
+    for (const key of ["install", "check", "upgrade"])
+        el("core-" + key).onclick = () => coreAction("core_" + key);
 
     // Database checks do not change the profile revision. Refresh their status
     // on every poll without replacing open node or region drafts.
@@ -137,8 +250,8 @@
         else updating.delete("feeds");
         active = !!data.running;
         const state = el("state");
-        el("version").textContent = data.version ? "v" + data.version : "";
-        el("failed").hidden = !data.failed;
+        showCore(data.core, data.enabled, data.version);
+        el("failed").hidden = !data.failed || !!(core && !core.version);
         state.dataset.state = data.failed ? "error" : active ? "running" : "stopped";
         state.textContent = data.failed ? "启动失败" : active ? "运行中" : data.enabled ? "等待启动" : "已停用";
         const node = data.outbound;
@@ -333,7 +446,8 @@
         const opts = {headers:{"X-BT10-SingBox":"1"}, cache:"no-store",
             credentials:"same-origin", redirect:"error", signal:controller.signal};
         if (body) {
-            if (body.action !== "result" && !body.action.startsWith("srv_") && body.revision === undefined &&
+            if (body.action !== "result" && !body.action.startsWith("srv_") &&
+                !body.action.startsWith("core_") && body.revision === undefined &&
                 saved && Number.isInteger(saved.revision)) {
                 body.revision = saved.revision;
             }
@@ -352,6 +466,11 @@
             clearTimeout(timeout);
         }
         const messages = {
+            "Core update busy":"主程序正在更新，请稍后重试。",
+            "Invalid core update":"主程序更新请求无效，请重新检查更新。",
+            "Core update unavailable":"暂时无法更新主程序，请稍后重试。",
+            "Check for a new version first":"版本信息已变化，请重新检查更新。",
+            "Install sing-box first":"请先在页面顶部安装 sing-box 主程序。",
             "Invalid public certificate":"无法解析公开证书，请选择单个 PEM 证书。",
             "Cannot bootstrap proxy endpoint":"无法通过本机 AdGuard 解析当前节点或中转地址，未更改原设置。请检查域名或填写可用的 IP。",
             "First hop uses a reserved DNS port":"首跳不能使用路由器保留的 DNS 端口 53 或 853，请更换节点或中转端口。",
@@ -1035,7 +1154,7 @@
         } finally {
             if (id === generation) {
                 controls();
-                if (saved) schedule(updating.size ? 2000 : 10000);
+                if (saved) schedule(coreBusy() || updating.size ? 2000 : 10000);
             }
         }
     }

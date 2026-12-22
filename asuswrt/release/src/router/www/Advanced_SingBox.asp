@@ -49,7 +49,12 @@
 <path d="M14.5 8.3 33.5 19v10.7M5 24l19 10.5L43 24M24 24v21" stroke="#e2f9ff" stroke-width="2"/>
 </svg>
 <div>
-<div class="sb-line"><h1>sing-box</h1><span id="sb-version"></span></div>
+<div class="sb-line sb-title">
+<h1>sing-box</h1><span id="sb-version"></span>
+<button type="button" id="sb-core-open" aria-expanded="false" aria-controls="sb-core" title="管理 sing-box 主程序" hidden>
+<span>主程序</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+</div>
 <p class="sb-line" id="sb-client-summary"><span id="sb-state" role="status">读取中</span><span id="sb-active"></span></p>
 <p class="sb-line" id="sb-srv-summary" hidden><span id="sb-srv-state" role="status">读取中</span><span id="sb-srv-active"></span></p>
 </div>
@@ -60,6 +65,20 @@
 </div>
 <div class="sb-line" id="sb-srv-tools" hidden><button id="sb-srv-stop" disabled>全部停用</button></div>
 </header>
+<div id="sb-core" role="region" aria-label="sing-box 主程序" hidden>
+<div class="sb-line sb-between">
+<h2>主程序</h2>
+<div class="sb-line" id="sb-core-actions">
+<button type="button" id="sb-core-install" class="sb-primary" hidden>立即下载</button>
+<button type="button" id="sb-core-check" hidden>检查更新</button>
+<button type="button" id="sb-core-upgrade" class="sb-primary" hidden>升级</button>
+</div>
+</div>
+<p id="sb-core-status" role="status"></p>
+<progress id="sb-core-progress" aria-label="主程序下载进度" max="100" hidden></progress>
+<p id="sb-core-note"></p>
+<p id="sb-core-error" role="alert" hidden></p>
+</div>
 <nav class="sb-tabs" aria-label="sing-box 功能">
 <button id="sb-client-tab" aria-pressed="true" aria-controls="sb-client">
 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="3"/><circle cx="19" cy="8" r="3"/><circle cx="9" cy="19" r="3"/><path d="m8 6 8 1m1 4-6 6M6 8l2 8"/></svg>节点管理</button>

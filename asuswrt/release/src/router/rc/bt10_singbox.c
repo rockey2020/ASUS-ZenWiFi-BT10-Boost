@@ -500,6 +500,13 @@ void stop_bt10_singbox(void)
 
 void start_bt10_singbox(void)
 {
+#ifdef SB_MANAGED_CORE
+	if (bt10_adguard_enabled() && access(SB_BINARY,X_OK)) {
+		sb_core_schedule(nvram_match("ntp_ready","1"));
+		start_bt10_adguard();
+		return;
+	}
+#endif
 	char *argv[] = { SB_BINARY, "run", "-c", SB_CONFIG, NULL };
 	char ip[INET_ADDRSTRLEN];
 	struct sb_instance s = {0}, old;
@@ -542,6 +549,10 @@ done:
 	start_bt10_adguard();
 }
 
+#ifdef SB_MANAGED_CORE
+#include "bt10_core.h"
+#endif
+
 void check_bt10_singbox(void)
 {
 	static long retry_after, next_probe;
@@ -551,6 +562,18 @@ void check_bt10_singbox(void)
 
 	if (f_exists("/tmp/reboot"))
 		return;
+#ifdef SB_MANAGED_CORE
+	if (bt10_adguard_enabled()) {
+		if (f_exists(CORE_REQUEST) && core_busy()) {
+			notify_rc("start_sbcore");
+			return;
+		}
+		if (access(SB_BINARY,X_OK)) {
+			sb_core_schedule(nvram_match("ntp_ready","1"));
+			return;
+		}
+	}
+#endif
 	srv_check();
 	running = sb_read(&live);
 	if (!sb_wanted(&want)) {

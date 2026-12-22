@@ -20,7 +20,7 @@ BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建�
 sh tools/check-bt10-bbr.sh "$HOME/bt10-build/asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19/.config"
 ```
 
-在已运行 R14 或 R15 的 BT10 上，无参数运行[只读检查脚本](tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
+在已运行 R14 至 R16 的 BT10 上，无参数运行[只读检查脚本](tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
 
 ```sh
 cat /proc/sys/net/ipv4/tcp_congestion_control
@@ -40,7 +40,7 @@ tc qdisc show
 | --- | --- | --- |
 | ASUSWRT | 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 压缩包](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
 | AdGuard Home | v1.0.3，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) · [本仓库内的程序、对应源码和配置](asuswrt/release/src/router/adguardhome/) |
-| sing-box | v1.14.10，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) · [二进制、源码与校验说明](asuswrt/release/src/router/singbox/SOURCES.md) |
+| sing-box | 首次联网安装 v1.14.10，可单独升级稳定版 | [官方发行版](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) · [二进制、源码与校验说明](asuswrt/release/src/router/singbox/SOURCES.md) |
 | 地区分流 | DB-IP Country Lite，内置 2026-12，按月更新，250 个国家和地区 | [IP Geolocation by DB-IP](https://db-ip.com/) · [离线规则、CC BY 4.0 授权及复现方法](asuswrt/release/src/router/singbox/geo/SOURCES.md) |
 | 分流补强 | DustinWin 代理域名、中国大陆域名及 IP，Loyalsoldier 中国大陆 IP | [快照来源、许可证与复现方法](asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 | DNS 过滤规则 | 五份 2026-12-22 核对的快照 | [来源记录](asuswrt/release/src/router/adguardhome/SOURCES.txt) · [校验值](asuswrt/release/src/router/adguardhome/SHA256SUMS) |
@@ -68,7 +68,7 @@ tc qdisc show
 | 启用手动、透明或两种代理 | 所有送到本机 AdGuard Home 的查询先按原规则过滤。需要上游时走当前节点，有中转时先经过中转。即便网站流量设为直连或固定其他节点，DNS 仍走当前节点。 |
 | 节点、转发器或本机规则故障 | 需要上游的查询失败或超时，不自动改用直连。命中缓存或本地规则的请求可能仍有应答。客户端进程未就绪时暂停 AdGuard Home。 |
 
-**升级和首次启用。** 从旧版升级且节点或中转使用域名时，请先停用代理，等直连 DNS 恢复后再启用。首次建链前，路由器通过本机 AdGuard Home 获取节点和中转的 IP，此时采用原来的 DNS 路径。若刚从停用状态启用，这一步使用直连 DoH。要避免首次建链查询，请为两跳都填写 IP，并按节点要求保留 TLS 服务器名称和 WS Host。首跳不能用路由器管控的 53、853 端口。
+**升级和首次启用。** 仅当旧版已启用的域名节点或中转缺少已保存的 IP 时，才需要先停用代理，等直连 DNS 恢复后再启用。首次建链前，路由器通过本机 AdGuard Home 获取节点和中转的 IP，此时采用原来的 DNS 路径。若刚从停用状态启用，这一步使用直连 DoH。要避免首次建链查询，请为两跳都填写 IP，并按节点要求保留 TLS 服务器名称和 WS Host。首跳不能用路由器管控的 53、853 端口。
 
 **防止循环。** 路由器将当前节点及中转地址保存在私有配置中，启动和故障恢复直接使用已保存地址。切换节点时通过原有 DNS 路径获取新地址。点“重启代理”可尝试刷新，解析失败时保留原有有效地址。若地址全部失效，改填可用 IP 或主动停用后重新启用。旧版已启用的域名节点缺少地址记录时会暂停解析，直到完成上面的迁移。
 
@@ -99,6 +99,13 @@ tc qdisc show
 ## sing-box 代理
 
 在主路由上打开 **VPN → sing-box**。**节点管理** 用于切换、测试和分享节点，**流量策略** 决定哪些设备和目的地址走代理，**接入设置** 决定设备如何使用代理，**服务端** 用于从外网连接回家。
+
+### 主程序安装与独立升级（R16）
+
+- **首次安装**。主路由联网并完成校时后，即使代理开关关闭，也会从 SagerNet 的 GitHub Release 下载官方 Linux ARMv7 v1.14.10。代理和公网入口仍按原设置启停。固件内保留 AdGuard Home、五份过滤列表、250 个地区规则集、DustinWin 和 Loyalsoldier 的四份补强规则、管理界面和配置工具。
+- **单独升级**。打开页面顶部的 **主程序 → 检查更新**。发现更新后点 **升级** 并确认版本。路由器仅接受较新的正式版，下载前再次核对官方版本、文件大小和 SHA-256，解包后检查架构、版本、功能和现有运行配置。试运行时会重启正在使用的客户端和服务端，连接可能短暂中断。健康检查失败会尝试回退，请核对版本和运行状态。升级保留节点、分流和服务端设置，无需刷固件。
+- **离线重启**。主程序在内存中执行。系统优先在 `/jffs/bt10-singbox/` 保存一份经校验的压缩包和版本记录。初版约 22.86 MiB，另留 8 MiB 给其他数据。重启时校验并恢复缓存。若提示只在内存中运行，请释放空间后点 **重试缓存**。未能缓存或更换缓存时断电，重启可能恢复旧版本或需联网重下。
+- **网络故障**。首次下载失败后会定期重试，也可点 **重新下载**。如果已有启用的代理配置，主程序缺失期间会保持 DNS 保护，通过预设 IP 直连 GitHub 的 HTTPS 下载端点，继续校验证书与摘要。预设 IP 变化或 GitHub 不可达可能导致下载失败。主动停用代理会恢复直连 DoH。主程序恢复后再启用即可。
 
 <details>
 <summary>查看节点列表、分流和接入设置</summary>
@@ -236,7 +243,7 @@ tc qdisc show
 
 ## 构建准备
 
-BT10 的构建目标是 `96766GW.BT10`，用户空间使用 32 位 ARM softfp。构建阶段由 [dnsmasq-install](asuswrt/release/src/router/Makefile) 调用 [install.sh](asuswrt/release/src/router/adguardhome/install.sh)，校验并安装官方 Linux ARMv7 程序和规则。[sing-box 安装脚本](asuswrt/release/src/router/singbox/install.sh) 同步验证两个上游归档和许可证，将官方 ARMv7 可执行文件与许可证装入固件。两个 Go 程序均无需在线下载或在路由器上编译。
+BT10 的构建目标是 `96766GW.BT10`，用户空间使用 32 位 ARM softfp。构建阶段由 [dnsmasq-install](asuswrt/release/src/router/Makefile) 调用 [install.sh](asuswrt/release/src/router/adguardhome/install.sh)，校验并安装官方 Linux ARMv7 程序和规则。[sing-box 安装脚本](asuswrt/release/src/router/singbox/install.sh) 在构建机验证上游归档和许可证，安装规则与许可文件，并清理旧构建残留的可执行文件。固件内置下载器 `bt10-core`，运行时将校验通过的 sing-box 安装到 `/var/run/bt10-singbox/core/sing-box`。
 
 仓库包含四份过滤列表。StevenBlack 的部分上游数据有署名和非商业使用要求，见 [来源及许可说明](asuswrt/release/src/router/adguardhome/licenses/StevenBlack-sources.txt)。构建机用 curl 获取 [固定版本的第五份列表](https://raw.githubusercontent.com/AdguardTeam/HostlistsRegistry/7554c9e76bc773124d2b2a7eb258805ce9fe8f77/assets/filter_33.txt)，并核验 [SHA-256](asuswrt/release/src/router/adguardhome/StevenBlack.sha256)。离线构建可提前下载同一文件，运行构建命令前执行 `export BT10_STEVENBLACK_FILE=/absolute/path/to/filter_33.txt`。安装包校验失败时构建会中止。
 
@@ -261,15 +268,19 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-### R15 固件体积与升级空间
+### R16 固件体积与升级空间
 
-BT10 的 NAND SquashFS 测试包从 R14 的 90,780,396 字节缩小到 **80,771,532 字节（77.03 MiB）**。未改动分区、JFFS 或运行时服务。两套应用、五份广告过滤列表、250 个地区库和四份补充规则仍内置在镜像中。
+BT10 的 NAND SquashFS 测试包从 R15 的 80,771,532 字节（77.03 MiB）缩小到 **65,087,948 字节（62.07 MiB）**，减少 14.96 MiB。只有 sing-box 主程序改为联网安装。地区库、补强规则、广告过滤列表和 AdGuard Home 仍内置。分区大小不变。
+
+按默认 50 MiB JFFS 卷计算，初次缓存前需要约 30.86 MiB 可用空间。当前主程序归档与两套已更新的地区及补强规则合计约 31.75 MiB，文件系统和其他数据还会占用空间。用 `df -k /jffs` 核对，升级后等界面显示“已保存离线缓存”再重启。首次联网安装或升级前检查可用内存至少 144 MiB，离线恢复前检查至少 112 MiB。
+
+沿用 R15 的无损压缩方案。
 
 - BT10 的 NAND 启动包改用 U-Boot 已支持的 LZMA 压缩内核。保留 BT10 和 96766 回退设备树、U-Boot 设备树、ATF 和 U-Boot，省去 20 份其他板型的 Linux 设备树。
 - [主机构建工具](asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs/)对 1 MiB 的 SquashFS 数据块试用多组 XZ 参数和 ARM BCJ 过滤，逐块保留最短结果。BT10 的内核增加相应的解码支持。该步骤会增加主机打包耗时。
 - [内置地区规则](asuswrt/release/src/router/singbox/geo/SOURCES.md)保留 SRS v2 和 zlib 格式，使用存储块交给外层 XZ 压缩。安装脚本核对原文件哈希和每个文件的解码内容。JFFS 上的定时更新仍使用原有格式。
 
-**请勿从 R14 直接升级到 R15。** 256 MiB NAND 还需容纳引导、系统数据、JFFS、UBI 管理开销和旧固件。按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各额外 1 MiB 估算，三种块与页大小组合下，保留 39437 原厂固件预计余 17.23–19.50 MiB，保留 R14 预计缺 6.54–8.72 MiB。两份 R15 预计仅余 0.97–3.15 MiB。实际还要看设备分区、坏块、卷预留和写入顺序。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查。切勿删除系统卷或绕过升级校验。
+256 MiB NAND 还需容纳引导、系统数据、JFFS、UBI 管理开销和旧固件。按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各额外 1 MiB 估算，三种块与页大小组合下，保留 39437 原厂固件并写入 R16 预计余 31.99–34.39 MiB，保留 R14 预计余 6.05–8.36 MiB，保留 R15 预计余 15.74–18.04 MiB。估算不保证设备接受镜像或可以启动。实际还要看分区、坏块、卷预留和写入顺序。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查。切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -319,6 +330,11 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 ```bash
 # ADGUARD_HOME 指向上面解压的主机版 AdGuard Home，联动测试需要 iptables-legacy-restore
 python3 adguardhome/tests/dns_proxy.py "$SING_BOX" "$ADGUARD_HOME"
+# 主程序下载测试需要 libcurl、json-c、OpenSSL 和 zlib 开发包
+python3 singbox/tests/core_fetch.py
+python3 singbox/tests/core_unpack.py
+python3 singbox/tests/core_lifecycle.py
+python3 singbox/tests/core_activation.py
 python3 singbox/tests/config.py "$SING_BOX"
 python3 singbox/tests/server.py "$SING_BOX"
 python3 singbox/tests/server_keys.py "$SING_BOX"

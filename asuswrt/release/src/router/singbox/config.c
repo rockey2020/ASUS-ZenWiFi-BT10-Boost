@@ -247,6 +247,9 @@ static Json *read_private_json(const char *path)
 #include "geo/store.h"
 #include "catalog.h"
 #include "geo/job.h"
+#ifdef SB_MANAGED_CORE
+#include "core/job.h"
+#endif
 
 static Json *read_profile(void)
 {
@@ -868,7 +871,13 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	json_object_object_add(response,"regions",region_list());
 	json_object_object_add(response,"geo",geo_info(0));
 	json_object_object_add(response,"feeds",geo_info(1));
+#ifdef SB_MANAGED_CORE
+	Json *core=core_info();
+	json_object_object_add(response,"core",core);
+	json_object_object_add(response,"version",json_object_new_string(str(core,"version")));
+#else
 	json_object_object_add(response,"version",json_object_new_string(SB_VERSION));
+#endif
 	json_object_object_add(response,"running",json_object_new_boolean(running));
 	json_object_object_add(response,"failed",json_object_new_boolean(!running && !access(SB_RUNTIME "/failed",F_OK)));
 	json_object_object_add(response,"lan_ip",json_object_new_string(srv_lan_ip(ip) ? ip : ""));
@@ -1009,6 +1018,17 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		err = "Service busy or runtime directory unavailable";
 		goto done;
 	}
+#ifdef SB_MANAGED_CORE
+	if (word(action,"core_install core_check core_upgrade")) {
+		err=core_action(p,action);
+		if (!err) result=status_response(catalog=read_profile(),lan_ip,running);
+		goto done;
+	}
+	if (access(SB_BINARY,X_OK) && word(action,"start restart check test save select srv_save srv_start geo_update feeds_update")) {
+		err="Install sing-box first";
+		goto done;
+	}
+#endif
 	if (!strncmp(action,"srv_",4)) {
 		result=srv_request(p,lan_ip,http_port,https_port,notify,&err);
 		goto done;

@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Exercise core CGI, watchdog scheduling and the real worker in a private tree.
+
+Only HTTPS, archive extraction and PID 1 are fixtures. Run core_fetch.py,
+core_unpack.py and core_activation.py for the corresponding component tests.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess as sp
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+SRC = HERE.parent
+CORE = SRC / "core"
+BASE = "1.14.10"
+NEXT = "1.14.11"
+
+STUB = r'''
+#include "state.h"
+#include "unpack.h"
+#include <sys/statvfs.h>
+
+int __real_rename(const char *, const char *);
+int __wrap_rename(const char *src, const char *dest)
+{
+    if (getenv("CUT") && !strcmp(dest,getenv("CUT"))) _exit(80);
+    return __real_rename(src,dest);
+}
+int __real_statvfs(const char *, struct statvfs *);
+int __wrap_statvfs(const char *path, struct statvfs *s)
+{
+    if (__real_statvfs(path,s)) return -1;
+    if (getenv("FREE_MIB"))
+        s->f_bavail=atoi(getenv("FREE_MIB"))*1024UL*1024/s->f_frsize;
+    return 0;
+}
+
+int core_latest(struct core_asset *a)
+{
+    if (getenv("METADATA_FAIL")) return -1;
+    const char *v=getenv("LATEST");
+    snprintf(a->version,sizeof(a->version),"%s",v ? v : "1.14.11");
+    a->size=CORE_BASE_SIZE;
+    if (!strcmp(a->version,SB_VERSION)) strcpy(a->digest,CORE_BASE_SHA);
+    else memset(a->digest,'a',64);
+    if (getenv("CHANGED")) a->digest[0]='b';
+    return 0;
+}
+
+static int fetch(const struct core_asset *a, int fd, void (*progress)(int), int bootstrap)
+{
+    FILE *fp=fopen(SB_ROOT "/events","a");
+    if (!fp) return -1;
+    fprintf(fp,"%s %s\n",bootstrap ? "static" : "normal",a->version);
+    fclose(fp);
+    progress(25);
+    while (!access(SB_ROOT "/stall",F_OK)) usleep(10000);
+    if (write(fd,a->digest,64)!=64 || getenv("INTERRUPT")) return -1;
+    if (getenv("BAD_DOWNLOAD")) return -2;
+    if (ftruncate(fd,a->size)) return -1;
+    progress(100);
+    return 0;
+}
+
+int core_fetch(const struct core_asset *a, int fd, void (*progress)(int))
+{
+    return fetch(a,fd,progress,0);
+}
+
+int core_bootstrap(const struct core_asset *a, int fd, void (*progress)(int))
+{
+    return fetch(a,fd,progress,1);
+}
+
+int core_unpack(const char *archive, const char *dest, const struct core_asset *a)
+{
+    char hash[64];
+    int in=open(archive,O_RDONLY);
+    if (in<0) return -1;
+    int ok=read(in,hash,sizeof(hash))==sizeof(hash) && !memcmp(hash,a->digest,64);
+    close(in);
+    if (!ok || getenv("BAD_ARCHIVE")) return -2;
+    FILE *f=fopen(dest,"wx");
+    if (!f) return -1;
+    fprintf(f,"#!/bin/sh\n"
+              "case \"$1\" in\n"
+              "version) echo 'sing-box version %s'\n"
+              "echo 'Environment: go1 linux/arm'\n"
+              "echo 'Tags: with_quic with_utls' ;;\n"
+              "check) test \"$2\" = '-c' && test -r \"$3\" && ! grep -qx reject \"$3\" ;;\n"
+              "*) exit 2 ;;\n"
+              "esac\n",getenv("WRONG_VERSION") ? "0.0.0" : a->version);
+    return fclose(f) || chmod(dest,0500) ? -1 : 0;
+}
+'''
+
+CLI = r'''
+#define main api_main
+#include "config.c"
+#undef main
+int main(int argc, char **argv)
+{
+    if (argc==2 && (!strcmp(argv[1],"cold") || !strcmp(argv[1],"online"))) {
+        sb_core_schedule(!strcmp(argv[1],"online"));
+        return 0;
+    }
+    return api_main(argc,argv);
+}
+'''
+
+
+def exercise(root):
+    worker, cli = root / "worker", root / "cli"
+    (root / "var/run").mkdir(parents=True)
+    (root / "jffs").mkdir()
+    (root / "fake.c").write_text(STUB)
+    (root / "entry.c").write_text(CLI)
+    flags = ["cc", "-std=gnu99", "-Wall", "-Wextra", "-Werror", "-O2",
+             f'-DSB_ROOT="{root}"', f'-DCORE_WORKER="{worker}"']
+    sdk = os.getenv("JSON_C_FLAGS") or sp.check_output(
+        ["pkg-config", "--cflags", "--libs", "json-c"], text=True)
+    sp.run([*flags, "-DCORE_TEST_FS", "-I", CORE, CORE / "worker.c", root / "fake.c",
+            "-Wl,--wrap=rename", "-Wl,--wrap=statvfs", "-o", worker], check=True)
+    sp.run([*flags, "-I", HERE, root / "entry.c", SRC / "config.c", *shlex.split(sdk),
+            "-lssl", "-lcrypto", "-o", cli], check=True)
+    run = root / "var/run/bt10-singbox"
+    core = run / "core"
+    disk = root / "jffs/bt10-singbox"
+    archive, binary = disk / "core.tar.gz", core / "sing-box"
+    events, stall = root / "events", root / "stall"
+
+    def call(body, **env):
+        return sp.check_output([cli, body], text=True, env=dict(os.environ, **env))
+
+    def request(action=None, ok=True, env=None, expected_notify=0, **fields):
+        body = json.dumps(dict(action=action, **fields)) if action else "get"
+        notify, raw = call(body, **(env or {})).split("\n", 1)
+        reply = json.loads(raw)
+        assert int(notify) == expected_notify and reply["ok"] is ok, (body, reply)
+        return reply
+
+    def done(version, state="ready", error="", trial=None):
+        deadline = time.monotonic()+15
+        while time.monotonic() < deadline:
+            if (core / "activate").exists():
+                assert trial in ("accept", "reject"), "unexpected activation"
+                with (core / "apply.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    if trial == "accept":
+                        (core / "candidate").replace(binary)
+                        shutil.copyfile(core / "activate", core / "current")
+                    (core / "activate").rename(core / ("accepted" if trial == "accept" else "rejected"))
+                trial = None
+            info = request()["core"]
+            if info["state"] not in ("checking", "applying", "downloading"):
+                assert (info["version"], info["state"], info["error"]) == (version, state, error), info
+                assert trial is None
+                # A worker may have published the final result but still
+                # hold the inherited flock until it actually exits.
+                with (core / "worker.lock").open("r") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        time.sleep(.01)
+                        continue
+                return info
+            time.sleep(.02)
+        raise AssertionError(info)
+
+    assert request()["core"]["state"] == "missing"
+    request("core_install", ok=False, url="http://example.invalid")
+    request("core_check", ok=False)
+    request("core_upgrade", ok=False, version=NEXT)
+    call("cold")
+    done("", "waiting", "clock")
+    assert not events.exists()
+    for target in (core / "current", binary):
+        call("online", CUT=str(target))
+        done("", "failed", "interrupted")
+        assert not binary.exists()
+        (core / "status").unlink()  # expire watchdog cooldown
+    events.unlink()
+    print("PASS interrupted metadata and executable publication allow automatic retry")
+    stall.touch()
+    try:
+        call("online")
+        limit = time.monotonic()+5
+        while request()["core"]["progress"] != 25:
+            assert time.monotonic() < limit
+            time.sleep(.01)
+        request("core_install", ok=False)
+        call("online")
+    finally:
+        stall.unlink()
+    assert done(BASE)["cached"]
+    assert events.read_text().splitlines() == ["normal " + BASE]
+    first = binary.read_bytes()
+    stamp = archive.stat().st_mtime_ns
+    shutil.rmtree(run)
+    call("cold", INTERRUPT="1")
+    assert done(BASE)["cached"] and binary.read_bytes() == first
+    assert len(events.read_text().splitlines()) == 1 and archive.stat().st_mtime_ns == stamp
+    print("PASS cold boot, first online install, single worker, no offline redownload or rewrite")
+
+    request("core_upgrade", ok=False, version=NEXT)
+    # A delayed service event from an interrupted worker must not be
+    # interpreted as an authorized trial when the next job takes the lock.
+    shutil.copyfile(core / "current", core / "activate")
+    request("core_check", env={"LATEST": "1.13.99"})
+    assert not (core / "activate").exists()
+    done(BASE, "failed", "verify")
+    request("core_check", env={"METADATA_FAIL": "1"})
+    done(BASE, "failed", "network")
+    request("core_check")
+    assert done(BASE)["latest"] == NEXT
+    request("core_upgrade", ok=False, version=BASE)
+    request("core_upgrade", ok=False, version="1.15.0")
+    request("core_upgrade", ok=False, version=NEXT, digest="a"*64)
+    for env in ({"LATEST": "1.14.12"}, {"CHANGED": "1"}):
+        request("core_upgrade", version=NEXT, env=env)
+        assert not done(BASE, "failed", "verify")["latest"]
+        request("core_upgrade", ok=False, version=NEXT)
+        request("core_check")
+        done(BASE)
+    assert events.read_text().splitlines() == ["normal " + BASE]
+    print("PASS only approved official asset accepted, downgrade and stale version/digest rejected")
+
+    def upgrade(**env):
+        request("core_upgrade", version=NEXT, env=env)
+
+    for mode, reason in [("INTERRUPT", "network"), ("BAD_DOWNLOAD", "verify"),
+                         ("BAD_ARCHIVE", "verify"), ("WRONG_VERSION", "check")]:
+        upgrade(**{mode: "1"})
+        done(BASE, "failed", reason)
+        assert not (core / "download").exists() and not (core / "candidate").exists()
+    client, server = run / "config.json", run / "server/config.json"
+    server.parent.mkdir(exist_ok=True)
+    for config in (client, server):
+        config.write_text("reject")
+        upgrade()
+        done(BASE, "failed", "check")
+        config.write_text("{}")
+    upgrade()
+    done(BASE, "failed", "rollback", trial="reject")
+    assert binary.read_bytes() == first and archive.stat().st_mtime_ns == stamp
+    print("PASS interrupted fetch, invalid package, config incompatibility and trial failure retained old core")
+
+    upgrade(FREE_MIB="10")
+    assert done(NEXT, trial="accept")["cached"]
+    assert binary.read_bytes() != first
+    assert all(f.read_text() == "{}" for f in (client, server))
+    second = binary.read_bytes()
+    shutil.rmtree(run)
+    call("cold")
+    assert done(NEXT)["cached"] and binary.read_bytes() == second
+    print("PASS manual upgrade, low-space single archive replacement, offline restart on upgraded version")
+
+    request("save", enabled=True, mode="both", port=7890, expected_notify=1,
+            outbound=dict(type="socks", version="5", server="203.0.113.2", server_port=1080))
+    profile = disk / "profile.json"
+    saved = profile.read_bytes()
+    with archive.open("r+b") as f:
+        f.write(b"BAD")
+    shutil.rmtree(run)
+    call("cold")
+    done("", "waiting", "clock")
+    assert not binary.exists()
+    call("online", FREE_MIB="0")
+    assert not done(NEXT, "ready", "cache")["cached"]
+    assert events.read_text().splitlines()[-1] == "static " + NEXT
+    assert profile.read_bytes() == saved and call("dns_mode").strip() == "1"
+    request("core_install")
+    assert done(NEXT)["cached"]
+    shutil.rmtree(run)
+    call("cold", INTERRUPT="1")
+    assert done(NEXT)["cached"] and binary.read_bytes() == second
+    assert profile.read_bytes() == saved
+    print("PASS missing core with enabled profile uses DNS-independent bootstrap and preserves policy")
+    print("PASS corrupted cache rejected, RAM mode with insufficient JFFS, explicit cache retry")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise(Path(tmp))

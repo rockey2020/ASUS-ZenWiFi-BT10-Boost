@@ -1284,7 +1284,7 @@ OBJS += bcm_afc.o afc_coldreboot_monitor.o afc_heartbeat.o afc_data_collector.o
 BCMAFC_OBJS += bcm_afc.o
 endif
 
-all: $(if $(filter BT10,$(BUILD_NAME)),bt10-geo-update) PB rc $(if $(RTCONFIG_BRCM_HOSTAPD), $(WPS_PBCD)) init.prep
+all: $(if $(filter BT10,$(BUILD_NAME)),bt10-geo-update bt10-core) PB rc $(if $(RTCONFIG_BRCM_HOSTAPD), $(WPS_PBCD)) init.prep
 
 PB:
 	[ ! -d prebuild ] || cp prebuild/* ./
@@ -1318,6 +1318,9 @@ ifeq ($(BUILD_NAME),BT10)
 	@install -D bt10-geo-update $(INSTALLDIR)/usr/sbin/bt10-geo-update
 	@$(STRIP) $(INSTALLDIR)/usr/sbin/bt10-geo-update
 	@chmod 0500 $(INSTALLDIR)/usr/sbin/bt10-geo-update
+	@install -D bt10-core $(INSTALLDIR)/usr/sbin/bt10-core
+	@$(STRIP) $(INSTALLDIR)/usr/sbin/bt10-core
+	@chmod 0500 $(INSTALLDIR)/usr/sbin/bt10-core
 endif
 
 ifeq ($(RTCONFIG_BRCM_HOSTAPD),y)
@@ -2018,7 +2021,7 @@ ifeq ($(RTCONFIG_AFC_POSITIONING),y)
 endif
 
 clean:
-	rm -f rc bt10-geo-update *.o .*.depend *.prep libconn_diag.so
+	rm -f rc bt10-geo-update bt10-core *.o .*.depend *.prep libconn_diag.so
 ifeq ($(RTCONFIG_BRCM_HOSTAPD),y)
 	rm -f $(WPS_PBCD)
 endif
@@ -2624,10 +2627,16 @@ bt10-geo-update: $(addprefix $(BT10_GEO)/,update.c fetch.c feeds.c convert.c sto
 		$(filter %.c,$^) -o $@ -L$(TOP)/curl/lib/.libs -L$(TOP)/zlib -L$(TOP)/openssl \
 		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 
-bt10_singbox.o: ../singbox/config.h bt10_server.h
+BT10_CORE := ../singbox/core
+bt10-core: $(addprefix $(BT10_CORE)/,worker.c fetch.c unpack.c state.h fetch.h unpack.h) ../singbox/config.h $(BT10_GEO)/store.h $(BT10_GEO)/regions.h
+	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/curl/include -I$(TOP)/zlib -I$(TOP)/openssl/include \
+		$(filter %.c,$^) -o $@ -L$(TOP)/curl/lib/.libs -L$(TOP)/zlib -L$(TOP)/openssl \
+		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
+
+bt10_singbox.o: ../singbox/config.h bt10_server.h bt10_core.h ../singbox/core/state.h ../singbox/core/fetch.h
 bt10_adguard.o: ../singbox/config.h bt10_doh.h
 firewall.o: bt10_doh.h
-bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h
+bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
 	@echo " [rc] CC $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 endif
