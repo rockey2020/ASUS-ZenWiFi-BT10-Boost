@@ -2,8 +2,10 @@
 
 基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/) 的 BT10 定制固件。主路由用 **AdGuard Home** 处理 DNS 和广告过滤，由华硕 DHCP 分配地址。内核默认启用 **BBR + FQ**。可选用 **sing-box** 代理上网或从外网连回家，代理和公网入口默认关闭。
 
+**[下载最新测试固件 R19（.pkgtb · 62.06 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r19/BT10_3.0.0.6_102_39437-sb11410r19_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r19) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r19/BT10_3.0.0.6_102_39437-sb11410r19_Boost_nand_squashfs.pkgtb.sha256) · [验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r19/BT10-R19-validation.md)
+
 > [!WARNING]
-> **R19 仅供 BT10 测试。** 已完成镜像打包（62.06 MiB），尚未在实机验证刷写、启动和恢复。安装前请备份配置、[核对空间](docs/updates.md#固件空间)并准备[原厂恢复方案](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。若设备拒绝校验，请停止安装。
+> **R19 仅供 BT10 测试。** 尚未在实机验证原厂验签、刷写、启动和恢复。安装前请备份配置、[核对空间](docs/updates.md#固件空间)并准备[原厂恢复方案](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。若设备拒绝校验，请停止安装。
 
 ## 首次使用
 
