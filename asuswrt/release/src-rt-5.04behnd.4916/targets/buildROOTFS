@@ -23,16 +23,24 @@ function squashfs_enabled()
 
 function mksquashfs_img()
 {
+local compressor="$HOSTTOOLS_DIR/mksquashfs"
+local cpu_limit=900
+local bt10_opts=()
+if [[ "$BUILD_NAME" == BT10 && -x "$TARGET_FS/usr/sbin/sing-box" && "$BRCM_IKOS" != y ]]; then
+    # Check the decoder and prepare the host tool before starting background jobs.
+    grep -qx 'CONFIG_XZ_DEC_ARM=y' "$BUILD_DIR/kernel/linux-4.19/.config" || {
+        echo "BT10 requires built-in XZ ARM BCJ support" >&2
+        exit 1
+    }
+    "$HOSTTOOLS_DIR/bt10-squashfs/build.sh" "$PROFILE_DIR" || exit 1
+    compressor="$PROFILE_DIR/bt10-mksquashfs"
+    cpu_limit=2700
+    python3 "$BUILD_DIR/router/singbox/squash-order.py" "$TARGET_FS" > "$PROFILE_DIR/bt10.sort" || exit 1
+    bt10_opts=(-b 1M -Xbcj arm -always-use-fragments -sort "$PROFILE_DIR/bt10.sort")
+fi
 parl_token_get
 (
 sqshimg_name="$1"
-# Both BT10 Go binaries are shipped intact. Use the largest block supported
-# by this kernel and pack similar files together to conserve NAND space.
-bt10_opts=()
-if [[ "$BUILD_NAME" == BT10 && -x "$TARGET_FS/usr/sbin/sing-box" ]]; then
-    python3 "$BUILD_DIR/router/singbox/squash-order.py" "$TARGET_FS" > "$PROFILE_DIR/bt10.sort" || exit 1
-    bt10_opts=(-b 1M -always-use-fragments -sort "$PROFILE_DIR/bt10.sort")
-fi
 if [ "$BRCM_IKOS" == "y" ]; then
     $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/$sqshimg_name -noappend -all-root
     $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/${sqshimg_name}.raw -noappend -all-root -noI -noD -noF -noX
@@ -41,10 +49,10 @@ if [ "$BRCM_IKOS" == "y" ]; then
     #-noF			do not compress fragment blocks
     #-noX			do not compress extended attributes
 else
-    (ulimit -t 900 ; $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/$sqshimg_name -noappend -all-root -comp xz "${bt10_opts[@]}")
+    (ulimit -t "$cpu_limit" ; "$compressor" "$TARGET_FS" "$PROFILE_DIR/$sqshimg_name" -noappend -all-root -comp xz "${bt10_opts[@]}")
     if [ $? -ne 0 ]; then
         echo "mksquashfs failed once"
-        (ulimit -t 900 ; $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/$sqshimg_name -noappend -all-root -comp xz "${bt10_opts[@]}")
+        (ulimit -t "$cpu_limit" ; "$compressor" "$TARGET_FS" "$PROFILE_DIR/$sqshimg_name" -noappend -all-root -comp xz "${bt10_opts[@]}")
         if [ $? -ne 0 ]; then
             echo "mksquashfs failed twice"
             touch ${SUBSHELL_ERR_PREFIX}.$$

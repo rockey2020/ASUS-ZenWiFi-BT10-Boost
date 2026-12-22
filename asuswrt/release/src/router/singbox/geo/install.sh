@@ -22,6 +22,9 @@ fi
 out="$dest/usr/share/sing-box/geo"
 install -d "$out"
 install -m 0644 NOTICE.txt CC-BY-4.0.txt "$out/"
-for region in $codes; do
-    install -m 0644 "rules/$region.srs" "$out/"
-done
+# Let SquashFS compress the ranges instead of an already compressed stream.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM HUP
+python3 -B stage.py "$tmp" $codes
+install -m 0644 "$tmp"/*.srs "$out/"

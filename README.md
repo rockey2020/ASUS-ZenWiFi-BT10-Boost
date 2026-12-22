@@ -8,7 +8,7 @@
 
 ## BT10 的 TCP 和队列默认值
 
-R14 在 BT10 的[机型构建配置](asuswrt/release/src-rt/Makefile)中内建 **BBR** 和 **FQ**。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 和 FQ-CoDel 仍然可用。其他机型沿用各自的配置。
+从 R14 起，BT10 的[机型构建配置](asuswrt/release/src-rt/Makefile)将 **BBR** 和 **FQ** 编入内核。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 和 FQ-CoDel 仍然可用。其他机型沿用各自的配置。
 
 BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建立的 TCP 出站连接。普通 NAT 转发的 TCP 拥塞控制由两端设备决定，UDP 和 QUIC 也不会因此改用内核 TCP BBR。华硕 QoS 可以为接口单独配置队列，多队列接口、虚拟接口和硬件加速路径也可能使用其他队列。
 
@@ -20,7 +20,7 @@ BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建�
 sh tools/check-bt10-bbr.sh "$HOME/bt10-build/asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19/.config"
 ```
 
-在已运行 R14 的 BT10 上，无参数运行[只读检查脚本](tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
+在已运行 R14 或 R15 的 BT10 上，无参数运行[只读检查脚本](tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
 
 ```sh
 cat /proc/sys/net/ipv4/tcp_congestion_control
@@ -242,7 +242,7 @@ BT10 的构建目标是 `96766GW.BT10`，用户空间使用 32 位 ARM softfp。
 
 官方包里 `asuswrt/release/src-rt-5.04behnd.4916/toolchains/brcm/` 下的三个 GCC 10.3 压缩包只有 Git LFS 指针。此处使用 [Asuswrt-Merlin/am-toolchains](https://github.com/Asuswrt-Merlin/am-toolchains) 的同版本工具链进行验证，尚未确认其与华硕原始二进制逐字节一致。
 
-建议在单独的 Linux x86_64 环境用普通用户执行。验证环境为 Debian 13。参考 [华硕依赖说明](asuswrt/README.TXT) 准备 GNU Make、GCC/G++、Bash、Git、Python 3、Autoconf、Automake、Libtool、Flex、Bison、gawk、bc、CMake、gettext、rsync、cpio、设备树编译器、U-Boot 工具及 ncurses、zlib、LZO、UUID、libelf 等开发包。
+建议在单独的 Linux x86_64 环境用普通用户执行。验证环境为 Debian 13。参考 [华硕依赖说明](asuswrt/README.TXT) 准备 GNU Make、GCC/G++、Bash、Git、Python 3、Autoconf、Automake、Libtool、Flex、Bison、gawk、bc、CMake、gettext、rsync、cpio、设备树编译器、U-Boot 工具及 ncurses、zlib、LZO、liblzma（Debian 的 liblzma-dev）、UUID、libelf 等开发包。
 
 在本仓库根目录用 Bash 执行以下命令。工具链和构建目录需放在仓库以外，使用不含空格的路径。
 
@@ -261,7 +261,15 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R14 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留 R6 至 R13 中的任一版本或另一份 R14 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
+### R15 固件体积与升级空间
+
+BT10 的 NAND SquashFS 测试包从 R14 的 90,780,396 字节缩小到 **80,771,532 字节（77.03 MiB）**。未改动分区、JFFS 或运行时服务。两套应用、五份广告过滤列表、250 个地区库和四份补充规则仍内置在镜像中。
+
+- BT10 的 NAND 启动包改用 U-Boot 已支持的 LZMA 压缩内核。保留 BT10 和 96766 回退设备树、U-Boot 设备树、ATF 和 U-Boot，省去 20 份其他板型的 Linux 设备树。
+- [主机构建工具](asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs/)对 1 MiB 的 SquashFS 数据块试用多组 XZ 参数和 ARM BCJ 过滤，逐块保留最短结果。BT10 的内核增加相应的解码支持。该步骤会增加主机打包耗时。
+- [内置地区规则](asuswrt/release/src/router/singbox/geo/SOURCES.md)保留 SRS v2 和 zlib 格式，使用存储块交给外层 XZ 压缩。安装脚本核对原文件哈希和每个文件的解码内容。JFFS 上的定时更新仍使用原有格式。
+
+**请勿从 R14 直接升级到 R15。** 256 MiB NAND 还需容纳引导、系统数据、JFFS、UBI 管理开销和旧固件。按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各额外 1 MiB 估算，三种块与页大小组合下，保留 39437 原厂固件预计余 17.23–19.50 MiB，保留 R14 预计缺 6.54–8.72 MiB。两份 R15 预计仅余 0.97–3.15 MiB。实际还要看设备分区、坏块、卷预留和写入顺序。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查。切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 

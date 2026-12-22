@@ -837,6 +837,7 @@ ifneq ($(strip $(bcm_uboot_pmcfw_code_addr)$(bcm_uboot_pmcfw_data_addr)),)
 	cp -f $(UB)/arch/arm/mach-bcmbca/pmc/pmc_firmware_$(BRCM_CHIP)* $(objdir)/binaries
 endif
 	./build/work/generate_linux_its --dir=obj/binaries/linux/ --chip=$(BRCM_CHIP) \
+		$(if $(bcm_uboot_linux_board),--linux-board=$(bcm_uboot_linux_board)) \
 		${rootfs_hash_opt} ${gen_keyring_opt} \
 		$(if $(bcm_uboot_rootfs_encrypt),--mapper=obj/binaries/dm.txt) \
 		$(if $(bcm_uboot_delg_sec_pol),--security_policy=../$(bcm_uboot_delg_sec_pol)) \

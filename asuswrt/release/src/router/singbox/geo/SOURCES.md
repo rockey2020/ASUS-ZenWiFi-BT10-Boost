@@ -24,7 +24,12 @@ Run `sh install.sh DESTDIR` from this directory. It verifies [SHA256SUMS](SHA256
 and matches the available codes to [regions.h](regions.h). It installs the
 binary SRS files and attribution into `/usr/share/sing-box/geo/` in the staging
 directory. Firmware builds use the checked-in sets and require no DB-IP
-download or compiler.
+download or compiler. On the build host, Python 3 with zlib rewrites only
+the SRS v2 compression envelope using stored DEFLATE blocks. This lets the
+outer SquashFS XZ compressor see the original IP ranges. The installer
+checks every decoded payload against the pinned source, byte for byte.
+The source hashes apply to the original files. The router reads the staged
+SRS files directly and keeps its existing compression for JFFS updates.
 
 ## Reproduction and full coverage check
 

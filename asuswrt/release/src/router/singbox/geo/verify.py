@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from rebuild import CSV_HASH, HERE, digest
+from stage import payload
 
 
 def add_range(ranges, first, last):
@@ -40,7 +41,10 @@ def verify(exe, csv, rules):
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)/"source.json"
         for code, expected in sorted(db.items()):
-            sp.run([exe, "rule-set", "decompile", "-o", out, rules/(code+".srs")], check=True)
+            name = code + ".srs"
+            if payload((rules/name).read_bytes()) != payload((HERE/"rules"/name).read_bytes()):
+                raise ValueError("SRS payload changed for " + code)
+            sp.run([exe, "rule-set", "decompile", "-o", out, rules/name], check=True)
             rule, = json.loads(out.read_text())["rules"]
             if set(rule) != {"ip_cidr"}:
                 raise ValueError("Unexpected selector for " + code)
