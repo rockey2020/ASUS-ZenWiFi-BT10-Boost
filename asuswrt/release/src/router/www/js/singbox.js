@@ -101,9 +101,16 @@
         el("relay-fields").appendChild(clone);
     }
 
+    function sameValue(a, b) {
+        if (a === b) return true;
+        if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+        return Object.keys(a).length === Object.keys(b).length &&
+            Object.keys(a).every(k => Object.prototype.hasOwnProperty.call(b, k) && sameValue(a[k], b[k]));
+    }
+
     function sameEndpoint(a, b) {
-        return !!a && !!b && ["type", "server", "server_port", "username", "tls", "transport"].every(
-            key => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+        return !!a && !!b && ["type", "server", "server_port", "username", "tls", "transport", "bt10_cert_sha256"]
+            .every(key => sameValue(a[key], b[key]));
     }
 
     function editor(prefix, target) {
@@ -137,6 +144,7 @@
             row("sni", tls, reality);
             row("alpn", tls);
             row("pin", !!val("pin"));
+            row("cert-hash", !!val("cert-hash"));
             row("fp", tls && t !== "hysteria2", reality);
             row("key", reality, true);
             row("sid", reality);
@@ -162,7 +170,8 @@
                 sni: tls.server_name, alpn: (tls.alpn || []).join(", "),
                 fp: tls.utls && tls.utls.enabled && tls.utls.fingerprint,
                 key: reality.public_key, sid: reality.short_id,
-                pin: tls.certificate_public_key_sha256 && tls.certificate_public_key_sha256[0]
+                pin: tls.certificate_public_key_sha256 && tls.certificate_public_key_sha256[0],
+                "cert-hash": o.bt10_cert_sha256
             };
             for (const k of Object.keys(values)) el(k).value = values[k] || "";
         }
@@ -182,6 +191,7 @@
                 const tls = o.tls = {enabled:true};
                 if (val("sni")) tls.server_name = val("sni");
                 if (val("pin")) tls.certificate_public_key_sha256 = [val("pin")];
+                if (val("cert-hash")) o.bt10_cert_sha256 = val("cert-hash");
                 if (val("alpn")) tls.alpn = val("alpn").split(",").map(x => x.trim()).filter(Boolean);
                 if (!el("fp").disabled && val("fp")) tls.utls = {enabled:true, fingerprint:val("fp")};
                 if (val("tls") === "reality") {
@@ -267,7 +277,8 @@
         const opts = {headers:{"X-BT10-SingBox":"1"}, cache:"no-store",
             credentials:"same-origin", redirect:"error", signal:controller.signal};
         if (body) {
-            if (body.action !== "result" && !body.action.startsWith("srv_") && saved && Number.isInteger(saved.revision)) {
+            if (body.action !== "result" && !body.action.startsWith("srv_") && body.revision === undefined &&
+                saved && Number.isInteger(saved.revision)) {
                 body.revision = saved.revision;
             }
             opts.method = "POST";
@@ -980,9 +991,17 @@
     function linkedNode(o, q) {
         const security = q.security || (tlsOnly(o.type) ? "tls" : "none");
         requireValue(["tls", "none", "reality"].includes(security), "不支持此连接安全选项。");
-        if ("pinSHA256" in q || "bt10spki" in q) {
-            requireValue(security === "tls" && q.bt10spki && (!("pinSHA256" in q) || validFingerprint(q.pinSHA256)),
+        if ("pinSHA256" in q || "pcs" in q || "bt10spki" in q) {
+            requireValue(security === "tls" && q.bt10spki && (!("pcs" in q) || o.type === "vless"),
                 "此链接缺少可用的证书公钥，请导入固定公钥的 sing-box 出站 JSON。");
+            for (const key of ["pinSHA256", "pcs"]) {
+                if (!(key in q)) continue;
+                const value = q[key];
+                requireValue(validFingerprint(value) || /^[0-9a-f]{64}$/i.test(value), "请检查证书 SHA-256 指纹。");
+                const hash = value.toUpperCase().replace(/:/g, "").match(/../g).join(":");
+                requireValue(!o.bt10_cert_sha256 || o.bt10_cert_sha256 === hash, "链接中的证书指纹不一致。");
+                o.bt10_cert_sha256 = hash;
+            }
         }
         if (security !== "none") {
             const tls = o.tls = {enabled:true};
@@ -1012,7 +1031,7 @@
         return typeof text === "string" && /^(?:[0-9a-f]{2}:){31}[0-9a-f]{2}$/i.test(text);
     }
 
-    function exportLink(o, fingerprint) {
+    function exportLink(o) {
         validateNode(o);
         const tls = o.tls || {}, reality = tls.reality, ws = o.transport;
         const host = ws && ws.headers && ws.headers.Host;
@@ -1044,13 +1063,21 @@
         if (o.type === "vless" || o.type === "trojan") {
             q.set("security", reality ? "reality" : tls.enabled ? "tls" : "none");
             q.set("type", ws ? "ws" : "tcp");
+            if (reality) q.set("headerType", "none");
+        }
+        if (o.type === "hysteria2") {
+            q.set("security", "tls");
+            q.set("insecure", "0");
         }
         if (o.flow) q.set("flow", o.flow);
         if (ws) q.set("path", ws.path || "/");
         if (host) q.set("host", host);
         if (tls.server_name) q.set("sni", tls.server_name);
         if (tls.certificate_public_key_sha256) {
-            if (fingerprint) q.set("pinSHA256", fingerprint);
+            if (o.bt10_cert_sha256) {
+                q.set("pinSHA256", o.bt10_cert_sha256);
+                if (o.type === "vless") q.set("pcs", o.bt10_cert_sha256.replace(/:/g, "").toLowerCase());
+            }
             q.set("bt10spki", tls.certificate_public_key_sha256[0]);
         }
         if (alpn) q.set("alpn", alpn);
@@ -1061,6 +1088,7 @@
         }
         const server = o.server.includes(":") ? "[" + o.server + "]" : o.server;
         return proto + "://" + (user ? user + "@" : "") + server + ":" + o.server_port +
+            (o.type === "hysteria2" ? "/" : "") +
             (q.toString() ? "?" + q.toString().replace(/\+/g, "%20") : "") +
             (o.tag ? "#" + encodeURIComponent(o.tag) : "");
     }
@@ -1090,7 +1118,7 @@
             requireValue(q[k] === undefined, "分享链接中有重复参数。");
             q[k] = v;
         }
-        fields(q, "type security encryption flow sni fp pbk sid alpn host path insecure allowInsecure headerType pinSHA256 bt10spki");
+        fields(q, "type security encryption flow sni fp pbk sid alpn host path insecure allowInsecure headerType pinSHA256 pcs bt10spki");
         requireValue((!q.encryption || q.encryption === "none") && (!q.headerType || q.headerType === "none")
             && [q.insecure, q.allowInsecure].every(x => !x || x === "0" || x === "false"),
             "不支持此加密选项或跳过证书验证。");
@@ -1120,8 +1148,30 @@
         return Array.from(el(id).options).some(option => option.value === value);
     }
 
+    function canonicalHost(host) {
+        return host.includes(":") ? new URL("http://[" + host + "]/").hostname : host.toLowerCase();
+    }
+
+    function checkHops(outbound, via) {
+        requireValue(outbound.type !== via.type || canonicalHost(outbound.server) !== canonicalHost(via.server) ||
+            outbound.server_port !== via.server_port, "出口和中转不能是同一个节点。");
+        requireValue(outbound.type !== "hysteria2" || via.type !== "http", "Hysteria 2 需要支持 UDP 的中转节点。");
+    }
+
     function importNode(text) {
         requireValue(text.length > 0 && text.length <= 24576, "请检查节点长度。");
+        if (text.startsWith("bt10://")) {
+            const url = new URL(text);
+            const params = url.searchParams;
+            requireValue(importer === exit && text.startsWith("bt10://chain?") && !url.hash &&
+                Array.from(params).length === 3 && params.get("v") === "1" &&
+                params.get("outbound") && params.get("relay"), "请从出口节点导入完整的 BT10 双跳链接。");
+            // Only two ordinary proxy URIs. No nested profiles, rules, or server-side fetches.
+            const outbound = validateNode(shareLink(params.get("outbound")));
+            const via = validateNode(shareLink(params.get("relay")));
+            checkHops(outbound, via);
+            return {outbound, relay:via};
+        }
         const o = text.startsWith("{") ? JSON.parse(text) : shareLink(text);
         return validateNode(o);
     }
@@ -1133,7 +1183,11 @@
             hysteria2:"password", trojan:"password", vless:"uuid flow", vmess:"uuid security"
         };
         requireValue(validOption("type", t), "请提供单个支持的出站节点。");
-        fields(o, "type tag server server_port tls transport " + strings[t] + (t === "vmess" ? " alter_id" : ""));
+        fields(o, "type tag server server_port tls transport bt10_cert_sha256 " + strings[t] + (t === "vmess" ? " alter_id" : ""));
+        if ("bt10_cert_sha256" in o) {
+            requireValue(tls && tls.certificate_public_key_sha256 && validFingerprint(o.bt10_cert_sha256),
+                "证书指纹必须与证书公钥校验值一起导入。");
+        }
         for (const key of ("tag server " + strings[t]).split(" ")) {
             requireValue(!(key in o) || typeof o[key] === "string", "节点字段应为字符串。");
         }
@@ -1221,11 +1275,11 @@
     function scanned(text) {
         stopCamera();
         try {
-            importNode(text.trim());
+            const decoded = importNode(text.trim());
             el("source").value = text.trim();
-            scanStatus("已识别节点。请核对内容后填入表单。");
+            scanStatus(decoded.relay ? "已识别双跳链接。将同时填入出口和中转。" : "已识别节点。请核对内容后填入表单。");
         } catch (_) {
-            importFailure("二维码中没有受支持的单个节点。");
+            importFailure("二维码中没有可用的节点或双跳链接。");
         }
     }
 
@@ -1307,10 +1361,14 @@
         event.preventDefault();
         try {
             const node = importNode(val("source"));
-            importer.fill(node, false);
+            if (node.relay) {
+                exit.fill(node.outbound, false);
+                setRelay(true);
+                relay.fill(node.relay, false);
+            } else importer.fill(node, false);
             dialog.close();
             change();
-            notice("已填入节点。请核对服务器和端口，再检查或保存配置。");
+            notice(node.relay ? "已填入出口和中转节点。请核对两跳配置。" : "已填入节点。请核对服务器和端口，再检查或保存配置。");
         } catch (e) {
             importFailure(e.constructor === Error ? e.message : "无法解析，请检查分享链接或出站 JSON。");
         }
@@ -1333,6 +1391,9 @@
         srv("export").hidden = srv("permission").hidden = srv("json").hidden = true;
         code.width = code.height = 1;
         el("share-name").textContent = "";
+        el("share-detail").textContent = el("chain-note").textContent = "";
+        el("chain-choice").hidden = true;
+        el("include-relay").checked = el("include-relay").disabled = false;
         el("share-content").hidden = el("copy").hidden = el("download").hidden = true;
         el("reveal").hidden = el("reveal").disabled = false;
         shareStatus("");
@@ -1343,6 +1404,13 @@
         if (share.open) share.close();
     }
 
+    function describeChain() {
+        el("chain-note").textContent = el("include-relay").checked ?
+            "BT10 双跳链接和二维码包含出口与中转的两套凭据。仅在可信的 BT10 上导入。" :
+            "只分享出口节点。接收方不会获得中转地址和凭据。";
+    }
+    el("include-relay").onchange = describeChain;
+
     function shareDialog(editor) {
         const fields = el(editor === exit ? "fields" : "relay-fields");
         for (const control of fields.querySelectorAll("input, select")) {
@@ -1352,7 +1420,12 @@
             clearShare();
             const node = editor.node();
             const name = label(node, "");
-            draft = {target:editor.target, node, id:editing};
+            draft = {target:editor.target, node, id:editing, revision:saved.revision};
+            if (editor === exit && chained()) {
+                el("chain-choice").hidden = false;
+                el("include-relay").checked = true;
+                describeChain();
+            }
             el("share-title").textContent = editor === exit ? "分享出口节点" : "分享中转节点";
             el("share-name").textContent = name + " · " + node.type.toUpperCase();
             share.showModal();
@@ -1365,12 +1438,40 @@
     el("relay-share").onclick = () => shareDialog(relay);
     el("dismiss").onclick = closeShare;
     share.onclose = clearShare;
+    async function revealedNode(current, target, original) {
+        const node = {...original};
+        const key = uuidType(node.type) ? "uuid" : "password";
+        if (node[key] === mask) {
+            const response = await request({action:"share", target, id:current.id, revision:current.revision});
+            requireValue(current.id === response.id && sameEndpoint(node, response.node) &&
+                response.node[key] && response.node[key] !== mask,
+                "节点信息已变化，请关闭后重新读取。");
+            node[key] = response.node[key];
+        }
+        return node;
+    }
+
+    // A QR encodes exactly the copied URI. Refuse to publish it if the
+    // importer would silently drop any field, including either TLS pin.
+    function completeLink(node) {
+        const text = exportLink(node);
+        const parsed = validateNode(shareLink(text));
+        if (!node.tag && !parsed.tag) delete parsed.tag;
+        // URL normalizes IPv6 literals, including embedded dotted IPv4 tails.
+        if (node.server.includes(":") && canonicalHost(node.server) === canonicalHost(parsed.server))
+            parsed.server = node.server;
+        requireValue(sameValue(node, parsed), "分享链接无法完整保留连接信息，请检查节点配置。");
+        return text;
+    }
+
     el("reveal").onclick = async () => {
         const current = draft;
         if (!current) return;
         el("reveal").disabled = true;
+        const pair = !current.server && current.target === "outbound" && el("include-relay").checked;
+        el("include-relay").disabled = true;
         try {
-            let node = {...current.node}, fingerprint;
+            let node, fingerprint, via;
             if (current.server) {
                 const response = await request({action:"srv_share", id:current.id, srv_revision:current.revision});
                 if (draft !== current || !share.open) return;
@@ -1380,19 +1481,31 @@
                 requireValue(response.id === item.id && node.server === item.host && node.server_port === item.port &&
                     node.type === (item.type === "hysteria2" ? "hysteria2" : "vless") && node.tls &&
                     (item.type === "reality" ? node.tls.reality && node.tls.server_name === item.sni &&
-                        node.flow === "xtls-rprx-vision" : node.tls.certificate_public_key_sha256 &&
-                        validFingerprint(fingerprint) && (item.type !== "ws" || node.transport && node.transport.path === item.path)),
+                        node.flow === "xtls-rprx-vision" && node.tls.utls && node.tls.utls.fingerprint === "chrome" &&
+                        /^[A-Za-z0-9_-]{43}$/.test(node.tls.reality.public_key) &&
+                        /^[0-9a-f]{16}$/.test(node.tls.reality.short_id) :
+                        node.tls.certificate_public_key_sha256 && node.tls.server_name === item.host &&
+                        validFingerprint(fingerprint) && sameValue(node.tls.alpn, [item.type === "ws" ? "http/1.1" : "h3"]) &&
+                        (item.type !== "ws" || node.transport && node.transport.path === item.path &&
+                            node.transport.headers && node.transport.headers.Host === item.host)),
                     "服务端配置或证书信息已变化，请关闭后重新读取。");
-            }
-            const key = uuidType(node.type) ? "uuid" : "password";
-            if (!current.server && node[key] === mask) {
-                const response = await request({action:"share", target:current.target, id:current.id});
+            } else {
+                const relayDraft = pair && relay.node();
+                if (pair) {
+                    requireValue(sameEndpoint(relayDraft, selectedNode() && selectedNode().relay) ||
+                        (current.node.password !== mask && current.node.uuid !== mask),
+                        "中转已变化，请重新输入出口凭据后再分享双跳。");
+                }
+                node = await revealedNode(current, current.target, current.node);
                 if (draft !== current || !share.open) return;
-                requireValue(current.id === response.id && sameEndpoint(node, response.node) && response.node[key] && response.node[key] !== mask,
-                    "节点信息已变化，请关闭后重新读取。");
-                node[key] = response.node[key];
+                if (pair) via = await revealedNode(current, "relay", relayDraft);
+                if (draft !== current || !share.open) return;
             }
-            const text = exportLink(node, fingerprint);
+            let text = completeLink(fingerprint ? {...node, bt10_cert_sha256:fingerprint} : node);
+            if (pair) {
+                checkHops(node, via);
+                text = "bt10://chain?" + new URLSearchParams({v:"1", outbound:text, relay:completeLink(via)});
+            }
             requireValue(text.length <= 24576, "链接过长，无法分享。");
             if (current.server) {
                 srv("export").hidden = false;
@@ -1400,7 +1513,10 @@
                 srv("cert").hidden = srv("copy-pin").hidden = !fingerprint;
                 srv("fingerprint").value = fingerprint || "";
             }
-            el("reveal").hidden = true;
+            el("chain-choice").hidden = el("reveal").hidden = true;
+            el("share-detail").textContent = pair ? "BT10 双跳 · 含出口和中转的完整连接信息" :
+                current.server ? (fingerprint ? "包含认证信息、证书指纹和公钥校验值" :
+                    "包含 UUID、流控、SNI、浏览器指纹、Reality 公钥和短 ID") : "单节点 · 包含完整连接信息";
             el("share-content").hidden = el("copy").hidden = false;
             link.value = text;
             code.hidden = el("download").hidden = true;
@@ -1413,6 +1529,7 @@
             }
         } catch (e) {
             if (draft !== current) return;
+            el("include-relay").disabled = false;
             el("reveal").disabled = false;
             shareStatus(e.constructor === Error ? e.message : "无法生成分享链接，请检查节点信息。", true);
         }

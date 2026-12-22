@@ -3,8 +3,10 @@
 from pathlib import Path
 import base64
 import io
+import random
 import shutil
 import sys
+from urllib.parse import quote, urlencode
 
 from playwright.sync_api import sync_playwright
 
@@ -36,6 +38,18 @@ def cross_test(page):
     data = Image.open(io.BytesIO(base64.b64decode(png)))
     assert zxingcpp.read_barcode(data).bytes == SAMPLE.encode()
     print("PASS independent Segno ECI 26 input and ZXing-C++ output")
+
+
+def pinned_samples():
+    # Reproducible synthetic credentials whose original best-mask symbols
+    # confused our QR finder. No real server details are present.
+    for seed in (4, 48, 56, 129, 133, 147):
+        rng = random.Random(seed)
+        token = base64.urlsafe_b64encode(rng.randbytes(32)).decode().rstrip("=")
+        params = dict(security="tls", insecure="0", sni="home.example.net",
+                      pinSHA256=rng.randbytes(32).hex(":").upper(),
+                      bt10spki=base64.b64encode(rng.randbytes(32)).decode(), alpn="h3")
+        yield "hysteria2://" + token + "@home.example.net:12443/?" + urlencode(params) + "#" + quote("随身手机")
 
 
 def test(page):
@@ -104,6 +118,13 @@ def test(page):
         }
     }""", SAMPLE)
     print("PASS UTF-8, long payloads, PNG/JPEG/WebP, screenshots, video, invalid inputs")
+    for sample in pinned_samples():
+        assert page.evaluate("""async text => {
+            const c = document.querySelector("canvas");
+            SBQR.draw(c, text);
+            return SBQR.file(await new Promise(resolve => c.toBlob(resolve)));
+        }""", sample) == sample
+    print("PASS six pinned credential QR patterns that require alternate masks")
     cross_test(page)
     assert all(url.startswith("blob:") for url in requests), "Unexpected QR network access"
     print("PASS no external requests")

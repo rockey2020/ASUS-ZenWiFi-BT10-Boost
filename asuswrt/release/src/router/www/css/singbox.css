@@ -203,6 +203,10 @@
 }
 #sb #sb-video { max-height: 30vh; }
 #sb #sb-code { image-rendering: pixelated; }
+#sb #sb-chain-choice { margin: 12px 0; padding: 12px; background: #152b3a; border-radius: 6px; }
+#sb #sb-chain-choice label { display: flex; gap: 8px; align-items: center; }
+#sb #sb-chain-note { margin: 6px 0 0; color: #ffbdab; }
+#sb #sb-share-detail { color: #70e3dd; overflow-wrap: anywhere; }
 #sb textarea#sb-link { height: auto; min-height: 80px; font: 14px/1.5 ui-monospace, monospace; resize: vertical; }
 @media (max-width: 580px) {
   #sb :is(.sb-toolbar, .sb-scan-tools, dialog, #sb-connect) button { padding: 6px 10px; }

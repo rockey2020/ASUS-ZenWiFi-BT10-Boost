@@ -11,6 +11,10 @@ Only the encoder and decoder are bundled. A short patch in `rebuild.sh`
 recognizes UTF-8 ECI 26 from third-party QR apps and rejects other ECI values.
 The original reader does not support ECI segments.
 
+Before showing or downloading a QR, the wrapper checks that the local decoder
+recovers the entire URI. If a matrix confuses the finder detector, it retries
+with the other standard masks. This never shortens or alters the payload.
+
 Firmware builds consume the prebuilt files after checking [SHA256SUMS](SHA256SUMS).
 For a manual rebuild, run `./rebuild.sh` on Linux x86_64 with curl, tar,
 GNU sed and sha256sum. It downloads the published QR and esbuild 0.28.2

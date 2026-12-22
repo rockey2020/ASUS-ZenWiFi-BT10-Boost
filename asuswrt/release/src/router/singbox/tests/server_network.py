@@ -64,7 +64,7 @@ def handshake(stack, root):
     return server
 
 
-def create(cli):
+def create(cli, exporter=None):
     revision = 0
     env = dict(os.environ, LAN=LAN, WAN='', WAN_IF='')
 
@@ -84,12 +84,15 @@ def create(cli):
             options['path'] = '/test'
         saved = request('srv_save', 0, server=options)
         ids[kind], revision = saved['id'], saved['srv_revision']
-    nodes = {k: request('srv_share', v)['node'] for k, v in ids.items()}
     sp.run([cli, 'server_render'], check=True, env=env)
     config = cli.parent/'var/run/bt10-singbox/server/config.json'
     listeners = json.loads(config.read_bytes())['inbounds']
-    assert len(listeners) == len(nodes)
+    assert len(listeners) == len(ids)
     assert all(i['listen'] == LAN and i['bind_interface'] == 'br0' for i in listeners)
+    if exporter:
+        nodes = exporter(cli, ids, listeners)
+    else:
+        nodes = {k: request('srv_share', v)['node'] for k, v in ids.items()}
     return config, nodes
 
 
@@ -153,7 +156,7 @@ def query(port, kind):
         assert answer[:2] == packet[:2] and answer[-4:] == socket.inet_aton(NAS)
 
 
-def run(binary, original):
+def run(binary, original, exporter=None):
     with ExitStack() as stack:
         ns = network(stack, original)
         sp.run([*ns, 'ip', 'link', 'set', 'lo', 'up'], check=True)
@@ -168,7 +171,7 @@ def run(binary, original):
         targets = {(host, port): fixture(stack, socketserver.ThreadingTCPServer((host, port), Destination))
                    for host, port in [(LAN, 8080), (NAS, 8181), (PUBLIC, 8181), (PUBLIC, 53),
                                       (PUBLIC, 853), ('127.0.0.1', 8080)]}
-        server, nodes = create(cli)
+        server, nodes = create(cli, exporter)
         peer, ports = client(root, nodes)
         router = start(stack, binary, server, 41000)
         device = start(stack, binary, peer, ports['reality'], ns)

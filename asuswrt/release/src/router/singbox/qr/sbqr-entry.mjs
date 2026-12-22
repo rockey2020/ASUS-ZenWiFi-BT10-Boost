@@ -12,13 +12,23 @@ function draw(canvas, text) {
     if (typeof text !== "string" || !text) throw new Error("请先填写节点信息。");
     const bytes = new TextEncoder().encode(text).length;
     if (bytes > 2953) throw new Error("链接过长，无法生成二维码，请直接复制链接。");
-    let rows;
-    try {
-        // Maximum byte capacities at version 40 are 2331 (M) and 2953 (L).
-        rows = encode(text, "raw", {border: 4, encoding: "byte", ecc: bytes > 2331 ? "low" : "medium"});
-    } catch {
-        throw new Error("无法生成二维码，请直接复制链接。");
+    // Some valid matrices have data patterns that confuse finder detection.
+    // Prefer the encoder's best mask, then retry the eight standard masks.
+    // Only offer a QR that our scanner reads back as the entire original URI.
+    const ecc = bytes > 2331 ? "low" : "medium";
+    for (const mask of [undefined, 0, 1, 2, 3, 4, 5, 6, 7]) {
+        try {
+            render(canvas, encode(text, "raw", {border: 4, encoding: "byte", ecc, mask}));
+            if (read(canvas, canvas.width, canvas.height, 1600) === text) return;
+        } catch {
+            break;
+        }
     }
+    canvas.width = canvas.height = 1;
+    throw new Error("无法生成可完整识别的二维码，请直接复制链接。");
+}
+
+function render(canvas, rows) {
     const unit = Math.max(5, Math.ceil(512 / rows.length));
     const size = unit * rows.length;
     canvas.width = canvas.height = size;

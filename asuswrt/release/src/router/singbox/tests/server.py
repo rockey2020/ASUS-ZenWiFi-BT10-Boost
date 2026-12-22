@@ -110,7 +110,21 @@ def test(root, binary):
     request('srv_save', id=1, server=dict(ws, host='new.test'))
     assert request('srv_share', id=1)['node']['tls'] != saved['tls']
     request('save', outbound=saved, **dict(client, port=9443), ok=False)
-    request('save', outbound=saved, **client, event=1)
+    # Verify persistence for both hops. Only the SPKI pin goes to sing-box.
+    relay = request('srv_share', id=2)
+    first = request('srv_share', id=1)
+    exit_node = dict(first['node'], bt10_cert_sha256=first['fingerprint'])
+    via = dict(relay['node'], bt10_cert_sha256=relay['fingerprint'])
+    for bad in (None, '00', 'AB:' * 31 + 'ZZ', '00' * 32):
+        request('check', ok=False, outbound=dict(exit_node, bt10_cert_sha256=bad), **client)
+    request('save', outbound=exit_node, relay=via, **client, event=1)
+    for target, expected in [('outbound', exit_node), ('relay', via)]:
+        assert request('share', id=1, target=target)['node'] == expected
+    sp.run([cli, 'render'], check=True)
+    rendered = json.loads((root/'var/run/bt10-singbox/config.json').read_bytes())['outbounds']
+    for hop, expected in zip(rendered[:2], [exit_node, via]):
+        assert 'bt10_cert_sha256' not in hop and hop['tls'] == expected['tls']
+    print('PASS both certificate fingerprints persist across saves and shares, runtime uses SPKI only')
     request('srv_save', id=0, server=dict(ws, port=7890), ok=False)
     request('srv_delete', id=2, event=2)
     request('srv_share', id=2, ok=False)

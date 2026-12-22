@@ -231,6 +231,7 @@
 <label id="sb-sni-row" hidden>服务器名称 (SNI)<input id="sb-sni" placeholder="默认使用服务器地址" spellcheck="false"></label>
 <label id="sb-alpn-row" hidden>ALPN<span>可选</span><input id="sb-alpn" placeholder="h2, http/1.1" spellcheck="false"></label>
 <label id="sb-pin-row" hidden>证书公钥 SHA-256<span>固定公钥</span><input id="sb-pin" readonly spellcheck="false"></label>
+<label id="sb-cert-hash-row" hidden>证书 SHA-256<span>分享时保留</span><input id="sb-cert-hash" readonly spellcheck="false"></label>
 <label id="sb-fp-row" hidden>uTLS 指纹<select id="sb-fp">
 <option value="">默认</option><option>chrome</option><option>firefox</option><option>safari</option><option>edge</option>
 </select></label>
@@ -332,7 +333,7 @@
 <dialog id="sb-dialog" aria-labelledby="sb-import-title">
 <form id="sb-import-form" autocomplete="off">
 <h2 id="sb-import-title">导入单个节点</h2>
-<p>粘贴节点链接或单个 sing-box 出站 JSON，也可以在本机识别二维码。支持表单中的七种协议。</p>
+<p>粘贴节点链接、BT10 双跳链接或单个 sing-box 出站 JSON，也可以在本机识别二维码。双跳链接会同时填入出口和中转。</p>
 <div class="sb-scan-tools">
 <input id="sb-image" type="file" accept="image/png,image/jpeg,image/webp" hidden>
 <button type="button" id="sb-upload">
@@ -357,13 +358,18 @@
 <h2 id="sb-share-title">分享节点</h2>
 <p id="sb-share-name"></p>
 <p id="sb-srv-permission" class="sb-warning" hidden>持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。</p>
+<div id="sb-chain-choice" hidden>
+<label><input id="sb-include-relay" type="checkbox">同时分享中转节点</label>
+<p id="sb-chain-note"></p>
+</div>
 <p class="sb-warning">分享内容可能包含密码或 UUID，拿到它们的人可以使用该节点。仅向可信的人分享。</p>
 <div id="sb-share-content" hidden>
+<p id="sb-share-detail"></p>
 <canvas id="sb-code" aria-label="节点二维码"></canvas>
 <textarea id="sb-link" readonly rows="3" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="节点分享链接"></textarea>
 <div id="sb-srv-export" hidden>
 <div id="sb-srv-cert" hidden>
-<p>自签证书的 SHA-256 指纹如下。部分客户端不支持链接中的指纹，请优先导入固定公钥的 JSON，切勿关闭证书验证。</p>
+<p>链接和二维码均含证书指纹及公钥校验值。如果客户端不识别这些参数，请使用下方固定公钥的出站 JSON。请勿跳过证书验证。</p>
 <textarea id="sb-srv-fingerprint" readonly rows="2" autocomplete="off" spellcheck="false" aria-label="证书 SHA-256 指纹"></textarea>
 </div>
 <textarea id="sb-srv-json" aria-label="sing-box 客户端出站 JSON" readonly rows="4" autocomplete="off" spellcheck="false" hidden></textarea>

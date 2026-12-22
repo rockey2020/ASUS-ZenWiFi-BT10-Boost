@@ -118,7 +118,19 @@
 
 ### 分享和识别二维码
 
-- 点相应节点的 **分享**，确认后可复制链接或下载 PNG。出口和中转分别分享，一张码只含一个节点。二维码容量有限，内容过长时可直接复制链接。链接和图片可能包含完整密码或 UUID，请仅交给可信接收方。窗口会在 60 秒后关闭，已保存的图片或剪贴板内容需自行保管。
+**复制的链接、屏幕上的二维码和下载的 PNG 包含同一份连接信息。** 分享前，页面会试着从链接还原节点，并用本地扫码器核对生成的二维码。节点已变更、凭据缺失或双跳信息不完整时，不会输出半条链路。单张二维码容量上限为 2,953 字节，超长时请复制原始链接，程序不会截短密码或删除参数。
+
+| BT10 上创建的服务端 | 链接和二维码包含的客户端参数 |
+|---|---|
+| VLESS + Reality | 地址、端口、名称、UUID、TCP、加密方式、流控、SNI、浏览器指纹、Reality 公钥及短 ID |
+| VLESS + WS + TLS | 地址、端口、名称、UUID、加密方式、TLS、SNI、Host、WS 路径、ALPN、证书指纹（`pcs` 和 `pinSHA256`）与公钥固定值（`bt10spki`） |
+| Hysteria 2 | 地址、端口、名称、口令、TLS、SNI、ALPN、`insecure=0`、证书指纹（`pinSHA256`）及公钥固定值（`bt10spki`） |
+
+- 选择 **分享 → 显示链接和二维码**。领取者能使用该节点的权限。60 秒后窗口自动关闭，已复制或下载的内容仍需保密。路由器不会把服务端私钥或管理密码写入分享内容。
+- 入口使用自签证书时，证书指纹与公钥固定值是不同的校验值。BT10 通过链接或扫码导入后会保存两者，再次分享仍保留。纯 sing-box 出站 JSON 只携带公钥固定值，无法从它推算整张证书的指纹。已由旧版本保存且缺少证书指纹的节点，请从服务端重新分享并导入一次。
+- **双跳分享**默认将两套凭据放在同一个 `bt10://chain` 链接中。在另一台支持此格式的 BT10 上通过 **导入出口节点** 扫码或粘贴，即可恢复出口和中转。单节点协议没有统一的双跳格式。给第三方应用分享时，可以取消 **同时分享中转节点**，然后单独分享中转，按应用支持的方式组合。
+- 单节点使用各协议的分享链接。不同客户端支持的参数不同，尤其是自签证书校验。若客户端忽略指纹或要求独立的证书信任设置，请使用支持公钥固定的客户端导入服务端提供的出站 JSON，保持证书验证开启。
+
 - **相机扫码** 需要浏览器信任的 HTTPS 管理页和相机权限。也可选 **识别图片**，支持 8 MiB 以内的 PNG、JPEG、WebP，最长边 8192 像素且总像素不超过 1600 万。二维码在浏览器本机生成和解码，不使用外部识别服务。见 [二维码组件来源与校验](asuswrt/release/src/router/singbox/qr/SOURCES.md)。
 
 ### 流量范围
@@ -161,7 +173,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R6 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留两份 R6 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
+含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R7 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留 R6 或再保留一份 R7 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -204,7 +216,7 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 
 ### sing-box 回归
 
-在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 和 OpenSSL 开发包、openssl 命令、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。安装 Segno、zxing-cpp 和 Pillow 可运行二维码独立交叉验证。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY 及策略路由。
+在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 和 OpenSSL 开发包、openssl 命令、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。安装 Segno、zxing-cpp 和 Pillow 可运行二维码独立交叉验证。分享回连测试需要 zxing-cpp 和 Pillow，使用 Chromium 导出 PNG，从二维码独立重建客户端并在隔离网络连接服务端。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY 及策略路由。
 
 ```bash
 python3 singbox/tests/config.py "$SING_BOX"
@@ -216,6 +228,7 @@ SB_TEST_TPROXY=1 python3 singbox/tests/regions_network.py "$SING_BOX"
 python3 singbox/tests/rc_network.py "$SING_BOX"
 python3 singbox/tests/ui.py "$SING_BOX"
 python3 singbox/tests/qr.py
+python3 singbox/tests/share_network.py "$SING_BOX"
 python3 singbox/tests/probe.py "$SING_BOX"
 ```
 

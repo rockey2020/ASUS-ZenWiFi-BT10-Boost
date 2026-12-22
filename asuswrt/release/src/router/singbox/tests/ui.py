@@ -347,7 +347,12 @@ def test(browser, root):
             load(re.sub(r"&bt10spki=[^&#]*", "", text), False)
         for source in (text, json.dumps(node)):
             load(source)
-            assert post("check")["outbound"] == node
+            expected = dict(node)
+            if source == text and kind != "reality":
+                expected["bt10_cert_sha256"] = parse_qs(urlsplit(text).query)["pinSHA256"][0]
+            assert post("check")["outbound"] == expected
+            if source == text:
+                assert share() == text
         click("reset")
         click("srv-tab")
     page.once("dialog", lambda d: d.accept())
@@ -415,6 +420,12 @@ def test(browser, root):
     assert reality["tls"]["reality"] == dict(enabled=True, public_key=public_key, short_id="01234567")
     load(share())
     assert post("check")["outbound"] == reality
+    for address, canonical in [("2001:0db8:0:0:0:0:0:1", "2001:db8::1"),
+                               ("2001:DB8::1", "2001:db8::1"), ("::ffff:192.0.2.1", "::ffff:c000:201")]:
+        load(json.dumps(dict(reality, server=address)))
+        load(share())
+        assert post("check")["outbound"] == dict(reality, server=canonical)
+    print("PASS full, uppercase and IPv4-mapped IPv6 addresses in shared links and QR")
     for protocol, source in samples.items():
         load(source)
         expect(sb("type")).to_have_value(protocol)
@@ -491,22 +502,78 @@ def test(browser, root):
     relay_link = share(True)
     assert relay_link.startswith("socks5://") and calls[-1] == dict(action="share", target="relay", id=first, revision=reads[-1]["revision"])
     assert post("check")["relay"]["password"] == MASK
-    # Test an uploaded code through the same form submit path as a pasted link.
+    # A standalone exit must not request or expose the relay's credentials.
+    count = len(calls)
     click("share")
+    expect(sb("include-relay")).to_be_checked()
+    expect(sb("chain-note")).to_contain_text("两套凭据")
+    sb("include-relay").uncheck()
+    assert len(calls) == count
+    click("reveal")
+    expect(sb("link")).to_have_value(text)
+    assert calls[count:] == [dict(action="share", target="outbound", id=first, revision=reads[-1]["revision"])]
+    click("dismiss")
+
+    # Do not show a partial URI if another admin saved a new version or a hop is missing.
+    original = profile.read_bytes()
+    for stale in (True, False):
+        click("share")
+        expect(sb("include-relay")).to_be_checked()
+        changed = json.loads(original)
+        if stale:
+            changed["revision"] += 1
+        else:
+            del changed["nodes"][0]["relay"]
+        profile.write_text(json.dumps(changed))
+        try:
+            click("reveal")
+            expect(sb("share-status")).to_have_attribute("data-alert", "error")
+            expect(sb("link")).to_have_value("")
+            for name in ("code", "copy", "download"):
+                expect(sb(name)).not_to_be_visible()
+        finally:
+            profile.write_bytes(original)
+        click("dismiss")
+
+    # An independent URI parser must recover both original links, including special characters.
+    count = len(calls)
+    sb("nodes").locator(f'[data-id="{first}"] [data-action="share"]').click()
+    expect(sb("include-relay")).to_be_checked()
+    assert len(calls) == count
     click("reveal")
     expect(sb("code")).to_be_visible()
+    chain = sb("link").input_value()
+    parts = urlsplit(chain)
+    assert (parts.scheme, parts.netloc, parts.path, parts.fragment) == ("bt10", "chain", "", "")
+    assert parse_qs(parts.query, keep_blank_values=True, strict_parsing=True) == {
+        "v": ["1"], "outbound": [text], "relay": [relay_link]}
     with page.expect_download() as download:
         click("download")
     qr = download.value
     assert qr.suggested_filename.endswith(".png")
     click("dismiss")
+    expect(sb("link")).to_have_value("")
+    load(chain, valid=False, relay=True)
+    same_hop = re.sub(r"relay=[^&]*", "relay=" + re.search(r"outbound=([^&]+)", chain)[1], chain)
+    for bad in (same_hop, chain + "&v=1", chain.replace("v=1", "v=2"), re.sub(r"relay=[^&]*", "relay=", chain),
+                re.sub(r"outbound=[^&]*", "outbound=", chain), chain + "&dns=8.8.8.8"):
+        load(bad, valid=False)
+    for name in ("secret", "relay-secret"):
+        expect(sb(name)).to_have_value("")
+    click("remove-relay")
     click("import")
     sb("image").set_input_files({"name":"node.png","mimeType":"image/png","buffer":qr.path().read_bytes()})
-    expect(sb("scan-status")).to_contain_text("已识别节点")
-    expect(sb("source")).to_have_value(text)
+    expect(sb("scan-status")).to_contain_text("已识别")
+    expect(sb("source")).to_have_value(chain)
     page.locator("#sb-import-form [type=submit]").click()
+    expect(sb("relay-fields")).to_be_visible()
     expect(sb("secret")).to_have_value("example")
+    expect(sb("relay-secret")).to_have_value("p@ss?# +")
     expect(sb("source")).to_have_value("")
+    pair = post("check")
+    assert all(pair[k] == stored_node(first)[k] for k in ("outbound", "relay"))
+    assert profile.read_bytes() == original
+    print("PASS complete two-hop QR and URI, single-hop opt-out, missing hop and stale revision")
     previous = profile.read_bytes()
     count = len(calls)
     probes.extend([dict(ok=True,pending=True,id=51), dict(ok=True,pending=True,id=51),

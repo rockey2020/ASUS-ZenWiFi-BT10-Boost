@@ -116,11 +116,25 @@ static int valid_tls(Json *tls)
 	return 1;
 }
 
+/* Hysteria and some VLESS importers pin the entire leaf certificate.
+ * This is distinct from sing-box's DER public key hash. Preserve both
+ * across edits, but never pass the sharing metadata to the core. */
+static int valid_cert_fingerprint(Json *o)
+{
+	const char *s=str(o,"bt10_cert_sha256");
+	if (!text_ok(get(o,"bt10_cert_sha256"),95) || strlen(s)!=95 ||
+	    !word(str(o,"type"),"hysteria2 vless") ||
+	    !get(get(o,"tls"),"certificate_public_key_sha256")) return 0;
+	for (int i=0; i<95; i++)
+		if (i%3==2 ? s[i]!=':' : !isxdigit((unsigned char)s[i])) return 0;
+	return 1;
+}
+
 static int valid_outbound(Json *o)
 {
 	const char *type = str(o, "type");
 	Json *tls = get(o,"tls"), *ws = get(o,"transport"), *hdr = get(ws,"headers");
-	if (!fields(o, "type tag server server_port username password method version uuid flow security alter_id tls transport") ||
+	if (!fields(o, "type tag server server_port username password method version uuid flow security alter_id tls transport bt10_cert_sha256") ||
 	    !word(type, "socks http shadowsocks trojan vless vmess hysteria2") ||
 	    !host(str(o,"server")) || !integer(get(o,"server_port"),1,65535)) return 0;
 	json_object_object_foreach(o,k,v) {
@@ -130,6 +144,7 @@ static int valid_outbound(Json *o)
 		} else if (!text_ok(v,1024)) return 0;
 	}
 	if (tls && !valid_tls(tls)) return 0;
+	if (get(o,"bt10_cert_sha256") && !valid_cert_fingerprint(o)) return 0;
 	if (ws && (!fields(ws,"type path headers") || !text_ok(get(ws,"type"),8) ||
 	    strcmp(str(ws,"type"),"ws") || (get(ws,"path") && !text_ok(get(ws,"path"),1024)) ||
 	    (hdr && (!fields(hdr,"Host") || !text_ok(get(hdr,"Host"),256))))) return 0;
@@ -361,16 +376,23 @@ static void node_tag(char *tag, size_t size, int id, int active, int via)
 	else snprintf(tag,size,"%s-%d",via ? "relay" : "proxy",id);
 }
 
+static Json *runtime_node(Json *o)
+{
+	Json *node=parse(encode(o));
+	if (node) json_object_object_del(node,"bt10_cert_sha256");
+	return node;
+}
+
 static int add_pair(Json *root, Json *pair, int id, int active)
 {
 	char tag[32];
-	Json *out = parse(encode(get(pair,"outbound")));
+	Json *out = runtime_node(get(pair,"outbound"));
 	if (!out) return 0;
 	node_tag(tag,sizeof(tag),id,active,0);
 	json_object_object_add(out,"tag",json_object_new_string(tag));
 	json_object_array_add(get(root,"outbounds"),out);
 	if (get(pair,"relay")) {
-		Json *via = parse(encode(get(pair,"relay")));
+		Json *via = runtime_node(get(pair,"relay"));
 		if (!via) return 0;
 		node_tag(tag,sizeof(tag),id,active,1);
 		json_object_object_add(via,"tag",json_object_new_string(tag));
@@ -563,7 +585,8 @@ static int same(Json *a, Json *b)
 static int same_peer(Json *out, Json *old)
 {
 	return same_endpoint(out,old) && !strcmp(str(out,"username"),str(old,"username")) &&
-	       same(get(old,"tls"),get(out,"tls")) && same(get(old,"transport"),get(out,"transport"));
+	       same(get(old,"tls"),get(out,"tls")) && same(get(old,"transport"),get(out,"transport")) &&
+	       same(get(old,"bt10_cert_sha256"),get(out,"bt10_cert_sha256"));
 }
 
 static int reuse_credentials(Json *out, Json *old)

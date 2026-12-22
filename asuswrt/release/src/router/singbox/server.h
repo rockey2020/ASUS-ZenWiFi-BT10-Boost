@@ -183,7 +183,15 @@ static Json *srv_outbound(Json *server)
 		json_object_array_add(pins,json_object_get(get(server,"pin")));
 		json_object_object_add(tls,"certificate_public_key_sha256",pins);
 		srv_string(tls,"server_name",str(server,"host"));
-		if (!hy) srv_add_ws(o,server);
+		Json *alpn=json_object_new_array();
+		json_object_array_add(alpn,json_object_new_string(hy ? "h3" : "http/1.1"));
+		json_object_object_add(tls,"alpn",alpn);
+		if (!hy) {
+			Json *headers=json_object_new_object();
+			srv_string(headers,"Host",str(server,"host"));
+			srv_add_ws(o,server);
+			json_object_object_add(get(o,"transport"),"headers",headers);
+		}
 	}
 	json_object_object_add(o,"tls",tls);
 	return o;
