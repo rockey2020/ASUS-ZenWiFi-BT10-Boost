@@ -6,6 +6,12 @@
 
 **仅供 BT10 测试。** 在独立构建副本中完成过 NAND SquashFS 镜像打包。未在真机上验证原厂升级校验、分区容量、启动、硬件加速或恢复能力。自编包可能被原厂管理界面拒绝。安装前请备份配置、确认实际可用空间并准备原厂恢复方案，若设备拒绝校验请停止安装。
 
+## 主路由的默认地址
+
+原厂 39437 默认使用 `192.168.50.1`。BT10 Boost 从 R12 起首次初始化或恢复出厂设置时默认使用 **`192.168.123.1`**，子网掩码为 `255.255.255.0`。华硕 DHCP 默认分配 `192.168.123.2` 至 `192.168.123.254`。保留设置升级时继续使用已保存的地址。若与上级网络冲突，华硕的冲突检测可能另选网段。
+
+只想更改现有设备的地址时，无需刷机或恢复出厂设置。先确认新网段与上级路由、VPN 和其他本地网络没有冲突。在 **内部网络 (LAN) → 内网地址设置** 中修改 IP 地址并应用，确认同步调整 DHCP 地址池。重新连接网络后，用新地址进入管理页。请同步检查固定 IP、DHCP 手动分配、端口转发和 VPN Fusion 规则。sing-box 自动跟随主路由地址，手动代理客户端需更新连接地址。
+
 ## 版本与来源
 
 | 组件 | 集成版本 | 来源 |
@@ -221,7 +227,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R9 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留 R6、R7、R8 或另一份 R9 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
+含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R12 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留 R6 至 R11 中的任一版本或另一份 R12 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -248,7 +254,7 @@ python3 adguardhome/tests/network.py "$testdir/AdGuardHome/AdGuardHome"
 ```
 
 - [启动测试](asuswrt/release/src/router/adguardhome/tests/startup.py) 验证首次规则复制、更新保留和首次校时地址选择。[DoH 测试](asuswrt/release/src/router/adguardhome/tests/doh.py) 在隔离网络中用测试证书模拟 3 个上游和 6 个引导地址，检查 DNSSEC 请求标志、速率设置、日志和统计周期，以及实际写入。
-- [DHCP 回归测试](asuswrt/release/src/router/adguardhome/tests/dhcp/test.py) 提取实际的华硕配置生成函数并模拟 NVRAM。可额外传入主机版 dnsmasq 路径，用 `--test` 检查生成的配置。
+- [DHCP 回归测试](asuswrt/release/src/router/adguardhome/tests/dhcp/test.py) 提取实际的华硕配置生成函数并模拟 NVRAM，检查主路由的出厂默认值、普通启动、恢复出厂和 HTTPS 证书地址参数。可额外传入主机版 dnsmasq 路径，用 `--test` 检查生成的配置。
 - [解析和过滤测试](asuswrt/release/src/router/adguardhome/tests/smoke.py) 检查配置、正常域名、广告域名、DNS 协议、DHCP 端口和管理接口访问限制。
 - [网络测试](asuswrt/release/src/router/adguardhome/tests/network.py) 用实际监听地址和防火墙生成函数测试主网、访客网、WAN 桥和模拟 VPN 接口，核查服务中断、移除 NAT 后的 53、853 和对照端口。主机单组命名空间把测试进程组映射为 0，仅用于客户端路径验证。
 - [VPN 配置测试](asuswrt/release/src/router/adguardhome/tests/vpn.py) 核对 PPTP、IPsec、WireGuard 的地址和 DNS 配置，以及 OpenVPN 自定义推送中的旧版 DNS、DNS6 和新版 `dns server` 选项。[双 WAN 测试](asuswrt/release/src/router/adguardhome/tests/failback.py) 用两条隔离链路验证回切逻辑和路由清理。

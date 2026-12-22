@@ -1549,10 +1549,10 @@ restore_defaults_lan(int restore_defaults)
 		//if (!strcmp(nvram_safe_get("territory_code"), "US/01"))
 		if (nvram_contains_word("rc_support", "defip"))
 		{
-			nvram_set("lan_ipaddr", "192.168.50.1");
-			nvram_set("lan_ipaddr_rt", "192.168.50.1");
-			nvram_set("dhcp_start", "192.168.50.2");
-			nvram_set("dhcp_end", "192.168.50.254");
+			nvram_set("lan_ipaddr", DEFIP_LAN_PREFIX "1");
+			nvram_set("lan_ipaddr_rt", DEFIP_LAN_PREFIX "1");
+			nvram_set("dhcp_start", DEFIP_LAN_PREFIX "2");
+			nvram_set("dhcp_end", DEFIP_LAN_PREFIX "254");
 		}
 	}
 }

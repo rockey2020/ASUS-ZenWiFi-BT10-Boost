@@ -40,6 +40,53 @@ def build(work, target, *flags):
 
 
 class DHCP(unittest.TestCase):
+    def test_factory_lan(self):
+        """Compile the real default tables, certificate arguments and defip reset code."""
+        defaults = (RC.parent / "shared/defaults.c").read_text()
+        header = (RC.parent / "shared/shared.h").read_text()
+        prefix = header.rindex("#ifdef", 0, header.index("#define DEFIP_LAN_PREFIX"))
+        source = header[prefix:header.index("#define GENCERT_SH(")]
+        source += """
+#include <stdio.h>
+#include <string.h>
+static int defip;
+#define nvram_contains_word(k,v) (defip && !strcmp(k,"rc_support") && !strcmp(v,"defip"))
+#define nvram_set(k,v) printf("%s=%s\\n", k, v)
+static const char *cert[] = {DEFAULT_LAN_IP_PARM};
+static const struct { const char *key, *value; int meta[5]; } table[] = {
+"""
+        for key in ("lan_ipaddr", "dhcp_start"):
+            pos = defaults.index('{ "' + key + '",')
+            block = defaults[defaults.rindex("#if", 0, pos):defaults.index("#endif", pos)+6]
+            source += re.sub(r"\bCKN_\w+", "0", block) + "\n"
+        source += "};\n" + extract("init.c", "void\nrestore_defaults_lan(")
+        source += """
+int main(void) {
+    for (size_t i = 0; i < sizeof(table)/sizeof(table[0]); i++)
+        nvram_set(table[i].key, table[i].value);
+    printf("%s %s\\n", cert[0], cert[1]);
+    restore_defaults_lan(1); /* No defip, no overrides. */
+    defip = 1;
+    restore_defaults_lan(0); /* Normal boot must not overwrite an existing LAN. */
+    puts("reset");
+    restore_defaults_lan(1);
+}
+"""
+        def values(net):
+            return [f"{key}=192.168.{net}.{host}" for key, host in (
+                ("lan_ipaddr", 1), ("lan_ipaddr_rt", 1), ("dhcp_start", 2), ("dhcp_end", 254))]
+
+        lan50 = ["-DRTCONFIG_ALL_DEF_LAN50", "-DRTCONFIG_HND_ROUTER_AX"]
+        for flags, net in [(["-DBT10", *lan50], 123), (lan50, 50), ([], 1),
+                           (["-DRTCONFIG_WIFI_SON"], 72)]:
+            with self.subTest(net=net), tempfile.TemporaryDirectory() as tmp:
+                binary = Path(tmp) / "defaults"
+                subprocess.run(["cc", *flags, "-x", "c", "-", "-o", binary],
+                               input=source, text=True, check=True)
+                output = subprocess.check_output([binary], text=True).splitlines()
+                self.assertEqual(output, values(net) + [f"-L 192.168.{net}.1", "reset"]
+                                 + values(123 if net == 123 else 50))
+
     def test_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

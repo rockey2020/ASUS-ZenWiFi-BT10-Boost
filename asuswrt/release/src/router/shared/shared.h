@@ -3704,9 +3704,16 @@ extern int illegal_ipv4_netmask(char *netmask);
 
 #define HTTPS_CA_JFFS  "/jffs/cert.tgz"
 
+/* Keep the defip reset path, NVRAM defaults and HTTPS certificate in sync. */
+#ifdef BT10
+#define DEFIP_LAN_PREFIX "192.168.123."
+#else
+#define DEFIP_LAN_PREFIX "192.168.50."
+#endif
+
 /* Same compile option for lan_ipaddr in shared/defaults.c */
-#if defined(RTN300) || defined(RTCONFIG_ALL_DEF_LAN50) || defined(RTN300)
-#define DEFAULT_LAN_IP_PARM	"-L", "192.168.50.1"
+#if defined(BT10) || defined(RTN300) || defined(RTCONFIG_ALL_DEF_LAN50)
+#define DEFAULT_LAN_IP_PARM	"-L", DEFIP_LAN_PREFIX "1"
 #elif defined(RTCONFIG_WIFI_SON) || defined(RTCONFIG_LYRA_HIDE)
 #define DEFAULT_LAN_IP_PARM	"-L", "192.168.72.1"
 #else

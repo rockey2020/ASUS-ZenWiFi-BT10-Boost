@@ -335,8 +335,8 @@ helpcontent[27] = new Array("",
 							"<#YandexDNS_mode1#>: <#YandexDNS_mode1desc#><br>" +
 							"<#YandexDNS_mode2#>: <#YandexDNS_mode2desc#>");
 
-helpcontent[4][1] = "<#LANHostConfig_IPRouters_itemdesc#>".replace("192.168.1.1", '192.168.50.1');
-helpcontent[24][5] = "<#LANHostConfig_IPRouters_itemdesc#>".replace("192.168.1.1", '192.168.50.1');
+helpcontent[4][1] = "<#LANHostConfig_IPRouters_itemdesc#>".replace("192.168.1.1", '<% nvram_default_get("lan_ipaddr_rt"); %>');
+helpcontent[24][5] = helpcontent[4][1];
 
 //28 is used by WAN Aggregation unexpectedly. Move help content of mobile broadband to 35.
 helpcontent[28] = new Array("");
