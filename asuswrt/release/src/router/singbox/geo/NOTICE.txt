@@ -1,0 +1,15 @@
+IP Geolocation by DB-IP (https://db-ip.com/)
+IP to Country Lite database, December 2026, by DB-IP
+https://db-ip.com/db/download/ip-to-country-lite
+https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz
+
+The source data and these derived geographic rule sets are available under
+Creative Commons Attribution 4.0 International (CC BY 4.0).
+https://creativecommons.org/licenses/by/4.0/
+See CC-BY-4.0.txt for the full license.
+
+Changes by the BT10 Boost project
+The original IPv4 and IPv6 address ranges were converted into CIDRs, grouped
+by geographic code and compiled into sing-box SRS sets. Unassigned "ZZ"
+ranges were omitted. Country estimates can be incomplete or inaccurate.
+DB-IP does not endorse this project.

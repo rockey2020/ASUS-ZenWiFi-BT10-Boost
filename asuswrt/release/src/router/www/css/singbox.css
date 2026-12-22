@@ -209,3 +209,48 @@
   #sb .sb-toolbar, #sb .sb-toolbar .sb-line, #sb dialog .sb-line { gap: 6px; }
   #sb dialog { padding: 16px; }
 }
+
+#sb #sb-nodes { margin-top: 12px; max-height: 385px; overflow-y: auto; }
+#sb :is(#sb-empty, #sb-draft, #sb-global, #sb-regional p, #sb-route-actions) { margin-top: 12px; }
+#sb :is(#sb-draft, #sb-strategy-state) { color: var(--accent); }
+#sb #sb-editor { scroll-margin-top: 10px; }
+#sb .sb-node {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+#sb .sb-node + .sb-node { margin-top: 8px; }
+#sb .sb-node[aria-current=true] { border-color: #4da59e; background: #183e48; }
+#sb .sb-node-info { flex: 1; }
+#sb .sb-node strong { font-size: 15px; font-weight: 600; }
+#sb .sb-node :is(strong, .sb-server) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sb :is(.sb-current, .sb-node-id) { flex: none; color: var(--muted); font-size: 12px; }
+#sb .sb-current { color: var(--green); }
+#sb .sb-server { margin-top: 3px; }
+#sb .sb-latency { color: var(--green); }
+#sb .sb-latency[data-alert="error"] { color: #ffbdab; }
+#sb .sb-node-actions { gap: 6px; }
+#sb .sb-node-actions button { min-height: 34px; padding: 5px 10px; font-size: 13px; }
+#sb .sb-node-actions [data-action="delete"] { color: #ffbdab; border-color: transparent; background: transparent; }
+#sb #sb-route-form .sb-modes { grid-template-columns: 1fr 1fr; }
+#sb #sb-regional a { color: var(--accent); text-decoration: underline; }
+#sb #sb-presets { margin: 14px 0; }
+#sb h3 { font-size: 15px; font-weight: 550; margin: 0; padding: 0; }
+#sb #sb-rule-count { font-size: 13px; color: var(--muted); margin-left: 10px; }
+#sb #sb-rules { max-height: 320px; overflow-y: auto; }
+#sb .sb-rule { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; margin-top: 10px; }
+#sb #sb-default { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 10px; margin-top: 12px; }
+#sb :is(#sb-default, .sb-rule) select { margin: 0; }
+#sb #sb-route-actions { justify-content: flex-end; }
+@media (max-width: 720px) {
+  #sb .sb-node { flex-direction: column; align-items: stretch; gap: 9px; }
+  #sb .sb-node .sb-server { white-space: normal; }
+  #sb .sb-node-actions button { flex: 1; padding: 6px 2px; min-height: 37px; }
+  #sb .sb-rule { grid-template-columns: 1fr auto; gap: 7px; padding: 1px 2px 9px; border-bottom: 1px solid var(--line); }
+  #sb .sb-rule button { grid-area: 1 / 2 / 3 / 3; align-self: center; padding: 6px 10px; }
+  #sb #sb-default { grid-template-columns: 1fr; gap: 6px; }
+  #sb #sb-presets button { flex: 1 1 195px; }
+}

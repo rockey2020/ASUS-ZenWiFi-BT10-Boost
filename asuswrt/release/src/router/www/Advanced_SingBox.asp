@@ -62,16 +62,59 @@
 请检查节点配置和端口占用情况，再尝试重启代理。可在<a href="/Main_LogStatus_Content.asp">系统日志</a>中查看启动记录。
 </div>
 <div id="sb-message" role="alert" hidden><span></span><button id="sb-retry" hidden>重新读取</button></div>
+<section>
+<div class="sb-line sb-between sb-toolbar">
+<h2>节点列表<span id="sb-count"></span></h2>
+<button type="button" id="sb-new" class="sb-primary" disabled>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>新增节点
+</button>
+</div>
+<p id="sb-empty" hidden>还没有节点。可手动填写、粘贴分享链接或扫描二维码导入。保存的首个节点会成为当前节点。</p>
+<fieldset id="sb-library" disabled>
+<div id="sb-nodes" role="list" aria-label="已保存的节点"></div>
+</fieldset>
+<p id="sb-draft" role="status" hidden></p>
+</section>
+<form id="sb-route-form" autocomplete="off">
+<fieldset id="sb-route-edit" disabled>
+<section>
+<h2>流量策略<span id="sb-strategy-state"></span></h2>
+<div class="sb-modes" role="radiogroup" aria-label="流量策略">
+<label><input type="radio" name="strategy" value="global" checked><span>全局代理</span></label>
+<label><input type="radio" name="strategy" value="regional"><span>地区分流</span></label>
+</div>
+<p id="sb-global">进入 sing-box 的公网流量默认都由当前节点代理。切回全局代理时保留地区规则。</p>
+<div id="sb-regional" hidden>
+<p>按目标 IP 所属地区选择出口。若同一域名的多个 IP 同时命中代理和直连规则，优先使用代理。选择“当前节点”时，出口随节点切换。</p>
+<div class="sb-line sb-toolbar" id="sb-presets">
+<button type="button" id="sb-bypass-cn">中国大陆直连，其余代理</button>
+<button type="button" id="sb-proxy-cn">中国大陆代理，其余直连</button>
+</div>
+<div class="sb-line sb-between">
+<h3>地区规则<span id="sb-rule-count"></span></h3>
+<button type="button" id="sb-add-rule">添加地区</button>
+</div>
+<div id="sb-rules"></div>
+<label id="sb-default">其他地区和未知 IP<select id="sb-fallback"></select></label>
+<p>GeoIP 归属可能与实际位置不同。DB-IP Country Lite 2026-12 · <a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a></p>
+</div>
+<div class="sb-line" id="sb-route-actions" hidden>
+<button type="button" id="sb-route-reset">撤销修改</button>
+<button type="submit" class="sb-primary" id="sb-route-save">保存策略</button>
+</div>
+</section>
+</fieldset>
+</form>
 <form id="sb-form" autocomplete="off">
 <fieldset id="sb-edit" disabled>
 <section>
-<h2>代理模式</h2>
-<div class="sb-modes" role="radiogroup" aria-label="代理模式">
+<h2>接入方式</h2>
+<div class="sb-modes" role="radiogroup" aria-label="接入方式">
 <label><input type="radio" name="mode" value="mixed" checked><span>手动代理</span></label>
 <label><input type="radio" name="mode" value="transparent"><span>透明代理</span></label>
 <label><input type="radio" name="mode" value="both"><span>同时启用</span></label>
 </div>
-<p id="sb-auto" hidden>主局域网设备无需设置。代理访问公网的 IPv4 和 IPv6 流量，包括 TCP 和 UDP。节点需支持 UDP，内网、DHCP 和 DNS 保留原有路径。</p>
+<p id="sb-auto" hidden>主局域网设备无需设置。按流量策略处理公网 IPv4 和 IPv6 流量，包括 TCP 和 UDP。节点需支持 UDP，内网、DHCP 和 DNS 保留原有路径。</p>
 <div id="sb-manual">
 <label>局域网地址<input id="sb-lan" readonly></label>
 <label>代理端口<input id="sb-port" type="number" min="1024" max="65535" value="7890" required></label>
@@ -84,9 +127,9 @@
 <span>DNS 由 AdGuard Home 处理，IP 地址仍由华硕 DHCP 分配。</span>
 </div>
 </section>
-<section>
+<section id="sb-editor">
 <div class="sb-line sb-between sb-toolbar">
-<h2>出口节点</h2>
+<h2>出口节点<span id="sb-editing"></span></h2>
 <div class="sb-line">
 <button id="sb-share" type="button">
 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="18" cy="19" r="3"/><path d="m9 11 6-4m-6 6 6 4"/></svg>分享
@@ -180,7 +223,7 @@
 <p>通过当前填写的节点访问 www.gstatic.com/generate_204，测量 HTTPS 请求耗时。测试不会保存配置或切换代理。</p>
 </section>
 <div class="sb-actions">
-<label><input id="sb-enable" type="checkbox">保存后启用代理</label>
+<label><input id="sb-enable" type="checkbox">保存后启用代理服务</label>
 <div class="sb-line">
 <button id="sb-reset" type="button" hidden>撤销修改</button>
 <button id="sb-check" type="button">检查配置</button>

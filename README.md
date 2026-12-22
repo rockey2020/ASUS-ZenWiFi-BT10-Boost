@@ -2,7 +2,7 @@
 
 本项目基于 [华硕 ZenWiFi BT10 官方 GPL 源码](asuswrt/)，在 BT10 作为主路由时使用 **AdGuard Home 处理 DNS 和广告过滤**。华硕原有的 dnsmasq 继续分配 IP 地址。AP 模式和 AiMesh 子节点不启动这套 DNS 服务。
 
-主路由可在 **VPN → sing-box** 中配置透明代理和手动 HTTP/SOCKS5 代理，也可同时开启。代理默认关闭。
+主路由可在 **VPN → sing-box** 中配置透明代理和手动 HTTP/SOCKS5 代理，也可同时开启。服务默认关闭。首次启用后默认使用全局代理，可另行配置地区分流。
 
 **仅供 BT10 测试。** 在独立构建副本中完成过 NAND SquashFS 镜像打包。未在真机上验证原厂升级校验、分区容量、启动、硬件加速或恢复能力。自编包可能被原厂管理界面拒绝。安装前请备份配置、确认实际可用空间并准备原厂恢复方案，若设备拒绝校验请停止安装。
 
@@ -13,6 +13,7 @@
 | ASUSWRT | 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 压缩包](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
 | AdGuard Home | v1.0.3，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) · [本仓库内的程序、对应源码和配置](asuswrt/release/src/router/adguardhome/) |
 | sing-box | v1.14.10，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) · [二进制、源码与校验说明](asuswrt/release/src/router/singbox/SOURCES.md) |
+| 地区分流 | DB-IP Country Lite 2026-12，250 个国家和地区 | [IP Geolocation by DB-IP](https://db-ip.com/) · [离线规则、CC BY 4.0 授权及复现方法](asuswrt/release/src/router/singbox/geo/SOURCES.md) |
 | DNS 过滤规则 | 五份 2026-12-22 核对的快照 | [来源记录](asuswrt/release/src/router/adguardhome/SOURCES.txt) · [校验值](asuswrt/release/src/router/adguardhome/SHA256SUMS) |
 
 原始华硕 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。可用 `git log --oneline` 找到独立的原始导入提交 `98ae5f2d8` 和 AdGuard Home 集成提交 `952cf82c2`。
@@ -53,10 +54,18 @@
 ## sing-box 代理
 
 1. 通过可信的 HTTPS 连接登录主路由，进入 **VPN → sing-box**。AP 和 AiMesh 子节点不启用此服务。
-2. 手动填写**出口节点**，或点 **导入节点**，通过分享链接、单个 sing-box 出站 JSON、相机或二维码图片填入表单。支持 SOCKS5、HTTP、Shadowsocks、Trojan、VLESS、VMess 和 Hysteria2。TLS、WebSocket 等选项以表单为准，不接收订阅、整份配置或自定义路由。导入后核对地址和端口，再决定是否使用。
+2. 点 **新增节点**，手动填写**出口节点**，或点 **导入节点**，通过分享链接、单个 sing-box 出站 JSON、相机或二维码图片填入表单。支持 SOCKS5、HTTP、Shadowsocks、Trojan、VLESS、VMess 和 Hysteria2。TLS、WebSocket 等选项以表单为准，不接收订阅、整份配置或自定义路由。导入后核对地址和端口，再决定是否使用。
 3. 需要两跳时点 **添加中转** 并填写或导入一个前置节点。路径为 **BT10 → 中转节点 → 出口节点 → 目标**。移除中转即可恢复单跳。两个节点应使用不同端点。UDP 要求两跳均支持，HTTP 中转无法承载 Hysteria2。增加或更换中转时，已隐藏的出口凭据需要重新输入。
-4. 选择模式，点 **检查配置** 验证本地配置，再点 **测试连接**。路由器临时启动仅监听回环的测试进程，经当前表单中的单跳或双跳访问 [Google 的 HTTPS 204 测试端点](https://www.gstatic.com/generate_204)，由本机 AdGuard Home 解析。仅证书、主机名和 HTTP 204 均通过时显示耗时。计时包含 HTTPS 请求及响应，不含临时进程启动。总超时约 8 秒。测试不保存表单、不切换当前代理，也不检查 UDP 性能。若该地址被过滤或设备时间错误，测试可能失败。
-5. 勾选 **保存后启用代理** 并保存，可在页面查看状态、停用或重启。重启路由器时保留开关和节点信息。旧版单节点配置无需手动迁移。
+4. 选择接入方式，点 **检查配置** 验证本地配置，再点 **测试连接**。路由器临时启动仅监听回环的测试进程，经当前表单中的单跳或双跳访问 [Google 的 HTTPS 204 测试端点](https://www.gstatic.com/generate_204)，由本机 AdGuard Home 解析。仅证书、主机名和 HTTP 204 均通过时显示耗时。计时包含 HTTPS 请求及响应，不含临时进程启动。总超时约 8 秒。测试不保存表单、不切换当前代理，也不检查 UDP 性能。若该地址被过滤或设备时间错误，测试可能失败。
+5. 勾选 **保存后启用代理服务** 并保存，在页面查看状态、停用或重启。重启路由器时保留开关、节点和策略。旧版单节点配置会作为首个节点读入，保留原中转、开关和接入方式，首次保存时写入新格式。
+
+### 节点列表和流量策略
+
+- **节点列表**最多保存 32 个出口，每个可带一个独立中转。首个节点自动成为当前节点。之后新增、编辑备用节点不会切换出口，按 **切换** 才会更改当前节点。接入方式、监听端口和服务开关由全部节点共用。**测试** 经指定节点和其中转发起，不受地区策略影响。
+- **全局代理**是初始策略。进入 sing-box 的公网流量都走当前节点。**地区分流**对手动和透明两种入口都生效。点 **添加地区**，按目标 IP 所属国家或地区配置 **直连**、**代理 · 当前节点** 或指定已保存的节点。最多保存 64 条不同地区的规则。其他地区和未知 IP 默认使用当前节点，也可改为直连或固定节点。点 **保存策略** 生效。
+- 例如，将中国大陆设为直连、新加坡设为固定节点、其他地区保留当前节点。之后切换当前节点，新加坡仍使用原指定节点。切回全局代理会保留分流规则。删除被引用的节点前，先在策略中移除相关引用并保存，包括其他地区的默认出口。删除当前节点前需先切换到另一个节点，最后一个节点需先停用服务。
+- **按目的 IP 判断**，与客户端所在位置、节点名称、网站域名后缀无关。内置的 DB-IP 离线快照覆盖 IPv4 和 IPv6，按已配置地区加载，不在设备上自动更新。IP 归属可能与物理位置不同。一个域名解析到多个地区时，sing-box 为整条连接选择一个出口。显式代理规则按列表顺序优先，其次匹配任意显式直连规则，均未命中才走默认出口。跨地区 CDN 可能经直连访问另一个未配置地区的 IP。需要始终走代理时请用全局代理。
+- 地区规则在本地 DNS 解析和内网地址检查后执行。选择直连不会改变 AdGuard Home 的解析路径、广告过滤或华硕 DHCP。
 
 ### 分享和识别二维码
 
@@ -69,7 +78,7 @@
 | --- | --- |
 | 手动代理 | 客户端填入页面显示的主路由 LAN IPv4 地址和端口，默认 `7890`，同一端口提供 HTTP 和 SOCKS5。主局域网内无需额外认证，请仅在可信网络使用。 |
 | 透明代理 | 主局域网 `br0` 设备经路由器访问公网的 IPv4、IPv6 TCP 和 UDP 流量由 TPROXY 接管。UDP 需要节点支持，普通 HTTP 出站不支持 UDP。 |
-| 同时启用 | 两种入口共用相同的出口和可选中转。手动连接到 LAN 地址的请求不会再次被透明规则接管。 |
+| 同时启用 | 两种入口共用相同的节点列表和流量策略。手动连接到 LAN 地址的请求不会再次被透明规则接管。 |
 
 - 透明代理不接管路由器本身发起的连接、独立网桥的访客网络和 VLAN、组播、内网、DHCP、IPsec 的 UDP 500/4500、53 和 853 端口。同一主网桥内的 SSID 无法单独排除。使用节点时，其外层连接仍按路由器的出口策略转发。原厂 VPN 的按客户端分流不能保证继续作用于代理发出的连接。切换后应新建连接测试。固件在 WAN 或 QoS 重配后恢复代理规则，并在透明模式下每 30 秒检查策略路由和钩子。规则缺失至恢复之间，流量可能按原有路径直连。
 - 代理按需将节点域名和目标域名交给本机 AdGuard Home 解析，不开放第二个 DNS 端口。手动代理拒绝转发内网地址及 53、853 端口。直接用 IP 的请求没有可供过滤的域名，客户端自带 DoH 或加密隧道仍有可能绕过域名过滤。
@@ -103,7 +112,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码的默认卷估算，保留 39437 原厂固件时余量约 12–14 MiB，保留上一版仅含 AdGuard Home 的增强固件时约 0.5–2.5 MiB，保留两份含 sing-box 的镜像预计不足。请以设备实际分区和坏块情况为准。
+含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R3 多节点版时，保留 39437 原厂固件的余量约 8.4–10.5 MiB。若另一份是仅含 AdGuard Home 的增强固件，预计短缺 1.0–3.2 MiB。若是含 sing-box 的 R1 或 R2，预计短缺 11.3–13.3 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -151,6 +160,7 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 ```bash
 python3 singbox/tests/config.py "$SING_BOX"
 python3 singbox/tests/proxy.py "$SING_BOX"
+SB_TEST_TPROXY=1 python3 singbox/tests/regions_network.py "$SING_BOX"
 python3 singbox/tests/rc_network.py "$SING_BOX"
 python3 singbox/tests/ui.py "$SING_BOX"
 python3 singbox/tests/qr.py

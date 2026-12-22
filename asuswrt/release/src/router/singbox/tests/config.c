@@ -19,7 +19,7 @@ int main(int argc, char **argv)
 	signal(SIGCHLD,reap);
 	if (!strcmp(argv[1],"render")) return sb_render(ip);
 	if (!strcmp(argv[1],"settings")) {
-		if (sb_settings(&enabled,&mode,&port)) return 1;
+		if (sb_settings(&enabled,&mode,&port,NULL)) return 1;
 		printf("%d %d %d\n",enabled,mode,port);
 		return 0;
 	}

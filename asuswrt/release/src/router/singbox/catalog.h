@@ -1,0 +1,149 @@
+/* Private helpers for config.c. Node IDs are never array indexes, tags or paths.
+ * Old single-node profiles are normalized in memory on read. */
+#include "geo/regions.h"
+#define SB_NODE_LIMIT 32
+#define SB_RULE_LIMIT 64
+#define SB_MAX_ID 2147483646
+#ifndef SB_GEO_DIR
+#define SB_GEO_DIR "/usr/share/sing-box/geo"
+#endif
+
+static int number(Json *obj, const char *key)
+{
+	return json_object_get_int(get(obj,key));
+}
+
+static void put_number(Json *obj, const char *key, int value)
+{
+	json_object_object_add(obj,key,json_object_new_int(value));
+}
+
+static void copy_key(Json *to, Json *from, const char *key)
+{
+	if (get(from,key)) json_object_object_add(to,key,json_object_get(get(from,key)));
+}
+
+static int count(Json *array)
+{
+	return array && json_object_is_type(array,json_type_array)
+		? (int)json_object_array_length(array) : -1;
+}
+
+static Json *find_node(Json *profile, int id)
+{
+	Json *nodes = get(profile,"nodes");
+	for (int i=0; i<count(nodes); ++i) {
+		Json *node = json_object_array_get_idx(nodes,i);
+		if (number(node,"id")==id) return node;
+	}
+	return NULL;
+}
+
+static Json *make_node(Json *single, int id)
+{
+	Json *node = json_object_new_object();
+	put_number(node,"id",id);
+	copy_key(node,single,"outbound");
+	copy_key(node,single,"relay");
+	return node;
+}
+
+static Json *new_catalog(Json *single)
+{
+	Json *p = parse("{\"mode\":\"mixed\",\"port\":7890,\"enabled\":false,"
+		"\"nodes\":[],\"active\":0,\"revision\":0,\"generation\":0,"
+		"\"routing\":{\"enabled\":false,\"fallback\":-1,\"rules\":[]}}");
+	if (p && single) {
+		copy_key(p,single,"enabled");
+		copy_key(p,single,"mode");
+		copy_key(p,single,"port");
+		put_number(p,"revision",1);
+		put_number(p,"generation",1);
+		put_number(p,"active",1);
+		json_object_array_add(get(p,"nodes"),make_node(single,1));
+	}
+	return p;
+}
+
+static int valid_target(Json *catalog, Json *value)
+{
+	if (!integer(value,-1,SB_MAX_ID)) return 0;
+	int id = json_object_get_int(value);
+	return id <= 0 || find_node(catalog,id) != NULL;
+}
+
+static int valid_routing(Json *catalog, Json *routing)
+{
+	Json *rules = get(routing,"rules");
+	if (!fields(routing,"enabled rules fallback") || count(rules)<0 ||
+	    count(rules)>SB_RULE_LIMIT || !valid_target(catalog,get(routing,"fallback")) ||
+	    !json_object_is_type(get(routing,"enabled"),json_type_boolean)) return 0;
+	for (int i=0; i<count(rules); ++i) {
+		Json *rule = json_object_array_get_idx(rules,i);
+		const char *country = str(rule,"country");
+		if (!fields(rule,"country target") || !text_ok(get(rule,"country"),2) ||
+		    strlen(country)!=2 || !word(country,SB_REGIONS) ||
+		    !valid_target(catalog,get(rule,"target"))) return 0;
+		for (int j=0; j<i; ++j)
+			if (!strcmp(country,str(json_object_array_get_idx(rules,j),"country"))) return 0;
+	}
+	return 1;
+}
+
+static int referenced(Json *routing, int id)
+{
+	Json *rules = get(routing,"rules");
+	if (number(routing,"fallback")==id) return 1;
+	for (int i=0; i<count(rules); ++i)
+		if (number(json_object_array_get_idx(rules,i),"target")==id) return 1;
+	return 0;
+}
+
+static int valid_catalog(Json *p)
+{
+	Json *nodes = get(p,"nodes");
+	int n = count(nodes), active = number(p,"active");
+	if (!fields(p,"enabled mode port nodes active revision generation routing") ||
+	    !valid_service(p) || n<0 || n>SB_NODE_LIMIT ||
+	    !integer(get(p,"revision"),0,SB_MAX_ID) ||
+	    !integer(get(p,"generation"),0,SB_MAX_ID) ||
+	    !integer(get(p,"active"),0,SB_MAX_ID) ||
+	    (n ? !find_node(p,active) : (active || json_object_get_boolean(get(p,"enabled")))))
+		return 0;
+	for (int i=0; i<n; ++i) {
+		Json *node = json_object_array_get_idx(nodes,i);
+		if (!fields(node,"id outbound relay") || !integer(get(node,"id"),1,SB_MAX_ID) ||
+		    number(node,"id")>number(p,"revision") ||
+		    node!=find_node(p,number(node,"id")) || !valid_pair(node) || chain_error(node)) return 0;
+	}
+	return valid_routing(p,get(p,"routing"));
+}
+
+static Json *region_list(void)
+{
+	Json *codes = json_object_new_array();
+	for (const char *p=SB_REGIONS; *p; p+=strcspn(p," ")) {
+		p += strspn(p," ");
+		if (*p) json_object_array_add(codes,json_object_new_string_len(p,2));
+	}
+	return codes;
+}
+
+/* Rebuild the small array so deletion works on the SDK's json-c 0.12.
+ * replacement == NULL removes the ID. A new ID is appended. */
+static void change_node(Json *profile, int id, Json *replacement)
+{
+	Json *nodes = get(profile,"nodes"), *next = json_object_new_array();
+	int found = 0;
+	for (int i=0; i<count(nodes); ++i) {
+		Json *node = json_object_array_get_idx(nodes,i);
+		if (number(node,"id") == id) {
+			found = 1;
+			if (replacement) json_object_array_add(next,make_node(replacement,id));
+		} else json_object_array_add(next,json_object_get(node));
+	}
+	if (!found && replacement) json_object_array_add(next,make_node(replacement,id));
+	json_object_object_add(profile,"nodes",next);
+	if (!count(next)) put_number(profile,"active",0);
+	else if (!number(profile,"active")) put_number(profile,"active",id);
+}

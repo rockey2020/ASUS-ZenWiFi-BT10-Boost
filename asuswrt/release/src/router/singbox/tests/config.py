@@ -23,7 +23,8 @@ with tempfile.TemporaryDirectory() as tmp:
         flags = sp.check_output(["pkg-config","--cflags","--libs","json-c"], text=True)
     cli = root/"test"
     sp.run(["cc","-Wall","-Wextra","-Werror","-std=gnu99",f'-DSB_ROOT="{root}"',
-            f'-DSB_BINARY="{EXE}"',HERE/"config.c",HERE.parent/"config.c",
+            f'-DSB_BINARY="{EXE}"',f'-DSB_GEO_DIR="{HERE.parent / "geo/rules"}"',
+            HERE/"config.c",HERE.parent/"config.c",
             "-o",cli,*shlex.split(flags), "-lssl", "-lcrypto"], check=True)
 
     def request(req="get", expected=True, notify=0):
@@ -80,7 +81,7 @@ with tempfile.TemporaryDirectory() as tmp:
     masked = request()["outbound"]
     assert masked["password"]=="********" and password not in json.dumps(masked)
     request(dict(req,outbound=masked),notify=1)
-    assert json.loads(profile.read_bytes())["outbound"]["password"]==password
+    assert json.loads(profile.read_bytes())["nodes"][0]["outbound"]["password"]==password
     saved = profile.read_bytes()
     for bad in [dict(masked,server="elsewhere.example.org"), dict(masked,username="other"),
                 dict(masked,server_port=1080),dict(masked,type="http"),
@@ -153,3 +154,70 @@ with tempfile.TemporaryDirectory() as tmp:
     assert json.loads(runtime.read_bytes())["outbounds"] == [dict(node,tag="proxy")]
     share("relay",False)
     print("PASS isolated node export, seven relay and exit protocols, masked reuse, route guards and relay removal")
+
+    # First read after upgrading a real R2 file must not rewrite JFFS, and
+    # adding a standby must not change the watchdog's runtime generation.
+    legacy = dict(chain)
+    del legacy["action"]
+    profile.write_text(json.dumps(legacy))
+    original = profile.read_bytes()
+    old = request()
+    assert old["revision"] == old["active"] == 1 and len(old["nodes"]) == 1
+    assert old["routing"] == dict(enabled=False, fallback=-1, rules=[])
+    assert old["nodes"][0]["relay"]["password"] == "********"
+    assert profile.read_bytes() == original and len(set(old["regions"])) == 250
+    sp.run([cli,"render"],check=True)
+    before = runtime.read_bytes()
+    standby = dict(req, id=0, revision=1, outbound=dict(node,server="other.test",password="second"))
+    second = request(standby)["id"]
+    assert second == 2 and request()["active"] == 1
+    assert json.loads(profile.read_bytes())["generation"] == 1
+    sp.run([cli,"render"],check=True)
+    assert runtime.read_bytes() == before
+    stored = profile.read_bytes()
+    for invalid in [standby, dict(req, id=None, revision=2), dict(req, id=1, revision=None),
+                    dict(req, id=1), dict(req, revision=2), dict(req,id=2,revision=2,outbound=masked),
+                    dict(action="delete", id=1, revision=2),dict(action="select",id=9,revision=2)]:
+        request(invalid,False)
+    assert profile.read_bytes() == stored and "second" not in json.dumps(request())
+    assert request(dict(action="share",id=2,target="outbound",revision=2))["node"] == standby["outbound"]
+    print("PASS read-only upgrade, stable standby generation, ID isolation and stale/null request rejection")
+
+    policy = dict(enabled=True,fallback=-1,rules=[dict(country="CN",target=0),dict(country="JP",target=2)])
+    def routes(rev, **changes):
+        return dict(action="routing",revision=rev,routing={**policy, **changes})
+    for invalid in [routes(2,fallback=99),routes(2,rules=policy["rules"]*2),
+                    routes(2,rules=[dict(country=c,target=0) for c in old["regions"][:65]]),
+                    routes(2,rules=[dict(country="JP",target=9)]),
+                    routes(2,rules=[dict(country="..",target=-1)]),routes(2,enabled=1)]:
+        request(invalid,False)
+    assert profile.read_bytes() == stored
+    request(routes(2),notify=1)
+    sp.run([cli,"render"],check=True)
+    actual = json.loads(runtime.read_bytes())["route"]
+    assert [r["outbound"] for r in actual["rules"][-2:]] == ["proxy-2","direct"]
+    assert actual["final"] == "proxy"
+    request(dict(action="delete",id=2,revision=3),False)
+    request(routes(3,enabled=False),notify=1)
+    request(dict(action="delete",id=2,revision=4),False)
+    request(routes(4,enabled=False,rules=[]),notify=1)
+    request(dict(action="delete",id=2,revision=5))
+    assert request(dict(standby,revision=6))["id"] == 7
+    print("PASS local rule validation, proxy precedence, active and dormant references and monotonic IDs")
+
+    full = json.loads(profile.read_bytes())
+    full.update(revision=32,nodes=[dict(id=i,outbound=dict(node,tag=f"node {i}"),relay=relay)
+                                   for i in range(1,33)])
+    profile.write_text(json.dumps(full))
+    assert len(request()["nodes"]) == 32
+    request(dict(standby,revision=32),False)
+    request(routes(32,rules=[dict(country=c,target=i%32+1) for i,c in enumerate(old["regions"][:64])],
+                   fallback=0),notify=1)
+    sp.run([cli,"render"],check=True)
+    full = json.loads(runtime.read_bytes())
+    assert len(full["outbounds"]) == 65 and len(full["route"]["rule_set"]) == 64
+    profile.write_text('{"nodes":[]}')
+    assert request()["unreadable"]
+    request(req,False)
+    assert profile.read_text() == '{"nodes":[]}'
+    print("PASS 32 relay pairs, 64 rules and protection against overwriting an unreadable profile")

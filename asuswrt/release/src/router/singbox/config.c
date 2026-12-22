@@ -1,4 +1,4 @@
-/* Shared by BT10 httpd and rc. The browser controls the exit and an optional first hop, never the
+/* Shared by BT10 httpd and rc. The browser controls node pairs and region assignments, never the
  * listeners, DNS policy, executable arguments, paths, or kernel routes. */
 #include "config.h"
 #include <arpa/inet.h>
@@ -19,7 +19,7 @@
 
 typedef struct json_object Json;
 #define MASK "********"
-#define PROFILE_MAX (SB_REQUEST_MAX * 2)
+#define PROFILE_MAX (SB_REQUEST_MAX * 40)
 
 static Json *get(Json *o, const char *name)
 {
@@ -158,13 +158,17 @@ static const char *chain_error(Json *profile)
 	return NULL;
 }
 
-static int valid_profile(Json *o)
+static int valid_service(Json *o)
 {
 	int p = json_object_get_int(get(o,"port"));
-	return fields(o,"enabled mode port outbound relay") && mode_of(o) &&
+	return mode_of(o) &&
 		text_ok(get(o,"mode"),16) && json_object_is_type(get(o,"enabled"),json_type_boolean) &&
-		integer(get(o,"port"),1024,65535) && p != 17300 && p != SB_TRANSPARENT_PORT &&
-		valid_outbound(get(o,"outbound")) && (!get(o,"relay") || valid_outbound(get(o,"relay")));
+		integer(get(o,"port"),1024,65535) && p != 17300 && p != SB_TRANSPARENT_PORT;
+}
+
+static int valid_pair(Json *o)
+{
+	return valid_outbound(get(o,"outbound")) && (!get(o,"relay") || valid_outbound(get(o,"relay")));
 }
 
 static Json *parse(const char *data)
@@ -212,10 +216,18 @@ static Json *read_private_json(const char *path)
 	return o;
 }
 
+#include "catalog.h"
+
 static Json *read_profile(void)
 {
 	Json *o = read_private_json(SB_PROFILE);
-	if (o && (!valid_profile(o) || chain_error(o))) {
+	if (o && !get(o,"nodes") && fields(o,"enabled mode port outbound relay") &&
+	    valid_service(o) && valid_pair(o) && !chain_error(o)) {
+		Json *upgraded = new_catalog(o);
+		json_object_put(o);
+		o = upgraded;
+	}
+	if (o && !valid_catalog(o)) {
 		json_object_put(o);
 		o = NULL;
 	}
@@ -268,12 +280,13 @@ int sb_owned(pid_t pid)
 	       a.st_ino == b.st_ino && a.st_dev == b.st_dev;
 }
 
-int sb_settings(int *enabled, int *mode, int *port)
+int sb_settings(int *enabled, int *mode, int *port, ino_t *generation)
 {
 	Json *o = read_profile();
 	if (!o) return -1;
 	*enabled = json_object_get_boolean(get(o,"enabled"));
 	*mode = mode_of(o);
+	if (generation && number(o,"generation")) *generation = number(o,"generation");
 	*port = json_object_get_int(get(o,"port"));
 	json_object_put(o);
 	return 0;
@@ -304,38 +317,100 @@ static void listener(Json *root, const char *type, const char *ip, int port)
 	json_object_array_add(get(root,"inbounds"),in);
 }
 
+static void node_tag(char *tag, size_t size, int id, int active, int via)
+{
+	if (id == 0) snprintf(tag,size,"direct");
+	else if (id == -1 || id == active) snprintf(tag,size,"%s",via ? "relay" : "proxy");
+	else snprintf(tag,size,"%s-%d",via ? "relay" : "proxy",id);
+}
+
+static int add_pair(Json *root, Json *pair, int id, int active)
+{
+	char tag[32];
+	Json *out = parse(encode(get(pair,"outbound")));
+	if (!out) return 0;
+	node_tag(tag,sizeof(tag),id,active,0);
+	json_object_object_add(out,"tag",json_object_new_string(tag));
+	json_object_array_add(get(root,"outbounds"),out);
+	if (get(pair,"relay")) {
+		Json *via = parse(encode(get(pair,"relay")));
+		if (!via) return 0;
+		node_tag(tag,sizeof(tag),id,active,1);
+		json_object_object_add(via,"tag",json_object_new_string(tag));
+		json_object_array_add(get(root,"outbounds"),via);
+		json_object_object_add(out,"detour",json_object_new_string(tag));
+		/* Keep exit DNS on AGH, even when the connection uses a relay. */
+		json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
+	}
+	return 1;
+}
+
+/* Static IP rules are evaluated after resolution and all DNS/private-address
+ * exclusions. Only referenced destinations load rule files or extra nodes. */
+static int add_routes(Json *root, Json *profile)
+{
+	Json *policy = get(profile,"routing"), *nodes = get(profile,"nodes");
+	Json *route = get(root,"route"), *rules = get(policy,"rules");
+	int active = number(profile,"active");
+	char tag[32];
+	if (!json_object_get_boolean(get(policy,"enabled"))) return 1;
+	for (int i=0; i<count(nodes); ++i) {
+		Json *node = json_object_array_get_idx(nodes,i);
+		int id = number(node,"id");
+		if (id!=active && referenced(policy,id) && !add_pair(root,node,id,active)) return 0;
+	}
+	if (referenced(policy,0)) {
+		Json *direct = parse("{\"type\":\"direct\",\"tag\":\"direct\"}");
+		if (!direct) return 0;
+		json_object_array_add(get(root,"outbounds"),direct);
+	}
+	node_tag(tag,sizeof(tag),number(policy,"fallback"),active,0);
+	json_object_object_add(route,"final",json_object_new_string(tag));
+	if (count(rules)) json_object_object_add(route,"rule_set",json_object_new_array());
+	/* A hostname may return several A/AAAA records. sing-box matches any
+	 * of them, then chooses a single route. Prefer explicit proxy rules
+	 * over direct ones, preserving the user's order within each group. */
+	for (int direct=0; direct<=1; ++direct) {
+		for (int i=0; i<count(rules); ++i) {
+			Json *rule = json_object_array_get_idx(rules,i);
+			if ((number(rule,"target")==0) != direct) continue;
+			const char *cc = str(rule,"country");
+			char path[sizeof(SB_GEO_DIR)+16];
+			snprintf(path,sizeof(path),"%s/%.2s.srs",SB_GEO_DIR,cc);
+			if (access(path,R_OK)) return 0;
+			Json *set = parse("{\"type\":\"local\",\"format\":\"binary\"}");
+			if (!set) return 0;
+			json_object_object_add(set,"tag",json_object_new_string(cc));
+			json_object_object_add(set,"path",json_object_new_string(path));
+			json_object_array_add(get(route,"rule_set"),set);
+
+			Json *choice = json_object_new_object();
+			node_tag(tag,sizeof(tag),number(rule,"target"),active,0);
+			json_object_object_add(choice,"rule_set",json_object_new_string(cc));
+			json_object_object_add(choice,"action",json_object_new_string("route"));
+			json_object_object_add(choice,"outbound",json_object_new_string(tag));
+			json_object_array_add(get(route,"rules"),choice);
+		}
+	}
+	return 1;
+}
+
+/* A single draft is used for node checks and connection probes. Such probes
+ * must never succeed via a direct fallback or another region's proxy. */
 static Json *runtime(Json *profile, const char *ip)
 {
 	struct in_addr addr;
-	Json *root, *out;
-	int mode = mode_of(profile);
-	if (!ip || inet_pton(AF_INET,ip,&addr)!=1 || !addr.s_addr ||
+	int mode = mode_of(profile), active = number(profile,"active");
+	Json *pair = get(profile,"nodes") ? find_node(profile,active) : profile;
+	if (!pair || !ip || inet_pton(AF_INET,ip,&addr)!=1 || !addr.s_addr ||
 	    (ntohl(addr.s_addr)>>24)==127 || IN_MULTICAST(ntohl(addr.s_addr))) return NULL;
-	root = parse(base_config);
+	Json *root = parse(base_config);
 	if (!root) return NULL;
-	if (mode & SB_MIXED)
-		listener(root,"mixed",ip,json_object_get_int(get(profile,"port")));
-	if (mode & SB_TRANSPARENT)
-		listener(root,"tproxy","::",SB_TRANSPARENT_PORT);
-	out = parse(encode(get(profile,"outbound")));
-	if (!out) {
+	if (mode & SB_MIXED) listener(root,"mixed",ip,number(profile,"port"));
+	if (mode & SB_TRANSPARENT) listener(root,"tproxy","::",SB_TRANSPARENT_PORT);
+	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile)) {
 		json_object_put(root);
 		return NULL;
-	}
-	json_object_object_add(out,"tag",json_object_new_string("proxy"));
-	json_object_array_add(get(root,"outbounds"),out);
-	if (get(profile,"relay")) {
-		Json *relay = parse(encode(get(profile,"relay")));
-		if (!relay) {
-			json_object_put(root);
-			return NULL;
-		}
-		json_object_object_add(relay,"tag",json_object_new_string("relay"));
-		json_object_array_add(get(root,"outbounds"),relay);
-		json_object_object_add(out,"detour",json_object_new_string("relay"));
-		/* A detour normally delegates name resolution to the first hop.
-		 * Keep even the exit server lookup on our local AdGuard Home. */
-		json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
 	}
 	return root;
 }
@@ -447,14 +522,23 @@ static int reuse_credentials(Json *out, Json *old)
 
 static Json *status_response(Json *profile, const char *ip, int running)
 {
-	Json *out = get(profile,"outbound");
 	Json *response = json_object_new_object();
-	if (out) redact(out);
-	Json *relay = get(profile,"relay");
-	if (relay) {
-		redact(relay);
-		json_object_object_add(response,"relay",json_object_get(relay));
+	if (!profile) profile = new_catalog(NULL);
+	else json_object_get(profile);
+	Json *nodes = get(profile,"nodes");
+	for (int i=0; i<count(nodes); ++i) {
+		Json *node = json_object_array_get_idx(nodes,i);
+		redact(get(node,"outbound"));
+		if (get(node,"relay")) redact(get(node,"relay"));
 	}
+	Json *selected = find_node(profile,number(profile,"active"));
+	Json *out = get(selected,"outbound");
+	copy_key(response,selected,"relay");
+	copy_key(response,profile,"nodes");
+	copy_key(response,profile,"active");
+	copy_key(response,profile,"routing");
+	copy_key(response,profile,"revision");
+	json_object_object_add(response,"regions",region_list());
 	json_object_object_add(response,"version",json_object_new_string(SB_VERSION));
 	json_object_object_add(response,"running",json_object_new_boolean(running));
 	json_object_object_add(response,"failed",json_object_new_boolean(!running && !access(SB_RUNTIME "/failed",F_OK)));
@@ -463,23 +547,90 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	json_object_object_add(response,"mode",json_object_new_string(profile ? str(profile,"mode") : "mixed"));
 	json_object_object_add(response,"port",json_object_new_int(profile ? json_object_get_int(get(profile,"port")) : 7890));
 	json_object_object_add(response,"outbound",out ? json_object_get(out) : NULL);
+	json_object_put(profile);
 	return response;
 }
 
 #include "probe.h"
 #include "probe_job.h"
 
+/* Drafts can only reuse the same saved pair, never a different list entry. */
+static const char *prepare_draft(Json *p, Json *saved)
+{
+	if (!fields(p,"enabled mode port outbound relay") || !valid_service(p) || !valid_pair(p))
+		return "Invalid node, mode, port or unsupported option";
+	const char *err = chain_error(p);
+	if (err) return err;
+	Json *out = get(p,"outbound"), *relay = get(p,"relay");
+	if (relay && !same_peer(relay,get(saved,"relay")) &&
+	    (!strcmp(str(out,"password"),MASK) || !strcmp(str(out,"uuid"),MASK)))
+		return "Re-enter outbound credentials after changing the relay";
+	if (!reuse_credentials(out,get(saved,"outbound")) ||
+	    (relay && !reuse_credentials(relay,get(saved,"relay"))))
+		return "Re-enter credentials after changing the node or TLS settings";
+	return NULL;
+}
+
+static const char *apply_change(Json *catalog, Json *p, const char *action, int *id,
+                                int *affected, int *draft_check)
+{
+	int active = number(catalog,"active");
+	Json *policy = get(catalog,"routing");
+	int n = count(get(catalog,"nodes"));
+	*affected = 1;
+	if (!strcmp(action,"save")) {
+		if (!*id) {
+			if (n>=SB_NODE_LIMIT) return "Node limit reached";
+			*id = number(catalog,"revision")+1;
+		}
+		*affected = !active || *id==active ||
+			(json_object_get_boolean(get(policy,"enabled")) && referenced(policy,*id)) ||
+			mode_of(catalog)!=mode_of(p) || number(catalog,"port")!=number(p,"port") ||
+			json_object_get_boolean(get(catalog,"enabled"))!=json_object_get_boolean(get(p,"enabled"));
+		change_node(catalog,*id,p);
+		copy_key(catalog,p,"enabled");
+		copy_key(catalog,p,"mode");
+		copy_key(catalog,p,"port");
+		/* The full runtime deliberately omits unused nodes. Validate those
+		 * independently so an invalid standby can never reach JFFS. */
+		*draft_check = *id!=number(catalog,"active") &&
+			!(json_object_get_boolean(get(policy,"enabled")) && referenced(policy,*id));
+	} else if (!strcmp(action,"routing") && fields(p,"action routing")) {
+		if (!valid_routing(catalog,get(p,"routing"))) return "Invalid region or target";
+		copy_key(catalog,p,"routing");
+	} else if (word(action,"select delete") && fields(p,"action id") && get(p,"id") && *id) {
+		if (!strcmp(action,"select")) {
+			put_number(catalog,"active",*id);
+		} else {
+			if (referenced(policy,*id)) return "Node is used by routing";
+			if (*id==active && n>1) return "Switch to another node first";
+			if (*id==active && json_object_get_boolean(get(catalog,"enabled")))
+				return "Stop the proxy first";
+			change_node(catalog,*id,NULL);
+			*affected = 0;
+		}
+	} else if (word(action,"start stop restart") && fields(p,"action")) {
+		int enabled = strcmp(action,"stop") != 0;
+		if (enabled && !active) return "Save a node first";
+		json_object_object_add(catalog,"enabled",json_object_new_boolean(enabled));
+	} else return "Invalid node or action";
+	return NULL;
+}
+
 char *sb_request(const char *body, const char *lan_ip, int running,
                  int http_port, int https_port, int *notify)
 {
-	const char *err = NULL, *action;
+	const char *err = NULL;
 	char *response;
-	int lock = -1, port;
-	Json *old = NULL, *p = NULL, *result = NULL;
+	char action[13];
+	int lock = -1, affected = 0, draft_check = 0, id = 0;
+	Json *catalog = NULL, *p = NULL, *result = NULL;
 	*notify = 0;
 	if (!body) {
-		old = read_profile();
-		result = status_response(old,lan_ip,running);
+		catalog = read_profile();
+		result = status_response(catalog,lan_ip,running);
+		if (!catalog && access(SB_PROFILE,F_OK)==0)
+			json_object_object_add(result,"unreadable",json_object_new_boolean(1));
 		goto done;
 	}
 	if (strlen(body) > SB_REQUEST_MAX || !(p = parse(body)) ||
@@ -487,7 +638,7 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		err = "Invalid JSON request";
 		goto done;
 	}
-	action = str(p,"action");
+	strcpy(action,str(p,"action")); /* Validated length above. */
 	if (!strcmp(action,"result")) {
 		result = probe_result(p,&err);
 		goto done;
@@ -497,76 +648,101 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		err = "Service busy or runtime directory unavailable";
 		goto done;
 	}
-	old = read_profile();
+	catalog = read_profile();
+	if (!catalog) {
+		if (!strcmp(action,"stop") && fields(p,"action revision")) {
+			*notify = -1;
+			goto done;
+		}
+		if (!access(SB_PROFILE,F_OK)) {
+			err = "Profile is unreadable";
+			goto done;
+		}
+		catalog = new_catalog(NULL);
+	}
+	int revision = number(catalog,"revision");
+	Json *value = NULL;
+	int multi = count(get(catalog,"nodes"))>1;
+	if ((json_object_object_get_ex(p,"revision",&value)
+	     ? !integer(value,revision,revision)
+	     : multi && word(action,"save select delete routing start restart"))) {
+		err = "Configuration changed, reload first";
+		goto done;
+	}
+	json_object_object_del(p,"revision");
+	if ((json_object_object_get_ex(p,"id",&value)
+	     ? !integer(value,0,SB_MAX_ID)
+	     : multi && word(action,"save check test share"))) {
+		err = "Invalid node or action";
+		goto done;
+	}
+	id = get(p,"id") ? number(p,"id") : number(catalog,"active");
+	Json *saved = find_node(catalog,id);
+	if (id && !saved) {
+		err = "Node not found";
+		goto done;
+	}
 	if (!strcmp(action,"share")) {
-		/* The normal GET always masks secrets. This authenticated POST exports
-		 * only the explicitly selected node, never a chain or runtime config. */
 		const char *target = str(p,"target");
-		if (!fields(p,"action target") || !text_ok(get(p,"target"),8) ||
-		    !word(target,"outbound relay") || !get(old,target)) {
+		if (!fields(p,"action target id") || !text_ok(get(p,"target"),8) ||
+		    !word(target,"outbound relay") || !get(saved,target)) {
 			err = "No saved node to share";
 		} else {
 			result = json_object_new_object();
-			json_object_object_add(result,"node",json_object_get(get(old,target)));
+			copy_key(result,saved,"id");
+			json_object_object_add(result,"node",json_object_get(get(saved,target)));
 		}
 		goto done;
 	}
-	int testing = !strcmp(action,"test");
-	int validate_only = !strcmp(action,"check");
-	if (testing || validate_only || !strcmp(action,"save")) {
+	if (word(action,"test check save")) {
 		json_object_object_del(p,"action");
-		if (!valid_profile(p)) {
-			err = "Invalid node, mode, port or unsupported option";
-			goto done;
-		}
-		err = chain_error(p);
+		json_object_object_del(p,"id");
+		err = prepare_draft(p,saved);
 		if (err) goto done;
-		Json *out = get(p,"outbound"), *relay = get(p,"relay");
-		if (relay && !same_peer(relay,get(old,"relay")) &&
-		    (!strcmp(str(out,"password"),MASK) || !strcmp(str(out,"uuid"),MASK))) {
-			err = "Re-enter outbound credentials after changing the relay";
+		if (!strcmp(action,"test")) {
+			result = start_probe(p,lan_ip,&err);
 			goto done;
 		}
-		if (!reuse_credentials(out,get(old,"outbound")) ||
-		    (relay && !reuse_credentials(relay,get(old,"relay")))) {
-			err = "Re-enter credentials after changing the node or TLS settings";
+		if (!strcmp(action,"check")) {
+			int port = number(p,"port");
+			if ((mode_of(p)&SB_MIXED) && (port == http_port || port == https_port))
+				err = "Port is used by router management";
+			else if (!check(p,lan_ip)) err = "sing-box check failed. Verify node and TLS settings";
 			goto done;
 		}
-	} else if (word(action,"start stop restart") && fields(p,"action")) {
-		int enabled = strcmp(action,"stop") != 0;
-		if (!old) {
-			if (enabled) err = "Save a node first";
-			else *notify = -1;
-			goto done;
-		}
-		json_object_put(p);
-		p = json_object_get(old);
-		json_object_object_add(p,"enabled",json_object_new_boolean(enabled));
-	} else {
-		err = "Unknown action";
+	}
+	if (revision>=SB_MAX_ID) {
+		err = "Invalid node or action";
 		goto done;
 	}
-	if (testing) {
-		result = start_probe(p,lan_ip,&err);
+	err = apply_change(catalog,p,action,&id,&affected,&draft_check);
+	if (err) goto done;
+	put_number(catalog,"revision",++revision);
+	/* Standby CRUD must not tear down unrelated proxy connections. */
+	if (affected) put_number(catalog,"generation",revision);
+	if (!valid_catalog(catalog)) {
+		err = "Invalid node or action";
 		goto done;
 	}
-	port = json_object_get_int(get(p,"port"));
-	if ((mode_of(p)&SB_MIXED) && (port == http_port || port == https_port) &&
-	    (validate_only || json_object_get_boolean(get(p,"enabled")))) {
+	int port = number(catalog,"port");
+	int enabled = json_object_get_boolean(get(catalog,"enabled"));
+	if (enabled && (mode_of(catalog)&SB_MIXED) && (port == http_port || port == https_port)) {
 		err = "Port is used by router management";
 		goto done;
 	}
-	if ((validate_only || json_object_get_boolean(get(p,"enabled")) || p != old)
-	    && !check(p,lan_ip)) {
+	if ((draft_check && !check(p,lan_ip)) ||
+	    (affected && strcmp(action,"stop") && number(catalog,"active") && !check(catalog,lan_ip))) {
 		err = "sing-box check failed. Verify node and TLS settings";
 		goto done;
 	}
-	if (validate_only) goto done;
-	if (strlen(encode(p)) > PROFILE_MAX || !private_dir(SB_DIR) || replace(SB_PROFILE,p)) {
+	if (strlen(encode(catalog)) > PROFILE_MAX || !private_dir(SB_DIR) || replace(SB_PROFILE,catalog)) {
 		err = "Could not save profile to JFFS";
 		goto done;
 	}
-	*notify = json_object_get_boolean(get(p,"enabled")) ? 1 : -1;
+	if (affected) *notify = enabled ? 1 : -1;
+	result = json_object_new_object();
+	put_number(result,"revision",revision);
+	if (!strcmp(action,"save")) put_number(result,"id",id);
 done:
 	if (lock >= 0) close(lock);
 	if (!result) result = json_object_new_object();
@@ -574,7 +750,7 @@ done:
 	json_object_object_add(result,"error",json_object_new_string(err ? err : ""));
 	response = strdup(encode(result));
 	json_object_put(result);
-	if (old) json_object_put(old);
+	if (catalog) json_object_put(catalog);
 	if (p) json_object_put(p);
 	return response;
 }

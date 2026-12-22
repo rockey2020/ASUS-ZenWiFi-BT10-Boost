@@ -21,7 +21,7 @@
 #endif
 
 int sb_owned(pid_t pid);
-int sb_settings(int *enabled, int *mode, int *port);
+int sb_settings(int *enabled, int *mode, int *port, ino_t *generation);
 int sb_render(const char *lan_ip);
 
 /* A NULL body is a read. Only a validated, persisted write requests an rc event.

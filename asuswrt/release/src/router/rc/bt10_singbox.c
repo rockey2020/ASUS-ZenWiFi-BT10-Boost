@@ -80,7 +80,7 @@ static int sb_wanted(struct sb_instance *s)
 
 	if (!bt10_adguard_enabled() || !nvram_match("lan_ifname", "br0") ||
 	    stat(SB_PROFILE, &st) || !S_ISREG(st.st_mode) ||
-	    sb_settings(&enabled, &s->mode, &s->port) || !enabled ||
+	    sb_settings(&enabled, &s->mode, &s->port, &s->revision) || !enabled ||
 	    inet_pton(AF_INET, nvram_safe_get("lan_ipaddr"), &s->ip) != 1 ||
 	    inet_pton(AF_INET, nvram_safe_get("lan_netmask"), &s->mask) != 1)
 		return 0;
@@ -89,7 +89,7 @@ static int sb_wanted(struct sb_instance *s)
 	if (!mask || (~mask & (~mask + 1)) || !(ip & ~mask) ||
 	    (ip & ~mask) == ~mask || !(ip >> 24) || (ip >> 24) == 127 || (ip >> 24) >= 224)
 		return 0;
-	s->revision = st.st_ino;
+	if (!s->revision) s->revision = st.st_ino; /* Legacy single-node profile. */
 	return sb_addresses(s);
 }
 

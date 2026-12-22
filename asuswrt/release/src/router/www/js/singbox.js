@@ -5,6 +5,7 @@
     const mode = () => el("form").elements.mode.value;
     const mask = "********";
     let saved = null, active = false, pending = false, generation = 0, timer, edits = false;
+    let editing = 0, routeEdits = false;
     const uuidType = t => t === "vmess" || t === "vless";
     const optionalAuth = t => t === "socks" || t === "http";
     const supportsWS = t => uuidType(t) || t === "trojan";
@@ -24,10 +25,17 @@
     }
 
     function controls() {
-        el("edit").disabled = !saved || pending;
+        const busy = !saved || pending, dirty = edits || routeEdits;
+        el("edit").disabled = busy || routeEdits;
+        el("route-edit").disabled = busy || edits;
+        el("library").disabled = busy || dirty;
+        el("new").disabled = busy || dirty || saved.nodes.length >= 32;
+        el("draft").hidden = !dirty;
+        el("draft").textContent = routeEdits ? "请保存或撤销流量策略，再操作节点。" :
+            "请保存或撤销下方的节点和接入设置，再切换节点或修改流量策略。";
         const stop = saved && (saved.enabled || active);
-        el("toggle").disabled = el("edit").disabled || (!stop && (!saved.outbound || edits));
-        el("restart").disabled = el("edit").disabled || !saved.outbound || !stop || edits;
+        el("toggle").disabled = busy || (!stop && (!saved.outbound || dirty));
+        el("restart").disabled = busy || !saved.outbound || !stop || dirty;
         el("toggle").textContent = stop ? "停用代理" : "启用代理";
         el("retry").disabled = pending;
         el("reset").hidden = !edits;
@@ -148,7 +156,7 @@
         }
 
         function mayReuse() {
-            return keepSecret && sameEndpoint(outbound(), saved && saved[target]);
+            return keepSecret && sameEndpoint(outbound(), selectedNode() && selectedNode()[target]);
         }
 
         function node() {
@@ -190,7 +198,7 @@
         el("via").hidden = !chained();
         el("via").textContent = label(via, "中转节点");
         el("exit").textContent = label(exit.outbound(), "出口节点");
-        const changedRelay = chained() && !sameEndpoint(via, saved && saved.relay);
+        const changedRelay = chained() && !sameEndpoint(via, selectedNode() && selectedNode().relay);
         const prompt = changedRelay && exit.mayReuse() && !el("secret").value;
         el("reenter").textContent = prompt ?
             "添加或更换中转后，请重新输入出口凭据或重新导入完整的出口节点。" :
@@ -203,10 +211,10 @@
         const o = exit.node();
         const port = mode() === "transparent" ? saved.port || 7890 : Number(val("port"));
         requireValue(port !== 17300 && port !== 17890, "此端口已被路由器保留，请换一个端口。");
-        const payload = {action, enabled:el("enable").checked, mode:mode(), port, outbound:o};
+        const payload = {action, id:editing, enabled:el("enable").checked, mode:mode(), port, outbound:o};
         if (chained()) {
             payload.relay = relay.node();
-            requireValue(sameEndpoint(payload.relay, saved.relay) || (o.password !== mask && o.uuid !== mask),
+            requireValue(sameEndpoint(payload.relay, selectedNode() && selectedNode().relay) || (o.password !== mask && o.uuid !== mask),
                 "请重新输入出口凭据，或重新导入完整的出口节点。");
         }
         return payload;
@@ -218,6 +226,9 @@
         const opts = {headers:{"X-BT10-SingBox":"1"}, cache:"no-store",
             credentials:"same-origin", redirect:"error", signal:controller.signal};
         if (body) {
+            if (body.action !== "result" && saved && Number.isInteger(saved.revision)) {
+                body.revision = saved.revision;
+            }
             opts.method = "POST";
             opts.headers["Content-Type"] = "application/json";
             opts.body = JSON.stringify(body);
@@ -233,6 +244,15 @@
             clearTimeout(timeout);
         }
         const messages = {
+            "Configuration changed, reload first":"配置已在其他页面更新。请保留需要的修改，刷新页面后重试。",
+            "Node not found":"找不到该节点，请刷新页面。",
+            "Node limit reached":"最多可保存 32 个节点。",
+            "Node is used by routing":"流量策略仍在使用该节点，请先修改策略。",
+            "Switch to another node first":"请先切换到其他节点。",
+            "Stop the proxy first":"请先停用代理。",
+            "Invalid region or target":"地区或出口无效，请检查分流规则。",
+            "Invalid node or action":"节点或操作无效，请检查配置。",
+            "Profile is unreadable":"无法读取已保存的配置，请检查 JFFS。",
             "No saved node to share":"没有可分享的已保存节点，请重新读取。",
             "Test result expired":"测试结果已过期，请重新测试。",
             "Test already running":"正在测试连接，请稍后重试。",
@@ -253,15 +273,226 @@
         return result;
     }
 
+    // Keep the editor's node independent from the node currently carrying traffic.
+    function selectedNode() {
+        return saved && saved.nodes.find(item => item.id === editing);
+    }
+
+    function element(tag, className, text) {
+        const item = document.createElement(tag);
+        if (className) item.className = className;
+        if (text) item.textContent = text;
+        return item;
+    }
+
+    function nodeList() {
+        const list = el("nodes"), scroll = list.scrollTop;
+        list.textContent = "";
+        el("count").textContent = saved.nodes.length + " / 32";
+        el("empty").hidden = !!saved.nodes.length;
+        for (const {id, outbound, relay} of saved.nodes) {
+            const current = id === saved.active;
+            const row = element("div", "sb-node");
+            row.dataset.id = id;
+            row.setAttribute("aria-current", String(current));
+            row.setAttribute("role", "listitem");
+            const name = label(outbound);
+            const title = element("div", "sb-line");
+            title.append(element("strong", "", name), element("span", "sb-node-id", "#" + id));
+            if (current) title.append(element("span", "sb-current", "当前节点"));
+            const server = outbound.server.includes(":") ? "[" + outbound.server + "]" : outbound.server;
+            const detail = outbound.type.toUpperCase() + " · " + server + ":" + outbound.server_port +
+                (relay ? " · 经 " + label(relay) + " 中转" : "");
+            const info = element("div", "sb-node-info");
+            info.title = name + "\n" + detail;
+            const latency = element("p", "sb-latency");
+            latency.setAttribute("role", "status");
+            info.append(title, element("p", "sb-server", detail), latency);
+            const actions = element("div", "sb-line sb-node-actions");
+            for (const [action, caption] of [["select", "切换"], ["edit", "编辑"], ["test", "测试"],
+                ["share", "分享"], ["delete", "删除"]]) {
+                const button = element("button", action === "select" && !current ? "sb-primary" : "", caption);
+                button.type = "button";
+                button.dataset.action = action;
+                button.disabled = current && action === "select";
+                button.onclick = () => nodeAction(action, id, name);
+                actions.append(button);
+            }
+            row.append(info, actions);
+            list.append(row);
+        }
+        list.scrollTop = scroll;
+    }
+
+    function nodeAction(action, id, name) {
+        if (!saved || pending || edits || routeEdits) return;
+        if (action === "delete") {
+            const {rules, fallback} = saved.routing;
+            if (rules.some(rule => rule.target === id) || fallback === id) {
+                notice("流量策略仍在使用该节点。请先修改地区规则或其他地区的出口并保存。", true);
+            } else if (saved.active === id && saved.nodes.length > 1) {
+                notice("请先切换到其他节点，再删除当前节点。", true);
+            } else if (saved.active === id && (saved.enabled || active)) {
+                notice("请先停用代理，再删除最后一个节点。", true);
+            } else if (window.confirm("确定删除节点“" + name + "”及其保存的中转配置？")) {
+                send(action, {id});
+            }
+            return;
+        }
+        if (action === "select") {
+            send(action, {id});
+            return;
+        }
+        editing = id;
+        restore();
+        notice("");
+        if (action === "share") shareDialog(exit);
+        else if (action === "test") send("test");
+        else {
+            if (!id) change();
+            el("editor").scrollIntoView({block:"start"});
+            el("type").focus({preventScroll:true});
+        }
+    }
+    el("new").onclick = () => nodeAction("edit", 0);
+
+    const common = {CN:"中国大陆", HK:"中国香港", TW:"中国台湾", MO:"中国澳门", JP:"日本", SG:"新加坡",
+        US:"美国", KR:"韩国", GB:"英国", DE:"德国", FR:"法国", CA:"加拿大", AU:"澳大利亚", IN:"印度",
+        NL:"荷兰", RU:"俄罗斯", BR:"巴西", VN:"越南", MY:"马来西亚", TH:"泰国"};
+    let names;
+    if (window.Intl && Intl.DisplayNames) names = new Intl.DisplayNames(["zh-CN"], {type:"region"});
+
+    function targets(select, target) {
+        select.options.length = 0;
+        select.add(new Option("代理 · 当前节点", "-1"));
+        select.add(new Option("直连", "0"));
+        for (const item of saved.nodes) {
+            select.add(new Option("代理 · #" + item.id + " " + label(item.outbound), item.id));
+        }
+        select.value = String(target);
+    }
+
+    function routing() {
+        const rules = Array.from(el("rules").children, row => ({
+            country:row.children[0].value, target:Number(row.children[1].value)
+        }));
+        return {enabled:el("route-form").elements.strategy.value === "regional",
+            fallback:Number(el("fallback").value), rules};
+    }
+
+    function updateRouting() {
+        const draft = routing();
+        el("regional").hidden = !draft.enabled;
+        el("global").hidden = draft.enabled;
+        const countries = new Set(draft.rules.map(rule => rule.country));
+        // Disable duplicate choices while retaining the row's own selected country.
+        for (const select of el("rules").querySelectorAll(".sb-country")) {
+            for (const option of select.options) {
+                option.disabled = !option.selected && countries.has(option.value);
+            }
+        }
+        el("rule-count").textContent = draft.rules.length + " / 64";
+        el("add-rule").disabled = countries.size >= Math.min(saved.regions.length, 64);
+        el("presets").hidden = !saved.regions.includes("CN");
+        const previous = saved.routing;
+        routeEdits = draft.enabled !== previous.enabled || draft.fallback !== previous.fallback ||
+            draft.rules.length !== previous.rules.length || draft.rules.some((rule, i) =>
+                rule.country !== previous.rules[i].country || rule.target !== previous.rules[i].target);
+        el("strategy-state").textContent = routeEdits ? "尚未保存" : "";
+        el("route-actions").hidden = !routeEdits;
+        controls();
+    }
+
+    function addRule({country, target}) {
+        const row = element("div", "sb-rule");
+        const location = element("select", "sb-country"), destination = element("select", "sb-target");
+        location.setAttribute("aria-label", "目标 IP 地区");
+        destination.setAttribute("aria-label", "地区出口");
+        for (const code of saved.regions) {
+            const name = common[code] || (names && names.of(code));
+            location.add(new Option(name && name !== code ? name + " · " + code : code, code));
+        }
+        location.value = country;
+        targets(destination, target);
+        const remove = element("button", "", "移除");
+        remove.type = "button";
+        remove.onclick = () => {
+            row.remove();
+            updateRouting();
+        };
+        row.append(location, destination, remove);
+        el("rules").append(row);
+        return location;
+    }
+
+    function showRouting({enabled, rules, fallback}) {
+        el("route-form").elements.strategy.value = enabled ? "regional" : "global";
+        targets(el("fallback"), fallback);
+        el("rules").textContent = "";
+        for (const rule of rules) addRule(rule);
+        updateRouting();
+    }
+
+    function preset(target) {
+        const rules = routing().rules;
+        if (rules.length && (rules.length !== 1 || rules[0].country !== "CN") &&
+            !window.confirm("应用此预设会替换全部地区规则。确定继续？")) return;
+        showRouting({enabled:true, fallback:target === 0 ? -1 : 0, rules:[{country:"CN", target}]});
+    }
+
+    el("bypass-cn").onclick = () => preset(0);
+    el("proxy-cn").onclick = () => preset(-1);
+    el("add-rule").onclick = () => {
+        const used = new Set(routing().rules.map(rule => rule.country));
+        const country = saved.regions.find(code => !used.has(code));
+        if (!country || used.size >= 64) return;
+        const select = addRule({country, target:0});
+        updateRouting();
+        select.focus();
+    };
+    el("route-reset").onclick = () => {
+        showRouting(saved.routing);
+        notice("");
+    };
+    el("route-form").onchange = updateRouting;
+    el("route-form").onsubmit = event => {
+        event.preventDefault();
+        send("routing", {routing:routing()});
+    };
+
     function restore() {
         edits = false;
+        const item = selectedNode() || {};
         el("form").elements.mode.value = saved.mode || "mixed";
         el("enable").checked = !!saved.enabled;
         el("port").value = saved.port || 7890;
-        setRelay(!!saved.relay);
-        relay.fill(saved.relay || {}, true);
-        exit.fill(saved.outbound || {}, true);
+        setRelay(!!item.relay);
+        relay.fill(item.relay || {}, true);
+        exit.fill(item.outbound || {}, true);
+        el("editing").textContent = item.id ? "编辑 #" + item.id + " " + label(item.outbound) :
+            saved.nodes.length ? "新增 · 保存后可在列表切换" : "新增";
+        testStatus("");
         adjust();
+    }
+
+    function refresh(data) {
+        // Poll service status while typing, but pin node IDs, credentials and revision to the same snapshot.
+        if (saved && (edits || routeEdits || dialog.open || share.open)) return;
+        if (saved && Number.isInteger(data.revision) && data.revision === saved.revision) return;
+        saved = data;
+        saved.nodes = data.nodes || (data.outbound ? [{id:1, outbound:data.outbound, relay:data.relay}] : []);
+        saved.active = data.active || (data.outbound ? 1 : 0);
+        saved.routing = data.routing || {enabled:false, fallback:-1, rules:[]};
+        const preferred = Object.keys(common);
+        saved.regions = Array.from(new Set(data.regions || [])).filter(code => /^[A-Z]{2}$/.test(code));
+        saved.regions.sort((a, b) => {
+            const rank = code => preferred.includes(code) ? preferred.indexOf(code) : preferred.length;
+            return rank(a) - rank(b) || a.localeCompare(b);
+        });
+        if (!selectedNode()) editing = saved.active;
+        nodeList();
+        showRouting(saved.routing);
+        restore();
     }
 
     function schedule(delay) {
@@ -277,8 +508,7 @@
             const data = await request();
             if (id !== generation) return;
             showStatus(data);
-            saved = data;
-            if (!edits) restore();
+            refresh(data);
             if (data.error) notice(data.error, true);
             else if (!el("retry").hidden) notice("");
         } catch (e) {
@@ -298,6 +528,13 @@
         el("test-result").textContent = text;
         el("test-result").dataset.alert = error ? "error" : "info";
         el("test-result").hidden = !text;
+        if (text && editing && !edits) {
+            const result = el("nodes").querySelector('[data-id="' + editing + '"] .sb-latency');
+            if (result) {
+                result.dataset.alert = error ? "error" : "info";
+                result.textContent = text;
+            }
+        }
     }
 
     async function testConnection(payload) {
@@ -323,7 +560,7 @@
         }
     }
 
-    async function send(action) {
+    async function send(action, options = {}) {
         if (pending || !saved) return;
         const settings = action === "save" || action === "check" || action === "test";
         if (settings && !el("form").reportValidity()) return;
@@ -331,7 +568,7 @@
         clearTimeout(timer);
         let delay = 10000;
         try {
-            const payload = settings ? profile(action) : {action:action};
+            const payload = settings ? profile(action) : {action, ...options};
             pending = true;
             controls();
             if (action === "test") {
@@ -340,20 +577,24 @@
                 return;
             }
             notice("正在处理…");
-            await request(payload);
+            const result = await request(payload);
             if (action === "check") {
                 notice("配置检查通过。尚未测试节点连接。");
             } else {
                 pending = false;
-                saved = null;
-                if (action === "stop" && edits) {
-                    el("enable").checked = false;
+                if (action === "stop" && (edits || routeEdits)) {
+                    el("enable").checked = saved.enabled = false;
+                    if (Number.isInteger(result.revision)) saved.revision = result.revision;
                 } else {
-                    edits = false;
+                    if (action === "select") editing = options.id;
+                    if (action === "save") editing = result.id || 0;
+                    saved = null;
+                    edits = routeEdits = false;
                     el("secret").value = el("relay-secret").value = "";
                     testStatus("");
                 }
-                notice(action === "save" ? "配置已保存。" : "已发送服务请求。");
+                const messages = {save:"配置已保存。", select:"已切换当前节点。", delete:"节点已删除。", routing:"流量策略已保存。"};
+                notice(messages[action] || "已发送服务请求。");
                 await read();
                 delay = 1800;
             }
@@ -768,7 +1009,7 @@
             clearShare();
             const node = editor.node();
             const name = label(node, "");
-            draft = {target:editor.target, node};
+            draft = {target:editor.target, node, id:editing};
             el("share-title").textContent = editor === exit ? "分享出口节点" : "分享中转节点";
             el("share-name").textContent = name + " · " + node.type.toUpperCase();
             share.showModal();
@@ -789,9 +1030,9 @@
             const node = {...current.node};
             const key = uuidType(node.type) ? "uuid" : "password";
             if (node[key] === mask) {
-                const response = await request({action:"share", target:current.target});
+                const response = await request({action:"share", target:current.target, id:current.id});
                 if (draft !== current || !share.open) return;
-                requireValue(sameEndpoint(node, response.node) && response.node[key] && response.node[key] !== mask,
+                requireValue(current.id === response.id && sameEndpoint(node, response.node) && response.node[key] && response.node[key] !== mask,
                     "节点信息已变化，请关闭后重新读取。");
                 node[key] = response.node[key];
             }
@@ -848,8 +1089,8 @@
     el("toggle").onclick = () => send(saved.enabled || active ? "stop" : "start");
     el("retry").onclick = read;
     el("reset").onclick = () => {
+        if (!editing) editing = saved.active;
         restore();
-        testStatus("");
         notice("");
     };
 
