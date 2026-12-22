@@ -11,7 +11,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from smoke import resolve
+from smoke import installed_filters, resolve, seed_filters
 
 HERE = Path(__file__).resolve().parent
 RC = HERE.parents[1] / "rc"
@@ -160,7 +160,7 @@ def test_forward_filter(lan, guest):
                     assert re.search(expected, rules, re.M), (expected, rules)
 
 
-def main(binary, original_netns):
+def main(binary, original_netns, share):
     if os.stat("/proc/self/ns/net").st_ino == int(original_netns):
         raise RuntimeError("refusing to run outside an isolated network namespace")
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -197,11 +197,8 @@ def main(binary, original_netns):
 
         template = (HERE.parent / "AdGuardHome.yaml").read_text()
         config = work / "AdGuardHome.yaml"
-        config.write_text(template.replace("bind_hosts: [127.0.0.1]", "bind_hosts: " + hosts)
-                          .replace("filters_update_interval: 24", "filters_update_interval: 0"))
-        filters = work / "data" / "filters"
-        filters.mkdir(parents=True)
-        (filters / "1.txt").write_bytes((HERE.parent / "filter_1.txt").read_bytes())
+        template = template.replace("bind_hosts: [127.0.0.1]", "bind_hosts: " + hosts)
+        config.write_text(seed_filters(work, Path(share), template))
         agh = stack.enter_context(sp.Popen([binary, "-w", work, "-c", config, "--no-check-update"]))
         stack.callback(agh.terminate)
         for _ in range(600):
@@ -254,8 +251,10 @@ if __name__ == "__main__":
         probe(sys.argv[2])
     elif len(sys.argv) == 2:
         # Never set up interfaces, routes, or netfilter in the caller's namespace.
-        run("unshare", "-Urn", sys.executable, "-B", "-c",
-            "from network import main; import sys; main(sys.argv[1], sys.argv[2])",
-            Path(sys.argv[1]).resolve(strict=True), str(os.stat("/proc/self/ns/net").st_ino), cwd=HERE)
+        with installed_filters() as share:
+            run("unshare", "-Urn", sys.executable, "-B", "-c",
+                "from network import main; import sys; main(*sys.argv[1:])",
+                Path(sys.argv[1]).resolve(strict=True), str(os.stat("/proc/self/ns/net").st_ino),
+                share, cwd=HERE)
     else:
         sys.exit(f"Usage: {sys.argv[0]} /path/to/AdGuardHome")

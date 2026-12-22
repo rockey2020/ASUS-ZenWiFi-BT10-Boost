@@ -6,11 +6,44 @@ Corresponding source archive included in this repository as AdGuardHome-1.0.3.ta
 https://codeload.github.com/AdguardTeam/AdGuardHome/tar.gz/refs/tags/v1.0.3
 GPLv3, see licenses/AdGuardHome.txt
 
-AdGuard DNS filter 1.0.90.88, published 2026-12-22
-https://github.com/AdguardTeam/AdguardSDNSFilter
-https://raw.githubusercontent.com/AdguardTeam/HostlistsRegistry/e8bd8a50a9d6ec64188454acc1c615e9d5cfcae5/assets/filter_1.txt
-GPLv3, see licenses/AdGuardSDNSFilter.txt and licenses/HostlistsRegistry.txt
+DNS filters
+-----------
 
-Both the release archive and DNS filter are unmodified. SHA256SUMS records
-their build-time hashes. At runtime, AdGuard Home checks for filter updates
-every 24 hours using the URL in AdGuardHome.yaml.
+These snapshots were checked against the corresponding unmodified assets
+in AdGuard HostlistsRegistry on 2026-12-22. Each filter uses its original
+registry ID. AdGuard Home checks its subscription URL every 24 hours.
+https://github.com/AdguardTeam/HostlistsRegistry/tree/7554c9e76bc773124d2b2a7eb258805ce9fe8f77/assets
+https://adguardteam.github.io/HostlistsRegistry/assets/filters.json
+The registry uses GPLv3. See licenses/HostlistsRegistry.txt.
+Each original list retains its own terms.
+
+21  CHN: anti-AD  1.0.18.58
+https://github.com/privacy-protection-tools/anti-AD
+https://anti-ad.net/adguard.txt
+MIT, see licenses/anti-AD.txt
+
+48  HaGeZi's Pro Blocklist  1.0.34.63
+https://github.com/hagezi/dns-blocklists
+https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt
+GPLv3, see the GPL text in licenses/AdGuardHome.txt
+
+1  AdGuard DNS filter  1.0.90.89
+https://github.com/AdguardTeam/AdguardSDNSFilter
+https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt
+GPLv3, see licenses/AdGuardSDNSFilter.txt
+
+5  OISD Blocklist Small  1.1.11.3
+https://oisd.nl/faq#license
+https://small.oisd.nl/
+GPLv3, see the GPL text in licenses/AdGuardHome.txt
+
+33  Steven Black's List  1.0.16.95
+https://github.com/StevenBlack/hosts
+https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts
+Base list only. The project uses MIT. Data sources include attribution
+and non-commercial terms. See licenses/StevenBlack.txt and
+licenses/StevenBlack-sources.txt before redistributing.
+
+For local builds, install.sh fetches filter_33.txt from the pinned registry
+revision above or uses BT10_STEVENBLACK_FILE. The source tree includes the
+other four lists. The installer checks all five hashes before installation.

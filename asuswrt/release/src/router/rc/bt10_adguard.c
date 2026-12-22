@@ -8,7 +8,7 @@
 #define SHARE "/usr/share/adguardhome"
 #define WORK  "/var/run/adguardhome"
 #define CONFIG WORK "/AdGuardHome.yaml"
-#define SEED WORK "/data/filters/1.txt"
+#define FILTERS WORK "/data/filters"
 #define BINDINGS WORK "/listeners"
 
 /* IPTV may use a WAN bridge such as br101. Only accept active interfaces
@@ -117,6 +117,26 @@ static int current_listeners(const char *hosts)
 	return f_read_string(BINDINGS, old, sizeof(old)) > 0 && !strcmp(old, hosts);
 }
 
+/* Seed each missing subscription once. Restarts must keep downloaded updates. */
+static int seed_filters(void)
+{
+	static const int ids[] = { 1, 5, 21, 33, 48 };
+	char src[80], dest[80];
+	size_t i;
+
+	if (eval("mkdir", "-p", FILTERS))
+		return -1;
+	for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+		snprintf(dest, sizeof(dest), FILTERS "/%d.txt", ids[i]);
+		if (f_exists(dest))
+			continue;
+		snprintf(src, sizeof(src), SHARE "/%d.txt", ids[i]);
+		if (eval("cp", src, FILTERS "/seed.new") || rename(FILTERS "/seed.new", dest))
+			return -1;
+	}
+	return 0;
+}
+
 static int prepare_config(const char *hosts)
 {
 	const char key[] = "  bind_hosts: [127.0.0.1]";
@@ -128,8 +148,7 @@ static int prepare_config(const char *hosts)
 	if ((mkdir(WORK, 0700) && errno != EEXIST) || lstat(WORK, &st) ||
 	    !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077))
 		return -1;
-	if (!f_exists(SEED) && (eval("mkdir", "-p", WORK "/data/filters") ||
-	    eval("cp", SHARE "/1.txt", SEED ".new") || rename(SEED ".new", SEED)))
+	if (seed_filters())
 		return -1;
 
 	len = f_read_string(SHARE "/AdGuardHome.yaml", buf, sizeof(buf));

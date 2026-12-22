@@ -1,0 +1,126 @@
+Steven Black's List
+-------------------
+
+Steven Black combines and deduplicates third-party hosts data into a hosts
+file. AdGuard HostlistsRegistry compiles the base list for DNS filtering.
+The contributing lists retain their own terms and notices. Some require
+non-commercial use and attribution. Review the original terms before
+redistributing this list or any firmware containing it.
+
+Sources and attribution for the 2026-12-18 snapshot
+https://github.com/StevenBlack/hosts/blob/93493ee0162650a992e8d416ef940d5a3989ab1c/hosts
+https://github.com/StevenBlack/hosts/blob/93493ee0162650a992e8d416ef940d5a3989ab1c/readme.md#sources-of-hosts-data-unified-in-this-variant
+
+Steven Black's ad-hoc list
+https://github.com/StevenBlack/hosts/blob/master/data/StevenBlack/hosts
+MIT. See StevenBlack.txt.
+
+AdAway, including contributions from Kicelo and Dominik Schuermann
+https://github.com/AdAway/adaway.github.io/
+https://creativecommons.org/licenses/by/3.0/
+
+FadeMind's add.2o7Net, add.Dead, add.Risk, add.Spam and UncheckyAds
+https://github.com/FadeMind/hosts.extras
+MIT. See below.
+
+Mitchell Krog's Badd Boyz Hosts
+https://github.com/mitchellkrogza/Badd-Boyz-Hosts
+The hosts file asks for non-commercial use with original URL and attribution.
+The project's MIT license is included below.
+
+BigDargon's hostsVN
+https://github.com/bigdargon/hostsVN
+MIT. See below.
+
+KADhosts by azet12, maintained by Filters Heroes
+https://github.com/FiltersHeroes/KADhosts
+https://creativecommons.org/licenses/by-sa/4.0/
+
+minecraft-hosts by Jamie Mansfield
+https://github.com/jamiemansfield/minecraft-hosts
+https://creativecommons.org/publicdomain/zero/1.0/
+
+MVPS HOSTS by Winhelp2002
+http://winhelp2002.mvps.org/hosts.htm
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+Contact Winhelp2002 for commercial use.
+
+Dan Pollock's hosts file
+http://someonewhocares.org/hosts/zero/
+You are free to copy and distribute this file for non-commercial uses,
+as long the original URL and attribution is included.
+
+Tiuxo hostlist (ads)
+https://github.com/tiuxo/hosts
+https://creativecommons.org/licenses/by/4.0/
+
+Peter Lowe's ads and tracking server list
+https://pgl.yoyo.org/adservers/
+https://pgl.yoyo.org/adservers/policy.php
+
+MIT License
+
+Copyright (c) 2022 FadeMind
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+MIT License
+
+Copyright (c) 2017, 2018, 2019 Mitchell Krog - mitchellkrog@gmail.com
+https://github.com/mitchellkrogza
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+MIT License
+
+Copyright (c) 2026 BigDargon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

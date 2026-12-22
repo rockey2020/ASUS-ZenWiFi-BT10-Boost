@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Offline Linux smoke test. Run with the path to a native AdGuard Home v1.0.3."""
+"""Linux DNS smoke test. Run with the path to a native AdGuard Home v1.0.3."""
+from contextlib import contextmanager
 import http.client
+import re
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +20,38 @@ PACKAGE = Path(__file__).resolve().parents[1]
 LOCAL = "127.0.0.1"
 ANSWER = "192.0.2.42"
 NAME = "allowed.example.org"
+
+
+# One domain specific to each pinned registry snapshot.
+FILTER_DOMAINS = {21: "ad.1kxun.com", 48: "ad.163.com", 1: "ad.bidrich.com",
+                  5: "ads.epltalk.com", 33: "ad.23blogs.com"}
+
+
+@contextmanager
+def installed_filters():
+    # Run before creating the offline namespace. Set BT10_AGH_SHARE to reuse
+    # the build output instead of fetching a build-time asset for each run.
+    with tempfile.TemporaryDirectory() as tmp:
+        if os.environ.get("BT10_AGH_SHARE"):
+            share = Path(os.environ["BT10_AGH_SHARE"]).resolve(strict=True)
+        else:
+            subprocess.run(["sh", PACKAGE / "install.sh", tmp], check=True)
+            share = Path(tmp) / "usr/share/adguardhome"
+        assert (share / "AdGuardHome.yaml").read_bytes() == (PACKAGE / "AdGuardHome.yaml").read_bytes()
+        yield share
+
+
+def seed_filters(work, share, template):
+    ids = re.findall(r"^  - enabled: true\n    id: (\d+)\n", template, re.M)
+    assert list(map(int, ids)) == list(FILTER_DOMAINS)
+    target = work / "data/filters"
+    target.mkdir(parents=True)
+    for ident in ids:
+        url = f"https://adguardteam.github.io/HostlistsRegistry/assets/filter_{ident}.txt"
+        assert url in template
+        template = template.replace(url, f"http://127.0.0.1:1/filter_{ident}.txt")
+        shutil.copyfile(share / f"{ident}.txt", target / f"{ident}.txt")
+    return template.replace("filters_update_interval: 24", "filters_update_interval: 0")
 
 
 def question(name):
@@ -93,17 +127,15 @@ class SmokeTest(unittest.TestCase):
             ('[127.0.0.1]', '[127.0.0.1, "::1"]'),
             ("  port: 53\n", f"  port: {port}\n"),
             ("127.0.0.1:17300", f"{LOCAL}:{http}"),
-            ('[94.140.14.14, 94.140.15.15, "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"]', f'["{LOCAL}:{upstream}"]'),
-            ("filters_update_interval: 24", "filters_update_interval: 0"),
-            ("https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
-             "http://127.0.0.1:1/filter_1.txt"),
         ]:
             self.assertIn(old, template)
             template = template.replace(old, new)
-        config.write_text(template)
-        seed = work / "data" / "filters" / "1.txt"
-        seed.parent.mkdir(parents=True)
-        shutil.copyfile(PACKAGE / "filter_1.txt", seed)
+        for key in ("upstream_dns", "bootstrap_dns"):
+            template, count = re.subn(rf"^  {key}: .+$", f'  {key}: ["{LOCAL}:{upstream}"]',
+                                      template, flags=re.M)
+            self.assertEqual(count, 1)
+        with installed_filters() as share:
+            config.write_text(seed_filters(work, share, template))
         command = [BINARY, "-w", work, "-c", config, "--no-check-update"]
         subprocess.run(command + ["--check-config"], check=True, timeout=10)
         with (work / "run.log").open("w+") as log, subprocess.Popen(command, stdout=log, stderr=log) as proc:
@@ -135,6 +167,9 @@ class SmokeTest(unittest.TestCase):
             self.assertEqual(conn.getresponse().status, 401)
         finally:
             conn.close()
+        for ident, name in FILTER_DOMAINS.items():
+            with self.subTest(filter_id=ident):
+                self.assertEqual(resolve(LOCAL, port, False, name), "0.0.0.0")
         for host in (LOCAL, "::1"):
             for tcp in (False, True):
                 with self.subTest(host=host, tcp=tcp):

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | ASUSWRT | 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 压缩包](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
 | AdGuard Home | v1.0.3，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) · [本仓库内的程序、对应源码和配置](asuswrt/release/src/router/adguardhome/) |
-| AdGuard DNS filter | 1.0.90.88 | [来源记录](asuswrt/release/src/router/adguardhome/SOURCES.txt) · [校验值](asuswrt/release/src/router/adguardhome/SHA256SUMS) |
+| DNS 过滤规则 | 五份 2026-12-22 核对的快照 | [来源记录](asuswrt/release/src/router/adguardhome/SOURCES.txt) · [校验值](asuswrt/release/src/router/adguardhome/SHA256SUMS) |
 
 原始华硕 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。可用 `git log --oneline` 找到独立的原始导入提交 `98ae5f2d8` 和 AdGuard Home 集成提交 `952cf82c2`。
 
@@ -25,18 +25,33 @@
 | 手动指定 DNS | 主网、访客网以及受管 VPN 入口的 TCP/UDP 53 查询转交本机。防火墙限制直接转发至外部 53 和 853 端口，阻断标准端口的 DoT/DoQ。普通 WAN 入口不能访问 DNS 服务。 |
 | 故障处理 | 服务退出或监听地址变化时，看门狗请求重启。服务不可用时解析中断，防火墙阻止普通程序直连外部 53 和 853 端口。DHCP 仍由 dnsmasq 负责。 |
 
-**双 WAN 回切**使用绑定候选接口的 IPv4 ICMP 探测。启用 Ping 时优先使用配置的探测目标，目标为空或只启用 DNS 检测时使用 `1.1.1.1`。此地址仅接收连通性探测。探测期间用独立策略路由表 `10530`，共享 DNS 缓存命中不会触发回切。如果运营商或目标屏蔽 ICMP，自动回切可能推迟。可将 Ping 目标设为该线路能稳定访问的 IPv4 地址。
+**双 WAN 回切**使用绑定候选接口的 IPv4 ICMP 探测。启用 Ping 时优先使用配置的探测目标，目标为空或只启用 DNS 检测时使用 `1.1.1.1`。这项检测只发送 ICMP，AdGuard Home 也独立使用该地址引导 DoH。探测期间用独立策略路由表 `10530`，共享 DNS 缓存命中不会触发回切。如果运营商或目标屏蔽 ICMP，自动回切可能推迟。可将 Ping 目标设为该线路能稳定访问的 IPv4 地址。
 
-默认上游为 [AdGuard 公共 DNS 的默认过滤服务](https://adguard-dns.io/en/public-dns.html)，使用明文 DNS，地址为 `94.140.14.14`、`94.140.15.15`、`2a10:50c0::ad1:ff` 和 `2a10:50c0::ad2:ff`。上游会收到转发的查询。若所在网络无法访问这些地址，请在构建前修改 [AdGuardHome.yaml](asuswrt/release/src/router/adguardhome/AdGuardHome.yaml) 中的 `upstream_dns` 和 `bootstrap_dns`。保留模板里的 `bind_hosts: [127.0.0.1]`，启动时会加入实际 LAN 地址。
+### AdGuard Home 默认配置
 
-- 固件内置过滤规则，首次启动无须联网下载。AdGuard Home 每 24 小时检查更新。运行数据在 `/var/run/adguardhome`，重启后从内置规则重新开始。程序版本固定，升级需更新软件包和校验值后重新构建。
-- 关闭查询日志、统计、家长控制与安全搜索。管理接口仅监听 `127.0.0.1:17300`，没有可用的默认登录密码，不向局域网开放独立面板。
+[配置模板](asuswrt/release/src/router/adguardhome/AdGuardHome.yaml) 使用 DNS over HTTPS（DoH），关闭每客户端查询速率限制，启用 DNSSEC 请求。DNSSEC 验证依赖上游。没有配置明文后备解析器。Bootstrap DNS 使用普通 DNS 解析 DoH 服务器的主机名。
+
+| 提供商 | DoH 上游 | Bootstrap IPv4 | Bootstrap IPv6 |
+| --- | --- | --- | --- |
+| Cloudflare | `https://dns.cloudflare.com/dns-query` | `1.1.1.1` | `2606:4700:4700::1111` |
+| Google | `https://dns.google/dns-query` | `8.8.8.8` | `2001:4860:4860::8888` |
+| OpenDNS | `https://doh.opendns.com/dns-query` | `208.67.222.222` | `2620:119:35::35` |
+
+**首次校时**时，固件时钟可能早于 DoH 证书生效时间。BT10 主路由优先使用华硕 NTP 设置中的有效 IPv4 地址。若只配置了主机名或留空，首次同步使用 Cloudflare NTP 的 `162.159.200.1` 和 `162.159.200.123`。校时后恢复华硕常规流程。原有的禁用校时开关仍然生效。若 UDP 123 不可达，建议指定网络内可达的 NTP 服务器。固件保留 TLS 证书校验。
+
+**查询日志与统计**均已启用，界面对应的周期均为 7 天。日志会记录客户端与查询域名。AdGuard Home 按 7 天轮转日志文件，上一轮的文件可能继续保留到下次轮转。统计窗口为 168 小时。两者位于内存盘 `/var/run/adguardhome`，服务正常重启可以保留，路由器重启后清空。高查询量会占用更多内存。
+
+**广告过滤**默认启用 anti-AD、HaGeZi PRO、AdGuard DNS Filter、OISD Small 和 StevenBlack 基础版。固件包含五份初始规则，AdGuard Home 每 24 小时检查更新。服务重启时只补齐缺失的文件。整机重启后从固件内置规则重新开始。
+
+- 管理接口仅监听 `127.0.0.1:17300`，没有可用的默认登录密码，不向局域网开放独立面板。家长控制与安全搜索仍关闭。
 - 已有设备需续租或重连才能取得新 DNS。dnsmasq 停止解析后，动态 DHCP 租约中的主机名不会自动成为 DNS 记录。手动绑定的 IP 仍然有效。
 - HTTPS 上的 DoH、客户端自行建立的外部加密隧道、分流时未经过 BT10 的请求、同一二层网络中直接访问其他设备的流量不在端口重定向范围内。启用严格私人 DNS 的客户端可能因 853 被阻断而无法解析。
 
 ## 构建准备
 
 BT10 的构建目标是 `96766GW.BT10`，用户空间使用 32 位 ARM softfp。构建阶段由 [dnsmasq-install](asuswrt/release/src/router/Makefile) 调用 [install.sh](asuswrt/release/src/router/adguardhome/install.sh)，校验并安装官方 Linux ARMv7 程序和规则。无需在线下载 AdGuard Home，也无需在路由器上安装 Go。
+
+仓库包含四份过滤列表。StevenBlack 的部分上游数据有署名和非商业使用要求，见 [来源及许可说明](asuswrt/release/src/router/adguardhome/licenses/StevenBlack-sources.txt)。构建机用 curl 获取 [固定版本的第五份列表](https://raw.githubusercontent.com/AdguardTeam/HostlistsRegistry/7554c9e76bc773124d2b2a7eb258805ce9fe8f77/assets/filter_33.txt)，并核验 [SHA-256](asuswrt/release/src/router/adguardhome/StevenBlack.sha256)。离线构建可提前下载同一文件，运行构建命令前执行 `export BT10_STEVENBLACK_FILE=/absolute/path/to/filter_33.txt`。安装包校验失败时构建会中止。
 
 官方包里 `asuswrt/release/src-rt-5.04behnd.4916/toolchains/brcm/` 下的三个 GCC 10.3 压缩包只有 Git LFS 指针。此处使用 [Asuswrt-Merlin/am-toolchains](https://github.com/Asuswrt-Merlin/am-toolchains) 的同版本工具链进行验证，尚未确认其与华硕原始二进制逐字节一致。
 
@@ -61,23 +76,27 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 ## 运行回归测试
 
-在 Linux x86_64 上从仓库根目录运行。测试使用主机版 AdGuard Home 和本地模拟上游。网络测试需要 `iproute2`、`ping`、`sysctl`、`iptables-nft`、`ip6tables-nft`、C 编译器及允许 `unshare -Urn` 的 Linux 环境，规则只写入临时网络命名空间。
+在 Linux x86_64 上从仓库根目录运行。测试使用主机版 AdGuard Home 和本地模拟上游。网络测试需要 OpenSSL、`iproute2`、`ping`、`sysctl`、`iptables-nft`、`ip6tables-nft`、C 编译器及允许 `unshare -Urn` 的 Linux 环境，规则只写入临时网络命名空间。
 
 ```bash
 set -e
 cd asuswrt/release/src/router
 testdir=$(mktemp -d)
 sh adguardhome/install.sh "$testdir/rootfs"
+export BT10_AGH_SHARE="$testdir/rootfs/usr/share/adguardhome"
+python3 adguardhome/tests/startup.py
 python3 adguardhome/tests/dhcp/test.py
 python3 adguardhome/tests/vpn.py
 python3 adguardhome/tests/failback.py
 curl -fL https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/AdGuardHome_linux_amd64.tar.gz -o "$testdir/agh.tgz"
 echo "a0c599480f511178abec1fe1c05a7a7656a9772611618f1968243bd62ccabd2e  $testdir/agh.tgz" | sha256sum -c -
 tar -xzf "$testdir/agh.tgz" -C "$testdir"
+python3 adguardhome/tests/doh.py "$testdir/AdGuardHome/AdGuardHome"
 python3 adguardhome/tests/smoke.py "$testdir/AdGuardHome/AdGuardHome"
 python3 adguardhome/tests/network.py "$testdir/AdGuardHome/AdGuardHome"
 ```
 
+- [启动测试](asuswrt/release/src/router/adguardhome/tests/startup.py) 验证首次规则复制、更新保留和首次校时地址选择。[DoH 测试](asuswrt/release/src/router/adguardhome/tests/doh.py) 在隔离网络中用测试证书模拟 3 个上游和 6 个引导地址，检查 DNSSEC 请求标志、速率设置、日志和统计周期，以及实际写入。
 - [DHCP 回归测试](asuswrt/release/src/router/adguardhome/tests/dhcp/test.py) 提取实际的华硕配置生成函数并模拟 NVRAM。可额外传入主机版 dnsmasq 路径，用 `--test` 检查生成的配置。
 - [解析和过滤测试](asuswrt/release/src/router/adguardhome/tests/smoke.py) 检查配置、正常域名、广告域名、DNS 协议、DHCP 端口和管理接口访问限制。
 - [网络测试](asuswrt/release/src/router/adguardhome/tests/network.py) 用实际监听地址和防火墙生成函数测试主网、访客网、WAN 桥和模拟 VPN 接口，核查服务中断、移除 NAT 后的 53、853 和对照端口。主机单组命名空间把测试进程组映射为 0，仅用于客户端路径验证。

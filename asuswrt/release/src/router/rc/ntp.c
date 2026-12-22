@@ -25,6 +25,7 @@
  */
  
 #include <stdio.h>
+#include <arpa/inet.h>
 #include <time.h>
 #include <sys/time.h>
 #include <string.h>
@@ -168,6 +169,38 @@ static void catch_sig(int sig)
 	}
 }
 
+#ifdef BT10
+/* TLS needs the correct time, but resolving an NTP hostname needs DoH.
+ * Use ntpclient's numeric IPv4 path until the first sync. Keep configured
+ * numeric time servers local to this boot and leave NVRAM settings intact. */
+static void bt10_ntp_bootstrap(void)
+{
+	static const char *const defaults[] = { "162.159.200.1", "162.159.200.123" };
+	const char *keys[] = { "ntp_server0", "ntp_server1" };
+	char address[INET_ADDRSTRLEN];
+	char *argv[] = { "ntpclient", "-h", address, "-i", "3", "-l", "-s", NULL };
+	struct in_addr ip;
+	int i, configured = 0;
+	pid_t pid;
+
+	stop_ntpc();
+	for (i = 0; i < 2; ++i) {
+		const char *value = nvram_safe_get(keys[i]);
+		if (inet_pton(AF_INET, value, &ip) == 1 && ip.s_addr != INADDR_ANY) {
+			strlcpy(address, value, sizeof(address));
+			_eval(argv, NULL, 0, &pid);
+			configured = 1;
+		}
+	}
+	if (!configured) {
+		for (i = 0; i < 2; ++i) {
+			strlcpy(address, defaults[i], sizeof(address));
+			_eval(argv, NULL, 0, &pid);
+		}
+	}
+}
+#endif
+
 int ntp_main(int argc, char *argv[])
 {
 	FILE *fp;
@@ -211,6 +244,18 @@ int ntp_main(int argc, char *argv[])
 	{
 		if (sig_cur == SIGTSTP)
 			;
+#ifdef BT10
+		/* The WAN health check can itself depend on DNS. */
+		else if (bt10_adguard_enabled() && !nvram_get_int("ntp_ready"))
+		{
+			/* A failed child can exit immediately, even twice before
+			 * pause(). Retry on the timer or a WAN refresh, not SIGCHLD. */
+			if (sig_cur != SIGCHLD) {
+				alarm(NTP_RETRY_INTERVAL);
+				bt10_ntp_bootstrap();
+			}
+		}
+#endif
 		else if (is_router_mode() &&
 			(nvram_get_int("link_internet") != 2))
 		{
