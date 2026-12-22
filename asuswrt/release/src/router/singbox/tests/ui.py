@@ -68,6 +68,7 @@ def test(browser, root):
     page = browser.new_page(viewport={"width": 1100, "height": 960})
     page.set_default_timeout(4500)
     calls, errors, reads, status, probes = [], [], [], {}, []
+    geo_replies = []
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def serve(route):
@@ -88,6 +89,10 @@ def test(browser, root):
                     else:
                         assert "id" not in body
                 # Never issue an outbound network request from a browser UI test.
+                if body["action"] == "geo_update":
+                    assert body == dict(action="geo_update", revision=reads[-1]["revision"])
+                    route.fulfill(json=geo_replies.pop(0))
+                    return
                 if calls[-1]["action"] in ("test", "result"):
                     route.fulfill(json=probes.pop(0))
                     return
@@ -375,6 +380,47 @@ def test(browser, root):
     post(action(first, "select"), "select")
     print("PASS distinct saved nodes, relay/secret isolation, list share/test/edit/switch and active delete guard")
 
+    # Model the asynchronous updater without running a network job. Its state
+    # changes independently of the profile revision, even during unsaved edits.
+    before = profile.read_bytes()
+    geo = dict(version="2027-01", source="builtin", state="idle", checked=0, error="")
+    status["geo"] = geo
+    poll()
+    expect(sb("geo-version")).to_contain_text("2027-01 · 固件内置")
+    expect(sb("geo-time")).to_be_hidden()
+    expect(sb("geo").locator("a")).to_have_attribute("href", "https://db-ip.com")
+    expect(sb("regional")).to_be_hidden()
+    # A scheduled job can start without a click while the page is open.
+    count = len(calls)
+    geo.update(state="updating")
+    poll()
+    expect(sb("geo-check")).to_be_disabled()
+    expect(sb("geo-status")).to_contain_text("正在检查")
+    geo.update(state="current", checked=1801440000)
+    poll()
+    expect(sb("geo-check")).to_be_enabled()
+    assert len(calls) == count
+    sb("tag").fill("测试更新时保留节点草稿")
+    geo_replies.append(dict(ok=True, error=""))
+    geo.update(state="updating")
+    post("geo-check", "geo_update")
+    expect(sb("geo-check")).to_be_disabled()
+    expect(sb("geo-status")).to_contain_text("正在检查")
+    geo.update(state="updated", source="jffs", version="2027-02", checked=1801440000)
+    expect(sb("geo-version")).to_contain_text("2027-02 · 本地更新")
+    expect(sb("geo-time")).to_contain_text("上次检查")
+    expect(sb("geo-status")).to_have_text("已更新")
+    expect(sb("geo-check")).to_be_enabled()
+    expect(sb("tag")).to_have_value("测试更新时保留节点草稿")
+    geo_replies.append(dict(ok=False, error="Update in progress"))
+    post("geo-check", "geo_update", error=True)
+    expect(sb("geo-check")).to_be_disabled()
+    geo.update(state="waiting", error="clock")
+    poll()
+    expect(sb("geo-status")).to_contain_text("校时")
+    expect(sb("tag")).to_have_value("测试更新时保留节点草稿")
+    click("reset")
+    assert profile.read_bytes() == before
     regional = page.locator('[name="strategy"][value="regional"] + span')
     global_proxy = page.locator('[name="strategy"][value="global"] + span')
     countries = sb("rules").locator(".sb-country")
@@ -382,8 +428,24 @@ def test(browser, root):
     regional.click()
     expect(sb("new")).to_be_disabled()
     expect(sb("save")).to_be_disabled()
-    expect(sb("regional").locator("a")).to_have_attribute("href", "https://db-ip.com")
     click("proxy-cn")
+    page.set_viewport_size({"width":320, "height":840})
+    geo_replies.append(dict(ok=True, error=""))
+    click("geo-check")
+    expect(sb("geo-check")).to_be_disabled()
+    geo.update(state="failed", error="verify")
+    expect(sb("geo-status")).to_contain_text("校验失败")
+    expect(sb("geo-status")).to_contain_text("继续使用原库")
+    expect(sb("geo-version")).to_contain_text("2027-02")
+    expect(sb("geo-check")).to_be_enabled()
+    expect(sb("route-save")).to_be_enabled()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert profile.read_bytes() == before
+    geo.update(state="current", error="")
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(sb("geo-status")).to_have_text("已是最新版本")
+    page.set_viewport_size({"width":1100, "height":960})
+    print("PASS manual and scheduled IP updates, waiting/busy/failure status, 320px and preserving both drafts")
     expect(sb("fallback")).to_have_value("0")
     expect(countries.first).to_have_value("CN")
     expect(targets.first).to_have_value("-1")

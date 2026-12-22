@@ -1,0 +1,103 @@
+/* Included by config.c. The same non-blocking lock serializes watchdog and
+ * authenticated UI requests without locking normal profile edits or probes. */
+static struct geo_status geo_last(void)
+{
+	struct geo_status status;
+	if (!geo_read(GEO_STATUS,&status,sizeof(status)) ||
+	    status.state<GEO_IDLE || status.state>GEO_WAITING ||
+	    status.error<GEO_OK || status.error>GEO_INTERRUPTED)
+		return (struct geo_status){0};
+	if (status.state==GEO_UPDATING) {
+		int fd=open(GEO_LOCK,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+		if (fd<0 || !flock(fd,LOCK_EX|LOCK_NB)) {
+			/* Re-read under lock: completion may have raced the first read. */
+			struct geo_status done;
+			if (fd>=0 && geo_read(GEO_STATUS,&done,sizeof(done)) &&
+			    done.state>=GEO_CURRENT && done.state<=GEO_FAILED &&
+			    done.error>=GEO_OK && done.error<=GEO_INTERRUPTED)
+				status=done;
+			else {
+				status.state=GEO_FAILED;
+				status.error=GEO_INTERRUPTED;
+			}
+		}
+		if (fd>=0) close(fd);
+	}
+	return status;
+}
+
+static Json *geo_info(void)
+{
+	static const char *const states[]={"idle","updating","current","updated","failed","waiting"};
+	static const char *const errors[]={"","clock","download","verify","convert","storage",
+		"install","check","interrupted"};
+	char version[8];
+	struct geo_marker active=geo_active(0);
+	struct geo_status last=geo_last();
+	geo_name(version,active.version);
+	Json *o=json_object_new_object();
+	json_object_object_add(o,"version",json_object_new_string(version));
+	json_object_object_add(o,"source",json_object_new_string(active.slot<0 ? "builtin" : "jffs"));
+	json_object_object_add(o,"state",json_object_new_string(states[last.state]));
+	json_object_object_add(o,"checked",json_object_new_int64(last.checked));
+	json_object_object_add(o,"error",json_object_new_string(errors[last.error]));
+	return o;
+}
+
+static void geo_exec(int guard)
+{
+	/* Pass the flock across exec. Close the web request, listening sockets
+	 * and any other inherited descriptors before accessing the network. */
+	if (dup2(guard,0)<0 || fcntl(0,F_SETFD,0)<0) _exit(1);
+	int fd=open("/dev/null",O_WRONLY);
+	if (fd<0 || dup2(fd,1)<0 || dup2(fd,2)<0) _exit(1);
+	for (int i=3;i<1024;i++) close(i);
+	signal(SIGCHLD,SIG_DFL);
+	signal(SIGALRM,SIG_DFL);
+	signal(SIGTERM,SIG_DFL);
+	signal(SIGPIPE,SIG_IGN);
+	sigset_t mask;
+	sigemptyset(&mask);
+	sigprocmask(SIG_SETMASK,&mask,NULL);
+	execl(GEO_WORKER,"bt10-geo-update",(char *)NULL);
+	_exit(1);
+}
+
+static const char *geo_launch(int automatic)
+{
+	const char *err="Could not start IP database update";
+	if (!private_dir(SB_RUNTIME)) return err;
+	int guard=open(GEO_LOCK,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+	if (guard<0) return err;
+	if (flock(guard,LOCK_EX|LOCK_NB)) {
+		close(guard);
+		return "Update in progress";
+	}
+	time_t now=time(NULL);
+	struct geo_status last;
+	if (automatic && geo_read(GEO_STATUS,&last,sizeof(last)) &&
+	    last.checked>0 && last.checked<=now && now-last.checked<86400 &&
+	    last.error!=GEO_CLOCK) {
+		close(guard);
+		return NULL;
+	}
+	struct geo_status pending={.checked=now,.state=GEO_UPDATING};
+	if (geo_publish(GEO_STATUS,&pending,sizeof(pending))) {
+		pid_t pid=fork();
+		if (!pid) geo_exec(guard);
+		if (pid>0) err=NULL;
+	}
+	close(guard);
+	return err;
+}
+
+void sb_geo_schedule(void)
+{
+	/* Called only after the ASUS clock is synchronized, on an active
+	 * regional profile. Avoid any network access from the watchdog. */
+	static time_t next;
+	time_t now=time(NULL);
+	if (now<next && next-now<=60) return;
+	next=now+60;
+	if (geo_month(now)>=GEO_BUILTIN) geo_launch(1);
+}

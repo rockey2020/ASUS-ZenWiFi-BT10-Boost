@@ -76,8 +76,8 @@
 <p id="sb-draft" role="status" hidden></p>
 </section>
 <form id="sb-route-form" autocomplete="off">
-<fieldset id="sb-route-edit" disabled>
 <section>
+<fieldset id="sb-route-edit" disabled>
 <h2>流量策略<span id="sb-strategy-state"></span></h2>
 <div class="sb-modes" role="radiogroup" aria-label="流量策略">
 <label><input type="radio" name="strategy" value="global" checked><span>全局代理</span></label>
@@ -96,14 +96,25 @@
 </div>
 <div id="sb-rules"></div>
 <label id="sb-default">其他地区和未知 IP<select id="sb-fallback"></select></label>
-<p>GeoIP 归属可能与实际位置不同。DB-IP Country Lite 2026-12 · <a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a></p>
+<p>IP 归属可能与实际位置不同。</p>
 </div>
 <div class="sb-line" id="sb-route-actions" hidden>
 <button type="button" id="sb-route-reset">撤销修改</button>
 <button type="submit" class="sb-primary" id="sb-route-save">保存策略</button>
 </div>
-</section>
 </fieldset>
+<div id="sb-geo">
+<div class="sb-line sb-between sb-toolbar">
+<h3>地区 IP 库<span id="sb-geo-version"></span></h3>
+<button type="button" id="sb-geo-check" disabled>立即检查</button>
+</div>
+<div class="sb-line" id="sb-geo-result">
+<p id="sb-geo-status" role="status"></p>
+<p id="sb-geo-time"></p>
+</div>
+<p>启用代理并使用地区分流时，路由器校时后每天自动检查，按月更新。<a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a></p>
+</div>
+</section>
 </form>
 <form id="sb-form" autocomplete="off">
 <fieldset id="sb-edit" disabled>

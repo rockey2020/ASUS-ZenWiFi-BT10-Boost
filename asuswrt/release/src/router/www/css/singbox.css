@@ -236,10 +236,15 @@
 #sb .sb-node-actions button { min-height: 34px; padding: 5px 10px; font-size: 13px; }
 #sb .sb-node-actions [data-action="delete"] { color: #ffbdab; border-color: transparent; background: transparent; }
 #sb #sb-route-form .sb-modes { grid-template-columns: 1fr 1fr; }
-#sb #sb-regional a { color: var(--accent); text-decoration: underline; }
+#sb #sb-geo { margin-top: 17px; padding-top: 14px; border-top: 1px solid var(--line); }
+#sb #sb-geo a { color: var(--accent); text-decoration: underline; }
+#sb #sb-geo-result { gap: 3px 12px; flex-wrap: wrap; margin: 5px 0; }
+#sb #sb-geo-status { color: var(--accent); }
+#sb #sb-geo-status[data-alert="success"] { color: var(--green); }
+#sb #sb-geo-status[data-alert="error"] { color: #ffbdab; }
 #sb #sb-presets { margin: 14px 0; }
 #sb h3 { font-size: 15px; font-weight: 550; margin: 0; padding: 0; }
-#sb #sb-rule-count { font-size: 13px; color: var(--muted); margin-left: 10px; }
+#sb :is(#sb-rule-count, #sb-geo-version) { font-size: 13px; color: var(--muted); margin-left: 10px; }
 #sb #sb-rules { max-height: 320px; overflow-y: auto; }
 #sb .sb-rule { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; margin-top: 10px; }
 #sb #sb-default { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 10px; margin-top: 12px; }

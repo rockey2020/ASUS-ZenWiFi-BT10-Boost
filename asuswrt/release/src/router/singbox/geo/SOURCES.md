@@ -54,3 +54,37 @@ Its SHA-1 matches DB-IP's published checksum
 [verify.py](verify.py) decompiles every set and compares all coverage
 intervals to the CSV by region and address family. Supply a third argument
 to check the rule directory extracted from a built image.
+
+## On-device monthly updates
+
+The embedded set is also the offline fallback. The BT10 rc build installs
+`/usr/sbin/bt10-geo-update` alongside the existing sing-box service. While
+regional routing is running and the router clock has synchronized, the
+watchdog schedules a local check every 24 hours. A signed-in administrator
+can also request a check. Neither the watchdog nor the web server performs
+the network transfer. A separate worker holds the same nonblocking lock for
+both entry points and stops after five minutes.
+
+The worker uses the [official release page](https://db-ip.com/db/download/ip-to-country-lite)
+and a fixed HTTPS download path on `download.db-ip.com` for the current UTC
+month. It does not follow redirects. Both connections require a trusted
+certificate. The publisher's SHA-1 for the uncompressed CSV is an additional
+transfer check. It does not authenticate the publisher independently of TLS.
+The archive is limited to 12 MiB compressed and 64 MiB uncompressed.
+The parser checks gzip integrity, sequential address coverage for both
+families, the supported country list and range counts. An unexpected format
+or region change needs a firmware update before it will be accepted.
+
+The converter preserves the IPv4 and IPv6 inclusive ranges in the SRS IP-set
+format used by sing-box 1.14.10. The same CC BY 4.0 attribution and change
+notice apply to the monthly DB-IP data. The management page identifies the
+active release. The worker runs sing-box check in batches, copies the new
+sets into an inactive JFFS slot and verifies the SHA-256 of the complete
+ordered set, version and slot before publishing the marker. Only that marker
+selects a new version. An interrupted attempt cannot select a partial set.
+The checksum protects against accidental damage, not a local administrator
+with permission to replace both the data and the marker.
+
+The bundled fallback stays available on read-only storage. If a future
+firmware bumps its month, update `GEO_BUILTIN` in store.h and refresh the
+pinned replay tests along with the source snapshot and attribution.

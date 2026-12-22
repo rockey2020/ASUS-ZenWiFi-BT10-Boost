@@ -217,6 +217,8 @@ static Json *read_private_json(const char *path)
 }
 
 #include "catalog.h"
+#include "geo/store.h"
+#include "geo/job.h"
 
 static Json *read_profile(void)
 {
@@ -280,12 +282,14 @@ int sb_owned(pid_t pid)
 	       a.st_ino == b.st_ino && a.st_dev == b.st_dev;
 }
 
-int sb_settings(int *enabled, int *mode, int *port, ino_t *generation)
+int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version)
 {
 	Json *o = read_profile();
 	if (!o) return -1;
 	*enabled = json_object_get_boolean(get(o,"enabled"));
 	*mode = mode_of(o);
+	if (geo_version) *geo_version = json_object_get_boolean(get(get(o,"routing"),"enabled"))
+		? geo_active(0).version : 0;
 	if (generation && number(o,"generation")) *generation = number(o,"generation");
 	*port = json_object_get_int(get(o,"port"));
 	json_object_put(o);
@@ -367,6 +371,8 @@ static int add_routes(Json *root, Json *profile)
 	node_tag(tag,sizeof(tag),number(policy,"fallback"),active,0);
 	json_object_object_add(route,"final",json_object_new_string(tag));
 	if (count(rules)) json_object_object_add(route,"rule_set",json_object_new_array());
+	struct geo_marker active_db=geo_active(1);
+	const char *dir=active_db.slot<0 ? SB_GEO_DIR : geo_slot(active_db.slot);
 	/* A hostname may return several A/AAAA records. sing-box matches any
 	 * of them, then chooses a single route. Prefer explicit proxy rules
 	 * over direct ones, preserving the user's order within each group. */
@@ -375,8 +381,8 @@ static int add_routes(Json *root, Json *profile)
 			Json *rule = json_object_array_get_idx(rules,i);
 			if ((number(rule,"target")==0) != direct) continue;
 			const char *cc = str(rule,"country");
-			char path[sizeof(SB_GEO_DIR)+16];
-			snprintf(path,sizeof(path),"%s/%.2s.srs",SB_GEO_DIR,cc);
+			char path[sizeof(SB_GEO_DIR)+sizeof(GEO_SLOT_A)+16];
+			snprintf(path,sizeof(path),"%s/%.2s.srs",dir,cc);
 			if (access(path,R_OK)) return 0;
 			Json *set = parse("{\"type\":\"local\",\"format\":\"binary\"}");
 			if (!set) return 0;
@@ -539,6 +545,7 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	copy_key(response,profile,"routing");
 	copy_key(response,profile,"revision");
 	json_object_object_add(response,"regions",region_list());
+	json_object_object_add(response,"geo",geo_info());
 	json_object_object_add(response,"version",json_object_new_string(SB_VERSION));
 	json_object_object_add(response,"running",json_object_new_boolean(running));
 	json_object_object_add(response,"failed",json_object_new_boolean(!running && !access(SB_RUNTIME "/failed",F_OK)));
@@ -670,6 +677,10 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		goto done;
 	}
 	json_object_object_del(p,"revision");
+	if (!strcmp(action,"geo_update")) {
+		err = fields(p,"action") ? geo_launch(0) : "Invalid update request";
+		goto done;
+	}
 	if ((json_object_object_get_ex(p,"id",&value)
 	     ? !integer(value,0,SB_MAX_ID)
 	     : multi && word(action,"save check test share"))) {

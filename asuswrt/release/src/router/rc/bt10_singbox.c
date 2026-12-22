@@ -23,7 +23,7 @@
 struct sb_instance {
 	pid_t pid; /* First field is also read by httpd. */
 	ino_t revision;
-	int mode, port, v6, routes, count;
+	int mode, port, v6, routes, count, geo_version;
 	char prefix[SB_MAX_PREFIX][INET6_ADDRSTRLEN + 8];
 	struct in_addr ip, mask;
 };
@@ -80,7 +80,7 @@ static int sb_wanted(struct sb_instance *s)
 
 	if (!bt10_adguard_enabled() || !nvram_match("lan_ifname", "br0") ||
 	    stat(SB_PROFILE, &st) || !S_ISREG(st.st_mode) ||
-	    sb_settings(&enabled, &s->mode, &s->port, &s->revision) || !enabled ||
+	    sb_settings(&enabled, &s->mode, &s->port, &s->revision, &s->geo_version) || !enabled ||
 	    inet_pton(AF_INET, nvram_safe_get("lan_ipaddr"), &s->ip) != 1 ||
 	    inet_pton(AF_INET, nvram_safe_get("lan_netmask"), &s->mask) != 1)
 		return 0;
@@ -95,7 +95,7 @@ static int sb_wanted(struct sb_instance *s)
 
 static int sb_same(const struct sb_instance *a, const struct sb_instance *b)
 {
-	return a->v6 == b->v6 && !memcmp(a->prefix, b->prefix, sizeof(a->prefix)) &&
+	return a->geo_version == b->geo_version && a->v6 == b->v6 && !memcmp(a->prefix, b->prefix, sizeof(a->prefix)) &&
 	       a->revision == b->revision && a->mode == b->mode && a->port == b->port &&
 	       a->ip.s_addr == b->ip.s_addr && a->mask.s_addr == b->mask.s_addr;
 }
@@ -474,6 +474,7 @@ void check_bt10_singbox(void)
 		retry_after = 0;
 	} else if (running && sb_same(&want, &live) && sb_owned(live.pid) && !f_exists(SB_RETRY)) {
 		retry_after = 0;
+		if (want.geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule();
 		if ((live.mode & SB_TRANSPARENT) && now >= next_probe) {
 			next_probe = now + 30;
 			if (!sb_healthy(&live)) {

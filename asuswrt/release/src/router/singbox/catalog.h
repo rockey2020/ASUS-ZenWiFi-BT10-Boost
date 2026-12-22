@@ -4,9 +4,6 @@
 #define SB_NODE_LIMIT 32
 #define SB_RULE_LIMIT 64
 #define SB_MAX_ID 2147483646
-#ifndef SB_GEO_DIR
-#define SB_GEO_DIR "/usr/share/sing-box/geo"
-#endif
 
 static int number(Json *obj, const char *key)
 {
