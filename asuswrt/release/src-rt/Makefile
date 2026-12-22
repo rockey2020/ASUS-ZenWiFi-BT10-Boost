@@ -6697,6 +6697,11 @@ fi;
 		echo "CONFIG_NETFILTER_XT_TARGET_REDIRECT=y" >>$(1); \
 		sed -i "/CONFIG_NETFILTER_XT_MATCH_OWNER\>/d" $(1); \
 		echo "CONFIG_NETFILTER_XT_MATCH_OWNER=y" >>$(1); \
+		$(LINUXDIR)/scripts/config --file "$(strip $(1))" \
+			--enable TCP_CONG_BBR --disable DEFAULT_CUBIC --enable DEFAULT_BBR \
+			--set-str DEFAULT_TCP_CONG bbr \
+			--enable NET_SCH_FQ --enable NET_SCH_DEFAULT --enable DEFAULT_FQ \
+			--set-str DEFAULT_NET_SCH fq; \
 	fi;
 	if [ "$(OPENVPN)" = "y" ]; then \
 		sed -i "/CONFIG_TUN\>/d" $(1); \
