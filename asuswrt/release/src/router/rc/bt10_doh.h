@@ -30,7 +30,9 @@ static inline int bt10_doh_proxy_config(char *buf, size_t size)
  * traffic on loopback, never route it to a public DNS service. */
 static inline void bt10_doh_nat(FILE *fp, int gid)
 {
-	for (int i=0; i<3; ++i)
+	/* Fourth listener carries only the optional parental/safe-browsing
+	 * service. It is never added to the normal DNS upstream list. */
+	for (int i=0; i<4; ++i)
 		fprintf(fp,"-I OUTPUT -o lo -p tcp -d 127.0.0.%d --dport 443 -m owner --gid-owner %d "
 		           "-j DNAT --to-destination 127.0.0.1:%d\n",11+i,gid,17891+i);
 }

@@ -1,10 +1,10 @@
 schema_version: 35
 http:
-  address: 127.0.0.1:17300
-# No default password. Only the hash of a discarded random secret remains.
+  address: 0.0.0.0:17300
+# Factory login. rc replaces both fields from the private JFFS record.
 users:
-  - name: disabled
-    password: '$2b$12$tBK.oxkeEsdzFgATcP6b/unIO9tRx5y7lr7QmkGNjpNi2YjsfAnne'
+  - name: 'admin'
+    password: '$2b$10$CWPDHJTZXRiBx99bWKlZu.71jOwR0FXbunOtm6p7bwaeniGfMuEwe'
 dns:
   bind_hosts: [127.0.0.1]
   port: 53

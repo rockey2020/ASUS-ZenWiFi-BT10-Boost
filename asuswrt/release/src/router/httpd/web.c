@@ -28556,6 +28556,30 @@ do_esr_get_history_cgi(char *url, FILE *stream)
 //2008.08 magic{
 #ifdef BT10
 #include "../singbox/config.h"
+#include "agh_auth.h"
+
+/* No generic CGI body logging, no NVRAM setters. Keep this endpoint in
+ * the authenticated ASUS admin session, separate from AdGuard's login. */
+static char agh_reply[192];
+
+static void agh_input(char *url, FILE *stream, int len, char *boundary)
+{
+	extern int auth_result;
+	(void)url;
+	(void)boundary;
+	if (auth_result || !is_routing_enabled() || nvram_match("re_mode", "1")) {
+		strcpy(agh_reply, "{\"ok\":false,\"error\":\"Router administrator required\"}");
+		return;
+	}
+	if (agh_account_request(stream, len, agh_reply) && notify_rc("restart_adguardhome"))
+		strcpy(agh_reply, "{\"ok\":false,\"error\":\"Saved, service notification failed\"}");
+}
+
+static void agh_output(char *url, FILE *stream)
+{
+	(void)url;
+	fputs(agh_reply, stream);
+}
 
 #if defined(RTCONFIG_ASD) || defined(RTCONFIG_AHS)
 /* Retain the stock JSON field type for older ASUS clients. Never forward
@@ -28614,6 +28638,7 @@ static void sb_output(char *url, FILE *stream)
 struct mime_handler mime_handlers[] =
 {
 #ifdef BT10
+	{ "adguardhome.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", agh_input, agh_output, do_auth },
 	{ "singbox.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", sb_input, sb_output, do_auth },
 #endif
 	{ "Main_Login.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },

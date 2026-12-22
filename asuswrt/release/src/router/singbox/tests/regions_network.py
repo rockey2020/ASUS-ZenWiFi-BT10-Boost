@@ -252,7 +252,7 @@ def run(binary, original, geo, feeds):
             # Send a path marker instead of TLS. The real TLS and DNS exchange
             # is covered by adguardhome/tests/dns_proxy.py. Here both proxy
             # endpoints are hostnames and must be pinned before launch.
-            for i, host in enumerate(('dns.cloudflare.com', 'dns.google', 'doh.opendns.com')):
+            for i, host in enumerate(('dns.cloudflare.com', 'dns.google', 'doh.opendns.com', 'family.adguard-dns.com')):
                 for seen in (dns.seen, direct, first.seen, second.seen):
                     seen.clear()
                 with socket.create_connection(('127.0.0.1', 17891+i), timeout=5) as conn:
@@ -312,7 +312,7 @@ def run(binary, original, geo, feeds):
         with running(cli, binary):
             verify('second', 'direct', 'first')
         print('PASS switching active node, current-node rule, direct and pinned fallbacks')
-        print('PASS three provider tunnels, pinned domain nodes, no recursive queries or policy bypass')
+        print('PASS four provider tunnels, pinned domain nodes, no recursive queries or policy bypass')
         print('PASS multi-region A/AAAA prioritizes proxies over direct, then follows rule order')
 
         # One policy for DB-IP, DustinWin and Loyalsoldier. Current is b.
@@ -380,7 +380,7 @@ def run(binary, original, geo, feeds):
         RECORDS.update(names)
         custom = [dict(value=value, target=target) for value, target in (
             ('proxy.override.test', -1), ('override.test', 0), (TLS_HOST, 0),
-            ('dns.cloudflare.com', 0), ('dns.google', 0), ('doh.opendns.com', 0), ('google.com', 0),
+            ('dns.cloudflare.com', 0), ('dns.google', 0), ('doh.opendns.com', 0), ('family.adguard-dns.com', 0), ('google.com', 0),
             ('filtered.test', 0), ('local.test', 0), ('absent.test', -1),
             ('133.11.1.0/24', 0), ('ipfirst.test', -1), ('223.5.5.5', -1),
             ('2400:3200::/48', -1), ('2001:200::1', 0), ('2001:4860:4860::/64', 0))]

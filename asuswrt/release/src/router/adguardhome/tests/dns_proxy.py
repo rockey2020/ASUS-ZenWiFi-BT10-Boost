@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
 ''', check=True)
     template = sp.check_output([helper], input=(PACKAGE/'AdGuardHome.yaml').read_bytes()).decode()
     # Only the loopback API is accessible in this namespace. Never fetch lists.
+    template = template.replace("0.0.0.0:17300", "127.0.0.1:17300")
     for section, following in [('users', 'dns'), ('filters', 'filtering')]:
         start = template.index('\n' + section + ':')
         end = template.index('\n' + following + ':', start)
@@ -111,8 +112,9 @@ class Proxy(Relay):
 
 
 @contextmanager
-def adguard(binary, work, ca):
+def adguard(binary, work, ca, proxy=False):
     env = dict(os.environ, SSL_CERT_FILE=str(ca), NO_PROXY='*', no_proxy='*')
+    env["BT10_AGH_PROXY"] = str(int(proxy))
     cmd = [binary, '-w', work, '-c', config(work), '--no-check-update']
     with tempfile.TemporaryFile(mode='w+') as log, sp.Popen(cmd, env=env, stdout=log, stderr=log) as proc:
         try:
@@ -221,7 +223,7 @@ def test(box, agh, original):
         request(cli, 'routing', routing=dict(enabled=True, fallback=0, rules=[]))
         assert request(cli)['routing']['fallback'] == 0
 
-        with adguard(agh, work, cert):
+        with adguard(agh, work, cert, proxy=True):
             nat(work, True)
             info = doh.control('dns_info')
             assert not info['fallback_dns'] and len(info['upstream_dns']) == 3

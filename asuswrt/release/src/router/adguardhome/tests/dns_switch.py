@@ -18,6 +18,8 @@ def fixture():
 #include <sys/stat.h>
 #include <unistd.h>
 #include "bt10_doh.h"
+#define AGH_CREDENTIAL_DIR "profile"
+#include "../adguardhome/credentials.h"
 #define SHARE "share"
 #define WORK "run"
 #define CONFIG WORK "/AdGuardHome.yaml"
@@ -110,6 +112,20 @@ int main(void) {
     start_bt10_adguard();
     assert(agh_running && starts == 1);
     puts("PASS disabled client starts direct AGH once, repeated checks are idle");
+    char yaml[4096], changed[] = "newUser\n" AGH_DEFAULT_HASH "\n";
+    assert(!mkdir(WORK "/data", 0700));
+    f_write_string(WORK "/data/sessions.db", "old session", 0, 0600);
+    assert(!prepare_config(addresses, 0) && !access(WORK "/data/sessions.db", F_OK));
+    assert(!mkdir(AGH_CREDENTIAL_DIR, 0700));
+    f_write_string(AGH_CREDENTIAL_PATH, changed, 0, 0600);
+    assert(!prepare_config(addresses, 0) && access(WORK "/data/sessions.db", F_OK) < 0);
+    assert(f_read_string(CONFIG ".new", yaml, sizeof(yaml)) > 0 && strstr(yaml, "name: 'newUser'"));
+    f_write_string(WORK "/data/sessions.db", "new session", 0, 0600);
+    changed[sizeof(changed)-4] = 'A';
+    f_write_string(AGH_CREDENTIAL_PATH, changed, 0, 0600);
+    assert(!prepare_config(addresses, 0) && access(WORK "/data/sessions.db", F_OK) < 0);
+    puts("PASS unchanged login keeps sessions, user or password rotation revokes them");
+
     mode = 1;
     watchdog(1);
     expect_stopped();

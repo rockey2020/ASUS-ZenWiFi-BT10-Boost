@@ -126,7 +126,7 @@ class SmokeTest(unittest.TestCase):
         for old, new in [
             ('[127.0.0.1]', '[127.0.0.1, "::1"]'),
             ("  port: 53\n", f"  port: {port}\n"),
-            ("127.0.0.1:17300", f"{LOCAL}:{http}"),
+            ("0.0.0.0:17300", f"{LOCAL}:{http}"),
         ]:
             self.assertIn(old, template)
             template = template.replace(old, new)

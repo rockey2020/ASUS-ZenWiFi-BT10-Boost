@@ -177,6 +177,7 @@ def main(binary, original_netns):
 
         # The test-only API is isolated. No password, filter downloads or global CA changes.
         template = (PACKAGE / "AdGuardHome.yaml").read_text()
+        template = template.replace("0.0.0.0:17300", "127.0.0.1:17300")
         for section, following in [("users", "dns"), ("filters", "filtering")]:
             start = template.index("\n" + section + ":")
             end = template.index("\n" + following + ":", start)

@@ -2,6 +2,7 @@
 #include "rc.h"
 #include "../singbox/config.h"
 #include "bt10_doh.h"
+#include "../adguardhome/credentials.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <sys/stat.h>
@@ -143,7 +144,8 @@ static int seed_filters(void)
 static int prepare_config(const char *hosts, int proxy)
 {
 	const char key[] = "  bind_hosts: [127.0.0.1]";
-	char buf[4096], *pos;
+	char buf[4096], *pos, *user, *dns;
+	char name[33], hash[61], account[96], old[96];
 	struct stat st;
 	FILE *fp;
 	int len, ok;
@@ -151,17 +153,31 @@ static int prepare_config(const char *hosts, int proxy)
 	if ((mkdir(WORK, 0700) && errno != EEXIST) || lstat(WORK, &st) ||
 	    !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077))
 		return -1;
-	if (seed_filters())
+	if (seed_filters() || agh_credentials_read(name, hash))
 		return -1;
 
 	len = f_read_string(SHARE "/AdGuardHome.yaml", buf, sizeof(buf));
 	if (len <= 0 || len >= (int)sizeof(buf) - 1 ||
 	    (proxy && bt10_doh_proxy_config(buf,sizeof(buf))) || !(pos = strstr(buf, key)))
 		return -1;
-	*pos = 0;
+	user = strstr(buf, "\nusers:\n");
+	dns = strstr(buf, "\ndns:\n");
+	if (!user || !dns || user >= dns || dns >= pos)
+		return -1;
+
+	/* Revoke previous browser sessions on rotation, including a password
+	 * change that keeps the same username. Keep sessions on LAN changes. */
+	snprintf(account, sizeof(account), "%s\n%s\n", name, hash);
+	if (f_read_string(WORK "/account", old, sizeof(old)) <= 0 || strcmp(old, account)) {
+		if ((unlink(WORK "/data/sessions.db") && errno != ENOENT) ||
+		    f_write_string(WORK "/account", account, 0, 0600) < 0)
+			return -1;
+	}
+	*user = *pos = 0;
 	if (!(fp = fopen(CONFIG ".new", "w")))
 		return -1;
-	ok = fprintf(fp, "%s  bind_hosts: %s%s", buf, hosts, pos + strlen(key)) > 0;
+	ok = fprintf(fp, "%s\nusers:\n  - name: '%s'\n    password: '%s'%s  bind_hosts: %s%s",
+	             buf, name, hash, dns, hosts, pos + strlen(key)) > 0;
 	if (fclose(fp) || !ok || chmod(CONFIG ".new", 0600))
 		return -1;
 	return 0;
@@ -177,6 +193,12 @@ void stop_bt10_adguard(void)
 /* Never change PID 1's group or exempt every uid 0 process from filtering. */
 int bt10_adguard_exec(void)
 {
+	char state[3];
+	if (f_read_string(BINDINGS, state, sizeof(state)) < 1 ||
+	    (state[0] != 'P' && state[0] != 'D') ||
+	    setenv("BT10_AGH_DIR", AGH_CREDENTIAL_DIR, 1) ||
+	    setenv("BT10_AGH_PROXY", state[0] == 'P' ? "1" : "0", 1))
+		return 1;
 	if (setgid(BT10_AGH_GID) == 0)
 		execl("/usr/sbin/AdGuardHome", "AdGuardHome", "-c", CONFIG, "-w", WORK,
 		      "--no-check-update", (char *)NULL);
@@ -195,7 +217,7 @@ void start_bt10_adguard(void)
 		return;
 	proxy=sb_dns_mode();
 	/* An enabled, starting or broken client must NEVER inherit direct
-	 * upstream sockets. Wait for all three owned loopback forwards. */
+	 * upstream sockets. Wait for all owned loopback forwards. */
 	if (proxy<0 || (proxy && !bt10_singbox_dns_ready())) {
 		stop_bt10_adguard();
 		return;

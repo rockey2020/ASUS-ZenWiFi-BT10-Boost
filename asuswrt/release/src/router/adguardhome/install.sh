@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build host only. Keep the static ARMv7 release executable unmodified.
+# Build host only. A stock binary lacks the BT10 settings and DHCP safeguards.
 set -eu
 if [ "$#" -ne 1 ] || [ -z "$1" ] || [ "$1" = / ]; then
     echo "Usage: $0 DESTDIR" >&2
@@ -10,6 +10,11 @@ case $1 in
     *)  dest=$PWD/$1 ;;
 esac
 # Accept an offline, caller-relative cache file as well as an absolute path.
+binary=${BT10_AGH_BINARY:-}
+case $binary in
+    ""|/*) ;;
+    *) binary=$PWD/$binary ;;
+esac
 cache=${BT10_STEVENBLACK_FILE:-}
 case $cache in
     ""|/*) ;;
@@ -31,10 +36,17 @@ else
         -o "$tmp/filter_33.txt"
 fi
 (cd "$tmp" && sha256sum -c -) < StevenBlack.sha256
-tar -xzf AdGuardHome_linux_armv7.tar.gz -C "$tmp" ./AdGuardHome/AdGuardHome
+if [ -z "$binary" ]; then
+    binary="$tmp/AdGuardHome"
+    sh ./build-bt10.sh "$binary"
+fi
+grep -aqF 'BT10_AGH_PROXY' "$binary" && grep -aqF 'BT10_AGH_DIR' "$binary" || {
+    echo "BT10 requires the managed AdGuard Home build" >&2
+    exit 1
+}
 share=$dest/usr/share/adguardhome
 install -d "$dest/usr/sbin" "$share/licenses"
-install -m 0755 "$tmp/AdGuardHome/AdGuardHome" "$dest/usr/sbin/AdGuardHome"
+install -m 0755 "$binary" "$dest/usr/sbin/AdGuardHome"
 install -m 0644 AdGuardHome.yaml resolv.conf SOURCES.txt "$share/"
 for id in 1 5 21 48; do
     install -m 0644 "filter_$id.txt" "$share/$id.txt"

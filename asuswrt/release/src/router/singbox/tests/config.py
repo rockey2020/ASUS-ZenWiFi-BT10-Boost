@@ -71,8 +71,8 @@ with tempfile.TemporaryDirectory() as tmp:
             typ for typ,bit in (("mixed",1),("tproxy",2)) if bit&bits]
         assert all(x["bind_interface"]=="br0" for x in clients)
         tunnels = [x for x in config["inbounds"] if x["type"] == "direct"]
-        assert len(tunnels) == 3
-        for i, host in enumerate(["dns.cloudflare.com", "dns.google", "doh.opendns.com"]):
+        assert len(tunnels) == 4
+        for i, host in enumerate(["dns.cloudflare.com", "dns.google", "doh.opendns.com", "family.adguard-dns.com"]):
             assert tunnels[i] == dict(type="direct", tag=f"doh-{i}", network="tcp",
                                       listen="127.0.0.1", listen_port=17891+i, bind_interface="lo",
                                       override_address=host, override_port=443)
@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for f in (profile,runtime):
             assert stat.S_IMODE(f.stat().st_mode)==0o600
             assert stat.S_IMODE(f.parent.stat().st_mode)==0o700
-    print("PASS mixed / transparent / both, private profiles, br0, AGH and three loopback-only DoH tunnels")
+    print("PASS mixed / transparent / both, private profiles, br0, AGH and four loopback-only DoH tunnels")
 
     assert not request()["failed"]
     (runtime.parent/"failed").touch()
@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory() as tmp:
         profile.write_bytes(saved)
     print("PASS SOCKS4 local-lookup exit and relay rejected, including existing active profile")
     for ip in ("127.0.0.1", "::ffff:127.0.0.1"):
-        for port in (17891, 17892, 17893):
+        for port in (17891, 17892, 17893, 17894):
             request(dict(req, outbound=dict(node, server=ip, server_port=port)), False)
     for bad in [dict(masked,server="elsewhere.example.org"), dict(masked,username="other"),
                 dict(masked,server_port=1080),dict(masked,type="http"),
@@ -287,7 +287,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "rule_set" not in rendered["route"] and rendered["route"]["final"]=="proxy"
     assert [x["tag"] for x in rendered["outbounds"]].count("direct")==1
     matching=rendered["route"]["rules"]
-    assert matching[0]["inbound"]==["doh-0","doh-1","doh-2"]
+    assert matching[0]["inbound"]==["doh-0","doh-1","doh-2","doh-3"]
     assert [r["action"] for r in matching[1:5]]==["reject","resolve","reject","reject"]
     if any(x["type"]=="tproxy" for x in rendered["inbounds"]):
         assert matching[5]["action"]=="sniff" and matching[5]["inbound"]=="tproxy"

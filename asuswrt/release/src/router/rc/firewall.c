@@ -1340,6 +1340,8 @@ static void bt10_dns_filter(FILE *fp, int ipv6)
 		return;
 	n = bt10_dns_interfaces(names);
 	count = bt10_vpn_dns_match(vpn);
+	/* Public native WebUI on the gateway only. Do not open WAN DNS. */
+	fprintf(fp, "-I INPUT -p tcp --dport 17300 -j ACCEPT\n");
 	for (i = 0; i < 2; i++) {
 		const char *proto = bt10_dns_proto[i];
 		/* After OUTPUT REDIRECT the hook may retain the original egress

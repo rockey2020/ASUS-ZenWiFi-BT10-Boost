@@ -16,6 +16,18 @@
 .FormTable{
  	margin-top:10px;
 }
+#agh-panel td { padding: 7px 10px; line-height: 1.6; }
+#agh-open { font-weight: bold; color: #FFCC00; text-decoration: underline; }
+#agh-panel button { min-width: 84px; height: 28px; }
+#agh-panel button:disabled { opacity: .6; cursor: default; }
+#agh-panel button:focus-visible, #agh-open:focus-visible { outline: 2px solid #fff; }
+#agh-edit { margin-left: 16px; }
+#agh-risk, #agh-status { margin-top: 4px; }
+#agh-risk, #agh-status.error { color: #FFDC70; }
+#agh-editor { margin: 8px 0; }
+#agh-editor label { display: inline-block; width: 134px; }
+#agh-editor input { width: 210px; max-width: 90%; margin: 3px 0; }
+#agh-actions { margin-top: 5px; padding-left: 134px; }
 .splitLine_dns{
 	background: #32393B;
 	background: -webkit-linear-gradient(#32393B 0%, #32393B 20%, #667881 80%, #667881 100%);
@@ -246,7 +258,11 @@ function initial(){
 	}
 
 	if(bt10AdGuardHome){
-		$("#DNSsetting").before('<table class="FormTable" width="100%"><tr><th>DNS</th><td>AdGuard Home</td></tr></table>');
+		$("#agh-open").attr("href", "http://" + location.hostname + ":17300/");
+		$("#agh-panel").show();
+		var aghScript = document.createElement("script");
+		aghScript.src = "/js/bt10-adguard.js";
+		document.head.appendChild(aghScript);
 		$("#DNSsetting, #DNSPrivacy, #dnspriv_rulelist_Block").hide().find(":input").prop("disabled", true);
 		$("input[name^=wan_dns]").prop("disabled", true);
 	}
@@ -2751,6 +2767,24 @@ function get_default_wan_name(){
 							</tr>
 						</table>
 
+				<table id="agh-panel" class="FormTable" width="100%" style="display:none">
+					<tr><th>DNS</th><td>
+						<a id="agh-open" target="_blank" rel="noopener noreferrer">AdGuard Home <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true"><path d="M3 11L11 3M3 3H11V11" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></a>
+						<button id="agh-edit" class="button_gen" type="button" aria-expanded="false" aria-controls="agh-editor" disabled>Account settings</button>
+						<div id="agh-risk">Public HTTP port 17300. Change the default password immediately.</div>
+						<div id="agh-editor" hidden>
+							<div><label id="agh-name-label" for="agh-name">Username</label><input id="agh-name" form="agh-account" class="input_32_table" type="text" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></div>
+							<div><label id="agh-pass-label" for="agh-pass">New password</label><input id="agh-pass" form="agh-account" class="input_32_table" type="password" maxlength="72" autocomplete="new-password" disabled></div>
+							<div><label id="agh-repeat-label" for="agh-repeat">Confirm password</label><input id="agh-repeat" form="agh-account" class="input_32_table" type="password" maxlength="72" autocomplete="new-password" disabled></div>
+							<div id="agh-actions">
+								<button id="agh-save" form="agh-account" class="button_gen" type="submit" disabled>Save</button>
+								<button id="agh-cancel" class="button_gen" type="button">Cancel</button>
+							</div>
+						</div>
+						<div id="agh-status" role="status" aria-live="polite"></div>
+					</td></tr>
+				</table>
+
 				<table id="DNSsetting" width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3"  class="FormTable">
           		<thead>
             	<tr>
@@ -3084,6 +3118,8 @@ function get_default_wan_name(){
 	</tr>
 </table>
 
+<!-- Keep AdGuard credentials outside the WAN settings submission. -->
+<form id="agh-account" method="post" autocomplete="off" onsubmit="return false"></form>
 <div id="footer"></div>
 
 </body>

@@ -522,7 +522,7 @@ static void listener(Json *root, const char *type, const char *ip, int port)
 static void doh_listeners(Json *root, Json *profile)
 {
 	static const char *const hosts[SB_DOH_COUNT] = {
-		"dns.cloudflare.com", "dns.google", "doh.opendns.com"
+		"dns.cloudflare.com", "dns.google", "doh.opendns.com", "family.adguard-dns.com"
 	};
 	Json *route=get(root,"route"), *old=get(route,"rules");
 	Json *rules=json_object_new_array(), *tags=json_object_new_array();

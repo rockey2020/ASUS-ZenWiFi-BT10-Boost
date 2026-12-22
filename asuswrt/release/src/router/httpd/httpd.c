@@ -1209,6 +1209,7 @@ int append_etag_header(char *file, char *extra_header, char *if_none_match, char
 
 #ifdef BT10
 #include "../singbox/config.h"
+#include "agh_auth.h"
 #endif
 
 static void
@@ -1231,7 +1232,7 @@ handle_request(void)
 	int cl = 0, flags;
 	int referer_result = 1, lock_status = 0, add_try = 0;
 #ifdef BT10
-	int singbox_header = 0;
+	int singbox_header = 0, agh_header = 0, agh_json = 0;
 #endif
 #ifdef RTCONFIG_FINDASUS
 	int i, isDeviceDiscovery=0;
@@ -1386,6 +1387,17 @@ handle_request(void)
 #endif
 		}
 #ifdef BT10
+		else if (!strncasecmp(cur, "X-BT10-AdGuard:", 15)) {
+			cp = cur + 15;
+			cp += strspn(cp, " \t");
+			agh_header = *cp == '1' && cp[1+strspn(cp+1," \t\r\n")] == 0;
+		}
+		else if (!strcmp(path, "/adguardhome.cgi") && !strncasecmp(cur, "Content-Type:", 13)) {
+			cp = cur + 13;
+			cp += strspn(cp, " \t");
+			agh_json = !strncasecmp(cp, "application/json", 16) &&
+			           cp[16+strspn(cp+16, " \t\r\n")] == 0;
+		}
 		else if (!strncasecmp(cur, "X-BT10-SingBox:", 15)) {
 			cp = cur + 15;
 			cp += strspn(cp," \t");
@@ -1603,6 +1615,16 @@ handle_request(void)
 		if (match(handler->pattern, url) || customized_match(handler->pattern, url))
 		{
 #ifdef BT10
+			if (!strcmp(handler->pattern, "adguardhome.cgi")) {
+				if (strcmp(file, "adguardhome.cgi") ||
+				    !agh_request_allowed(method, cl, fromapp, agh_header, agh_json,
+				                         referer, host_name, do_ssl)) {
+					send_error(403, "Forbidden", NULL, "Invalid AdGuard Home request.");
+					return;
+				}
+				do_referer = CHECK_REFERER;
+				mime_exception = 0;
+			}
 			/* This local administration API does not accept app exemptions,
 			 * simple cross-origin forms, or state-changing GET requests. */
 			if (!strcmp(handler->pattern,"singbox.cgi")) {
@@ -1705,7 +1727,8 @@ handle_request(void)
 					if (	!strstr(url, "QIS_")
 #ifdef BT10
 							/* Background status polling must not extend the login. */
-							&& (strcasecmp(method,"GET") || strcmp(handler->pattern,"singbox.cgi"))
+							&& (strcasecmp(method,"GET") || (strcmp(handler->pattern,"singbox.cgi") &&
+							    strcmp(handler->pattern, "adguardhome.cgi")))
 #endif
 							&& !strstr(url, ".js")
 							&& !strstr(url, ".css")

@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from pathlib import Path
 import os
+import http.client
 import re
 import socket
 import subprocess as sp
@@ -98,9 +99,22 @@ int main(int argc, char **argv) {
 """
     if arm_cc:
         code = code.replace("int main(int argc, char **argv) {", """
+#define AGH_CREDENTIAL_DIR "/jffs/bt10-adguard"
+static int f_read_string(const char *name, char *s, int n) {
+    FILE *fp = fopen(name,"r");
+    if (!fp) return -1;
+    int len = fread(s, 1, n-1, fp);
+    s[len] = 0;
+    fclose(fp);
+    return len;
+}
 int bt10_adguard_exec(void);
 int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "--launch")) return bt10_adguard_exec();
+    if (argc == 2 && !strcmp(argv[1], "--launch")) {
+        FILE *state = fopen(BINDINGS,"w");
+        if (!state || fputs("D[127.0.0.1]",state)<0 || fclose(state)) return 1;
+        return bt10_adguard_exec();
+    }
 """)
         code += service[service.index("int bt10_adguard_exec(void)"):service.index("void start_bt10_adguard(void)")]
     run(arm_cc or "cc", "-x", "c", "-", "-o", work / "rules", input=code)
@@ -192,6 +206,8 @@ def main(binary, original_netns, share):
         print("DNS listeners", hosts, flush=True)
         assert "br101" not in output and "br+" not in output, output
         rules6 = sp.check_output([work / "rules", "--filter6"], text=True)
+        for lines in (rules, rules6):
+            assert "-I INPUT -p tcp --dport 17300 -j ACCEPT" in lines
         run("iptables-nft-restore", input="*filter\n" + rules + "COMMIT\n")
         run("ip6tables-nft-restore", input="*filter\n" + rules6 + "COMMIT\n")
         run("iptables-nft-restore", input="*nat\n" + nat + "COMMIT\n")
@@ -228,6 +244,17 @@ def main(binary, original_netns, share):
 def probe(group):
     if group == "forward":
         return forward_probe()
+    if group in ("wan", "10", "20"):
+        subnet = "30" if group == "wan" else group
+        for addr in (f"192.168.{subnet}.1", f"fd00:{subnet}::1"):
+            for path, expected in (("/login.html",200), ("/control/status",401)):
+                conn = http.client.HTTPConnection(addr,17300,timeout=5)
+                try:
+                    conn.request("GET",path)
+                    assert conn.getresponse().status == expected, (addr, path)
+                finally:
+                    conn.close()
+        print("PASS native panel, login required, IPv4 and IPv6", group)
     for tcp in (False, True):
         if group in ("wg", "pptp", "ovpn"):
             endpoints = {"wg": ["10.6.0.1", "fd00:40::1", "2001:db8::53"],

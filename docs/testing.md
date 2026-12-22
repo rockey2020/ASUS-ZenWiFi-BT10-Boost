@@ -14,26 +14,28 @@ python3 -B tools/test-bt10-rules-publisher.py
 
 ## AdGuard Home 与网络
 
-在 Linux x86_64 上从仓库根目录运行。测试使用主机版 AdGuard Home 和本地模拟上游。网络测试需要 OpenSSL、`iproute2`、`ping`、`sysctl`、`iptables-nft`、`ip6tables-nft`、C 编译器及允许 `unshare -Urn` 的 Linux 环境，规则只写入临时网络命名空间。
+在 Linux x86_64 上从仓库根目录运行。按[构建准备](build.md#构建准备)安装依赖。测试使用相同源码编译的 BT10 版 AdGuard Home 和本地模拟上游。账号测试另需 libjson-c-dev、libssl-dev 和支持 bcrypt 的 libcrypt。浏览器测试使用 Python Playwright 和 Chromium。网络测试需要 OpenSSL、`iproute2`、`ping`、`sysctl`、`iptables-nft`、`ip6tables-nft`、C 编译器及允许 `unshare -Urn` 的 Linux 环境，规则只写入临时网络命名空间。
 
 ```bash
 set -e
 cd asuswrt/release/src/router
 testdir=$(mktemp -d)
+unset BT10_AGH_BINARY
+export BT10_AGH_HOST_OUT="$testdir/AdGuardHome"
 sh adguardhome/install.sh "$testdir/rootfs"
+export ADGUARD_HOME="$BT10_AGH_HOST_OUT"
+python3 adguardhome/tests/credentials.py
+python3 adguardhome/tests/wan_ui.py
+python3 adguardhome/tests/managed.py "$ADGUARD_HOME"
 export BT10_AGH_SHARE="$testdir/rootfs/usr/share/adguardhome"
 python3 adguardhome/tests/startup.py
 python3 adguardhome/tests/dns_switch.py
 python3 adguardhome/tests/dhcp/test.py
 python3 adguardhome/tests/vpn.py
 python3 adguardhome/tests/failback.py
-curl -fL https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/AdGuardHome_linux_amd64.tar.gz -o "$testdir/agh.tgz"
-echo "a0c599480f511178abec1fe1c05a7a7656a9772611618f1968243bd62ccabd2e  $testdir/agh.tgz" | sha256sum -c -
-tar -xzf "$testdir/agh.tgz" -C "$testdir"
-export ADGUARD_HOME="$testdir/AdGuardHome/AdGuardHome"
 python3 adguardhome/tests/doh.py "$ADGUARD_HOME"
-python3 adguardhome/tests/smoke.py "$testdir/AdGuardHome/AdGuardHome"
-python3 adguardhome/tests/network.py "$testdir/AdGuardHome/AdGuardHome"
+python3 adguardhome/tests/smoke.py "$ADGUARD_HOME"
+python3 adguardhome/tests/network.py "$ADGUARD_HOME"
 ```
 
 - [启动测试](../asuswrt/release/src/router/adguardhome/tests/startup.py) 验证首次规则复制、更新保留和首次校时地址选择。[DoH 测试](../asuswrt/release/src/router/adguardhome/tests/doh.py) 在隔离网络中用测试证书模拟 3 个上游和 6 个引导地址，检查 DNSSEC 请求标志、速率设置、日志和统计周期，以及实际写入。
@@ -58,7 +60,7 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 和 OpenSSL 开发包、openssl 命令、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。安装 Segno、zxing-cpp 和 Pillow 可运行二维码独立交叉验证。分享回连测试需要 zxing-cpp 和 Pillow，使用 Chromium 导出 PNG，从二维码独立重建客户端并在隔离网络连接服务端。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY、策略路由及 MAC 匹配。
 
 ```bash
-# ADGUARD_HOME 指向上面解压的主机版 AdGuard Home，联动测试需要 iptables-legacy-restore
+# ADGUARD_HOME 指向上面编译的主机版 AdGuard Home，联动测试需要 iptables-legacy-restore
 python3 adguardhome/tests/dns_proxy.py "$SING_BOX" "$ADGUARD_HOME"
 # 主程序下载测试需要 libcurl、json-c、OpenSSL 和 zlib 开发包
 python3 singbox/tests/core_fetch.py

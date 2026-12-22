@@ -5,6 +5,9 @@ https://github.com/AdguardTeam/AdGuardHome/tree/v1.0.3
 Corresponding source archive included in this repository as AdGuardHome-1.0.3.tar.gz
 https://codeload.github.com/AdguardTeam/AdGuardHome/tar.gz/refs/tags/v1.0.3
 GPLv3, see licenses/AdGuardHome.txt
+BT10 R20 uses a modified build of the included v1.0.3 source, with
+bt10/native.patch and bt10/settings.go. Rebuild using build-bt10.sh.
+The upstream ARM release archive is retained as a reference only.
 
 DNS filters
 -----------
