@@ -14,6 +14,8 @@
 #define NAT_RULES "/tmp/nat_rules"
 #define REDIRECT_RULES "/tmp/redirect_rules"
 #define bt10_adguard_enabled() (!getenv("REPEATER"))
+#define start_bt10_adguard() ((void)0)
+#define stop_bt10_adguard() ((void)0)
 #define file_lock(x) 1
 #define file_unlock(x) ((void)0)
 #define f_exists(x) (!access(x, F_OK))

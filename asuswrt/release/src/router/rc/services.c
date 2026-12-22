@@ -19509,6 +19509,7 @@ check_ddr_done:
 	{
 		if (action & RC_SERVICE_STOP) stop_bt10_singbox();
 		if (action & RC_SERVICE_START) start_bt10_singbox();
+		else if (action & RC_SERVICE_STOP) start_bt10_adguard();
 	}
 	else if (strcmp(script, "sbserver") == 0)
 	{

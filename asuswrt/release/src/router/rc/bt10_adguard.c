@@ -1,5 +1,7 @@
 /* AdGuard Home on the BT10 gateway. PID 1 serializes service changes. */
 #include "rc.h"
+#include "../singbox/config.h"
+#include "bt10_doh.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <sys/stat.h>
@@ -111,10 +113,11 @@ static int listeners(char *out, size_t size)
 	return 0;
 }
 
-static int current_listeners(const char *hosts)
+static int current_listeners(const char *hosts, int proxy)
 {
-	char old[4096];
-	return f_read_string(BINDINGS, old, sizeof(old)) > 0 && !strcmp(old, hosts);
+	char old[4098];
+	return f_read_string(BINDINGS, old, sizeof(old)) > 1 &&
+	       old[0] == (proxy ? 'P' : 'D') && !strcmp(old+1,hosts);
 }
 
 /* Seed each missing subscription once. Restarts must keep downloaded updates. */
@@ -137,7 +140,7 @@ static int seed_filters(void)
 	return 0;
 }
 
-static int prepare_config(const char *hosts)
+static int prepare_config(const char *hosts, int proxy)
 {
 	const char key[] = "  bind_hosts: [127.0.0.1]";
 	char buf[4096], *pos;
@@ -152,7 +155,8 @@ static int prepare_config(const char *hosts)
 		return -1;
 
 	len = f_read_string(SHARE "/AdGuardHome.yaml", buf, sizeof(buf));
-	if (len <= 0 || len >= (int)sizeof(buf) - 1 || !(pos = strstr(buf, key)))
+	if (len <= 0 || len >= (int)sizeof(buf) - 1 ||
+	    (proxy && bt10_doh_proxy_config(buf,sizeof(buf))) || !(pos = strstr(buf, key)))
 		return -1;
 	*pos = 0;
 	if (!(fp = fopen(CONFIG ".new", "w")))
@@ -183,24 +187,33 @@ int bt10_adguard_exec(void)
 void start_bt10_adguard(void)
 {
 	char *argv[] = { "/sbin/rc", "--bt10-adguard", NULL };
-	char hosts[4096];
+	char state[4097], *hosts=state+1;
 	pid_t pid;
+	int proxy;
 
 	if (!bt10_adguard_enabled())
 		return;
-	if (listeners(hosts, sizeof(hosts)) < 0)
-		goto error;
-	if (pids("AdGuardHome") && current_listeners(hosts))
+	proxy=sb_dns_mode();
+	/* An enabled, starting or broken client must NEVER inherit direct
+	 * upstream sockets. Wait for all three owned loopback forwards. */
+	if (proxy<0 || (proxy && !bt10_singbox_dns_ready())) {
+		stop_bt10_adguard();
 		return;
-	if (prepare_config(hosts))
+	}
+	state[0]=proxy ? 'P' : 'D';
+	if (listeners(hosts, sizeof(state)-1) < 0)
 		goto error;
+	if (pids("AdGuardHome") && current_listeners(hosts,proxy))
+		return;
 	stop_bt10_adguard();
-	if (rename(CONFIG ".new", CONFIG) ||
-	    f_write_string(BINDINGS, hosts, 0, 0600) < 0 ||
+	if (prepare_config(hosts,proxy) || proxy!=sb_dns_mode() ||
+	    rename(CONFIG ".new", CONFIG) ||
+	    f_write_string(BINDINGS, state, 0, 0600) < 0 ||
 	    _eval(argv, NULL, 0, &pid))
 		goto error;
 	return;
 error:
+	stop_bt10_adguard();
 	syslog(LOG_ERR, "AdGuard Home failed to start. DNS remains local.");
 }
 
@@ -208,9 +221,12 @@ error:
 void check_bt10_adguard(void)
 {
 	char hosts[4096];
-
-	if (bt10_adguard_enabled() && !f_exists("/tmp/reboot") &&
-	    (!pids("AdGuardHome") ||
-	     (listeners(hosts, sizeof(hosts)) == 0 && !current_listeners(hosts))))
+	if (!bt10_adguard_enabled() || f_exists("/tmp/reboot")) return;
+	int proxy=sb_dns_mode(), live=pids("AdGuardHome");
+	if (proxy<0 || (proxy && !bt10_singbox_dns_ready())) {
+		if (live) notify_rc("start_adguardhome"); /* Recheck at dispatch. */
+		return;
+	}
+	if (!live || (listeners(hosts,sizeof(hosts))==0 && !current_listeners(hosts,proxy)))
 		notify_rc("start_adguardhome");
 }

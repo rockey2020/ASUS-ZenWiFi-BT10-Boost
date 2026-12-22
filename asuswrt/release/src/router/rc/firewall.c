@@ -25,6 +25,9 @@
  */
 
 #include <rc.h>
+#ifdef BT10
+#include "bt10_doh.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1263,6 +1266,7 @@ static void bt10_dns_nat(FILE *fp)
 
 	if (!bt10_adguard_enabled())
 		return;
+	bt10_doh_nat(fp,BT10_AGH_GID);
 	n = bt10_dns_interfaces(names);
 	count = bt10_vpn_dns_match(vpn);
 	lan = nvram_safe_get("lan_ipaddr");

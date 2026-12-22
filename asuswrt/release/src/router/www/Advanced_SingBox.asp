@@ -68,7 +68,7 @@
 </nav>
 <div id="sb-client">
 <div id="sb-failed" role="alert" hidden>
-请检查节点配置和端口占用情况，再尝试重启代理。可在<a href="/Main_LogStatus_Content.asp">系统日志</a>中查看启动记录。
+启动失败时 DNS 不会回退直连。请检查节点和端口。旧版域名节点需先停用再启用，以获取入口 IP。可查看<a href="/Main_LogStatus_Content.asp">系统日志</a>。
 </div>
 <div id="sb-message" role="alert" hidden><span></span><button id="sb-retry" hidden>重新读取</button></div>
 <section>
@@ -161,7 +161,7 @@
 <label><input type="radio" name="mode" value="transparent"><span>透明代理</span></label>
 <label><input type="radio" name="mode" value="both"><span>同时启用</span></label>
 </div>
-<p id="sb-auto" hidden>主局域网设备无需设置。按流量策略处理公网 IPv4 和 IPv6 流量，包括 TCP 和 UDP。节点需支持 UDP，内网、DHCP 和 DNS 保留原有路径。</p>
+<p id="sb-auto" hidden>主局域网设备无需设置。按流量策略处理公网 IPv4 和 IPv6 的 TCP 和 UDP 流量。节点需支持 UDP，内网和 DHCP 保留原有路径。</p>
 <div id="sb-manual">
 <label>局域网地址<input id="sb-lan" readonly></label>
 <label>代理端口<input id="sb-port" type="number" min="1024" max="65535" value="7890" required></label>
@@ -171,7 +171,8 @@
 <svg viewBox="0 0 24 24" aria-hidden="true">
 <path d="M12 3 4 6v6q1 6 8 9 7-3 8-9V6Z M8.5 11.5l2.5 2.5 5-5"/>
 </svg>
-<span>DNS 由 AdGuard Home 处理，IP 地址仍由华硕 DHCP 分配。</span>
+<span>AdGuard Home 的上游 DNS 随客户端启停。启用时固定走当前节点及其中转，即使网站直连也一样。代理故障时停止外部解析，停用后恢复直连。IP 仍由华硕 DHCP 分配。</span>
+<p>使用域名节点时，启用前由本机解析节点地址。重启代理可刷新地址。若地址已失效，可改填 IP 或先停用再启用。</p>
 </div>
 </section>
 <section id="sb-editor">

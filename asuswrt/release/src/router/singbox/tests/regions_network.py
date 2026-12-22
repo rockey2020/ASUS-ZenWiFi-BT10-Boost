@@ -66,15 +66,20 @@ class Destination(Relay):
         self.wfile.write(b'HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n' + self.server.path.encode())
 
 
-def build(root, binary, geo, feeds):
+def build(root, binary, geo, feeds, *, loopback_dns=False):
     (root/'jffs').mkdir()
     (root/'var/run').mkdir(parents=True)
     flags = os.environ.get('JSON_C_FLAGS') or sp.check_output(
         ['pkg-config', '--cflags', '--libs', 'json-c'], text=True)
     cli = root/'profile'
+    # server.py also uses this builder for sample hostnames (new.test and
+    # example.org), without a network namespace or DNS fixture.
+    dns_flags = ['-include', HERE/'mock_entry.h']
+    if loopback_dns:
+        dns_flags += ['-DSB_TEST_LOOPBACK_DNS', '-lresolv']
     sp.run(['cc', '-std=gnu99', f'-DSB_ROOT="{root}"', f'-DSB_BINARY="{binary}"',
             f'-DSB_GEO_DIR="{geo}"', f'-DSB_FEEDS_DIR="{feeds}"', HERE/'config.c', SOURCE/'config.c',
-            *shlex.split(flags), '-lssl', '-lcrypto', '-o', cli], check=True)
+            *dns_flags, *shlex.split(flags), '-lssl', '-lcrypto', '-o', cli], check=True)
     return cli
 
 
@@ -120,7 +125,7 @@ def running(cli, binary):
 def run(binary, original, geo, feeds):
     with ExitStack() as stack:
         ns = network(stack, original)
-        cli = build(Path(stack.enter_context(tempfile.TemporaryDirectory())), binary, geo, feeds)
+        cli = build(Path(stack.enter_context(tempfile.TemporaryDirectory())), binary, geo, feeds, loopback_dns=True)
         transparent = os.getenv('SB_TEST_TPROXY') == '1'
         if transparent:
             # Both namespaces are isolated. Our TCP destinations are already
@@ -174,6 +179,8 @@ def run(binary, original, geo, feeds):
                            port=PORT, outbound=exit_node, **extra)['id']
 
         a = add(socks('first.test', first.server_address[1]))
+        assert ('first.test', 1) in dns.seen, dns.seen
+        active_hosts = {'first.test'}
         b = add(socks('exit.test', EXIT[1]), relay=socks('relay.test', second.server_address[1]))
         saved = request(cli)
         assert a != b and saved['active'] == a and not saved['routing']['enabled']
@@ -189,6 +196,7 @@ def run(binary, original, geo, feeds):
                             capture_output=True, timeout=7)
             records = [direct, first.seen, second.seen]
             event = (name, path, port, result.returncode, result.stderr, records, dns.seen)
+            assert not active_hosts.intersection(q[0] for q in dns.seen), event
             if (name.endswith('.test') or name in names) and port == WEB:
                 assert any(q[0] == name for q in dns.seen), event
             if path is None:
@@ -207,6 +215,23 @@ def run(binary, original, geo, feeds):
             rules = [dict(country='CN', target=cn), dict(country='JP', target=jp)]
             request(cli, 'routing', routing=dict(enabled=enabled, fallback=fallback, rules=rules))
 
+        def check_tunnel(current):
+            # Send a path marker instead of TLS. The real TLS and DNS exchange
+            # is covered by adguardhome/tests/dns_proxy.py. Here both proxy
+            # endpoints are hostnames and must be pinned before launch.
+            for i, host in enumerate(('dns.cloudflare.com', 'dns.google', 'doh.opendns.com')):
+                for seen in (dns.seen, direct, first.seen, second.seen):
+                    seen.clear()
+                with socket.create_connection(('127.0.0.1', 17891+i), timeout=5) as conn:
+                    conn.sendall(b'GET / HTTP/1.0\r\n\r\n')
+                    with conn.makefile('rb') as reply:
+                        assert reply.read().endswith(current.encode())
+                assert not dns.seen and not direct, (dns.seen, direct)
+                if current == 'first':
+                    assert first.seen == [(host, 443)] and not second.seen
+                else:
+                    assert second.seen == [EXIT, (host, 443)] and not first.seen
+
         def verify(cn, jp, other):
             for name, ip in TARGETS.items():
                 path = cn if name.startswith('cn') else jp if name.startswith('jp') else other
@@ -216,6 +241,7 @@ def run(binary, original, geo, feeds):
                     check(ip, path, proto=None)
 
         with running(cli, binary):
+            check_tunnel('first')
             verify('first', 'first', 'first')
         print('PASS default global proxy, IPv4/IPv6 literals and domains across two saved profiles')
 
@@ -235,11 +261,17 @@ def run(binary, original, geo, feeds):
                 check(blocked, None)
         print('PASS direct, pinned two-hop and default paths, local DNS, blocked names and 53/853')
 
+        dns.seen.clear()
         request(cli, 'select', id=b)
+        assert {('exit.test', 1), ('relay.test', 1)} <= set(dns.seen), dns.seen
+        active_hosts = {'exit.test', 'relay.test'}
         with running(cli, binary):
             verify('direct', 'second', 'second')
         policy(True, 0, -1, a)
         with running(cli, binary):
+            check_tunnel('second')
+            check('jp4.test', 'first')
+            assert ('first.test', 1) in dns.seen, dns.seen
             verify('second', 'first', 'direct')
             check('dual.test', 'second')  # two proxy matches, first configured rule wins
             check('filtered.test', None)
@@ -247,6 +279,7 @@ def run(binary, original, geo, feeds):
         with running(cli, binary):
             verify('second', 'direct', 'first')
         print('PASS switching active node, current-node rule, direct and pinned fallbacks')
+        print('PASS three provider tunnels, pinned domain nodes, no recursive queries or policy bypass')
         print('PASS multi-region A/AAAA prioritizes proxies over direct, then follows rule order')
 
         # Send in reverse order to ensure that input order cannot change

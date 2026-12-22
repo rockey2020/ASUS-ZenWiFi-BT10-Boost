@@ -2625,6 +2625,8 @@ bt10-geo-update: $(addprefix $(BT10_GEO)/,update.c fetch.c feeds.c convert.c sto
 		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 
 bt10_singbox.o: ../singbox/config.h bt10_server.h
+bt10_adguard.o: ../singbox/config.h bt10_doh.h
+firewall.o: bt10_doh.h
 bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h
 	@echo " [rc] CC $@"
 	@$(CC) $(CFLAGS) -c $< -o $@

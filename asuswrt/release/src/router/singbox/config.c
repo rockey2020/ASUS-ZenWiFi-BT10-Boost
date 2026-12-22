@@ -2,6 +2,7 @@
  * listeners, DNS policy, executable arguments, paths, or kernel routes. */
 #include "config.h"
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -266,6 +267,38 @@ static const char *encode(Json *o)
 	return json_object_to_json_string_ext(o,JSON_C_TO_STRING_PLAIN);
 }
 
+#define DNS_REQUIRED SB_RUNTIME "/dns-required"
+#define DNS_STOPPED SB_RUNTIME "/dns-stopped"
+
+static int dns_flag(const char *path)
+{
+	if (!private_dir(SB_RUNTIME)) return 0;
+	if (!access(path,F_OK)) return 1;
+	int fd=open(path,O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+	return fd>=0 && !close(fd);
+}
+
+/* Never infer a deliberate stop from a crash, a corrupt file, or loss of
+ * JFFS mid-session. A manual stop with a damaged profile lasts until reboot
+ * and leaves the original file intact for recovery. */
+int sb_dns_mode(void)
+{
+	struct stat st;
+	Json *profile = read_profile();
+	if (!profile) {
+		if (!access(DNS_STOPPED,F_OK)) return 0;
+		if (!lstat(SB_PROFILE,&st) || errno!=ENOENT) return -1;
+		return lstat(DNS_REQUIRED,&st) && errno==ENOENT ? 0 : -1;
+	}
+	int active = json_object_get_boolean(get(profile,"enabled"));
+	json_object_put(profile);
+	if (active) {
+		if (!dns_flag(DNS_REQUIRED)) return -1;
+		if (!access(DNS_STOPPED,F_OK) && unlink(DNS_STOPPED)) return -1;
+	} else if (!access(DNS_REQUIRED,F_OK)) unlink(DNS_REQUIRED);
+	return active;
+}
+
 /* Always write and validate private files before publishing a replacement. */
 static int write_temp(char *tmp, Json *o)
 {
@@ -344,6 +377,102 @@ int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_
 	return 0;
 }
 
+/* A running client's DoH tunnel cannot use AGH to find its own server.
+ * Snapshot just the active pair via the router resolver (local AGH) before
+ * changing profiles. Preserve host names for TLS, WS and share links. */
+static int literal_ip(const char *address)
+{
+	struct in_addr v4;
+	struct in6_addr v6;
+	return inet_pton(AF_INET,address,&v4)==1 || inet_pton(AF_INET6,address,&v6)==1;
+}
+
+static int entry_usable(const char *address, int port)
+{
+	struct in_addr v4;
+	struct in6_addr v6;
+	if (inet_pton(AF_INET,address,&v4)!=1) {
+		if (inet_pton(AF_INET6,address,&v6)!=1 || IN6_IS_ADDR_UNSPECIFIED(&v6) ||
+		    IN6_IS_ADDR_MULTICAST(&v6)) return 0;
+		if (!IN6_IS_ADDR_V4MAPPED(&v6)) return 1;
+		memcpy(&v4,&v6.s6_addr[12],sizeof(v4));
+	}
+	unsigned n = ntohl(v4.s_addr);
+	return n && n>>24 < 224 && !(n>>24 == 127 && SB_DOH_RESERVED(port));
+}
+
+static Json *entry_lookup(const char *host, int port)
+{
+	struct addrinfo hints = {0}, *answers = NULL;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host,NULL,&hints,&answers)) return NULL;
+	Json *list = json_object_new_array();
+	for (struct addrinfo *it=answers; it && count(list)<16; it=it->ai_next) {
+		char ip[INET6_ADDRSTRLEN];
+		const void *addr;
+		if (it->ai_family==AF_INET) addr=&((struct sockaddr_in *)it->ai_addr)->sin_addr;
+		else if (it->ai_family==AF_INET6) addr=&((struct sockaddr_in6 *)it->ai_addr)->sin6_addr;
+		else continue;
+		if (inet_ntop(it->ai_family,addr,ip,sizeof(ip)) && entry_usable(ip,port))
+			json_object_array_add(list,json_object_new_string(ip));
+	}
+	freeaddrinfo(answers);
+	if (count(list)>0) return list;
+	json_object_put(list);
+	return NULL;
+}
+
+static const char *entry_error(Json *pair)
+{
+	Json *nodes[] = {get(pair,"outbound"),get(pair,"relay")};
+	int port=number(nodes[nodes[1]!=NULL],"server_port");
+	if (port==53 || port==853) return "First hop uses a reserved DNS port";
+	/* SOCKS4 requires a local lookup of the destination, which would
+	 * send the DoH host straight back into this same tunnel. */
+	for (int i=0; i<2 && nodes[i]; ++i)
+		if (!strcmp(str(nodes[i],"type"),"socks") && get(nodes[i],"version") &&
+		    strcmp(str(nodes[i],"version"),"5")) return "Only SOCKS5 is supported";
+	return NULL;
+}
+
+/* resolve=0 on boot, restart by watchdog and runtime rendering. No resolver
+ * call is permitted there, even with a missing or corrupt cache. */
+static int entry_addresses(Json *profile, int resolve, int refresh)
+{
+	Json *pair = find_node(profile,number(profile,"active"));
+	if (!pair || entry_error(pair)) return 0;
+	Json *nodes[] = {get(pair,"outbound"),get(pair,"relay")};
+	Json *entry = json_object_new_object();
+	for (int i=0; i<2 && nodes[i]; ++i) {
+		const char *host = str(nodes[i],"server");
+		int port = number(nodes[i],"server_port");
+		if (literal_ip(host)) {
+			if (!entry_usable(host,port)) goto bad;
+			continue;
+		}
+		Json *list = get(entry,host);
+		if (!list) {
+			Json *old = get(get(profile,"entry"),host);
+			if (resolve && (refresh || !old)) list=entry_lookup(host,port);
+			if (!list && old) list=json_object_get(old);
+			if (!list) goto bad;
+			json_object_object_add(entry,host,list);
+		}
+		if (count(list)<1 || count(list)>16) goto bad;
+		for (int j=0; j<count(list); ++j) {
+			Json *ip=json_object_array_get_idx(list,j);
+			if (!text_ok(ip,INET6_ADDRSTRLEN-1) || !entry_usable(json_object_get_string(ip),port)) goto bad;
+		}
+	}
+	json_object_object_del(profile,"entry");
+	if (json_object_object_length(entry)) json_object_object_add(profile,"entry",entry);
+	else json_object_put(entry);
+	return 1;
+bad:
+	json_object_put(entry);
+	return 0;
+}
+
 /* Only the local AGH resolver is reachable by the built-in DNS client.
  * Resolve before checking private destinations, including domain requests. */
 static const char base_config[] =
@@ -369,6 +498,39 @@ static void listener(Json *root, const char *type, const char *ip, int port)
 	json_object_array_add(get(root,"inbounds"),in);
 }
 
+/* Local fixed-destination TCP forwards. The TLS session still belongs to
+ * AGH. Route these before resolve/reject and regional rules: the exit
+ * receives the provider's domain without a recursive local DNS query. */
+static void doh_listeners(Json *root, Json *profile)
+{
+	static const char *const hosts[SB_DOH_COUNT] = {
+		"dns.cloudflare.com", "dns.google", "doh.opendns.com"
+	};
+	Json *route=get(root,"route"), *old=get(route,"rules");
+	Json *rules=json_object_new_array(), *tags=json_object_new_array();
+	Json *force=parse("{\"action\":\"route\",\"outbound\":\"proxy\"}");
+	json_object_object_add(force,"inbound",tags);
+	json_object_array_add(rules,force);
+	for (int i=0; i<count(old); ++i)
+		json_object_array_add(rules,json_object_get(json_object_array_get_idx(old,i)));
+	json_object_object_add(route,"rules",rules);
+	for (int i=0; i<SB_DOH_COUNT; ++i) {
+		char tag[16];
+		snprintf(tag,sizeof(tag),"doh-%d",i);
+		Json *in=parse("{\"type\":\"direct\",\"listen\":\"127.0.0.1\",\"network\":\"tcp\","
+		               "\"bind_interface\":\"lo\",\"override_port\":443}");
+		json_object_object_add(in,"tag",json_object_new_string(tag));
+		json_object_object_add(in,"override_address",json_object_new_string(hosts[i]));
+		put_number(in,"listen_port",SB_DOH_PORT+i);
+		json_object_array_add(get(root,"inbounds"),in);
+		json_object_array_add(tags,json_object_new_string(tag));
+	}
+	if (!get(profile,"entry")) return;
+	Json *resolver=parse("{\"type\":\"hosts\",\"tag\":\"entry\"}");
+	json_object_object_add(resolver,"predefined",json_object_get(get(profile,"entry")));
+	json_object_array_add(get(get(root,"dns"),"servers"),resolver);
+}
+
 static void node_tag(char *tag, size_t size, int id, int active, int via)
 {
 	if (id == 0) snprintf(tag,size,"direct");
@@ -391,6 +553,9 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 	node_tag(tag,sizeof(tag),id,active,0);
 	json_object_object_add(out,"tag",json_object_new_string(tag));
 	json_object_array_add(get(root,"outbounds"),out);
+	int pinned=id==-1 && count(get(get(root,"dns"),"servers"))>1;
+	if (pinned && !literal_ip(str(out,"server")))
+		json_object_object_add(out,"domain_resolver",json_object_new_string("entry"));
 	if (get(pair,"relay")) {
 		Json *via = runtime_node(get(pair,"relay"));
 		if (!via) return 0;
@@ -398,8 +563,10 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 		json_object_object_add(via,"tag",json_object_new_string(tag));
 		json_object_array_add(get(root,"outbounds"),via);
 		json_object_object_add(out,"detour",json_object_new_string(tag));
-		/* Keep exit DNS on AGH, even when the connection uses a relay. */
-		json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
+		if (pinned && !literal_ip(str(via,"server")))
+			json_object_object_add(via,"domain_resolver",json_object_new_string("entry"));
+		if (!pinned && !literal_ip(str(out,"server")))
+			json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
 	}
 	return 1;
 }
@@ -483,6 +650,14 @@ static Json *runtime(Json *profile, const char *ip)
 	if (!root) return NULL;
 	if (mode & SB_MIXED) listener(root,"mixed",ip,number(profile,"port"));
 	if (mode & SB_TRANSPARENT) listener(root,"tproxy","::",SB_TRANSPARENT_PORT);
+	/* Draft validation, probes and the home server must not own these ports. */
+	if (get(profile,"nodes") && json_object_get_boolean(get(profile,"enabled"))) {
+		if (!entry_addresses(profile,0,0)) {
+			json_object_put(root);
+			return NULL;
+		}
+		doh_listeners(root,profile);
+	}
 	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile)) {
 		json_object_put(root);
 		return NULL;
@@ -645,6 +820,7 @@ static const char *prepare_draft(Json *p, Json *saved)
 	if (!fields(p,"enabled mode port outbound relay") || !valid_service(p) || !valid_pair(p))
 		return "Invalid node, mode, port or unsupported option";
 	const char *err = chain_error(p);
+	if (!err) err=entry_error(p);
 	if (err) return err;
 	Json *out = get(p,"outbound"), *relay = get(p,"relay");
 	if (relay && !same_peer(relay,get(saved,"relay")) &&
@@ -714,8 +890,10 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	if (!body) {
 		catalog = read_profile();
 		result = status_response(catalog,lan_ip,running);
-		if (!catalog && access(SB_PROFILE,F_OK)==0)
+		if (!catalog && (access(SB_PROFILE,F_OK)==0 || sb_dns_mode()<0)) {
 			json_object_object_add(result,"unreadable",json_object_new_boolean(1));
+			json_object_object_add(result,"enabled",json_object_new_boolean(sb_dns_mode()<0));
+		}
 		goto done;
 	}
 	if (strlen(body) > SB_REQUEST_MAX || !(p = parse(body)) ||
@@ -762,7 +940,8 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	catalog = read_profile();
 	if (!catalog) {
 		if (!strcmp(action,"stop") && fields(p,"action revision")) {
-			*notify = -1;
+			if (!dns_flag(DNS_STOPPED)) err = "Service busy or runtime directory unavailable";
+			else *notify = -1;
 			goto done;
 		}
 		if (!access(SB_PROFILE,F_OK)) {
@@ -851,15 +1030,26 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		err = "Server port already in use";
 		goto done;
 	}
+	if (!enabled) json_object_object_del(catalog,"entry");
+	else if (affected && !entry_addresses(catalog,1,word(action,"start restart"))) {
+		err = "Cannot bootstrap proxy endpoint";
+		goto done;
+	}
 	if ((draft_check && !check(p,lan_ip)) ||
 	    (affected && strcmp(action,"stop") && number(catalog,"active") && !check(catalog,lan_ip))) {
 		err = "sing-box check failed. Verify node and TLS settings";
+		goto done;
+	}
+	if (!access(DNS_STOPPED,F_OK) && unlink(DNS_STOPPED)) {
+		err = "Service busy or runtime directory unavailable";
 		goto done;
 	}
 	if (strlen(encode(catalog)) > PROFILE_MAX || !private_dir(SB_DIR) || replace(SB_PROFILE,catalog)) {
 		err = "Could not save profile to JFFS";
 		goto done;
 	}
+	if (enabled) dns_flag(DNS_REQUIRED);
+	else unlink(DNS_REQUIRED);
 	if (affected) *notify = enabled ? 1 : -1;
 	result = json_object_new_object();
 	put_number(result,"revision",revision);

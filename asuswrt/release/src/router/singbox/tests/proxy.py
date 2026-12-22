@@ -40,7 +40,9 @@ def render(work, binary, upstream_port):
         ['pkg-config', '--cflags', '--libs', 'json-c'], text=True)
     cli = work / 'profile'
     sp.run(['cc', '-std=gnu99', f'-DSB_ROOT="{work}"', f'-DSB_BINARY="{binary}"',
-            SOURCE / 'tests/config.c', SOURCE / 'config.c', *shlex.split(flags), "-lssl", "-lcrypto", '-o', cli],
+            '-DSB_TEST_LOOPBACK_DNS', '-include', SOURCE / 'tests/mock_entry.h',
+            SOURCE / 'tests/config.c', SOURCE / 'config.c', *shlex.split(flags),
+            "-lssl", "-lcrypto", "-lresolv", '-o', cli],
            check=True)
     payload = dict(action='save', enabled=True, mode='mixed', port=PORT,
                    outbound=dict(type='socks', server='upstream.test',
@@ -49,7 +51,9 @@ def render(work, binary, upstream_port):
     assert event == '1' and json.loads(response)['ok'], response
     sp.run([cli, 'render'], check=True)
     config = work / 'var/run/bt10-singbox/config.json'
-    inbound, = json.loads(config.read_bytes())['inbounds']
+    rendered = json.loads(config.read_bytes())
+    inbound, = [item for item in rendered['inbounds'] if item['type'] == 'mixed']
+    assert rendered['dns']['servers'][1]['predefined'] == {'upstream.test': ['127.0.0.1']}
     assert (inbound['type'], inbound['listen'], inbound['listen_port'],
             inbound['bind_interface']) == ('mixed', LAN, PORT, 'br0')
     return config
@@ -139,6 +143,9 @@ def test(binary, original):
         dns = fixture(stack, socketserver.UDPServer(('127.0.0.1', 53), DNS))
         upstream = fixture(stack, socketserver.ThreadingTCPServer(('127.0.0.1', 0), SOCKS))
         config = render(work, binary, upstream.server_address[1])
+        assert ('upstream.test', 1) in dns.seen, dns.seen
+        dns.seen.clear()
+        del RECORDS['upstream.test']  # Active connections must use the pinned address.
         # Expected NXDOMAINs and the absence of a default route generate error logs.
         logs = stack.enter_context(tempfile.TemporaryFile(mode='w+'))
         process = stack.enter_context(sp.Popen([binary, 'run', '-c', config], cwd=work,
@@ -174,7 +181,6 @@ def test(binary, original):
 
         for proto in ('http', 'socks5h'):
             request(proto, 'allowed.test', 80, True)
-            assert ('upstream.test', 1) in dns.seen, dns.seen
             for host in ('filtered.test', 'nxdomain.test', 'local.test', 'loopback.test',
                          'unspecified.test', 'private6.test', LAN, '127.0.0.1', '[::1]'):
                 request(proto, host, 80, False)
@@ -182,7 +188,8 @@ def test(binary, original):
                 request(proto, PUBLIC, port, False)
                 request(proto, 'allowed.test', port, False)
             request(proto, PUBLIC, 8080, True)
-            print('PASS', proto, 'forwarding, node/destination DNS, blocked domains,'
+            assert not any(q[0] == 'upstream.test' for q in dns.seen), dns.seen
+            print('PASS', proto, 'forwarding, pinned node, AGH destination DNS, blocked domains,'
                   ' private IPs and ports 53/853')
 
 

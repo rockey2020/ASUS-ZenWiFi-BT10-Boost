@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cli = root/"test"
     sp.run(["cc","-Wall","-Wextra","-Werror","-std=gnu99",f'-DSB_ROOT="{root}"',
             f'-DSB_BINARY="{EXE}"',f'-DSB_GEO_DIR="{HERE.parent / "geo/rules"}"',
-            HERE/"config.c",HERE.parent/"config.c",
+            "-include", HERE/"mock_entry.h", HERE/"config.c",HERE.parent/"config.c",
             "-o",cli,*shlex.split(flags), "-lssl", "-lcrypto"], check=True)
 
     def request(req="get", expected=True, notify=0):
@@ -34,7 +34,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert obj["ok"] is expected and int(event)==notify, (data,output,event)
         return obj
 
-    assert request()["enabled"] is False
+    def dns_mode():
+        return int(sp.check_output([cli,"dns_mode"]))
+    assert request()["enabled"] is False and dns_mode()==0
     request({"action":"start"},False)
     base = dict(server="proxy.example.org",server_port=443)
     password = 'private-secret-123'
@@ -63,16 +65,31 @@ with tempfile.TemporaryDirectory() as tmp:
         sp.run([cli,"render"],check=True)
         config = json.loads(runtime.read_bytes())
         sp.run([EXE,"check","-c",runtime],check=True)
-        assert [x["type"] for x in config["inbounds"]] == [
+        clients = [x for x in config["inbounds"] if x["type"] != "direct"]
+        assert [x["type"] for x in clients] == [
             typ for typ,bit in (("mixed",1),("tproxy",2)) if bit&bits]
-        assert all(x["bind_interface"]=="br0" for x in config["inbounds"])
-        assert config["dns"]["servers"] == [dict(type="udp",tag="adguard",server="127.0.0.1",server_port=53)]
+        assert all(x["bind_interface"]=="br0" for x in clients)
+        tunnels = [x for x in config["inbounds"] if x["type"] == "direct"]
+        assert len(tunnels) == 3
+        for i, host in enumerate(["dns.cloudflare.com", "dns.google", "doh.opendns.com"]):
+            assert tunnels[i] == dict(type="direct", tag=f"doh-{i}", network="tcp",
+                                      listen="127.0.0.1", listen_port=17891+i, bind_interface="lo",
+                                      override_address=host, override_port=443)
+        entry = {node["server"]: ["192.0.2.1"]}
+        assert json.loads(profile.read_bytes())["entry"] == entry
+        assert config["dns"]["servers"] == [
+            dict(type="udp",tag="adguard",server="127.0.0.1",server_port=53),
+            dict(type="hosts", tag="entry", predefined=entry)]
+        assert config["dns"]["final"] == "adguard"
+        assert config["outbounds"][0]["domain_resolver"] == "entry"
         assert config["route"]["default_domain_resolver"]=="adguard"
-        assert config["route"]["rules"][0]==dict(port=[53,853],action="reject")
+        assert config["route"]["rules"][0] == dict(inbound=[x["tag"] for x in tunnels],
+                                                   action="route", outbound="proxy")
+        assert config["route"]["rules"][1]==dict(port=[53,853],action="reject")
         for f in (profile,runtime):
             assert stat.S_IMODE(f.stat().st_mode)==0o600
             assert stat.S_IMODE(f.parent.stat().st_mode)==0o700
-    print("PASS mixed / transparent / both, private profiles, br0 and AGH")
+    print("PASS mixed / transparent / both, private profiles, br0, AGH and three loopback-only DoH tunnels")
 
     assert not request()["failed"]
     (runtime.parent/"failed").touch()
@@ -83,16 +100,45 @@ with tempfile.TemporaryDirectory() as tmp:
     request(dict(req,outbound=masked),notify=1)
     assert json.loads(profile.read_bytes())["nodes"][0]["outbound"]["password"]==password
     saved = profile.read_bytes()
+    # A corrupt snapshot must not route a boot-time or watchdog lookup
+    # through the very DoH tunnel whose endpoint it would have to resolve.
+    for invalid in ([], ["0.0.0.0"], ["::"], ["proxy.example.org"], ["192.0.2.1"]*17):
+        profile.write_text(json.dumps(dict(json.loads(saved), entry={node["server"]: invalid})))
+        assert sp.run([cli,"render"]).returncode
+    profile.write_bytes(saved)
+    assert dns_mode()==1
+    profile.unlink()
+    assert dns_mode()==-1 and request()["enabled"]
+    profile.write_bytes(saved)
+    profile.chmod(0o600)
+    assert dns_mode()==1
+    for port in (53,853):
+        request(dict(req, outbound=dict(node,server_port=port)),False)
+        request(dict(req, relay=dict(node,server="192.0.2.18",server_port=port)),False)
+    for version in ("4","4a"):
+        request(dict(req,outbound=dict(node,version=version)),False)
+        request(dict(req,relay=dict(node,server="192.0.2.18",version=version)),False)
+        incompatible=json.loads(saved)
+        incompatible["nodes"][0]["outbound"]["version"]=version
+        profile.write_text(json.dumps(incompatible))
+        assert dns_mode()==1 and sp.run([cli,"render"]).returncode
+        profile.write_bytes(saved)
+    print("PASS SOCKS4 local-lookup exit and relay rejected, including existing active profile")
+    for ip in ("127.0.0.1", "::ffff:127.0.0.1"):
+        for port in (17891, 17892, 17893):
+            request(dict(req, outbound=dict(node, server=ip, server_port=port)), False)
     for bad in [dict(masked,server="elsewhere.example.org"), dict(masked,username="other"),
                 dict(masked,server_port=1080),dict(masked,type="http"),
                 dict(node,server="bad\nname"),dict(node,server_port=-1),
                 dict(node,type="direct"),dict(node,tls={"enabled":True,"insecure":True}),
                 dict(node,detour="direct"),dict(node,domain_resolver="external"),
+                dict(node,server="unresolvable.test"),
                 dict(node,bind_interface="wan"),dict(node,version="bad"),
                 dict(node,password="abc\u0000def"),dict(node,server_port=True)]:
         request(dict(req,outbound=bad),False)
     for bad in [dict(req,port=port) for port in (53,8080,8443,17890,17300,65536)] + [
                 dict(req,mode="invalid"),dict(req,route={}),dict(req,dns={}),
+                dict(req,entry={"proxy.example.org":["192.0.2.2"]}),
                 dict(req,enabled="false"),dict(req,action="exec"),"{}trash", " "*12289]:
         request(bad,False)
     assert profile.read_bytes()==saved
@@ -133,8 +179,10 @@ with tempfile.TemporaryDirectory() as tmp:
     sp.run([cli,"render"],check=True)
     current = json.loads(runtime.read_bytes())
     exit_node, via = current["outbounds"]
-    assert exit_node == dict(node,tag="proxy",detour="relay",domain_resolver="adguard")
-    assert via == dict(relay,tag="relay")
+    assert exit_node == dict(node,tag="proxy",detour="relay",domain_resolver="entry")
+    assert via == dict(relay,tag="relay",domain_resolver="entry")
+    assert current["dns"]["servers"][1]["predefined"] == {
+        node["server"]: ["192.0.2.1"], relay["server"]: ["192.0.2.2"]}
     assert current["route"]["final"] == "proxy"
     assert current["dns"]["final"] == "adguard"
     again = dict(chain,outbound=reply["outbound"],relay=reply["relay"])
@@ -151,7 +199,7 @@ with tempfile.TemporaryDirectory() as tmp:
     request(dict(req,outbound=masked),notify=1)
     sp.run([cli,"render"],check=True)
     assert "relay" not in request()
-    assert json.loads(runtime.read_bytes())["outbounds"] == [dict(node,tag="proxy")]
+    assert json.loads(runtime.read_bytes())["outbounds"] == [dict(node,tag="proxy",domain_resolver="entry")]
     share("relay",False)
     print("PASS isolated node export, seven relay and exit protocols, masked reuse, route guards and relay removal")
 
@@ -166,8 +214,20 @@ with tempfile.TemporaryDirectory() as tmp:
     assert old["routing"] == dict(enabled=False, fallback=-1, rules=[])
     assert old["nodes"][0]["relay"]["password"] == "********"
     assert profile.read_bytes() == original and len(set(old["regions"])) == 250
+    # An enabled R8 or legacy domain profile without a saved entry must
+    # fail closed at boot. An explicit stop and start acquires the addresses.
+    assert sp.run([cli,"render"]).returncode and profile.read_bytes() == original
+    request({"action":"stop"},notify=-1)
+    request({"action":"start"},notify=1)
+    sp.run([cli,"render"],check=True)
+    assert set(json.loads(profile.read_bytes())["entry"]) == {node["server"],relay["server"]}
+    # Numeric peers can render immediately, even in a pre-upgrade profile.
+    legacy.update(outbound=dict(node, server="192.0.2.1"), relay=dict(relay, server="192.0.2.2"))
+    profile.write_text(json.dumps(legacy))
     sp.run([cli,"render"],check=True)
     before = runtime.read_bytes()
+    assert all("domain_resolver" not in ob for ob in json.loads(before)["outbounds"])
+    print("PASS legacy hostname fail-closed, stop/start migration and numeric peer startup")
     standby = dict(req, id=0, revision=1, outbound=dict(node,server="other.test",password="second"))
     second = request(standby)["id"]
     assert second == 2 and request()["active"] == 1
@@ -206,7 +266,8 @@ with tempfile.TemporaryDirectory() as tmp:
     print("PASS local rule validation, proxy precedence, active and dormant references and monotonic IDs")
 
     full = json.loads(profile.read_bytes())
-    full.update(revision=32,nodes=[dict(id=i,outbound=dict(node,tag=f"node {i}"),relay=relay)
+    full.update(revision=32,entry={node["server"]:["192.0.2.1"],relay["server"]:["192.0.2.2"]},
+                nodes=[dict(id=i,outbound=dict(node,tag=f"node {i}"),relay=relay)
                                    for i in range(1,33)])
     profile.write_text(json.dumps(full))
     assert len(request()["nodes"]) == 32
@@ -217,7 +278,12 @@ with tempfile.TemporaryDirectory() as tmp:
     full = json.loads(runtime.read_bytes())
     assert len(full["outbounds"]) == 65 and len(full["route"]["rule_set"]) == 64
     profile.write_text('{"nodes":[]}')
-    assert request()["unreadable"]
+    assert request()["unreadable"] and dns_mode()==-1
     request(req,False)
+    request({"action":"stop"},notify=-1)
+    assert dns_mode()==0 and not request()["enabled"]
+    (runtime.parent/"dns-stopped").unlink()
+    assert dns_mode()==-1
+    print("PASS first-hop DNS ports, lost profile, damaged profile explicit stop and reboot guard")
     assert profile.read_text() == '{"nodes":[]}'
     print("PASS 32 relay pairs, 64 rules and protection against overwriting an unreadable profile")

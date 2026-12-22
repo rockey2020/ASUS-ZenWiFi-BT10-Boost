@@ -58,7 +58,8 @@ def test(browser, root):
     sp.run(["cc", "-std=gnu99", f'-DSB_ROOT="{root}"', f'-DSB_BINARY="{EXE}"',
             f'-DSB_GEO_DIR="{HERE.parent / "geo/rules"}"',
             f'-DSB_FEEDS_DIR="{HERE.parent / "feeds"}"',
-            HERE / "config.c", HERE.parent / "config.c", "-o", cli, *json_flags(root), "-lssl", "-lcrypto"], check=True)
+            "-include", HERE / "mock_entry.h", HERE / "config.c", HERE.parent / "config.c",
+            "-o", cli, *json_flags(root), "-lssl", "-lcrypto"], check=True)
     profile = root / "jffs/bt10-singbox/profile.json"
 
     def stored_node(node_id=None):

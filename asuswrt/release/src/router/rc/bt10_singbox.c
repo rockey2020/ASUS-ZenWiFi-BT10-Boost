@@ -392,10 +392,19 @@ static int sb_ready(const struct sb_instance *s)
 	if (!sb_process(s->pid, SB_CONFIG) || ((s->mode & SB_MIXED) &&
 	    !sb_socket(s->pid, "/proc/net/tcp", addr, s->port, 10)))
 		return 0;
+	for (int i=0; i<SB_DOH_COUNT; ++i)
+		if (!sb_socket(s->pid,"/proc/net/tcp","0100007F",SB_DOH_PORT+i,10))
+			return 0;
 	if (!(s->mode & SB_TRANSPARENT))
 		return 1;
 	return sb_socket(s->pid, "/proc/net/tcp6", any6, SB_TRANSPARENT_PORT, 10) &&
 	       sb_socket(s->pid, "/proc/net/udp6", any6, SB_TRANSPARENT_PORT, 7);
+}
+
+int bt10_singbox_dns_ready(void)
+{
+	struct sb_instance s;
+	return sb_read(&s) && sb_ready(&s);
 }
 
 static void sb_terminate(pid_t pid, const char *config)
@@ -447,8 +456,9 @@ void start_bt10_singbox(void)
 		sb_stop();
 		goto done;
 	}
-	if (sb_read(&old) && sb_same(&old, &s) && sb_process(old.pid, SB_CONFIG) && !f_exists(SB_RETRY))
+	if (sb_read(&old) && sb_same(&old, &s) && sb_ready(&old) && !f_exists(SB_RETRY))
 		goto done;
+	stop_bt10_adguard();
 	sb_stop();
 	if (!inet_ntop(AF_INET, &s.ip, ip, sizeof(ip)) || sb_render(ip) ||
 	    sb_apply(&s, 0, 0) || sb_apply(&s, 1, 0) || _eval(argv, NULL, 0, &s.pid))
@@ -474,6 +484,7 @@ error:
 	syslog(LOG_ERR, "BT10: sing-box start failed, proxy rules removed");
 done:
 	file_unlock(lock);
+	start_bt10_adguard();
 }
 
 void check_bt10_singbox(void)
@@ -491,7 +502,7 @@ void check_bt10_singbox(void)
 		if (running || f_exists(SB_FAILED))
 			notify_rc("stop_singbox");
 		retry_after = 0;
-	} else if (running && sb_same(&want, &live) && sb_process(live.pid, SB_CONFIG) && !f_exists(SB_RETRY)) {
+	} else if (running && sb_same(&want, &live) && sb_ready(&live) && !f_exists(SB_RETRY)) {
 		retry_after = 0;
 		if (want.geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want.feeds[0]!=0);
 		if ((live.mode & SB_TRANSPARENT) && now >= next_probe) {

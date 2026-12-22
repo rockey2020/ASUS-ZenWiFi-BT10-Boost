@@ -7,6 +7,9 @@
 #define SB_MIXED 1
 #define SB_TRANSPARENT 2
 #define SB_TRANSPARENT_PORT 17890
+#define SB_DOH_PORT 17891
+#define SB_DOH_COUNT 3
+#define SB_DOH_RESERVED(p) ((p) >= SB_DOH_PORT && (p) < SB_DOH_PORT + SB_DOH_COUNT)
 #define SB_REQUEST_MAX 12288
 #ifndef SB_ROOT
 #define SB_ROOT ""
@@ -41,6 +44,7 @@ int sb_process(pid_t pid, const char *config);
 int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version, char *feeds);
 void sb_geo_schedule(int feeds);
 int sb_render(const char *lan_ip);
+int sb_dns_mode(void);
 
 /* A NULL body is a read. Only a validated, persisted write requests an rc event.
  * Callers own the resulting JSON string and must free it. */

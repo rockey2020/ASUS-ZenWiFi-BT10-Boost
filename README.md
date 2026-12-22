@@ -30,11 +30,27 @@
 | 手动指定 DNS | 主网、访客网以及受管 VPN 入口的 TCP/UDP 53 查询转交本机。防火墙限制直接转发至外部 53 和 853 端口，阻断标准端口的 DoT/DoQ。普通 WAN 入口不能访问 DNS 服务。 |
 | 故障处理 | 服务退出或监听地址变化时，看门狗请求重启。服务不可用时解析中断，防火墙阻止普通程序直连外部 53 和 853 端口。DHCP 仍由 dnsmasq 负责。 |
 
-**双 WAN 回切**使用绑定候选接口的 IPv4 ICMP 探测。启用 Ping 时优先使用配置的探测目标，目标为空或只启用 DNS 检测时使用 `1.1.1.1`。这项检测只发送 ICMP，AdGuard Home 也独立使用该地址引导 DoH。探测期间用独立策略路由表 `10530`，共享 DNS 缓存命中不会触发回切。如果运营商或目标屏蔽 ICMP，自动回切可能推迟。可将 Ping 目标设为该线路能稳定访问的 IPv4 地址。
+**双 WAN 回切**使用绑定候选接口的 IPv4 ICMP 探测。启用 Ping 时优先使用配置的探测目标，目标为空或只启用 DNS 检测时使用 `1.1.1.1`。这项检测只发送 ICMP，代理客户端关闭时 AdGuard Home 也独立使用该地址引导 DoH。探测期间用独立策略路由表 `10530`，共享 DNS 缓存命中不会触发回切。如果运营商或目标屏蔽 ICMP，自动回切可能推迟。可将 Ping 目标设为该线路能稳定访问的 IPv4 地址。
+
+### sing-box 客户端与 DNS 联动
+
+| 客户端状态 | AdGuard Home 的上游路径 |
+| --- | --- |
+| 未启用或主动停用 | 恢复下表三家直连 DoH 和六个 Bootstrap 地址。仅启动回家服务端不改变上游。 |
+| 启用手动、透明或两种代理 | 所有送到本机 AdGuard Home 的查询先按原规则过滤。需要上游时走当前节点，有中转时先经过中转。即便网站流量设为直连或固定其他节点，DNS 仍走当前节点。 |
+| 节点、转发器或本机规则故障 | 需要上游的查询失败或超时，不自动改用直连。命中缓存或本地规则的请求可能仍有应答。客户端进程未就绪时暂停 AdGuard Home。 |
+
+**升级和首次启用。** 从旧版升级且节点或中转使用域名时，请先停用代理，等直连 DNS 恢复后再启用。首次建链前，路由器通过本机 AdGuard Home 获取节点和中转的 IP，此时采用原来的 DNS 路径。若刚从停用状态启用，这一步使用直连 DoH。要避免首次建链查询，请为两跳都填写 IP，并按节点要求保留 TLS 服务器名称和 WS Host。首跳不能用路由器管控的 53、853 端口。
+
+**防止循环。** 路由器将当前节点及中转地址保存在私有配置中，启动和故障恢复直接使用已保存地址。切换节点时通过原有 DNS 路径获取新地址。点“重启代理”可尝试刷新，解析失败时保留原有有效地址。若地址全部失效，改填可用 IP 或主动停用后重新启用。旧版已启用的域名节点缺少地址记录时会暂停解析，直到完成上面的迁移。
+
+**上游保护。** 代理模式使用带静态回环地址的 DoH Stamp，保留三家提供商的域名、证书校验和标准 HTTPS 端口。仅 AdGuard Home 专属组发往 `127.0.0.11–13:443` 的连接转至本机 `127.0.0.1:17891–17893`。sing-box 优先把它们送给当前出口，由远端连接 DoH 服务商。无需向公网发 Bootstrap 查询，也无需本机递归解析 DoH 域名。切换过程中 AdGuard Home 会重启，DNS 可能短暂停顿，华硕 DHCP 继续分配地址。
+
+**故障与范围。** 运行中配置丢失或损坏时暂停解析。此时主动停用可临时恢复直连，原文件保留，请在重启前检查 JFFS。此保护针对 AdGuard Home 的上游。客户端自带的 DoH、独立 VPN 或其他加密隧道可能绕过本机 DNS，普通网站连接仍按原有策略转发。
 
 ### AdGuard Home 默认配置
 
-[配置模板](asuswrt/release/src/router/adguardhome/AdGuardHome.yaml) 使用 DNS over HTTPS（DoH），关闭每客户端查询速率限制，启用 DNSSEC 请求。DNSSEC 验证依赖上游。没有配置明文后备解析器。Bootstrap DNS 使用普通 DNS 解析 DoH 服务器的主机名。
+[配置模板](asuswrt/release/src/router/adguardhome/AdGuardHome.yaml) 使用 DNS over HTTPS（DoH），关闭每客户端查询速率限制，启用 DNSSEC 请求。DNSSEC 验证依赖上游。没有配置明文后备解析器。仅在 sing-box 客户端停用时，Bootstrap DNS 使用普通 DNS 解析 DoH 服务器的主机名。
 
 | 提供商 | DoH 上游 | Bootstrap IPv4 | Bootstrap IPv6 |
 | --- | --- | --- | --- |
@@ -157,9 +173,9 @@
 | 同时启用 | 两种入口共用相同的节点列表和流量策略。手动连接到 LAN 地址的请求不会再次被透明规则接管。 |
 
 - 透明代理不接管路由器本身发起的连接、独立网桥的访客网络和 VLAN、组播、内网、DHCP、IPsec 的 UDP 500/4500、53 和 853 端口。同一主网桥内的 SSID 无法单独排除。使用节点时，其外层连接仍按路由器的出口策略转发。原厂 VPN 的按客户端分流不能保证继续作用于代理发出的连接。切换后应新建连接测试。固件在 WAN 或 QoS 重配后恢复代理规则，并在透明模式下每 30 秒检查策略路由和钩子。规则缺失至恢复之间，流量可能按原有路径直连。
-- 代理按需将节点域名和目标域名交给本机 AdGuard Home 解析，不开放第二个 DNS 端口。手动代理拒绝转发内网地址及 53、853 端口。直接用 IP 的请求没有可供过滤的域名，客户端自带 DoH 或加密隧道仍有可能绕过域名过滤。
+- 代理按需将目标域名交给本机 AdGuard Home 解析，建链地址使用上面说明的本机记录，不开放第二个 DNS 端口。手动代理拒绝转发内网地址及 53、853 端口。直接用 IP 的请求没有可供过滤的域名，客户端自带 DoH 或加密隧道仍有可能绕过域名过滤。
 - 配置保存在 `/jffs/bt10-singbox/profile.json`，运行配置位于 `/var/run/bt10-singbox/config.json`。目录权限为 0700，文件权限为 0600。密码和 UUID 在界面回读时隐藏，在路由器上以明文保存，备份时请妥善保管。更换服务器、账号、TLS 或传输参数后需重新输入凭据。
-- 若页面显示启动失败，请检查端口冲突、节点配置、JFFS 空间与系统日志。停用按钮可撤销代理规则，华硕 DHCP 和 AdGuard Home 无需随之重启。
+- 若页面显示启动失败，请检查端口冲突、节点配置、JFFS 空间与系统日志。停用按钮可撤销代理规则并恢复直连 DoH，华硕 DHCP 无需重启。
 
 ## 构建准备
 
@@ -188,7 +204,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R8 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留 R6、R7 或另一份 R8 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
+含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R9 时保留 39437 原厂固件余量约 7.75–9.81 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.70–3.88 MiB。保留 R1 或 R2 时预计短缺 11.99–14.05 MiB，保留 R3 或 R4 时预计短缺 15.50–17.68 MiB，保留 R5 时预计短缺 16.11–18.16 MiB，保留 R6、R7、R8 或另一份 R9 时预计短缺 16.23–18.41 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -201,13 +217,15 @@ testdir=$(mktemp -d)
 sh adguardhome/install.sh "$testdir/rootfs"
 export BT10_AGH_SHARE="$testdir/rootfs/usr/share/adguardhome"
 python3 adguardhome/tests/startup.py
+python3 adguardhome/tests/dns_switch.py
 python3 adguardhome/tests/dhcp/test.py
 python3 adguardhome/tests/vpn.py
 python3 adguardhome/tests/failback.py
 curl -fL https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/AdGuardHome_linux_amd64.tar.gz -o "$testdir/agh.tgz"
 echo "a0c599480f511178abec1fe1c05a7a7656a9772611618f1968243bd62ccabd2e  $testdir/agh.tgz" | sha256sum -c -
 tar -xzf "$testdir/agh.tgz" -C "$testdir"
-python3 adguardhome/tests/doh.py "$testdir/AdGuardHome/AdGuardHome"
+export ADGUARD_HOME="$testdir/AdGuardHome/AdGuardHome"
+python3 adguardhome/tests/doh.py "$ADGUARD_HOME"
 python3 adguardhome/tests/smoke.py "$testdir/AdGuardHome/AdGuardHome"
 python3 adguardhome/tests/network.py "$testdir/AdGuardHome/AdGuardHome"
 ```
@@ -234,6 +252,8 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 和 OpenSSL 开发包、openssl 命令、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。安装 Segno、zxing-cpp 和 Pillow 可运行二维码独立交叉验证。分享回连测试需要 zxing-cpp 和 Pillow，使用 Chromium 导出 PNG，从二维码独立重建客户端并在隔离网络连接服务端。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY 及策略路由。
 
 ```bash
+# ADGUARD_HOME 指向上面解压的主机版 AdGuard Home，联动测试需要 iptables-legacy-restore
+python3 adguardhome/tests/dns_proxy.py "$SING_BOX" "$ADGUARD_HOME"
 python3 singbox/tests/config.py "$SING_BOX"
 python3 singbox/tests/server.py "$SING_BOX"
 python3 singbox/tests/server_keys.py "$SING_BOX"

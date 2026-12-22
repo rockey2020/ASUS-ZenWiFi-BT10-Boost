@@ -78,6 +78,7 @@ static int apply(char **cmd) {
         # The ARM guest fixture runs the unmodified service GID and launcher.
         consts = re.sub(r"(BT10_AGH_GID )\d+", r"\g<1>0", consts)
     code += consts
+    code += (RC / "bt10_doh.h").read_text()
     code += service[service.index("#include <arpa"):service.index("static int current_listeners")]
     code += fw[fw.index("#ifdef BT10\n/* Install last with -I"):fw.index("#ifdef RTCONFIG_REDIRECT_DNAME\nvoid redirect_nat_setting(")]
     code += """

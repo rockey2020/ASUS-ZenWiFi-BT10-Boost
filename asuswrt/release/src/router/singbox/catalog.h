@@ -122,7 +122,7 @@ static int valid_catalog(Json *p)
 {
 	Json *nodes = get(p,"nodes");
 	int n = count(nodes), active = number(p,"active");
-	if (!fields(p,"enabled mode port nodes active revision generation routing") ||
+	if (!fields(p,"enabled mode port nodes active revision generation routing entry") ||
 	    !valid_service(p) || n<0 || n>SB_NODE_LIMIT ||
 	    !integer(get(p,"revision"),0,SB_MAX_ID) ||
 	    !integer(get(p,"generation"),0,SB_MAX_ID) ||

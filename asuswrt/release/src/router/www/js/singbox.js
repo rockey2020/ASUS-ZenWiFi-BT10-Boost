@@ -297,6 +297,9 @@
         }
         const messages = {
             "Invalid public certificate":"无法解析公开证书，请选择单个 PEM 证书。",
+            "Cannot bootstrap proxy endpoint":"无法通过本机 AdGuard 解析当前节点或中转地址，未更改原设置。请检查域名或填写可用的 IP。",
+            "First hop uses a reserved DNS port":"首跳不能使用路由器保留的 DNS 端口 53 或 853，请更换节点或中转端口。",
+            "Only SOCKS5 is supported":"SOCKS 节点和中转仅支持 SOCKS5，以免上游域名解析循环。",
             "Invalid server settings":"请检查名称、地址、端口、握手域名或 WebSocket 路径。",
             "Invalid server request":"服务端请求无效，请重新读取。",
             "Server limit reached":"最多可保存 8 个服务端。",
@@ -602,7 +605,10 @@
             showStatus(data);
             if (srvEpoch === serverEpoch && !serverBusy) showServers(data.servers);
             refresh(data);
-            if (data.error) notice(data.error, true);
+            if (data.unreadable) notice(data.enabled ?
+                "无法读取节点配置，DNS 已暂停。可点“停用代理”暂时恢复直连，请检查 JFFS。" :
+                "无法读取节点配置，已暂时恢复 DNS 直连。请在重启前检查 JFFS。", true);
+            else if (data.error) notice(data.error, true);
             else if (!el("retry").hidden) notice("");
         } catch (e) {
             if (id !== generation) return;
