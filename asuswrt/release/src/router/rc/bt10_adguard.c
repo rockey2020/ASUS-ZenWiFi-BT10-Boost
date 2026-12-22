@@ -1,0 +1,177 @@
+/* AdGuard Home on the BT10 gateway. PID 1 serializes service changes. */
+#include "rc.h"
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <sys/stat.h>
+#include <errno.h>
+
+#define SHARE "/usr/share/adguardhome"
+#define WORK  "/var/run/adguardhome"
+#define CONFIG WORK "/AdGuardHome.yaml"
+#define SEED WORK "/data/filters/1.txt"
+#define BINDINGS WORK "/listeners"
+
+/* IPTV may use a WAN bridge such as br101. Only accept active interfaces
+ * from the LAN and SDN configuration, including SDNs that share br0. */
+int bt10_dns_interfaces(char names[][IFNAMSIZ])
+{
+	MTLAN_T *net = (MTLAN_T *)INIT_MTLAN(sizeof(MTLAN_T));
+	size_t i, count = 0;
+	int j, n = 0;
+
+	if (net)
+		get_mtlan(net, &count);
+	for (i = 0; i <= count && i <= MTLAN_MAXINUM; ++i) {
+		const char *name = i ? net[i-1].nw_t.ifname : nvram_safe_get("lan_ifname");
+		if (i && !net[i-1].enable)
+			continue;
+		if ((strncmp(name, "br", 2) || !name[2] ||
+		     name[2 + strspn(name + 2, "0123456789")]) &&
+		    strcmp(name, "tun22") && strcmp(name, "tun23"))
+			continue;
+		if (strlen(name) >= IFNAMSIZ)
+			continue;
+		for (j = 0; j < n && strcmp(name, names[j]); ++j)
+			;
+		if (j == n)
+			strcpy(names[n++], name);
+	}
+	if (net)
+		FREE_MTLAN(net);
+	return n;
+}
+
+/* Bind the actual LAN/SDN addresses, never a wildcard or a WAN interface.
+ * Include the zone for link-local IPv6 addresses on different bridges. */
+static int listeners(char *out, size_t size)
+{
+	struct ifaddrs *list, *it;
+	char addr[INET6_ADDRSTRLEN];
+	size_t used;
+	char names[MTLAN_MAXINUM + 1][IFNAMSIZ];
+	int n, i, count = bt10_dns_interfaces(names);
+
+	if (getifaddrs(&list) < 0)
+		return -1;
+	strcpy(out, "[127.0.0.1");
+	used = strlen(out);
+	for (it = list; it; it = it->ifa_next) {
+		const char *name = it->ifa_name;
+		const char *zone = "";
+		struct sockaddr *sa = it->ifa_addr;
+		int loop = !strcmp(name, "lo");
+		if (!sa || !(it->ifa_flags & IFF_UP))
+			continue;
+		for (i = 0; i < count && strcmp(name, names[i]); ++i)
+			;
+		if (!loop && i == count)
+			continue;
+		if (sa->sa_family == AF_INET && !loop) {
+			struct in_addr *a = &((struct sockaddr_in *)sa)->sin_addr;
+			if (!a->s_addr || !inet_ntop(AF_INET, a, addr, sizeof(addr)))
+				continue;
+		} else if (sa->sa_family == AF_INET6) {
+			struct in6_addr *a = &((struct sockaddr_in6 *)sa)->sin6_addr;
+			if (IN6_IS_ADDR_UNSPECIFIED(a) || !inet_ntop(AF_INET6, a, addr, sizeof(addr)))
+				continue;
+			/* Skip tentative addresses while IPv6 duplicate detection runs.
+			 * One unusable address would prevent all of AGH from starting. */
+			int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+			if (fd < 0)
+				continue;
+			int ready = bind(fd, sa, sizeof(struct sockaddr_in6)) == 0;
+			close(fd);
+			if (!ready)
+				continue;
+			if (IN6_IS_ADDR_LINKLOCAL(a))
+				zone = name;
+		} else
+			continue;
+
+		n = snprintf(out + used, size - used, ", \"%s%s%s\"", addr, *zone ? "%" : "", zone);
+		if (n < 0 || (size_t)n + 2 > size - used) {
+			freeifaddrs(list);
+			return -1;
+		}
+		used += n;
+	}
+	freeifaddrs(list);
+	strcpy(out + used, "]");
+	return 0;
+}
+
+static int current_listeners(const char *hosts)
+{
+	char old[4096];
+	return f_read_string(BINDINGS, old, sizeof(old)) > 0 && !strcmp(old, hosts);
+}
+
+static int prepare_config(const char *hosts)
+{
+	const char key[] = "  bind_hosts: [127.0.0.1]";
+	char buf[4096], *pos;
+	struct stat st;
+	FILE *fp;
+	int len, ok;
+
+	if ((mkdir(WORK, 0700) && errno != EEXIST) || lstat(WORK, &st) ||
+	    !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077))
+		return -1;
+	if (!f_exists(SEED) && (eval("mkdir", "-p", WORK "/data/filters") ||
+	    eval("cp", SHARE "/1.txt", SEED ".new") || rename(SEED ".new", SEED)))
+		return -1;
+
+	len = f_read_string(SHARE "/AdGuardHome.yaml", buf, sizeof(buf));
+	if (len <= 0 || len >= (int)sizeof(buf) - 1 || !(pos = strstr(buf, key)))
+		return -1;
+	*pos = 0;
+	if (!(fp = fopen(CONFIG ".new", "w")))
+		return -1;
+	ok = fprintf(fp, "%s  bind_hosts: %s%s", buf, hosts, pos + strlen(key)) > 0;
+	if (fclose(fp) || !ok || chmod(CONFIG ".new", 0600))
+		return -1;
+	return 0;
+}
+
+void stop_bt10_adguard(void)
+{
+	unlink(BINDINGS);
+	if (pids("AdGuardHome"))
+		killall_tk("AdGuardHome");
+}
+
+void start_bt10_adguard(void)
+{
+	char *argv[] = { "/usr/sbin/AdGuardHome", "-c", CONFIG, "-w", WORK,
+	                 "--no-check-update", NULL };
+	char hosts[4096];
+	pid_t pid;
+
+	if (!bt10_adguard_enabled())
+		return;
+	if (listeners(hosts, sizeof(hosts)) < 0)
+		goto error;
+	if (pids("AdGuardHome") && current_listeners(hosts))
+		return;
+	if (prepare_config(hosts))
+		goto error;
+	stop_bt10_adguard();
+	if (rename(CONFIG ".new", CONFIG) ||
+	    f_write_string(BINDINGS, hosts, 0, 0600) < 0 ||
+	    _eval(argv, NULL, 0, &pid))
+		goto error;
+	return;
+error:
+	syslog(LOG_ERR, "AdGuard Home failed to start. DNS remains local.");
+}
+
+/* The watchdog also notices IPv6 prefix or guest network changes. */
+void check_bt10_adguard(void)
+{
+	char hosts[4096];
+
+	if (bt10_adguard_enabled() && !f_exists("/tmp/reboot") &&
+	    (!pids("AdGuardHome") ||
+	     (listeners(hosts, sizeof(hosts)) == 0 && !current_listeners(hosts))))
+		notify_rc("start_adguardhome");
+}

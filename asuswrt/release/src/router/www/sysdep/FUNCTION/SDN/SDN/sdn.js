@@ -243,7 +243,11 @@ const $gaming_profile_wallpaper = (() => {
 	});
 })();
 */
-const support_adguard_dns = (isSupport("adguard_dns") && (isSwMode("RT") || isSwMode("WISP"))) ? true : false;
+// SDN also runs from the setup wizard without state.js.
+const sdnAdGuardHome = is_QIS_flow
+	? decodeURIComponent(sdn_variable.productid) === "BT10" && isSwMode("RT")
+	: window.bt10AdGuardHome === true;
+const support_adguard_dns = !sdnAdGuardHome && (isSupport("adguard_dns") && (isSwMode("RT") || isSwMode("WISP"))) ? true : false;
 sdnRuleTable = [
 	"idx",
 	"sdn_name",
@@ -5299,7 +5303,8 @@ function show_popup_Wizard_Setting(_type){
 		let $dns_ping_cntr = $("<div>").attr({"data-container": "dns_ping"}).addClass("profile_setting_item dns_ping_container").appendTo($content_container);
 		$("<div>").attr({"data-container":"dns_ping_text"}).addClass("dns_ping_text_component").html(`<div class='text-loading' data-text='DNS PING...'>DNS PING...</div>`).appendTo($dns_ping_cntr);
 		let $dns_ping_list_cntr = $("<div>").attr({"data-container":"dns_ping_list"}).hide().appendTo($dns_ping_cntr);
-		$.getJSON("/ajax/DNS_List.json?v="+sdn_variable.extendno+"", function(local_data){
+		if(sdnAdGuardHome) $dns_ping_cntr.remove();
+		else $.getJSON("/ajax/DNS_List.json?v="+sdn_variable.extendno+"", function(local_data){
 			let dns_ping_list = "";
 			const dns_list_db = Object.keys(local_data).map(function(e){
 				return local_data[e];
@@ -7314,7 +7319,8 @@ function Get_Component_Full_Setting(view_mode){
 				"container_id":"container_dns",
 				"btn_text":"<#CTL_assign#>"
 			}
-			var $dns_obj = Get_Component_Pure_Text_And_Btn(dns_parm).appendTo($net_mode_container);
+			var $dns_obj = Get_Component_Pure_Text_And_Btn(dns_parm);
+			if(!sdnAdGuardHome) $dns_obj.appendTo($net_mode_container);
 			$dns_obj.find("#" + dns_parm.id + "").attr({"data-dns1":"", "data-dns2":""});
 			$dns_obj.find(".profile_btn_container").unbind("click").click(function(e){
 				e = e || event;
@@ -7413,12 +7419,14 @@ function Get_Component_Full_Setting(view_mode){
 				Get_Component_Input(ipv6_dhcp_start_parm).attr({"data-group":"wifi_settings", "ipv6-group":"true"}).appendTo($net_mode_container);
 				const ipv6_dhcp_end_parm = {"title":`<#LANHostConfig_MaxAddress_itemname#>`, "type":"text", "id":"ipv6_dhcp_end", "need_check":true, "maxlength":4};
 				Get_Component_Input(ipv6_dhcp_end_parm).attr({"data-group":"wifi_settings", "ipv6-group":"true"}).appendTo($net_mode_container);
-				const ipv6_dns1_parm = {"title":`<#ipv6_dns_serv#> 1`, "type":"text", "id":"ipv6_dns1", "maxlength":39};
-				Get_Component_Input(ipv6_dns1_parm).attr({"data-group":"wifi_settings", "ipv6-group":"true"}).appendTo($net_mode_container);
-				const ipv6_dns2_parm = {"title":`<#ipv6_dns_serv#> 2`, "type":"text", "id":"ipv6_dns2", "maxlength":39};
-				Get_Component_Input(ipv6_dns2_parm).attr({"data-group":"wifi_settings", "ipv6-group":"true"}).appendTo($net_mode_container);
-				const ipv6_dns3_parm = {"title":`<#ipv6_dns_serv#> 3`, "type":"text", "id":"ipv6_dns3", "maxlength":39};
-				Get_Component_Input(ipv6_dns3_parm).attr({"data-group":"wifi_settings", "ipv6-group":"true"}).appendTo($net_mode_container);
+				if(!sdnAdGuardHome){
+					const ipv6_dns1_parm = {"title":`<#ipv6_dns_serv#> 1`, "type":"text", "id":"ipv6_dns1", "maxlength":39};
+					Get_Component_Input(ipv6_dns1_parm).attr({"data-group":"wifi_settings", "ipv6-group":"true"}).appendTo($net_mode_container);
+					const ipv6_dns2_parm = {"title":`<#ipv6_dns_serv#> 2`, "type":"text", "id":"ipv6_dns2", "maxlength":39};
+					Get_Component_Input(ipv6_dns2_parm).attr({"data-group":"wifi_settings", "ipv6-group":"true"}).appendTo($net_mode_container);
+					const ipv6_dns3_parm = {"title":`<#ipv6_dns_serv#> 3`, "type":"text", "id":"ipv6_dns3", "maxlength":39};
+					Get_Component_Input(ipv6_dns3_parm).attr({"data-group":"wifi_settings", "ipv6-group":"true"}).appendTo($net_mode_container);
+				}
 			}
 		}
 
@@ -9476,10 +9484,12 @@ function set_apply_btn_status(_obj){
 								sdn_profile.subnet_rl.addr6 = sdn_profile.sdn_rl.idx;
 								sdn_profile.subnet_rl.dhcp6_start = $(_obj).find("#ipv6_dhcp_start").val();
 								sdn_profile.subnet_rl.dhcp6_end = $(_obj).find("#ipv6_dhcp_end").val();
-								const ipv6_dns1 = $(_obj).find("#ipv6_dns1").val();
-								const ipv6_dns2 = $(_obj).find("#ipv6_dns2").val();
-								const ipv6_dns3 = $(_obj).find("#ipv6_dns3").val();
-								sdn_profile.subnet_rl.dns6 = `${ipv6_dns1},${ipv6_dns2},${ipv6_dns3}`;
+								if(!sdnAdGuardHome){
+									const ipv6_dns1 = $(_obj).find("#ipv6_dns1").val();
+									const ipv6_dns2 = $(_obj).find("#ipv6_dns2").val();
+									const ipv6_dns3 = $(_obj).find("#ipv6_dns3").val();
+									sdn_profile.subnet_rl.dns6 = `${ipv6_dns1},${ipv6_dns2},${ipv6_dns3}`;
+								}
 							}
 						}
 					}
@@ -10618,6 +10628,7 @@ function Get_MessageBoard_template(){
 }
 var dns_list_data = [];
 function Get_DNS_List_DB(){
+	if(sdnAdGuardHome) return;
 	var dns_list = [];
 	$.getJSON("/ajax/DNS_List.json?v="+sdn_variable.extendno+"", function(local_data){
 		dns_list = Object.keys(local_data).map(function(e){
@@ -14110,6 +14121,9 @@ function show_manual_dhcp_container(_parmData, _callback){
 				})
 				.end().appendTo($container);
 
+			if(sdnAdGuardHome)
+				$container.find("#dhcpres_dns").prop("disabled", true).closest(".profile_setting_item").hide();
+
 			const dhcpres_hostname_parm = {"title":`<#LANHostConfig_x_DDNSHostNames_itemname#> (<#feedback_optional#>)`, "type":"text", "id":"dhcpres_hostname", "maxlength":32};
 			Get_Component_Input(dhcpres_hostname_parm)
 				.find("#" + dhcpres_hostname_parm.id + "")
@@ -14253,7 +14267,7 @@ function show_manual_dhcp_container(_parmData, _callback){
 				const $dhcpres_dns = $(_obj).find("#dhcpres_dns");
 				$dhcpres_dns.val($dhcpres_dns.val().replace(/\s+/g, ''));//remove space
 				const dhcpres_dns = $dhcpres_dns.val();
-				if(dhcpres_dns != ""){
+				if(!sdnAdGuardHome && dhcpres_dns != ""){
 					let isValid_dhcpres_dns = valid_is_IP_format(dhcpres_dns, "IPv4");
 					if(isValid_dhcpres_dns.isError){
 						$dhcpres_dns.show_validate_hint(isValid_dhcpres_dns.errReason);

@@ -424,14 +424,16 @@ apply.pppoe = function(){
 	}
 };
 
+// The setup wizard can switch operation modes before the page is submitted.
+function useBt10AdGuardHome(){
+	return systemVariable.productid === "BT10" && isSwMode("RT");
+}
+
 apply.static = function(){
 	if(qisPostData.hasOwnProperty("wan_ipaddr_x")){
-		if(hasBlank([
-			$("#static_ipaddr"), 
-			$("#static_subnet"), 
-			$("#static_gateway"),
-			$("#static_dns1")
-		])) return false;
+		var required = [$("#static_ipaddr"), $("#static_subnet"), $("#static_gateway")];
+		if(!useBt10AdGuardHome()) required.push($("#static_dns1"));
+		if(hasBlank(required)) return false;
 
 		if($("#static_ipaddr").val() == $("#static_gateway").val()){
 			$("#static_ipaddr").showTextHint("<#IPConnection_warning_WANIPEQUALGatewayIP#>");
@@ -588,12 +590,9 @@ apply.dslite = function(){
 
 apply.iptv = function(){
 	if(qisPostData.switch_wantag == "movistar"){
-		if(hasBlank([
-			$("#iptv_ipaddr"), 
-			$("#iptv_netmask"), 
-			$("#iptv_gateway"),
-			$("#iptv_dns1")
-		])) return false;
+		var required = [$("#iptv_ipaddr"), $("#iptv_netmask"), $("#iptv_gateway")];
+		if(!useBt10AdGuardHome()) required.push($("#iptv_dns1"));
+		if(hasBlank(required)) return false;
 
 		qisPostData.wan10_ipaddr_x = $("#iptv_ipaddr").val();
 		qisPostData.wan10_netmask_x = $("#iptv_netmask").val();
@@ -3551,7 +3550,8 @@ goTo.Static = function(){
 		.val(staticInfo.wan_gateway_x.replace("0.0.0.0", ""))
 		.keyup(function(e){
 			if(e.keyCode == 13){
-				$("#static_dns1").focus();
+				if(useBt10AdGuardHome()) apply.static();
+				else $("#static_dns1").focus();
 			}
 		});
 
@@ -3745,7 +3745,8 @@ goTo.vpnStatic = function(){
 		.val(staticInfo.wan_gateway_x.replace("0.0.0.0", ""))
 		.keyup(function(e){
 			if(e.keyCode == 13){
-				$("#static_dns1").focus();
+				if(useBt10AdGuardHome()) apply.static();
+				else $("#static_dns1").focus();
 			}
 		});
 
@@ -5413,6 +5414,12 @@ goTo.TMToS = function(){
 };
 
 goTo.loadPage = function(page, _reverse, _transition){
+	if(systemVariable.productid === "BT10" && (page === "static_setting" || page === "iptv_setting")){
+		var managed = useBt10AdGuardHome();
+		var dns = $("#static_dns1, #static_dns2, #iptv_dns1, #iptv_dns2");
+		dns.prop("disabled", managed).closest(".inputContainer").parent().toggle(!managed);
+		if(managed) dns.val("");
+	}
 	window.scrollTo({top: 0});
 
 	var last_page = systemVariable.historyPage.slice(-1)[0];

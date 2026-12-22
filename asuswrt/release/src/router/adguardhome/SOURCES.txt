@@ -1,0 +1,16 @@
+AdGuard Home v1.0.3 for Linux ARMv7, released 2026-12-21
+https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/AdGuardHome_linux_armv7.tar.gz
+https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/checksums.txt
+https://github.com/AdguardTeam/AdGuardHome/tree/v1.0.3
+Corresponding source archive included in this repository as AdGuardHome-1.0.3.tar.gz
+https://codeload.github.com/AdguardTeam/AdGuardHome/tar.gz/refs/tags/v1.0.3
+GPLv3, see licenses/AdGuardHome.txt
+
+AdGuard DNS filter 1.0.90.88, published 2026-12-22
+https://github.com/AdguardTeam/AdguardSDNSFilter
+https://raw.githubusercontent.com/AdguardTeam/HostlistsRegistry/e8bd8a50a9d6ec64188454acc1c615e9d5cfcae5/assets/filter_1.txt
+GPLv3, see licenses/AdGuardSDNSFilter.txt and licenses/HostlistsRegistry.txt
+
+Both the release archive and DNS filter are unmodified. SHA256SUMS records
+their build-time hashes. At runtime, AdGuard Home checks for filter updates
+every 24 hours using the URL in AdGuardHome.yaml.

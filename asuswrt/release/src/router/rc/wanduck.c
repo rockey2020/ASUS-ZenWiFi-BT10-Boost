@@ -455,7 +455,7 @@ static void safe_leave(int signo){
 
 	FD_ZERO(&allset);
 	close(http_sock);
-	close(dns_sock);
+	if (dns_sock >= 0) close(dns_sock);
 
 	for(i = 0; i < MAX_USER && client[i].sfd < maxfd; ++i){
 		if(client[i].sfd != -1){
@@ -2538,6 +2538,11 @@ int build_socket(char *http_port, char *dns_port, int *hd, int *dd){
 		return -1;
 	}
 
+	if (bt10_adguard_enabled()) {
+		*dd = -1;
+		return 0;
+	}
+
 	if((*dd = passivesock(dns_port, IPPROTO_UDP, 10)) < 0){
 		_dprintf("Fail to socket for DNS port: %s.\n", dns_port);
 		return -1;
@@ -3492,7 +3497,7 @@ int wanduck_main(int argc, char *argv[]){
 		_dprintf("\n*** Fail to build socket! ***\n");
 		exit(0);
 	}
-	if(fcntl(dns_sock, F_SETFL, fcntl(dns_sock, F_GETFL, 0) | O_NONBLOCK) < 0){
+	if(dns_sock >= 0 && fcntl(dns_sock, F_SETFL, fcntl(dns_sock, F_GETFL, 0) | O_NONBLOCK) < 0){
 		_dprintf("wanduck set dnssock [%d] nonblock fail !\n", dns_sock);
 		exit(0);
 	}
@@ -3509,7 +3514,7 @@ int wanduck_main(int argc, char *argv[]){
 
 	FD_ZERO(&allset);
 	FD_SET(http_sock, &allset);
-	FD_SET(dns_sock, &allset);
+	if (dns_sock >= 0) FD_SET(dns_sock, &allset);
 
 	for(fd_i = 0; fd_i < MAX_USER; ++fd_i){
 		client[fd_i].sfd = -1;
@@ -5239,7 +5244,7 @@ WANDUCK_SELECT:
 			continue;
 
 
-		if(FD_ISSET(dns_sock, &rset)){
+		if(dns_sock >= 0 && FD_ISSET(dns_sock, &rset)){
 			run_dns_serv(dns_sock);
 			if(--nready <= 0)
 				continue;

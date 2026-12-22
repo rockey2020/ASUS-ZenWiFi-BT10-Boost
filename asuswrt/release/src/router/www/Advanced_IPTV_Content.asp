@@ -174,6 +174,10 @@ function get_vlan_portlist(){
 }
 
 function initial(){
+	if(bt10AdGuardHome){
+		$("#DNSsetting").hide();
+		$("input[name^=wan10_dns], input[name^=wan11_dns]").prop("disabled", true);
+	}
 	show_menu();
 	if(!dsl_support) {
 		get_cloud_profiles();
@@ -1141,13 +1145,13 @@ function save_connection_settings(){
 		}
 	}
 
-	if(document.form.wan_dnsenable_x_now.value == "0" && document.form.wan_proto_now.value != "dhcp" && document.form.wan_dns1_x_now.value == "" && document.form.wan_dns2_x_now.value == ""){
+	if(!bt10AdGuardHome && document.form.wan_dnsenable_x_now.value == "0" && document.form.wan_proto_now.value != "dhcp" && document.form.wan_dns1_x_now.value == "" && document.form.wan_dns2_x_now.value == ""){
 		document.form.wan_dns1_x_now.focus();
 		alert("<#IPConnection_x_DNSServer_blank#>");
 		return false;
 	}
 	
-	if(!document.form.wan_dnsenable_x_now.value == "1"){
+	if(!bt10AdGuardHome && !document.form.wan_dnsenable_x_now.value == "1"){
 		if(!valid_IP(document.form.wan_dns1_x_now, "DNS")) return false;  //DNS1
 		if(!valid_IP(document.form.wan_dns2_x_now, "DNS")) return false;  //DNS2
 	}

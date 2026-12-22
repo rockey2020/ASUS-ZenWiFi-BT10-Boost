@@ -25728,6 +25728,15 @@ def_boot_reinit:
 	update_rf_para();
 #endif
 
+#ifdef BT10
+	/* Decide after restoring NVRAM. WAN/VPN renewals cannot change this file. */
+	if (bt10_adguard_enabled()) {
+		unlink("/etc/resolv.conf");
+		if (symlink("/usr/share/adguardhome/resolv.conf", "/etc/resolv.conf"))
+			syslog(LOG_ERR, "BT10: failed to select local resolver");
+	}
+#endif
+
 	/* set hostname after nvram init */
 	set_hostname();
 

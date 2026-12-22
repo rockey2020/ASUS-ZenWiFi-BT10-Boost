@@ -1566,6 +1566,7 @@ void start_dnsmasq(void)
 	char *lan_ifname, *lan_ipaddr;
 	char *value, *value2;
 	int /*i,*/ have_dhcp = 0;
+	const int adguard = bt10_adguard_enabled();
 #ifdef RTCONFIG_IPSEC
 	int unit;
 	char tmpStr[20];
@@ -1634,6 +1635,12 @@ void start_dnsmasq(void)
 
 	write_etc_hosts();
 
+#ifdef BT10
+	if (adguard)
+		start_bt10_adguard();
+	else
+		stop_bt10_adguard();
+#endif
 #ifdef RTCONFIG_REDIRECT_DNAME
 	if (nvram_invmatch("redirect_dname", "0") && access_point_mode()) {
 #ifdef RTCONFIG_DHCP_OVERRIDE
@@ -1765,36 +1772,40 @@ void start_dnsmasq(void)
 		fprintf(fp, "interface-name=norton.local,%s\n", lan_ifname);
 #endif /* __CONFIG_NORTON__ */
 
-	fprintf(fp, is_routing_enabled() ?
-		"no-resolv\n" :			// no resolv, use only additional list
-		"resolv-file=%s\n", dmresolv);	// the real stuff is here
-	fprintf(fp, "servers-file=%s\n"		// additional servers list
-		    "no-poll\n"			// don't poll resolv file
-		    "no-negcache\n"		// don't cace nxdomain
-		    "cache-size=%u\n"		// dns cache size
-		    "min-port=%u\n",		// min port used for random src port
-		dmservers, 1500, nvram_get_int("dns_minport") ? : 4096);
+	/* Disable only DNS. Keep the ASUS DHCP, RA and lease handlers. */
+	if (adguard)
+		fprintf(fp, "port=0\n");
+	else {
+		fprintf(fp, is_routing_enabled() ?
+			"no-resolv\n" :			// no resolv, use only additional list
+			"resolv-file=%s\n", dmresolv);	// the real stuff is here
+		fprintf(fp, "servers-file=%s\n"		// additional servers list
+			    "no-poll\n"			// don't poll resolv file
+			    "no-negcache\n"		// don't cace nxdomain
+			    "cache-size=%u\n"		// dns cache size
+			    "min-port=%u\n",		// min port used for random src port
+			dmservers, 1500, nvram_get_int("dns_minport") ? : 4096);
 
-	fprintf(fp, "addn-hosts=/etc/hosts\n");
+		fprintf(fp, "addn-hosts=/etc/hosts\n");
 
-	/* limit number of outstanding requests */
-	{
-		int max_queries = nvram_get_int("max_dns_queries");
-//#if defined(RTCONFIG_SOC_IPQ8064)
-		if (max_queries == 0)
-			max_queries = 1500;
-//#endif
-		if (max_queries)
-			fprintf(fp, "dns-forward-max=%d\n", max(150, min(max_queries, 10000)));
+		/* limit number of outstanding requests */
+		{
+			int max_queries = nvram_get_int("max_dns_queries");
+			if (max_queries == 0)
+				max_queries = 1500;
+			if (max_queries)
+				fprintf(fp, "dns-forward-max=%d\n", max(150, min(max_queries, 10000)));
+		}
 	}
 
 	/* lan domain */
 	value = nvram_conf_safe_get("lan_domain");
 	if (*value) {
-		fprintf(fp, "domain=%s\n"
-			    "expand-hosts\n", value);	// expand hostnames in hosts file
+		fprintf(fp, "domain=%s\n", value);
+		if (!adguard)
+			fprintf(fp, "expand-hosts\n");
 	}
-	if (nvram_get_int("dns_fwd_local") != 1) {
+	if (!adguard && nvram_get_int("dns_fwd_local") != 1) {
 		fprintf(fp, "bogus-priv\n"			// don't forward private reverse lookups upstream
 		            "domain-needed\n");			// don't forward plain name queries upstream
 		if (*value)
@@ -1914,15 +1925,19 @@ void start_dnsmasq(void)
 		fprintf(fp, "dhcp-option=lan,3,%s\n", value);
 
 		/* DNS server and additional router address */
-		value = nvram_conf_safe_get("dhcp_dns1_x");
-		value2 = nvram_conf_safe_get("dhcp_dns2_x");
-		if ((*value && inet_addr(value)) || (*value2 && inet_addr(value2)))
-			fprintf(fp, "dhcp-option=lan,6%s%s%s%s%s\n",
-				(*value && inet_addr(value) ? "," : ""),
-				(*value && inet_addr(value) ? value : ""),
-				(*value2 && inet_addr(value2) ? "," : ""),
-				(*value2 && inet_addr(value2) ? value2 : ""),
-				(nvram_match("dhcpd_dns_router","1") ? ",0.0.0.0" : ""));
+		if (adguard)
+			fprintf(fp, "dhcp-option=lan,6,%s\n", lan_ipaddr);
+		else {
+			value = nvram_conf_safe_get("dhcp_dns1_x");
+			value2 = nvram_conf_safe_get("dhcp_dns2_x");
+			if ((*value && inet_addr(value)) || (*value2 && inet_addr(value2)))
+				fprintf(fp, "dhcp-option=lan,6%s%s%s%s%s\n",
+					(*value && inet_addr(value) ? "," : ""),
+					(*value && inet_addr(value) ? value : ""),
+					(*value2 && inet_addr(value2) ? "," : ""),
+					(*value2 && inet_addr(value2) ? value2 : ""),
+					(nvram_match("dhcpd_dns_router","1") ? ",0.0.0.0" : ""));
+		}
 
 		/* LAN Domain */
 		value = nvram_conf_safe_get("lan_domain");
@@ -2080,7 +2095,7 @@ void start_dnsmasq(void)
 #endif
 
 #ifdef RTCONFIG_YANDEXDNS
-		if (nvram_get_int("yadns_enable_x")) {
+		if (!adguard && nvram_get_int("yadns_enable_x")) {
 			unsigned char ea[ETHER_ADDR_LEN];
 			char *name, *mac, *mode, *enable, *server[2];
 			char *nv, *nvp, *b;
@@ -2118,13 +2133,13 @@ void start_dnsmasq(void)
 #endif /* RTCONFIG_YANDEXDNS */
 
 #ifdef RTCONFIG_DNSFILTER
-		if (nvram_get_int("dnsfilter_enable_x"))
+		if (!adguard && nvram_get_int("dnsfilter_enable_x"))
 			dnsfilter_setup_dnsmasq(fp);
 #endif
 
 		/* DNS server */
-		value = nvram_conf_safe_get("ipv6_dns1_x");
-		value2 = nvram_conf_safe_get("ipv6_dns2_x");
+		value = adguard ? "" : nvram_conf_safe_get("ipv6_dns1_x");
+		value2 = adguard ? "" : nvram_conf_safe_get("ipv6_dns2_x");
 		const char *p = NULL, *p2 = NULL;
 		if ((*value && *(p = ipv6_address(value))) || (*value2 && *(p2 = ipv6_address(value2)))) {
 #if defined(RTCONFIG_IPV6) && (defined(RTAX82_XD6) || defined(RTAX82_XD6S) || defined(XD6_V2) || defined(ET12))
@@ -2164,7 +2179,8 @@ void start_dnsmasq(void)
 		if (nvram_get_int("switch_stb_x") > 6 &&
 			nvram_match("switch_wantag", "movistar")) {
 			fprintf(fp, "dhcp-vendorclass=ial,IAL\n");
-			fprintf(fp, "dhcp-option=ial,6,172.26.23.3\n");
+			if (!adguard)
+				fprintf(fp, "dhcp-option=ial,6,172.26.23.3\n");
 			fprintf(fp, "dhcp-option=ial,240,:::::239.0.2.10:22222:v6.0:239.0.2.30:22222\n");
 		}
 #endif
@@ -2172,7 +2188,8 @@ void start_dnsmasq(void)
 		fprintf(fp, "no-dhcp-interface=%s\n", lan_ifname);
 
 #ifdef RTCONFIG_FINDASUS
-	fprintf(fp, "address=/findasus.local/%s\n", lan_ipaddr);
+	if (!adguard)
+		fprintf(fp, "address=/findasus.local/%s\n", lan_ipaddr);
 #endif
 #ifdef RTCONFIG_OPENVPN
 	write_ovpn_dnsmasq_config(fp);
@@ -2213,11 +2230,11 @@ void start_dnsmasq(void)
 
 #ifdef RTCONFIG_DNSSEC
 #ifdef RTCONFIG_DNSPRIVACY
-	if (nvram_get_int("dnspriv_enable") && nvram_get_int("dnssec_enable") == 2) {
+	if (!adguard && nvram_get_int("dnspriv_enable") && nvram_get_int("dnssec_enable") == 2) {
 		fprintf(fp, "proxy-dnssec\n");
 	} else
 #endif
-	if (nvram_get_int("dnssec_enable")) {
+	if (!adguard && nvram_get_int("dnssec_enable")) {
 		fprintf(fp, "trust-anchor=.,20326,8,2,E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n"
 		            "trust-anchor=.,38696,8,2,683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16\n"
 		            "dnssec\n");
@@ -2230,11 +2247,11 @@ void start_dnsmasq(void)
 			fprintf(fp, "dnssec-check-unsigned=no\n");
 	}
 #endif
-	if (nvram_match("dns_norebind", "1"))
+	if (!adguard && nvram_match("dns_norebind", "1"))
 		fprintf(fp, "stop-dns-rebind\n");
 
 	/* Instruct clients like Firefox to not auto-enable DoH */
-	n = nvram_get_int("dns_priv_override");
+	n = adguard ? -1 : nvram_get_int("dns_priv_override");
 	if ((n == 1) ||
 	    (n == 0 && (
 #ifdef RTCONFIG_DNSPRIVACY
@@ -2257,28 +2274,31 @@ void start_dnsmasq(void)
 	fprintf(fp, "script-arp\n");
 #endif
 #if defined(RTCONFIG_DNSMQ_USER)
-	if(*nvram_conf_safe_get("dnsmq_user_domain") && *nvram_conf_safe_get("dnsmq_user_ip"))
+	if (!adguard && *nvram_conf_safe_get("dnsmq_user_domain") && *nvram_conf_safe_get("dnsmq_user_ip"))
 		fprintf(fp, "address=/%s/%s\n", nvram_conf_safe_get("dnsmq_user_domain"), nvram_conf_safe_get("dnsmq_user_ip"));
 #endif
 
-	fprintf(fp, "edns-packet-max=1232\n");
+	if (!adguard)
+		fprintf(fp, "edns-packet-max=1232\n");
 
 	/* close fp move to the last */
 	fclose(fp);
 
-	/* Create resolv.conf with empty nameserver list */
-	f_write(dmresolv, NULL, 0, FW_APPEND, 0666);
-	/* Create resolv.dnsmasq with empty server list */
-	f_write(dmservers, NULL, 0, FW_APPEND, 0666);
+	if (!adguard) {
+		/* Create resolv.conf with empty nameserver list */
+		f_write(dmresolv, NULL, 0, FW_APPEND, 0666);
+		/* Create resolv.dnsmasq with empty server list */
+		f_write(dmservers, NULL, 0, FW_APPEND, 0666);
 
 #ifdef RTCONFIG_DNSPRIVACY
 #ifdef RTCONFIG_MULTILAN_CFG
-	_dprintf("%s: Do start_stubby(%d)\n", __FUNCTION__, sdn_idx);
-	start_stubby(sdn_idx);
+		_dprintf("%s: Do start_stubby(%d)\n", __FUNCTION__, sdn_idx);
+		start_stubby(sdn_idx);
 #else
-	start_stubby();
+		start_stubby();
 #endif
 #endif
+	}
 	eval("dnsmasq", "--log-async");
 
 #ifdef RTCONFIG_MULTILAN_CFG
@@ -2408,6 +2428,9 @@ void start_stubby(void)
 	} addr;
 
 	TRACE_PT("begin\n");
+
+	if (bt10_adguard_enabled())
+		return;
 
 	if (getpid() != 1) {
 		notify_rc("start_stubby");
@@ -4749,6 +4772,7 @@ int stop_8021x(void)
  */
 void write_static_leases(FILE *fp)
 {
+	const int adguard = bt10_adguard_enabled();
 	char *nv, *nvp, *b;
 	char *mac, *ip, *dns, *hostname;
 	char lan_if[IFNAMSIZ];
@@ -4830,6 +4854,8 @@ void write_static_leases(FILE *fp)
 		if (!ether_atoe(mac, ea))
 			continue;
 
+		if (adguard)
+			dns = NULL;
 		if (dns) {
 			struct in_addr in4;
 #ifdef RTCONFIG_IPV6
@@ -13466,6 +13492,9 @@ stop_services(void)
 #else
 	stop_dnsmasq();
 #endif
+#ifdef BT10
+	stop_bt10_adguard();
+#endif
 #if defined(RTCONFIG_MDNS)
 	stop_mdns();
 #endif
@@ -19350,6 +19379,12 @@ check_ddr_done:
 			handle_sdn_feature(ALL_SDN, SDN_FEATURE_ALL, action);
 		}
 
+#ifdef BT10
+		if (bt10_adguard_enabled()) {
+			start_bt10_adguard();
+			start_firewall(wan_primary_ifunit(), 0);
+		}
+#endif
 #ifdef RTCONFIG_FBWIFI
 		if (action & RC_SERVICE_STOP) {
 			stop_fbwifi();
@@ -19364,10 +19399,12 @@ check_ddr_done:
 	else if(strcmp(script, "sdn_del") == 0)
 	{
 		remove_sdn();
-	}
-	else if(strcmp(script, "sdn_del") == 0)
-	{
-		remove_sdn();
+#ifdef BT10
+		if (bt10_adguard_enabled()) {
+			start_bt10_adguard();
+			start_firewall(wan_primary_ifunit(), 0);
+		}
+#endif
 	}
 	else if(strcmp(script, "urlfilter_sdn") == 0)
 	{
@@ -19455,6 +19492,13 @@ check_ddr_done:
 		{
 			handle_sdn_feature(ALL_SDN, SDN_FEATURE_WAN, 0);
 		}
+	}
+#endif
+#ifdef BT10
+	else if (strcmp(script, "adguardhome") == 0)
+	{
+		if (action & RC_SERVICE_STOP) stop_bt10_adguard();
+		if (action & RC_SERVICE_START) start_bt10_adguard();
 	}
 #endif
 	else if (strcmp(script, "dnsmasq") == 0)

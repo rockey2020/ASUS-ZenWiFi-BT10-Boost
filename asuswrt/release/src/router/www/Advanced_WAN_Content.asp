@@ -245,7 +245,13 @@ function initial(){
 		httpApi.faqURL("1050137", function(url){document.getElementById("s46reset_faq").href = url;});
 	}
 
-	updatDNSListOnline();
+	if(bt10AdGuardHome){
+		$("#DNSsetting").before('<table class="FormTable" width="100%"><tr><th>DNS</th><td>AdGuard Home</td></tr></table>');
+		$("#DNSsetting, #DNSPrivacy, #dnspriv_rulelist_Block").hide().find(":input").prop("disabled", true);
+		$("input[name^=wan_dns]").prop("disabled", true);
+	}
+	else
+		updatDNSListOnline();
 	change_wan_type(document.form.wan_proto.value, 0);	
 	fixed_change_wan_type(document.form.wan_proto.value);
 	genWANSoption();
@@ -409,7 +415,7 @@ function initial(){
 		showhide("ppp_conn_tr",1);
 	}
 
-	$.getJSON("https://nw-dlcdnet.asus.com/plugin/js/dns_db.json",
+	if(!bt10AdGuardHome) $.getJSON("https://nw-dlcdnet.asus.com/plugin/js/dns_db.json",
 		function(data){
 			var dns_db_translation_mapping = [
 				{tag:"#ADGUARD_1",text:"<#IPConnection_x_DNS_DB_ADGUARD_1#>"},
@@ -961,7 +967,7 @@ function validForm(){
 	}
 
 
-	if(document.form.wan_dnsenable_x.value == 1 && wan_type == "static"){
+	if(!bt10AdGuardHome && document.form.wan_dnsenable_x.value == 1 && wan_type == "static"){
 		alert("Please set up the DNS server on the client device.");	/* Untranslated */
 		Assign_DNS_service();
 		return false;

@@ -4530,6 +4530,9 @@ int wldist_main(int argc, char *argv[])
 int
 update_lan_resolvconf(void)
 {
+	if (bt10_adguard_enabled())
+		return f_write_string("/tmp/resolv.conf", "nameserver 127.0.0.1\n", 0, 0644) < 0 ? -1 : 0;
+
 	FILE *fp;
 	char word[256], *next;
 	int lock, dup_dns = 0;

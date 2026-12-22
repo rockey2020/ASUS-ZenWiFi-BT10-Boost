@@ -1223,6 +1223,68 @@ void write_yandexdns_filter6(FILE *fp, char *lan_if, char *lan_ip)
 #endif /* RTCONFIG_IPV6 */
 #endif /* RTCONFIG_YANDEXDNS */
 
+#ifdef BT10
+/* Install last with -I, ahead of VPN, captive portal and DNAT rules.
+ * PREROUTING only sees clients, never AdGuard Home's own upstream queries. */
+static void bt10_dns_nat(FILE *fp)
+{
+	char names[MTLAN_MAXINUM + 1][IFNAMSIZ];
+	int i, n;
+
+	if (!bt10_adguard_enabled())
+		return;
+	n = bt10_dns_interfaces(names);
+	for (i = 0; i < n; ++i) {
+		fprintf(fp, "-I PREROUTING -i %s -p udp --dport 53 -j REDIRECT --to-ports 53\n", names[i]);
+		fprintf(fp, "-I PREROUTING -i %s -p tcp --dport 53 -j REDIRECT --to-ports 53\n", names[i]);
+	}
+}
+
+#ifdef RTCONFIG_IPV6
+static void bt10_dns_nat6(void)
+{
+	char names[MTLAN_MAXINUM + 1][IFNAMSIZ];
+	int i, n;
+
+	if (!bt10_adguard_enabled())
+		return;
+	n = bt10_dns_interfaces(names);
+	for (i = 0; i < n; ++i) {
+		if (eval("ip6tables", "-t", "nat", "-I", "PREROUTING", "-i", names[i], "-p", "udp",
+		         "--dport", "53", "-j", "REDIRECT", "--to-ports", "53") ||
+		    eval("ip6tables", "-t", "nat", "-I", "PREROUTING", "-i", names[i], "-p", "tcp",
+		         "--dport", "53", "-j", "REDIRECT", "--to-ports", "53"))
+			syslog(LOG_ERR, "BT10: failed to redirect IPv6 DNS on %s", names[i]);
+	}
+}
+#endif
+
+static void bt10_dns_filter(FILE *fp)
+{
+	char names[MTLAN_MAXINUM + 1][IFNAMSIZ];
+	const char *proto[] = { "udp", "tcp" };
+	int i, j, n;
+
+	if (!bt10_adguard_enabled())
+		return;
+	n = bt10_dns_interfaces(names);
+	for (i = 0; i < 2; i++) {
+		fprintf(fp, "-I INPUT -p %s --dport 53 -j DROP\n", proto[i]);
+		fprintf(fp, "-I INPUT -i lo -p %s --dport 53 -j ACCEPT\n", proto[i]);
+		for (j = 0; j < n; j++) {
+			/* Keep DNS local even when NAT is unavailable. Deny standard DoT/DoQ. */
+			fprintf(fp, "-I FORWARD -i %s -p %s --dport 53 -j DROP\n", names[j], proto[i]);
+			fprintf(fp, "-I FORWARD -i %s -p %s --dport 853 -j DROP\n", names[j], proto[i]);
+			fprintf(fp, "-I INPUT -i %s -p %s --dport 53 -j ACCEPT\n", names[j], proto[i]);
+		}
+	}
+}
+#else
+#define bt10_dns_nat(fp)    ((void)0)
+#define bt10_dns_nat6()     ((void)0)
+#define bt10_dns_filter(fp) ((void)0)
+#endif
+
 #ifdef RTCONFIG_REDIRECT_DNAME
 void redirect_nat_setting(void)
 {
@@ -1622,6 +1684,7 @@ void nat_setting(char *wan_if, char *wan_ip, char *wanx_if, char *wanx_ip, char 
 #if defined(RTCONFIG_OPENVPN) || defined(RTCONFIG_WIREGUARD) || defined(RTCONFIG_MULTILAN_CFG)
 	if (ipv6_enabled()) {
 		eval("ip6tables", "-t", "nat", "-F");
+		bt10_dns_nat6();
 	}
 #endif
 #endif
@@ -2140,6 +2203,7 @@ void nat_setting(char *wan_if, char *wan_ip, char *wanx_if, char *wanx_ip, char 
 	}
 #endif
 
+	bt10_dns_nat(fp);
 	fprintf(fp, "COMMIT\n");
 	fclose(fp);
 
@@ -2200,6 +2264,7 @@ void nat_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)	//
 #if defined(RTCONFIG_OPENVPN) || defined(RTCONFIG_WIREGUARD)
 	if (ipv6_enabled()) {
 		eval("ip6tables", "-t", "nat", "-F");
+		bt10_dns_nat6();
 	}
 #endif
 #endif
@@ -2647,6 +2712,7 @@ void nat_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)	//
 	}
 #endif
 
+	bt10_dns_nat(fp);
 	fprintf(fp, "COMMIT\n");
 	fclose(fp);
 
@@ -2671,6 +2737,7 @@ _dprintf("%s: nat_rule: skip nat_rules because of no PHY.\n", __func__);
 void redirect_setting(void)
 {
 	FILE *nat_fp, *redirect_fp;
+	int copied_nat = 0;
 	char tmp_buf[1024];
 	char lan_class[32];
 	char *lan_ipaddr_t, *lan_netmask_t;
@@ -2708,6 +2775,7 @@ void redirect_setting(void)
 			fprintf(redirect_fp, "%s", tmp_buf);
 		}
 		fclose(nat_fp);
+		copied_nat = 1;
 	}
 	else{
 		fprintf(redirect_fp, "*nat\n"
@@ -2745,6 +2813,13 @@ void redirect_setting(void)
 #endif
 	}
 
+	if (bt10_adguard_enabled()) {
+		/* Keep ASUS HTTP onboarding, without its DNS responder on port 18018. */
+		fprintf(redirect_fp, "-A PREROUTING ! -d %s -p tcp --dport 80 -j DNAT --to-destination %s:18017\n",
+		        lan_class, lan_ipaddr_t);
+		if (!copied_nat)
+			bt10_dns_nat(redirect_fp);
+	} else {
 #ifdef RTCONFIG_MULTIWAN_IF
 	// TODO: mtwanduck detect and setup rule for multiple wan
 	fprintf(redirect_fp,
@@ -2763,6 +2838,7 @@ void redirect_setting(void)
 	fprintf(redirect_fp,
 		"-I YADNS 1 -p udp -j DNAT --to-destination %s:18018\n", lan_ipaddr_t);
 #endif
+	}
 #ifdef RTCONFIG_ATEFROMWAN
 	if(repeater_mode() && !nvram_get_int("x_Setting")) {
 		fprintf(redirect_fp, "-I PREROUTING -i %s -p tcp -m tcp --dport 80 -j ACCEPT\n",
@@ -6026,6 +6102,7 @@ TRACE_PT("write wl filter\n");
 
 	// extra filter
 	write_extra_filter(fp);
+	bt10_dns_filter(fp);
 
 	fprintf(fp, "COMMIT\n\n");
 	if (fp) fclose(fp);
@@ -6041,6 +6118,7 @@ TRACE_PT("write wl filter\n");
 	{
 		// extra filter
 		write_extra_filter6(fp_ipv6);
+		bt10_dns_filter(fp_ipv6);
 
 		fprintf(fp_ipv6, "COMMIT\n\n");
 		if (fp_ipv6) fclose(fp_ipv6);
@@ -7885,6 +7963,7 @@ TRACE_PT("write wl filter\n");
 
 	// extra filter
 	write_extra_filter(fp);
+	bt10_dns_filter(fp);
 
 	fprintf(fp, "COMMIT\n\n");
 	if (fp) fclose(fp);
@@ -7900,6 +7979,7 @@ TRACE_PT("write wl filter\n");
 	{
 		// extra filter
 		write_extra_filter6(fp_ipv6);
+		bt10_dns_filter(fp_ipv6);
 
 		fprintf(fp_ipv6, "COMMIT\n\n");
 		if (fp_ipv6) fclose(fp_ipv6);

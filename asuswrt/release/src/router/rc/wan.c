@@ -2937,6 +2937,9 @@ void wan_add_resolv_dnsmasq_ipv6(FILE* fp, int wan6_unit)
 
 int update_resolvconf(void)
 {
+	if (bt10_adguard_enabled())
+		return f_write_string("/tmp/resolv.conf", "nameserver 127.0.0.1\n", 0, 0644) < 0 ? -1 : 0;
+
 	FILE *fp, *fp_servers;
 	char tmp[100], prefix[sizeof("wanXXXXXXXXXX_")];
 	char *wan_dns, *wan_domain, *next;

@@ -323,6 +323,9 @@ void update_ovpn_vpnc_state(const int vpnc_idx, const int state, const int reaso
 // If the default WAN does not include dns, copy resolve.conf to resolve.dnsmasq.
 int vpnc_update_resolvconf(const int unit)
 {
+	if (bt10_adguard_enabled())
+		return 0;
+
 	FILE *fp = NULL, *fp_servers = NULL;
 	char tmp[100], prefix[sizeof("vpncXXXXXXXXXX_")];
 	char lan_ip[sizeof("192.168.123.456")];
@@ -2396,7 +2399,8 @@ int write_vpn_fusion_nat(FILE *fp, const char *lan_ip)
 		return 0;
 
 	// write dns forwarding rule
-	fprintf(fp, "-A PREROUTING -p udp -d %s --dport 53 -j VPN_FUSION\n", lan_ip);
+	if (!bt10_adguard_enabled())
+		fprintf(fp, "-A PREROUTING -p udp -d %s --dport 53 -j VPN_FUSION\n", lan_ip);
 
 	// write vpnc nat rules
 	for (i = VPNC_UNIT_BASIC; i < VPNC_UNIT_BASIC + MAX_VPNC_PROFILE; i++)
@@ -2416,6 +2420,9 @@ int write_vpn_fusion_nat(FILE *fp, const char *lan_ip)
 			}
 		}
 	}
+
+	if (bt10_adguard_enabled())
+		return 0;
 
 	// write policy rules
 	policy_cnt = vpnc_get_dev_policy_list(dev_policy, MAX_DEV_POLICY, 0);

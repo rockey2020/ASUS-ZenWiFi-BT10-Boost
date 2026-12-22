@@ -1,0 +1,47 @@
+schema_version: 35
+http:
+  address: 127.0.0.1:17300
+# No default password. Only the hash of a discarded random secret remains.
+users:
+  - name: disabled
+    password: '$2b$12$tBK.oxkeEsdzFgATcP6b/unIO9tRx5y7lr7QmkGNjpNi2YjsfAnne'
+dns:
+  bind_hosts: [127.0.0.1]
+  port: 53
+  upstream_dns: [94.140.14.14, 94.140.15.15, "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"]
+  bootstrap_dns: [94.140.14.14, 94.140.15.15, "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"]
+  fallback_dns: []
+  use_private_ptr_resolvers: false
+  hostsfile_enabled: true
+  serve_plain_dns: true
+  handle_ddr: false
+dhcp:
+  enabled: false
+filters:
+  - enabled: true
+    id: 1
+    name: AdGuard DNS filter
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+filtering:
+  protection_enabled: true
+  filtering_enabled: true
+  filters_update_interval: 24
+  safebrowsing_enabled: false
+  parental_enabled: false
+  safe_search:
+    enabled: false
+querylog:
+  enabled: false
+  file_enabled: false
+statistics:
+  enabled: false
+clients:
+  runtime_sources:
+    whois: false
+    arp: false
+    rdns: false
+    dhcp: false
+    hosts: false
+log:
+  enabled: true
+  verbose: false

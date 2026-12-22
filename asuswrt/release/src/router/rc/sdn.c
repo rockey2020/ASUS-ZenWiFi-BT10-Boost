@@ -21,7 +21,9 @@
 extern const char dmservers[];
 
 const char sdn_dir[] = "/tmp/.sdn";
+#ifdef RTCONFIG_DNSPRIVACY
 static int _handle_sdn_stubby(const MTLAN_T *pmtl, const int action);
+#endif
 static int _handle_sdn_dnsmasq(const MTLAN_T *pmtl, const int action);
 static int _handle_sdn_wan(const MTLAN_T *pmtl, const char *logdrop, const char *logaccept);
 static int _remove_sdn_routing_table(const MTLAN_T *pmtl);
@@ -43,7 +45,9 @@ int handle_sdn_feature(const int sdn_idx, const unsigned long features, const in
 	int i;
 	char logaccept[32], logdrop[32];
 	int restart_all_sdn;
+#ifdef RTCONFIG_DNSPRIVACY
 	bool processed_nw_idx[MTLAN_MAXINUM] = {false};
+#endif
 
 	//_dprintf("[%s, %d]<%d, %x, %d>\n", __FUNCTION__, __LINE__, sdn_idx, features, action);
 
@@ -123,6 +127,8 @@ int handle_sdn_feature(const int sdn_idx, const unsigned long features, const in
 					_handle_sdn_dnsmasq(&pmtl[i], action);
 				}
 			}
+
+#ifdef RTCONFIG_DNSPRIVACY
 			if (features & SDN_FEATURE_DNSPRIV)
 			{
 				int nw_idx = pmtl[i].nw_t.idx;
@@ -135,6 +141,7 @@ int handle_sdn_feature(const int sdn_idx, const unsigned long features, const in
 					_handle_sdn_stubby(&pmtl[i], action);
 				}
 			}
+#endif
 			if (features & SDN_FEATURE_SDN_IPTABLES)
 			{
 				if (pmtl[i].sdn_t.sdn_idx) // ignore  main LAN
@@ -254,6 +261,7 @@ static int _write_dhcp_reservation(FILE *fp, const int dhcpres_idx)
 {
 	char *nv, *nvp, *b;
 	char *mac, *ip, *dns, *hostname;
+	const int adguard = bt10_adguard_enabled();
 	char name[32];
 
 	if (!fp)
@@ -273,6 +281,8 @@ static int _write_dhcp_reservation(FILE *fp, const int dhcpres_idx)
 			continue;
 
 		// write dns
+		if (adguard)
+			dns = NULL;
 		if (dns)
 		{
 			struct in_addr in4;
@@ -345,7 +355,7 @@ void _start_sdn_stubby(const MTLAN_T *pmtl, char *config_file, const size_t path
 
 	TRACE_PT("begin\n");
 
-	if (!pmtl || !config_file)
+	if (!pmtl || !config_file || bt10_adguard_enabled())
 		return;
 
 	if (getpid() != 1) {
@@ -543,6 +553,7 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 	char resolv_path[64];
 	int resolv_flag = 0, n;
 	int have_dhcp = 0;
+	const int adguard = bt10_adguard_enabled();
 #if defined(RTCONFIG_DNSFILTER)
 	int count;
 	dnsf_srv_entry_t dnsfsrv;
@@ -552,7 +563,7 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 		return -1;
 
 #ifdef RTCONFIG_VPN_FUSION
-	if(pmtl->sdn_t.vpnc_idx != 0)
+	if (!adguard && pmtl->sdn_t.vpnc_idx != 0)
 	{
 		snprintf(resolv_path, sizeof(resolv_path), vpnc_resolv_path, pmtl->sdn_t.vpnc_idx);
 		if (!access(resolv_path, F_OK))
@@ -561,7 +572,7 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 #endif
 
 #ifdef RTCONFIG_MULTIWAN_IF
-	if(!resolv_flag)
+	if (!adguard && !resolv_flag)
 	{
 		resolv_flag = 1;
 		update_sdn_resolvconf();
@@ -579,22 +590,28 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 		fprintf(fp, "user=nobody\n");
 		fprintf(fp, "bind-interfaces\n");
 		fprintf(fp, "listen-address=%s\n", pmtl->nw_t.addr);
-		fprintf(fp, "no-resolv\n");
-		fprintf(fp, "servers-file=%s\n", resolv_flag ? resolv_path : dmservers);
-		fprintf(fp, "no-poll\n");
-		fprintf(fp, "no-negcache\n");
-		fprintf(fp, "cache-size=1500\n");
-		fprintf(fp, "min-port=4096\n");
+		if (adguard)
+			fprintf(fp, "port=0\n");
+		else {
+			fprintf(fp, "no-resolv\n");
+			fprintf(fp, "servers-file=%s\n", resolv_flag ? resolv_path : dmservers);
+			fprintf(fp, "no-poll\n");
+			fprintf(fp, "no-negcache\n");
+			fprintf(fp, "cache-size=1500\n");
+			fprintf(fp, "min-port=4096\n");
 
-		if(pmtl->sdn_t.ahs_sw)
-			fprintf(fp, "addn-hosts=/etc/hosts\n");
+			if(pmtl->sdn_t.ahs_sw)
+				fprintf(fp, "addn-hosts=/etc/hosts\n");
+		}
 
 		if (pmtl->nw_t.dhcp_enable)
 		{
 			have_dhcp |= 1;
 			fprintf(fp, "dhcp-range=%s,%s,%s,%s,%ds\n", pmtl->nw_t.ifname, pmtl->nw_t.dhcp_min, pmtl->nw_t.dhcp_max, pmtl->nw_t.netmask, pmtl->nw_t.dhcp_lease);
 			fprintf(fp, "dhcp-option=%s,3,%s\n", pmtl->nw_t.ifname, pmtl->nw_t.addr);
-			if (pmtl->nw_t.dns[0][0] != '\0' && pmtl->nw_t.dns[1][0] != '\0')
+			if (adguard)
+				fprintf(fp, "dhcp-option=%s,6,%s\n", pmtl->nw_t.ifname, pmtl->nw_t.addr);
+			else if (pmtl->nw_t.dns[0][0] != '\0' && pmtl->nw_t.dns[1][0] != '\0')
 			{			
 				fprintf(fp, "dhcp-option=%s,6,%s,%s\n", pmtl->nw_t.ifname, pmtl->nw_t.dns[0], pmtl->nw_t.dns[1]);
 			}
@@ -609,6 +626,7 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 		}
 
 		/* limit number of outstanding requests */
+		if (!adguard)
 		{
 			int max_queries = nvram_get_int("max_dns_queries")?:1500;
 			if (max_queries)
@@ -617,9 +635,9 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 
 		if (pmtl->nw_t.domain_name[0] != '\0')
 		{
-			fprintf(fp, "domain=%s\n"
-						"expand-hosts\n",
-					pmtl->nw_t.domain_name); // expand hostnames in hosts file
+			fprintf(fp, "domain=%s\n", pmtl->nw_t.domain_name);
+			if (!adguard)
+				fprintf(fp, "expand-hosts\n");
 			fprintf(fp, "dhcp-option=%s,15,%s\n", pmtl->nw_t.ifname, pmtl->nw_t.domain_name);
 		}
 
@@ -628,7 +646,7 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 			fprintf(fp, "dhcp-option=%s,44,%s\n", pmtl->nw_t.ifname, pmtl->nw_t.wins);
 		}
 
-		if (nvram_get_int("dns_fwd_local") != 1)
+		if (!adguard && nvram_get_int("dns_fwd_local") != 1)
 		{
 			fprintf(fp, "bogus-priv\n"		// don't forward private reverse lookups upstream
 						"domain-needed\n"); // don't forward plain name queries upstream
@@ -644,13 +662,13 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 
 #ifdef RTCONFIG_DNSSEC
 #ifdef RTCONFIG_DNSPRIVACY
-		if (nvram_get_int("dnspriv_enable") && nvram_get_int("dnssec_enable") == 2)
+		if (!adguard && nvram_get_int("dnspriv_enable") && nvram_get_int("dnssec_enable") == 2)
 		{
 			fprintf(fp, "proxy-dnssec\n");
 		}
 		else
 #endif
-			if (nvram_get_int("dnssec_enable"))
+			if (!adguard && nvram_get_int("dnssec_enable"))
 		{
 			fprintf(fp, "trust-anchor=.,20326,8,2,E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n"
 			            "trust-anchor=.,38696,8,2,683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16\n"
@@ -668,13 +686,13 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 			}
 		}
 #endif
-		if (nvram_match("dns_norebind", "1"))
+		if (!adguard && nvram_match("dns_norebind", "1"))
 		{
 			fprintf(fp, "stop-dns-rebind\n");
 		}
 
 		/* Instruct clients like Firefox to not auto-enable DoH */
-		n = nvram_get_int("dns_priv_override");
+		n = adguard ? -1 : nvram_get_int("dns_priv_override");
 		if ((n == 1) ||
 			(n == 0 && (
 #ifdef RTCONFIG_DNSPRIVACY
@@ -700,7 +718,7 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 #endif
 
 #if defined(RTCONFIG_DNSFILTER) && defined(RTCONFIG_IPV6)
-		if (pmtl->sdn_t.dnsf_idx != DNSF_SRV_UNFILTERED)
+		if (!adguard && pmtl->sdn_t.dnsf_idx != DNSF_SRV_UNFILTERED)
 		{
 			count = get_dns_filter(AF_INET6, pmtl->sdn_t.dnsf_idx, &dnsfsrv);
 			if (count > 0)
@@ -723,7 +741,7 @@ static int _gen_sdn_dnsmasq_conf(const MTLAN_T *pmtl, char *config_file, const s
 		if (have_dhcp & HAVE_DHCP6)
 		{
 			/* DNS server */
-			if (pmtl->nw_t.dns6[0][0])
+			if (!adguard && pmtl->nw_t.dns6[0][0])
 			{
 				fprintf(fp, "dhcp-option=%s,option6:23,%s", pmtl->nw_t.ifname, pmtl->nw_t.dns6[0]);
 				if (pmtl->nw_t.dns6[1][0])
@@ -990,6 +1008,9 @@ int write_sdnlan_resolv_dnsmasq(FILE* fp)
 	MTLAN_T *pmtl = NULL;
 	size_t mtl_sz = 0;
 	int ret = 0;
+
+	if (bt10_adguard_enabled())
+		return 1;
 
 	pmtl = (MTLAN_T *)INIT_MTLAN(sizeof(MTLAN_T));
 	if (pmtl)
@@ -1275,6 +1296,9 @@ void update_sdn_resolvconf()
 #ifdef RTCONFIG_IPV6
 	int wan6_unit;
 #endif
+
+	if (bt10_adguard_enabled())
+		return;
 
 	pmtl = (MTLAN_T *)INIT_MTLAN(sizeof(MTLAN_T));
 	if (pmtl)
