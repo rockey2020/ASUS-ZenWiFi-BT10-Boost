@@ -2,10 +2,16 @@
     "use strict";
     const el = name => document.getElementById("sb-" + name);
     const val = name => el(name).value.trim();
-    const mode = () => el("form").elements.mode.value;
+    const mode = () => el("access-form").elements.mode.value;
     const mask = "********";
     let saved = null, active = false, pending = false, generation = 0, timer, edits = false;
     let editing = 0, routeEdits = false;
+    let view = "client", editorOpen = false, accessEdits = false, importingNew = false;
+    let baseline = "", probe = null, noticeTimer;
+    const modes = {mixed:"手动代理", transparent:"透明代理", both:"同时启用"};
+    const nodeDraft = () => edits || (editorOpen && !editing);
+    const dirtyClient = () => nodeDraft() || routeEdits || accessEdits;
+    const tests = new Map();
     const boostSources = ["dw-proxy", "dw-cn", "dw-cnip", "ls-cn"];
     const databases = ["geo", "feeds"];
     const updating = new Set();
@@ -24,18 +30,24 @@
         node.hidden = !text;
         node.dataset.alert = error ? "error" : "info";
         el("retry").hidden = !retry;
-        if (text) node.scrollIntoView({block: "nearest"});
+        clearTimeout(noticeTimer);
+        if (text && !error) noticeTimer = setTimeout(() => { node.hidden = true; }, 4500);
     }
 
     function controls() {
-        const busy = !saved || pending, dirty = edits || routeEdits;
-        el("edit").disabled = busy || routeEdits;
-        el("route-edit").disabled = busy || edits;
+        const busy = !saved || pending, dirty = dirtyClient();
+        el("edit").disabled = busy || routeEdits || accessEdits;
+        el("route-edit").disabled = busy || nodeDraft() || accessEdits;
+        el("access-edit").disabled = busy || nodeDraft() || routeEdits || !saved.active;
+        el("access-save").disabled = el("access-reset").disabled = !accessEdits;
         el("library").disabled = busy || dirty;
-        el("new").disabled = busy || dirty || saved.nodes.length >= 32;
-        el("draft").hidden = !dirty;
-        el("draft").textContent = routeEdits ? "请保存或撤销流量策略，再操作节点。" :
-            "请保存或撤销下方的节点和接入设置，再切换节点或修改流量策略。";
+        el("import-new").disabled = el("new").disabled = busy || dirty || saved.nodes.length >= 32;
+        const owner = nodeDraft() ? "client" : routeEdits ? "route" : accessEdits ? "access" : "";
+        el("draft").hidden = !dirty || view === owner;
+        el("draft").querySelector("span").textContent =
+            (nodeDraft() ? "节点" : routeEdits ? "流量策略" : "接入设置") + "有未保存的修改。请先保存或返回取消。";
+        el("resume").onclick = () => panel(owner);
+        for (const key of ["client","route","access"]) el(key+"-tab").classList.toggle("sb-dirty", key === owner);
         const stop = saved && (saved.enabled || active);
         el("toggle").disabled = busy || (!stop && (!saved.outbound || dirty));
         el("restart").disabled = busy || !saved.outbound || !stop || dirty;
@@ -43,7 +55,11 @@
         el("retry").disabled = pending;
         for (const db of databases) el(db + "-check").disabled = busy || updating.has(db);
         el("reset").hidden = !edits;
-        el("save").textContent = edits && el("enable").checked ? "保存并应用" : "保存配置";
+        const standby = !!saved && !!saved.active && editing !== saved.active;
+        el("enable").parentElement.hidden = standby;
+        el("save").textContent = standby ? "保存备用节点" : el("enable").checked ? "保存并应用" : "保存节点";
+        el("test").disabled = !!probe;
+        for (const button of el("nodes").querySelectorAll('[data-action="test"]')) button.disabled = !!probe;
     }
 
     // Database checks do not change the profile revision. Refresh their status
@@ -90,6 +106,11 @@
         el("active").textContent = node ?
             (node.tag || node.server) + " · " + node.type.toUpperCase() : active ? "没有可读取的节点配置" : "请先配置节点";
         el("lan").value = data.lan_ip || "";
+        el("mode-value").textContent = modes[data.mode] || modes.mixed;
+        el("route-value").textContent = data.routing && data.routing.enabled ? "地区分流" : "全局代理";
+        el("dns-value").textContent = data.unreadable && data.enabled ? "暂停解析" :
+            data.enabled ? (active ? "经当前节点" : "等待代理") : active ? "切换中" : "直连 DoH";
+        el("access-empty").hidden = !!node;
     }
 
     // Both hops use identical protocol validation and isolated secret state.
@@ -240,9 +261,6 @@
     }
 
     function adjust() {
-        el("auto").hidden = mode() === "mixed";
-        el("manual").hidden = mode() === "transparent";
-        el("port").disabled = el("manual").hidden;
         exit.adjust();
         relay.adjust();
         const via = relay.outbound();
@@ -260,9 +278,8 @@
 
     function profile(action) {
         const o = exit.node();
-        const port = mode() === "transparent" ? saved.port || 7890 : Number(val("port"));
-        requireValue(port !== 17300 && port !== 17890, "此端口已被路由器保留，请换一个端口。");
-        const payload = {action, id:editing, enabled:el("enable").checked, mode:mode(), port, outbound:o};
+        const enabled = saved.active && editing !== saved.active ? saved.enabled : el("enable").checked;
+        const payload = {action, id:editing, enabled, mode:saved.mode, port:saved.port, outbound:o};
         if (chained()) {
             payload.relay = relay.node();
             requireValue(sameEndpoint(payload.relay, selectedNode() && selectedNode().relay) || (o.password !== mask && o.uuid !== mask),
@@ -355,11 +372,64 @@
         return item;
     }
 
+    // The saved row, not the form, is authoritative for quick actions.
+    function storedPayload(id, action) {
+        const item = saved.nodes.find(row => row.id === id);
+        requireValue(item, "节点已变化，请重新读取。");
+        return {action, id, mode:saved.mode, port:saved.port, enabled:saved.enabled,
+            outbound:item.outbound, relay:item.relay || undefined};
+    }
+
+    function filterNodes() {
+        const query = val("search").toLowerCase();
+        let hits = 0;
+        for (const row of el("nodes").children) {
+            const info = row.querySelector(".sb-node-info");
+            row.hidden = !!query && !info.textContent.toLowerCase().includes(query);
+            if (!row.hidden) hits++;
+        }
+        el("no-match").hidden = hits > 0 || !saved || !saved.nodes.length;
+        el("count").textContent = query ? hits + " 个匹配" : (saved ? saved.nodes.length : 0) + " / 32";
+    }
+    el("search").oninput = filterNodes;
+    el("clear-search").onclick = () => {
+        el("search").value = "";
+        filterNodes();
+        el("search").focus();
+    };
+
+    const symbols = {
+        edit:"M15 5l4 4M4 16 17 3l4 4L8 20l-5 1 1-5ZM13 21h8",
+        share:"M8 11l8-5M8 13l8 5M8 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M22 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+        delete:"M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
+        reset:"M14 14a6 6 0 1 0-4-4L3 17v4h4v-3h3v-3l2-2M16 7h.1",
+        test:"M2 12h5l3-8 4 16 3-8h5"
+    };
+    function rowAction(action, caption, name) {
+        const b = element("button", "");
+        b.type = "button";
+        b.dataset.action = action;
+        b.setAttribute("aria-label", caption + " · " + name);
+        if (symbols[action]) {
+            const icon = document.createElementNS("http://www.w3.org/2000/svg","svg");
+            icon.setAttribute("viewBox","0 0 24 24");
+            icon.setAttribute("aria-hidden","true");
+            const path = document.createElementNS(icon.namespaceURI,"path");
+            path.setAttribute("d",symbols[action]);
+            icon.append(path);
+            b.append(icon);
+            b.title = caption;
+        }
+        b.append(element("span", "", caption));
+        return b;
+    }
+
     function nodeList() {
         const list = el("nodes"), scroll = list.scrollTop;
         list.textContent = "";
-        el("count").textContent = saved.nodes.length + " / 32";
         el("empty").hidden = !!saved.nodes.length;
+        el("find").hidden = !saved.nodes.length;
+        if (el("find").hidden) el("search").value = "";
         for (const {id, outbound, relay} of saved.nodes) {
             const current = id === saved.active;
             const row = element("div", "sb-node");
@@ -377,25 +447,33 @@
             info.title = name + "\n" + detail;
             const latency = element("p", "sb-latency");
             latency.setAttribute("role", "status");
+            const test = tests.get(id);
+            if (test) {
+                latency.dataset.alert = test.error ? "error" : "info";
+                latency.textContent = test.text;
+            }
             info.append(title, element("p", "sb-server", detail), latency);
             const actions = element("div", "sb-line sb-node-actions");
-            for (const [action, caption] of [["select", "切换"], ["edit", "编辑"], ["test", "测试"],
+            for (const [action, caption] of [["select", "切换"], ["test", "测试"], ["edit", "编辑"],
                 ["share", "分享"], ["delete", "删除"]]) {
-                const button = element("button", action === "select" && !current ? "sb-primary" : "", caption);
-                button.type = "button";
-                button.dataset.action = action;
+                const button = rowAction(action, caption, name);
                 button.disabled = current && action === "select";
                 button.onclick = () => nodeAction(action, id, name);
                 actions.append(button);
             }
-            row.append(info, actions);
+            const badge = element("span", "sb-protocol", ({shadowsocks:"SS",socks:"S5",vmess:"VM",
+                vless:"VL",hysteria2:"H2",trojan:"TR",http:"HT"})[outbound.type]);
+            badge.dataset.type = outbound.type;
+            badge.setAttribute("aria-hidden","true");
+            row.append(badge, info, actions);
             list.append(row);
         }
+        filterNodes();
         list.scrollTop = scroll;
     }
 
     function nodeAction(action, id, name) {
-        if (!saved || pending || edits || routeEdits) return;
+        if (!saved || pending || dirtyClient()) return;
         if (action === "delete") {
             const {rules, fallback, boost = []} = saved.routing;
             if (rules.concat(boost).some(rule => rule.target === id) || fallback === id) {
@@ -413,18 +491,41 @@
             send(action, {id});
             return;
         }
-        editing = id;
-        restore();
         notice("");
-        if (action === "share") shareDialog(exit);
-        else if (action === "test") send("test");
+        if (action === "share") shareDialog(exit, saved.nodes.find(item => item.id === id));
+        else if (action === "test") testConnection(storedPayload(id,"test"), id);
         else {
-            if (!id) change();
-            el("editor").scrollIntoView({block:"start"});
+            editing = id;
+            editorOpen = true;
+            restore();
+            panel("client");
+            revealEditor(el("form"));
             el("type").focus({preventScroll:true});
         }
     }
     el("new").onclick = () => nodeAction("edit", 0);
+    el("import-new").onclick = () => {
+        nodeAction("edit",0);
+        importingNew = true;
+        importDialog(exit);
+    };
+
+    function leaveEditor() {
+        if (edits && !window.confirm("放弃尚未保存的节点修改，返回列表？")) return;
+        const id = editing;
+        editorOpen = false;
+        editing = saved.active;
+        restore();
+        panel("client");
+        const row = el("nodes").querySelector('[data-id="' + id + '"] [data-action="edit"]');
+        (row || el("new")).focus();
+    }
+    el("back").onclick = leaveEditor;
+
+    function revealEditor(form) {
+        const top = form.getBoundingClientRect().top;
+        if (top < 0 || top > window.innerHeight / 2) form.scrollIntoView({block:"start"});
+    }
 
     const common = {CN:"中国大陆", HK:"中国香港", TW:"中国台湾", MO:"中国澳门", JP:"日本", SG:"新加坡",
         US:"美国", KR:"韩国", GB:"英国", DE:"德国", FR:"法国", CA:"加拿大", AU:"澳大利亚", IN:"印度",
@@ -555,25 +656,59 @@
         send("routing", {routing:routing()});
     };
 
+    function accessChanged() {
+        el("auto").hidden = mode() === "mixed";
+        el("manual").hidden = mode() === "transparent";
+        el("port").disabled = el("manual").hidden;
+        accessEdits = mode() !== saved.mode || (!el("port").disabled && Number(val("port")) !== saved.port);
+        el("access-info").textContent = accessEdits ? "尚未保存 · 所有节点共用" : "适用于所有节点";
+        controls();
+    }
+
+    function restoreAccess() {
+        el("access-form").elements.mode.value = saved.mode || "mixed";
+        el("port").value = saved.port || 7890;
+        accessChanged();
+    }
+
+    function snapshot() {
+        // Never store a plaintext draft or a copy of a password.
+        return JSON.stringify([exit.outbound(), chained() && relay.outbound(), el("enable").checked,
+            !!el("secret").value, chained() && !!el("relay-secret").value,
+            exit.mayReuse(), chained() && relay.mayReuse()]);
+    }
+    el("access-form").oninput = () => { notice(""); accessChanged(); };
+    el("access-reset").onclick = () => { notice(""); restoreAccess(); };
+    el("access-form").onsubmit = event => {
+        event.preventDefault();
+        if (accessEdits && saved && saved.active) send("access");
+    };
+
     function restore() {
+        if (probe && probe.fromEditor) cancelProbe();
         edits = false;
         const item = selectedNode() || {};
-        el("form").elements.mode.value = saved.mode || "mixed";
         el("enable").checked = !!saved.enabled;
-        el("port").value = saved.port || 7890;
         setRelay(!!item.relay);
         relay.fill(item.relay || {}, true);
         exit.fill(item.outbound || {}, true);
-        el("editing").textContent = item.id ? "编辑 #" + item.id + " " + label(item.outbound) :
-            saved.nodes.length ? "新增 · 保存后可在列表切换" : "新增";
+        el("editing").textContent = item.id ? "编辑 · " + label(item.outbound) : "新增节点";
+        el("edit-note").textContent = !saved.active ? "首个节点将成为当前出口。默认使用手动代理，可在接入设置中更改。" :
+            saved.active !== editing ? "保存后保留当前出口。如需使用此节点，请在列表中切换。" :
+            "正在编辑当前出口。代理运行时，保存会重新连接。";
         testStatus("");
         adjust();
+        baseline = snapshot();
     }
 
     function refresh(data) {
         // Poll service status while typing, but pin node IDs, credentials and revision to the same snapshot.
-        if (saved && (edits || routeEdits || dialog.open || share.open)) return;
+        if (saved && (dirtyClient() || dialog.open || share.open)) return;
         if (saved && Number.isInteger(data.revision) && data.revision === saved.revision) return;
+        if (saved) {
+            cancelProbe();
+            tests.clear();
+        }
         saved = data;
         saved.nodes = data.nodes || (data.outbound ? [{id:1, outbound:data.outbound, relay:data.relay}] : []);
         saved.active = data.active || (data.outbound ? 1 : 0);
@@ -584,10 +719,15 @@
             const rank = code => preferred.includes(code) ? preferred.indexOf(code) : preferred.length;
             return rank(a) - rank(b) || a.localeCompare(b);
         });
-        if (!selectedNode()) editing = saved.active;
+        if (!selectedNode()) {
+            editing = saved.active;
+            editorOpen = false;
+        }
+        restoreAccess();
         nodeList();
         showRouting(saved.routing);
         restore();
+        showView();
     }
 
     function schedule(delay) {
@@ -624,12 +764,17 @@
         }
     }
 
-    function testStatus(text, error = false) {
-        el("test-result").textContent = text;
-        el("test-result").dataset.alert = error ? "error" : "info";
-        el("test-result").hidden = !text;
-        if (text && editing && !edits) {
-            const result = el("nodes").querySelector('[data-id="' + editing + '"] .sb-latency');
+    function testStatus(text, error = false, rowId = 0) {
+        if (!rowId) {
+            el("test-result").textContent = text;
+            el("test-result").dataset.alert = error ? "error" : "info";
+            el("test-result").hidden = !text;
+        }
+        const id = rowId || (text && !edits && editing);
+        if (id) {
+            const result = el("nodes").querySelector('[data-id="' + id + '"] .sb-latency');
+            if (text) tests.set(id, {text,error});
+            else tests.delete(id);
             if (result) {
                 result.dataset.alert = error ? "error" : "info";
                 result.textContent = text;
@@ -637,26 +782,44 @@
         }
     }
 
-    async function testConnection(payload) {
+    function cancelProbe() {
+        if (!probe) return;
+        testStatus("",false,probe.id);
+        if (probe.fromEditor && probe.id) testStatus("");
+        probe = null;
+        el("test-label").textContent = "测试连接";
+        controls();
+    }
+
+    async function testConnection(payload, rowId = 0) {
+        if (probe || pending) return;
+        const current = probe = {id:rowId || (!edits && editing) || 0, fromEditor:!rowId};
+        controls();
         const deadline = Date.now() + 16000;
-        testStatus("正在测试连接…");
+        testStatus("正在测试连接…", false, rowId);
         el("test-label").textContent = "测试中…";
         try {
             let result = await request(payload, 16000);
             const id = result.id;
             while (result.pending) {
+                if (probe !== current) return;
                 requireValue(Number.isInteger(id) && id > 0 && result.id === id, "测试编号无效，请重新测试。");
                 await new Promise(resolve => setTimeout(resolve, 500));
+                if (probe !== current) return;
                 const remaining = deadline - Date.now();
                 requireValue(remaining > 0, "连接测试超时。");
                 result = await request({action:"result", id}, remaining);
             }
             requireValue(Number.isFinite(result.latency_ms) && result.latency_ms >= 0, "未能取得测试耗时。");
-            testStatus("连接成功 · " + result.latency_ms + " ms");
+            if (probe === current) testStatus("连接成功 · " + result.latency_ms + " ms", false, rowId);
         } catch (e) {
-            testStatus(Date.now() >= deadline ? "连接测试超时。" : e.message, true);
+            if (probe === current) testStatus(Date.now() >= deadline ? "连接测试超时。" : e.message, true, rowId);
         } finally {
-            el("test-label").textContent = "测试连接";
+            if (probe === current) {
+                probe = null;
+                el("test-label").textContent = "测试连接";
+                controls();
+            }
         }
     }
 
@@ -665,11 +828,22 @@
         const db = databases.find(name => action === name + "_update");
         const settings = action === "save" || action === "check" || action === "test";
         if (settings && !el("form").reportValidity()) return;
+        if (action === "test") {
+            try { notice(""); testConnection(profile(action)); }
+            catch (e) { notice(e.message,true); }
+            return;
+        }
+        if (!db) cancelProbe();
         ++generation;
         clearTimeout(timer);
         let delay = 10000;
         try {
             const payload = settings ? profile(action) : {action, ...options};
+            if (action === "access") {
+                const port = mode() === "transparent" ? saved.port : Number(val("port"));
+                requireValue(port !== 17300 && port !== 17890, "此端口已被路由器保留，请换一个端口。");
+                Object.assign(payload, storedPayload(saved.active,"save"), {mode:mode(), port});
+            }
             pending = true;
             controls();
             if (db) {
@@ -679,31 +853,40 @@
                 delay = 1000;
                 return;
             }
-            if (action === "test") {
-                notice("");
-                await testConnection(payload);
-                return;
-            }
             notice("正在处理…");
             const result = await request(payload);
             if (action === "check") {
                 notice("配置检查通过。尚未测试节点连接。");
             } else {
                 pending = false;
-                if (action === "stop" && (edits || routeEdits)) {
+                if (action === "stop" && dirtyClient()) {
                     el("enable").checked = saved.enabled = false;
+                    const initial = JSON.parse(baseline);
+                    initial[2] = false;
+                    baseline = JSON.stringify(initial);
+                    edits = snapshot() !== baseline;
                     if (Number.isInteger(result.revision)) saved.revision = result.revision;
                 } else {
                     if (action === "select") editing = options.id;
-                    if (action === "save") editing = result.id || 0;
+                    if (action === "save") {
+                        editorOpen = false;
+                        tests.delete(result.id);
+                        el("search").value = "";
+                        editing = saved.active;
+                    }
+                    if (action === "delete") tests.delete(options.id);
                     saved = null;
-                    edits = routeEdits = false;
+                    edits = routeEdits = accessEdits = false;
                     el("secret").value = el("relay-secret").value = "";
                     testStatus("");
                 }
-                const messages = {save:"配置已保存。", select:"已切换当前节点。", delete:"节点已删除。", routing:"流量策略已保存。"};
+                const messages = {save:"节点已保存。", access:"接入设置已保存。", select:"已切换当前节点。", delete:"节点已删除。", routing:"流量策略已保存。"};
                 notice(messages[action] || "已发送服务请求。");
                 await read();
+                if (action === "save" && saved && view === "client") {
+                    const target = el("nodes").querySelector('[data-id="' + result.id + '"] [data-action="edit"]');
+                    if (target) target.focus();
+                }
                 delay = 1800;
             }
         } catch (e) {
@@ -717,7 +900,7 @@
     }
 
     function change(event) {
-        edits = true;
+        cancelProbe();
         if (event && event.target) {
             exit.changeType(event.target);
             relay.changeType(event.target);
@@ -725,6 +908,8 @@
         testStatus("");
         notice("");
         adjust();
+        edits = snapshot() !== baseline;
+        controls();
     }
 
     el("add-relay").onclick = () => {
@@ -745,18 +930,45 @@
     const serverTypes = {reality:"VLESS + Reality", ws:"VLESS + WS + TLS", hysteria2:"Hysteria 2"};
     const network = item => item.type === "hysteria2" ? "UDP" : "TCP";
 
-    function panel(name) {
+    function showView() {
+        const server = view === "srv";
         for (const key of ["client", "srv"]) {
-            for (const suffix of ["", "-summary", "-tools"]) el(key + suffix).hidden = name !== key;
-            el(key + "-tab").setAttribute("aria-pressed", String(name === key));
+            for (const suffix of ["", "-summary", "-tools"]) el(key + suffix).hidden = server !== (key === "srv");
         }
+        for (const key of ["client","route","access","srv"]) {
+            el(key + "-tab").setAttribute("aria-pressed", String(view === key));
+        }
+        el("catalog").hidden = view !== "client" || editorOpen;
+        el("form").hidden = view !== "client" || !editorOpen;
+        el("route-form").hidden = view !== "route";
+        el("access-form").hidden = view !== "access";
     }
-    el("client-tab").onclick = () => panel("client");
-    srv("tab").onclick = () => panel("srv");
+    function panel(name) {
+        if ((name === "access" || name === "route") && !nodeDraft()) {
+            if (probe && probe.fromEditor) cancelProbe();
+            editorOpen = false;
+        }
+        view = name;
+        showView();
+        controls();
+        if (!el("retry").hidden || (saved && saved.unreadable)) return;
+        notice("");
+    }
+    for (const name of ["client","route","access","srv"]) el(name + "-tab").onclick = () => panel(name);
+    el("to-access").onclick = () => panel("access");
+    el("to-route").onclick = () => panel("route");
+    window.addEventListener("beforeunload", event => {
+        if (edits || routeEdits || accessEdits || serverDraft) {
+            event.preventDefault();
+            event.returnValue = "";
+        }
+    });
 
     function serverControls() {
         const busy = !serverData || serverData.unreadable || serverBusy || !!serverDraft;
         srv("fields").disabled = serverBusy;
+        srv("catalog").hidden = !!serverDraft;
+        srv("tab").classList.toggle("sb-dirty", !!serverDraft);
         srv("library").disabled = busy;
         srv("new").disabled = busy || serverData.items.length >= 8;
         srv("stop").disabled = !serverData || serverBusy ||
@@ -773,7 +985,6 @@
         target.textContent = text;
         target.hidden = !text;
         target.dataset.alert = error ? "error" : "info";
-        if (text) target.scrollIntoView({block:"nearest"});
     }
 
     function showServers(data) {
@@ -819,8 +1030,7 @@
             const actions = element("div", "sb-line sb-node-actions");
             for (const [action, text] of [["toggle", item.enabled ? "停用" : "启用"], ["edit","编辑"],
                 ["share","分享"], ["reset","重置密钥"], ["delete","删除"]]) {
-                const button = element("button", "", text);
-                button.dataset.action = action;
+                const button = rowAction(action, text, item.name);
                 button.onclick = () => serverAction(action, item);
                 actions.append(button);
             }
@@ -845,7 +1055,8 @@
 
     function editServer(item) {
         serverNotice("");
-        serverDraft = {item, revision:serverData.revision};
+        serverDraft = {item, revision:serverData.revision, scope:item.scope,
+            hosts:{lan:val("lan"), wan:"", [item.scope]:item.host}};
         srv("title").textContent = item.id ? "编辑服务端" : "创建服务端";
         for (const key of ["name","type","port","scope","host","sni","path"]) srv(key).value = item[key] || "";
         if (!item.path) srv("path").value = "/connect";
@@ -854,7 +1065,7 @@
         serverNotice("");
         serverFields();
         serverControls();
-        srv("form").scrollIntoView({block:"nearest"});
+        revealEditor(srv("form"));
         srv("name").focus();
     }
 
@@ -941,8 +1152,9 @@
         serverSend("stop", {}, "已请求停用全部入口。");
     };
     srv("scope").onchange = () => {
-        srv("host").value = srv("scope").value === serverDraft.item.scope ? serverDraft.item.host :
-            srv("scope").value === "lan" ? val("lan") : "";
+        serverDraft.hosts[serverDraft.scope] = srv("host").value;
+        serverDraft.scope = srv("scope").value;
+        srv("host").value = serverDraft.hosts[serverDraft.scope];
     };
     srv("form").onchange = serverFields;
     srv("form").onsubmit = event => {
@@ -1309,6 +1521,7 @@
     let importer, scanId = 0, stream, scanTimer;
 
     function importDialog(editor) {
+        clearImport();
         importer = editor;
         el("import-title").textContent = editor === exit ? "导入出口节点" : "导入中转节点";
         dialog.showModal();
@@ -1324,11 +1537,19 @@
         clearTimeout(scanTimer);
         if (stream) stream.getTracks().forEach(track => track.stop());
         stream = null;
-        video.srcObject = null;
+        if (video.srcObject) video.srcObject = null;
         video.hidden = true;
         el("camera-label").textContent = "相机扫码";
         el("camera").disabled = false;
         scanStatus("");
+    }
+
+    // A new scan replaces the previous candidate, even if decoding fails.
+    function clearImport() {
+        stopCamera();
+        el("source").value = "";
+        el("image").value = "";
+        resetCertificate();
     }
 
     function importFailure(message) {
@@ -1351,7 +1572,7 @@
                 scanStatus(e.pem ? "已识别内嵌公开证书，填入时会核对指纹。" : e.message);
                 return;
             }
-            importFailure("二维码中没有可用的节点或双跳链接。");
+            importFailure(e.constructor === Error ? e.message : "二维码中没有可用的节点或双跳链接。");
         }
     }
 
@@ -1365,10 +1586,9 @@
     el("image").onchange = async () => {
         const file = el("image").files[0];
         el("image").value = "";
-        if (!file) return;
-        stopCamera();
+        if (!file || !dialog.open) return;
+        clearImport();
         const id = scanId;
-        importError.hidden = true;
         scanStatus("正在识别图片…");
         try {
             const text = await window.SBQR.file(file);
@@ -1384,13 +1604,12 @@
             stopCamera();
             return;
         }
-        stopCamera();
+        clearImport();
         const id = scanId;
         if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
             importFailure("相机需要在支持扫码的浏览器中通过 HTTPS 打开。也可以使用图片识别。");
             return;
         }
-        importError.hidden = true;
         el("camera").disabled = true;
         scanStatus("请允许使用相机。");
         try {
@@ -1428,17 +1647,24 @@
         el("import-cert").value = "";
         el("import-cert-row").hidden = true;
         importError.hidden = true;
+        importError.textContent = "";
     }
     el("source").oninput = () => {
+        // Pasting or typing takes precedence over pending file and camera results.
+        stopCamera();
         resetCertificate();
         const text = val("source");
         if (/^(vless|hy2|hysteria2):\/\//i.test(text) && /[?&](pcs|pinsha256)=/i.test(text) &&
             !/[?&](bt10spki|cert)=/.test(text)) el("import-cert-row").hidden = false;
     };
     dialog.onclose = () => {
-        stopCamera();
-        el("source").value = "";
-        resetCertificate();
+        if (dialog.open) return; // A queued close may follow a rapid reopen.
+        clearImport();
+        importer = null;
+        if (importingNew) {
+            importingNew = false;
+            if (saved) leaveEditor();
+        }
     };
     el("import-form").onsubmit = async event => {
         event.preventDefault();
@@ -1466,6 +1692,7 @@
                 setRelay(true);
                 relay.fill(node.relay, false);
             } else importer.fill(node, false);
+            importingNew = false;
             dialog.close();
             change();
             notice(node.relay ? "已填入出口和中转节点。请核对两跳配置。" : "已填入节点。请核对服务器和端口，再检查或保存配置。");
@@ -1515,17 +1742,17 @@
     }
     el("include-relay").onchange = describeChain;
 
-    function shareDialog(editor) {
+    function shareDialog(editor, stored) {
         const fields = el(editor === exit ? "fields" : "relay-fields");
-        for (const control of fields.querySelectorAll("input, select")) {
+        if (!stored) for (const control of fields.querySelectorAll("input, select")) {
             if (!control.reportValidity()) return;
         }
         try {
             clearShare();
-            const node = editor.node();
+            const node = stored ? stored.outbound : editor.node();
             const name = label(node, "");
-            draft = {target:editor.target, node, id:editing, revision:saved.revision};
-            if (editor === exit && chained()) {
+            draft = {target:editor.target, node, id:stored ? stored.id : editing, revision:saved.revision, stored};
+            if (editor === exit && (stored ? stored.relay : chained())) {
                 el("chain-choice").hidden = false;
                 el("include-relay").checked = true;
                 describeChain();
@@ -1541,7 +1768,7 @@
     el("share").onclick = () => shareDialog(exit);
     el("relay-share").onclick = () => shareDialog(relay);
     el("dismiss").onclick = closeShare;
-    share.onclose = clearShare;
+    share.onclose = () => { if (!share.open) clearShare(); };
     async function revealedNode(current, target, original) {
         const node = {...original};
         const key = uuidType(node.type) ? "uuid" : "password";
@@ -1730,9 +1957,9 @@
                             node.transport.headers && node.transport.headers.Host === item.host)),
                     "服务端配置或证书信息已变化，请关闭后重新读取。");
             } else {
-                const relayDraft = pair && relay.node();
+                const relayDraft = pair && (current.stored ? current.stored.relay : relay.node());
                 if (pair) {
-                    requireValue(sameEndpoint(relayDraft, selectedNode() && selectedNode().relay) ||
+                    requireValue(current.stored || sameEndpoint(relayDraft, selectedNode() && selectedNode().relay) ||
                         (current.node.password !== mask && current.node.uuid !== mask),
                         "中转已变化，请重新输入出口凭据后再分享双跳。");
                 }
@@ -1834,7 +2061,7 @@
     el("toggle").onclick = () => send(saved.enabled || active ? "stop" : "start");
     el("retry").onclick = read;
     el("reset").onclick = () => {
-        if (!editing) editing = saved.active;
+        cancelProbe();
         restore();
         notice("");
     };

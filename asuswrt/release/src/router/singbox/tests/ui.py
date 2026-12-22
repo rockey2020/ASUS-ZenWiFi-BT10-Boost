@@ -101,7 +101,11 @@ def test(browser, root):
                     route.fulfill(json=replies.pop(0))
                     return
                 if calls[-1]["action"] in ("test", "result"):
-                    route.fulfill(json=probes.pop(0))
+                    reply = probes.pop(0)
+                    if callable(reply):
+                        reply(route)
+                    else:
+                        route.fulfill(json=reply)
                     return
             event, output = sp.check_output([cli, req.post_data or "get"], text=True).split("\n", 1)
             response = json.loads(output)
@@ -147,7 +151,54 @@ def test(browser, root):
         return tabs.some(t => t.url === "Advanced_SingBox.asp");
     }""")
     expect(sb("toggle")).to_be_disabled()
+    expect(sb("empty")).to_be_visible()
+    expect(sb("dns-value")).to_contain_text("直连")
+    expect(sb("route-value")).to_contain_text("全局")
+    for panel in ("form", "route-form", "srv", "port"):
+        expect(sb(panel)).to_be_hidden()
     print("PASS BT10-only VPN tab and initial state")
+
+    def row(node_id):
+        return sb("nodes").locator(f'[data-id="{node_id}"]')
+
+    def action(node_id, verb):
+        return row(node_id).locator(f'[data-action="{verb}"]')
+
+    def edit(node_id):
+        action(node_id, "edit").click()
+        expect(sb("form")).to_be_visible()
+        expect(sb("nodes")).to_be_hidden()
+        expect(sb("tag")).to_have_value(stored_node(node_id)["outbound"].get("tag", ""))
+
+    def back():
+        click("back")
+        expect(sb("form")).to_be_hidden()
+        expect(sb("new")).to_be_visible()
+
+    # Visiting other views or cancelling import must not create a node.
+    click("to-access")
+    expect(sb("access-save")).to_be_disabled()
+    click("route-tab")
+    expect(sb("route-form")).to_be_visible()
+    click("client-tab")
+    click("import-new")
+    expect(sb("dialog")).to_be_visible()
+    click("cancel")
+    expect(sb("empty")).to_be_visible()
+    expect(sb("form")).to_be_hidden()
+    click("new")
+    expect(sb("enable")).to_be_visible()
+    sb("tag").fill("放弃前先确认")
+    page.once("dialog", lambda d: d.dismiss())
+    click("back")
+    expect(sb("tag")).to_be_visible()
+    expect(sb("tag")).to_have_value("放弃前先确认")
+    page.once("dialog", lambda d: d.accept())
+    back()
+    assert not profile.exists() and not calls
+    click("new")
+    expect(sb("tag")).to_have_value("")
+    print("PASS isolated default view, access without a node, import cancel, discard confirmation")
 
     def load(source, valid=True, relay=False, certificate=None):
         click("relay-import" if relay else "import")
@@ -169,7 +220,10 @@ def test(browser, root):
             (sb(button) if isinstance(button, str) else button).click()
         answer = result.value.json()
         assert answer["ok"] != error, (answer,calls[-1])
-        expect(sb("save")).to_be_enabled()
+        expect(sb("access-save") if error and button == "access-save" else sb("save")).to_be_enabled()
+        if button == "save" and not error:
+            expect(sb("new")).to_be_visible()
+            expect(sb("form")).to_be_hidden()
         assert calls[-1]["action"] == (action or button)
         assert calls[-1]["revision"] == revision
         return calls[-1]
@@ -305,13 +359,17 @@ def test(browser, root):
     expect(sb("srv-active")).to_have_text("公网入口已关闭")
     expect(sb("srv-empty")).to_be_visible()
     click("srv-new")
+    expect(sb("srv-list")).to_be_hidden()
+    expect(sb("form")).to_be_hidden()
     expect(sb("srv-enable")).not_to_be_checked()
     expect(sb("srv-scope")).to_have_value("lan")
     expect(sb("srv-host")).to_have_value("192.168.50.1")
     sb("srv-name").fill("主局域网")
     click("client-tab")
+    expect(sb("tag")).to_be_visible()
     expect(sb("tag")).to_have_value("客户端草稿")
     click("srv-tab")
+    expect(sb("srv-name")).to_be_visible()
     expect(sb("srv-name")).to_have_value("主局域网")
     sb("srv-port").fill("8443")
     server_post("srv-save", "save", error=True)
@@ -329,6 +387,7 @@ def test(browser, root):
     click("client-tab")
     expect(sb("secret")).to_have_value("draft-password")
     click("reset")
+    back()
     click("srv-tab")
     print("PASS default-off LAN server, management port rejection, edit, toggle and separate client/server drafts")
 
@@ -390,6 +449,7 @@ def test(browser, root):
         text, node = server_share(server_id, kind)
         page.set_viewport_size({"width": 1100, "height": 960})
         click("client-tab")
+        click("new")
         if kind != "reality":
             load(re.sub(r"&bt10spki=[^&#]*", "", text), False)
             standard, alt, pem = formats[kind]
@@ -411,6 +471,7 @@ def test(browser, root):
             if source == text:
                 assert share() == text
         click("reset")
+        back()
         click("srv-tab")
     page.once("dialog", lambda d: d.accept())
     server_post(server_action(hy_id, "reset"), "reset")
@@ -453,6 +514,7 @@ def test(browser, root):
     print("PASS three confirmed shares, QR decode, pinned URI and outbound JSON round-trips, key rotation and deletion")
     print("PASS stale server edit/share rejection and eight-server limit")
 
+    click("new")
     for bad in ('{"dns":{}}', '{"type":"http","server":"example.net","server_port":443,"dns":{}}',
                 "trojan://pass@a.example:443?allowInsecure=1", "ss://invalid",
                 f"vless://{UUID}@a.example:8443?type=grpc", "https://example.net/subscription"):
@@ -521,18 +583,12 @@ def test(browser, root):
     expect(sb("import-error")).to_be_visible()
     click("cancel")
     sb("enable").check()
-    sb("port").fill("17300")
-    count = len(calls)
-    click("check")
-    expect(sb("message")).to_contain_text("保留")
-    assert len(calls) == count
-    sb("port").fill("8443")
-    post("check", error=True)
-    expect(sb("message")).to_contain_text("管理")
-    sb("port").fill("7890")
     assert post("save")["mode"] == "mixed"
+    first = reads[-1]["active"]
     expect(sb("secret")).to_have_value("")
     assert stored_node()["outbound"]["uuid"] == UUID
+    edit(first)
+    expect(sb("enable")).to_be_checked()
     for name in ["sni", "host", "path", "server", "server-port"]:
         sb(name).fill("6553" if name == "server-port" else "other.net")
         expect(sb("reenter")).to_be_visible()
@@ -541,28 +597,68 @@ def test(browser, root):
         assert len(calls) == count
         click("reset")
         expect(sb("reenter")).not_to_be_visible()
+        expect(sb("form")).to_be_visible()
     sb("sni").fill("other.net")
     sb("secret").fill(UUID)
     assert post("save")["outbound"]["tls"]["server_name"] == "other.net"
+
+    # Global access settings only update the selected active profile. Neither
+    # a failed save nor a background poll can discard the current port draft.
+    click("access-tab")
+    expect(sb("form")).to_be_hidden()
+    expect(sb("route-form")).to_be_hidden()
+    expect(sb("port")).to_have_value("7890")
+    before = profile.read_bytes()
+    sb("port").fill("17300")
+    count = len(calls)
+    click("access-save")
+    expect(sb("message")).to_contain_text("保留")
+    assert len(calls) == count
+    sb("port").fill("8443")
+    post("access-save", "save", error=True)
+    expect(sb("message")).to_contain_text("管理")
+    click("client-tab")
+    expect(sb("new")).to_be_disabled()
+    expect(action(first, "edit")).to_be_disabled()
+    expect(sb("draft")).to_contain_text("接入")
+    click("resume")
+    expect(sb("port")).to_have_value("8443")
+    click("access-reset")
+    expect(sb("port")).to_have_value("7890")
+    expect(sb("access-save")).to_be_disabled()
+    assert before == profile.read_bytes()
+    sb("port").fill("7891")
+    changed = post("access-save", "save")
+    assert changed["id"] == first and changed["port"] == reads[-1]["port"] == 7891
+    assert changed["outbound"]["uuid"] == MASK and changed["enabled"]
     for mode in ["transparent", "both"]:
         page.locator(f'input[value="{mode}"] + span').click()
-        body = post("save")
+        body = post("access-save", "save")
         assert body["mode"] == mode and body["outbound"]["uuid"] == MASK
         assert stored_node()["outbound"]["uuid"] == UUID
         assert sb("port").is_visible() == (mode == "both")
+    click("client-tab")
     post("toggle", "stop")
     expect(sb("state")).to_have_text("已停用")
+    expect(sb("dns-value")).to_contain_text("直连")
     post("toggle", "start")
+    expect(sb("mode-value")).to_contain_text("同时")
+    status["running"] = True
+    poll()
+    expect(sb("dns-value")).to_contain_text("当前节点")
+    status.clear()
     print("PASS mode selection, port conflicts, saved UUID reuse, TLS/WS/endpoint re-entry, service control")
+    edit(first)
     load(samples["shadowsocks"])
     sb("tag").fill('<img src=x onerror="window.xss=1">')
     post("save")
     expect(sb("active")).to_contain_text("<img")
     assert not page.evaluate("window.xss")
+    edit(first)
     sb("tag").fill("东京 01")
     assert post("save")["outbound"]["password"] == MASK
     assert stored_node()["outbound"]["password"] == "example"
-    first = reads[-1]["active"]
+    edit(first)
     text = share()
     assert text.startswith("ss://") and calls[-1] == dict(action="share", target="outbound", id=first, revision=reads[-1]["revision"])
     click("add-relay")
@@ -574,6 +670,7 @@ def test(browser, root):
     load(text)
     assert post("save")["relay"]["password"] == "p@ss?# +"
     expect(sb("relay-secret")).to_have_value("")
+    edit(first)
     relay_link = share(True)
     assert relay_link.startswith("socks5://") and calls[-1] == dict(action="share", target="relay", id=first, revision=reads[-1]["revision"])
     assert post("check")["relay"]["password"] == MASK
@@ -611,8 +708,9 @@ def test(browser, root):
         click("dismiss")
 
     # An independent URI parser must recover both original links, including special characters.
+    back()
     count = len(calls)
-    sb("nodes").locator(f'[data-id="{first}"] [data-action="share"]').click()
+    action(first, "share").click()
     expect(sb("include-relay")).to_be_checked()
     assert len(calls) == count
     click("reveal")
@@ -634,6 +732,8 @@ def test(browser, root):
     assert qr.suggested_filename.endswith(".png")
     click("dismiss")
     expect(sb("link")).to_have_value("")
+    expect(sb("form")).to_be_hidden()
+    edit(first)
     load(chain, valid=False, relay=True)
     load(lines, valid=False)
     load(chain + "%0A" + relay_link, valid=False)
@@ -679,18 +779,26 @@ def test(browser, root):
     expect(sb("relay-fields")).to_be_visible()
     print("PASS masked sharing with confirmation, QR download/upload, relay add/remove and async test feedback")
 
-    def row(node_id):
-        return sb("nodes").locator(f'[data-id="{node_id}"]')
-
-    def action(node_id, verb):
-        return row(node_id).locator(f'[data-action="{verb}"]')
-
+    back()
     expect(sb("nodes").locator(".sb-node")).to_have_count(1)
     expect(row(first)).to_have_attribute("aria-current", "true")
     expect(row(first)).to_contain_text("relay.example.net")
     expect(page.locator('[name="strategy"][value="global"]')).to_be_checked()
     expect(sb("regional")).to_be_hidden()
+    count = len(calls)
+    click("import-new")
+    sb("source").fill(samples["http"])
+    page.locator("#sb-import-form [type=submit]").click()
+    expect(sb("form")).to_be_visible()
+    expect(sb("type")).to_have_value("http")
+    expect(sb("enable")).to_be_hidden()
+    expect(sb("secret")).to_have_value("密碼+@")
+    page.once("dialog", lambda d: d.accept())
+    back()
+    expect(sb("secret")).to_have_value("")
+    assert len(calls) == count and profile.read_bytes() == previous
     click("new")
+    expect(sb("enable")).to_be_hidden()
     expect(sb("server")).to_have_value("")
     expect(sb("relay-fields")).to_be_hidden()
     expect(sb("secret")).to_have_attribute("placeholder", "")
@@ -707,6 +815,36 @@ def test(browser, root):
     expect(row(second)).to_contain_text("香港 02")
     expect(row(second)).to_contain_text("[2001:db8::2]:443")
     count = len(calls)
+    # Search filters the rows without changing the active node or exposing credentials.
+    for query, hit, miss in (("RELAY.example", first, second), ("香港", second, first),
+                             ("2001:db8", second, first), ("shadowsocks", first, second)):
+        sb("search").fill(query)
+        expect(row(hit)).to_be_visible()
+        expect(row(miss)).to_be_hidden()
+    sb("search").fill("密碼+@")
+    expect(sb("no-match")).to_be_visible()
+    click("clear-search")
+    expect(sb("search")).to_be_focused()
+    expect(row(first)).to_be_visible()
+    expect(row(second)).to_be_visible()
+    expect(row(first)).to_have_attribute("aria-current", "true")
+    assert len(calls) == count
+    print("PASS local search by name, protocol, IPv6 address and relay, no secrets or state changes")
+    # A late response for a discarded draft must never become the active
+    # node's result when the editor restores that node on return.
+    edit(second)
+    sb("tag").fill("未保存的测速草稿")
+    delayed = []
+    probes.append(delayed.append)
+    with page.expect_request(lambda r: r.method == "POST" and r.post_data_json.get("action") == "test"):
+        click("test")
+    expect(sb("test-result")).to_contain_text("正在测试")
+    page.once("dialog", lambda d: d.accept())
+    back()
+    expect(action(first, "test")).to_be_enabled()
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/singbox.cgi")):
+        delayed[0].fulfill(json=dict(ok=True, latency_ms=314))
+    count = len(calls)
     action(second, "share").click()
     expect(sb("share-name")).to_contain_text("香港 02")
     assert len(calls) == count
@@ -715,19 +853,37 @@ def test(browser, root):
     assert sb("link").input_value().startswith("https://")
     assert calls[-1] == dict(action="share", target="outbound", id=second, revision=reads[-1]["revision"])
     click("dismiss")
+    expect(sb("form")).to_be_hidden()
+    expect(sb("nodes")).not_to_contain_text("314 ms")
+    expect(sb("test-result")).not_to_contain_text("314 ms")
+    print("PASS discarded draft probe cannot label the active node or the next editor")
     probes.append(dict(ok=True,latency_ms=49))
     action(second, "test").click()
     expect(row(second)).to_contain_text("49 ms")
     assert calls[-1]["id"] == second and calls[-1]["revision"] == reads[-1]["revision"]
     assert calls[-1]["outbound"]["password"] == MASK and "relay" not in calls[-1]
-    action(first, "edit").click()
+    expect(sb("form")).to_be_hidden()
+    edit(first)
     expect(sb("relay-fields")).to_be_visible()
-    action(second, "edit").click()
+    back()
+    edit(second)
+    expect(sb("enable")).to_be_hidden()
     expect(sb("relay-fields")).to_be_hidden()
     sb("tag").fill("香港 03")
     assert post("save")["id"] == second
     assert stored_node(second)["outbound"]["password"] == "密碼+@"
     assert stored_node(first)["outbound"]["password"] == "example"
+    assert reads[-1]["active"] == first and reads[-1]["enabled"]
+    # Access changes must target the active node, never the last edited one.
+    nodes = json.loads(profile.read_bytes())["nodes"]
+    click("access-tab")
+    sb("port").fill("7890")
+    request = post("access-save", "save")
+    assert request["id"] == first and request["enabled"]
+    assert all(request[key]["password"] == MASK for key in ("outbound", "relay"))
+    assert json.loads(profile.read_bytes())["nodes"] == nodes
+    click("client-tab")
+    print("PASS independent access settings, active relay preserved after editing a standby node")
     assert post(action(second, "select"), "select")["id"] == second
     expect(row(second)).to_have_attribute("aria-current", "true")
     expect(sb("active")).to_contain_text("香港 03")
@@ -738,6 +894,10 @@ def test(browser, root):
 
     # Model the asynchronous updater without running a network job. Its state
     # changes independently of the profile revision, even during unsaved edits.
+    click("to-route")
+    expect(sb("nodes")).to_be_hidden()
+    expect(sb("form")).to_be_hidden()
+    expect(sb("port")).to_be_hidden()
     before = profile.read_bytes()
     geo = dict(version="2027-01", source="builtin", state="idle", checked=0, error="")
     status["geo"] = geo
@@ -756,7 +916,11 @@ def test(browser, root):
     poll()
     expect(sb("geo-check")).to_be_enabled()
     assert len(calls) == count
+    click("client-tab")
+    edit(first)
     sb("tag").fill("测试更新时保留节点草稿")
+    click("route-tab")
+    expect(page.locator('[name="strategy"][value="regional"]')).to_be_disabled()
     geo_replies.append(dict(ok=True, error=""))
     geo.update(state="updating")
     post("geo-check", "geo_update")
@@ -774,16 +938,26 @@ def test(browser, root):
     geo.update(state="waiting", error="clock")
     poll()
     expect(sb("geo-status")).to_contain_text("校时")
+    expect(sb("draft")).to_contain_text("节点")
+    click("resume")
     expect(sb("tag")).to_have_value("测试更新时保留节点草稿")
     click("reset")
+    back()
+    click("route-tab")
     assert profile.read_bytes() == before
     regional = page.locator('[name="strategy"][value="regional"] + span')
     global_proxy = page.locator('[name="strategy"][value="global"] + span')
     countries = sb("rules").locator(".sb-country")
     targets = sb("rules").locator(".sb-target")
     regional.click()
+    click("client-tab")
     expect(sb("new")).to_be_disabled()
     expect(sb("save")).to_be_disabled()
+    click("access-tab")
+    expect(sb("access-save")).to_be_disabled()
+    expect(sb("draft")).to_contain_text("流量策略")
+    click("resume")
+    expect(sb("regional")).to_be_visible()
     click("proxy-cn")
     page.set_viewport_size({"width":320, "height":840})
     geo_replies.append(dict(ok=True, error=""))
@@ -822,9 +996,12 @@ def test(browser, root):
                     dict(country="JP", target=second), dict(country="US", target=-1)])
     assert post("route-save", "routing")["routing"] == expected
     assert reads[-1]["routing"] == expected
+    click("client-tab")
+    expect(sb("route-value")).to_contain_text("地区")
     action(second, "delete").click()
     expect(sb("message")).to_contain_text("流量策略")
     expect(row(second)).to_be_visible()
+    click("route-tab")
     global_proxy.click()
     assert not post("route-save", "routing")["routing"]["enabled"]
     expect(sb("regional")).to_be_hidden()
@@ -869,9 +1046,11 @@ def test(browser, root):
                   rules=[expected["rules"][0], expected["rules"][2]])
     assert post("route-save", "routing")["routing"] == hidden
     expect(sb("boost")).to_be_hidden()
+    click("client-tab")
     action(second, "delete").click()
     expect(sb("message")).to_contain_text("补强规则")
     expect(row(second)).to_be_visible()
+    click("route-tab")
     regional.click()
     expect(sb("ls-cn")).to_have_value(str(second))
     click("boost-clear")
@@ -926,20 +1105,33 @@ def test(browser, root):
         wrap.append(...td.childNodes);
         td.append(wrap);
     }""")
-    for width in (320, 390, 720, 998, 1100):
-        page.set_viewport_size({"width": width, "height": 840})
-        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
-        expect(sb("save")).to_be_visible()
-        if width < 998:
-            page.evaluate('scrollTo(0, 0)')
-            assert page.locator(".sb-mobile").bounding_box()["y"] >= 0
-            expect(sb("state")).to_be_in_viewport()
+
+    def assert_widths(view, control):
+        for width in (320, 390, 581, 720, 721, 998, 1100):
+            page.set_viewport_size({"width": width, "height": 840})
+            expect(sb(control)).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (view, width)
+            if width < 998:
+                page.evaluate('scrollTo(0, 0)')
+                assert page.locator(".sb-mobile").bounding_box()["y"] >= 0
+                expect(sb("srv-state" if view == "srv" else "state")).to_be_in_viewport()
+
+    sb("active").evaluate("(el) => {el.textContent = '台北'.repeat(10) + ' · SHADOWSOCKS'}")
+    assert_widths("route", "route-form")
+    for view, control in (("access", "port"), ("srv", "srv-new"), ("client", "new")):
+        click(view + "-tab")
+        assert_widths(view, control)
+    edit(first)
+    assert_widths("editor", "save")
+    back()
+    click("route-tab")
     page.evaluate("document.querySelector('#tabMenu').parentElement.style.marginTop = ''")
     assert not errors, errors
     print("PASS literal tag rendering, password masking and responsive widths")
     sb("rules").locator("button").nth(2).click()
     sb("fallback").select_option("-1")
     post("route-save", "routing")
+    click("client-tab")
     page.once("dialog", lambda dialog: dialog.dismiss())
     action(second, "delete").click()
     expect(row(second)).to_be_visible()
@@ -950,6 +1142,7 @@ def test(browser, root):
     action(first, "delete").click()
     expect(sb("message")).to_contain_text("先停用")
     # Competing edit in another admin session. A status poll cannot unlock the old draft.
+    edit(first)
     version = reads[-1]["revision"]
     sb("tag").fill("独立编辑")
     external = dict(action="select", id=first, revision=version)
@@ -991,6 +1184,7 @@ def test(browser, root):
     # video track. No physical camera, permissions, network or QR service.
     page.goto(SOURCE.replace("http://", "https://"))
     expect(sb("state")).to_have_text("已停用")
+    edit(first)
     page.evaluate("""text => {
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = 360;
@@ -1043,14 +1237,33 @@ def test(browser, root):
     page.set_viewport_size({"width":1100,"height":960})
     print("PASS QR camera import, cancellation, late media permission and 320px sharing dialog")
     # The last node is removable only after stopping, and routing may be set without a node.
+    back()
     page.once("dialog", lambda dialog: dialog.accept())
     post(action(first, "delete"), "delete")
     assert reads[-1]["active"] == 0 and reads[-1]["nodes"] == []
     expect(sb("empty")).to_be_visible()
     expect(sb("toggle")).to_be_disabled()
+    click("route-tab")
     global_proxy.click()
     post("route-save", "routing")
     assert not reads[-1]["routing"]["enabled"]
+
+    # A damaged profile must still expose the recovery action in the list
+    # view, with the correct upstream status and without rewriting JFFS.
+    original = profile.read_bytes()
+    profile.write_bytes(b"bad data")
+    page.reload()
+    expect(sb("message")).to_contain_text("DNS 已暂停")
+    expect(sb("dns-value")).to_contain_text("暂停")
+    expect(sb("toggle")).to_have_text("停用代理")
+    assert int(sp.check_output([cli, "dns_mode"])) == -1
+    post("toggle", "stop")
+    expect(sb("message")).to_contain_text("已暂时恢复 DNS 直连")
+    expect(sb("dns-value")).to_contain_text("直连")
+    expect(sb("toggle")).to_be_disabled()
+    assert int(sp.check_output([cli, "dns_mode"])) == 0 and profile.read_bytes() == b"bad data"
+    profile.write_bytes(original)
+    print("PASS DNS overview, damaged profile recovery and temporary direct upstream without overwriting JFFS")
 
     # Exercise UI limits using a valid populated profile read through the native handler.
     catalog = json.loads(profile.read_bytes())
@@ -1064,8 +1277,12 @@ def test(browser, root):
     page.add_init_script("delete Intl.DisplayNames")
     page.set_viewport_size({"width": 320, "height": 640})
     page.reload()
+    click("client-tab")
     expect(sb("nodes").locator(".sb-node")).to_have_count(32)
     expect(sb("new")).to_be_disabled()
+    expect(sb("import-new")).to_be_disabled()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    click("route-tab")
     expect(countries).to_have_count(64)
     expect(sb("add-rule")).to_be_disabled()
     expect(countries.first.locator('option[value="CN"]')).to_contain_text("中国大陆")

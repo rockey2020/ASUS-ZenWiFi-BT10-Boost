@@ -55,14 +55,18 @@
 </div>
 </div>
 <div class="sb-line" id="sb-client-tools">
-<button id="sb-restart" disabled>重启</button>
+<button id="sb-restart" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>重启</button>
 <button id="sb-toggle" class="sb-primary" disabled>启用代理</button>
 </div>
 <div class="sb-line" id="sb-srv-tools" hidden><button id="sb-srv-stop" disabled>全部停用</button></div>
 </header>
-<nav class="sb-line sb-tabs" aria-label="sing-box 功能">
+<nav class="sb-tabs" aria-label="sing-box 功能">
 <button id="sb-client-tab" aria-pressed="true" aria-controls="sb-client">
-<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>客户端</button>
+<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="3"/><circle cx="19" cy="8" r="3"/><circle cx="9" cy="19" r="3"/><path d="m8 6 8 1m1 4-6 6M6 8l2 8"/></svg>节点管理</button>
+<button id="sb-route-tab" aria-pressed="false" aria-controls="sb-route-form">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h3c6 0 4 14 11 14h3m-4-4 4 4-4 4M4 19h3c6 0 4-14 11-14h3m-4-4 4 4-4 4"/></svg>流量策略</button>
+<button id="sb-access-tab" aria-pressed="false" aria-controls="sb-access-form">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h10m6 0h2M3 17h2m6 0h10"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg>接入设置</button>
 <button id="sb-srv-tab" aria-pressed="false" aria-controls="sb-srv">
 <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h1M7 17.5h1"/></svg>服务端</button>
 </nav>
@@ -71,20 +75,38 @@
 启动失败时 DNS 不会回退直连。请检查节点和端口。旧版域名节点需先停用再启用，以获取入口 IP。可查看<a href="/Main_LogStatus_Content.asp">系统日志</a>。
 </div>
 <div id="sb-message" role="alert" hidden><span></span><button id="sb-retry" hidden>重新读取</button></div>
+<div id="sb-draft" hidden><span role="status"></span><button type="button" id="sb-resume">返回修改</button></div>
+<div id="sb-catalog">
+<div id="sb-overview">
+<button type="button" id="sb-to-access"><span>接入方式</span><b id="sb-mode-value">—</b></button>
+<button type="button" id="sb-to-route"><span>流量策略</span><b id="sb-route-value">—</b></button>
+<div><span>AdGuard Home · 上游</span><b id="sb-dns-value">—</b></div>
+</div>
 <section>
 <div class="sb-line sb-between sb-toolbar">
 <h2>节点列表<span id="sb-count"></span></h2>
+<div class="sb-line">
+<button type="button" id="sb-import-new" disabled>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>导入</button>
 <button type="button" id="sb-new" class="sb-primary" disabled>
-<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>新增节点
-</button>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>新增节点</button>
 </div>
-<p id="sb-empty" hidden>还没有节点。可手动填写、粘贴分享链接或扫描二维码导入。保存的首个节点会成为当前节点。</p>
+</div>
+<div id="sb-find" hidden>
+<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+<input id="sb-search" type="search" aria-label="查找节点" placeholder="搜索名称、协议、地址或中转" autocomplete="off" spellcheck="false">
+</div>
+<div class="sb-empty-panel" id="sb-empty" hidden>
+<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="3"/><circle cx="19" cy="8" r="3"/><circle cx="9" cy="19" r="3"/><path d="m8 6 8 1m1 4-6 6M6 8l2 8"/></svg>
+<h3>添加第一个节点</h3><p>点击“导入”粘贴链接、扫描二维码或选择图片，也可手动新增。</p>
+</div>
 <fieldset id="sb-library" disabled>
 <div id="sb-nodes" role="list" aria-label="已保存的节点"></div>
 </fieldset>
-<p id="sb-draft" role="status" hidden></p>
+<div class="sb-empty-panel" id="sb-no-match" hidden><p>找不到匹配的节点</p><button type="button" id="sb-clear-search">清空搜索</button></div>
 </section>
-<form id="sb-route-form" autocomplete="off">
+</div>
+<form id="sb-route-form" hidden autocomplete="off">
 <section>
 <fieldset id="sb-route-edit" disabled>
 <h2>流量策略<span id="sb-strategy-state"></span></h2>
@@ -92,9 +114,9 @@
 <label><input type="radio" name="strategy" value="global" checked><span>全局代理</span></label>
 <label><input type="radio" name="strategy" value="regional"><span>地区分流</span></label>
 </div>
-<p id="sb-global">进入 sing-box 的公网流量默认都由当前节点代理。切回全局代理后，地区规则和补强规则会保留，但不参与分流。</p>
+<p id="sb-global">公网流量走当前节点。已保存的地区和补强规则将暂停生效。</p>
 <div id="sb-regional" hidden>
-<p>按目标 IP 所属地区选择出口。选择“当前节点”时，出口随节点切换。若同时命中直连和代理，优先使用代理。</p>
+<p>按目标 IP 选择出口。“当前节点”跟随切换，固定节点保持不变。</p>
 <div class="sb-line sb-toolbar" id="sb-presets">
 <button type="button" id="sb-bypass-cn">中国大陆直连，其余代理</button>
 <button type="button" id="sb-proxy-cn">中国大陆代理，其余直连</button>
@@ -120,14 +142,17 @@
 <label>DustinWin · 中国大陆 IP<select id="sb-dw-cnip"></select></label>
 <label>Loyalsoldier · 中国大陆 IP<select id="sb-ls-cn"></select></label>
 </div>
-<p>同时命中多个代理时，先按上方补强规则的顺序匹配，再看地区规则。域名规则仅匹配 HTTP 或 SOCKS5 请求中的目标域名，透明代理只匹配 IP。</p>
+<p>代理优先于直连，同类先匹配补强规则。域名规则仅用于含域名的手动代理请求。</p>
 </div>
 </div>
-<div class="sb-line" id="sb-route-actions" hidden>
+<div class="sb-line sb-sticky" id="sb-route-actions" hidden>
 <button type="button" id="sb-route-reset">撤销修改</button>
 <button type="submit" class="sb-primary" id="sb-route-save">保存策略</button>
 </div>
 </fieldset>
+</section>
+<section id="sb-updates">
+<h2>规则库更新</h2>
 <div id="sb-geo" class="sb-database">
 <div class="sb-line sb-between sb-toolbar">
 <h3>地区 IP 库<span id="sb-geo-version"></span></h3>
@@ -152,8 +177,8 @@
 </div>
 </section>
 </form>
-<form id="sb-form" autocomplete="off">
-<fieldset id="sb-edit" disabled>
+<form id="sb-access-form" autocomplete="off" hidden>
+<fieldset id="sb-access-edit" disabled>
 <section>
 <h2>接入方式</h2>
 <div class="sb-modes" role="radiogroup" aria-label="接入方式">
@@ -167,17 +192,35 @@
 <label>代理端口<input id="sb-port" type="number" min="1024" max="65535" value="7890" required></label>
 <p>主局域网内的设备可以使用此地址和端口连接 HTTP 或 SOCKS5 代理，无需登录。</p>
 </div>
-<div class="sb-dns">
-<svg viewBox="0 0 24 24" aria-hidden="true">
-<path d="M12 3 4 6v6q1 6 8 9 7-3 8-9V6Z M8.5 11.5l2.5 2.5 5-5"/>
-</svg>
-<span>AdGuard Home 的上游 DNS 随客户端启停。启用时固定走当前节点及其中转，即使网站直连也一样。代理故障时停止外部解析，停用后恢复直连。IP 仍由华硕 DHCP 分配。</span>
-<p>使用域名节点时，启用前由本机解析节点地址。重启代理可刷新地址。若地址已失效，可改填 IP 或先停用再启用。</p>
-</div>
+<p id="sb-access-empty" hidden>请先保存一个节点，再调整全局接入方式。</p>
 </section>
+<div class="sb-actions">
+<span id="sb-access-info">适用于所有节点</span>
+<div class="sb-line">
+<button type="button" id="sb-access-reset">撤销修改</button>
+<button type="submit" class="sb-primary" id="sb-access-save">保存接入设置</button>
+</div>
+</div>
+</fieldset>
+<section>
+<h2 class="sb-line"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 4 4 8 8 9 4-1 8-5 8-9V6Z"/><path d="m8.5 11.5 2.5 2.5 5-5"/></svg>DNS 与地址分配</h2>
+<dl class="sb-info">
+<div><dt>DNS 过滤</dt><dd>AdGuard Home</dd></div>
+<div><dt>上游 DoH</dt><dd>启用代理后固定走当前节点，停用后恢复直连。</dd></div>
+<div><dt>故障保护</dt><dd>代理故障时暂停上游查询，避免 DNS 泄漏。</dd></div>
+<div><dt>IP 地址</dt><dd>华硕 DHCP</dd></div>
+</dl>
+<p>域名节点在启用前解析。重启代理可刷新地址，地址失效时可改填 IP 或先停用再启用。</p>
+</section>
+</form>
+<form id="sb-form" autocomplete="off" hidden>
+<fieldset id="sb-edit" disabled>
+<div class="sb-edit-head"><button id="sb-back" type="button">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5-7 7 7 7"/></svg>返回列表</button>
+<strong id="sb-editing"></strong></div>
 <section id="sb-editor">
 <div class="sb-line sb-between sb-toolbar">
-<h2>出口节点<span id="sb-editing"></span></h2>
+<h2>出口节点</h2>
 <div class="sb-line">
 <button id="sb-share" type="button">
 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="5" r="3"/><circle cx="18" cy="19" r="3"/><path d="m9 11 6-4m-6 6 6 4"/></svg>分享
@@ -187,6 +230,7 @@
 </button>
 </div>
 </div>
+<p id="sb-edit-note"></p>
 <div id="sb-fields">
 <div class="sb-grid">
 <label>出站协议
@@ -286,15 +330,15 @@
 <div id="sb-srv" hidden>
 <div id="sb-srv-alert" role="alert" hidden></div>
 <div id="sb-srv-message" role="status" hidden></div>
-<section>
+<section id="sb-srv-catalog">
 <div class="sb-line sb-between sb-toolbar">
 <h2>服务端列表<span id="sb-srv-count"></span></h2>
 <button id="sb-srv-new" class="sb-primary" disabled>
 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>创建服务端
 </button>
 </div>
-<p id="sb-srv-info">通过 BT10 连接回家。持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。服务端独立运行，DNS 由 AdGuard Home 处理。</p>
-<p id="sb-srv-empty" hidden>尚未创建服务端。新入口默认停用，选择主局域网即可先在家中测试。</p>
+<p id="sb-srv-info">服务端独立运行。持有凭据的设备可访问家庭局域网、NAS、路由器管理页和公网。</p>
+<p class="sb-empty-panel" id="sb-srv-empty" hidden>尚未创建服务端。新入口默认停用，选择主局域网即可先在家中测试。</p>
 <fieldset id="sb-srv-library" disabled><div id="sb-srv-list" role="list" aria-label="已保存的服务端"></div></fieldset>
 </section>
 <form id="sb-srv-form" autocomplete="off" hidden>
@@ -334,7 +378,7 @@
 <dialog id="sb-dialog" aria-labelledby="sb-import-title">
 <form id="sb-import-form" autocomplete="off">
 <h2 id="sb-import-title">导入单个节点</h2>
-<p>粘贴单个链接、BT10 或 Hiddify 双跳链接、单个 sing-box 出站 JSON，也可以在本机识别二维码。双跳链接会同时填入出口和中转。</p>
+<p>粘贴分享链接或单个出站 JSON。BT10 和 Hiddify 双跳链接会同时填入出口和中转。</p>
 <div class="sb-scan-tools">
 <input id="sb-image" type="file" accept="image/png,image/jpeg,image/webp" hidden>
 <button type="button" id="sb-upload">
@@ -347,7 +391,7 @@
 <p>图片支持 PNG、JPG、WebP，最大 8 MiB。相机扫码需要 HTTPS。</p>
 <video id="sb-video" muted playsinline hidden></video>
 <p id="sb-scan-status" role="status" hidden></p>
-<textarea id="sb-source" rows="5" maxlength="24576" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
+<textarea id="sb-source" placeholder="在这里粘贴链接或 JSON" rows="4" maxlength="24576" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
 <label id="sb-import-cert-row" hidden>配套的公开证书（PEM，最大 2 KiB）。路由器会核对指纹，仅保存公钥校验值和指纹。
 <input type="file" accept=".crt,.pem,.cer" id="sb-import-cert"></label>
 <p id="sb-import-error" role="alert" hidden></p>
@@ -394,7 +438,7 @@
 <p>60 秒后自动关闭。剪贴板和已保存的文件请自行妥善保管。</p>
 </div>
 <p id="sb-share-status" role="status" hidden></p>
-<div class="sb-line">
+<div class="sb-line sb-modal-actions">
 <button id="sb-dismiss" autofocus>关闭</button>
 <button id="sb-reveal" class="sb-primary">显示链接和二维码</button>
 <button id="sb-download" hidden>保存二维码</button>
