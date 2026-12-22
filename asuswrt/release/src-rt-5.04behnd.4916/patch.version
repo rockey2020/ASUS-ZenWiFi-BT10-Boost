@@ -1,0 +1,113 @@
+--- # YAML format
+reference: '$File: //depot/CommEngine/patches/CustomBranches/Asustek/5.04L.04_P3/patch.version $'
+version: '5'
+release: '04'
+extraversion: '04p3'
+
+platforms_in_use:
+# one row per platform starting with hiphen+space e.g. - 63138                     
+- 6813                                                                             
+- 6765                                                                             
+- 6766                                                                             
+- 6764
+
+patches:
+# one row per patch starting with hiphen+space e.g.:
+- {csp: CSxx, ref: RNxx, chg: CLxx} # Mandatory Comment
+
+- {csp: CS00012346734, ref: SWBCACPE-60237, chg: CL498688} # [PP_XPM 6765/66] Defer skb linking to Rx processing instead of rxfill.   
+- {csp: CS00012346734, ref: SWBCACPE-59221, chg: CL498695} # [EDPD] Add support for MLO capable AP's   
+- {csp: CS00012346734, ref: SWBCACPE-60260, chg: CL498857} # [Crossbow] LLC/SNAP Header insertion for WLAN NIC Transmission   
+- {csp: CS00012346734, ref: SWBCACPE-60264, chg: CL498859} # delete LLCSNAP insertion in pktfwd if wfd/archer can support LLCSNAP insertion (wl/shared)   
+- {csp: CS00012346734, ref: SWBCACPE-60264, chg: CL498860} # delete LLCSNAP insertion in pktfwd if wfd/archer can support LLCSNAP insertion (bcm_pktfwd.h)   
+- {csp: CS00012346734, ref: SWBCACPE-60329, chg: CL498862} # [Crossbow] Attach FWQ MPM Buffers directly to SKBs   
+- {csp: CS00012346734, ref: SWBCACPE-60324, chg: CL498865} # wl_spc: wlaffinity changes.   
+- {csp: CS00012346734, ref: SWBCACPE-60324, chg: CL498866} # wl_spc: Improvements and design change.   
+- {csp: CS00012346734, ref: SWBCACPE-60324, chg: CL498867} # wl_spc: condition wlaffinity.   
+- {csp: CS00012346734, ref: SWBCACPE-60302, chg: CL498869} # [UNFWLCFG] Fix a type casting issue by including the needed header file nvram_utils.h. This casting issue caused segfault of command "nvram uloadfil
+- {csp: CS00012346734, ref: SWBCACPE-60403, chg: CL498871} # spc: initialize spc fields on clone.   
+- {csp: CS00012346734, ref: SWBCACPE-60377, chg: CL498872} # [DoX] __rdp_drv_dhd_cpu_tx_send_message,1181: DHD_MSG_TYPE_FLOW_RING_CACHE_FLUSH message failed   
+- {csp: CS00012346734, ref: SWBCACPE-60160, chg: CL498873} # [RDK]Bandwindth downgrading from 40Mhz/80Mhz to 20Mhz after EDPD.   
+- {csp: CS00012346734, ref: SWBCACPE-60330, chg: CL498874} # [6765]dol0: Discard TxS: req_id[0x0], pkt[0x0000000000000000] after edpd up   
+- {csp: CS00012346734, ref: SWBCACPE-60260, chg: CL498876} # [Crossbow] LLC/SNAP Header insertion for WLAN NIC Transmission   
+- {csp: CS00012346734, ref: SWBCACPE-59751, chg: CL498877} # [Userspace] Fix compiler warnings in unfnvram   
+- {csp: CS00012346734, ref: SWBCACPE-60383, chg: CL498879} # check clean fails for 64bit eap build profile   
+- {csp: CS00012346734, ref: SWBCACPE-60461, chg: CL498880} # [Userspace][OPENSSL] MODULESDIR should be /lib64 when using 64B and /lib in 32bits mode.   
+- {csp: CS00012346734, ref: SWBCACPE-60455, chg: CL498881} # [DoX] Radio Re-Initialization causes memory leakage   
+- {csp: CS00012346734, ref: SWBCACPE-60511, chg: CL498882} # [DoX] crossbow_fw_dhd_tx_post_cpu_message_processing,1665] ERROR: level = 15903   
+- {csp: CS00012346734, ref: SWBCACPE-60327, chg: CL498883} # CROSSBOW needs crash log   
+- {csp: CS00012346734, ref: SWBCACPE-59976, SWBCACPE-60091, chg: CL498893} # [RDKB][kirkstone-2023q4]build failure-bsp   
+- {csp: CS00012346734, ref: SWBCACPE-60441, chg: CL498896} # Removing error print for buffer allocation failure   
+- {csp: CS00012346734, ref: SWBCACPE-60417, chg: CL498897} # CROSSBOW: Recycling packets immediately to bpm when crossbow sees more than rxq_max_pkts packets from WLAN   
+- {csp: CS00012346734, ref: SWBCACPE-60493, chg: CL498900} # [DoX] crossbow_wlan_tx_pktlist_add_fkb() may free FKBs as SKBs, causing buffer corruption   
+- {csp: CS00012346734, ref: SWBCACPE-59887, SWBCACPE-58679, SWBCACPE-57587, chg: CL498904} # [Kirkstone 2023q4][RDKB ]- kirkstone WLTOB build failure-BSP.   
+- {csp: CS00012346734, ref: SWBCACPE-60431, SWBCACPE-60430, chg: CL498905} # [EDPD][Repeater]wl0.1 bssid is 00:00:00:00:00:00 after edpddn and then edpdup   
+- {csp: CS00012346734, ref: SWBCACPE-60718, chg: CL498907} # [Crossbow] Improve FWQ and STQ interrupt handling   
+- {csp: CS00012346734, ref: SWBCACPE-60718, chg: CL498908} # [Crossbow] Improve FWQ and STQ interrupt handling   
+- {csp: CS00012346734, ref: SWBCACPE-60790, chg: CL498912} # [WLAN/dorel] Fix no such linux-postbuild.sh issue.   
+- {csp: CS00012346734, ref: SWBCACPE-60511, chg: CL498915} # [DoX] crossbow_fw_dhd_tx_post_cpu_message_processing,1665] ERROR: level = 15903   
+- {csp: CS00012329535, ref: SWBCACPE-59921, chg: CL499340} # [BQ16][WAR] add MPM buffer allocation retry for RDD RxPost init failure
+- {csp: CS00012345839, ref: SWBCACPE-61340, chg: CL499671} # fix spu_blog_evict() to avoid IPSec throughput drop on 6764L
+- {csp: CS00012346734, ref: SWBCACPE-61890, chg: CL504654} # 6764, 6765 and 6766 CPU cooling issue
+- {csp: CS00012355816, ref: SWBCACPE-61941, chg: CL505601} # update BCM6766/6765/6764 PMC firmware and BCM thermal driver
+- {csp: CS00012356352, ref: SWBCACPE-62305, chg: CL507844} # [54904][50904] Port link down cause other port link flipping
+- {csp: CS00012355898, ref: SWBCACPE-61627, chg: CL514771} # [6765][IPsec offload]traffic stalls with SVQ block disabled (no license)
+- {csp: CS00012355910, ref: SWBCACPE-62923, chg: CL516996} # add acceleration of SPU US traffic received from WAN interface
+- {csp: CS00012346734, ref: SWBCACPE-57447, chg: CL520116} # bootup failed issue, 2 DUTs cannot boot up into uboot
+- {csp: CS00012346734, ref: SWBCACPE-63656, chg: CL520119} # WAR for MXIC parallel NAND false trigger to mark bad block
+- {csp: CS00012328388, ref: SWBCACPE-54103, chg: CL522209} # [ASUS] Bypass fcache for Wireguard traffic
+- {csp: CS00012227707, ref: SWBCACPE-49992, chg: CL522220} # [JIRA SWBCACPE-49992][Chi-Ting (Angus) Peng] [IPv6] [NAT] Cannot forward ipv6 traffic if setting LAN address as ULA
+- {csp: CS00012366280, ref: SWBCACPE-58727, chg: CL523100} # [50901E]100M link flapping when EEE is enabled
+- {csp: CS00012366280, ref: SWBCACPE-60592, chg: CL523100} # [PHY] Firmware update
+- {csp: CS00012366280, ref: SWBCACPE-60708, chg: CL523103} # [XGPHY][MDIO][BCM67XX/49XX/63XXX/6813] DTSI mdiosf2 block missing label
+- {csp: CS00012366280, ref: SWBCACPE-60898, chg: CL523105} # Third party XGPHY SGMII AN mode support
+- {csp: CS00012374657, ref: SWBCACPE-63776, chg: CL524478} # Support eMMC oops
+- {csp: CS00012381594, ref: SWBCACPE-     , chg:         } # JIRA:BCAWLAN-272528 RB:212523 - [MLO] console is flooding
+- {csp: CS00012357229, ref: SWBCACPE-64823, chg: CL530986} # Operations of ‘nvram get or set’ will be blocked sometimes
+- {csp: CS00012346734, CS00012385541, CS00012372432, ref: SWBCACPE-64996, chg: CL532459} # WAR for MXIC parallel NAND, using 0xFF instead of 0x00 in the unuse field of uboot env to reduce write workload.
+- {csp: CS00012384485, ref: SWBCACPE-63644, chg: CL535096} # [84991][Niihau] Driver Porting
+- {csp: CS00012384485, ref: SWBCACPE-64489, chg: CL535096} # Multicast PHY address conflicting with unicast PHY address
+- {csp: CS00012384485, ref: SWBCACPE-63644, chg: CL535215} # [84991][Niihau] Driver Porting: Update 84991 firmware version comments to match the actual firmware
+- {csp: CS00012380379, ref: SWBCACPE-65852, chg: CL541337} # [IPsec offload]do not offload US encryption flow if header mod required
+- {csp: CS00012400528, ref: SWBCACPE-66199, chg: CL546205} # Router would have hundreds of read at Block 0~6 of flash during boot
+- {csp: CS00012372432, ref: SWBCACPE-61512, chg: CL522044} #  spc: Better SPC aggregation for archer
+- {csp: CS00012372432, ref: SWBCACPE-59687, chg: CL526246} # Add ingress QoS support under crossbow
+- {csp: CS00012398470, ref: SWBCACPE-65569, chg: CL546087} # Task Manager crash with Dual DoX radios
+- {csp: CS00012398470, ref: SWBCACPE-66275, chg: CL546090} # Tunnel Flow Miss infinite loop
+- {csp: CS00012397984, ref: SWBCACPE-66133, chg: CL547240} # [84991] Firmware is loaded twice
+- {csp: CS00012397984, ref: SWBCACPE-65774, chg: CL547240} # [Niihau][84991] Firmware 0.2.0 and Driver 1.0 update
+- {csp: CS00012395579, ref: SWBCACPE-66570, chg: CL553934} # SPI mem transfer cannot spi_sync during mtdoops
+- {csp: CS00012395579, ref: SWBCACPE-65374, chg: CL554345} # [676x][MTDOOPS][SPINAND] Kernel crash log not generated under core.new
+- {csp: CS00012404855, ref: SWBCACPE-67758, chg: CL557409} # [EMMC] 'gpt' kernel command line parameter interferes with MBR formatted block devices
+- {csp: CS00012372432, ref: SWBCACPE-61059, chg: CL526240} # [WLAN] Fix the binary compat issue in customer builds (6764L & 6765)
+- {csp: CS00012372432, ref: SWBCACPE-60742, chg: CL526254} #  armtf: Core dump fails for external abort
+- {csp: CS00012372432, ref: SWBCACPE-61094, chg: CL526256} #  Added bash scripts for UBUS transaction capturing
+- {csp: CS00012372432, ref: SWBCACPE-61600, chg: CL526257} # [WLAN] [WLAN PATCH][SELF-APPROVE release admin] Adjust for WLAN 23.2.2-rc1 release (No-Source-Release)
+- {csp: CS00012372432, ref: SWBCACPE-62107, chg: CL526265} # [uboot][63xx/67xx/49xx/6813][Serdes][XGPHY] data path failure with link down & up
+- {csp: CS00012372432, ref: SWBCACPE-62635, chg: CL526267} # [WLAN] [WLAN PATCH][SELF-APPROVE release admin] Adjust for WLAN 23.2.2 release (No-Source-Release)
+- {csp: CS00012385541, ref: SWBCACPE-59923, chg: CL533656} # [Jack Chang][UNFWLCFG] check if shmId is -1 when for nvram API. Delete cmsMsgHandle if mdm is not intialized properly in nvram API.
+- {csp: CS00012385541, ref: SWBCACPE-62488, chg: CL533658} # [BPM] Allocate only if requested numbers of buffers are available in BPM base/expansion pool
+- {csp: CS00012385541, ref: SWBCACPE-62833, chg: CL533660} # wlaffinity error when value is in hex format
+- {csp: CS00012385541, ref: SWBCACPE-62623, chg: CL533664} # [WLAN][RDK] get rid of wlssk error messages during boot.
+- {csp: CS00012385541, ref: SWBCACPE-63034, chg: CL533676} # [William Zhang][u-boot]Incorrect ddr address mapping for bank and bank group causes system performance degrade. (Merging using WLANPATCH504L04P2>WLANPATCH504L04P3) (No-Source-Release)
+- {csp: CS00012385541, ref: SWBCACPE-63146, chg: CL533678} # [6764L] NIC driver is loaded for 6726 instead of dhd driver due to missing rtecdc.bin in image.
+- {csp: CS00012385541, ref: SWBCACPE-63556, chg: CL533679} # [RDKB]CMWIFI:skip rc restart if there is no nvram changes.
+- {csp: CS00012385541, ref: SWBCACPE-60156, chg: CL533684} # [6765REF1] Create a new board ID for 6765REF1 Shared reference clock design
+- {csp: CS00012385541, ref: SWBCACPE-63808, chg: CL533685} # [RDK]Start sevice after wifi agent finish configuraiton.
+- {csp: CS00012373165, ref: SWBCACPE-64001, chg: CL533687} #  [EDPD] Add option to disable persistency
+- {csp: CS00012368363, ref: SWBCACPE-65013, chg: CL542137} # DAC Cable configuration optimization
+- {csp: CS00012368363, ref: SWBCACPE-61820, chg: CL542137} # [Serdes][SFP] Command blocked long time with SFP module plugged
+- {csp: CS00012404006, ref: SWBCACPE-66199, chg: CL549661} # reduce spinand reads during boot
+- {csp: CS00012397872, ref: SWBCACPE-67669, chg: CL553856} # [Enet] enable NETIF_F_HIGHDMA for SW_GSO
+- {csp: CS00012410790, ref: SWBCACPE-61119, chg: CL558132} # [GPON]Setting the traffic descriptor does not take effect in the egress_tm
+- {csp: CS00012409584, ref: SWBCACPE-68470, chg: CL561294} # Add extra dac code room to support FB voltages between 0.4V to 0.65V
+- {csp: CS00012419026, ref: SWBCACPE-68752, chg: CL563641} # [uboot] add uboot env to ignore the active_port check
+- {csp: CS00012412229, ref: SWBCACPE-67931, chg: CL564412} # [Archer][Ingress Qos]: Fragmented UDP packets go into the ENET RXQ[0] unexpectedly
+- {csp: CS00012412229, ref: SWBCACPE-67931, chg: CL564586} # [CROSSBOW][Ingress Qos]: Fragmented UDP packets go into the ENET RXQ[0] unexpectedly
+- {csp: CS00012428350, ref: SWBCACPE-69671, chg: CL572223} # Fix warning "protocol 0000 is buggy, dev archer"
+- {csp: CS00012435149, ref: SWBCACPE-70281, chg: CL580627} # Add workaround in DDR Shmoo library for Nanya DDR4 chip parity log bug.
+- {csp: CS00012412229, ref: SWBCACPE-68839, chg: CL581642} # [GT7][CROSSBOW] WAN to LAN throughput drop
+- {csp: CS00012431412, ref: SWBCACPE-70378, chg: CL584490} # [RT-BE88U][bcm6726x]MTK STA failed to get IP from RT-BE88U - fix an issue with HW GSO host code , by avoiding modifcations to cloned packets
+- {csp: CS00012440238, ref: SWBCACPE-71564, chg: CL590976} # [GS7_PRO_MAX] BCM84991/SFP+ COMBO function support
+- {csp: CS00012442086, ref: SWBCACPE-71716, chg: CL596395} # [ethswctl] disable pause (pause -v 0) showing error on GPHY port
+- {csp: CS00012455534, ref: SWBCACPE-73532, chg: CL606799} # [Runner][GEN6] Egress queue can get disabled when switching from a rate limiting configuration to no rate limiting
