@@ -18,15 +18,22 @@ int main(int argc, char **argv)
 	if (argc != 2) return 1;
 	signal(SIGCHLD,reap);
 	if (!strcmp(argv[1],"render")) return sb_render(ip);
-	if (!strcmp(argv[1],"schedule")) { sb_geo_schedule(); return 0; }
+	if (!strcmp(argv[1],"schedule")) { sb_geo_schedule(0); return 0; }
+	if (!strcmp(argv[1],"schedule_feeds")) { sb_geo_schedule(1); return 0; }
+	if (!strcmp(argv[1],"feeds_version")) {
+		char feeds[13];
+		if (sb_settings(&enabled,&mode,&port,NULL,NULL,feeds)) return 1;
+		puts(feeds);
+		return 0;
+	}
 	if (!strcmp(argv[1],"geo_version")) {
 		int version;
-		if (sb_settings(&enabled,&mode,&port,NULL,&version)) return 1;
+		if (sb_settings(&enabled,&mode,&port,NULL,&version,NULL)) return 1;
 		printf("%d\n",version);
 		return 0;
 	}
 	if (!strcmp(argv[1],"settings")) {
-		if (sb_settings(&enabled,&mode,&port,NULL,NULL)) return 1;
+		if (sb_settings(&enabled,&mode,&port,NULL,NULL,NULL)) return 1;
 		printf("%d %d %d\n",enabled,mode,port);
 		return 0;
 	}

@@ -14,6 +14,7 @@
 | AdGuard Home | v1.0.3，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) · [本仓库内的程序、对应源码和配置](asuswrt/release/src/router/adguardhome/) |
 | sing-box | v1.14.10，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) · [二进制、源码与校验说明](asuswrt/release/src/router/singbox/SOURCES.md) |
 | 地区分流 | DB-IP Country Lite，内置 2026-12，按月更新，250 个国家和地区 | [IP Geolocation by DB-IP](https://db-ip.com/) · [离线规则、CC BY 4.0 授权及复现方法](asuswrt/release/src/router/singbox/geo/SOURCES.md) |
+| 分流补强 | DustinWin 代理域名、中国大陆域名及 IP，Loyalsoldier 中国大陆 IP | [快照来源、许可证与复现方法](asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 | DNS 过滤规则 | 五份 2026-12-22 核对的快照 | [来源记录](asuswrt/release/src/router/adguardhome/SOURCES.txt) · [校验值](asuswrt/release/src/router/adguardhome/SHA256SUMS) |
 
 原始华硕 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。可用 `git log --oneline` 找到独立的原始导入提交 `98ae5f2d8` 和 AdGuard Home 集成提交 `952cf82c2`。
@@ -64,8 +65,24 @@
 - **节点列表**最多保存 32 个出口，每个可带一个独立中转。首个节点自动成为当前节点。之后新增、编辑备用节点不会切换出口，按 **切换** 才会更改当前节点。接入方式、监听端口和服务开关由全部节点共用。**测试** 经指定节点和其中转发起，不受地区策略影响。
 - **全局代理**是初始策略。进入 sing-box 的公网流量都走当前节点。**地区分流**对手动和透明两种入口都生效。点 **添加地区**，按目标 IP 所属国家或地区配置 **直连**、**代理 · 当前节点** 或指定已保存的节点。最多保存 64 条不同地区的规则。其他地区和未知 IP 默认使用当前节点，也可改为直连或固定节点。点 **保存策略** 生效。
 - 例如，将中国大陆设为直连、新加坡设为固定节点、其他地区保留当前节点。之后切换当前节点，新加坡仍使用原指定节点。切回全局代理会保留分流规则。删除被引用的节点前，先在策略中移除相关引用并保存，包括其他地区的默认出口。删除当前节点前需先切换到另一个节点，最后一个节点需先停用服务。
-- **按目的 IP 判断**，与客户端所在位置、节点名称、网站域名后缀无关。内置的 DB-IP 离线快照覆盖 IPv4 和 IPv6，按已配置地区加载。IP 归属可能与物理位置不同。一个域名解析到多个地区时，sing-box 为整条连接选择一个出口。显式代理规则按列表顺序优先，其次匹配任意显式直连规则，均未命中才走默认出口。跨地区 CDN 可能经直连访问另一个未配置地区的 IP。需要始终走代理时请用全局代理。
+- **地区规则按目的 IP 判断**，与客户端所在位置、节点名称、网站域名后缀无关。内置的 DB-IP 离线快照覆盖 IPv4 和 IPv6，按已配置地区加载。IP 归属可能与物理位置不同。一个域名解析到多个地区时，sing-box 为整条连接选择一个出口。显式代理规则优先，补强规则在地区规则之前，其次匹配任意显式直连规则，均未命中才走默认出口。跨地区 CDN 可能经直连访问另一个未配置地区的 IP。需要始终走代理时请用全局代理。
 - 地区规则在本地 DNS 解析和内网地址检查后执行。选择直连不会改变 AdGuard Home 的解析路径、广告过滤或华硕 DHCP。
+
+### DustinWin 和 Loyalsoldier 规则补强
+
+进入 **VPN → sing-box → 流量策略 → 地区分流 → 规则补强**。四项初始均为 **不启用**，可以分别选择 **直连**、**代理 · 当前节点** 或固定节点。点 **大陆直连，代理域名走当前节点** 可一次填入下表的出口，再点 **保存策略** 生效。快捷设置和 **清空补强** 只影响这四项，已有的地区规则和未命中出口保持原样。切回全局代理会保留补强设置，停止加载这些规则。
+
+| 规则 | 内置文件 | 快捷设置 |
+| --- | --- | --- |
+| DustinWin 代理域名 | `proxy.srs` | 当前节点 |
+| DustinWin 中国大陆域名 | `cn.srs` | 直连 |
+| DustinWin 中国大陆 IP | `cnip.srs` | 直连 |
+| Loyalsoldier 中国大陆 IP | `srs/cn.srs` | 直连 |
+
+- 两家 IP 库都支持 IPv4 和 IPv6，覆盖范围有重叠。Loyalsoldier 使用 BGP 已宣告前缀，DustinWin 覆盖面较广。域名匹配只对 HTTP 或 SOCKS5 客户端传给路由器的目标域名生效。透明代理和直接提供 IP 的请求按目标 IP 分流。没有启用流量嗅探。
+- **匹配优先级**取决于出口和规则顺序。先执行 DNS 端口、AdGuard Home 解析和内网地址保护。显式代理优先于显式直连。同为代理时先按上表顺序匹配，再按地区列表顺序匹配。全部未命中才使用其他地区和未知 IP 的出口。补强只用于选路，不向 AdGuard Home 添加广告名单。
+- **补强规则库**显示当前四份文件的组合指纹。代理运行、系统校时完成、启用地区分流且至少使用一项补强后，每 24 小时从 GitHub 检查整套规则。也可单独点 **立即检查**。检查会下载四个固定文件，流量约 0.6 MiB 加上发布元数据，内容相同不写闪存。检查和更新进度独立于下方的 DB-IP 月度库。
+- 内置快照可直接使用。更新通过 HTTPS 比对 DustinWin 发布清单的 SHA-256 和 Loyalsoldier 的 Git 文件标识，检查 SRS 格式，在内容改变时调用 `sing-box check`。全部成功后才切换到备用目录。空间不足、网络中断、发布清单与文件暂未同步等情况均保留原库。持久目录为 `/jffs/bt10-singbox/feeds-a` 与 `feeds-b`，写入前要求至少 8 MiB 可用，检测到损坏会使用内置规则。正在使用补强时，版本变化会使 sing-box 重启一次，已有代理连接可能中断。
 
 ### 地区 IP 库更新
 
@@ -121,7 +138,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
 
-含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R4 自动更新版时，保留 39437 原厂固件的余量约 8.4–10.5 MiB。若另一份是仅含 AdGuard Home 的增强固件，预计短缺 1.0–3.2 MiB。若是含 sing-box 的 R1 或 R2，预计短缺 11.3–13.3 MiB。保留 R3 或 R4 时预计短缺 14.8–17.0 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
+含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码默认卷估算，写入 R5 时保留 39437 原厂固件余量约 7.9–9.9 MiB。若保留仅含 AdGuard Home 的增强固件，预计短缺 1.6–3.6 MiB。保留 R1 或 R2 时预计短缺 11.9–13.8 MiB，保留 R3 或 R4 时预计短缺 15.4–17.4 MiB，保留两份 R5 时预计短缺 16.0–17.9 MiB。请以设备实际分区和坏块情况为准。未核实容量前请勿直接升级，切勿删除系统卷或绕过升级校验。
 
 ## 运行回归测试
 
@@ -181,11 +198,15 @@ python3 singbox/tests/probe.py "$SING_BOX"
 使用主机版 sing-box、libcurl、zlib、OpenSSL、json-c 的开发文件和 Python 3。将 `DBIP_CSV` 指向 [复现说明](asuswrt/release/src/router/singbox/geo/SOURCES.md) 中固定的 2026-12 CSV.gz 文件。测试在临时目录中回放归档和模拟月份，无需等待下月，也不会改动真实设备的时间。
 
 ```bash
+python3 -B singbox/feeds/verify.py "$SING_BOX"
+python3 -B singbox/tests/feeds.py
 python3 -B singbox/tests/geo_fetch.py
 python3 -B singbox/tests/geo_convert.py "$SING_BOX" "$DBIP_CSV"
 python3 -B singbox/tests/geo_update.py "$SING_BOX" "$DBIP_CSV"
 ```
 
 ## 许可证
+
+补强规则的授权与原始归属见 [DustinWin 的 GPL v3 和 Loyalsoldier 的 CC BY-SA 4.0 说明](asuswrt/release/src/router/singbox/feeds/NOTICE.txt)。
 
 根目录 [LICENSE](LICENSE) 保留仓库原有授权。华硕和其他第三方代码遵循各自许可证，见 [ASUSWRT 授权说明](asuswrt/License)、各源码目录、[sing-box 授权说明](asuswrt/release/src/router/singbox/LICENSE) 及 [AdGuard Home 和过滤规则许可证](asuswrt/release/src/router/adguardhome/licenses/)。

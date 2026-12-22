@@ -216,8 +216,8 @@ static Json *read_private_json(const char *path)
 	return o;
 }
 
-#include "catalog.h"
 #include "geo/store.h"
+#include "catalog.h"
 #include "geo/job.h"
 
 static Json *read_profile(void)
@@ -282,14 +282,19 @@ int sb_owned(pid_t pid)
 	       a.st_ino == b.st_ino && a.st_dev == b.st_dev;
 }
 
-int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version)
+int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version, char *feeds)
 {
 	Json *o = read_profile();
 	if (!o) return -1;
 	*enabled = json_object_get_boolean(get(o,"enabled"));
 	*mode = mode_of(o);
-	if (geo_version) *geo_version = json_object_get_boolean(get(get(o,"routing"),"enabled"))
-		? geo_active(0).version : 0;
+	Json *routing=get(o,"routing");
+	int regional=json_object_get_boolean(get(routing,"enabled"));
+	if (geo_version) *geo_version=regional ? geo_active(0).version : 0;
+	if (feeds) {
+		*feeds=0;
+		if (regional && count(get(routing,"boost"))>0) feeds_version(feeds,feeds_active(0));
+	}
 	if (generation && number(o,"generation")) *generation = number(o,"generation");
 	*port = json_object_get_int(get(o,"port"));
 	json_object_put(o);
@@ -349,8 +354,27 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 	return 1;
 }
 
-/* Static IP rules are evaluated after resolution and all DNS/private-address
- * exclusions. Only referenced destinations load rule files or extra nodes. */
+static int set_route(Json *route, int active, Json *rule, const char *name, const char *dir)
+{
+	char path[512],tag[32];
+	if (snprintf(path,sizeof(path),"%s/%s.srs",dir,name)>=(int)sizeof(path) || access(path,R_OK))
+		return 0;
+	Json *set=parse("{\"type\":\"local\",\"format\":\"binary\"}");
+	if (!set) return 0;
+	json_object_object_add(set,"tag",json_object_new_string(name));
+	json_object_object_add(set,"path",json_object_new_string(path));
+	json_object_array_add(get(route,"rule_set"),set);
+	Json *choice=json_object_new_object();
+	node_tag(tag,sizeof(tag),number(rule,"target"),active,0);
+	json_object_object_add(choice,"rule_set",json_object_new_string(name));
+	json_object_object_add(choice,"action",json_object_new_string("route"));
+	json_object_object_add(choice,"outbound",json_object_new_string(tag));
+	json_object_array_add(get(route,"rules"),choice);
+	return 1;
+}
+
+/* Always resolve through AdGuard and reject private/DNS destinations before
+ * any optional domain/IP rule. The global mode never loads additional sets. */
 static int add_routes(Json *root, Json *profile)
 {
 	Json *policy = get(profile,"routing"), *nodes = get(profile,"nodes");
@@ -370,32 +394,27 @@ static int add_routes(Json *root, Json *profile)
 	}
 	node_tag(tag,sizeof(tag),number(policy,"fallback"),active,0);
 	json_object_object_add(route,"final",json_object_new_string(tag));
-	if (count(rules)) json_object_object_add(route,"rule_set",json_object_new_array());
+	int use_feeds=count(get(policy,"boost"))>0;
+	if (!count(rules) && !use_feeds) return 1;
+	json_object_object_add(route,"rule_set",json_object_new_array());
+	const char *extra=use_feeds ? feeds_slot(feeds_active(1).slot) : NULL;
 	struct geo_marker active_db=geo_active(1);
 	const char *dir=active_db.slot<0 ? SB_GEO_DIR : geo_slot(active_db.slot);
-	/* A hostname may return several A/AAAA records. sing-box matches any
-	 * of them, then chooses a single route. Prefer explicit proxy rules
-	 * over direct ones, preserving the user's order within each group. */
+	/* A hostname may resolve to several countries. Explicit proxy routes
+	 * always precede direct routes. Within each group use the fixed list
+	 * of supplemental rules first, then the user's country order. */
 	for (int direct=0; direct<=1; ++direct) {
+		for (const char *p=SB_FEEDS; use_feeds && *p; p=set_next(p)) {
+			char name[16];
+			snprintf(name,sizeof(name),"%.*s",(int)strcspn(p," "),p);
+			Json *rule=boost_rule(policy,name);
+			if (rule && (number(rule,"target")==0)==direct &&
+			    !set_route(route,active,rule,name,extra)) return 0;
+		}
 		for (int i=0; i<count(rules); ++i) {
-			Json *rule = json_object_array_get_idx(rules,i);
-			if ((number(rule,"target")==0) != direct) continue;
-			const char *cc = str(rule,"country");
-			char path[sizeof(SB_GEO_DIR)+sizeof(GEO_SLOT_A)+16];
-			snprintf(path,sizeof(path),"%s/%.2s.srs",dir,cc);
-			if (access(path,R_OK)) return 0;
-			Json *set = parse("{\"type\":\"local\",\"format\":\"binary\"}");
-			if (!set) return 0;
-			json_object_object_add(set,"tag",json_object_new_string(cc));
-			json_object_object_add(set,"path",json_object_new_string(path));
-			json_object_array_add(get(route,"rule_set"),set);
-
-			Json *choice = json_object_new_object();
-			node_tag(tag,sizeof(tag),number(rule,"target"),active,0);
-			json_object_object_add(choice,"rule_set",json_object_new_string(cc));
-			json_object_object_add(choice,"action",json_object_new_string("route"));
-			json_object_object_add(choice,"outbound",json_object_new_string(tag));
-			json_object_array_add(get(route,"rules"),choice);
+			Json *rule=json_object_array_get_idx(rules,i);
+			if ((number(rule,"target")==0)==direct &&
+			    !set_route(route,active,rule,str(rule,"country"),dir)) return 0;
 		}
 	}
 	return 1;
@@ -545,7 +564,8 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	copy_key(response,profile,"routing");
 	copy_key(response,profile,"revision");
 	json_object_object_add(response,"regions",region_list());
-	json_object_object_add(response,"geo",geo_info());
+	json_object_object_add(response,"geo",geo_info(0));
+	json_object_object_add(response,"feeds",geo_info(1));
 	json_object_object_add(response,"version",json_object_new_string(SB_VERSION));
 	json_object_object_add(response,"running",json_object_new_boolean(running));
 	json_object_object_add(response,"failed",json_object_new_boolean(!running && !access(SB_RUNTIME "/failed",F_OK)));
@@ -677,8 +697,8 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		goto done;
 	}
 	json_object_object_del(p,"revision");
-	if (!strcmp(action,"geo_update")) {
-		err = fields(p,"action") ? geo_launch(0) : "Invalid update request";
+	if (word(action,"geo_update feeds_update")) {
+		err = fields(p,"action") ? geo_launch(0,!strcmp(action,"feeds_update")) : "Invalid update request";
 		goto done;
 	}
 	if ((json_object_object_get_ex(p,"id",&value)

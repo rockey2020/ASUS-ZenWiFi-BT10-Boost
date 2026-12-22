@@ -57,6 +57,7 @@ def test(browser, root):
     cli = root / "cli"
     sp.run(["cc", "-std=gnu99", f'-DSB_ROOT="{root}"', f'-DSB_BINARY="{EXE}"',
             f'-DSB_GEO_DIR="{HERE.parent / "geo/rules"}"',
+            f'-DSB_FEEDS_DIR="{HERE.parent / "feeds"}"',
             HERE / "config.c", HERE.parent / "config.c", "-o", cli, *json_flags(root), "-lssl", "-lcrypto"], check=True)
     profile = root / "jffs/bt10-singbox/profile.json"
 
@@ -68,7 +69,7 @@ def test(browser, root):
     page = browser.new_page(viewport={"width": 1100, "height": 960})
     page.set_default_timeout(4500)
     calls, errors, reads, status, probes = [], [], [], {}, []
-    geo_replies = []
+    geo_replies, feed_replies = [], []
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def serve(route):
@@ -89,9 +90,10 @@ def test(browser, root):
                     else:
                         assert "id" not in body
                 # Never issue an outbound network request from a browser UI test.
-                if body["action"] == "geo_update":
-                    assert body == dict(action="geo_update", revision=reads[-1]["revision"])
-                    route.fulfill(json=geo_replies.pop(0))
+                if body["action"] in ("geo_update", "feeds_update"):
+                    assert body == dict(action=body["action"], revision=reads[-1]["revision"])
+                    replies = geo_replies if body["action"] == "geo_update" else feed_replies
+                    route.fulfill(json=replies.pop(0))
                     return
                 if calls[-1]["action"] in ("test", "result"):
                     route.fulfill(json=probes.pop(0))
@@ -480,6 +482,88 @@ def test(browser, root):
     regional.click()
     post("route-save", "routing")
     print("PASS GeoIP options from CLI, both presets, fixed/dynamic routes, duplicate and reference guards, global mode")
+    # Supplementary selectors are optional and do not count against the
+    # country rule limit. Both sets of presets must preserve the other draft.
+    sources = ["dw-proxy", "dw-cn", "dw-cnip", "ls-cn"]
+    expect(sb("boost")).to_be_visible()
+    expect(sb("boost-count")).to_have_text("0 / 4")
+    assert all(sb(code).input_value() == "" for code in sources)
+    expect(sb("boost-clear")).to_be_disabled()
+    expect(sb("feeds")).to_be_visible()
+    expect(sb("feeds").locator("a").first).to_have_attribute("href", "https://github.com/DustinWin/ruleset_geodata")
+    expect(sb("feeds").locator("a").last).to_have_attribute("href", "https://github.com/Loyalsoldier/geoip")
+    assert re.fullmatch("[0-9a-f]{12}", reads[-1]["feeds"]["version"])
+    expect(sb("feeds-version")).to_contain_text(reads[-1]["feeds"]["version"])
+    click("boost-preset")
+    expect(sb("boost-count")).to_have_text("4 / 4")
+    assert [sb(code).input_value() for code in sources] == ["-1", "0", "0", "0"]
+    page.once("dialog", lambda dialog: dialog.accept())
+    click("proxy-cn")
+    assert [sb(code).input_value() for code in sources] == ["-1", "0", "0", "0"]
+    click("route-reset")
+    expect(sb("boost-clear")).to_be_disabled()
+    expect(countries).to_have_count(3)
+    click("boost-preset")
+    sb("ls-cn").select_option(str(second))
+    boosted = dict(expected, boost=[dict(source=c, target=t) for c, t in zip(sources, (-1, 0, 0, second))])
+    assert post("route-save", "routing")["routing"] == boosted
+    assert reads[-1]["routing"] == boosted
+    expect(sb("ls-cn")).to_have_value(str(second))
+    sb("rules").locator("button").nth(1).click()
+    global_proxy.click()
+    hidden = dict(enabled=False, fallback=first, boost=boosted["boost"],
+                  rules=[expected["rules"][0], expected["rules"][2]])
+    assert post("route-save", "routing")["routing"] == hidden
+    expect(sb("boost")).to_be_hidden()
+    action(second, "delete").click()
+    expect(sb("message")).to_contain_text("补强规则")
+    expect(row(second)).to_be_visible()
+    regional.click()
+    expect(sb("ls-cn")).to_have_value(str(second))
+    click("boost-clear")
+    assert all(sb(code).input_value() == "" for code in sources)
+    click("route-reset")
+    regional.click()
+    expect(sb("ls-cn")).to_have_value(str(second))
+    print("PASS four supplement selectors, independent presets, pinned reference in global mode and reset")
+
+    # Poll each database independently while a boost selector has unsaved edits.
+    before = profile.read_bytes()
+    sb("ls-cn").select_option(str(first))
+    feeds = dict(version="a2e210d0c89b", source="builtin", state="updating", checked=0, error="")
+    status["feeds"] = feeds
+    feed_replies.append(dict(ok=True,error=""))
+    page.set_viewport_size({"width":320, "height":840})
+    click("feeds-check")
+    expect(sb("feeds-check")).to_be_disabled()
+    expect(sb("geo-check")).to_be_enabled()
+    expect(sb("feeds-status")).to_contain_text("正在检查")
+    feeds.update(state="failed", error="verify")
+    expect(sb("feeds-status")).to_contain_text("校验失败")
+    expect(sb("geo-status")).to_have_text("已是最新版本")
+    expect(sb("feeds-check")).to_be_enabled()
+    expect(sb("ls-cn")).to_have_value(str(first))
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    feeds.update(state="updating", error="")
+    feed_replies.append(dict(ok=False, error="Update in progress"))
+    click("feeds-check")
+    expect(sb("feeds-check")).to_be_disabled()
+    feeds.update(state="updated", version="c000d0e432c8", source="jffs", checked=1801440000)
+    expect(sb("feeds-version")).to_contain_text("c000d0e432c8 · 本地更新")
+    expect(sb("feeds-status")).to_have_text("已更新")
+    expect(sb("feeds-time")).to_contain_text("上次检查")
+    expect(sb("feeds-check")).to_be_enabled()
+    expect(sb("ls-cn")).to_have_value(str(first))
+    assert before == profile.read_bytes()
+    click("boost-clear")
+    click("add-rule")
+    countries.nth(2).select_option("JP")
+    targets.nth(2).select_option(str(second))
+    plain = post("route-save","routing")["routing"]
+    assert "boost" not in plain and "boost" not in reads[-1]["routing"]
+    expect(sb("boost-clear")).to_be_disabled()
+    status.pop("feeds")
+    print("PASS independent feed updates, failures, busy replies, mobile status, draft retention and clearing")
     # Emulate state.js browser_compatibility() without its desktop banner.
     page.evaluate("""() => {
         const td = document.querySelector('#tabMenu').parentElement;
@@ -499,7 +583,7 @@ def test(browser, root):
     page.evaluate("document.querySelector('#tabMenu').parentElement.style.marginTop = ''")
     assert not errors, errors
     print("PASS literal tag rendering, password masking and responsive widths")
-    sb("rules").locator("button").nth(1).click()
+    sb("rules").locator("button").nth(2).click()
     sb("fallback").select_option("-1")
     post("route-save", "routing")
     page.once("dialog", lambda dialog: dialog.dismiss())

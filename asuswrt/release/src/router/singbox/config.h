@@ -21,8 +21,8 @@
 #endif
 
 int sb_owned(pid_t pid);
-int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version);
-void sb_geo_schedule(void);
+int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_version, char *feeds);
+void sb_geo_schedule(int feeds);
 int sb_render(const char *lan_ip);
 
 /* A NULL body is a read. Only a validated, persisted write requests an rc event.

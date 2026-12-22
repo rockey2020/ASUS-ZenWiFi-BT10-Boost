@@ -1,0 +1,6 @@
+# Preserve exact bytes of upstream assets checked during the firmware build.
+*.srs binary
+source/*.gz binary
+GPL-3.0.txt -text whitespace=-blank-at-eof
+CC-BY-SA-4.0.txt -text whitespace=-blank-at-eof
+NOTICE.txt -text

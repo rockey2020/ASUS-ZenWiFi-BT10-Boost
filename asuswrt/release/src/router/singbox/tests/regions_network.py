@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise R3 regional policy through the actual rendered sing-box configuration.
+"""Exercise region and supplemental rules through the actual rendered sing-box configuration.
 
-Run python3 -B regions_network.py /path/to/sing-box [installed-geo-directory].
+Run python3 -B regions_network.py /path/to/sing-box [geo-directory [feeds-directory]].
 Requires Linux user/network namespaces, iproute2, curl, cc, json-c and OpenSSL.
-The optional directory contains CN.srs and JP.srs from the installed firmware.
+The optional paths select installed geo and feeds rule sets for firmware tests.
 SB_TEST_TPROXY=1 also exercises IPv4 TCP interception using iptables-legacy.
 All public IPs below are local fixtures in a namespace without internet access.
 """
@@ -66,14 +66,14 @@ class Destination(Relay):
         self.wfile.write(b'HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n' + self.server.path.encode())
 
 
-def build(root, binary, geo):
+def build(root, binary, geo, feeds):
     (root/'jffs').mkdir()
     (root/'var/run').mkdir(parents=True)
     flags = os.environ.get('JSON_C_FLAGS') or sp.check_output(
         ['pkg-config', '--cflags', '--libs', 'json-c'], text=True)
     cli = root/'profile'
     sp.run(['cc', '-std=gnu99', f'-DSB_ROOT="{root}"', f'-DSB_BINARY="{binary}"',
-            f'-DSB_GEO_DIR="{geo}"', HERE/'config.c', SOURCE/'config.c',
+            f'-DSB_GEO_DIR="{geo}"', f'-DSB_FEEDS_DIR="{feeds}"', HERE/'config.c', SOURCE/'config.c',
             *shlex.split(flags), '-lssl', '-lcrypto', '-o', cli], check=True)
     return cli
 
@@ -117,10 +117,10 @@ def running(cli, binary):
                 proc.wait()
 
 
-def run(binary, original, geo):
+def run(binary, original, geo, feeds):
     with ExitStack() as stack:
         ns = network(stack, original)
-        cli = build(Path(stack.enter_context(tempfile.TemporaryDirectory())), binary, geo)
+        cli = build(Path(stack.enter_context(tempfile.TemporaryDirectory())), binary, geo, feeds)
         transparent = os.getenv('SB_TEST_TPROXY') == '1'
         if transparent:
             # Both namespaces are isolated. Our TCP destinations are already
@@ -130,6 +130,12 @@ def run(binary, original, geo):
                     '-p', 'tcp', '--dport', str(WEB), '-j', 'TPROXY', '--on-port', '17890'],
                    check=True, env=dict(os.environ, XTABLES_LOCKFILE=str(cli.parent/'xtables.lock')))
         dns = fixture(stack, socketserver.UDPServer(('127.0.0.1', 53), SplitDNS))
+        # These real rule names receive only synthetic answers in the isolated
+        # namespace. Different names deliberately share one destination IP.
+        names = {'www.baidu.com': TARGETS['other4.test'], 'www.google.com': TARGETS['other4.test'],
+                 'a1.mzstatic.com': TARGETS['other4.test'], 'www.youtube.com': TARGETS['cn4.test'],
+                 'blocked.google.com': '0.0.0.0', 'local.baidu.com': LAN}
+        RECORDS.update(names)
         RECORDS.update(TARGETS)
         RECORDS.update({'first.test':'127.0.0.1', 'relay.test':'127.0.0.1', 'exit.test':EXIT[0]})
         direct = []
@@ -183,7 +189,7 @@ def run(binary, original, geo):
                             capture_output=True, timeout=7)
             records = [direct, first.seen, second.seen]
             event = (name, path, port, result.returncode, result.stderr, records, dns.seen)
-            if name.endswith('.test') and port == WEB:
+            if (name.endswith('.test') or name in names) and port == WEB:
                 assert any(q[0] == name for q in dns.seen), event
             if path is None:
                 assert result.returncode not in (0, 28) and not any(records), event
@@ -191,7 +197,7 @@ def run(binary, original, geo):
             if name == 'dual.test':
                 assert {(name, 1), (name, 28)} <= set(dns.seen), event
                 name = 'jp4.test'  # prefer_ipv4 applies after matching all addresses.
-            target = (TARGETS.get(name, name), port)
+            target = (RECORDS.get(name, name), port)
             expected = {'direct': [[target], [], []], 'first': [[], [target], []],
                         'second': [[], [], [EXIT, target]]}
             assert result.returncode == 0 and result.stdout == path.encode(), event
@@ -243,19 +249,69 @@ def run(binary, original, geo):
         print('PASS switching active node, current-node rule, direct and pinned fallbacks')
         print('PASS multi-region A/AAAA prioritizes proxies over direct, then follows rule order')
 
-        policy(False, a, b, 0)
+        # Send in reverse order to ensure that input order cannot change
+        # the precedence of colliding supplemental sources. Current is b.
+        def boost(proxy, cn, cnip, loyal, region, enabled=True):
+            sources = [('ls-cn', loyal), ('dw-cnip', cnip), ('dw-cn', cn), ('dw-proxy', proxy)]
+            supplemental = [dict(source=k, target=v) for k, v in sources if v is not None]
+            rules = [] if region is None else [dict(country='CN', target=region)]
+            request(cli, 'routing', routing=dict(enabled=enabled, fallback=a, rules=rules,
+                                                  boost=supplemental))
+
+        boost(-1, 0, 0, 0, None)
+        with running(cli, binary):
+            check('www.baidu.com', 'direct', proto='http')
+            check('www.google.com', 'second')
+            check('a1.mzstatic.com', 'second')  # dw-cn exact vs dw-proxy suffix
+            check('www.youtube.com', 'second')  # domain proxy vs both CN IP sets
+            check(TARGETS['other4.test'], 'first')
+            check(TARGETS['cn4.test'], 'direct')
+            check(TARGETS['cn6.test'], 'direct')
+            if transparent:
+                check(TARGETS['cn4.test'], 'direct', proto=None)
+            for dest in ['blocked.google.com', 'local.baidu.com']:
+                check(dest, None)
+            for port in [53, 853]:
+                check('www.youtube.com', None, port)
+        print('PASS DustinWin domain matches via HTTP/SOCKS, CN addresses, DNS rejection and private guards')
+
+        boost(a, b, a, -1, b)
+        with running(cli, binary):
+            check('a1.mzstatic.com', 'first')
+            check('www.baidu.com', 'second')
+            check(TARGETS['cn4.test'], 'first')  # dw-cnip outranks ls-cn and regional CN
+            check(TARGETS['cn6.test'], 'first')
+            if transparent:
+                check(TARGETS['cn4.test'], 'first', proto=None)
+        boost(None, None, 0, -1, a)
+        with running(cli, binary):
+            check(TARGETS['cn4.test'], 'second')  # ls-cn before region, proxy before direct
+            check(TARGETS['cn6.test'], 'second')
+            if transparent:
+                check(TARGETS['cn4.test'], 'second', proto=None)
+        boost(None, None, 0, 0, b)
+        with running(cli, binary):
+            check(TARGETS['cn4.test'], 'second')  # regional proxy before both direct feeds
+        print('PASS overlapping DustinWin, Loyalsoldier and DB-IP sets obey proxy and source precedence')
+
+        boost(a, 0, 0, 0, 0, enabled=False)
         with running(cli, binary):
             verify('second', 'second', 'second')
-        print('PASS disabling regional routing restores global proxy for all destinations')
+            check('www.baidu.com', 'second')
+            check('www.google.com', 'second')
+            config = json.loads((cli.parent/'var/run/bt10-singbox/config.json').read_bytes())
+            assert 'rule_set' not in config['route']
+        print('PASS disabling regional routing restores global proxy and unloads supplemental files')
         if transparent:
-            print('PASS IPv4 TCP TPROXY interception across all six policies')
+            print('PASS IPv4 TCP TPROXY interception across global, regional and supplemental policies')
 
 
 if __name__ == '__main__':
-    if not 2 <= len(sys.argv) <= 3:
-        sys.exit('Usage: python3 regions_network.py /path/to/sing-box [geo-directory]')
-    geo = Path(sys.argv[2]) if len(sys.argv) == 3 else SOURCE/'geo/rules'
+    if not 2 <= len(sys.argv) <= 4:
+        sys.exit('Usage: python3 regions_network.py /path/to/sing-box [geo-directory [feeds-directory]]')
+    geo = Path(sys.argv[2]) if len(sys.argv) >= 3 else SOURCE/'geo/rules'
+    feeds = Path(sys.argv[3]) if len(sys.argv) >= 4 else SOURCE/'feeds'
     sp.run(['unshare', '-Urn', sys.executable, '-B', '-c',
             'from regions_network import run; import sys; run(*sys.argv[1:])',
             Path(sys.argv[1]).resolve(strict=True), str(os.stat('/proc/self/ns/net').st_ino),
-            geo.resolve(strict=True)], check=True, cwd=HERE)
+            geo.resolve(strict=True), feeds.resolve(strict=True)], check=True, cwd=HERE)

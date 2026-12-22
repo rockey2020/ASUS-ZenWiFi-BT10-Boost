@@ -5,7 +5,10 @@
     const mode = () => el("form").elements.mode.value;
     const mask = "********";
     let saved = null, active = false, pending = false, generation = 0, timer, edits = false;
-    let editing = 0, routeEdits = false, geoUpdating = false;
+    let editing = 0, routeEdits = false;
+    const boostSources = ["dw-proxy", "dw-cn", "dw-cnip", "ls-cn"];
+    const databases = ["geo", "feeds"];
+    const updating = new Set();
     const uuidType = t => t === "vmess" || t === "vless";
     const optionalAuth = t => t === "socks" || t === "http";
     const supportsWS = t => uuidType(t) || t === "trojan";
@@ -38,21 +41,21 @@
         el("restart").disabled = busy || !saved.outbound || !stop || dirty;
         el("toggle").textContent = stop ? "停用代理" : "启用代理";
         el("retry").disabled = pending;
-        el("geo-check").disabled = busy || geoUpdating;
+        for (const db of databases) el(db + "-check").disabled = busy || updating.has(db);
         el("reset").hidden = !edits;
         el("save").textContent = edits && el("enable").checked ? "保存并应用" : "保存配置";
     }
 
     // Database checks do not change the profile revision. Refresh their status
     // on every poll without replacing open node or region drafts.
-    function geoStatus(message, alert = "info") {
-        const text = el("geo-status");
+    function databaseStatus(db, message, alert = "info") {
+        const text = el(db + "-status");
         if (text.textContent !== message) text.textContent = message;
         text.dataset.alert = alert;
         text.hidden = !message;
     }
 
-    function showGeo(geo) {
+    function showDatabase(db, info) {
         const states = {
             idle:"", updating:"正在检查更新…", waiting:"等待路由器校时",
             current:"已是最新版本", updated:"已更新"
@@ -62,18 +65,21 @@
             convert:"地区规则转换失败", storage:"请检查 JFFS 空间和写入权限",
             install:"安装失败", check:"规则检查失败", interrupted:"更新中断"
         };
-        geoUpdating = geo.state === "updating";
-        el("geo-version").textContent = geo.version + (geo.source === "jffs" ? " · 本地更新" : " · 固件内置");
-        el("geo-time").hidden = !geo.checked;
-        el("geo-time").textContent = geo.checked > 0 ? "上次检查 " +
-            new Date(geo.checked * 1000).toLocaleString("zh-CN", {hour12:false}) : "";
-        if (geo.state === "failed") geoStatus((errors[geo.error] || "更新失败") + "，继续使用原库。", "error");
-        else geoStatus(states[geo.state] || "", geo.state === "current" || geo.state === "updated" ? "success" : "info");
+        if (info.state === "updating") updating.add(db);
+        else updating.delete(db);
+        el(db + "-version").textContent = info.version + (info.source === "jffs" ? " · 本地更新" : " · 固件内置");
+        el(db + "-time").hidden = !info.checked;
+        el(db + "-time").textContent = info.checked > 0 ? "上次检查 " +
+            new Date(info.checked * 1000).toLocaleString("zh-CN", {hour12:false}) : "";
+        if (info.state === "failed") databaseStatus(db, (errors[info.error] || "更新失败") + "，继续使用原库。", "error");
+        else databaseStatus(db, states[info.state] || "", info.state === "current" || info.state === "updated" ? "success" : "info");
     }
 
     function showStatus(data) {
         el("geo-check").hidden = !data.geo;
-        showGeo(data.geo || {state:"idle", version:"DB-IP Country Lite"});
+        showDatabase("geo", data.geo || {state:"idle", version:"DB-IP Country Lite"});
+        el("feeds").hidden = !data.feeds;
+        if (data.feeds) showDatabase("feeds", data.feeds);
         active = !!data.running;
         const state = el("state");
         el("version").textContent = data.version ? "v" + data.version : "";
@@ -301,7 +307,7 @@
             "Could not save profile to JFFS":"配置无法写入 JFFS，请检查剩余空间。"
         };
         // Another administrator or the daily timer may have started the same job.
-        if (body && body.action === "geo_update" && result && result.error === "Update in progress") return;
+        if (body && (body.action === "geo_update" || body.action === "feeds_update") && result && result.error === "Update in progress") return;
         requireValue(result && result.ok, result && (messages[result.error] || result.error) || "请求失败，请检查配置。");
         return result;
     }
@@ -360,9 +366,9 @@
     function nodeAction(action, id, name) {
         if (!saved || pending || edits || routeEdits) return;
         if (action === "delete") {
-            const {rules, fallback} = saved.routing;
-            if (rules.some(rule => rule.target === id) || fallback === id) {
-                notice("流量策略仍在使用该节点。请先修改地区规则或其他地区的出口并保存。", true);
+            const {rules, fallback, boost = []} = saved.routing;
+            if (rules.concat(boost).some(rule => rule.target === id) || fallback === id) {
+                notice("流量策略仍在使用该节点。请先修改地区、补强规则或默认出口并保存。", true);
             } else if (saved.active === id && saved.nodes.length > 1) {
                 notice("请先切换到其他节点，再删除当前节点。", true);
             } else if (saved.active === id && (saved.enabled || active)) {
@@ -395,8 +401,9 @@
     let names;
     if (window.Intl && Intl.DisplayNames) names = new Intl.DisplayNames(["zh-CN"], {type:"region"});
 
-    function targets(select, target) {
+    function targets(select, target, optional = false) {
         select.options.length = 0;
+        if (optional) select.add(new Option("不启用", ""));
         select.add(new Option("代理 · 当前节点", "-1"));
         select.add(new Option("直连", "0"));
         for (const item of saved.nodes) {
@@ -409,8 +416,13 @@
         const rules = Array.from(el("rules").children, row => ({
             country:row.children[0].value, target:Number(row.children[1].value)
         }));
-        return {enabled:el("route-form").elements.strategy.value === "regional",
+        const policy = {enabled:el("route-form").elements.strategy.value === "regional",
             fallback:Number(el("fallback").value), rules};
+        const boost = boostSources.filter(source => val(source) !== "").map(source => ({
+            source, target:Number(val(source))
+        }));
+        if (boost.length) policy.boost = boost;
+        return policy;
     }
 
     function updateRouting() {
@@ -428,7 +440,12 @@
         el("add-rule").disabled = countries.size >= Math.min(saved.regions.length, 64);
         el("presets").hidden = !saved.regions.includes("CN");
         const previous = saved.routing;
+        const boost = draft.boost || [], original = previous.boost || [];
+        el("boost-count").textContent = boost.length + " / " + boostSources.length;
+        el("boost-clear").disabled = !boost.length;
         routeEdits = draft.enabled !== previous.enabled || draft.fallback !== previous.fallback ||
+            boost.length !== original.length || boost.some(rule => !original.some(prev =>
+                rule.source === prev.source && rule.target === prev.target)) ||
             draft.rules.length !== previous.rules.length || draft.rules.some((rule, i) =>
                 rule.country !== previous.rules[i].country || rule.target !== previous.rules[i].target);
         el("strategy-state").textContent = routeEdits ? "尚未保存" : "";
@@ -458,22 +475,35 @@
         return location;
     }
 
-    function showRouting({enabled, rules, fallback}) {
+    function showRouting({enabled, rules, fallback, boost = []}) {
         el("route-form").elements.strategy.value = enabled ? "regional" : "global";
         targets(el("fallback"), fallback);
+        el("boost").hidden = !saved.feeds;
+        for (const source of boostSources) {
+            const rule = boost.find(item => item.source === source);
+            targets(el(source), rule ? rule.target : "", true);
+        }
         el("rules").textContent = "";
         for (const rule of rules) addRule(rule);
         updateRouting();
     }
 
     function preset(target) {
-        const rules = routing().rules;
+        const {rules, boost} = routing();
         if (rules.length && (rules.length !== 1 || rules[0].country !== "CN") &&
             !window.confirm("应用此预设会替换全部地区规则。确定继续？")) return;
-        showRouting({enabled:true, fallback:target === 0 ? -1 : 0, rules:[{country:"CN", target}]});
+        showRouting({enabled:true, boost, fallback:target === 0 ? -1 : 0, rules:[{country:"CN", target}]});
     }
 
-    el("geo-check").onclick = () => send("geo_update");
+    for (const db of databases) el(db + "-check").onclick = () => send(db + "_update");
+    el("boost-preset").onclick = () => {
+        for (const source of boostSources) el(source).value = source === "dw-proxy" ? "-1" : "0";
+        updateRouting();
+    };
+    el("boost-clear").onclick = () => {
+        for (const source of boostSources) el(source).value = "";
+        updateRouting();
+    };
     el("bypass-cn").onclick = () => preset(0);
     el("proxy-cn").onclick = () => preset(-1);
     el("add-rule").onclick = () => {
@@ -553,7 +583,7 @@
         } finally {
             if (id === generation) {
                 controls();
-                if (saved) schedule(geoUpdating ? 2000 : 10000);
+                if (saved) schedule(updating.size ? 2000 : 10000);
             }
         }
     }
@@ -596,6 +626,7 @@
 
     async function send(action, options = {}) {
         if (pending || !saved) return;
+        const db = databases.find(name => action === name + "_update");
         const settings = action === "save" || action === "check" || action === "test";
         if (settings && !el("form").reportValidity()) return;
         ++generation;
@@ -605,10 +636,10 @@
             const payload = settings ? profile(action) : {action, ...options};
             pending = true;
             controls();
-            if (action === "geo_update") {
-                geoStatus("正在检查更新…");
+            if (db) {
+                databaseStatus(db, "正在检查更新…");
                 await request(payload);
-                geoUpdating = true;
+                updating.add(db);
                 delay = 1000;
                 return;
             }
@@ -640,7 +671,7 @@
                 delay = 1800;
             }
         } catch (e) {
-            if (action === "geo_update") geoStatus(e.message, "error");
+            if (db) databaseStatus(db, e.message, "error");
             else notice(e.message, true);
         } finally {
             pending = false;

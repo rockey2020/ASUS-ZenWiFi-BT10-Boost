@@ -2619,10 +2619,10 @@ endif
 
 ifeq ($(BUILD_NAME),BT10)
 BT10_GEO := ../singbox/geo
-bt10-geo-update: $(addprefix $(BT10_GEO)/,update.c fetch.c convert.c store.h fetch.h convert.h regions.h) ../singbox/config.h
-	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/curl/include -I$(TOP)/zlib -I$(TOP)/openssl/include \
+bt10-geo-update: $(addprefix $(BT10_GEO)/,update.c fetch.c feeds.c convert.c store.h fetch.h feeds.h convert.h regions.h) ../singbox/config.h
+	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/curl/include -I$(TOP)/zlib -I$(TOP)/openssl/include \
 		$(filter %.c,$^) -o $@ -L$(TOP)/curl/lib/.libs -L$(TOP)/zlib -L$(TOP)/openssl \
-		-lcurl -lz -lssl -lcrypto
+		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 
 bt10_singbox.o: ../singbox/config.h
 bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h

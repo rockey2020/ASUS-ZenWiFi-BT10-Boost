@@ -15,6 +15,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import zlib
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent
@@ -35,6 +36,18 @@ FETCH = r'''
 #include <stdio.h>
 #include <string.h>
 #include "fetch.h"
+#include "feeds.h"
+int feeds_fetch(const char *stage) {
+    const char *names[]={"dw-proxy","dw-cn","dw-cnip","ls-cn",NULL};
+    if (!access(SB_ROOT "/interrupt",F_OK)) _exit(42);
+    for (int i=0;names[i];i++) {
+        char src[512],dst[512];
+        snprintf(src,sizeof(src),SB_ROOT "/input/%s.srs",names[i]);
+        snprintf(dst,sizeof(dst),"%s/%s.srs",stage,names[i]);
+        if (link(src,dst)) return -1;
+    }
+    return 0;
+}
 int geo_fetch(const char *version, const char *dest, unsigned char digest[20]) {
     const char *how=getenv("FETCH");
     FILE *out=fopen(SB_ROOT "/fetches","a");
@@ -76,7 +89,7 @@ with tempfile.TemporaryDirectory() as tmp:
     fixture.write_bytes(ARCHIVE.read_bytes())
     flags = ["cc","-std=gnu99","-Wall","-Wextra","-Werror","-O2","-Wl,--wrap=time",
              f'-DSB_ROOT="{root}"',f'-DSB_BINARY="{BOX}"',f'-DGEO_WORKER="{worker}"',
-             f'-DSB_GEO_DIR="{GEO / "rules"}"']
+             f'-DSB_FEEDS_DIR="{SOURCE / "feeds"}"', f'-DSB_GEO_DIR="{GEO / "rules"}"']
     sdk = os.getenv("JSON_C_FLAGS") or sp.check_output(
         ["pkg-config","--cflags","--libs","json-c"],text=True)
     sp.run([*flags, "-I",GEO, GEO/"update.c",GEO/"convert.c",root/"fetch.c",
@@ -93,10 +106,10 @@ with tempfile.TemporaryDirectory() as tmp:
         data=json.loads(response)
         assert int(event)==notify and data["ok"] is ok,(event,data)
         return data
-    def done(state,error=""):
+    def done(state,error="",key="geo"):
         deadline=time.monotonic()+90
         while time.monotonic()<deadline:
-            info=request()["geo"]
+            info=request()[key]
             if info["state"]!="updating":
                 assert (info["state"],info["error"])==(state,error),info
                 return info
@@ -178,3 +191,60 @@ with tempfile.TemporaryDirectory() as tmp:
     assert done("updated")["version"]=="2027-02"
     assert render()==folder/"geo-a/CN.srs" and profile.read_bytes()==original
     print("PASS clock rollback guard, damaged metadata and rule fallback, repaired slot, DNS/profile preserved")
+
+    # Replay changed SRS bytes without altering their coverage. An invalid
+    # bundle exercises sing-box check independently of downloader validation.
+    inputs=root/"input"
+    inputs.mkdir()
+    for f in (SOURCE/"feeds").glob("*.srs"):
+        (inputs/f.name).write_bytes(f.read_bytes())
+    assert request()["feeds"]["state"]=="idle"
+    assert not call("feeds_version").strip()
+    assert request()["routing"].get("boost") is None
+    policy=dict(enabled=True,fallback=-1,rules=[],boost=[dict(source="dw-cn",target=0)])
+    for bad in [None, {}, [dict(source="../CN",target=0)], [dict(source="dw-cn",target=1234)],
+                [dict(source="dw-cn",target=0,url="test")], policy["boost"]*2]:
+        request(dict(action="routing",routing=dict(policy,boost=bad)),False)
+    assert profile.read_bytes()==original
+    request(dict(action="routing",routing=policy),notify=1)
+    original=profile.read_bytes()
+    assert render()==SOURCE/"feeds/dw-cn.srs"
+    current=call("feeds_version").strip()
+    assert current==request()["feeds"]["version"] and len(current)==12
+    request(dict(action="feeds_update",url="https://example.com"),False)
+    saved_geo=request()["geo"]
+    call("schedule_feeds")
+    assert done("current",key="feeds")["source"]=="builtin"
+    assert not (folder/"feeds.active").exists()
+    changed=inputs/"dw-cn.srs"
+    packed=changed.read_bytes()
+    changed.write_bytes(packed[:4]+zlib.compress(zlib.decompress(packed[4:]),1))
+    assert changed.read_bytes()!=packed
+    call("schedule_feeds")
+    assert request()["feeds"]["state"]=="current"
+    request(dict(action="feeds_update"))
+    changed_info=done("updated",key="feeds")
+    assert changed_info["version"]!=current and changed_info["source"]=="jffs"
+    assert call("feeds_version").strip()==changed_info["version"]
+    assert render()==folder/"feeds-a/dw-cn.srs" and request()["geo"]==saved_geo
+    print("PASS source/target allowlist, independent daily check and manual supplemental switch")
+    live=(folder/"feeds.active").read_bytes()
+    # The mock uses hard links to temporary staging only. The active slot
+    # contains a separate copy, exactly as in production.
+    changed.write_bytes(b"invalid SRS")
+    request(dict(action="feeds_update"))
+    done("failed","check","feeds")
+    (root/"interrupt").touch()
+    request(dict(action="feeds_update"))
+    done("failed","interrupted","feeds")
+    (root/"interrupt").unlink()
+    assert (folder/"feeds.active").read_bytes()==live and render()==folder/"feeds-a/dw-cn.srs"
+    changed.write_bytes(packed)
+    clock(2027,2,18)
+    call("schedule_feeds")
+    assert done("updated",key="feeds")["version"]==current
+    assert render()==folder/"feeds-b/dw-cn.srs" and profile.read_bytes()==original
+    (folder/"feeds-b/ls-cn.srs").write_bytes(b"broken")
+    assert render()==SOURCE/"feeds/dw-cn.srs"
+    assert marker.read_bytes() and profile.read_bytes()==original
+    print("PASS supplemental validation failure, interruption, timed recovery, slot damage and bundled fallback")

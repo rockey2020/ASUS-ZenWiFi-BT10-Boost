@@ -69,12 +69,31 @@ static int valid_target(Json *catalog, Json *value)
 	return id <= 0 || find_node(catalog,id) != NULL;
 }
 
+static Json *boost_rule(Json *routing, const char *source)
+{
+	Json *list=get(routing,"boost");
+	for (int i=0; i<count(list); ++i) {
+		Json *rule=json_object_array_get_idx(list,i);
+		if (!strcmp(source,str(rule,"source"))) return rule;
+	}
+	return NULL;
+}
+
 static int valid_routing(Json *catalog, Json *routing)
 {
 	Json *rules = get(routing,"rules");
-	if (!fields(routing,"enabled rules fallback") || count(rules)<0 ||
+	if (!fields(routing,"enabled rules fallback boost") || count(rules)<0 ||
 	    count(rules)>SB_RULE_LIMIT || !valid_target(catalog,get(routing,"fallback")) ||
 	    !json_object_is_type(get(routing,"enabled"),json_type_boolean)) return 0;
+	Json *boost=get(routing,"boost");
+	if (boost && (count(boost)<0 || count(boost)>4)) return 0;
+	for (int i=0; i<count(boost); ++i) {
+		Json *rule=json_object_array_get_idx(boost,i);
+		const char *name=str(rule,"source");
+		if (!fields(rule,"source target") || !text_ok(get(rule,"source"),8) ||
+		    !word(name,SB_FEEDS) || !valid_target(catalog,get(rule,"target")) ||
+		    rule!=boost_rule(routing,name)) return 0;
+	}
 	for (int i=0; i<count(rules); ++i) {
 		Json *rule = json_object_array_get_idx(rules,i);
 		const char *country = str(rule,"country");
@@ -91,6 +110,9 @@ static int referenced(Json *routing, int id)
 {
 	Json *rules = get(routing,"rules");
 	if (number(routing,"fallback")==id) return 1;
+	Json *boost=get(routing,"boost");
+	for (int i=0; i<count(boost); ++i)
+		if (number(json_object_array_get_idx(boost,i),"target")==id) return 1;
 	for (int i=0; i<count(rules); ++i)
 		if (number(json_object_array_get_idx(rules,i),"target")==id) return 1;
 	return 0;

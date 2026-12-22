@@ -83,9 +83,9 @@
 <label><input type="radio" name="strategy" value="global" checked><span>全局代理</span></label>
 <label><input type="radio" name="strategy" value="regional"><span>地区分流</span></label>
 </div>
-<p id="sb-global">进入 sing-box 的公网流量默认都由当前节点代理。切回全局代理时保留地区规则。</p>
+<p id="sb-global">进入 sing-box 的公网流量默认都由当前节点代理。切回全局代理后，地区规则和补强规则会保留，但不参与分流。</p>
 <div id="sb-regional" hidden>
-<p>按目标 IP 所属地区选择出口。若同一域名的多个 IP 同时命中代理和直连规则，优先使用代理。选择“当前节点”时，出口随节点切换。</p>
+<p>按目标 IP 所属地区选择出口。选择“当前节点”时，出口随节点切换。若同时命中直连和代理，优先使用代理。</p>
 <div class="sb-line sb-toolbar" id="sb-presets">
 <button type="button" id="sb-bypass-cn">中国大陆直连，其余代理</button>
 <button type="button" id="sb-proxy-cn">中国大陆代理，其余直连</button>
@@ -97,22 +97,49 @@
 <div id="sb-rules"></div>
 <label id="sb-default">其他地区和未知 IP<select id="sb-fallback"></select></label>
 <p>IP 归属可能与实际位置不同。</p>
+<div id="sb-boost" hidden>
+<div class="sb-line sb-between sb-toolbar">
+<h3>规则补强<span id="sb-boost-count"></span></h3>
+<div class="sb-line">
+<button type="button" id="sb-boost-preset">大陆直连，代理域名走当前节点</button>
+<button type="button" id="sb-boost-clear">清空补强</button>
+</div>
+</div>
+<div class="sb-grid">
+<label>DustinWin · 代理域名<select id="sb-dw-proxy"></select></label>
+<label>DustinWin · 中国大陆域名<select id="sb-dw-cn"></select></label>
+<label>DustinWin · 中国大陆 IP<select id="sb-dw-cnip"></select></label>
+<label>Loyalsoldier · 中国大陆 IP<select id="sb-ls-cn"></select></label>
+</div>
+<p>同时命中多个代理时，先按上方补强规则的顺序匹配，再看地区规则。域名规则仅匹配 HTTP 或 SOCKS5 请求中的目标域名，透明代理只匹配 IP。</p>
+</div>
 </div>
 <div class="sb-line" id="sb-route-actions" hidden>
 <button type="button" id="sb-route-reset">撤销修改</button>
 <button type="submit" class="sb-primary" id="sb-route-save">保存策略</button>
 </div>
 </fieldset>
-<div id="sb-geo">
+<div id="sb-geo" class="sb-database">
 <div class="sb-line sb-between sb-toolbar">
 <h3>地区 IP 库<span id="sb-geo-version"></span></h3>
-<button type="button" id="sb-geo-check" disabled>立即检查</button>
+<button type="button" id="sb-geo-check" aria-label="立即检查地区 IP 库" disabled>立即检查</button>
 </div>
-<div class="sb-line" id="sb-geo-result">
+<div class="sb-line sb-db-result" id="sb-geo-result">
 <p id="sb-geo-status" role="status"></p>
 <p id="sb-geo-time"></p>
 </div>
 <p>启用代理并使用地区分流时，路由器校时后每天自动检查，按月更新。<a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a></p>
+</div>
+<div id="sb-feeds" class="sb-database" hidden>
+<div class="sb-line sb-between sb-toolbar">
+<h3>补强规则库<span id="sb-feeds-version"></span></h3>
+<button type="button" id="sb-feeds-check" aria-label="立即检查补强规则库" disabled>立即检查</button>
+</div>
+<div class="sb-line sb-db-result">
+<p id="sb-feeds-status" role="status"></p>
+<p id="sb-feeds-time"></p>
+</div>
+<p>使用地区分流并启用至少一项补强规则时，代理运行且校时完成后，每天检查 <a href="https://github.com/DustinWin/ruleset_geodata" target="_blank" rel="noopener noreferrer">DustinWin</a> 和 <a href="https://github.com/Loyalsoldier/geoip" target="_blank" rel="noopener noreferrer">Loyalsoldier</a> 的更新。</p>
 </div>
 </section>
 </form>

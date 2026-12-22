@@ -15,6 +15,16 @@
 #include <unistd.h>
 
 #define GEO_BUILTIN 202612
+/* Fixed order is also the order of precedence for supplemental proxy rules. */
+#define SB_FEEDS "dw-proxy dw-cn dw-cnip ls-cn"
+#ifndef SB_FEEDS_DIR
+#define SB_FEEDS_DIR "/usr/share/sing-box/feeds"
+#endif
+#define FEEDS_SLOT_A SB_DIR "/feeds-a"
+#define FEEDS_SLOT_B SB_DIR "/feeds-b"
+#define FEEDS_MARKER SB_DIR "/feeds.active"
+#define FEEDS_LOCK SB_RUNTIME "/feeds.lock"
+#define FEEDS_STATUS SB_RUNTIME "/feeds.status"
 #define GEO_SLOT_A SB_DIR "/geo-a"
 #define GEO_SLOT_B SB_DIR "/geo-b"
 #define GEO_MARKER SB_DIR "/geo.active"
@@ -48,6 +58,23 @@ static inline void geo_name(char name[8], int version)
 static inline const char *geo_slot(int slot)
 {
 	return slot ? GEO_SLOT_B : GEO_SLOT_A;
+}
+
+static inline const char *feeds_slot(int slot)
+{
+	return slot<0 ? SB_FEEDS_DIR : (slot ? FEEDS_SLOT_B : FEEDS_SLOT_A);
+}
+
+/* Both lists are compile-time constants. Never accept a path from a profile. */
+static inline const char *set_next(const char *p)
+{
+	p+=strcspn(p," ");
+	return *p ? p+1 : p;
+}
+
+static inline void set_name(char name[16], const char *p)
+{
+	snprintf(name,16,"%.*s.srs",(int)strcspn(p," "),p);
 }
 
 static inline int geo_private(const char *dir)
@@ -88,11 +115,15 @@ static inline int geo_digest(const char *dir, const struct geo_marker *id, unsig
 	EVP_MD_CTX *ctx = EVP_MD_CTX_new();
 	unsigned char buf[4096];
 	char path[512];
-	int ok = ctx && EVP_DigestInit_ex(ctx,EVP_sha256(),NULL)==1 &&
+	/* DB-IP keeps the R4 on-disk format. Supplemental fingerprints are
+	 * independent of the slot so unchanged content never rewrites flash. */
+	int ok = ctx && EVP_DigestInit_ex(ctx,EVP_sha256(),NULL)==1;
+	if (id) ok = ok &&
 		EVP_DigestUpdate(ctx,&id->version,sizeof(id->version))==1 &&
 		EVP_DigestUpdate(ctx,&id->slot,sizeof(id->slot))==1;
-	for (const char *p=SB_REGIONS; ok && *p; p+=p[2] ? 3 : 2) {
-		if (snprintf(path,sizeof(path),"%s/%.2s.srs",dir,p)>=(int)sizeof(path)) {
+	for (const char *p=id ? SB_REGIONS : SB_FEEDS; ok && *p; p=set_next(p)) {
+		int len=strcspn(p," ");
+		if (snprintf(path,sizeof(path),"%s/%.*s.srs",dir,len,p)>=(int)sizeof(path)) {
 			ok=0;
 			break;
 		}
@@ -103,7 +134,7 @@ static inline int geo_digest(const char *dir, const struct geo_marker *id, unsig
 			st.st_size>4 && st.st_size<=12*1024*1024;
 		if (ok) {
 			uint32_t size=st.st_size;
-			ok = EVP_DigestUpdate(ctx,p,2)==1 && EVP_DigestUpdate(ctx,&size,sizeof(size))==1;
+			ok = EVP_DigestUpdate(ctx,p,len)==1 && EVP_DigestUpdate(ctx,&size,sizeof(size))==1;
 			while (ok && size) {
 				ssize_t n=read(fd,buf,size<sizeof(buf)?size:sizeof(buf));
 				ok=n>0 && EVP_DigestUpdate(ctx,buf,n)==1;
@@ -137,5 +168,34 @@ static inline struct geo_marker geo_active(int recheck)
 	}
 	cached=(struct geo_marker){.version=GEO_BUILTIN,.slot=-1};
 	return cached;
+}
+
+static inline struct geo_marker feeds_active(int recheck)
+{
+	static struct geo_marker cached;
+	static time_t verified;
+	struct geo_marker m;
+	unsigned char digest[32];
+	time_t now=time(NULL);
+	if (geo_private(SB_DIR) && geo_read(FEEDS_MARKER,&m,sizeof(m)) &&
+	    m.version==1 && (m.slot==0 || m.slot==1) && geo_private(feeds_slot(m.slot))) {
+		if (!recheck && verified<=now && now-verified<3600 && !memcmp(&cached,&m,sizeof(m)))
+			return m;
+		if (geo_digest(feeds_slot(m.slot),NULL,digest) && !memcmp(digest,m.digest,32)) {
+			verified=now;
+			cached=m;
+			return m;
+		}
+	}
+	if (cached.slot!=-1 || !verified || recheck) {
+		cached=(struct geo_marker){.version=1,.slot=-1};
+		verified=geo_digest(SB_FEEDS_DIR,NULL,cached.digest) ? now : 0;
+	}
+	return cached;
+}
+
+static inline void feeds_version(char out[13], struct geo_marker m)
+{
+	for (int i=0;i<6;i++) snprintf(out+i*2,3,"%02x",m.digest[i]);
 }
 #endif
