@@ -1,0 +1,30 @@
+/* Host-only entry points into the same handlers linked into rc and httpd. */
+#include "../config.h"
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+static void reap(int sig)
+{
+	(void)sig;
+	while (waitpid(-1,NULL,WNOHANG) > 0) {}
+}
+int main(int argc, char **argv)
+{
+	int enabled, mode, port, notify;
+	const char *ip = "192.168.50.1";
+	char *result;
+	if (argc != 2) return 1;
+	signal(SIGCHLD,reap);
+	if (!strcmp(argv[1],"render")) return sb_render(ip);
+	if (!strcmp(argv[1],"settings")) {
+		if (sb_settings(&enabled,&mode,&port)) return 1;
+		printf("%d %d %d\n",enabled,mode,port);
+		return 0;
+	}
+	result = sb_request(!strcmp(argv[1],"get") ? NULL : argv[1],ip,0,8080,8443,&notify);
+	printf("%d\n%s\n",notify,result);
+	free(result);
+	return 0;
+}

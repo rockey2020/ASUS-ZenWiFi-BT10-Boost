@@ -9343,6 +9343,10 @@ add_mtwan:
 #endif
 
 leave:
+#ifdef BT10
+	/* The mangle reset in both WAN paths also removes TPROXY hooks. */
+	bt10_singbox_reapply("firewall");
+#endif
 	file_unlock(lock);
 
 	return 0;
@@ -9380,6 +9384,10 @@ void enable_ip_forward(void)
 
 #define ERR_RULES_PATH "/tmp/err_rules"
 void rule_apply_checking(char *caller, int line, char *rule_path, int ret) {
+#ifdef BT10
+	if (!ret)
+		bt10_singbox_reapply(rule_path);
+#endif
 	if (ret) {
 		char dst_file[64];
 		logmessage(caller, "apply rules error(%d)", line);

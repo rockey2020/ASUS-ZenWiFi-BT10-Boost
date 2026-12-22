@@ -11512,8 +11512,10 @@ void watchdog(int sig)
 
 	watchdog_period = (watchdog_period + 1) % 30;
 #ifdef BT10
-	if ((watchdog_period % 5) == 0)
+	if ((watchdog_period % 5) == 0) {
 		check_bt10_adguard();
+		check_bt10_singbox();
+	}
 #endif
 #ifdef WATCHDOG_PERIOD2
 	watchdog_period2 = (watchdog_period2 + 1) % 10;

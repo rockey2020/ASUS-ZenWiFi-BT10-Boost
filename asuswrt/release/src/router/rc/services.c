@@ -12992,6 +12992,9 @@ start_services(void)
 #if defined(RTCONFIG_MDNS)
 	start_mdns();
 #endif
+#ifdef BT10
+	start_bt10_singbox();
+#endif
 	/* Link-up LAN ports after DHCP server ready. */
 	start_lan_port(0);
 #ifdef RTCONFIG_CROND
@@ -13497,6 +13500,7 @@ stop_services(void)
 	stop_dnsmasq();
 #endif
 #ifdef BT10
+	stop_bt10_singbox();
 	stop_bt10_adguard();
 #endif
 #if defined(RTCONFIG_MDNS)
@@ -19499,6 +19503,11 @@ check_ddr_done:
 	}
 #endif
 #ifdef BT10
+	else if (strcmp(script, "singbox") == 0)
+	{
+		if (action & RC_SERVICE_STOP) stop_bt10_singbox();
+		if (action & RC_SERVICE_START) start_bt10_singbox();
+	}
 	else if (strcmp(script, "adguardhome") == 0)
 	{
 		if (action & RC_SERVICE_STOP) stop_bt10_adguard();
@@ -19630,6 +19639,9 @@ check_ddr_done:
 #endif
 			QOS_CONTROL();
 		}
+#ifdef BT10
+		bt10_singbox_reapply("firewall");
+#endif
 		nvram_set("restart_qo", "0");
 	}
 #if defined(RTCONFIG_HNS)

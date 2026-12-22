@@ -26,6 +26,13 @@ function mksquashfs_img()
 parl_token_get
 (
 sqshimg_name="$1"
+# Both BT10 Go binaries are shipped intact. Use the largest block supported
+# by this kernel and pack similar files together to conserve NAND space.
+bt10_opts=()
+if [[ "$BUILD_NAME" == BT10 && -x "$TARGET_FS/usr/sbin/sing-box" ]]; then
+    python3 "$BUILD_DIR/router/singbox/squash-order.py" "$TARGET_FS" > "$PROFILE_DIR/bt10.sort" || exit 1
+    bt10_opts=(-b 1M -always-use-fragments -sort "$PROFILE_DIR/bt10.sort")
+fi
 if [ "$BRCM_IKOS" == "y" ]; then
     $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/$sqshimg_name -noappend -all-root
     $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/${sqshimg_name}.raw -noappend -all-root -noI -noD -noF -noX
@@ -34,10 +41,10 @@ if [ "$BRCM_IKOS" == "y" ]; then
     #-noF			do not compress fragment blocks
     #-noX			do not compress extended attributes
 else
-    (ulimit -t 900 ; $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/$sqshimg_name -noappend -all-root -comp xz)
+    (ulimit -t 900 ; $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/$sqshimg_name -noappend -all-root -comp xz "${bt10_opts[@]}")
     if [ $? -ne 0 ]; then
         echo "mksquashfs failed once"
-        (ulimit -t 900 ; $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/$sqshimg_name -noappend -all-root -comp xz)
+        (ulimit -t 900 ; $HOSTTOOLS_DIR/mksquashfs $TARGET_FS $PROFILE_DIR/$sqshimg_name -noappend -all-root -comp xz "${bt10_opts[@]}")
         if [ $? -ne 0 ]; then
             echo "mksquashfs failed twice"
             touch ${SUBSHELL_ERR_PREFIX}.$$

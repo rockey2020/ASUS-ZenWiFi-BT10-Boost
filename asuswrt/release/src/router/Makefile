@@ -4156,6 +4156,7 @@ dnsmasq-install:
 	$(STRIP) $(INSTALLDIR)/dnsmasq/usr/sbin/dnsmasq
 ifeq ($(BUILD_NAME),BT10)
 	sh adguardhome/install.sh "$(INSTALLDIR)/dnsmasq"
+	sh singbox/install.sh "$(INSTALLDIR)/dnsmasq"
 endif
 
 libyaml/configure:

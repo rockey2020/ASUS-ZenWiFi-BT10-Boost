@@ -1207,6 +1207,10 @@ int append_etag_header(char *file, char *extra_header, char *if_none_match, char
 	return status;
 }
 
+#ifdef BT10
+#include "../singbox/config.h"
+#endif
+
 static void
 handle_request(void)
 {
@@ -1226,6 +1230,9 @@ handle_request(void)
 	int fromapp=0;
 	int cl = 0, flags;
 	int referer_result = 1, lock_status = 0, add_try = 0;
+#ifdef BT10
+	int singbox_header = 0;
+#endif
 #ifdef RTCONFIG_FINDASUS
 	int i, isDeviceDiscovery=0;
 	char id_local[32],prouduct_id[32];
@@ -1378,6 +1385,13 @@ handle_request(void)
 				isDeviceDiscovery = 0;
 #endif
 		}
+#ifdef BT10
+		else if (!strncasecmp(cur, "X-BT10-SingBox:", 15)) {
+			cp = cur + 15;
+			cp += strspn(cp," \t");
+			singbox_header = *cp == '1' && cp[1+strspn(cp+1," \t\r\n")] == 0;
+		}
+#endif
 		else if (strncasecmp( cur, "Content-Length:", 15 ) == 0) {
 			cp = &cur[15];
 			cp += strspn( cp, " \t" );
@@ -1588,6 +1602,20 @@ handle_request(void)
 #endif
 		if (match(handler->pattern, url) || customized_match(handler->pattern, url))
 		{
+#ifdef BT10
+			/* This local administration API does not accept app exemptions,
+			 * simple cross-origin forms, or state-changing GET requests. */
+			if (!strcmp(handler->pattern,"singbox.cgi")) {
+				if (fromapp || !singbox_header || !referer ||
+				    !((!strcasecmp(method,"GET") && !cl) ||
+				      (!strcasecmp(method,"POST") && cl > 0 && cl <= SB_REQUEST_MAX))) {
+					send_error(403,"Forbidden",NULL,"Invalid sing-box request.");
+					return;
+				}
+				do_referer = CHECK_REFERER;
+				mime_exception = 0;
+			}
+#endif
 			if ( request_content_range!=NULL && strncasecmp( request_content_range, "bytes=", 6 ) == 0) {
 #ifdef RTCONFIG_TC_GAME_ACC
 				//- This is the download request for tencent game file.
@@ -1675,6 +1703,10 @@ handle_request(void)
 
 				if(!fromapp) {
 					if (	!strstr(url, "QIS_")
+#ifdef BT10
+							/* Background status polling must not extend the login. */
+							&& (strcasecmp(method,"GET") || strcmp(handler->pattern,"singbox.cgi"))
+#endif
 							&& !strstr(url, ".js")
 							&& !strstr(url, ".css")
 							&& !strstr(url, ".gif")

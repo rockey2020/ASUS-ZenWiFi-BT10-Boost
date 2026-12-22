@@ -28445,8 +28445,53 @@ do_esr_get_history_cgi(char *url, FILE *stream)
 #endif
 
 //2008.08 magic{
+#ifdef BT10
+#include "../singbox/config.h"
+
+/* httpd dispatches input and output synchronously on this connection.
+ * Do not pass profile JSON or credentials through the generic CGI debug log. */
+static char *sb_reply;
+
+static void sb_input(char *url, FILE *stream, int len, char *boundary)
+{
+	char *body = NULL;
+	int notify;
+	free(sb_reply);
+	sb_reply = NULL;
+	if (!is_routing_enabled() || nvram_match("re_mode","1")) {
+		sb_reply = strdup("{\"ok\":false,\"error\":\"Router mode required\"}");
+		return;
+	}
+	if (len) {
+		if (len < 0 || len > SB_REQUEST_MAX || !(body = calloc(1,len+1))) return;
+		if (fread(body,1,len,stream) != (size_t)len || memchr(body,0,len)) {
+			free(body);
+			return;
+		}
+	}
+	sb_reply = sb_request(body, nvram_safe_get("lan_ipaddr"),
+	                      f_exists(SB_RUNTIME "/state") && pids("sing-box"),
+	                      nvram_get_int("http_lanport"), nvram_get_int("https_lanport"), &notify);
+	free(body);
+	if (notify && notify_rc(notify > 0 ? "restart_singbox" : "stop_singbox")) {
+		free(sb_reply);
+		sb_reply = strdup("{\"ok\":false,\"error\":\"Saved, service notification failed\"}");
+	}
+}
+
+static void sb_output(char *url, FILE *stream)
+{
+	fputs(sb_reply ? sb_reply : "{\"ok\":false,\"error\":\"Invalid request\"}",stream);
+	free(sb_reply);
+	sb_reply = NULL;
+}
+#endif
+
 struct mime_handler mime_handlers[] =
 {
+#ifdef BT10
+	{ "singbox.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", sb_input, sb_output, do_auth },
+#endif
 	{ "Main_Login.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 #ifdef RTCONFIG_CAPTCHA
 	{ "captcha.gif", "image/gif", no_cache_IE7, NULL, do_captcha_file, NULL },

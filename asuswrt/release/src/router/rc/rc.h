@@ -2586,6 +2586,10 @@ extern void write_static_leases(FILE *fp);
 extern void start_bt10_adguard(void);
 extern void stop_bt10_adguard(void);
 extern void check_bt10_adguard(void);
+extern void start_bt10_singbox(void);
+extern void stop_bt10_singbox(void);
+extern void check_bt10_singbox(void);
+extern void bt10_singbox_reapply(const char *path);
 #else
 #define bt10_adguard_enabled() 0
 #endif

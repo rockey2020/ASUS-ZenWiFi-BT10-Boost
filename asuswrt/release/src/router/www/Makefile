@@ -309,6 +309,14 @@ else
 	rm -rf $(INSTALLDIR)/www/dashboard
 endif
 
+ifeq ($(BUILD_NAME),BT10)
+	# The ASUS dictionary tools discard non-ASCII text. Escape only the staging copies.
+	perl -CSD -pi -e 's/([^\x00-\x7f])/sprintf("&#%d;",ord($$1))/ge' $(INSTALLDIR)/www/Advanced_SingBox.asp
+	perl -CSD -pi -e 's/([^\x00-\x7f])/sprintf("\\u%04x",ord($$1))/ge' $(INSTALLDIR)/www/js/singbox.js
+else
+	cd $(INSTALLDIR)/www && rm -f Advanced_SingBox.asp js/singbox.js css/singbox.css
+endif
+
 ifeq ($(RTCONFIG_AUTODICT), y)
 	# now dict prep will generate necessary dict files to dest dir
 	rm -f $(INSTALLDIR)/www/*.dict

@@ -395,6 +395,14 @@ CFLAGS += -I$(TOP)/libcbor-0.11/src -I$(TOP)/libcbor-0.11 -I$(TOP)/jansson-2.7/s
 LIBS += -L$(TOP)/libcbor-0.11/src -lcbor -L$(TOP)/jansson-2.7/src/.libs -ljansson -L$(TOP)/libjwt/libjwt/.libs -ljwt -L$(TOP)/curl-7.21.7/lib/.libs -lcurl
 endif
 
+ifeq ($(BUILD_NAME),BT10)
+.DEFAULT_GOAL := all
+OBJS += bt10_singbox_config.o
+bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h
+	$(CC) $(CFLAGS) -I$(TOP)/json-c -o $@ -c $<
+web.o httpd.o: ../singbox/config.h
+endif
+
 all: httpd #test_apps
 
 #test_apps: apps.c

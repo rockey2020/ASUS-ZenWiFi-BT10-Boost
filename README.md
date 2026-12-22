@@ -2,7 +2,9 @@
 
 本项目基于 [华硕 ZenWiFi BT10 官方 GPL 源码](asuswrt/)，在 BT10 作为主路由时使用 **AdGuard Home 处理 DNS 和广告过滤**。华硕原有的 dnsmasq 继续分配 IP 地址。AP 模式和 AiMesh 子节点不启动这套 DNS 服务。
 
-这是源码集成版本。已交叉编译 U-Boot、Linux 4.19 内核及模块，成功链接 ARM 版路由控制程序 `rc`。已验证 AdGuard Home 的安装和隔离网络中的 DNS 行为。完整固件打包、分区容量、签名、启动及 BT10 真机联网仍需验证。
+主路由可在 **VPN → sing-box** 中配置透明代理和手动 HTTP/SOCKS5 代理，也可同时开启。代理默认关闭。
+
+**仅供 BT10 测试。** 在独立构建副本中完成过 NAND SquashFS 镜像打包。未在真机上验证原厂升级校验、分区容量、启动、硬件加速或恢复能力。自编包可能被原厂管理界面拒绝。安装前请备份配置、确认实际可用空间并准备原厂恢复方案，若设备拒绝校验请停止安装。
 
 ## 版本与来源
 
@@ -10,6 +12,7 @@
 | --- | --- | --- |
 | ASUSWRT | 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 压缩包](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
 | AdGuard Home | v1.0.3，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) · [本仓库内的程序、对应源码和配置](asuswrt/release/src/router/adguardhome/) |
+| sing-box | v1.14.10，2026-12-22 核对的最新稳定版 | [官方发行版](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) · [二进制、源码与校验说明](asuswrt/release/src/router/singbox/SOURCES.md) |
 | DNS 过滤规则 | 五份 2026-12-22 核对的快照 | [来源记录](asuswrt/release/src/router/adguardhome/SOURCES.txt) · [校验值](asuswrt/release/src/router/adguardhome/SHA256SUMS) |
 
 原始华硕 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。可用 `git log --oneline` 找到独立的原始导入提交 `98ae5f2d8` 和 AdGuard Home 集成提交 `952cf82c2`。
@@ -47,9 +50,26 @@
 - 已有设备需续租或重连才能取得新 DNS。dnsmasq 停止解析后，动态 DHCP 租约中的主机名不会自动成为 DNS 记录。手动绑定的 IP 仍然有效。
 - HTTPS 上的 DoH、客户端自行建立的外部加密隧道、分流时未经过 BT10 的请求、同一二层网络中直接访问其他设备的流量不在端口重定向范围内。启用严格私人 DNS 的客户端可能因 853 被阻断而无法解析。
 
+## sing-box 代理
+
+1. 通过可信的 HTTPS 连接登录主路由，进入 **VPN → sing-box**。AP 和 AiMesh 子节点不启用此服务。
+2. 手动填写节点或导入分享链接、单个 sing-box 出站 JSON。可用协议为 SOCKS5、HTTP、Shadowsocks、Trojan、VLESS、VMess 和 Hysteria2。一次保存一个节点。支持的 TLS、WebSocket 等选项以表单为准，不接收整份配置、订阅或自定义路由。
+3. 选择代理模式，点 **检查配置**。它会运行设备上的 `sing-box check`，无法证明节点在线或账号有效。确认后勾选 **保存后启用代理** 并保存。此后可以在页面查看状态、停用或重启服务，重启路由器时保留开关状态。
+
+| 模式 | 实际范围 |
+| --- | --- |
+| 手动代理 | 客户端填入页面显示的主路由 LAN IPv4 地址和端口，默认 `7890`，同一端口提供 HTTP 和 SOCKS5。主局域网内无需额外认证，请仅在可信网络使用。 |
+| 透明代理 | 主局域网 `br0` 设备经路由器访问公网的 IPv4、IPv6 TCP 和 UDP 流量由 TPROXY 接管。UDP 需要节点支持，普通 HTTP 出站不支持 UDP。 |
+| 同时启用 | 两种入口共用同一节点。手动连接到 LAN 地址的请求不会再次被透明规则接管。 |
+
+- 透明代理不接管路由器本身发起的连接、独立网桥的访客网络和 VLAN、组播、内网、DHCP、IPsec 的 UDP 500/4500、53 和 853 端口。同一主网桥内的 SSID 无法单独排除。使用节点时，其外层连接仍按路由器的出口策略转发。原厂 VPN 的按客户端分流不能保证继续作用于代理发出的连接。切换后应新建连接测试。固件在 WAN 或 QoS 重配后恢复代理规则，并在透明模式下每 30 秒检查策略路由和钩子。规则缺失至恢复之间，流量可能按原有路径直连。
+- 代理按需将节点域名和目标域名交给本机 AdGuard Home 解析，不开放第二个 DNS 端口。手动代理拒绝转发内网地址及 53、853 端口。直接用 IP 的请求没有可供过滤的域名，客户端自带 DoH 或加密隧道仍有可能绕过域名过滤。
+- 配置保存在 `/jffs/bt10-singbox/profile.json`，运行配置位于 `/var/run/bt10-singbox/config.json`。目录权限为 0700，文件权限为 0600。密码和 UUID 在界面回读时隐藏，在路由器上以明文保存，备份时请妥善保管。更换服务器、账号、TLS 或传输参数后需重新输入凭据。
+- 若页面显示启动失败，请检查端口冲突、节点配置、JFFS 空间与系统日志。停用按钮可撤销代理规则，华硕 DHCP 和 AdGuard Home 无需随之重启。
+
 ## 构建准备
 
-BT10 的构建目标是 `96766GW.BT10`，用户空间使用 32 位 ARM softfp。构建阶段由 [dnsmasq-install](asuswrt/release/src/router/Makefile) 调用 [install.sh](asuswrt/release/src/router/adguardhome/install.sh)，校验并安装官方 Linux ARMv7 程序和规则。无需在线下载 AdGuard Home，也无需在路由器上安装 Go。
+BT10 的构建目标是 `96766GW.BT10`，用户空间使用 32 位 ARM softfp。构建阶段由 [dnsmasq-install](asuswrt/release/src/router/Makefile) 调用 [install.sh](asuswrt/release/src/router/adguardhome/install.sh)，校验并安装官方 Linux ARMv7 程序和规则。[sing-box 安装脚本](asuswrt/release/src/router/singbox/install.sh) 同步验证两个上游归档和许可证，将官方 ARMv7 可执行文件与许可证装入固件。两个 Go 程序均无需在线下载或在路由器上编译。
 
 仓库包含四份过滤列表。StevenBlack 的部分上游数据有署名和非商业使用要求，见 [来源及许可说明](asuswrt/release/src/router/adguardhome/licenses/StevenBlack-sources.txt)。构建机用 curl 获取 [固定版本的第五份列表](https://raw.githubusercontent.com/AdguardTeam/HostlistsRegistry/7554c9e76bc773124d2b2a7eb258805ce9fe8f77/assets/filter_33.txt)，并核验 [SHA-256](asuswrt/release/src/router/adguardhome/StevenBlack.sha256)。离线构建可提前下载同一文件，运行构建命令前执行 `export BT10_STEVENBLACK_FILE=/absolute/path/to/filter_33.txt`。安装包校验失败时构建会中止。
 
@@ -72,7 +92,9 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 ### 已验证的构建范围
 
-在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。以上是分阶段验证，尚未完成从干净检出到整机镜像的全流程构建。
+在设置 BT10 配置并准备依赖后，分别验证了 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核包含双栈 REDIRECT、owner 和 IPsec policy 匹配支持。BT10 使用 iptables 1.4.12.2，构建会额外安装 `libip6t_REDIRECT.so`。QEMU 的 ARM 动态加载器可从构建目录解析 `rc` 需要的共享库。安装后的 ARMv7 版 AdGuard Home 也已在 QEMU 下运行测试。镜像在已有分阶段构建的环境中增量打包，尚未验证从干净检出到可启动固件的一键构建。测试构建还调整了主机工具和链接依赖，修复了网页处理及文件权限，并从华硕同版本的升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个文件未随本项目新增分发到源码树中。
+
+含 sing-box 的 BT10 使用 1 MiB XZ 块和按文件类型排序的 SquashFS，以控制体积。256 MiB NAND 中还要保留引导、系统数据、JFFS 和旧固件卷。按官方源码的默认卷估算，保留 39437 原厂固件时余量约 12–14 MiB，保留上一版仅含 AdGuard Home 的增强固件时约 0.5–2.5 MiB，保留两份含 sing-box 的镜像预计不足。请以设备实际分区和坏块情况为准。
 
 ## 运行回归测试
 
@@ -111,8 +133,19 @@ python3 adguardhome/tests/network.py "$testdir/AdGuardHome/AdGuardHome"
 bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM_SYSROOT"
 ```
 
-该脚本检查目标程序解析 IPv4/IPv6、TCP/UDP、REDIRECT、owner 和 IPsec policy 参数的行为。规则实际生效还依赖内核。交叉验收在隔离的 ARMv7 Linux 6.12 虚拟机中使用 BT10 的 `rc` 启动器、iptables 安装包和 AdGuard Home，分别用 IPv4、IPv6 模拟上游验证主网、访客网及本机解析，并检查服务暂停、退出及 NAT 清空后的行为。BT10 的 Linux 4.19 内核验证范围为编译、符号和规则接口兼容性。另在隔离环境验证了 WireGuard 和 OpenVPN 隧道、PPTP 模拟接口和 IPsec ESP 数据包。未验证 PPTP 实际拨号、IKE 协商、Instant Guard 官方客户端、完整镜像或真机启动。
+该脚本检查目标程序解析 IPv4/IPv6、TCP/UDP、REDIRECT、owner 和 IPsec policy 参数的行为。规则实际生效还依赖内核。交叉验收在隔离的 ARMv7 Linux 6.12 虚拟机中使用 BT10 的 `rc` 启动器、iptables 安装包和 AdGuard Home，分别用 IPv4、IPv6 模拟上游验证主网、访客网及本机解析，并检查服务暂停、退出及 NAT 清空后的行为。BT10 的 Linux 4.19 内核验证范围为编译、符号和规则接口兼容性。另在隔离环境验证了 WireGuard 和 OpenVPN 隧道、PPTP 模拟接口和 IPsec ESP 数据包。未验证 PPTP 实际拨号、IKE 协商、Instant Guard 官方客户端或真机启动。
+
+### sing-box 回归
+
+在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 开发包、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY 及策略路由。
+
+```bash
+python3 singbox/tests/config.py "$SING_BOX"
+python3 singbox/tests/proxy.py "$SING_BOX"
+python3 singbox/tests/rc_network.py "$SING_BOX"
+python3 singbox/tests/ui.py "$SING_BOX"
+```
 
 ## 许可证
 
-根目录 [LICENSE](LICENSE) 保留仓库原有授权。华硕和其他第三方代码遵循各自许可证，见 [ASUSWRT 授权说明](asuswrt/License)、各源码目录及 [AdGuard Home 和过滤规则许可证](asuswrt/release/src/router/adguardhome/licenses/)。
+根目录 [LICENSE](LICENSE) 保留仓库原有授权。华硕和其他第三方代码遵循各自许可证，见 [ASUSWRT 授权说明](asuswrt/License)、各源码目录、[sing-box 授权说明](asuswrt/release/src/router/singbox/LICENSE) 及 [AdGuard Home 和过滤规则许可证](asuswrt/release/src/router/adguardhome/licenses/)。

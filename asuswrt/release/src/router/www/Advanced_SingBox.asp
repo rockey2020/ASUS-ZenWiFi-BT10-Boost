@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
+<link rel="icon" href="/images/favicon.png">
+<title><#Web_Title#> - sing-box</title>
+<link rel="stylesheet" href="/index_style.css">
+<link rel="stylesheet" href="/form_style.css">
+<link rel="stylesheet" href="/css/singbox.css">
+<script src="/js/jquery.js"></script>
+<script src="/state.js"></script>
+<script src="/popup.js"></script>
+<script src="/validator.js"></script>
+<script src="/general.js"></script>
+<script src="/help.js"></script>
+<script src="/js/httpApi.js"></script>
+<script defer src="/js/singbox.js"></script>
+</head>
+<body class="bg" onunload="unload_body()">
+<div id="TopBanner"></div>
+<div id="Loading" class="popup_bg"></div>
+<iframe name="hidden_frame" title="ASUS" hidden></iframe>
+<form name="form" hidden>
+<input type="hidden" name="current_page" value="Advanced_SingBox.asp">
+<input type="hidden" name="next_page" value="Advanced_SingBox.asp">
+<input type="hidden" name="preferred_lang" id="preferred_lang" value="<% nvram_get("preferred_lang"); %>">
+<input type="hidden" name="firmver" value="<% nvram_get("firmver"); %>">
+</form>
+<table role="presentation" class="content sb-layout" align="center" cellpadding="0" cellspacing="0">
+<tr>
+<td width="17"></td>
+<td width="202" valign="top">
+<div id="mainMenu"></div>
+<div id="subMenu"></div>
+</td>
+<td valign="top">
+<div id="tabMenu" class="submenuBlock"></div>
+<nav class="sb-mobile"><a href="/index.asp">‹ BT10</a><a href="/Advanced_VPNClient_Content.asp">VPN</a></nav>
+<main id="sb">
+<header>
+<div class="sb-heading">
+<svg class="sb-cube" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+<path d="M24 3 43 13.5v21L24 45 5 34.5v-21Z" fill="#0c4865" stroke="#64d9ff" stroke-width="2"/>
+<path d="M24 24 43 13.5 24 3 5 13.5Z" fill="#5fdfff"/>
+<path d="M24 24 5 13.5v21L24 45Z" fill="#278bc2"/>
+<path d="M14.5 8.3 33.5 19v10.7M5 24l19 10.5L43 24M24 24v21" stroke="#e2f9ff" stroke-width="2"/>
+</svg>
+<div>
+<div class="sb-line"><h1>sing-box</h1><span id="sb-version"></span></div>
+<p class="sb-line"><span id="sb-state" role="status">读取中</span><span id="sb-active"></span></p>
+</div>
+</div>
+<div class="sb-line">
+<button id="sb-restart" disabled>重启</button>
+<button id="sb-toggle" class="sb-primary" disabled>启用代理</button>
+</div>
+</header>
+<div id="sb-failed" role="alert" hidden>
+请检查节点配置和端口占用情况，再尝试重启代理。可在<a href="/Main_LogStatus_Content.asp">系统日志</a>中查看启动记录。
+</div>
+<div id="sb-message" role="alert" hidden><span></span><button id="sb-retry" hidden>重新读取</button></div>
+<form id="sb-form" autocomplete="off">
+<fieldset id="sb-edit" disabled>
+<section>
+<h2>代理模式</h2>
+<div class="sb-modes" role="radiogroup" aria-label="代理模式">
+<label><input type="radio" name="mode" value="mixed" checked><span>手动代理</span></label>
+<label><input type="radio" name="mode" value="transparent"><span>透明代理</span></label>
+<label><input type="radio" name="mode" value="both"><span>同时启用</span></label>
+</div>
+<p id="sb-auto" hidden>主局域网设备无需设置。代理访问公网的 IPv4 和 IPv6 流量，包括 TCP 和 UDP。节点需支持 UDP，内网、DHCP 和 DNS 保留原有路径。</p>
+<div id="sb-manual">
+<label>局域网地址<input id="sb-lan" readonly></label>
+<label>代理端口<input id="sb-port" type="number" min="1024" max="65535" value="7890" required></label>
+<p>主局域网内的设备可以使用此地址和端口连接 HTTP 或 SOCKS5 代理，无需登录。</p>
+</div>
+<div class="sb-dns">
+<svg viewBox="0 0 24 24" aria-hidden="true">
+<path d="M12 3 4 6v6q1 6 8 9 7-3 8-9V6Z M8.5 11.5l2.5 2.5 5-5"/>
+</svg>
+<span>DNS 由 AdGuard Home 处理，IP 地址仍由华硕 DHCP 分配。</span>
+</div>
+</section>
+<section>
+<div class="sb-line sb-between">
+<h2>代理节点</h2>
+<button id="sb-import" type="button">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>导入节点
+</button>
+</div>
+<div class="sb-grid">
+<label>出站协议
+<select id="sb-type">
+<option value="socks">SOCKS5</option>
+<option value="http">HTTP</option>
+<option value="shadowsocks">Shadowsocks</option>
+<option value="trojan">Trojan</option>
+<option value="vless">VLESS</option>
+<option value="vmess">VMess</option>
+<option value="hysteria2">Hysteria 2</option>
+</select>
+</label>
+<label>节点名称<span>可选</span><input id="sb-tag" maxlength="64" placeholder="自定义名称"></label>
+<label>服务器地址<input id="sb-server" maxlength="253" required autocapitalize="off" spellcheck="false" placeholder="域名或 IP 地址"></label>
+<label>服务器端口<input id="sb-server-port" type="number" required min="1" max="65535" placeholder="1 – 65535"></label>
+<label id="sb-user-row">用户名<span>可选</span><input id="sb-user" spellcheck="false" autocapitalize="off"></label>
+<label id="sb-method-row" hidden>加密方式<select id="sb-method">
+<option>aes-128-gcm</option>
+<option>aes-256-gcm</option>
+<option>chacha20-ietf-poly1305</option>
+<option>2022-blake3-aes-128-gcm</option>
+<option>2022-blake3-aes-256-gcm</option>
+<option>2022-blake3-chacha20-poly1305</option>
+</select></label>
+<label id="sb-secret-row"><b id="sb-secret-title">密码</b><span id="sb-secret-hint">可选</span>
+<input type="password" id="sb-secret" maxlength="1024" autocomplete="new-password" spellcheck="false"></label>
+<label id="sb-security-row" hidden>加密方式<select id="sb-security">
+<option>auto</option><option>aes-128-gcm</option><option>chacha20-poly1305</option><option>none</option>
+</select></label>
+<label id="sb-aid-row" hidden>Alter ID<input id="sb-aid" type="number" min="0" max="65535" value="0"></label>
+<label id="sb-transport-row" hidden>传输方式<select id="sb-transport">
+<option value="tcp">TCP</option><option value="ws">WebSocket</option>
+</select></label>
+<label id="sb-flow-row" hidden>流控<select id="sb-flow">
+<option value="">无</option><option>xtls-rprx-vision</option>
+</select></label>
+<label id="sb-path-row" hidden>WebSocket 路径<input id="sb-path" placeholder="/"></label>
+<label id="sb-host-row" hidden>WebSocket Host<span>可选</span><input id="sb-host" spellcheck="false"></label>
+<label id="sb-tls-row" hidden>连接安全<select id="sb-tls">
+<option value="off">关闭 TLS</option><option value="tls">TLS</option><option value="reality">Reality</option>
+</select></label>
+<label id="sb-sni-row" hidden>服务器名称 (SNI)<input id="sb-sni" placeholder="默认使用服务器地址" spellcheck="false"></label>
+<label id="sb-alpn-row" hidden>ALPN<span>可选</span><input id="sb-alpn" placeholder="h2, http/1.1" spellcheck="false"></label>
+<label id="sb-fp-row" hidden>uTLS 指纹<select id="sb-fp">
+<option value="">默认</option><option>chrome</option><option>firefox</option><option>safari</option><option>edge</option>
+</select></label>
+<label id="sb-key-row" hidden>Reality 公钥<input id="sb-key" spellcheck="false"></label>
+<label id="sb-sid-row" hidden>Short ID<input id="sb-sid" spellcheck="false"></label>
+</div>
+<p id="sb-reenter" hidden>连接信息已更改，请重新输入凭据。</p>
+</section>
+<div class="sb-actions">
+<label><input id="sb-enable" type="checkbox">保存后启用代理</label>
+<div class="sb-line">
+<button id="sb-reset" type="button" hidden>撤销修改</button>
+<button id="sb-check" type="button">检查配置</button>
+<button type="submit" class="sb-primary" id="sb-save">保存配置</button>
+</div>
+</div>
+</fieldset>
+</form>
+<dialog id="sb-dialog" aria-labelledby="sb-import-title">
+<form id="sb-import-form" autocomplete="off">
+<h2 id="sb-import-title">导入单个节点</h2>
+<p>粘贴单个 sing-box 出站 JSON 或节点链接。支持 Shadowsocks、Trojan、VLESS、VMess 和 Hysteria 2。</p>
+<textarea id="sb-source" rows="6" maxlength="8192" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
+<p id="sb-import-error" role="alert" hidden></p>
+<div class="sb-line">
+<button id="sb-cancel" type="button">取消</button>
+<button type="submit" class="sb-primary">填入表单</button>
+</div>
+</form>
+</dialog>
+</main>
+</td>
+<td width="10"></td>
+</tr>
+</table>
+<div id="footer"></div>
+</body>
+</html>
