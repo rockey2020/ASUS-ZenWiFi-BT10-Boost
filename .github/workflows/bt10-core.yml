@@ -16,6 +16,9 @@ jobs:
   publish:
     if: github.repository == 'rockey2020/ASUS-ZenWiFi-BT10-Boost' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    # checkout v4 runs git init before fetching this SHA-256 repository.
+    env:
+      GIT_DEFAULT_HASH: sha256
     timeout-minutes: 15
     steps:
       - name: Check out the publisher
