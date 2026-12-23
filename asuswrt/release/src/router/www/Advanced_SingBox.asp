@@ -51,10 +51,10 @@
 <div>
 <div class="sb-line sb-title">
 <h1>sing-box</h1>
-<button type="button" id="sb-core-open" aria-haspopup="dialog" aria-controls="sb-core" title="自动检查更新，点击查看版本详情" hidden><span id="sb-version"></span></button>
-<button type="button" id="sb-core-prompt" hidden>
-<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg><span>更新</span>
+<button type="button" id="sb-core-open" aria-haspopup="dialog" aria-controls="sb-core" title="自动检查新版本，点击查看详情" hidden>
+<span id="sb-version"></span><span id="sb-latest" aria-live="polite" hidden></span>
 </button>
+<button type="button" id="sb-core-prompt" aria-haspopup="dialog" aria-controls="sb-core" hidden>升级</button>
 </div>
 <p class="sb-line" id="sb-client-summary"><span id="sb-state" role="status">读取中</span><span id="sb-active"></span></p>
 <p class="sb-line" id="sb-srv-summary" hidden><span id="sb-srv-state" role="status">读取中</span><span id="sb-srv-active"></span></p>
@@ -66,23 +66,47 @@
 </div>
 <div class="sb-line" id="sb-srv-tools" hidden><button id="sb-srv-stop" disabled>全部停用</button></div>
 </header>
+<dialog id="sb-decision" aria-labelledby="sb-decision-title" aria-describedby="sb-decision-text">
+<h2 id="sb-decision-title"></h2>
+<p id="sb-decision-text"></p>
+<div class="sb-line sb-modal-actions">
+<button type="button" id="sb-decision-cancel" autofocus>取消</button>
+<button type="button" id="sb-decision-accept" class="sb-primary"></button>
+</div>
+</dialog>
 <dialog id="sb-core" aria-labelledby="sb-core-title">
 <div class="sb-line sb-between">
-<h2 id="sb-core-title">版本与更新</h2>
-<button id="sb-core-close" type="button" aria-label="关闭版本与更新" autofocus>
+<h2 id="sb-core-title">主程序版本</h2>
+<button id="sb-core-close" type="button" aria-label="关闭对话框" autofocus>
 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
 </button>
 </div>
+<div id="sb-core-approval" hidden>
+<div class="sb-core-body">
+<div id="sb-core-question">
+<span>当前版本<strong id="sb-core-from"></strong></span>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+<span>新版本<strong id="sb-core-to"></strong></span>
+</div>
+<p>升级会重启已启用的代理和服务端，连接可能短暂中断。节点、服务端和分流设置都会保留。</p>
+</div>
+<div class="sb-line sb-core-footer">
+<button type="button" id="sb-core-cancel">取消</button>
+<button type="button" class="sb-primary" id="sb-core-confirm">确认升级</button>
+</div>
+</div>
+<div id="sb-core-details">
 <div class="sb-core-body">
 <p id="sb-core-status" role="status"></p>
 <progress id="sb-core-progress" aria-label="主程序下载进度" max="100" hidden></progress>
 <p id="sb-core-note"></p>
 <p id="sb-core-error" role="alert" hidden></p>
 </div>
-<div class="sb-line" id="sb-core-actions">
+<div class="sb-line sb-core-footer" id="sb-core-actions">
 <button type="button" id="sb-core-install" class="sb-primary" hidden>立即下载</button>
-<button type="button" id="sb-core-check" hidden>检查更新</button>
+<button type="button" id="sb-core-check" hidden>检查版本</button>
 <button type="button" id="sb-core-upgrade" class="sb-primary" hidden>升级</button>
+</div>
 </div>
 </dialog>
 <nav class="sb-tabs" aria-label="sing-box 功能">
@@ -154,7 +178,7 @@
 </div>
 <div id="sb-rule-batch"></div>
 <div id="sb-rules"></div>
-<label id="sb-default">其他地区及未知地址<select id="sb-fallback"></select></label>
+<label id="sb-default"><b>其他地区及未知地址</b><select id="sb-fallback"></select></label>
 <p class="sb-note">同一请求命中多个地区时，代理优先于直连。</p>
 </div>
 <details class="sb-policy" id="sb-device-policy">
@@ -385,7 +409,13 @@
 <button type="button" id="sb-remove-relay">移除</button>
 </div>
 </div>
-<p id="sb-relay-note">添加后，路由器会先连接中转节点，再通过它连接出口节点。</p>
+<div id="sb-relay-picker" class="sb-grid" hidden>
+<label class="sb-wide">中转来源<select id="sb-relay-source" aria-describedby="sb-relay-note">
+<option value="">独立配置 · 手动填写或导入</option>
+<optgroup label="已有节点" id="sb-relay-saved"></optgroup>
+</select></label>
+</div>
+<p id="sb-relay-note" aria-live="polite">可选择已有节点，或单独填写中转配置。</p>
 <fieldset id="sb-relay-fields" hidden disabled></fieldset>
 </section>
 <section id="sb-connect">

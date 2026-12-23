@@ -160,7 +160,7 @@ static int valid_catalog(Json *p)
 		Json *node = json_object_array_get_idx(nodes,i);
 		if (!fields(node,"id outbound relay") || !integer(get(node,"id"),1,SB_MAX_ID) ||
 		    number(node,"id")>number(p,"revision") ||
-		    node!=find_node(p,number(node,"id")) || !valid_pair(node) || chain_error(node)) return 0;
+		    node!=find_node(p,number(node,"id")) || !valid_pair(node) || chain_error(node,0)) return 0;
 	}
 	Json *policy=get(p,"routing");
 	return valid_regions(p,policy) && valid_bypass(get(policy,"bypass")) &&

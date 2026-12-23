@@ -285,6 +285,89 @@ def outbound_editor(page, profile, post, load, share, edit, calls):
     rename(node)
     print("PASS independent relay controls, complete chain QR, masked credentials, rename and narrow layouts")
 
+    # A relay selection is a revision-bound ID, never a client-side copy of
+    # another node's secrets. The server turns it into a private two-hop pair.
+    catalogue = json.loads(profile.read_bytes())["nodes"]
+    second, source, pair = catalogue[1], catalogue[-2], catalogue[-1]
+    source_id = source["id"]
+
+    def choice(node):
+        return field("relay-source").locator(f'option[value="{node["id"]}"]')
+
+    edit(second["id"])
+    field("add-relay").click()
+    expect(choice(second)).to_have_js_property("disabled", True)
+    expect(choice(pair)).to_have_js_property("disabled", True)
+    before = len(calls)
+    populate(relay_source=str(source_id))
+    expect(field("relay-fields")).to_be_hidden()
+    expect(field("reenter")).to_be_visible()
+    field("check").click()
+    assert len(calls) == before
+    field("reset").click()
+    expect(field("relay-picker")).to_be_hidden()
+    field("back").click()
+
+    field("new").click()
+    populate(server="another.example.net", server_port=8103, secret=UUID, tls="tls")
+    field("add-relay").click()
+    populate(relay_source=str(source_id))
+    expect(field("via")).to_have_text(source["outbound"]["tag"])
+    expect(field("relay-note")).to_contain_text("复制")
+    responsive()
+    populate(server="HY.example.net.")
+    expect(choice(source)).to_have_js_property("disabled", True)
+    expect(field("relay-note")).to_contain_text("重叠")
+    field("save").click()
+    assert len(calls) == before
+    populate(server="another.example.net")
+    expect(choice(source)).to_have_js_property("disabled", False)
+    expect(field("relay-source")).to_have_value(str(source_id))
+    checked = post("check")
+    assert checked["relay_id"] == source_id and "relay" not in checked
+    assert source["outbound"]["password"] not in json.dumps(checked, ensure_ascii=False)
+    # Intercept the test action to verify its payload without connecting to a peer.
+    def probe(route):
+        if route.request.method == "POST" and route.request.post_data_json["action"] == "test":
+            route.fulfill(json=dict(ok=True, latency_ms=9))
+        else:
+            route.fallback()
+
+    page.route("**/singbox.cgi", probe)
+    with page.expect_request(lambda r: r.method == "POST") as request:
+        field("test").click()
+    assert request.value.post_data_json == dict(checked, action="test")
+    expect(field("test-result")).to_contain_text("9 ms")
+    page.unroute("**/singbox.cgi", probe)
+    relay_uri = share(relay=True)
+    assert calls[-1] == dict(action="share", target="outbound", id=source_id, revision=checked["revision"])
+    chain_uri = share()
+    assert parse_qs(urlsplit(chain_uri).query)["relay"] == [relay_uri]
+    load(chain_uri)
+    expect(field("relay-source")).to_have_value("")
+    assert "relay" in post("check")
+    populate(relay_source=str(source_id))
+    load(relay_uri, relay=True)
+    expect(field("relay-source")).to_have_value("")
+    expect(field("relay-fields")).to_be_visible()
+    populate(relay_source=str(source_id))
+    assert post("save") == dict(checked, action="save")
+    snapshot = json.loads(profile.read_bytes())["nodes"][-1]
+    assert snapshot["relay"] == source["outbound"] and "relay_id" not in snapshot
+    page.reload()
+    edit(source_id)
+    field("add-relay").click()
+    expect(choice(snapshot)).to_have_js_property("disabled", True)
+    field("remove-relay").click()
+    populate(tag="新名字")
+    post("save")
+    edit(snapshot["id"])
+    expect(field("relay-source")).to_have_value("")
+    expect(field("relay-secret")).to_have_value("")
+    assert share() == chain_uri
+    assert json.loads(profile.read_bytes())["nodes"][-1] == snapshot
+    print("PASS existing relay, secret isolation, cycle guards, test/save, QR, import/reset and independent snapshot")
+
 
 if __name__ == "__main__":
     run(outbound_editor)

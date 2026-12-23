@@ -188,11 +188,11 @@ static int same_endpoint(Json *a, Json *b)
 	       json_object_get_int(get(a,"server_port")) == json_object_get_int(get(b,"server_port"));
 }
 
-static const char *chain_error(Json *profile)
+static const char *chain_error(Json *profile, int draft)
 {
 	Json *out = get(profile,"outbound"), *relay = get(profile,"relay");
 	if (!relay) return NULL;
-	if (overlapping_endpoints(relay,out)) return "Relay and outbound must differ";
+	if (overlapping_endpoints(relay,out,draft)) return "Relay and outbound must differ";
 	if (uses_quic(out)) {
 		if (!strcmp(str(relay,"type"),"http") || !supports_network(relay,"udp"))
 			return "QUIC requires a UDP-capable relay";
@@ -269,7 +269,7 @@ static Json *read_profile(void)
 {
 	Json *o = read_private_json(SB_PROFILE);
 	if (o && !get(o,"nodes") && fields(o,"enabled mode port outbound relay") &&
-	    valid_service(o) && valid_pair(o) && !chain_error(o)) {
+	    valid_service(o) && valid_pair(o) && !chain_error(o,0)) {
 		Json *upgraded = new_catalog(o);
 		json_object_put(o);
 		o = upgraded;
@@ -930,20 +930,37 @@ static Json *status_response(Json *profile, const char *ip, int running)
 #include "probe.h"
 #include "probe_job.h"
 
-/* Drafts can only reuse the same saved pair, never a different list entry. */
-static const char *prepare_draft(Json *p, Json *saved)
+/* Resolve an explicit selection under the catalog lock. Only a complete
+ * standalone outbound can be copied. No ID or reference survives the save,
+ * so later edits and deletions cannot create a cycle or change this route. */
+static const char *prepare_draft(Json *p, Json *saved, Json *catalog, int selected)
 {
+	if (selected) {
+		Json *value = NULL;
+		if (!integer(get(p,"relay_id"),1,SB_MAX_ID) ||
+		    json_object_object_get_ex(p,"relay",&value))
+			return "Invalid relay selection";
+		Json *source=find_node(catalog,number(p,"relay_id"));
+		if (!source || source==saved || get(source,"relay") || !client_outbound(get(source,"outbound")))
+			return "Invalid relay selection";
+		Json *snapshot=parse(encode(get(source,"outbound")));
+		if (!snapshot) return "Invalid relay selection";
+		json_object_object_del(p,"relay_id");
+		json_object_object_add(p,"relay",snapshot);
+	}
 	if (!fields(p,"enabled mode port outbound relay") || !valid_service(p) || !valid_pair(p))
 		return "Invalid node, mode, port or unsupported option";
-	const char *err = chain_error(p);
+	const char *err = chain_error(p,1);
 	if (!err) err=entry_error(p);
 	if (err) return err;
 	Json *out = get(p,"outbound"), *relay = get(p,"relay");
 	int reused=0, via_reused=0;
 	if (!reuse_credentials(out,get(saved,"outbound"),&reused) ||
-	    (relay && !reuse_credentials(relay,get(saved,"relay"),&via_reused)))
+	    (relay && !selected && !reuse_credentials(relay,get(saved,"relay"),&via_reused)))
 		return "Re-enter credentials after changing the node or TLS settings";
-	if (relay && reused && !same_peer(relay,get(saved,"relay")))
+	/* The browser cannot compare the masked credentials of two entries
+	 * even when both use the same host, port and TLS configuration. */
+	if (relay && reused && (selected || !same_peer(relay,get(saved,"relay"))))
 		return "Re-enter outbound credentials after changing the relay";
 	/* A stored legacy pair may still be tested or passed unchanged when
 	 * saving service settings. A draft must never introduce one. */
@@ -1100,9 +1117,10 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	int revision = number(catalog,"revision");
 	Json *value = NULL;
 	int multi = count(get(catalog,"nodes"))>1;
+	int selected = json_object_object_get_ex(p,"relay_id",&value);
 	if ((json_object_object_get_ex(p,"revision",&value)
 	     ? !integer(value,revision,revision)
-	     : !strcmp(action,"delete_many") || (multi && word(action,"save select delete routing start restart")))) {
+	     : selected || !strcmp(action,"delete_many") || (multi && word(action,"save select delete routing start restart")))) {
 		err = "Configuration changed, reload first";
 		goto done;
 	}
@@ -1113,7 +1131,7 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	}
 	if ((json_object_object_get_ex(p,"id",&value)
 	     ? !integer(value,0,SB_MAX_ID)
-	     : multi && word(action,"save check test share"))) {
+	     : selected || (multi && word(action,"save check test share")))) {
 		err = "Invalid node or action";
 		goto done;
 	}
@@ -1138,7 +1156,7 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	if (word(action,"test check save")) {
 		json_object_object_del(p,"action");
 		json_object_object_del(p,"id");
-		err = prepare_draft(p,saved);
+		err = prepare_draft(p,saved,catalog,selected);
 		if (err) goto done;
 		if (!strcmp(action,"test")) {
 			result = start_probe(p,lan_ip,&err);

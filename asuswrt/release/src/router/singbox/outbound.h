@@ -256,17 +256,35 @@ static int valid_hops(Json *o)
 	return ports(o,from,to)>0;
 }
 
+/* Compare literal addresses without resolving names (including IPv4
+ * mapped IPv6) and allow the DNS root dot on an absolute host name. */
+static void endpoint_host(const char *name, char host[254], int draft)
+{
+	struct in6_addr ip;
+	if (inet_pton(AF_INET6,name,&ip)==1) {
+		if (draft && IN6_IS_ADDR_V4MAPPED(&ip))
+			inet_ntop(AF_INET,&ip.s6_addr[12],host,254);
+		else
+			inet_ntop(AF_INET6,&ip,host,254);
+	} else {
+		size_t n=strlen(name); /* valid_outbound bounded this to 253. */
+		if (draft && n && name[n-1]=='.') n--;
+		memcpy(host,name,n);
+		host[n]='\0';
+	}
+}
+
 /* For port hopping server_port is only the link's representative port.
  * Never use it to decide whether two live endpoints can coincide. */
-static int overlapping_endpoints(Json *a, Json *b)
+static int overlapping_endpoints(Json *a, Json *b, int draft)
 {
-	const char *sa=str(a,"server"), *sb=str(b,"server");
-	if (strcmp(str(a,"type"),str(b,"type"))) return 0;
-	if (strcasecmp(sa,sb)) {
-		struct in6_addr ip1,ip2;
-		if (inet_pton(AF_INET6,sa,&ip1)!=1 || inet_pton(AF_INET6,sb,&ip2)!=1 ||
-		    memcmp(&ip1,&ip2,sizeof(ip1))) return 0;
-	}
+	/* Keep pre-existing catalogs readable, but reject aliases and
+	 * overlapping endpoints across protocols on a new selection. */
+	if (!draft && strcmp(str(a,"type"),str(b,"type"))) return 0;
+	char left[254],right[254];
+	endpoint_host(str(a,"server"),left,draft);
+	endpoint_host(str(b,"server"),right,draft);
+	if (strcasecmp(left,right)) return 0;
 	int af[32],at[32],bf[32],bt[32];
 	int n=ports(a,af,at), m=ports(b,bf,bt);
 	for (int i=0; i<n; ++i)

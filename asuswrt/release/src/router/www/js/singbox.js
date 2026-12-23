@@ -90,17 +90,78 @@
         for (const button of el("nodes").querySelectorAll('[data-action="test"]')) button.disabled = !!probe;
     }
 
+    // Browser confirmations may be suppressed in embedded views. Resolve
+    // Escape, pagehide and a changed profile as cancellation, never consent.
+    const decision = el("decision");
+    el("decision-cancel").onclick = () => decision.close("cancel");
+    el("decision-accept").onclick = () => decision.close("accept");
+    async function confirmAction(label, message) {
+        if (decision.open) return false;
+        const revision = saved && saved.revision, servers = serverData && serverData.revision;
+        el("decision-title").textContent = label;
+        el("decision-text").textContent = message;
+        el("decision-accept").textContent = "确认" + label;
+        decision.returnValue = "";
+        const answer = new Promise(resolve => {
+            decision.addEventListener("close", () => resolve(decision.returnValue), {once:true});
+        });
+        decision.showModal();
+        if (await answer !== "accept") return false;
+        if (revision !== (saved && saved.revision) || servers !== (serverData && serverData.revision)) {
+            const warn = view === "srv" ? serverNotice : notice;
+            warn("配置已变化，请核对后重试。", true);
+            return false;
+        }
+        return true;
+    }
+
     // The executable is shared by the client and server. It has its own
     // lifecycle, independent of either profile's revision and edit buffers.
     let core = null;
     const coreBusy = () => core && ["checking", "downloading", "applying"].includes(core.state);
     const corePanel = el("core");
+    let approval = null;
+    function coreView(target) {
+        approval = target;
+        el("core-title").textContent = target ? "确认升级主程序？" : "主程序版本";
+        el("core-details").hidden = !!target;
+        el("core-approval").hidden = !target;
+        if (target) {
+            el("core-from").textContent = "v" + target.from;
+            el("core-to").textContent = "v" + target.to;
+            corePanel.setAttribute("aria-describedby", "sb-core-question");
+        } else {
+            corePanel.removeAttribute("aria-describedby");
+        }
+    }
     function openCore() {
+        coreView(null);
         // The update prompt disappears on success. Give the native dialog a
         // permanent focus target to restore on close, without scrolling.
         el("core-open").focus({preventScroll:true});
         corePanel.showModal();
     }
+    function askUpgrade() {
+        if (!core || !saved || pending || coreBusy() || !newerCore(core.version, core.latest)) return;
+        const fromDetails = corePanel.open;
+        if (!fromDetails) openCore();
+        coreView({from:core.version, to:core.latest, fromDetails});
+        el("core-cancel").focus({preventScroll:true});
+    }
+    el("core-cancel").onclick = () => {
+        if (!approval || !approval.fromDetails) return corePanel.close();
+        coreView(null);
+        el("core-upgrade").focus({preventScroll:true});
+    };
+    el("core-confirm").onclick = () => {
+        if (!approval || !corePanel.open || pending || coreBusy()) return;
+        const target = approval;
+        coreView(null);
+        el("core-close").focus({preventScroll:true});
+        if (core && target.from === core.version && target.to === core.latest)
+            coreAction("core_upgrade", target.to);
+    };
+    corePanel.onclose = () => { if (!corePanel.open) coreView(null); };
     el("core-open").onclick = openCore;
     el("core-close").onclick = () => corePanel.close();
     corePanel.onclick = event => {
@@ -128,6 +189,8 @@
         versionButton.disabled = !info;
         if (!info) {
             core = null;
+            el("latest").hidden = true;
+            versionButton.removeAttribute("data-new");
             prompt.hidden = true;
             versionButton.removeAttribute("aria-label");
             versionButton.removeAttribute("title");
@@ -157,18 +220,23 @@
         };
         el("version").textContent = version ? "v" + version : "未安装";
         const installing = state === "downloading" || state === "applying" || (state === "checking" && percent === 100);
+        const offer = upgrade && !busy;
+        versionButton.toggleAttribute("data-new", offer);
+        el("latest").hidden = !offer;
+        const announcement = offer ? "新版本 v" + latest : "";
+        if (el("latest").textContent !== announcement) el("latest").textContent = announcement;
         const hint = failed ? "检查或安装失败，点击查看详情" : missing ? "查看安装状态" :
-            "每天自动检查更新，点击查看版本详情";
+            (offer ? announcement + "，" : "每天自动检查新版本，") + "点击查看版本详情";
         versionButton.dataset.alert = failed ? "error" : "";
         versionButton.title = hint;
         versionButton.setAttribute("aria-label", el("version").textContent + "，" + hint);
         // A routine background check is silent. Offer an explicit action only
         // for a newer release, recovery or an installation already in progress.
         prompt.hidden = !(upgrade || installing || missing || failed);
-        prompt.dataset.alert = installing ? "progress" : upgrade ? "update" : "detail";
-        const label = installing ? "进度" : upgrade ? "更新" : missing ? "安装" : "详情";
-        prompt.querySelector("span").textContent = label;
-        prompt.title = upgrade && !installing ? "发现新版本，点击更新至 v" + latest : hint;
+        prompt.dataset.alert = busy ? "progress" : upgrade ? "update" : "detail";
+        const label = busy ? "进度" : upgrade ? "升级" : missing ? "安装" : "详情";
+        prompt.textContent = label;
+        prompt.title = busy ? "查看主程序进度" : offer ? "升级至 v" + latest : hint;
         prompt.setAttribute("aria-label", prompt.title);
         const activity = {
             checking:missing || percent === 100 ? "正在校验主程序…" : "正在检查更新…",
@@ -188,31 +256,36 @@
                 "DNS 正在等待主程序。路由器会自动尝试通过预设 IP 下载，无需停用代理。" :
             missing ? "首次联网后通过 jsDelivr 自动下载主程序。地区库和补强规则已内置。" :
             !cached ? "当前版本仅保存在内存中，重启后可能恢复旧版本或需要重新下载。" :
-            "每天自动检查更新，确认后才会安装。已保存离线缓存，升级保留节点、服务端和分流设置。";
+            "每天自动检查新版本，确认后才会升级。已保存离线缓存，升级保留节点、服务端和分流设置。";
         if (!previous || previous.state !== state || previous.error !== error || previous.version !== version)
             coreError(failed ? errors[error] || "操作失败，请查看系统日志后重试。" : "");
         el("core-install").hidden = busy || !!(version && cached);
-        el("core-check").textContent = state === "checking" ? "检查中…" : "检查更新";
+        el("core-check").textContent = state === "checking" ? "检查中…" : "检查版本";
         el("core-install").textContent = !missing ? "重试缓存" : failed ? "重新下载" : "立即下载";
         el("core-install").classList.toggle("sb-primary", missing);
         el("core-check").hidden = missing;
         el("core-upgrade").hidden = !upgrade || busy;
+        // Never substitute a different release while the user is deciding.
+        if (approval && (approval.from !== version || approval.to !== latest || busy)) {
+            coreView(null);
+            if (corePanel.open) el("core-close").focus({preventScroll:true});
+            if (!busy && !failed) coreError("版本信息已变化，请核对后再操作。");
+        }
     }
 
     el("core-prompt").onclick = () => {
-        if (el("core-prompt").dataset.alert === "update") coreAction("core_upgrade");
+        if (el("core-prompt").dataset.alert === "update") askUpgrade();
         else openCore();
     };
 
-    async function coreAction(action) {
+    async function coreAction(action, target) {
         if (!core || !saved || pending || coreBusy()) return;
         const payload = {action};
         if (action === "core_upgrade") {
-            if (!newerCore(core.version, core.latest) ||
-                !window.confirm("将 sing-box 主程序从 v" + core.version + " 升级至 v" + core.latest +
-                    "？\n已启用的代理和服务端会自动重启，连接可能短暂中断。保留所有设置。")) return;
-            payload.version = core.latest;
-            if (!corePanel.open) openCore();
+            if (!newerCore(core.version, target) || target !== core.latest) return;
+            payload.version = target;
+            el("core-status").textContent = "正在提交升级请求…";
+            el("core-upgrade").hidden = true;
         }
         ++generation;
         clearTimeout(timer);
@@ -224,7 +297,7 @@
             const result = await request(payload);
             if (result.core) showCore(result.core, saved.enabled);
         } catch (error) {
-            el("core-check").textContent = "检查更新";
+            if (core) showCore(core, saved.enabled);
             coreError(error.message);
         } finally {
             pending = false;
@@ -233,7 +306,8 @@
         }
     }
 
-    for (const key of ["install", "check", "upgrade"])
+    el("core-upgrade").onclick = askUpgrade;
+    for (const key of ["install", "check"])
         el("core-" + key).onclick = () => coreAction("core_" + key);
 
     // Database checks do not change the profile revision. Refresh their status
@@ -585,25 +659,64 @@
     }
 
     const exit = editor("", "outbound"), relay = editor("relay-", "relay");
-    const chained = () => !el("relay-fields").disabled;
+    const chained = () => !el("relay-tools").hidden;
     const label = (node, fallback) => node.tag || node.server || fallback;
+    const relaySource = el("relay-source");
+    const pickedRelay = () => relaySource.value && saved.nodes.find(item => String(item.id) === relaySource.value);
 
     function setRelay(enabled) {
-        el("relay-tools").hidden = el("relay-fields").hidden = el("relay-fields").disabled = !enabled;
+        el("relay-tools").hidden = !enabled;
         el("add-relay").hidden = enabled;
-        el("relay-note").textContent = enabled ?
-            "中转节点先接收流量，再连接出口节点。使用 UDP 时请确认两端均支持。" :
-            "添加后，路由器会先连接中转节点，再通过它连接出口节点。";
+        relaySource.value = "";
+        const choices = el("relay-saved");
+        choices.replaceChildren();
+        el("relay-picker").hidden = relaySource.disabled = !enabled || !saved.nodes.length;
+        if (relaySource.disabled) return;
+        for (const {id, outbound, relay} of saved.nodes) {
+            const option = new Option("", String(id));
+            option.dataset.name = "#" + id + " · " + (outbound.tag ? outbound.tag + " · " : "") +
+                outbound.server + ":" + outbound.server_port;
+            if (id === editing) option.dataset.block = "当前出口";
+            else if (relay) option.dataset.block = "已使用中转";
+            else if (!editableType(outbound.type)) option.dataset.block = "不支持此协议";
+            choices.append(option);
+        }
+    }
+
+    function adjustRelay(outbound) {
+        const selected = pickedRelay();
+        el("relay-fields").hidden = el("relay-fields").disabled = !chained() || !!selected;
+        let error = "";
+        for (const option of el("relay-saved").children) {
+            const item = saved.nodes.find(node => String(node.id) === option.value);
+            let reason = option.dataset.block;
+            if (!reason) {
+                try { checkHops(outbound, item.outbound); }
+                catch (e) { reason = e instanceof TypeError ? "请检查出口地址" : e.message; }
+            }
+            option.disabled = !!reason;
+            const text = option.dataset.name + (reason ? "（" + reason + "）" : "");
+            if (option.text !== text) option.text = text;
+            if (option.selected && reason) error = reason;
+        }
+        relaySource.setCustomValidity(error);
+        const note = el("relay-note");
+        note.dataset.alert = error ? "error" : "";
+        const text = error || (!chained() ? "可选择已有节点，或单独填写中转配置。" :
+            selected ? "保存时复制该节点的配置。之后修改或删除原节点，不会影响这条中转。" :
+            "路由器先连接中转节点，再连接出口节点。使用 UDP 时请确认两端均支持。");
+        if (note.textContent !== text) note.textContent = text;
+        return selected ? selected.outbound : relay.outbound();
     }
 
     function adjust() {
         exit.adjust();
         relay.adjust();
-        const via = relay.outbound();
+        const outbound = exit.outbound(), via = adjustRelay(outbound);
         el("via").hidden = !chained();
         el("via").textContent = label(via, "中转节点");
-        el("exit").textContent = label(exit.outbound(), "出口节点");
-        const changedRelay = chained() && !sameEndpoint(via, selectedNode() && selectedNode().relay);
+        el("exit").textContent = label(outbound, "出口节点");
+        const changedRelay = chained() && (relaySource.value || !sameEndpoint(via, selectedNode() && selectedNode().relay));
         const prompt = changedRelay && exit.mayReuse() && !el("secret").value;
         el("reenter").textContent = prompt ?
             "添加或更换中转后，请重新输入出口凭据或重新导入完整的出口节点。" :
@@ -617,9 +730,12 @@
         const enabled = saved.active && editing !== saved.active ? saved.enabled : el("enable").checked;
         const payload = {action, id:editing, enabled, mode:saved.mode, port:saved.port, outbound:o};
         if (chained()) {
-            payload.relay = relay.node();
-            checkHops(o, payload.relay);
-            requireValue(sameEndpoint(payload.relay, selectedNode() && selectedNode().relay) || !hasMaskedSecret(o),
+            // Only the server resolves the relay's secrets against this catalogue revision.
+            const source = pickedRelay(), via = source ? source.outbound : relay.node();
+            if (source) payload.relay_id = source.id;
+            else payload.relay = via;
+            checkHops(o, via);
+            requireValue((!source && sameEndpoint(via, selectedNode() && selectedNode().relay)) || !hasMaskedSecret(o),
                 "请重新输入出口凭据，或重新导入完整的出口节点。");
         }
         return payload;
@@ -693,6 +809,7 @@
             "Connection test failed":"连接失败，请检查出口、中转、DNS 和网络状态。",
             "Connection test timed out":"连接超时，请检查节点和网络状态。",
             "Re-enter outbound credentials after changing the relay":"中转节点已更改，请重新输入出口节点的凭据。",
+            "Invalid relay selection":"请选择其他未使用中转的独立节点。",
             "Relay and outbound must differ":"中转节点和出口节点不能相同。",
             "QUIC requires a UDP-capable relay":"Hysteria 2 和 VLESS QUIC 需要支持 UDP 的中转。",
             "Relay must support TCP":"请使用支持 TCP 的中转节点。",
@@ -934,7 +1051,7 @@
         list.scrollTop = scroll;
     }
 
-    function deleteNodes(ids) {
+    async function deleteNodes(ids) {
         const {rules, fallback} = saved.routing;
         if (rules.some(rule => ids.includes(rule.target)) || ids.includes(fallback))
             return notice("流量策略仍在使用所选节点。请先修改对应地区或默认出口并保存。", true);
@@ -944,7 +1061,7 @@
             if (saved.enabled || active)
                 return notice("请先停用代理，再删除最后一个节点。", true);
         }
-        if (window.confirm("确定删除所选的 " + ids.length + " 个节点及其保存的中转配置？此操作无法撤销。"))
+        if (await confirmAction("删除节点", "确定删除所选的 " + ids.length + " 个节点及其保存的中转配置？此操作无法撤销。"))
             send("delete_many", {ids});
     }
 
@@ -989,7 +1106,7 @@
         }
     }
 
-    function nodeAction(action, id, name) {
+    async function nodeAction(action, id, name) {
         if (!saved || pending || dirtyClient()) return;
         if (action === "delete") {
             const {rules, fallback} = saved.routing;
@@ -999,7 +1116,7 @@
                 notice("请先切换到其他节点，再删除当前节点。", true);
             } else if (saved.active === id && (saved.enabled || active)) {
                 notice("请先停用代理，再删除最后一个节点。", true);
-            } else if (window.confirm("确定删除节点“" + name + "”及其保存的中转配置？")) {
+            } else if (await confirmAction("删除节点", "确定删除节点“" + name + "”及其保存的中转配置？")) {
                 send(action, {id});
             }
             return;
@@ -1028,8 +1145,8 @@
         importDialog(exit);
     };
 
-    function leaveEditor() {
-        if (edits && !window.confirm("放弃尚未保存的节点修改，返回列表？")) return;
+    async function leaveEditor() {
+        if (edits && !await confirmAction("放弃修改", "放弃尚未保存的节点修改，返回列表？")) return;
         const id = editing;
         editorOpen = false;
         editing = saved.active;
@@ -1246,11 +1363,11 @@
         run:(action, ids) => editRules(false, action, ids)
     });
 
-    function editRules(regional, action, ids) {
+    async function editRules(regional, action, ids) {
         const selected = new Set(ids);
         const list = el(regional ? "rules" : "custom");
         const target = regional ? batchTarget.value : action === "proxy" ? "-1" : "0";
-        if (action === "delete" && !window.confirm("确定移除所选的 " + ids.length + " 条规则？保存策略后生效。")) return;
+        if (action === "delete" && !await confirmAction("移除规则", "确定移除所选的 " + ids.length + " 条规则？保存策略后生效。")) return;
         for (const row of Array.from(list.children)) {
             if (!selected.has(row.dataset.key)) continue;
             if (action === "delete") row.remove();
@@ -1456,10 +1573,10 @@
         updateRouting();
     }
 
-    function preset(target) {
+    async function preset(target) {
         const {rules} = routing();
         if (rules.length && (rules.length !== 1 || rules[0].country !== "CN") &&
-            !window.confirm("应用此预设会替换全部地区规则。确定继续？")) return;
+            !await confirmAction("替换地区规则", "应用此预设会替换全部地区规则。确定继续？")) return;
         showRegions(true, [{country:"CN", target}], target === 0 ? -1 : 0);
     }
 
@@ -1524,9 +1641,10 @@
 
     function snapshot() {
         // Never store a plaintext draft or a copy of a password.
-        return JSON.stringify([exit.outbound(), chained() && relay.outbound(), el("enable").checked,
-            !!el("secret").value, chained() && !!el("relay-secret").value,
-            exit.mayReuse(), chained() && relay.mayReuse()]);
+        const manual = !el("relay-fields").disabled;
+        return JSON.stringify([exit.outbound(), relaySource.value, manual && relay.outbound(), el("enable").checked,
+            !!el("secret").value, manual && !!el("relay-secret").value,
+            exit.mayReuse(), manual && relay.mayReuse()]);
     }
     el("access-form").oninput = () => { notice(""); accessChanged(); };
     el("access-reset").onclick = () => { notice(""); restoreAccess(); };
@@ -1788,12 +1906,13 @@
     el("add-relay").onclick = () => {
         setRelay(true);
         change();
-        el("relay-type").focus();
+        (relaySource.disabled ? el("relay-type") : relaySource).focus();
     };
     el("remove-relay").onclick = () => {
         setRelay(false);
         relay.fill({}, false);
         change();
+        el("add-relay").focus({preventScroll:true});
     };
 
     // Server operations have a separate revision, request lifetime and editor.
@@ -1839,13 +1958,13 @@
 
     const serverBatch = batchBar("srv-batch", {
         list:"srv-list", actions:[["enable","启用"], ["disable","停用"], ["delete","删除"]],
-        run(key, keys) {
+        async run(key, keys) {
             if (!serverData || serverBusy || serverDraft || serverData.unreadable) return;
             const items = serverData.items.filter(item => keys.includes(String(item.id)));
             if (items.length !== keys.length) return serverNotice("服务端列表已变化，请重新选择。", true);
             const ids = items.map(item => item.id);
             if (key === "delete") {
-                if (window.confirm("确定删除所选的 " + ids.length + " 个服务端及其凭据？原有连接将中断，此操作无法撤销。"))
+                if (await confirmAction("删除服务端", "确定删除所选的 " + ids.length + " 个服务端及其凭据？原有连接将中断，此操作无法撤销。"))
                     serverSend("delete_many", {ids}, "已删除所选服务端。");
                 return;
             }
@@ -1856,10 +1975,10 @@
             const wan = changed.filter(item => item.scope === "wan");
             if (enabled && wan.length) {
                 const ports = wan.map(item => item.name + " · " + network(item) + " " + item.port).join("\n");
-                if (!window.confirm("确认在主 WAN IPv4 开放以下公网入口？\n" + ports +
+                if (!await confirmAction("开放公网入口", "确认在主 WAN IPv4 开放以下公网入口？\n" + ports +
                     "\n持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。")) return;
                 payload.confirm_wan = true;
-            } else if (!enabled && !window.confirm("停用所选服务端将中断现有连接。确定继续？")) return;
+            } else if (!enabled && !await confirmAction("停用服务端", "停用所选服务端将中断现有连接。确定继续？")) return;
             serverSend("toggle_many", payload, enabled ? "已提交启用请求。" : "已提交停用请求。");
         }
     });
@@ -2019,25 +2138,25 @@
         }
     }
 
-    function confirmWAN(item, payload) {
+    async function confirmWAN(item, payload) {
         if (item.scope !== "wan") return true;
-        if (!window.confirm("确认在主 WAN IPv4 开放 " + network(item) + " " + item.port + " 端口？\n" +
+        if (!await confirmAction("开放公网入口", "确认在主 WAN IPv4 开放 " + network(item) + " " + item.port + " 端口？\n" +
             "持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。")) return false;
         payload.confirm_wan = true;
         return true;
     }
 
-    function serverAction(action, item) {
+    async function serverAction(action, item) {
         if (serverBusy || serverDraft) return;
         const payload = {id:item.id};
         if (action === "edit") editServer(item);
         if (action === "toggle") {
             payload.enabled = !item.enabled;
-            if (!payload.enabled || confirmWAN(item, payload)) serverSend(action, payload, "已提交入口状态变更。");
+            if (!payload.enabled || await confirmWAN(item, payload)) serverSend(action, payload, "已提交入口状态变更。");
         }
-        if (action === "delete" && window.confirm("确定删除服务端“" + item.name + "”及其凭据？原有连接将中断。"))
+        if (action === "delete" && await confirmAction("删除服务端", "确定删除服务端“" + item.name + "”及其凭据？原有连接将中断。"))
             serverSend(action, payload, "服务端已删除。");
-        if (action === "reset" && window.confirm("确定重置“" + item.name + "”的全部凭据？所有设备都需要重新导入配置。"))
+        if (action === "reset" && await confirmAction("重置凭据", "确定重置“" + item.name + "”的全部凭据？所有设备都需要重新导入配置。"))
             serverSend(action, payload, "凭据已重置，请重新分享配置。");
         if (action === "share") {
             clearShare();
@@ -2055,14 +2174,14 @@
         editServer({id:0, type:"ws", scope:"lan", port});
     };
     srv("cancel").onclick = endServerEdit;
-    srv("stop").onclick = () => {
-        if (!window.confirm("确定停用全部服务端入口？所有服务端连接将中断。" +
+    srv("stop").onclick = async () => {
+        if (!await confirmAction("停用全部入口", "确定停用全部服务端入口？所有服务端连接将中断。" +
             (serverDraft ? "当前服务端草稿会被丢弃。" : ""))) return;
         endServerEdit();
         serverSend("stop", {}, "已请求停用全部入口。");
     };
     srv("form").onchange = serverFields;
-    srv("form").onsubmit = event => {
+    srv("form").onsubmit = async event => {
         event.preventDefault();
         const item = serverDraft.item;
         const server = {enabled:srv("enable").checked, port:Number(srv("port").value)};
@@ -2083,8 +2202,8 @@
             return serverNotice("握手域名必须与分享地址不同。", true);
         const payload = {id:item.id, server};
         if (item.id && (server.type !== item.type || server.scope !== item.scope || (server.scope === "wan" && server.host !== item.host)) &&
-            !window.confirm("更换协议、监听范围或公网分享地址会重置凭据，所有设备都需重新导入配置。确定继续？")) return;
-        if (!server.enabled || confirmWAN(server, payload)) serverSend("save", payload, "服务端已保存。请通过“分享”获取客户端配置。");
+            !await confirmAction("重置凭据", "更换协议、监听范围或公网分享地址会重置凭据，所有设备都需重新导入配置。确定继续？")) return;
+        if (!server.enabled || await confirmWAN(server, payload)) serverSend("save", payload, "服务端已保存。请通过“分享”获取客户端配置。");
     };
 
     // Parse locally. Never send a subscription URL, full config, or raw link to the router.
@@ -2566,12 +2685,17 @@
     }
 
     function checkHops(outbound, via) {
-        if (outbound.type === via.type && canonicalHost(outbound.server) === canonicalHost(via.server)) {
+        const host = value => {
+            const name = value.replace(/\.$/, "");
+            // Match literal IPv4 and its IPv4-mapped IPv6 spelling as the same peer.
+            return canonicalHost(/^\d+\.\d+\.\d+\.\d+$/.test(name) ? "::ffff:" + name : name);
+        };
+        if (host(outbound.server) === host(via.server)) {
             const ranges = n => n.server_ports ? n.server_ports.map(r => r.split(":").map(Number)) :
                 [[n.server_port, n.server_port]];
             const peer = ranges(via);
             requireValue(!ranges(outbound).some(([lo, hi]) => peer.some(([left, right]) => lo <= right && left <= hi)),
-                "出口和中转不能是同一个节点。请检查端口及跳跃范围是否重叠。");
+                "出口和中转地址相同，端口或跳跃范围重叠。");
         }
         const quic = outbound.type === "hysteria2" || (outbound.transport && outbound.transport.type === "quic");
         const network = quic ? "udp" : "tcp";
@@ -2977,7 +3101,10 @@
                 exit.fill(node.outbound, false);
                 setRelay(true);
                 relay.fill(node.relay, false);
-            } else importer.fill(node, false);
+            } else {
+                if (importer === relay) relaySource.value = "";
+                importer.fill(node, false);
+            }
             importingNew = false;
             dialog.close();
             change();
@@ -3037,7 +3164,8 @@
             clearShare();
             const node = stored ? stored.outbound : editor.node();
             const name = label(node, "");
-            draft = {target:editor.target, node, id:stored ? stored.id : editing, revision:saved.revision, stored};
+            draft = {target:stored ? "outbound" : editor.target, node, id:stored ? stored.id : editing,
+                revision:saved.revision, stored, source:!stored && pickedRelay()};
             if (editor === exit && (stored ? stored.relay : chained())) {
                 el("chain-choice").hidden = false;
                 el("include-relay").checked = true;
@@ -3052,7 +3180,7 @@
     }
 
     el("share").onclick = () => shareDialog(exit);
-    el("relay-share").onclick = () => shareDialog(relay);
+    el("relay-share").onclick = () => shareDialog(relay, pickedRelay());
     el("dismiss").onclick = closeShare;
     share.onclose = () => { if (!share.open) clearShare(); };
     async function revealedNode(current, target, original) {
@@ -3257,15 +3385,18 @@
                             node.transport.headers && node.transport.headers.Host === item.host)),
                     "服务端配置或证书信息已变化，请关闭后重新读取。");
             } else {
-                const relayDraft = pair && (current.stored ? current.stored.relay : relay.node());
+                const source = pair && current.source;
+                const relayDraft = pair && (current.stored ? current.stored.relay : source ? source.outbound : relay.node());
                 if (pair) {
-                    requireValue(current.stored || sameEndpoint(relayDraft, selectedNode() && selectedNode().relay) ||
+                    checkHops(current.node, relayDraft);
+                    requireValue(current.stored || (!source && sameEndpoint(relayDraft, selectedNode() && selectedNode().relay)) ||
                         !hasMaskedSecret(current.node),
                         "中转已变化，请重新输入出口凭据后再分享双跳。");
                 }
                 node = await revealedNode(current, current.target, current.node);
                 if (draft !== current || !share.open) return;
-                if (pair) via = await revealedNode(current, "relay", relayDraft);
+                if (source) via = await revealedNode({id:source.id, revision:current.revision}, "outbound", relayDraft);
+                else if (pair) via = await revealedNode(current, "relay", relayDraft);
                 if (draft !== current || !share.open) return;
             }
             const outbound = fingerprint ? {...node, bt10_cert_sha256:fingerprint} : node;
@@ -3351,6 +3482,7 @@
         cancelScan();
         closeShare();
         if (dialog.open) dialog.close();
+        if (decision.open) decision.close("cancel");
         if (corePanel.open) corePanel.close();
     });
 

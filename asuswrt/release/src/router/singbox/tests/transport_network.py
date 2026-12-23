@@ -85,7 +85,7 @@ def test(original, native, arm=None):
         def visit(kind, outbound, relay=None, success=True):
             options = dict(id=0, enabled=True, mode="mixed", port=PORT, outbound=outbound)
             if relay:
-                options["relay"] = relay
+                options["relay_id" if isinstance(relay, int) else "relay"] = relay
             reply = request(cli, "save", **options)
             if request(cli)["active"] != reply["id"]:
                 request(cli, "select", id=reply["id"])
@@ -102,13 +102,15 @@ def test(original, native, arm=None):
                     assert result.returncode not in (0, 28) and not result.stdout, (kind, result.stderr)
                 print("PASS", kind, "through ARMv7" if arm else "through native sing-box")
 
-        for name, node in nodes.items():
-            visit(name, node)
+            return reply["id"]
+
+        ids = {name:visit(name, node) for name,node in nodes.items()}
         upgrade = nodes["httpupgrade"]
         visit("HTTPUpgrade with Chrome, TFO and h2mux", dict(upgrade, tcp_fast_open=True,
               tls=dict(upgrade["tls"], utls=dict(enabled=True, fingerprint="chrome")),
               multiplex=dict(enabled=True, protocol="h2mux")))
         visit("gRPC via Hysteria 2", nodes["grpc"], nodes["salamander"])
+        visit("gRPC via saved Hysteria 2", nodes["grpc"], ids["salamander"])
         # A wrong password on just the intermediate hop must break the same request.
         visit("rejected invalid relay credentials", nodes["grpc"],
               dict(nodes["salamander"], password="wrong"), success=False)

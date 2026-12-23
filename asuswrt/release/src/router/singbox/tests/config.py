@@ -73,6 +73,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not status.get("unreadable") and password not in json.dumps(status) and uuid not in json.dumps(status)
         assert request(dict(action="share",target="outbound"))["node"]==old_peer
         request(dict(req,outbound=status["outbound"]))
+        assert request(dict(req,id=0,revision=1,relay_id=1,outbound={**base, **valid[0]}),
+                       False)["error"] == "Invalid relay selection"
         request(dict(req,action="save",outbound=dict(old_peer,server="192.0.2.11")),False)
         assert profile.read_bytes()==saved
         sp.run([cli,"render"],check=True)

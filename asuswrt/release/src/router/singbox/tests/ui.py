@@ -87,6 +87,10 @@ def test(browser, root, editor_test=None):
                 if body["action"].startswith("core_"):
                     expected, reply = core_replies.pop(0)
                     assert body == expected, body
+                    # Background polls can run while the user is deciding.
+                    # Publish the new worker phase only once the POST arrives.
+                    if reply["ok"]:
+                        status["core"].update(reply["core"])
                     route.fulfill(json=reply)
                     return
                 if body["action"].startswith("srv_"):
@@ -186,8 +190,10 @@ def test(browser, root, editor_test=None):
         expect(sb("nodes")).to_be_hidden()
         expect(sb("tag")).to_have_value(stored_node(node_id)["outbound"].get("tag", ""))
 
-    def back():
+    def back(discard=False):
         click("back")
+        if discard:
+            click("decision-accept")
         expect(sb("form")).to_be_hidden()
         expect(sb("new")).to_be_visible()
 
@@ -205,12 +211,11 @@ def test(browser, root, editor_test=None):
     click("new")
     expect(sb("enable")).to_be_visible()
     sb("tag").fill("放弃前先确认")
-    page.once("dialog", lambda d: d.dismiss())
     click("back")
+    click("decision-cancel")
     expect(sb("tag")).to_be_visible()
     expect(sb("tag")).to_have_value("放弃前先确认")
-    page.once("dialog", lambda d: d.accept())
-    back()
+    back(discard=True)
     assert not profile.exists() and not calls
     click("new")
     expect(sb("tag")).to_have_value("")
@@ -229,11 +234,13 @@ def test(browser, root, editor_test=None):
         expect(sb("dialog")).not_to_be_visible()
         expect(sb("source")).to_have_value("")
 
-    def post(button, action=None, error=False, revision=None):
+    def post(button, action=None, error=False, revision=None, confirm=False):
         if revision is None:
             revision = reads[-1]["revision"]
         with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/singbox.cgi")) as result:
             (sb(button) if isinstance(button, str) else button).click()
+            if confirm:
+                click("decision-accept")
         answer = result.value.json()
         assert answer["ok"] != error, (answer,calls[-1])
         expect(sb("access-save") if error and button == "access-save" else sb("save")).to_be_enabled()
@@ -282,12 +289,19 @@ def test(browser, root, editor_test=None):
         expected = dict(action="core_" + verb)
         if verb == "upgrade":
             expected["version"] = status["core"]["latest"]
-            page.once("dialog", lambda d: d.accept())
         core_replies.append((expected, reply))
+        before = len(calls)
         with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/singbox.cgi")):
             click(source or "core-" + verb)
-        assert calls[-1] == expected
+            if verb == "upgrade":
+                expect(sb("core-question")).to_contain_text(expected["version"])
+                if source:
+                    # Simulate duplicate activation before the request returns.
+                    sb("core-confirm").evaluate("b => { b.click(); b.click(); }")
+                else:
+                    click("core-confirm")
         expect(sb("edit")).to_be_enabled()
+        assert calls[before:] == [expected]
 
     page.set_viewport_size({"width":320, "height":640})
     sb("tag").fill("测试主程序更新")
@@ -304,8 +318,7 @@ def test(browser, root, editor_test=None):
     expect(sb("core")).to_be_visible()
     assert sb("core").evaluate("d => d.matches(':modal')") and tab_position() == tab_top
     expect(sb("core-note")).to_contain_text("首次联网")
-    core.update(state="downloading", progress=43)
-    core_post("install",dict(ok=True,core=core))
+    core_post("install",dict(ok=True,core=dict(core,state="downloading",progress=43)))
     expect(sb("core-progress")).to_have_js_property("value",43)
     expect(sb("core-install")).to_be_hidden()
     core.update(state="failed",error="verify")
@@ -323,8 +336,7 @@ def test(browser, root, editor_test=None):
     core_post("check",dict(ok=False,error="Core update busy"))
     poll()
     expect(sb("core-error")).to_contain_text("稍后重试")
-    core.update(state="checking")
-    core_post("check",dict(ok=True,core=core))
+    core_post("check",dict(ok=True,core=dict(core,state="checking")))
     expect(sb("core-check")).to_be_disabled()
     core.update(state="ready",latest="1.14.9")
     poll()
@@ -336,23 +348,49 @@ def test(browser, root, editor_test=None):
     core.update(latest="1.14.11")
     poll()
     expect(sb("core-prompt")).to_be_visible()
-    expect(sb("core-prompt")).to_have_text("更新")
+    expect(sb("core-prompt")).to_have_text("升级")
+    expect(sb("latest")).to_have_text("新版本 v1.14.11")
+    expect(sb("latest")).to_be_visible()
     expect(sb("core-prompt")).to_have_attribute("title", re.compile("1.14.11"))
     assert tab_position() == tab_top and len(calls) == before
     expect(sb("core")).to_be_hidden()
-    page.once("dialog",lambda d: d.dismiss())
+    # Embedded previews can suppress JS dialogs. Both entry points must
+    # show an in-page prompt before sending a version-bound request.
     click("core-prompt")
+    expect(sb("core-cancel")).to_be_focused()
+    expect(sb("core-title")).to_have_text("确认升级主程序？")
+    expect(sb("core-from")).to_have_text("v1.14.10")
+    expect(sb("core-to")).to_have_text("v1.14.11")
+    assert sb("core").evaluate("d => d.matches(':modal') && d.scrollWidth <= d.clientWidth")
+    click("core-cancel")
+    expect(sb("core")).to_be_hidden()
+    click("core-prompt")
+    page.keyboard.press("Escape")
+    expect(sb("core")).to_be_hidden()
+    click("core-prompt")
+    core.update(latest="1.14.12")
+    poll()
+    expect(sb("core-confirm")).to_be_hidden()
+    expect(sb("core-error")).to_contain_text("版本信息已变化")
+    expect(sb("latest")).to_have_text("新版本 v1.14.12")
+    click("core-close")
+    core.update(latest="1.14.11")
+    poll()
     assert len(calls) == before
     click("core-open")
     expect(sb("core-status")).to_contain_text("1.14.11")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     count = len(calls)
-    page.once("dialog",lambda d: d.dismiss())
     click("core-upgrade")
+    expect(sb("core-question")).to_contain_text("1.14.11")
+    click("core-cancel")
+    expect(sb("core-upgrade")).to_be_focused()
     assert len(calls) == count
+    core_post("upgrade",dict(ok=False,error="Core update busy"))
+    expect(sb("core-error")).to_contain_text("稍后重试")
+    expect(sb("core-upgrade")).to_be_enabled()
     click("core-close")
-    core.update(state="applying")
-    core_post("upgrade",dict(ok=True,core=core),"core-prompt")
+    core_post("upgrade",dict(ok=True,core=dict(core,state="applying")),"core-prompt")
     expect(sb("core")).to_be_visible()
     expect(sb("core-status")).to_contain_text("应用")
     core.update(state="failed",error="rollback")
@@ -382,9 +420,11 @@ def test(browser, root, editor_test=None):
     def server_action(server_id, action):
         return sb("srv-list").locator(f'[data-id="{server_id}"] [data-action="{action}"]')
 
-    def server_post(button, action, error=False):
+    def server_post(button, action, error=False, confirm=False):
         with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/singbox.cgi")) as request:
             (sb(button) if isinstance(button, str) else button).click()
+            if confirm:
+                click("decision-accept")
         result = request.value.json()
         assert result["ok"] != error, result.get("error")
         assert calls[-1]["action"] == "srv_" + action
@@ -544,14 +584,12 @@ def test(browser, root, editor_test=None):
 
     def cancel_wan(button):
         count = len(calls)
-        prompts = []
-        def cancel(dialog):
-            prompts.append(dialog.message)
-            dialog.dismiss()
-        page.once("dialog", cancel)
         button.click()
-        assert len(calls) == count and len(prompts) == 1
-        assert "主 WAN" in prompts[0] and "路由器管理地址" in prompts[0]
+        expect(sb("decision-cancel")).to_be_focused()
+        expect(sb("decision-text")).to_contain_text("主 WAN")
+        expect(sb("decision-text")).to_contain_text("路由器管理地址")
+        click("decision-cancel")
+        assert len(calls) == count
 
     click("srv-new")
     sb("srv-type").select_option("reality")
@@ -562,8 +600,7 @@ def test(browser, root, editor_test=None):
     sb("srv-sni").fill("www.example.org")
     sb("srv-enable").check()
     cancel_wan(sb("srv-save"))
-    page.once("dialog", lambda d: d.accept())
-    real_id = server_post("srv-save", "save")["id"]
+    real_id = server_post("srv-save", "save", confirm=True)["id"]
     assert calls[-1]["confirm_wan"] is True and "path" not in calls[-1]["server"]
     expect(sb("srv-active")).to_contain_text("待连接")
     click("srv-new")
@@ -575,8 +612,7 @@ def test(browser, root, editor_test=None):
     hy_id = server_post("srv-save", "save")["id"]
     assert "confirm_wan" not in calls[-1] and "sni" not in calls[-1]["server"]
     cancel_wan(server_action(hy_id, "toggle"))
-    page.once("dialog", lambda d: d.accept())
-    server_post(server_action(hy_id, "toggle"), "toggle")
+    server_post(server_action(hy_id, "toggle"), "toggle", confirm=True)
     assert calls[-1]["confirm_wan"] is True
     page.set_viewport_size({"width": 320, "height": 640})
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -591,26 +627,23 @@ def test(browser, root, editor_test=None):
     expect(sb("srv-state")).to_have_text("运行中")
     expect(sb("srv-active")).to_have_text("公网入口已开放")
     del status["servers"]
-    page.once("dialog", lambda d: d.accept())
-    server_post("srv-stop", "stop")
+    server_post("srv-stop", "stop", confirm=True)
     assert not any(i["enabled"] for i in reads[-1]["servers"]["items"])
     print("PASS WAN creation and toggle confirmations, Reality TCP, Hysteria 2 UDP, stop all and 320px layout")
 
     sb("srv-batch-all").check()
     count = len(calls)
-    warnings = []
-    page.once("dialog", lambda d: (warnings.append(d.message), d.dismiss()))
     click("srv-batch-enable")
-    assert "公网" in warnings[0] and "TCP" in warnings[0] and "UDP" in warnings[0]
+    for detail in ("公网", "TCP", "UDP"):
+        expect(sb("decision-text")).to_contain_text(detail)
+    click("decision-cancel")
     assert count == len(calls)
-    page.once("dialog", lambda d: d.accept())
-    server_post("srv-batch-enable", "toggle_many")
+    server_post("srv-batch-enable", "toggle_many", confirm=True)
     assert calls[-1]["confirm_wan"] and set(calls[-1]["ids"]) == {ws_id, real_id, hy_id}
     assert all(item["enabled"] for item in reads[-1]["servers"]["items"])
     expect(sb("srv-batch-disable")).to_be_disabled()
     sb("srv-batch-all").check()
-    page.once("dialog", lambda d: d.accept())
-    server_post("srv-batch-disable", "toggle_many")
+    server_post("srv-batch-disable", "toggle_many", confirm=True)
     assert "confirm_wan" not in calls[-1] and not any(i["enabled"] for i in reads[-1]["servers"]["items"])
     print("PASS server batch WAN consent, cancel and enable/disable")
 
@@ -643,8 +676,7 @@ def test(browser, root, editor_test=None):
         click("reset")
         back()
         click("srv-tab")
-    page.once("dialog", lambda d: d.accept())
-    server_post(server_action(hy_id, "reset"), "reset")
+    server_post(server_action(hy_id, "reset"), "reset", confirm=True)
     renewed = server_share(hy_id, "hysteria2")[1]
     assert renewed["password"] != node["password"] and renewed["tls"] != node["tls"]
     # A concurrent admin rotating credentials must invalidate both the open draft and share confirmation.
@@ -674,13 +706,11 @@ def test(browser, root, editor_test=None):
     expect(sb("srv-new")).to_be_disabled()
     for server_id in more:
         sb("srv-list").locator(f'[data-id="{server_id}"] .sb-select-check').check()
-    page.once("dialog", lambda d: d.accept())
-    server_post("srv-batch-delete", "delete_many")
+    server_post("srv-batch-delete", "delete_many", confirm=True)
     assert calls[-1]["ids"] == more
     expect(sb("srv-list").locator(".sb-node")).to_have_count(3)
     for server_id in [ws_id, real_id, hy_id]:
-        page.once("dialog", lambda d: d.accept())
-        server_post(server_action(server_id, "delete"), "delete")
+        server_post(server_action(server_id, "delete"), "delete", confirm=True)
     expect(sb("srv-empty")).to_be_visible()
     click("client-tab")
     assert not errors, errors
@@ -987,8 +1017,7 @@ def test(browser, root, editor_test=None):
     expect(sb("type")).to_have_value("hysteria2")
     expect(sb("enable")).to_be_hidden()
     expect(sb("secret")).to_have_value("密碼+@")
-    page.once("dialog", lambda d: d.accept())
-    back()
+    back(discard=True)
     expect(sb("secret")).to_have_value("")
     assert len(calls) == count and profile.read_bytes() == previous
     click("new")
@@ -1033,8 +1062,7 @@ def test(browser, root, editor_test=None):
     with page.expect_request(lambda r: r.method == "POST" and r.post_data_json.get("action") == "test"):
         click("test")
     expect(sb("test-result")).to_contain_text("正在测试")
-    page.once("dialog", lambda d: d.accept())
-    back()
+    back(discard=True)
     expect(action(first, "test")).to_be_enabled()
     with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/singbox.cgi")):
         delayed[0].fulfill(json=dict(ok=True, latency_ms=314))
@@ -1297,6 +1325,32 @@ def test(browser, root, editor_test=None):
             page.set_viewport_size({"width": width, "height": 840})
             expect(sb(control)).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (view, width)
+            if view == "route":
+                # The fallback follows the destination track even when the list scrolls.
+                for limit in ("80px", ""):
+                    sb("rules").evaluate("(box, limit) => box.style.maxHeight = limit", limit)
+                    target, fallback = targets.first.bounding_box(), sb("fallback").bounding_box()
+                    assert all(abs(target[k] - fallback[k]) < 1 for k in ("x", "width")), (width, target, fallback)
+            if view == "client":
+                assert sb("overview").evaluate("""panel => {
+                    const [access, route] = panel.querySelectorAll("button");
+                    const gap = route.getBoundingClientRect().left - access.getBoundingClientRect().right;
+                    const divider = parseFloat(getComputedStyle(route, "::before").left);
+                    return gap >= 8 && Math.abs(divider + gap / 2) < 1;
+                }"""), width
+            if view == "new":
+                for prefix in ("", "relay-"):
+                    tls, network = (sb(prefix + name).bounding_box() for name in ("tls", "advanced"))
+                    assert network["y"] - tls["y"] - tls["height"] >= 16, (width, prefix)
+            if view == "custom":
+                assert sb("device-policy").evaluate("""panel => {
+                    const rect = selector => panel.querySelector(selector).getBoundingClientRect();
+                    const caption = document.createRange();
+                    caption.selectNodeContents(panel.querySelector(".sb-batch label").lastChild);
+                    return rect(".sb-batch input").left === rect(".sb-device-row input").left &&
+                        Math.abs(caption.getBoundingClientRect().left - rect(".sb-device-info").left) < 1 &&
+                        rect(".sb-batch-tools button:last-child").right === rect('[role="switch"]').right;
+                }"""), width
             if width < 998:
                 page.evaluate('scrollTo(0, 0)')
                 assert page.locator(".sb-mobile").bounding_box()["y"] >= 0
@@ -1310,6 +1364,12 @@ def test(browser, root, editor_test=None):
     edit(first)
     assert_widths("editor", "save")
     back()
+    click("new")
+    click("add-relay")
+    expect(sb("tls")).to_have_value("off")
+    expect(sb("relay-tls")).to_have_value("off")
+    assert_widths("new", "relay-advanced")
+    back(discard=True)
     click("route-tab")
     page.evaluate("document.querySelector('#tabMenu').parentElement.style.marginTop = ''")
     assert not errors, errors
@@ -1342,11 +1402,11 @@ def test(browser, root, editor_test=None):
     expect(targets.nth(1)).to_have_value("-1")
     expect(targets.last).to_have_value(str(first))
     sb("rule-batch-all").check()
-    page.once("dialog", lambda dlg: dlg.dismiss())
     click("rule-batch-delete")
+    click("decision-cancel")
     expect(countries).to_have_count(3)
-    page.once("dialog", lambda dlg: dlg.accept())
     click("rule-batch-delete")
+    click("decision-accept")
     expect(countries).to_have_count(0)
     click("route-reset")
     expect(countries).to_have_count(3)
@@ -1399,8 +1459,8 @@ def test(browser, root, editor_test=None):
     click("custom-batch-proxy")
     assert sb("custom").locator("select").evaluate_all("items => items.map(s => s.value)") == ["-1","0","-1"]
     sb("custom-batch-all").check()
-    page.once("dialog", lambda dlg: dlg.accept())
     click("custom-batch-delete")
+    click("decision-accept")
     expect(values).to_have_count(0)
     expect(sb("route-actions")).to_be_hidden()
     sb("custom-policy").locator("summary").click()
@@ -1446,8 +1506,8 @@ def test(browser, root, editor_test=None):
     sb("custom").locator("select").first.select_option("-1")
     sb("custom").locator("[data-action=up]").last.click()
     expect(values.last).to_have_value("192.0.2.0/24")
-    page.once("dialog", lambda dialog: dialog.accept())
     click("bypass-cn")
+    click("decision-accept")
     global_proxy.click()
     with page.expect_response("**/singbox.cgi"):
         page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
@@ -1488,11 +1548,25 @@ def test(browser, root, editor_test=None):
     sb("fallback").select_option("-1")
     post("route-save", "routing")
     click("client-tab")
-    page.once("dialog", lambda dialog: dialog.dismiss())
     action(second, "delete").click()
+    click("decision-cancel")
     expect(row(second)).to_be_visible()
-    page.once("dialog", lambda dialog: dialog.accept())
-    post(action(second, "delete"), "delete")
+    # A second administrator can change the list while the prompt is open.
+    # The older confirmation must never apply to the refreshed revision.
+    action(second, "delete").click()
+    expect(sb("decision-cancel")).to_be_focused()
+    before = len(calls)
+    concurrent = json.loads(profile.read_bytes())
+    concurrent["revision"] += 1
+    next(n for n in concurrent["nodes"] if n["id"] == second)["outbound"]["tag"] = "改名后需重新确认"
+    profile.write_text(json.dumps(concurrent))
+    poll()
+    expect(row(second)).to_contain_text("改名后需重新确认")
+    click("decision-accept")
+    expect(sb("message")).to_contain_text("配置已变化")
+    assert len(calls) == before and json.loads(profile.read_bytes()) == concurrent
+    print("PASS stale deletion confirmation cannot apply to refreshed node list")
+    post(action(second, "delete"), "delete", confirm=True)
     expect(row(second)).not_to_be_attached()
     assert reads[-1]["active"] == first and len(reads[-1]["nodes"]) == 1
     action(first, "delete").click()
@@ -1584,8 +1658,7 @@ def test(browser, root, editor_test=None):
     print("PASS image-only QR import, stale result cancellation and 320px sharing dialog")
     # The last node is removable only after stopping, and routing may be set without a node.
     back()
-    page.once("dialog", lambda dialog: dialog.accept())
-    post(action(first, "delete"), "delete")
+    post(action(first, "delete"), "delete", confirm=True)
     assert reads[-1]["active"] == 0 and reads[-1]["nodes"] == []
     expect(sb("empty")).to_be_visible()
     expect(sb("toggle")).to_be_disabled()
@@ -1705,11 +1778,10 @@ def test(browser, root, editor_test=None):
     click("node-batch-delete")
     expect(sb("message")).to_contain_text("流量策略")
     row(32).locator(".sb-select-check").uncheck()
-    page.once("dialog", lambda d: d.dismiss())
     click("node-batch-delete")
+    click("decision-cancel")
     assert json.loads(profile.read_bytes()) == catalog
-    page.once("dialog", lambda d: d.accept())
-    assert post("node-batch-delete", "delete_many")["ids"] == [2, 3]
+    assert post("node-batch-delete", "delete_many", confirm=True)["ids"] == [2, 3]
     expect(sb("nodes").locator(".sb-node")).to_have_count(30)
     expect(sb("node-batch-delete")).to_be_disabled()
     assert not errors, errors

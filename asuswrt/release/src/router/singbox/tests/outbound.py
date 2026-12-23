@@ -2,6 +2,7 @@
 """Exercise R21 drafts against the compiled CGI and pinned native sing-box.
 Usage: python3 -B tests/outbound.py /path/to/sing-box. No external servers."""
 from pathlib import Path
+import fcntl
 import json
 import subprocess as sp
 import sys
@@ -158,6 +159,50 @@ def test(root, binary):
     check(v, False, relay=dict(hy, network="udp"))
     assert profile.read_bytes() == before
     print("PASS", len(invalid), "invalid settings on both hops, unchanged profile and incompatible relay rejection")
+
+    # Use the stable ID, not the display position. A draft may copy the
+    # locked source once and may never borrow its identity for the exit.
+    source = dict(hops, server="via.example.org")
+    saved = request("save", id=0, outbound=source, **service)
+    sid, rev = saved["id"], saved["revision"]
+    draft = dict(id=1, relay_id=sid, revision=rev, outbound=pair, **service)
+    before = profile.read_bytes()
+    bad = [dict(draft, relay_id=key) for key in [None, False, -1, 0, 1, 99999, str(sid), float(sid)]]
+    bad += [dict(draft, relay=value) for value in [None, {}, hops]]
+    bad += [dict(draft, revision=rev-1), dict(draft, outbound=masked),
+            dict(draft, id=sid, relay_id=1),  # #1 already has a relay
+            dict(draft, outbound=dict(v, server="VIA.EXAMPLE.ORG.", server_port=9999)),
+            dict(draft, outbound=dict(source, server_ports=["9999:10000"]))]
+    bad += [{k:v for k,v in draft.items() if k!=field} for field in ["revision", "id"]]
+    for action in ["test", "check", "save"]:
+        for invalid in bad:
+            error = request(action, False, **invalid)
+            assert "secret-" not in json.dumps(error)
+    for first, second in [("2001:db8::1", "2001:0db8:0:0:0::1"), ("192.0.2.1", "::ffff:c000:201")]:
+        check(dict(v, server=first), False, relay=dict(v, server=second))
+    check(dict(v, server=source["server"], server_port=10000), id=0, revision=rev, relay_id=sid)
+    request("check", **draft)
+    # Reach the probe dispatcher without letting a test job leave the host.
+    with (runtime.parent / "test.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert request("test", False, **draft)["error"] == "Test already running"
+    assert profile.read_bytes() == before
+    rev = request("save", event=1, **draft)["revision"]
+    assert "relay_id" not in profile.read_text()
+    assert "secret-" not in json.dumps(request())
+    assert request("save", False, **dict(draft, id=sid, relay_id=1, revision=rev,
+                   outbound=source))["error"] == "Invalid relay selection"
+    assert request("save", False, **dict(draft, revision=rev, outbound=request()["outbound"]))[
+        "error"] == "Re-enter outbound credentials after changing the relay"
+    rev = request("save", id=sid, outbound=dict(source, password="changed"), revision=rev, **service)["revision"]
+    request("delete", id=sid, revision=rev)
+    assert request("share", target="relay")["node"] == source
+    sp.run([cli, "render"], check=True)
+    sp.run([binary, "check", "-c", runtime], check=True)
+    exit_node, via_node = json.loads(runtime.read_bytes())["outbounds"]
+    assert exit_node == dict(pair, tag="proxy", detour="relay", domain_resolver="entry")
+    assert via_node == dict(source, tag="relay", domain_resolver="entry")
+    print("PASS saved relay snapshot, stale, self, nested, overlap and credential guards across check/test/save")
 
     udp = dict(v,network="udp")
     request("save", False, outbound=udp, **service)
