@@ -47,13 +47,17 @@
     }
 
     function notice(text, error, retry) {
+        showNotice(text, error ? "error" : "info", retry);
+    }
+
+    function showNotice(text, level, retry) {
         const node = el("message");
         node.querySelector("span").textContent = text;
         node.hidden = !text;
-        node.dataset.alert = error ? "error" : "info";
+        node.dataset.alert = level;
         el("retry").hidden = !retry;
         clearTimeout(noticeTimer);
-        if (text && !error) noticeTimer = setTimeout(() => { node.hidden = true; }, 4500);
+        if (text && level !== "error") noticeTimer = setTimeout(() => { node.hidden = true; }, 4500);
     }
 
     function controls() {
@@ -81,9 +85,9 @@
         el("update-all").disabled = busy || updating.size > 0;
         el("update-all").querySelector("span").textContent = updating.size ? "检查中…" : "检查更新";
         el("reset").hidden = !edits;
-        const standby = !!saved && !!saved.active && editing !== saved.active;
-        el("enable").parentElement.hidden = standby;
-        el("save").textContent = standby ? "保存备用节点" : el("enable").checked ? "保存并应用" : "保存节点";
+        const secondary = !!saved && !!saved.active && editing !== saved.active;
+        el("enable").parentElement.hidden = secondary;
+        el("save").textContent = !secondary && el("enable").checked ? "保存并应用" : "保存节点";
         el("test").disabled = !!probe;
         el("search").disabled = !!queue;
         for (const bar of batchBars) bar.sync();
@@ -367,14 +371,15 @@
         state.dataset.state = data.failed ? "error" : active ? "running" : "stopped";
         state.textContent = data.failed ? "启动失败" : active ? "运行中" : data.enabled ? "等待启动" : "已停用";
         const node = data.outbound;
+        const strategy = data.routing && data.routing.enabled ? "地区分流" : "全局代理";
         el("active").textContent = node ?
-            (node.tag || node.server) + " · " + node.type.toUpperCase() : active ? "没有可读取的节点配置" : "请先配置节点";
+            strategy + " · 主节点 " + label(node) : active ? "没有可读取的节点配置" : "请先配置节点";
         el("active").title = el("active").textContent;
         syncLan(data.lan_ip);
         el("mode-value").textContent = modes[data.mode] || modes.both;
-        el("route-value").textContent = data.routing && data.routing.enabled ? "地区分流" : "全局代理";
+        el("route-value").textContent = strategy;
         el("dns-value").textContent = data.unreadable && data.enabled ? "暂停解析" :
-            data.enabled ? (active ? "经当前节点" : "等待代理") : active ? "切换中" : "直连 DoH";
+            data.enabled ? (active ? "经主节点" : "等待代理") : active ? "切换中" : "直连 DoH";
         el("access-empty").hidden = !!node;
     }
 
@@ -774,9 +779,9 @@
             "Check for a new version first":"版本信息已变化，请重新检查更新。",
             "Install sing-box first":"请先在页面顶部安装 sing-box 主程序。",
             "Invalid public certificate":"无法解析公开证书，请选择单个 PEM 证书。",
-            "Cannot bootstrap proxy endpoint":"无法通过本机 AdGuard 解析当前节点或中转地址，未更改原设置。请检查域名或填写可用的 IP。",
+            "Cannot bootstrap proxy endpoint":"无法通过本机 AdGuard 解析节点或中转地址，未更改原设置。请检查域名或填写可用的 IP。",
             "First hop uses a reserved DNS port":"首跳不能使用路由器保留的 DNS 端口 53 或 853，请更换节点或中转端口。",
-            "Active outbound must support TCP for AdGuard Home":"当前出口必须支持 TCP，才能连接 AdGuard Home 上游 DoH。",
+            "Active outbound must support TCP for AdGuard Home":"主节点必须支持 TCP，才能连接 AdGuard Home 上游 DoH。",
             "Only VLESS and Hysteria 2 are supported for new or edited nodes":"请检查 VLESS 或 Hysteria 2 的协议参数。",
             "Only SOCKS5 is supported":"SOCKS 节点和中转仅支持 SOCKS5，以免上游域名解析循环。",
             "LAN address unavailable":"路由器尚未获取局域网地址，请稍后重试。",
@@ -795,8 +800,8 @@
             "Configuration changed, reload first":"配置已在其他页面更新。请保留需要的修改，刷新页面后重试。",
             "Node not found":"找不到该节点，请刷新页面。",
             "Node limit reached":"最多可保存 32 个节点。",
-            "Node is used by routing":"流量策略仍在使用该节点，请先修改策略。",
-            "Switch to another node first":"请先切换到其他节点。",
+            "Node is used by routing":"已保存的流量策略仍引用该节点，请先修改策略。",
+            "Switch to another node first":"请先切换主节点。",
             "Stop the proxy first":"请先停用代理。",
             "Invalid region or target":"地区或出口无效，请检查分流规则。",
             "Invalid device list":"请检查设备 MAC 地址，最多可关闭 64 台设备。",
@@ -827,7 +832,7 @@
         return result;
     }
 
-    // Keep the editor's node independent from the node currently carrying traffic.
+    // The edited node can differ from the primary and the fixed regional exits.
     function selectedNode() {
         return saved && saved.nodes.find(item => item.id === editing);
     }
@@ -996,10 +1001,20 @@
         return b;
     }
 
+    // Only show saved regional assignments, never drafts or live connection claims.
+    function fixedDestinations(id) {
+        const {enabled, rules, fallback} = saved.routing;
+        if (!enabled) return [];
+        const places = rules.filter(rule => rule.target === id).map(rule => regionName(rule.country));
+        if (fallback === id) places.push("其他地区及未知地址");
+        return places;
+    }
+
     function nodeList() {
         const list = el("nodes"), scroll = list.scrollTop;
         list.textContent = "";
         el("empty").hidden = !!saved.nodes.length;
+        el("node-roles").hidden = !saved.nodes.length || !saved.routing.enabled;
         el("find").hidden = !saved.nodes.length;
         if (el("find").hidden) el("search").value = "";
         for (const {id, outbound, relay} of saved.nodes) {
@@ -1017,6 +1032,15 @@
                 (relay ? " · 经 " + label(relay) + " 中转" : "");
             const info = element("div", "sb-node-info");
             info.title = name + "\n" + detail;
+            const places = fixedDestinations(id);
+            if (places.length) {
+                const summary = places.length === 1 ? places[0] : places[0] + "等 " + places.length + " 项";
+                const badge = element("span", "sb-fixed", "固定 · " + summary);
+                badge.title = "固定出口 · " + places.join("、");
+                badge.setAttribute("aria-label", badge.title);
+                title.append(badge);
+                info.title += "\n" + badge.title;
+            }
             const latency = element("span", "sb-latency");
             latency.setAttribute("role", "status");
             const test = tests.get(id);
@@ -1024,11 +1048,11 @@
             title.append(latency);
             info.append(title, element("p", "sb-server", detail));
             const actions = element("div", "sb-line sb-node-actions");
-            for (const [action, caption] of [["select", "切换"], ["test", "测试"], ["edit", "编辑"],
+            for (const [action, caption] of [["select", "设为主节点"], ["test", "测试"], ["edit", "编辑"],
                 ["share", "分享"], ["delete", "删除"]]) {
                 const button = rowAction(action, caption, name);
                 if (current && action === "select") {
-                    const mark = element("span", "sb-selected", "当前节点");
+                    const mark = element("span", "sb-selected", "主节点");
                     mark.tabIndex = -1;
                     actions.append(mark);
                     continue;
@@ -1051,16 +1075,23 @@
         list.scrollTop = scroll;
     }
 
-    async function deleteNodes(ids) {
+    // A rejected deletion is a local hint, not a service failure requiring a retry.
+    function canDeleteNodes(ids) {
         const {rules, fallback} = saved.routing;
-        if (rules.some(rule => ids.includes(rule.target)) || ids.includes(fallback))
-            return notice("流量策略仍在使用所选节点。请先修改对应地区或默认出口并保存。", true);
-        if (ids.includes(saved.active)) {
-            if (ids.length !== saved.nodes.length)
-                return notice("请先切换到其他节点，再删除当前节点。", true);
-            if (saved.enabled || active)
-                return notice("请先停用代理，再删除最后一个节点。", true);
+        if (rules.some(rule => ids.includes(rule.target)) || ids.includes(fallback)) {
+            showNotice("流量策略已指定该节点为固定出口。请先修改对应的地区规则或默认出口并保存。", "warning");
+        } else if (ids.includes(saved.active) && ids.length !== saved.nodes.length) {
+            showNotice("请先切换主节点，再删除原主节点。", "warning");
+        } else if (ids.includes(saved.active) && (saved.enabled || active)) {
+            showNotice("请先停用代理，再删除最后一个节点。", "warning");
+        } else {
+            return true;
         }
+        return false;
+    }
+
+    async function deleteNodes(ids) {
+        if (!canDeleteNodes(ids)) return;
         if (await confirmAction("删除节点", "确定删除所选的 " + ids.length + " 个节点及其保存的中转配置？此操作无法撤销。"))
             send("delete_many", {ids});
     }
@@ -1109,14 +1140,8 @@
     async function nodeAction(action, id, name) {
         if (!saved || pending || dirtyClient()) return;
         if (action === "delete") {
-            const {rules, fallback} = saved.routing;
-            if (rules.some(rule => rule.target === id) || fallback === id) {
-                notice("流量策略仍在使用该节点。请先修改对应地区或默认出口并保存。", true);
-            } else if (saved.active === id && saved.nodes.length > 1) {
-                notice("请先切换到其他节点，再删除当前节点。", true);
-            } else if (saved.active === id && (saved.enabled || active)) {
-                notice("请先停用代理，再删除最后一个节点。", true);
-            } else if (await confirmAction("删除节点", "确定删除节点“" + name + "”及其保存的中转配置？")) {
+            if (!canDeleteNodes([id])) return;
+            if (await confirmAction("删除节点", "确定删除节点“" + name + "”及其保存的中转配置？")) {
                 send(action, {id});
             }
             return;
@@ -1168,12 +1193,17 @@
     let names;
     if (window.Intl && Intl.DisplayNames) names = new Intl.DisplayNames(["zh-CN"], {type:"region"});
 
+    function regionName(code) {
+        return common[code] || (names && names.of(code)) || code;
+    }
+
     function targets(select, target) {
         select.options.length = 0;
-        select.add(new Option("代理 · 当前节点", "-1"));
+        const main = saved.nodes.find(item => item.id === saved.active);
+        select.add(new Option(main ? "跟随主节点 · " + label(main.outbound) : "跟随主节点", "-1"));
         select.add(new Option("直连", "0"));
         for (const item of saved.nodes) {
-            select.add(new Option("代理 · #" + item.id + " " + label(item.outbound), item.id));
+            select.add(new Option("固定 · #" + item.id + " " + label(item.outbound), item.id));
         }
         select.value = String(target);
     }
@@ -1359,7 +1389,7 @@
         run:(action, ids) => editRules(true, action, ids)
     });
     const customBatch = batchBar("custom-batch", {
-        list:"custom", actions:[["direct","直连"], ["proxy","代理"], ["delete","移除"]],
+        list:"custom", actions:[["direct","直连"], ["proxy","跟随主节点"], ["delete","移除"]],
         run:(action, ids) => editRules(false, action, ids)
     });
 
@@ -1429,7 +1459,7 @@
         field.setAttribute("aria-label","域名、IP 或 CIDR 网段");
         select.setAttribute("aria-label","自定义出口");
         select.add(new Option("直连","0"));
-        select.add(new Option("代理 · 当前节点","-1"));
+        select.add(new Option("跟随主节点","-1"));
         select.value = String(target);
         const actions = element("div","sb-order"), error = element("p");
         error.setAttribute("role","alert");
@@ -1535,8 +1565,8 @@
         location.setAttribute("aria-label", "目标 IP 地区");
         destination.setAttribute("aria-label", "地区出口");
         for (const code of saved.regions) {
-            const name = common[code] || (names && names.of(code));
-            location.add(new Option(name && name !== code ? name + " · " + code : code, code));
+            const name = regionName(code);
+            location.add(new Option(name !== code ? name + " · " + code : code, code));
         }
         location.value = country;
         targets(destination, target);
@@ -1663,9 +1693,10 @@
         exit.fill(item.outbound || {}, true);
         el("editing").textContent = item.id ? "编辑 · " + label(item.outbound) : "新增节点";
         const access = saved.mode === "both" ? "同时启用手动代理和透明代理" : "使用" + modes[saved.mode];
-        el("edit-note").textContent = !saved.active ? "首个节点将成为当前出口。开启服务后将" + access + "，可在接入设置中更改。" :
-            saved.active !== editing ? "保存后保留当前出口。如需使用此节点，请在列表中切换。" :
-            "正在编辑当前出口。代理运行时，保存会重新连接。";
+        el("edit-note").textContent = !saved.active ? "首个节点将成为主节点。开启服务后将" + access + "，可在接入设置中更改。" :
+            saved.active === editing ? "正在编辑主节点。代理运行时，保存会重新连接。" :
+            editing && fixedDestinations(editing).length ? "此节点已设为地区固定出口。保存后绑定保持不变。" :
+            "保存后可在节点列表设为主节点，或在流量策略中指定为地区固定出口。";
         testStatus("");
         adjust();
         baseline = snapshot();
@@ -1867,7 +1898,7 @@
                     el("secret").value = el("relay-secret").value = "";
                     testStatus("");
                 }
-                const messages = {save:"节点已保存。", access:"接入设置已保存。", select:"已切换当前节点。", delete:"节点已删除。", delete_many:"已删除所选节点。", routing:"流量策略已保存。"};
+                const messages = {save:"节点已保存。", access:"接入设置已保存。", select:"已切换主节点。", delete:"节点已删除。", delete_many:"已删除所选节点。", routing:"流量策略已保存。"};
                 notice(messages[action] || "已发送服务请求。");
                 await read();
                 if (restoreSelection && saved && view === "client" && saved.active === options.id &&
@@ -3418,7 +3449,7 @@
             el("chain-choice").hidden = el("reveal").hidden = true;
             el("share-hop-row").hidden = !pair;
             setChoices(el("share-hop"), pair ?
-                [["pair", "出口和中转"], ["outbound", "仅出口"], ["relay", "仅中转"]] : [["outbound", "当前节点"]]);
+                [["pair", "出口和中转"], ["outbound", "仅出口"], ["relay", "仅中转"]] : [["outbound", "此节点"]]);
             el("share-content").hidden = false;
             updateShareHop();
             shareTimer = setTimeout(closeShare, 60000);

@@ -141,13 +141,14 @@
 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>新增节点</button>
 </div>
 </div>
+<p id="sb-node-roles" hidden>各地区可同时使用不同节点。切换主节点不影响固定出口。</p>
 <div id="sb-find" hidden>
 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-<input id="sb-search" type="search" aria-label="查找节点" placeholder="搜索名称、协议、地址或中转" autocomplete="off" spellcheck="false">
+<input id="sb-search" type="search" aria-label="按名称、协议、地址、中转或固定地区查找节点" placeholder="搜索节点、地址或地区" autocomplete="off" spellcheck="false">
 </div>
 <div class="sb-empty-panel" id="sb-empty" hidden>
 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="3"/><circle cx="19" cy="8" r="3"/><circle cx="9" cy="19" r="3"/><path d="m8 6 8 1m1 4-6 6M6 8l2 8"/></svg>
-<h3>添加第一个节点</h3><p>点击“导入”粘贴链接、扫描二维码或选择图片，也可手动新增。</p>
+<h3>添加第一个节点</h3><p>点击“导入”粘贴链接或识别二维码图片，也可手动新增。</p>
 </div>
 <fieldset id="sb-library" disabled>
 <div id="sb-node-batch" hidden></div>
@@ -164,9 +165,9 @@
 <label><input type="radio" name="strategy" value="global" checked><span>全局代理</span></label>
 <label><input type="radio" name="strategy" value="regional"><span>地区分流</span></label>
 </div>
-<p id="sb-global">启用代理的设备默认走当前节点。切回地区分流可继续使用已保存的地区规则。</p>
+<p id="sb-global">未命中自定义规则的代理流量走主节点。切回地区分流可继续使用已保存的地区规则。</p>
 <div id="sb-regional" hidden>
-<p>只需为每个地区选择一次出口，IP 和域名规则会自动跟随。</p>
+<p>每个地区可独立选择出口。切换主节点时，只有“跟随主节点”的规则会一起切换。</p>
 <div class="sb-line sb-toolbar" id="sb-presets">
 <span>快速设置</span>
 <button type="button" id="sb-bypass-cn">大陆直连，其余代理</button>
@@ -195,7 +196,7 @@
 <p class="sb-note">按 MAC 地址识别，最多关闭 64 台。设备不在列表时可输入 MAC 地址，例如 02:AA:BB:CC:DD:EE。使用随机 MAC 的设备换址后需重新设置。</p>
 </details>
 <details class="sb-policy" id="sb-custom-policy">
-<summary>自定义分流<span id="sb-custom-count"></span></summary>
+<summary>自定义规则<span id="sb-custom-count"></span></summary>
 <p>全局代理和地区分流都适用。启用代理的设备先按下列顺序匹配，首条命中即生效，未命中时沿用上方策略。</p>
 <div class="sb-line sb-between sb-policy-title">
 <h3>域名或 IP 段</h3>
@@ -263,7 +264,7 @@
 <h2 class="sb-line"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 4 4 8 8 9 4-1 8-5 8-9V6Z"/><path d="m8.5 11.5 2.5 2.5 5-5"/></svg>DNS 与地址分配</h2>
 <dl class="sb-info">
 <div><dt>DNS 过滤</dt><dd>AdGuard Home</dd></div>
-<div><dt>上游 DoH</dt><dd>启用代理后固定走当前节点，停用后恢复直连。</dd></div>
+<div><dt>上游 DoH</dt><dd>启用代理后经主节点查询，不受地区规则影响。停用后恢复直连。</dd></div>
 <div><dt>故障保护</dt><dd>代理故障时暂停上游查询，避免 DNS 泄漏。</dd></div>
 <div><dt>IP 地址</dt><dd>华硕 DHCP</dd></div>
 </dl>
@@ -372,7 +373,7 @@
 <label id="sb-packet-encoding-row">UDP 封装<select id="sb-packet-encoding">
 <option value="auto">默认 (XUDP)</option><option value="xudp">XUDP</option><option value="packetaddr">PacketAddr</option><option value="">关闭</option>
 </select></label>
-<p id="sb-network-note" class="sb-wide" hidden>AdGuard Home 的上游 DoH 需要 TCP。仅 UDP 的节点不能作为启用代理时的当前出口。</p>
+<p id="sb-network-note" class="sb-wide" hidden>AdGuard Home 的上游 DoH 需要 TCP。仅 UDP 的节点不能作为主节点。</p>
 <label id="sb-mux-row">多路复用<select id="sb-mux">
 <option value="">关闭</option><option>h2mux</option><option>smux</option><option>yamux</option>
 </select></label>

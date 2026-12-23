@@ -25,12 +25,14 @@ from probe import DEST as TLS_HOST, Relay, server_certs
 from proxy import DNS, LAN, PORT, RECORDS, SOURCE, fixture, network
 
 HERE = Path(__file__).resolve().parent
-# Representative public addresses in the bundled DB-IP snapshot. The third
-# pair matches neither JP nor CN, so it should follow the configured fallback.
+# Representative public addresses in the bundled DB-IP snapshot. Only CN
+# and JP have explicit rules in the two-region tests.
 TARGETS = {
     'cn4.test': '223.5.5.5', 'cn6.test': '2400:3200::1',
     'jp4.test': '133.11.1.1', 'jp6.test': '2001:200::1',
     'other4.test': '8.8.8.8', 'other6.test': '2001:4860:4860::8888',
+    'hk4.test': '203.198.7.66', 'hk6.test': '2406:da1e::1',
+    'us6.test': '2001:400::1',
 }
 EXIT = ('127.0.0.2', 1080)
 WEB = 8181
@@ -192,31 +194,33 @@ def run(binary, original, geo, feeds):
             peer.path = path
             return peer
 
-        first, second = proxy('first'), proxy('second')
+        first, second, third = proxy('first'), proxy('second'), proxy('third')
+        paths = {'direct': direct, 'first': first.seen, 'second': second.seen, 'third': third.seen}
 
         def socks(host, port):
             return dict(type='socks', version='5', server=host, server_port=port)
 
-        # Boot a saved pair of legacy SOCKS nodes. New drafts only accept
+        # Boot saved legacy SOCKS nodes. New drafts only accept
         # VLESS and Hysteria 2. Resolve the active names via the actual API.
-        a,b = 1,2
+        a, b, c = 1, 2, 3
         profile=cli.parent/'jffs/bt10-singbox/profile.json'
         profile.parent.mkdir(mode=0o700, exist_ok=True)
         profile.write_text(json.dumps(dict(enabled=False, mode='both' if transparent else 'mixed',
-            port=PORT, active=a, revision=2, generation=2, routing=dict(enabled=False, fallback=-1, rules=[]),
+            port=PORT, active=a, revision=3, generation=3, routing=dict(enabled=False, fallback=-1, rules=[]),
             nodes=[dict(id=a, outbound=socks('first.test', first.server_address[1])),
                    dict(id=b, outbound=socks('exit.test', EXIT[1]),
-                        relay=socks('relay.test', second.server_address[1]))])))
+                        relay=socks('relay.test', second.server_address[1])),
+                   dict(id=c, outbound=socks(*third.server_address))])))
         profile.chmod(0o600)
         request(cli, 'start')
         assert ('first.test', 1) in dns.seen, dns.seen
         active_hosts = {'first.test'}
         saved = request(cli)
         assert a != b and saved['active'] == a and not saved['routing']['enabled']
-        assert {'CN', 'JP'} <= set(saved['regions'])
+        assert {'CN', 'HK', 'US', 'JP'} <= set(saved['regions'])
 
         def check(name, path, port=WEB, proto='socks5h', *, header=None):
-            for seen in (dns.seen, direct, first.seen, second.seen):
+            for seen in (dns.seen, *paths.values()):
                 seen.clear()
             host = f'[{name}]' if ':' in name else name
             url = f'{proto}://{LAN}:{PORT}' if proto else ''
@@ -228,8 +232,7 @@ def run(binary, original, geo, feeds):
             result = sp.run([*ns, 'curl', '-q', '-gfsS', '--max-time', '5', '--noproxy', '',
                              '--proxy', url, *options, target_url],
                             capture_output=True, timeout=7)
-            records = [direct, first.seen, second.seen]
-            event = (name, header, path, port, result.returncode, result.stderr, records, dns.seen)
+            event = (name, header, path, port, result.returncode, result.stderr, paths, dns.seen)
             name = name.lower().rstrip('.')
             assert not active_hosts.intersection(q[0] for q in dns.seen), event
             if header or port == TLS_WEB:
@@ -239,16 +242,16 @@ def run(binary, original, geo, feeds):
             if (name.endswith('.test') or name in names) and port == WEB:
                 assert any(q[0] == name for q in dns.seen), event
             if path is None:
-                assert result.returncode not in (0, 28) and not any(records), event
+                assert result.returncode not in (0, 28) and not any(paths.values()), event
                 return
             if name == 'dual.test':
                 assert {(name, 1), (name, 28)} <= set(dns.seen), event
                 name = 'jp4.test'  # prefer_ipv4 applies after matching all addresses.
             target = (RECORDS.get(name, name), port)
-            expected = {'direct': [[target], [], []], 'first': [[], [target], []],
-                        'second': [[], [], [EXIT, target]]}
+            expected = {key: [] for key in paths}
+            expected[path] = [EXIT, target] if path == 'second' else [target]
             assert result.returncode == 0 and result.stdout == path.encode(), event
-            assert records == expected[path], event
+            assert paths == expected, event
 
         def policy(enabled, fallback, cn, jp):
             rules = [dict(country='CN', target=cn), dict(country='JP', target=jp)]
@@ -259,30 +262,33 @@ def run(binary, original, geo, feeds):
             # is covered by adguardhome/tests/dns_proxy.py. Here both proxy
             # endpoints are hostnames and must be pinned before launch.
             for i, host in enumerate(('dns.cloudflare.com', 'dns.google', 'doh.opendns.com', 'family.adguard-dns.com')):
-                for seen in (dns.seen, direct, first.seen, second.seen):
+                for seen in (dns.seen, *paths.values()):
                     seen.clear()
                 with socket.create_connection(('127.0.0.1', 17891+i), timeout=5) as conn:
                     conn.sendall(b'GET / HTTP/1.0\r\n\r\n')
                     with conn.makefile('rb') as reply:
                         assert reply.read().endswith(current.encode())
-                assert not dns.seen and not direct, (dns.seen, direct)
+                assert not dns.seen and not direct and not third.seen, (dns.seen, paths)
                 if current == 'first':
                     assert first.seen == [(host, 443)] and not second.seen
                 else:
                     assert second.seen == [EXIT, (host, 443)] and not first.seen
 
+        def check_target(name, path):
+            ip = TARGETS[name]
+            check(name, path)
+            check(ip, path, proto='http')
+            if transparent and ':' not in ip:
+                check(ip, path, proto=None)
+
         def verify(cn, jp, other):
-            for name, ip in TARGETS.items():
-                path = cn if name.startswith('cn') else jp if name.startswith('jp') else other
-                check(name, path)
-                check(ip, path, proto='http')
-                if transparent and ':' not in ip:
-                    check(ip, path, proto=None)
+            for name in TARGETS:
+                check_target(name, cn if name.startswith('cn') else jp if name.startswith('jp') else other)
 
         with running(cli, binary):
             check_tunnel('first')
             verify('first', 'first', 'first')
-        print('PASS default global proxy, IPv4/IPv6 literals and domains across two saved profiles')
+        print('PASS default global proxy, IPv4/IPv6 literals and domains across three saved profiles')
 
         policy(True, -1, 0, b)
         with running(cli, binary):
@@ -454,6 +460,37 @@ def run(binary, original, geo, feeds):
             config = json.loads((cli.parent/'var/run/bt10-singbox/config.json').read_bytes())
             assert not any(rule.get('action') == 'sniff' for rule in config['route']['rules'])
         print('PASS custom rule reordering, active node switch, legacy edit and explicit removal')
+
+        # All three regions are pinned. Only the unmatched JP destinations
+        # should move when the current profile changes.
+        rules = [dict(country='CN', target=a), dict(country='HK', target=b), dict(country='US', target=c)]
+        request(cli, 'routing', routing=dict(enabled=True, fallback=-1, rules=rules))
+        for node, current in [(a, 'first'), (b, 'second')]:
+            if node == b:
+                request(cli, 'select', id=node)
+                active_hosts = {'exit.test', 'relay.test'}
+            saved = request(cli)
+            assert saved['active'] == node and saved['routing']['rules'] == rules
+            with running(cli, binary):
+                check_tunnel(current)
+                for path, v4, v6 in [('first', 'cn4.test', 'cn6.test'), ('second', 'hk4.test', 'hk6.test'),
+                                     ('third', 'other4.test', 'us6.test'), (current, 'jp4.test', 'jp6.test')]:
+                    check_target(v4, path)
+                    check_target(v6, path)
+        print('PASS separate CN, HK and US nodes stay pinned after switching the current fallback')
+
+        # A failed US node must not leak traffic to direct or to the active
+        # fallback. The other regional routes should continue to work.
+        with running(cli, binary):
+            check('other4.test', 'third')
+            third.shutdown()
+            third.server_close()
+            check_target('other4.test', None)
+            check_target('us6.test', None)
+            check('cn4.test', 'first')
+            check('hk4.test', 'second')
+            check('jp4.test', 'second')
+        print('PASS offline fixed US node fails closed without affecting CN, HK or fallback')
 
 
 if __name__ == '__main__':

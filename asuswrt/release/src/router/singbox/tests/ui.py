@@ -817,7 +817,7 @@ def test(browser, root, editor_test=None):
     before = profile.read_bytes()
     expect(sb("lan")).to_be_visible()
     assert sb("lan").evaluate("e => e.tagName") == "OUTPUT"
-    expect(row(first).locator(".sb-selected")).to_have_text("当前节点")
+    expect(row(first).locator(".sb-selected")).to_have_text("主节点")
     assert row(first).evaluate("""el => getComputedStyle(el).boxShadow === "none" &&
         getComputedStyle(el).backgroundColor === "rgba(0, 0, 0, 0)" """)
     sb("port").fill("7090")
@@ -869,7 +869,7 @@ def test(browser, root, editor_test=None):
     expect(sb("mode-value")).to_contain_text("同时")
     status["running"] = True
     poll()
-    expect(sb("dns-value")).to_contain_text("当前节点")
+    expect(sb("dns-value")).to_contain_text("主节点")
     status.clear()
     print("PASS mode selection, port conflicts, saved UUID reuse, TLS/WS/endpoint re-entry, service control")
     edit(first)
@@ -1239,21 +1239,51 @@ def test(browser, root, editor_test=None):
     countries.nth(2).select_option("US")
     targets.nth(2).select_option("-1")
     sb("fallback").select_option(str(first))
+    expect(targets.nth(1).locator("option:checked")).to_contain_text(f"固定 · #{second} ")
+    expect(targets.nth(2).locator("option:checked")).to_contain_text("跟随主节点 · ")
+    expect(sb("nodes").locator(".sb-fixed")).to_have_count(0)
     expected = dict(enabled=True, fallback=first, rules=[dict(country="CN", target=0),
                     dict(country="JP", target=second), dict(country="US", target=-1)])
     assert post("route-save", "routing")["routing"] == expected
     assert reads[-1]["routing"] == expected
     click("client-tab")
     expect(sb("route-value")).to_contain_text("地区")
+    expect(sb("active")).to_contain_text("地区分流 · 主节点")
+    expect(sb("node-roles")).to_be_visible()
+    expect(row(second).locator(".sb-fixed")).to_have_text("固定 · 日本")
+    expect(row(first).locator(".sb-fixed")).to_contain_text("其他地区")
+    expect(action(second, "select")).to_have_text("设为主节点")
+    sb("search").fill("日本")
+    expect(row(first)).to_be_hidden()
+    expect(row(second)).to_be_visible()
+    sb("search").fill("")
+    pinned_rows = node_layout()
     action(second, "delete").click()
     expect(sb("message")).to_contain_text("流量策略")
+    expect(sb("message")).to_have_css("position", "fixed")
+    assert node_layout() == pinned_rows
     expect(row(second)).to_be_visible()
+    # A node can be both primary and fixed. Only the follow option changes with the primary.
+    assert post(action(second, "select"), "select")["id"] == second
+    expect(row(second).locator(".sb-selected")).to_have_text("主节点")
+    expect(row(second).locator(".sb-fixed")).to_have_text("固定 · 日本")
+    assert node_layout() == pinned_rows
+    click("route-tab")
+    expect(targets.nth(2).locator("option:checked")).to_have_text("跟随主节点 · 香港 03")
+    assert reads[-1]["routing"] == expected
+    click("client-tab")
+    assert post(action(first, "select"), "select")["id"] == first
+    assert reads[-1]["routing"] == expected
+    print("PASS primary and fixed roles, search by region, switching keeps saved fixed exits")
     click("route-tab")
     global_proxy.click()
     assert not post("route-save", "routing")["routing"]["enabled"]
     expect(sb("regional")).to_be_hidden()
     assert reads[-1]["routing"]["rules"] == expected["rules"]
+    expect(sb("node-roles")).to_have_attribute("hidden", "")
+    expect(sb("nodes").locator(".sb-fixed")).to_have_count(0)
     regional.click()
+    expect(sb("nodes").locator(".sb-fixed")).to_have_count(0)
     expect(targets.nth(1)).to_have_value(str(second))
     click("route-reset")
     expect(sb("regional")).to_be_hidden()
