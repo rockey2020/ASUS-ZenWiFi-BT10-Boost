@@ -5,7 +5,7 @@
 **[下载最新测试固件 R22（.pkgtb · 57.61 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r22/BT10_3.0.0.6_102_39437-sb11410r22_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r22) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r22/BT10_3.0.0.6_102_39437-sb11410r22_Boost_nand_squashfs.pkgtb.sha256) · [验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r22/BT10-R22-validation.md)
 
 > [!WARNING]
-> **刷机前请断开 WAN 网线。** R22 的 AdGuard Home 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请先隔离访客网络，从可信局域网登录华硕 HTTPS 后台，在 **外部网络 (WAN) → 互联网连接 → DNS** [修改账号和密码](docs/network.md#adguard-home-管理入口)，确认新密码可用后再联网。面板使用明文 HTTP，请勿在不可信网络直接登录。
+> **刷机前请断开 WAN 网线。** R22 和当前源码中的 AdGuard Home 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请先隔离访客网络，从可信局域网登录华硕 HTTPS 后台，在 **外部网络 (WAN) → 互联网连接 → DNS** [修改账号和密码](docs/network.md#adguard-home-管理入口)，确认新密码可用后再联网。面板使用明文 HTTP，请勿在不可信网络直接登录。
 >
 > **仅供 BT10 测试。** 尚未在实机验证原厂验签、刷写、启动和恢复。此前反馈的 WAN 网线识别问题仍待实测。安装前请备份配置、[核对空间](docs/updates.md#固件空间)并准备[原厂恢复方案](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。若设备拒绝校验，请停止安装。
 
@@ -31,7 +31,7 @@
 
 ## 详细文档
 
-- [局域网与 DNS](docs/network.md) · DHCP、DoH、VPN 和解析故障
+- [出厂设置](docs/network.md#出厂设置) · [局域网与 DNS](docs/network.md) · DHCP、DoH、VPN 和解析故障
 - [sing-box 客户端](docs/sing-box/README.md) · [桌面预览](docs/sing-box/desktop.png)、[手机预览](docs/sing-box/mobile.png)、中转和分流
 - [远程回家与分享](docs/sing-box/sharing.md) · 服务端、公网权限、二维码和第三方客户端
 - [更新与存储](docs/updates.md) · 固件限制、离线缓存和规则同步

@@ -2601,6 +2601,15 @@ static inline int guest_wlif(char *ifname)
 #endif
 
 #if defined(RTCONFIG_TCODE)
+#ifdef BT10
+/* CN overrides the probe host. AA changes the interval, threshold and timeout. */
+static inline int bt10_wan_probe_key(const char *name)
+{
+	return !strcmp(name, "dns_probe_host") || !strcmp(name, "wandog_interval") ||
+	       !strcmp(name, "wandog_maxfail") || !strcmp(name, "dns_probe_timeout");
+}
+#endif
+
 static inline int __is_tcode_country(char *tcode, char *cc)
 {
 	if (!tcode || !cc)

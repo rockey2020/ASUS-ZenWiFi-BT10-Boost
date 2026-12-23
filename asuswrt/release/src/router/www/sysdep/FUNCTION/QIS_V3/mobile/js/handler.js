@@ -3402,9 +3402,10 @@ goTo.PPPoE = function(){
 	postDataModel.insert(wanObj.pppoe);
 	qisPostData.wan_proto = "pppoe";
 
-	if(isSupport("ENABLE_IPv6")){
+	// Keep the BT10 IPv6 setting (passthrough on a fresh setup) when selecting PPPoE.
+	if(systemVariable.productid !== "BT10" && isSupport("ENABLE_IPv6")){
 		postDataModel.insert(wanObj.v6plus);
-		qisPostData.ipv6_service = "dhcp6";	
+		qisPostData.ipv6_service = "dhcp6";
 	}
 
 	if(systemVariable.manualWanSetup){

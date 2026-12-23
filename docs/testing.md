@@ -2,6 +2,16 @@
 
 [返回首页](../README.md) · [构建与组件来源](build.md) · [更新与存储](updates.md)
 
+## BT10 出厂设置
+
+从仓库根目录运行以下命令。将 `ROOTFS` 设为解包后的固件根目录。脚本用 Python 3 标准库读取 ARM 共享库中的 `router_defaults`，可检查已去除调试符号的固件。
+
+```bash
+python3 -B tools/test-bt10-defaults.py --lib "${ROOTFS:?}/usr/lib/libshared.so"
+```
+
+[默认表检查](../tools/test-bt10-defaults.py)覆盖系统、防火墙、网络监控、NAT、QoS、无线和 WPS。实机还需分别检查恢复出厂后的[默认值](network.md#出厂设置)和保留设置升级后的自定义值。重点验证 PPPoE 向导、地区设置和 AiMesh 配对后的变化。
+
 ## 固件更新限制与发布脚本
 
 在仓库根目录运行。以下测试使用离线数据，依赖 Linux、Python 3 和 C 编译器，无需连接路由器。第一项检查 R19 的旧设置、强制升级标志、更新命令和下载类别，后两项检查主程序与规则发布。

@@ -2749,6 +2749,15 @@ restore_defaults(void)
 #ifdef RTCONFIG_TCODE
 	/* restore tcode-based defaults */
 	config_tcode(1);
+#ifdef BT10
+	/* Only a factory reset may replace the regional WAN probe settings. */
+	if (restore_defaults) {
+		for (t = router_defaults; t->name; t++) {
+			if (bt10_wan_probe_key(t->name))
+				nvram_set(t->name, t->value);
+		}
+	}
+#endif
 #endif
 
 #ifdef RTAX86U
