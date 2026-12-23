@@ -2,12 +2,12 @@
 
 基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/) 的 BT10 定制固件。主路由用 **AdGuard Home** 处理 DNS 和广告过滤，由华硕 DHCP 分配地址。内核默认启用 **BBR + FQ**。可选用 **sing-box** 代理上网或从外网连回家，sing-box 代理和回家服务端的公网入口默认关闭。
 
-**[下载最新测试固件 R21（.pkgtb · 62.09 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r21/BT10_3.0.0.6_102_39437-sb11410r21_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r21) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r21/BT10_3.0.0.6_102_39437-sb11410r21_Boost_nand_squashfs.pkgtb.sha256) · [验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r21/BT10-R21-validation.md)
+**[下载最新测试固件 R22（.pkgtb · 57.61 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r22/BT10_3.0.0.6_102_39437-sb11410r22_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r22) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r22/BT10_3.0.0.6_102_39437-sb11410r22_Boost_nand_squashfs.pkgtb.sha256) · [验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r22/BT10-R22-validation.md)
 
 > [!WARNING]
-> **刷机前请断开 WAN 网线。** R21 的 AdGuard Home 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请从可信局域网登录华硕 HTTPS 后台，在 **外部网络 (WAN) → 互联网连接 → DNS** [修改账号和密码](docs/network.md#adguard-home-管理入口)，确认新密码可用后再联网。面板使用明文 HTTP，请勿在不可信网络直接登录。
+> **刷机前请断开 WAN 网线。** R22 的 AdGuard Home 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请先隔离访客网络，从可信局域网登录华硕 HTTPS 后台，在 **外部网络 (WAN) → 互联网连接 → DNS** [修改账号和密码](docs/network.md#adguard-home-管理入口)，确认新密码可用后再联网。面板使用明文 HTTP，请勿在不可信网络直接登录。
 >
-> **仅供 BT10 测试。** 尚未在实机验证原厂验签、刷写、启动和恢复。安装前请备份配置、[核对空间](docs/updates.md#固件空间)并准备[原厂恢复方案](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。若设备拒绝校验，请停止安装。
+> **仅供 BT10 测试。** 尚未在实机验证原厂验签、刷写、启动和恢复。此前反馈的 WAN 网线识别问题仍待实测。安装前请备份配置、[核对空间](docs/updates.md#固件空间)并准备[原厂恢复方案](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。若设备拒绝校验，请停止安装。
 
 ## 首次使用
 
@@ -27,7 +27,7 @@
 | 华硕固件 | 禁用自动及强制升级、安全升级和在线检查。**系统管理 → 固件升级** 保留本地上传和验签。请定期查看[华硕安全公告](https://www.asus.com/content/asus-product-security-advisory/)。 |
 | sing-box 主程序 | 首次联网校时后通过 jsDelivr 自动安装，即使代理关闭也会下载。后续升级需在 **主程序 → 检查更新** 中确认。 |
 | 地区与补强规则 | 内置 DB-IP、DustinWin 和 Loyalsoldier 规则。地区分流运行且已校时时，每 24 小时自动检查。 |
-| 广告过滤列表 | R21 内置五份列表。R22 源码改为开机校时后下载到内存，下载前对应列表暂不生效。默认每 24 小时更新。 |
+| 广告过滤列表 | 整机重启并校时后，已启用的订阅自动下载到内存。加载前对应列表暂不生效。默认每 24 小时更新，下载失败会重试。 |
 
 ## 详细文档
 
