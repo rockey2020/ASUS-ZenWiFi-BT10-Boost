@@ -2634,10 +2634,12 @@ bt10-core: $(addprefix $(BT10_CORE)/,worker.c fetch.c unpack.c legacy.c state.h 
 		$(filter %.c,$^) -o $@ -L$(TOP)/curl/lib/.libs -L$(TOP)/zlib -L$(TOP)/openssl \
 		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 
-bt10_singbox.o: ../singbox/config.h bt10_server.h bt10_core.h ../singbox/core/state.h ../singbox/core/fetch.h
+rc: LDFLAGS2 += -L$(TOP)/zlib -lz
+bt10_singbox.o: CFLAGS += -I$(TOP)/zlib
+bt10_singbox.o: bt10_fast.h ../singbox/config.h bt10_server.h bt10_core.h ../singbox/core/state.h ../singbox/core/fetch.h
 bt10_adguard.o: ../singbox/config.h bt10_doh.h ../adguardhome/credentials.h
 firewall.o: bt10_doh.h
-bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/outbound.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
+bt10_singbox_config.o: ../singbox/config.c ../singbox/health.h ../singbox/health_udp.h ../singbox/smart_dns.h ../singbox/schedule.h ../singbox/config.h ../singbox/outbound.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
 	@echo " [rc] CC $@"
 	@$(CC) $(CFLAGS) -c $< -o $@
 endif

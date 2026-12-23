@@ -87,17 +87,74 @@ static int normalize_destination(Json *rule)
 	return 1;
 }
 
-static int valid_custom(Json *list)
+static int valid_custom(Json *catalog, Json *list)
 {
 	if (!list) return 1;
 	int n=count(list);
 	if (n<0 || n>SB_CUSTOM_MAX) return 0;
 	for (int i=0; i<n; ++i) {
 		Json *r=json_object_array_get_idx(list,i);
-		if (!fields(r,"value target") || !integer(get(r,"target"),-1,0) ||
+		if (!fields(r,"value target") || !valid_target(catalog,get(r,"target")) ||
 		    !normalize_destination(r)) return 0;
 		for (int j=0; j<i; ++j)
 			if (!strcmp(str(r,"value"),str(json_object_array_get_idx(list,j),"value"))) return 0;
 	}
 	return 1;
+}
+
+static int uses_custom(Json *routing, int id)
+{
+	Json *list=get(routing,"custom");
+	for (int i=0;i<count(list);++i)
+		if (number(json_object_array_get_idx(list,i),"target")==id) return 1;
+	return 0;
+}
+
+static int smart_settings_valid(Json *catalog, Json *policy)
+{
+	Json *dns=get(policy,"dns"), *guard=get(policy,"guard"), *fast=get(policy,"fast");
+	Json *backups=get(policy,"backups");
+	if ((dns && (!text_ok(dns,8) || !word(str(policy,"dns"),"auto proxy direct"))) ||
+	    (guard && !integer(guard,0,2)) ||
+	    (fast && !json_object_is_type(fast,json_type_boolean))) return 0;
+	if (!backups) return 1;
+	if (count(backups)<0 || count(backups)>SB_NODE_LIMIT) return 0;
+	for (int i=0;i<count(backups);++i) {
+		Json *b=json_object_array_get_idx(backups,i);
+		int id=number(b,"id"), target=number(b,"target");
+		if (!fields(b,"id target") || !integer(get(b,"id"),1,SB_MAX_ID) ||
+		    !find_node(catalog,id) || !valid_target(catalog,get(b,"target")) ||
+		    target<0 || id==target) return 0;
+		for (int j=0;j<i;++j)
+			if (number(json_object_array_get_idx(backups,j),"id")==id) return 0;
+	}
+	return 1;
+}
+
+/* Never accelerate past a higher-priority domain exception. An earlier
+ * direct domain cannot turn any subsequent direct match into a proxy. */
+static void fast_policy(Json *policy, struct sb_bypass *out)
+{
+	out->guard=get(policy,"guard") ? number(policy,"guard") : 1;
+	if (get(policy,"fast") && !json_object_get_boolean(get(policy,"fast"))) return;
+	Json *custom=get(policy,"custom");
+	for (int i=0;i<count(custom);++i) {
+		Json *r=json_object_array_get_idx(custom,i);
+		const char *value=str(r,"value");
+		int proxy=number(r,"target")!=0;
+		struct in_addr v4;
+		if (!strpbrk(value,":/") && inet_pton(AF_INET,value,&v4)!=1) {
+			if (proxy) return;
+			continue;
+		}
+		if (strlen(value)>=sizeof(out->fast[0].cidr)) return;
+		out->fast[out->fast_count].proxy=proxy;
+		strcpy(out->fast[out->fast_count++].cidr,value);
+	}
+	if (!json_object_get_boolean(get(policy,"enabled"))) return;
+	Json *rules=get(policy,"rules");
+	for (int i=0;i<count(rules);++i) {
+		Json *r=json_object_array_get_idx(rules,i);
+		if (!strcmp(str(r,"country"),"CN") && !number(r,"target")) out->fast_cn=1;
+	}
 }

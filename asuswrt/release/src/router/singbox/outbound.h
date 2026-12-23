@@ -300,6 +300,9 @@ static int uses_quic(Json *o)
 
 static int supports_network(Json *o, const char *name)
 {
+	/* Legacy HTTP CONNECT only carries TCP. Its missing network option
+	 * must not make it eligible to replace a UDP-capable exit. */
+	if (!strcmp(str(o,"type"),"http")) return !strcmp(name,"tcp");
 	Json *n=get(o,"network");
 	if (!n) return 1;
 	if (json_object_is_type(n,json_type_string)) return !strcmp(str(o,"network"),name);

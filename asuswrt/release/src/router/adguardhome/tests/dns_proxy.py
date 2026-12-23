@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
     }
     char buf[4096] = {0};
     if (!fread(buf,1,sizeof(buf)-1,stdin) || getchar()!=EOF ||
-        (sb_dns_mode()!=0 && bt10_doh_proxy_config(buf,sizeof(buf)))) return 1;
+        (sb_dns_mode()!=0 && bt10_doh_upstream_config(buf,sizeof(buf),sb_smart_dns()))) return 1;
     return fputs(buf,stdout)<0;
 }
 ''', check=True)

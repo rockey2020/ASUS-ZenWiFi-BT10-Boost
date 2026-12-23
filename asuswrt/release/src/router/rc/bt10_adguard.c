@@ -113,11 +113,16 @@ static int listeners(char *out, size_t size)
 	return 0;
 }
 
+/* Changing the active proxy can also change CDN answers. Existing
+ * transitions restart AGH with the client. An in-process selector change
+ * requests the same cache invalidation without restarting sing-box. */
+#define DNS_REFRESH SB_RUNTIME "/dns-refresh"
 static int current_listeners(const char *hosts, int proxy)
 {
 	char old[4098];
-	return f_read_string(BINDINGS, old, sizeof(old)) > 1 &&
-	       old[0] == (proxy ? 'P' : 'D') && !strcmp(old+1,hosts);
+	return (!proxy || access(DNS_REFRESH,F_OK)) &&
+	       f_read_string(BINDINGS, old, sizeof(old)) > 1 &&
+	       old[0] == (proxy ? (sb_smart_dns() ? 'S' : 'P') : 'D') && !strcmp(old+1,hosts);
 }
 
 /* NTP may complete well after DNS starts.  The marker is in the private
@@ -146,7 +151,7 @@ static int prepare_config(const char *hosts, int proxy)
 
 	len = f_read_string(SHARE "/AdGuardHome.yaml", buf, sizeof(buf));
 	if (len <= 0 || len >= (int)sizeof(buf) - 1 ||
-	    (proxy && bt10_doh_proxy_config(buf,sizeof(buf))) || !(pos = strstr(buf, key)))
+	    (proxy && bt10_doh_upstream_config(buf,sizeof(buf),sb_smart_dns())) || !(pos = strstr(buf, key)))
 		return -1;
 	user = strstr(buf, "\nusers:\n");
 	dns = strstr(buf, "\ndns:\n");
@@ -183,10 +188,10 @@ int bt10_adguard_exec(void)
 {
 	char state[3];
 	if (f_read_string(BINDINGS, state, sizeof(state)) < 1 ||
-	    (state[0] != 'P' && state[0] != 'D') ||
+	    (state[0] != 'P' && state[0] != 'S' && state[0] != 'D') ||
 	    setenv("BT10_AGH_DIR", AGH_CREDENTIAL_DIR, 1) ||
 	    setenv("BT10_AGH_CLOCK", WORK "/clock-ready", 1) ||
-	    setenv("BT10_AGH_PROXY", state[0] == 'P' ? "1" : "0", 1))
+	    setenv("BT10_AGH_PROXY", state[0] != 'D' ? "1" : "0", 1))
 		return 1;
 	if (setgid(BT10_AGH_GID) == 0)
 		execl("/usr/sbin/AdGuardHome", "AdGuardHome", "-c", CONFIG, "-w", WORK,
@@ -211,12 +216,13 @@ void start_bt10_adguard(void)
 		stop_bt10_adguard();
 		return;
 	}
-	state[0]=proxy ? 'P' : 'D';
+	state[0]=proxy ? (sb_smart_dns() ? 'S' : 'P') : 'D';
 	if (listeners(hosts, sizeof(state)-1) < 0)
 		goto error;
 	if (pids("AdGuardHome") && current_listeners(hosts,proxy))
 		return;
 	stop_bt10_adguard();
+	unlink(DNS_REFRESH);
 	if (prepare_config(hosts,proxy) || proxy!=sb_dns_mode() ||
 	    rename(CONFIG ".new", CONFIG) ||
 	    f_write_string(BINDINGS, state, 0, 0600) < 0 ||

@@ -112,7 +112,11 @@ def running(cli, binary):
     config = cli.parent/'var/run/bt10-singbox/config.json'
     # On slower routers or under QEMU the mixed socket can be ready several
     # ticks before the last DoH tunnel. Wait for every TCP listener.
-    required = {item['listen_port'] for item in json.loads(config.read_bytes())['inbounds']}
+    profile = json.loads(config.read_bytes())
+    required = {item['listen_port'] for item in profile['inbounds'] if item.get('network') != 'udp'}
+    controller = profile.get('experimental', {}).get('clash_api', {}).get('external_controller')
+    if controller:
+        required.add(int(controller.rsplit(':', 1)[1]))
     with tempfile.TemporaryFile(mode='w+') as log:
         proc = sp.Popen([binary, 'run', '-c', config], cwd=cli.parent, stdout=log, stderr=sp.STDOUT)
         try:
@@ -291,9 +295,11 @@ def run(binary, original, geo, feeds):
         print('PASS default global proxy, IPv4/IPv6 literals and domains across three saved profiles')
 
         policy(True, -1, 0, b)
+        # Fixed exits and relays are bootstrapped on save, before data traffic.
+        assert {('exit.test', 1), ('relay.test', 1)} <= set(dns.seen), dns.seen
         with running(cli, binary):
             check('jp4.test', 'second')
-            assert {('exit.test', 1), ('relay.test', 1)} <= set(dns.seen), dns.seen
+            assert not {'exit.test','relay.test'}.intersection(q[0] for q in dns.seen), dns.seen
             verify('direct', 'second', 'first')
             # The earlier CN direct rule matches AAAA. An explicit proxy
             # matching A must take precedence regardless of family or order.
@@ -308,7 +314,7 @@ def run(binary, original, geo, feeds):
 
         dns.seen.clear()
         request(cli, 'select', id=b)
-        assert {('exit.test', 1), ('relay.test', 1)} <= set(dns.seen), dns.seen
+        assert not {'exit.test','relay.test'}.intersection(q[0] for q in dns.seen), dns.seen
         active_hosts = {'exit.test', 'relay.test'}
         with running(cli, binary):
             verify('direct', 'second', 'second')
@@ -316,7 +322,7 @@ def run(binary, original, geo, feeds):
         with running(cli, binary):
             check_tunnel('second')
             check('jp4.test', 'first')
-            assert ('first.test', 1) in dns.seen, dns.seen
+            assert ('first.test', 1) not in dns.seen, dns.seen
             verify('second', 'first', 'direct')
             check('dual.test', 'second')  # two proxy matches, first configured rule wins
             check('filtered.test', None)

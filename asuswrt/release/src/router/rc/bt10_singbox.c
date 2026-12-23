@@ -2,6 +2,7 @@
  * No proxy credentials or user-controlled strings go into iptables or argv. */
 #include "rc.h"
 #include "../singbox/config.h"
+#include "bt10_fast.h"
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <ifaddrs.h>
@@ -15,6 +16,8 @@
 #define SB_IN "BT10_SB_IN"
 #define SB_ACL "BT10_SB_ACL"
 #define SB_TP "BT10_SB_TP"
+#define SB_FW "BT10_SB_FW"
+#define SB_PROTECTED SB_RUNTIME "/protected"
 #define SB_MARK "0x08000000/0x08000000"
 #define SB_TABLE "17890"
 #define SB_MAX_PREFIX 32
@@ -24,7 +27,7 @@
 struct sb_instance {
 	pid_t pid; /* First field is also read by httpd. */
 	ino_t revision;
-	int mode, port, v6, routes, count, geo_version;
+	int mode, port, v6, routes, count, geo_version, cn;
 	char feeds[13];
 	char prefix[SB_MAX_PREFIX][INET6_ADDRSTRLEN + 8];
 	struct in_addr ip, mask;
@@ -129,7 +132,7 @@ static void sb_devices(FILE *fp, const struct sb_instance *s, const char *chain,
 
 /* Source must arrive on the primary bridge. Skip local addresses (including
  * global IPv6 prefixes), specials, DNS/DoT/DoQ, DHCP(v6) and IPsec control. */
-static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const char *ip, const char *mask)
+static void sb_exempt(FILE *fp, const struct sb_instance *s, int v6, const char *ip, const char *mask, const char *chain)
 {
 	static const char *const bypass[] = {
 		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
@@ -140,25 +143,163 @@ static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const ch
 	int i;
 
 	if (v6) {
-		fprintf(fp, "-A " SB_TP " ! -d 2000::/3 -j RETURN\n");
-		fprintf(fp, "-A " SB_TP " -d 2001:db8::/32 -j RETURN\n");
-		fprintf(fp, "-A " SB_TP " -d 2001::/23 -j RETURN\n");
-		fprintf(fp, "-A " SB_TP " -d 2002::/16 -j RETURN\n");
-		fprintf(fp, "-A " SB_TP " -s fe80::/10 -j RETURN\n");
+		fprintf(fp, "-A %s ! -d 2000::/3 -j RETURN\n", chain);
+		fprintf(fp, "-A %s -d 2001:db8::/32 -j RETURN\n", chain);
+		fprintf(fp, "-A %s -d 2001::/23 -j RETURN\n", chain);
+		fprintf(fp, "-A %s -d 2002::/16 -j RETURN\n", chain);
+		fprintf(fp, "-A %s -s fe80::/10 -j RETURN\n", chain);
 		for (i = 0; i < s->count; i++)
-			fprintf(fp, "-A " SB_TP " -d %s -j RETURN\n", s->prefix[i]);
+			fprintf(fp, "-A %s -d %s -j RETURN\n", chain, s->prefix[i]);
 	} else {
-		fprintf(fp, "-A " SB_TP " ! -s %s/%s -j RETURN\n", ip, mask);
-		fprintf(fp, "-A " SB_TP " -d %s/%s -j RETURN\n", ip, mask);
-		fprintf(fp, "-A " SB_TP " -m addrtype --dst-type LOCAL -j RETURN\n");
+		if (s->mask.s_addr) {
+			fprintf(fp, "-A %s ! -s %s/%s -j RETURN\n", chain, ip, mask);
+			fprintf(fp, "-A %s -d %s/%s -j RETURN\n", chain, ip, mask);
+		}
+		fprintf(fp, "-A %s -m addrtype --dst-type LOCAL -j RETURN\n", chain);
 		for (i = 0; bypass[i]; ++i)
-			fprintf(fp, "-A " SB_TP " -d %s -j RETURN\n", bypass[i]);
+			fprintf(fp, "-A %s -d %s -j RETURN\n", chain, bypass[i]);
 	}
-	fprintf(fp, "-A " SB_TP " -p tcp -m multiport --dports 53,853 -j RETURN\n");
-	fprintf(fp, "-A " SB_TP " -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\n");
-	sb_devices(fp, s, SB_TP, "RETURN");
-	fprintf(fp, "-A " SB_TP " -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
-	fprintf(fp, "-A " SB_TP " -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
+	fprintf(fp, "-A %s -p tcp -m multiport --dports 53,853 -j RETURN\n", chain);
+	fprintf(fp, "-A %s -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\n", chain);
+	sb_devices(fp, s, chain, "RETURN");
+}
+
+/* Both hooks must agree on every exception. A RETURN continues normal ASUS
+ * filtering; never ACCEPT a packet around the OEM firewall. A proxy CIDR
+ * before a broader direct CIDR must win in both tables. */
+static void sb_verdict(FILE *fp, const char *chain, int protect, const char *dst)
+{
+	for (int udp=0; udp<=1; ++udp) {
+		fprintf(fp, "-A %s ", chain);
+		if (dst) fprintf(fp, "-d %s ", dst);
+		fprintf(fp, "-p %s ", udp ? "udp" : "tcp");
+		if (protect) fprintf(fp, "-j DROP\n");
+		else fprintf(fp, "-j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
+		             SB_TRANSPARENT_PORT);
+	}
+}
+
+static void sb_path(FILE *fp, const struct sb_instance *s, int v6, int protect)
+{
+	char ip[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN];
+	const char *chain = protect ? SB_FW : SB_TP;
+	inet_ntop(AF_INET,&s->ip,ip,sizeof(ip));
+	inet_ntop(AF_INET,&s->mask,mask,sizeof(mask));
+	sb_exempt(fp,s,v6,ip,mask,chain);
+	/* Strict mode keeps even policy-direct flows in userspace so service
+	 * loss cannot create a direct path. The API exports only numeric rules
+	 * before the first unresolved domain exception. */
+	if (s->bypass.guard != 2) {
+		for (int i=0; i<s->bypass.fast_count; ++i) {
+			const char *dst=s->bypass.fast[i].cidr;
+			if (!!strchr(dst,':') != v6) continue;
+			if (s->bypass.fast[i].proxy) sb_verdict(fp,chain,protect,dst);
+			else fprintf(fp, "-A %s -d %s -j RETURN\n",chain,dst);
+		}
+		if (s->cn & (1 << v6))
+			fprintf(fp, "-A %s -m set --match-set BT10_CN%d dst -j RETURN\n",chain,v6 ? 6 : 4);
+	}
+	sb_verdict(fp,chain,protect,NULL);
+}
+
+/* Protection is derived from saved intent, never from process liveness.
+ * Preserve it if a previously active profile becomes unreadable. */
+static int sb_guard_plan(struct sb_instance *s)
+{
+	int enabled;
+	if (!bt10_adguard_enabled() || !nvram_match("lan_ifname","br0")) return 0;
+	if (sb_settings(&enabled,&s->mode,&s->port,&s->revision,&s->geo_version,s->feeds,&s->bypass)) {
+		if (!f_exists(SB_PROTECTED) || sb_dns_mode()==0) return 0;
+		memset(s,0,sizeof(*s));
+		s->mode=SB_TRANSPARENT;
+		s->bypass.guard=2;
+	} else if (!enabled || !(s->mode & SB_TRANSPARENT) || !s->bypass.guard) return 0;
+	if (sb_lan(&s->ip,&s->mask)) sb_addresses(s);
+	else s->mask.s_addr=0;
+	return 1;
+}
+
+static void sb_guard_rules(FILE *fp, const struct sb_instance *s, int v6, int present)
+{
+	fprintf(fp, ":" SB_FW " - [0:0]\n");
+	sb_path(fp,s,v6,1);
+	if (present) fprintf(fp, "-D FORWARD -i br0 -j " SB_FW "\n");
+	fprintf(fp, "-I FORWARD -i br0 -j " SB_FW "\n");
+}
+
+/* Full table replacements must commit the guard alongside the new rules,
+ * before an established-connection ACCEPT can be reached. The live CN
+ * optimization is restored only by the post-commit, generation-checked hook. */
+void bt10_singbox_filter(FILE *fp, int v6)
+{
+	struct sb_instance s={0};
+	if (sb_guard_plan(&s)) sb_guard_rules(fp,&s,v6,0);
+}
+
+/* Called under SB_LOCK. In a restore failure leave a conservative block
+ * on the forwarding path. A successful --noflush replaces the chain atomically. */
+static int sb_guard_apply(const struct sb_instance *s, int v6)
+{
+	char *cmd=v6 ? "ip6tables" : "iptables";
+	int present=!eval(cmd,"-C","FORWARD","-i","br0","-j",SB_FW);
+	if (!s) {
+		if (!present) return 0;
+		if (eval(cmd,"-D","FORWARD","-i","br0","-j",SB_FW)) return -1;
+		eval(cmd,"-F",SB_FW);
+		eval(cmd,"-X",SB_FW);
+		return 0;
+	}
+	FILE *fp=fopen(SB_RULES,"w");
+	if (fp) {
+		fprintf(fp,"*filter\n");
+		sb_guard_rules(fp,s,v6,present);
+		fprintf(fp,"COMMIT\n");
+		int error=ferror(fp);
+		if (!fclose(fp) && !error &&
+		    !eval(v6 ? "ip6tables-restore" : "iptables-restore","--noflush",SB_RULES)) {
+			unlink(SB_RULES);
+			return 0;
+		}
+		unlink(SB_RULES);
+	}
+	/* Reuse this chain so retries and deliberate stops clean it up. */
+	if (!present) eval(cmd,"-N",SB_FW);
+	for (int udp=0; udp<2; ++udp) {
+		char *proto=udp ? "udp" : "tcp";
+		/* Distinguish emergency drops from terminal policy drops, so an
+		 * obsolete direct exception cannot survive a failed replacement. */
+		if (eval(cmd,"-C",SB_FW,"-i","br0","-p",proto,"-j","DROP"))
+			eval(cmd,"-I",SB_FW,"-i","br0","-p",proto,"-j","DROP");
+	}
+	if (!present) eval(cmd,"-I","FORWARD","-i","br0","-j",SB_FW);
+	syslog(LOG_ERR,"BT10: IPv%d forwarding protection needs repair",v6 ? 6 : 4);
+	return -1;
+}
+
+static int sb_guard_sync(const struct sb_instance *live, int family)
+{
+	struct sb_instance plan={0};
+	int protect=sb_guard_plan(&plan), error=0;
+	if (protect) {
+		if (live && sb_same(&plan,live)) plan.cn=live->cn;
+		/* Also initializes the private runtime directory on a cold boot. */
+		if (sb_dns_mode()>0) f_write_string(SB_PROTECTED,"1",0,0600);
+	}
+	for (int v6=0; v6<=1; ++v6)
+		if ((family<0 || v6==family) && sb_guard_apply(protect ? &plan : NULL,v6))
+			error=-1;
+	if (!protect && family<0 && !error) unlink(SB_PROTECTED);
+	return error;
+}
+
+int bt10_singbox_guard(void)
+{
+	int lock=file_lock(SB_LOCK);
+	if (lock<0) return -1;
+	struct sb_instance s;
+	int result=sb_guard_sync(sb_read(&s) ? &s : NULL,-1);
+	file_unlock(lock);
+	return result;
 }
 
 /* TPROXY retains the original destination. Never accept direct connections
@@ -204,13 +345,14 @@ static int sb_apply(const struct sb_instance *s, int v6, int mangle)
 		return 0;
 	if (s->bypass.count < 0 || s->bypass.count > SB_BYPASS_MAX ||
 	    s->count < 0 || s->count > SB_MAX_PREFIX ||
+	    s->bypass.fast_count < 0 || s->bypass.fast_count > 64 ||
 	    !inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)) ||
 	    !inet_ntop(AF_INET, &s->mask, mask, sizeof(mask)) ||
 	    !(fp = fopen(SB_RULES, "w")))
 		return -1;
 	if (mangle) {
 		fprintf(fp, "*mangle\n:" SB_TP " - [0:0]\n");
-		sb_intercept(fp, s, v6, ip, mask);
+		sb_path(fp,s,v6,0);
 		if (eval(cmd, "-t", "mangle", "-C", "PREROUTING", "-i", "br0", "-j", SB_TP))
 			fprintf(fp, "-A PREROUTING -i br0 -j " SB_TP "\n");
 	} else {
@@ -253,6 +395,8 @@ static int sb_enable(struct sb_instance *s)
 		return 0;
 	modprobe("xt_TPROXY");
 	for (v6 = 0; v6 <= s->v6; v6++) {
+		if (s->bypass.guard!=2 && s->bypass.fast_cn && sb_fast_cn(v6,s->geo_version))
+			s->cn |= 1 << v6;
 		if (sb_route(v6, "add"))
 			return -1;
 		if (sb_rule(v6, "add")) {
@@ -260,7 +404,12 @@ static int sb_enable(struct sb_instance *s)
 			return -1;
 		}
 		s->routes |= 1 << v6;
-		if (sb_apply(s, v6, 1))
+		if (sb_apply(s,v6,1)) {
+			if (!(s->cn & (1 << v6))) return -1;
+			s->cn &= ~(1 << v6);
+			if (sb_apply(s,v6,1)) return -1;
+		}
+		if (s->bypass.guard && (s->cn & (1 << v6)) && sb_guard_apply(s,v6))
 			return -1;
 	}
 	return 0;
@@ -335,6 +484,10 @@ static int sb_healthy(const struct sb_instance *s)
 	if (!(s->mode & SB_TRANSPARENT))
 		return 1;
 	for (v6 = 0; v6 <= s->v6; v6++) {
+		char *cmd = v6 ? "ip6tables" : "iptables";
+		if (s->bypass.guard && (eval(cmd,"-C","FORWARD","-i","br0","-j",SB_FW) ||
+		    eval(cmd,"-C",SB_FW,"-p","tcp","-j","DROP") || eval(cmd,"-C",SB_FW,"-p","udp","-j","DROP")))
+			return 0;
 		if (!sb_policy(v6) ||
 		    eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", SB_TP,
 		         "-p", "tcp", "-m", "multiport", "--dports", "53,853", "-j", "RETURN") ||
@@ -372,8 +525,10 @@ void bt10_singbox_reapply(const char *path)
 		srv_reapply();
 	if ((!all && !v4 && !v6 && !routes) || (lock = file_lock(SB_LOCK)) < 0)
 		return;
-	if (!sb_read(&s) || !sb_process(s.pid, SB_CONFIG))
-		goto done;
+	int running=sb_read(&s) && sb_process(s.pid,SB_CONFIG);
+	if (!routes && sb_guard_sync(running ? &s : NULL,all ? -1 : v6))
+		f_write_string(SB_RETRY,"1",0,0600);
+	if (!running) goto done;
 	if (routes) {
 		if ((s.routes & 1) && !sb_policy(0) && sb_rule(0, "add"))
 			f_write_string(SB_RETRY, "1", 0, 0600);
@@ -450,6 +605,8 @@ static int sb_ready(const struct sb_instance *s)
 	for (int i=0; i<SB_DOH_COUNT; ++i)
 		if (!sb_socket(s->pid,"/proc/net/tcp","0100007F",SB_DOH_PORT+i,10))
 			return 0;
+	if (sb_smart_dns() && !sb_socket(s->pid,"/proc/net/tcp","0100007F",SB_SMART_DNS_PORT,10))
+		return 0;
 	if (!(s->mode & SB_TRANSPARENT))
 		return 1;
 	return sb_socket(s->pid, "/proc/net/tcp6", any6, SB_TRANSPARENT_PORT, 10) &&
@@ -493,6 +650,7 @@ void stop_bt10_singbox(void)
 {
 	int lock = file_lock(SB_LOCK);
 	if (lock >= 0) {
+		sb_guard_sync(NULL,-1);
 		sb_stop();
 		file_unlock(lock);
 	}
@@ -502,6 +660,7 @@ void start_bt10_singbox(void)
 {
 #ifdef SB_MANAGED_CORE
 	if (bt10_adguard_enabled() && access(SB_BINARY,X_OK)) {
+		bt10_singbox_guard();
 		sb_core_schedule(nvram_match("ntp_ready","1"));
 		start_bt10_adguard();
 		return;
@@ -515,13 +674,20 @@ void start_bt10_singbox(void)
 	if (lock < 0)
 		return;
 	if (!sb_wanted(&s)) {
+		sb_guard_sync(NULL,-1);
 		sb_stop();
 		goto done;
 	}
 	if (sb_read(&old) && sb_same(&old, &s) && sb_ready(&old) && !f_exists(SB_RETRY))
 		goto done;
+	/* Protect before the old core is stopped, not just after startup. */
+	int guard_error=sb_guard_sync(NULL,-1);
+#ifdef HND_ROUTER
+	if (s.mode & SB_TRANSPARENT) eval("fc","flush");
+#endif
 	stop_bt10_adguard();
 	sb_stop();
+	if (guard_error) goto error;
 	if (!inet_ntop(AF_INET, &s.ip, ip, sizeof(ip)) || sb_render(ip) ||
 	    sb_apply(&s, 0, 0) || sb_apply(&s, 1, 0) || _eval(argv, NULL, 0, &s.pid))
 		goto error;
@@ -538,6 +704,7 @@ void start_bt10_singbox(void)
 	goto done;
 
 error:
+	if (s.cn) sb_guard_sync(NULL,-1);
 	sb_terminate(s.pid, SB_CONFIG);
 	sb_clear(&s);
 	unlink(SB_STATE ".next");
@@ -576,11 +743,15 @@ void check_bt10_singbox(void)
 	srv_check();
 	running = sb_read(&live);
 	if (!sb_wanted(&want)) {
-		if (running || f_exists(SB_FAILED))
+		if (running || f_exists(SB_FAILED) ||
+		    (f_exists(SB_PROTECTED) && (!bt10_adguard_enabled() || !sb_dns_mode())))
 			notify_rc("stop_singbox");
 		retry_after = 0;
 	} else if (running && sb_same(&want, &live) && sb_ready(&live) && !f_exists(SB_RETRY)) {
 		retry_after = 0;
+#ifdef SB_MANAGED_CORE
+		if (nvram_match("ntp_ready","1")) sb_health_schedule();
+#endif
 		if (want.geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want.feeds[0]!=0);
 		if (((live.mode & SB_TRANSPARENT) || live.bypass.count) && now >= next_probe) {
 			next_probe = now + 30;

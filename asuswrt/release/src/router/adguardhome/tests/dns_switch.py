@@ -32,7 +32,9 @@ def fixture():
 #define killall_tk(name) (agh_running = 0)
 #define f_exists(path) rebooting
 #define syslog(...) ((void)0)
-static int mode, ready, agh_running, pending, starts, rebooting, flip, bad_template, launch_error;
+#define SB_RUNTIME WORK
+#define sb_smart_dns() smart
+static int smart, mode, ready, agh_running, pending, starts, rebooting, flip, bad_template, launch_error;
 static int ntp_ready, sync_writes;
 static int nvram_match(const char *key, const char *value) {
     assert(!strcmp(key, "ntp_ready") && !strcmp(value, "1"));
@@ -83,12 +85,12 @@ static int _eval(char **argv, char *path, int timeout, pid_t *pid) {
     if (ntp_ready) assert(!access(SYNC_FILE, F_OK));
     assert(!strcmp(argv[0], "/sbin/rc") && !strcmp(argv[1], "--bt10-adguard"));
     assert(f_read_string(BINDINGS, state, sizeof(state)) > 1);
-    assert(state[0] == (mode ? 'P' : 'D') && !strcmp(state + 1, addresses));
+    assert(state[0] == (mode ? (smart ? 'S' : 'P') : 'D') && !strcmp(state + 1, addresses));
     assert(f_read_string(CONFIG, yaml, sizeof(yaml)) > 0);
     assert(strstr(yaml, addresses) && strstr(yaml, "fallback_dns: []"));
     assert(strstr(yaml, "enable_dnssec: true") && strstr(yaml, "dhcp:\n  enabled: false"));
     if (mode) {
-        assert(strstr(yaml, "upstream_dns: [\"sdns://"));
+        assert(strstr(yaml, smart ? "upstream_dns: [\"tcp://127.0.0.1:17895\"]" : "upstream_dns: [\"sdns://"));
         assert(strstr(yaml, "bootstrap_dns: [\"127.0.0.1:17900\"]"));
         assert(!strstr(yaml, "/dns-query") && !strstr(yaml, "1.1.1.1"));
     } else {
@@ -101,7 +103,7 @@ static int _eval(char **argv, char *path, int timeout, pid_t *pid) {
     return 0;
 }
 """
-    code += source[source.index("static int current_listeners("):source.index("int bt10_adguard_exec(")]
+    code += source[source.index("#define DNS_REFRESH"):source.index("int bt10_adguard_exec(")]
     code += source[source.index("void start_bt10_adguard("):]
     return code + r"""
 static void watchdog(int expected) {
@@ -214,6 +216,18 @@ int main(void) {
     start_bt10_adguard();
     assert(agh_running && starts == 11 && sync_writes == 2);
     puts("PASS already synchronized clock signaled before launch");
+    mode = ready = smart = 1;
+    watchdog(1);
+    watchdog(0);
+    assert(agh_running && starts == 12);
+    f_write_string(DNS_REFRESH, "1", 0, 0600);
+    watchdog(1);
+    watchdog(0);
+    assert(agh_running && starts == 13 && access(DNS_REFRESH, F_OK));
+    smart = 0;
+    watchdog(1);
+    assert(agh_running && starts == 14);
+    puts("PASS smart upstream and selector cache invalidation, stamped mode restored");
     rebooting = 1;
     agh_running = 0;
     watchdog(0);

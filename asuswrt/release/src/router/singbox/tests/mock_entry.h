@@ -6,6 +6,7 @@
 #define BT10_TEST_ENTRY_H
 
 #include <netdb.h>
+#include <unistd.h>
 #include <string.h>
 #ifdef SB_TEST_LOOPBACK_DNS
 #include <arpa/inet.h>
@@ -25,6 +26,10 @@ static inline int sb_test_getaddrinfo(const char *host, const char *service,
 	return getaddrinfo(host, service, hints, result);
 #else
 	if (!host || !strcmp(host, "unresolvable.test")) return EAI_NONAME;
+	if (!strcmp(host, "slow-standby.test")) {
+		sleep(4);
+		return EAI_AGAIN;
+	}
 	struct addrinfo numeric = hints ? *hints : (struct addrinfo){0};
 	numeric.ai_flags |= AI_NUMERICHOST;
 	return getaddrinfo(!strcmp(host, "relay.example.org") ? "192.0.2.2" : "192.0.2.1",

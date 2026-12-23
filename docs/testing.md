@@ -103,12 +103,16 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 ```bash
 # ADGUARD_HOME 指向上面编译的主机版 AdGuard Home，联动测试需要 iptables-legacy-restore
 python3 adguardhome/tests/dns_proxy.py "$SING_BOX" "$ADGUARD_HOME"
+python3 adguardhome/tests/smart_dns.py "$SING_BOX" "$ADGUARD_HOME"
 # 主程序下载测试需要 libcurl、json-c、OpenSSL 和 zlib 开发包
 python3 singbox/tests/core_fetch.py
 python3 singbox/tests/core_unpack.py
 python3 singbox/tests/core_lifecycle.py
 python3 singbox/tests/core_activation.py
 python3 singbox/tests/config.py "$SING_BOX"
+python3 singbox/tests/health.py "$SING_BOX"
+python3 singbox/tests/health_udp.py "$SING_BOX"
+python3 singbox/tests/fast.py
 python3 singbox/tests/outbound.py "$SING_BOX"
 node singbox/tests/links.js
 python3 singbox/tests/outbound_ui.py "$SING_BOX"

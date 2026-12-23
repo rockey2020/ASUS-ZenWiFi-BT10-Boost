@@ -297,7 +297,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     "8.0.0.0/-1", "8.0.0.0/33", "2001:db8::/129", "::/0", "2001::1/64",
                     "::ffff:10.0.0.1", "fe80::1%br0", "a::/64/128", "1.1.1.1/", None):
         assert request(routes(2,custom=[custom(invalid)]),False)["error"]=="Invalid custom rule"
-    for invalid in ({}, [False], [custom("a.org",True)], [custom("a.org",2)],
+    for invalid in ({}, [False], [custom("a.org",True)], [custom("a.org",2000)],
                     [custom("x.org", -2)], [dict(custom("a.org"),action="route")],
                     [custom("x.org"),custom("X.ORG.",-1)], [custom("8.8.8.8"),custom("8.8.8.8/32")],
                     [custom("2001::1/128"),custom("2001:0::1")],
@@ -316,6 +316,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "rule_set" not in rendered["route"] and rendered["route"]["final"]=="proxy"
     assert [x["tag"] for x in rendered["outbounds"]].count("direct")==1
     matching=rendered["route"]["rules"]
+    assert matching[0]=={"inbound":"smart-dns","action":"hijack-dns"}
+    matching=matching[1:]
     assert matching[0]["inbound"]==["doh-0","doh-1","doh-2","doh-3"]
     assert [r["action"] for r in matching[1:5]]==["reject","resolve","reject","reject"]
     if any(x["type"]=="tproxy" for x in rendered["inbounds"]):

@@ -121,7 +121,8 @@ static int retire_boost(Json *catalog)
 static int valid_regions(Json *catalog, Json *routing)
 {
 	Json *rules = get(routing,"rules");
-	if (!fields(routing,"enabled rules fallback custom bypass") || count(rules)<0 ||
+	if (!fields(routing,"enabled rules fallback custom bypass guard fast dns backups") ||
+	    !smart_settings_valid(catalog,routing) || count(rules)<0 ||
 	    count(rules)>SB_RULE_LIMIT || !valid_target(catalog,get(routing,"fallback")) ||
 	    !json_object_is_type(get(routing,"enabled"),json_type_boolean)) return 0;
 	for (int i=0; i<count(rules); ++i) {
@@ -138,6 +139,7 @@ static int valid_regions(Json *catalog, Json *routing)
 
 static int referenced(Json *routing, int id)
 {
+	if (uses_custom(routing,id)) return 1;
 	Json *rules = get(routing,"rules");
 	if (number(routing,"fallback")==id) return 1;
 	for (int i=0; i<count(rules); ++i)
@@ -164,7 +166,7 @@ static int valid_catalog(Json *p)
 	}
 	Json *policy=get(p,"routing");
 	return valid_regions(p,policy) && valid_bypass(get(policy,"bypass")) &&
-	       valid_custom(get(policy,"custom"));
+	       valid_custom(p,get(policy,"custom"));
 }
 
 static Json *region_list(void)

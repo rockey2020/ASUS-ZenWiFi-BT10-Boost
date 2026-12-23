@@ -358,6 +358,19 @@
         }
     }
 
+    let livePaths = [];
+    function showPathHints() {
+        for (const select of el("backups").querySelectorAll("select")) {
+            const path = livePaths.find(p => p.id === Number(select.dataset.id));
+            const hint = select.parentNode.querySelector("span");
+            if (!hint) continue;
+            hint.textContent = path && path.failures >= 3 && path.spare_available !== 1 ? "线路不可用" :
+                path && path.using ? "已切换至 #" + path.backup + (path.spare_udp === 0 ? " · UDP 暂无响应" : "") :
+                path && path.udp === 0 ? "UDP 暂无响应" : path ? "备用 #" + path.backup : "";
+            hint.hidden = !hint.textContent;
+        }
+    }
+
     function showStatus(data) {
         el("geo").hidden = !data.geo;
         el("update-all").hidden = !data.geo && !data.feeds;
@@ -375,12 +388,27 @@
         const strategy = data.routing && data.routing.enabled ? "地区分流" : "全局代理";
         el("active").textContent = node ?
             strategy + " · 主节点 " + label(node) : active ? "没有可读取的节点配置" : "请先配置节点";
+        const paths = active ? data.paths || [] : [];
+        const switched = paths.filter(p => p.using);
+        const unavailable = paths.filter(p => p.failures >= 3 && p.spare_available !== 1);
+        if (unavailable.length) {
+            el("active").textContent = strategy + " · " + unavailable.length + " 条线路暂不可用";
+        } else if (switched.length) {
+            const primary = switched.find(p => p.id === data.active);
+            const spare = primary && data.nodes.find(n => n.id === primary.backup);
+            el("active").textContent = strategy + " · " + (spare ? "备用 " + label(spare.outbound) :
+                switched.length + " 条线路已切换备用");
+        }
+        livePaths = paths;
+        showPathHints();
         el("active").title = el("active").textContent;
         syncLan(data.lan_ip);
         el("mode-value").textContent = modes[data.mode] || modes.both;
         el("route-value").textContent = strategy;
         el("dns-value").textContent = data.unreadable && data.enabled ? "暂停解析" :
-            data.enabled ? (active ? "经主节点" : "等待代理") : active ? "切换中" : "直连 DoH";
+            data.enabled ? (active ? ({proxy:"经主节点", direct:"直连 DoH"}[(data.routing || {}).dns] ||
+                ((data.routing && (data.routing.enabled || (data.routing.custom || []).some(r => /[a-z]/i.test(r.value) && !r.value.includes(":")))) ?
+                    "智能分流" : "经主节点")) : "等待代理") : active ? "切换中" : "直连 DoH";
         el("access-empty").hidden = !!node;
     }
 
@@ -782,6 +810,7 @@
             "Invalid public certificate":"无法解析公开证书，请选择单个 PEM 证书。",
             "Cannot bootstrap proxy endpoint":"无法通过本机 AdGuard 解析节点或中转地址，未更改原设置。请检查域名或填写可用的 IP。",
             "First hop uses a reserved DNS port":"首跳不能使用路由器保留的 DNS 端口 53 或 853，请更换节点或中转端口。",
+            "Incompatible backup":"备用节点不能与原节点使用同一服务器和端口，也要支持原节点的网络类型。",
             "Active outbound must support TCP for AdGuard Home":"主节点必须支持 TCP，才能连接 AdGuard Home 上游 DoH。",
             "Only VLESS and Hysteria 2 are supported for new or edited nodes":"请检查 VLESS 或 Hysteria 2 的协议参数。",
             "Only SOCKS5 is supported":"SOCKS 节点和中转仅支持 SOCKS5，以免上游域名解析循环。",
@@ -1027,8 +1056,10 @@
     // Only show saved regional assignments, never drafts or live connection claims.
     function fixedDestinations(id) {
         const {enabled, rules, fallback} = saved.routing;
-        if (!enabled) return [];
+        const custom = (saved.routing.custom || []).some(rule => rule.target === id);
+        if (!enabled) return custom ? ["自定义规则"] : [];
         const places = rules.filter(rule => rule.target === id).map(rule => regionName(rule.country));
+        if (custom) places.push("自定义规则");
         if (fallback === id) places.push("其他地区及未知地址");
         return places;
     }
@@ -1101,7 +1132,9 @@
     // A rejected deletion is a local hint, not a service failure requiring a retry.
     function canDeleteNodes(ids) {
         const {rules, fallback} = saved.routing;
-        if (rules.some(rule => ids.includes(rule.target)) || ids.includes(fallback)) {
+        if ([...(saved.routing.custom || []), ...(saved.routing.backups || [])].some(rule => ids.includes(rule.target))) {
+            showNotice("自定义规则或备用节点仍在使用该节点，请先修改流量策略。", "warning");
+        } else if (rules.some(rule => ids.includes(rule.target)) || ids.includes(fallback)) {
             showNotice("流量策略已指定该节点为固定出口。请先修改对应的地区规则或默认出口并保存。", "warning");
         } else if (ids.includes(saved.active) && ids.length !== saved.nodes.length) {
             showNotice("请先切换主节点，再删除原主节点。", "warning");
@@ -1481,9 +1514,7 @@
         field.placeholder = "example.com 或 192.0.2.0/24";
         field.setAttribute("aria-label","域名、IP 或 CIDR 网段");
         select.setAttribute("aria-label","自定义出口");
-        select.add(new Option("直连","0"));
-        select.add(new Option("跟随主节点","-1"));
-        select.value = String(target);
+        targets(select, target);
         const actions = element("div","sb-order"), error = element("p");
         error.setAttribute("role","alert");
         error.hidden = true;
@@ -1535,6 +1566,50 @@
         input.focus();
     };
 
+    function showSmart(policy) {
+        el("smart-dns").value = policy.dns || "auto";
+        el("smart-guard").value = String(policy.guard === undefined ? 1 : policy.guard);
+        el("smart-fast").value = policy.fast === false ? "0" : "1";
+        const slots = el("backups");
+        slots.textContent = "";
+        el("backup-panel").hidden = saved.nodes.length < 2;
+        for (const node of saved.nodes) {
+            const field = element("label", "", "#" + node.id + " " + label(node.outbound));
+            const select = element("select");
+            select.dataset.id = node.id;
+            select.add(new Option("自动选择", "-1"));
+            select.add(new Option("不切换", "0"));
+            for (const item of saved.nodes) {
+                if (item.id !== node.id) select.add(new Option("#" + item.id + " " + label(item.outbound), item.id));
+            }
+            const choice = (policy.backups || []).find(b => b.id === node.id);
+            select.value = String(choice ? choice.target : -1);
+            const hint = element("span");
+            hint.hidden = true;
+            field.append(hint,select);
+            slots.append(field);
+        }
+        showPathHints();
+    }
+
+    function smartDraft(draft) {
+        const guard = Number(el("smart-guard").value), fast = el("smart-fast").value === "1";
+        const dns = el("smart-dns").value;
+        const backups = Array.from(el("backups").querySelectorAll("select"), s =>
+            ({id:Number(s.dataset.id), target:Number(s.value)})).filter(b => b.target >= 0);
+        const prior = saved.routing;
+        if (dns !== "auto" || prior.dns !== undefined) draft.dns = dns;
+        if (guard !== 1 || prior.guard !== undefined) draft.guard = guard;
+        if (!fast || prior.fast !== undefined) draft.fast = fast;
+        if (backups.length || prior.backups) draft.backups = backups;
+        el("smart-state").textContent = ["优先联网", "智能保护", "严格保护"][guard];
+        el("backup-count").textContent = backups.length ? "已指定 " + backups.length + " 项" : "自动选择";
+        el("smart-note").textContent = (dns === "direct" ? "普通 DNS 查询直连，安全浏览和家长控制仍经主节点。" :
+            dns === "proxy" ? "所有上游查询都依赖主节点。" : "无法判断地区的域名使用默认代理。") +
+            (guard === 2 ? "严格保护时不启用直连加速。" : guard === 0 ?
+            "代理异常时可能通过本地宽带直接访问。" : "保护仅适用于透明代理覆盖的设备。");
+    }
+
     function routing() {
         const rules = Array.from(el("rules").children, row => ({
             country:row.querySelector(".sb-country").value, target:Number(row.querySelector(".sb-target").value)
@@ -1545,6 +1620,7 @@
         const draft = {enabled:el("route-form").elements.strategy.value === "regional",
             fallback:Number(el("fallback").value), rules};
         // Omitted fields preserve old clients' settings. Explicit [] clears them.
+        smartDraft(draft);
         if (custom.length || saved.routing.custom) draft.custom = custom;
         if (bypass.size || saved.routing.bypass) draft.bypass = Array.from(bypass);
         return draft;
@@ -1573,6 +1649,8 @@
         const previous = saved.routing;
         const excluded = previous.bypass || [];
         routeEdits = draft.enabled !== previous.enabled || draft.fallback !== previous.fallback ||
+            ["guard","fast","dns"].some(k => draft[k] !== previous[k]) ||
+            !sameValue(draft.backups || [], previous.backups || []) ||
             !sameValue(draft.rules, previous.rules) || !sameValue(draft.custom || [], previous.custom || []) ||
             bypass.size !== excluded.length || excluded.some(mac => !bypass.has(mac));
         el("strategy-state").textContent = routeEdits ? "尚未保存" : "";
@@ -1607,6 +1685,7 @@
     }
 
     function showRouting({enabled, rules, fallback, custom = [], bypass:excluded = []}) {
+        showSmart(saved.routing);
         bypass = new Set(excluded);
         showDevices();
         customBatch.clear();

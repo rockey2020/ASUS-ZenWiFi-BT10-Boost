@@ -207,6 +207,32 @@
 <div id="sb-custom"></div>
 <p class="sb-note">域名自动覆盖子域名，无需通配符。可匹配手动代理传入的域名和透明代理能识别的 HTTP、TLS、QUIC 域名。无法识别时按 IP 匹配。支持单个 IPv4、IPv6 地址及 CIDR 网段。</p>
 </details>
+<details class="sb-policy" id="sb-smart">
+<summary>自动调度<span id="sb-smart-state">智能保护</span></summary>
+<p>默认自动选用已有线路。固定出口只尝试同组备用节点，没有可用备用时暂停对应连接。</p>
+<div class="sb-grid sb-policy-title">
+<label>域名解析<select id="sb-smart-dns">
+<option value="auto">跟随域名规则</option>
+<option value="proxy">全部经主节点</option>
+<option value="direct">全部直连</option>
+</select></label>
+<label>透明代理中断时<select id="sb-smart-guard">
+<option value="1">保留已确认的直连</option>
+<option value="2">暂停受保护设备上网</option>
+<option value="0">不阻止直连</option>
+</select></label>
+<label>直连加速<select id="sb-smart-fast">
+<option value="1">自动</option>
+<option value="0">关闭</option>
+</select></label>
+</div>
+<p class="sb-note" id="sb-smart-note"></p>
+<details id="sb-backup-panel">
+<summary>备用节点<span id="sb-backup-count"></span></summary>
+<p>同组优先匹配名称相同、末尾编号不同的节点。主节点也可选用已在分流中使用的节点。可在这里指定备用或关闭切换。</p>
+<div id="sb-backups" class="sb-grid sb-policy-title"></div>
+</details>
+</details>
 <div class="sb-line sb-sticky" id="sb-route-actions" hidden>
 <button type="button" id="sb-route-reset">撤销修改</button>
 <button type="submit" class="sb-primary" id="sb-route-save">保存策略</button>
@@ -264,11 +290,11 @@
 <h2 class="sb-line"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 4 4 8 8 9 4-1 8-5 8-9V6Z"/><path d="m8.5 11.5 2.5 2.5 5-5"/></svg>DNS 与地址分配</h2>
 <dl class="sb-info">
 <div><dt>DNS 过滤</dt><dd>AdGuard Home</dd></div>
-<div><dt>上游 DoH</dt><dd>启用代理后经主节点查询，不受地区规则影响。停用后恢复直连。</dd></div>
-<div><dt>故障保护</dt><dd>代理故障时暂停上游查询，避免 DNS 泄漏。</dd></div>
+<div><dt>上游 DoH</dt><dd>默认跟随可识别的域名规则，其他查询使用默认代理。停用代理后恢复直连。</dd></div>
+<div><dt>故障保护</dt><dd>需代理的查询在无可用线路时暂停，不自动改为直连。</dd></div>
 <div><dt>IP 地址</dt><dd>华硕 DHCP</dd></div>
 </dl>
-<p>节点域名在启用代理前解析。重启代理可刷新节点地址。</p>
+<p>节点域名在启用代理前解析。重启代理可刷新主节点地址。</p>
 </section>
 </form>
 <form id="sb-form" autocomplete="off" hidden>

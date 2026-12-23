@@ -194,7 +194,7 @@ static const char *chain_error(Json *profile, int draft)
 	if (!relay) return NULL;
 	if (overlapping_endpoints(relay,out,draft)) return "Relay and outbound must differ";
 	if (uses_quic(out)) {
-		if (!strcmp(str(relay,"type"),"http") || !supports_network(relay,"udp"))
+		if (!supports_network(relay,"udp"))
 			return "QUIC requires a UDP-capable relay";
 	} else if (!supports_network(relay,"tcp")) return "Relay must support TCP";
 	return NULL;
@@ -245,7 +245,7 @@ static Json *read_private_json(const char *path)
 	int fd = open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
 	if (fd < 0) return NULL;
 	if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-	    (st.st_mode & 077) || st.st_size <= 0 || st.st_size > PROFILE_MAX ||
+	    (st.st_mode & 077) || st.st_size <= 0 || st.st_size > (!strcmp(path,SB_CONFIG) ? 2*PROFILE_MAX : PROFILE_MAX) ||
 	    !(fp = fdopen(fd,"r"))) {
 		close(fd);
 		return NULL;
@@ -388,6 +388,7 @@ int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_
 	if (bypass) {
 		Json *list = get(routing,"bypass");
 		memset(bypass,0,sizeof(*bypass));
+		fast_policy(routing,bypass);
 		/* read_profile validated and bounded each MAC before this conversion. */
 		for (int i=0; i<count(list); ++i) {
 			if (!parse_mac(json_object_array_get_idx(list,i),bypass->mac[i])) {
@@ -409,9 +410,8 @@ int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_
 	return 0;
 }
 
-/* A running client's DoH tunnel cannot use AGH to find its own server.
- * Snapshot just the active pair via the router resolver (local AGH) before
- * changing profiles. Preserve host names for TLS, WS and share links. */
+/* Cache addresses separately from endpoint names so TLS, WebSocket
+ * headers and exported links continue to use their original values. */
 static int literal_ip(const char *address)
 {
 	struct in_addr v4;
@@ -467,42 +467,82 @@ static const char *entry_error(Json *pair)
 	return NULL;
 }
 
-/* resolve=0 on boot, restart by watchdog and runtime rendering. No resolver
- * call is permitted there, even with a missing or corrupt cache. */
-static int entry_addresses(Json *profile, int resolve, int refresh)
+#include "schedule.h"
+
+/* A boot or watchdog render must never issue a DNS request. Pre-resolve
+ * each used pair while the previous resolver is still available. */
+static int pin_pair(Json *profile, Json *pair, Json *entry, int resolve, int refresh)
 {
-	Json *pair = find_node(profile,number(profile,"active"));
-	if (!pair || entry_error(pair) || !supports_network(get(pair,"outbound"),"tcp")) return 0;
-	Json *nodes[] = {get(pair,"outbound"),get(pair,"relay")};
-	Json *entry = json_object_new_object();
-	for (int i=0; i<2 && nodes[i]; ++i) {
-		const char *host = str(nodes[i],"server");
-		int port = number(nodes[i],"server_port");
+	Json *nodes[]={get(pair,"outbound"),get(pair,"relay")};
+	for (int i=0;i<2 && nodes[i];++i) {
+		const char *host=str(nodes[i],"server");
+		int port=number(nodes[i],"server_port");
 		if (literal_ip(host)) {
-			if (!entry_usable(host,port)) goto bad;
+			if (!entry_usable(host,port)) return 0;
 			continue;
 		}
-		Json *list = get(entry,host);
+		Json *list=get(entry,host);
 		if (!list) {
-			Json *old = get(get(profile,"entry"),host);
+			Json *old=get(get(profile,"entry"),host);
 			if (resolve && (refresh || !old)) list=entry_lookup(host,port);
 			if (!list && old) list=json_object_get(old);
-			if (!list) goto bad;
+			if (!list) return 0;
 			json_object_object_add(entry,host,list);
 		}
-		if (count(list)<1 || count(list)>16) goto bad;
-		for (int j=0; j<count(list); ++j) {
+		if (count(list)<1 || count(list)>16) return 0;
+		for (int j=0;j<count(list);++j) {
 			Json *ip=json_object_array_get_idx(list,j);
-			if (!text_ok(ip,INET6_ADDRSTRLEN-1) || !entry_usable(json_object_get_string(ip),port)) goto bad;
+			if (!text_ok(ip,INET6_ADDRSTRLEN-1) || !entry_usable(json_object_get_string(ip),port)) return 0;
 		}
+	}
+	return 1;
+}
+
+/* R32 only pinned the primary pair. Learn missing standby addresses in
+ * the background once the existing filtered resolver is available. Never
+ * change the persistent catalog or bootstrap a missing primary this way. */
+#define SB_WARM SB_RUNTIME "/peers.json"
+#define SB_WARM_NEEDED SB_RUNTIME "/peers-needed"
+static void warm_entries(Json *profile)
+{
+	Json *warm=read_private_json(SB_WARM);
+	if (!warm) return;
+	if (number(warm,"generation")==number(profile,"generation") &&
+	    json_object_is_type(get(warm,"entry"),json_type_object)) {
+		Json *current=get(profile,"entry");
+		if (!current) copy_key(profile,warm,"entry");
+		else if (json_object_is_type(current,json_type_object)) {
+			json_object_object_foreach(get(warm,"entry"),host,value) {
+				if (!get(current,host)) json_object_object_add(current,host,json_object_get(value));
+			}
+		}
+	}
+	json_object_put(warm);
+}
+
+static int entry_addresses(Json *profile, int resolve, int refresh)
+{
+	int active=number(profile,"active");
+	Json *pair=find_node(profile,active), *nodes=get(profile,"nodes");
+	if (!pair || entry_error(pair) || !supports_network(get(pair,"outbound"),"tcp")) return 0;
+	Json *entry=json_object_new_object();
+	if (!pin_pair(profile,pair,entry,resolve,refresh)) { json_object_put(entry); return 0; }
+	warm_entries(profile);
+	struct timespec start={0}, now={0};
+	clock_gettime(CLOCK_MONOTONIC,&start);
+	for (int i=0;i<count(nodes);++i) {
+		Json *other=json_object_array_get_idx(nodes,i);
+		int id=number(other,"id");
+		if (id==active || (!scheduled(profile,id) && !is_spare(profile,id))) continue;
+		/* An offline spare must never take the primary down. Keep any
+		 * existing addresses, and isolate a missing bootstrap at runtime. */
+		clock_gettime(CLOCK_MONOTONIC,&now);
+		pin_pair(profile,other,entry,resolve && now.tv_sec-start.tv_sec<3,0);
 	}
 	json_object_object_del(profile,"entry");
 	if (json_object_object_length(entry)) json_object_object_add(profile,"entry",entry);
 	else json_object_put(entry);
 	return 1;
-bad:
-	json_object_put(entry);
-	return 0;
 }
 
 /* Only the local AGH resolver is reachable by the built-in DNS client.
@@ -585,7 +625,9 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 	node_tag(tag,sizeof(tag),id,active,0);
 	json_object_object_add(out,"tag",json_object_new_string(tag));
 	json_object_array_add(get(root,"outbounds"),out);
-	int pinned=id==-1 && count(get(get(root,"dns"),"servers"))>1;
+	Json *dns=get(get(root,"dns"),"servers");
+	Json *hosts=count(dns)>1 ? get(json_object_array_get_idx(dns,1),"predefined") : NULL;
+	int pinned=get(hosts,str(out,"server"))!=NULL;
 	if (pinned && !literal_ip(str(out,"server")))
 		json_object_object_add(out,"domain_resolver",json_object_new_string("entry"));
 	if (get(pair,"relay")) {
@@ -595,7 +637,7 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 		json_object_object_add(via,"tag",json_object_new_string(tag));
 		json_object_array_add(get(root,"outbounds"),via);
 		json_object_object_add(out,"detour",json_object_new_string(tag));
-		if (pinned && !literal_ip(str(via,"server")))
+		if (get(hosts,str(via,"server")) && !literal_ip(str(via,"server")))
 			json_object_object_add(via,"domain_resolver",json_object_new_string("entry"));
 		if (!pinned && !literal_ip(str(out,"server")))
 			json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
@@ -650,7 +692,9 @@ static int custom_routes(Json *root, Json *profile, Json *custom, int *direct)
 	for (int i=0; i<count(custom); ++i) {
 		Json *item=json_object_array_get_idx(custom,i);
 		const char *value=str(item,"value");
-		int proxy=number(item,"target")==-1;
+		int target=number(item,"target");
+		char tag[32];
+		node_tag(tag,sizeof(tag),target,number(profile,"active"),0);
 		Json *rule=json_object_new_object();
 		if (!rule) return 0;
 		if (is_network(value)) {
@@ -665,9 +709,9 @@ static int custom_routes(Json *root, Json *profile, Json *custom, int *direct)
 			json_object_object_add(rule,"domain_suffix",suffixes);
 		}
 		json_object_object_add(rule,"action",json_object_new_string("route"));
-		json_object_object_add(rule,"outbound",json_object_new_string(proxy ? "proxy" : "direct"));
+		json_object_object_add(rule,"outbound",json_object_new_string(tag));
 		json_object_array_add(rules,rule);
-		if (!proxy) *direct=1;
+		if (!target) *direct=1;
 	}
 	return 1;
 }
@@ -687,12 +731,13 @@ static int add_routes(Json *root, Json *profile)
 		if (!direct) return 0;
 		json_object_array_add(get(root,"outbounds"),direct);
 	}
-	if (!regional) return 1;
 	for (int i=0; i<count(nodes); ++i) {
 		Json *node = json_object_array_get_idx(nodes,i);
 		int id = number(node,"id");
-		if (id!=active && referenced(policy,id) && !add_pair(root,node,id,active)) return 0;
+		if (id!=active && (scheduled(profile,id) || is_spare(profile,id)) &&
+		    !add_pair(root,node,id,active)) return 0;
 	}
+	if (!regional) return 1;
 	int fallback=number(policy,"fallback"), cn=fallback;
 	node_tag(tag,sizeof(tag),fallback,active,0);
 	json_object_object_add(route,"final",json_object_new_string(tag));
@@ -723,6 +768,9 @@ static int add_routes(Json *root, Json *profile)
 	return 1;
 }
 
+#include "smart_dns.h"
+#include "health.h"
+
 /* A single draft is used for node checks and connection probes. Such probes
  * must never succeed via a direct fallback or another region's proxy. */
 static Json *runtime(Json *profile, const char *ip)
@@ -744,7 +792,8 @@ static Json *runtime(Json *profile, const char *ip)
 		}
 		doh_listeners(root,profile);
 	}
-	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile)) {
+	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile) ||
+	    !smart_dns(root,profile) || !health_config(root,profile)) {
 		json_object_put(root);
 		return NULL;
 	}
@@ -759,7 +808,8 @@ int sb_render(const char *lan_ip)
 	if (json_object_get_boolean(get(p,"enabled")) && private_dir(SB_RUNTIME)) {
 		root = runtime(p,lan_ip);
 		if (root) {
-			result = replace(SB_CONFIG,root);
+			if (smart_dns_commit(root)) result = replace(SB_CONFIG,root);
+			if (!result) health_arm(p,root);
 			json_object_put(root);
 		}
 	}
@@ -890,6 +940,7 @@ static int reuse_credentials(Json *out, Json *old, int *reused)
 static Json *status_response(Json *profile, const char *ip, int running)
 {
 	Json *response = json_object_new_object();
+	if (running) health_status(response);
 	if (!profile) profile = new_catalog(NULL);
 	else json_object_get(profile);
 	Json *nodes = get(profile,"nodes");
@@ -986,7 +1037,9 @@ static const char *apply_change(Json *catalog, Json *p, const char *action, int 
 			(json_object_get_boolean(get(policy,"enabled")) && referenced(policy,*id)) ||
 			mode_of(catalog)!=mode_of(p) || number(catalog,"port")!=number(p,"port") ||
 			json_object_get_boolean(get(catalog,"enabled"))!=json_object_get_boolean(get(p,"enabled"));
+		*affected |= is_spare(catalog,*id) || uses_custom(policy,*id);
 		change_node(catalog,*id,p);
+		*affected |= is_spare(catalog,*id);
 		copy_key(catalog,p,"enabled");
 		copy_key(catalog,p,"mode");
 		copy_key(catalog,p,"port");
@@ -1000,8 +1053,12 @@ static const char *apply_change(Json *catalog, Json *p, const char *action, int 
 		/* A cached older WebUI only edits regions. Clearing a list requires []. */
 		if (!get(next,"bypass")) copy_key(next,policy,"bypass");
 		if (!get(next,"custom")) copy_key(next,policy,"custom");
+		if (!get(next,"guard")) copy_key(next,policy,"guard");
+		if (!get(next,"fast")) copy_key(next,policy,"fast");
+		if (!get(next,"dns")) copy_key(next,policy,"dns");
+		if (!get(next,"backups")) copy_key(next,policy,"backups");
 		if (!valid_bypass(get(next,"bypass"))) return "Invalid device list";
-		if (!valid_custom(get(next,"custom"))) return "Invalid custom rule";
+		if (!valid_custom(catalog,get(next,"custom"))) return "Invalid custom rule";
 		copy_key(catalog,p,"routing");
 	} else if (!strcmp(action,"select") && fields(p,"action id") && get(p,"id") && *id) {
 		put_number(catalog,"active",*id);
@@ -1015,13 +1072,23 @@ static const char *apply_change(Json *catalog, Json *p, const char *action, int 
 			if (!selected[i]) continue;
 			int key=number(json_object_array_get_idx(nodes,i),"id");
 			if (referenced(policy,key)) return "Node is used by routing";
+			Json *backups=get(policy,"backups");
+			for (int j=0;j<count(backups);++j)
+				if (number(json_object_array_get_idx(backups,j),"target")==key) return "Node is used by routing";
 			if (key==active && wanted<n) return "Switch to another node first";
 			if (key==active && (running || json_object_get_boolean(get(catalog,"enabled"))))
 				return "Stop the proxy first";
 		}
+		*affected=0;
+		for (int i=0;i<n;++i)
+			if (selected[i] && is_spare(catalog,number(json_object_array_get_idx(nodes,i),"id"))) *affected=1;
 		remove_items(catalog,"nodes",selected);
+		Json *backups=get(policy,"backups");
+		unsigned char stale[SB_NODE_LIMIT]={0};
+		for (int j=0;j<count(backups);++j)
+			stale[j]=!find_node(catalog,number(json_object_array_get_idx(backups,j),"id"));
+		if (backups) remove_items(policy,"backups",stale);
 		if (wanted==n) put_number(catalog,"active",0);
-		*affected = 0;
 	} else if (word(action,"start stop restart") && fields(p,"action")) {
 		int enabled = strcmp(action,"stop") != 0;
 		if (enabled && !active) return "Save a node first";
@@ -1213,6 +1280,10 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	if (affected) put_number(catalog,"generation",revision);
 	if (!valid_catalog(catalog)) {
 		err = "Invalid node or action";
+		goto done;
+	}
+	if (!valid_backups(catalog)) {
+		err="Incompatible backup";
 		goto done;
 	}
 	int port = number(catalog,"port");

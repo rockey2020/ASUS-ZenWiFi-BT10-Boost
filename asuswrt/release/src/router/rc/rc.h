@@ -2595,6 +2595,8 @@ extern void stop_bt10_server(void);
 extern void check_bt10_singbox(void);
 extern void bt10_disable_online_updates(void);
 extern void bt10_singbox_reapply(const char *path);
+extern void bt10_singbox_filter(FILE *fp, int v6);
+extern int bt10_singbox_guard(void);
 #else
 #define bt10_adguard_enabled() 0
 #endif

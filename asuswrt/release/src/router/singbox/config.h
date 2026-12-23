@@ -9,13 +9,19 @@
 #define SB_TRANSPARENT_PORT 17890
 #define SB_DOH_PORT 17891
 #define SB_DOH_COUNT 4
-#define SB_DOH_RESERVED(p) ((p) >= SB_DOH_PORT && (p) < SB_DOH_PORT + SB_DOH_COUNT)
+#define SB_SMART_DNS_PORT 17895
+#define SB_HEALTH_PORT 17896
+#define SB_HEALTH_UDP_PORT 17920
+#define SB_DOH_RESERVED(p) (((p) >= SB_DOH_PORT && (p) <= SB_HEALTH_PORT) || \
+                           ((p) >= SB_HEALTH_UDP_PORT && (p) < SB_HEALTH_UDP_PORT+SB_NODE_LIMIT))
 #define SB_REQUEST_MAX 32768
 #define SB_NODE_LIMIT 32
 #define SB_BYPASS_MAX 64
 struct sb_bypass {
 	int count;
 	unsigned char mac[SB_BYPASS_MAX][6];
+	int guard, fast_count, fast_cn;
+	struct { int proxy; char cidr[52]; } fast[64];
 };
 #ifndef SB_ROOT
 #define SB_ROOT ""
@@ -54,6 +60,8 @@ int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_
 void sb_geo_schedule(int feeds);
 int sb_render(const char *lan_ip);
 int sb_dns_mode(void);
+int sb_smart_dns(void);
+void sb_health_schedule(void);
 
 /* A NULL body is a read. A retry requests an event without a second write.
  * Callers own the resulting JSON string and must free it. */

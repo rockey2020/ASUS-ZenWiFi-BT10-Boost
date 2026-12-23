@@ -3,6 +3,8 @@
 
 Usage: python3 rc_network.py /path/to/sing-box
 Requires Linux user namespaces, iproute2, iptables-legacy, cc, json-c and Python 3.
+SB_TEST_IPSET=1 runs only the separate DB-IP acceleration scenario. It requires
+ipset, xt_set, hash:net, zlib and installed geo/feeds trees (all inside the VM).
 """
 from contextlib import ExitStack
 from ipaddress import ip_address
@@ -24,8 +26,9 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent
 LAN = '192.168.123.1'
 WAN = '192.168.52.1'
-PUBLIC = '93.184.216.34'
-PUBLIC6 = '2606:4700:4700::1111'
+FAST = os.environ.get('SB_TEST_IPSET') == '1'
+PUBLIC = '223.5.5.5' if FAST else '93.184.216.34'
+PUBLIC6 = '2400:3200::1' if FAST else '2606:4700:4700::1111'
 LAN6 = '2a01:db8:123::1'
 MARK = 'BT10_SB_'
 run = lambda *cmd, **kw: sp.run(cmd, check=True, **kw)
@@ -38,6 +41,12 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1],"start")) start_bt10_singbox();
     else if (!strcmp(argv[1],"stop")) stop_bt10_singbox();
+    else if (!strcmp(argv[1],"guard")) return bt10_singbox_guard() != 0;
+    else if (!strncmp(argv[1],"full",4)) {
+        puts("*filter\n:FORWARD ACCEPT [0:0]\n-A FORWARD -j ACCEPT");
+        bt10_singbox_filter(stdout,argv[1][4]=='6');
+        puts("COMMIT");
+    }
     else if (!strcmp(argv[1],"check")) check_bt10_singbox();
     else if (!strcmp(argv[1],"server_start")) start_bt10_server();
     else if (!strcmp(argv[1],"server_stop")) stop_bt10_server();
@@ -64,7 +73,7 @@ int main(int argc, char **argv) {
         flags = sp.check_output(['pkg-config', '--cflags', '--libs', 'json-c'], text=True)
     run('cc', '-Wall', '-Werror', '-Wno-sign-compare', '-I', HERE, '-I', SOURCE.parent / 'rc',
         f'-DSB_ROOT="{work}"', f'-DSB_BINARY="{binary}"', '-x', 'c', '-', '-x', 'none', SOURCE / 'config.c',
-        *shlex.split(flags), "-lssl", "-lcrypto", '-o', work / 'controller', input=code, text=True)
+        *shlex.split(flags), "-lssl", "-lcrypto", *(["-DSB_FAST_TEST", "-lz"] if FAST else []), '-o', work / 'controller', input=code, text=True)
 
 
 def peer(stack, name, subnet):
@@ -201,8 +210,19 @@ def main(work, original):
         result = json.loads(result)
         assert int(event) == expected and result['ok'], (event, result.get('error'))
         return result
-    def clean():
-        assert MARK not in view() and MARK not in view(True) and not rc('pid')
+    def guarded(v6):
+        rules = view(v6)
+        chain = MARK+'FW'
+        assert rules.count('-j ' + chain) == 1
+        for proto in ('tcp', 'udp'):
+            assert any(f'-A {chain} {nic}-p {proto} -j DROP' in rules for nic in ('','-i br0 '))
+    def clean(protected=False):
+        for v6 in (False,True):
+            if protected:
+                guarded(v6)
+            rules = view(v6)
+            assert MARK not in (rules.replace(MARK+'FW','') if protected else rules), rules
+        assert not rc('pid')
         for family in ('-4','-6'):
             assert 'lookup 17890' not in routes(family)
             assert 'table 17890' not in sp.check_output(['ip',family,'route','show','table','all'], text=True)
@@ -219,106 +239,108 @@ def main(work, original):
         wan = peer(stack, 'wan0', 52)
         stack.callback(rc, 'stop')
         stack.callback(rc, 'server_stop')
-        rc('start')
-        clean()
-        save('both')
-        rc('start', REPEATER='1')
-        rc('start', IFACE='wan0')
-        rc('start', LAN='bad-address')
-        clean()
-        rc('start', FAIL_RESTORE='1')
-        clean()
-        with socket.socket() as occupied:
-            occupied.bind((LAN,17890))
-            occupied.listen()
+        if not FAST:
             rc('start')
             clean()
-            assert failed.exists()
-        rc('start')
-        assert not failed.exists()
-        pid = rc('pid')
-        assert pid, 'sing-box did not start'
-        for family in ('-4','-6'):
-            assert routes(family).count('lookup 17890') == 1
-        assert not rc('check')
-        rc('start')
-        assert rc('pid') == pid
-        check(lan, LAN, 7890, 'mixed')
-        for host in (PUBLIC, PUBLIC6):
-            check(lan, host, 443, 'transparent')
-            check(lan, host, 443, 'udp')
-            for port in (53,853):
-                check(lan, host, port, 'udp-blocked')
-        assert relay.seen == [(proto,host,443) for host in (PUBLIC,PUBLIC6) for proto in ('tcp','udp')], relay.seen
-        print('PASS IPv4 + IPv6 TPROXY, TCP and UDP through local SOCKS5 relay', flush=True)
-        for host in (LAN, LAN6, PUBLIC, PUBLIC6):
-            for port in (53,853):
-                check(lan,host,port,'blocked')
-        check(lan, '192.168.52.2',443,'blocked')
-        check(lan, '2a01:db8:52::2',443,'blocked')
-        for ns in (guest,wan):
-            check(ns, PUBLIC,443,'blocked')
-            check(ns, PUBLIC6,443,'blocked')
-            check(ns, LAN,7890,'blocked')
-        for ns in (lan,guest,wan):
-            check(ns, LAN,17890,'blocked')
-            check(ns, LAN6,17890,'blocked')
-        assert len(relay.seen) == 4
-        assert rc('check', REPEATER='1') == 'stop_singbox'
-        assert rc('check', LAN='192.168.123.3') == 'stop_singbox'
-        print('PASS disabled, AP, LAN change, port collision, WAN/guest isolation, TCP transparent, DNS exceptions')
-        for table, path in [('filter','/tmp/filter_rules'),('mangle','firewall')]:
-            run('iptables-restore', input=f'*{table}\nCOMMIT\n', text=True)
-            rc(path)
-            rc(path)
-        rules = view()
-        assert rules.count('-j BT10_SB_IN') == rules.count('-j BT10_SB_TP') == 1, rules
-        check(lan, PUBLIC,443,'transparent')
-        assert len(relay.seen) == 5
-        run('ip','-4','rule','del','pref','60')
-        rc('routes')
-        rc('routes')
-        assert routes('-4').count('lookup 17890') == 1
-        for command in [
-            ('ip','-4','rule','del','pref','60'),
-            ('ip','-6','rule','del','pref','60'),
-            ('ip','-4','route','del','local','default','dev','lo','table','17890'),
-            ('ip6tables','-t','mangle','-F','BT10_SB_TP'),
-            ('iptables','-t','mangle','-F','BT10_SB_TP'),
-            ('ip6tables','-t','mangle','-F'),
-            ('iptables','-t','mangle','-F'),
-        ]:
-            run(*command)
-            assert rc('check') == 'restart_singbox', command
+            save('both')
+            rc('start', REPEATER='1')
+            rc('start', IFACE='wan0')
+            clean()
+            rc('start', LAN='bad-address')
+            clean(True)
+            rc('start', FAIL_RESTORE='1')
+            clean(True)
+            with socket.socket() as occupied:
+                occupied.bind((LAN,17890))
+                occupied.listen()
+                rc('start')
+                clean(True)
+                assert failed.exists()
             rc('start')
-            assert not rc('check') and rc('pid'), command
+            assert not failed.exists()
+            pid = rc('pid')
+            assert pid, 'sing-box did not start'
             for family in ('-4','-6'):
                 assert routes(family).count('lookup 17890') == 1
-        check(lan, PUBLIC6,443,'transparent')
-        check(lan, PUBLIC,443,'transparent')
-        print('PASS policy recovery after WAN route rebuilds, missing IPv4/IPv6 rules, route and QoS flush')
-        pid = rc('pid')
-        os.kill(int(pid), signal.SIGKILL)
-        time.sleep(.2)
-        assert rc('check') == 'restart_singbox'
-        rc('start')
-        assert rc('pid') != pid and rc('pid')
-        save('mixed')
-        assert rc('check') == 'restart_singbox'
-        rc('start')
-        assert MARK+'TP' not in view()
-        check(lan, LAN,7890,'mixed')
-        check(lan, PUBLIC,443,'blocked')
-        save('transparent')
-        rc('start')
-        check(lan, LAN,7890,'blocked')
-        check(lan, PUBLIC,443,'transparent')
-        save('both', False)
-        assert rc('check') == 'stop_singbox'
-        rc('stop')
-        clean()
-        assert not rc('check') and not failed.exists()
-        print('PASS firewall reload, duplicate suppression, crash recovery, mode updates, disable and cleanup')
+            assert not rc('check')
+            rc('start')
+            assert rc('pid') == pid
+            check(lan, LAN, 7890, 'mixed')
+            for host in (PUBLIC, PUBLIC6):
+                check(lan, host, 443, 'transparent')
+                check(lan, host, 443, 'udp')
+                for port in (53,853):
+                    check(lan, host, port, 'udp-blocked')
+            assert relay.seen == [(proto,host,443) for host in (PUBLIC,PUBLIC6) for proto in ('tcp','udp')], relay.seen
+            print('PASS IPv4 + IPv6 TPROXY, TCP and UDP through local SOCKS5 relay', flush=True)
+            for host in (LAN, LAN6, PUBLIC, PUBLIC6):
+                for port in (53,853):
+                    check(lan,host,port,'blocked')
+            check(lan, '192.168.52.2',443,'blocked')
+            check(lan, '2a01:db8:52::2',443,'blocked')
+            for ns in (guest,wan):
+                check(ns, PUBLIC,443,'blocked')
+                check(ns, PUBLIC6,443,'blocked')
+                check(ns, LAN,7890,'blocked')
+            for ns in (lan,guest,wan):
+                check(ns, LAN,17890,'blocked')
+                check(ns, LAN6,17890,'blocked')
+            assert len(relay.seen) == 4
+            assert rc('check', REPEATER='1') == 'stop_singbox'
+            assert rc('check', LAN='192.168.123.3') == 'stop_singbox'
+            print('PASS disabled, AP, LAN change, port collision, WAN/guest isolation, TCP transparent, DNS exceptions')
+            for table, path in [('filter','/tmp/filter_rules'),('mangle','firewall')]:
+                run('iptables-restore', input=f'*{table}\nCOMMIT\n', text=True)
+                rc(path)
+                rc(path)
+            rules = view()
+            assert rules.count('-j BT10_SB_IN') == rules.count('-j BT10_SB_TP') == 1, rules
+            check(lan, PUBLIC,443,'transparent')
+            assert len(relay.seen) == 5
+            run('ip','-4','rule','del','pref','60')
+            rc('routes')
+            rc('routes')
+            assert routes('-4').count('lookup 17890') == 1
+            for command in [
+                ('ip','-4','rule','del','pref','60'),
+                ('ip','-6','rule','del','pref','60'),
+                ('ip','-4','route','del','local','default','dev','lo','table','17890'),
+                ('ip6tables','-t','mangle','-F','BT10_SB_TP'),
+                ('iptables','-t','mangle','-F','BT10_SB_TP'),
+                ('ip6tables','-t','mangle','-F'),
+                ('iptables','-t','mangle','-F'),
+            ]:
+                run(*command)
+                assert rc('check') == 'restart_singbox', command
+                rc('start')
+                assert not rc('check') and rc('pid'), command
+                for family in ('-4','-6'):
+                    assert routes(family).count('lookup 17890') == 1
+            check(lan, PUBLIC6,443,'transparent')
+            check(lan, PUBLIC,443,'transparent')
+            print('PASS policy recovery after WAN route rebuilds, missing IPv4/IPv6 rules, route and QoS flush')
+            pid = rc('pid')
+            os.kill(int(pid), signal.SIGKILL)
+            time.sleep(.2)
+            assert rc('check') == 'restart_singbox'
+            rc('start')
+            assert rc('pid') != pid and rc('pid')
+            save('mixed')
+            assert rc('check') == 'restart_singbox'
+            rc('start')
+            assert MARK+'TP' not in view()
+            check(lan, LAN,7890,'mixed')
+            check(lan, PUBLIC,443,'blocked')
+            save('transparent')
+            rc('start')
+            check(lan, LAN,7890,'blocked')
+            check(lan, PUBLIC,443,'transparent')
+            save('both', False)
+            assert rc('check') == 'stop_singbox'
+            rc('stop')
+            clean()
+            assert not rc('check') and not failed.exists()
+            print('PASS firewall reload, duplicate suppression, crash recovery, mode updates, disable and cleanup')
 
         # Put the test addresses behind WAN. A blocked or simply dropped request
         # cannot be mistaken for a successful direct connection.
@@ -335,8 +357,9 @@ def main(work, original):
         stack.callback(echo.terminate)
         assert echo.stdout.readline().strip() == 'ready'
         mac = json.loads(sp.check_output([*lan, 'ip', '-j', 'link', 'show', 'client']))[0]['address']
-        def devices(exceptions):
+        def devices(exceptions, **options):
             policy = dict(enabled=False, fallback=-1, rules=[], bypass=exceptions)
+            policy.update(options)
             server_api(1, action='routing', routing=policy, revision=server_api()['revision'])
             assert rc('check') == 'restart_singbox'
             rc('start')
@@ -346,6 +369,91 @@ def main(work, original):
             for host in (PUBLIC, PUBLIC6):
                 check(lan, host, 443, 'transparent' if enabled else 'direct')
                 check(lan, host, 443, 'udp' if enabled else 'udp-direct')
+        def forwarded(tcp,udp):
+            for host in (PUBLIC, PUBLIC6):
+                check(lan, host, 443, tcp)
+                check(lan, host, 443, udp)
+
+        def drop():
+            forwarded('blocked','udp-blocked')
+
+        if FAST:
+            direct=[dict(country='CN',target=0)]
+            forwarded('direct','udp-direct')
+            save('both')
+            rc('start')
+            paths(True)
+            devices([],enabled=True,rules=direct)
+            for v6,ip in ((False,PUBLIC),(True,PUBLIC6)):
+                name = 'BT10_CN6' if v6 else 'BT10_CN4'
+                run('ipset','test',name,ip)
+                assert view(v6).count('--match-set ' + name + ' dst') == 2, view(v6)
+            forwarded('direct','udp-direct')
+            for save_cmd in ('iptables-save','ip6tables-save'):
+                rows=sp.check_output([save_cmd,'-c'],text=True).splitlines()
+                counters=[int(row.split(':',1)[0][1:]) for row in rows if '--match-set BT10_CN' in row]
+                assert len(counters)==2 and min(counters)>0, rows
+            rc('firewall')
+            forwarded('direct','udp-direct')
+            devices([],enabled=True,rules=[dict(country='CN',target=-1)])
+            for v6 in (False,True):
+                assert 'BT10_CN' not in view(v6)
+            paths(True)
+            rc('stop')
+            drop()
+            print('PASS DB-IP ipset v4/v6, both table counters, TCP/UDP bypass, firewall reload, policy reversal')
+            return
+
+        # Establish that real WAN TCP and UDP replies are possible. Protect
+        # before listeners exist and during a full ASUS filter replacement.
+        forwarded('direct','udp-direct')
+        save('both')
+        rc('guard')
+        drop()
+        for tool,family in [('iptables','4'),('ip6tables','6')]:
+            run(tool+'-restore',input=rc('full'+family)+'\n',text=True)
+            guarded(family=='6')
+        drop()
+        rc('start')
+        paths(True)
+        # A missing policy hook, SIGKILL, and a scheduled restart must all
+        # leave the forwarding block in place, without relying on DNS.
+        for tool in ('iptables','ip6tables'):
+            run(tool,'-t','mangle','-F',MARK+'TP')
+        os.kill(int(rc('pid')), signal.SIGKILL)
+        drop()
+        rc('stop')
+        clean(True)
+        drop()
+        rc('start', REPEATER='1')
+        clean()
+        forwarded('direct','udp-direct')
+        rc('start')
+        paths(True)
+        print('PASS IPv4/IPv6 WAN protection at boot, atomic filter replacement, hook loss, crash, restart and AP')
+        direct=[dict(value=x,target=0) for x in ('93.184.216.0/24',PUBLIC6)]
+        devices([],custom=direct)
+        forwarded('direct','udp-direct')
+        for v6 in (False, True):
+            assert '-A BT10_SB_TP -d ' + (PUBLIC6 if v6 else '93.184.216.0/24') in view(v6)
+        rc('stop')
+        forwarded('direct','udp-direct')
+        rc('start')
+        devices([],custom=[dict(value=PUBLIC,target=-1)] + direct)
+        check(lan, PUBLIC,443,'transparent')
+        check(lan, PUBLIC6,443,'direct')
+        devices([],custom=[dict(value='example.org',target=-1)] + direct)
+        for v6 in (False, True):
+            assert (PUBLIC6 if v6 else '93.184.216.0/24') not in view(v6)
+        devices([],custom=direct,guard=2)
+        rc('stop')
+        drop()
+        rc('start')
+        devices([],guard=0)
+        rc('stop')
+        clean()
+        forwarded('direct','udp-direct')
+        print('PASS kernel direct IPv4/IPv6, ordered CIDRs, prior domain exception, strict and opt-out')
         save('both')
         rc('start')
         paths(True)
@@ -358,7 +466,7 @@ def main(work, original):
         rc('firewall')
         rc('firewall')
         for v6 in (False, True):
-            assert view(v6).lower().count('--mac-source ' + mac) == (1 if v6 else 2)
+            assert view(v6).lower().count('--mac-source ' + mac) == (2 if v6 else 3)
         paths(False)
         # Another device reusing the exact IPv4 and IPv6 addresses must still be proxied.
         alias = '02:00:00:00:00:42'
@@ -376,7 +484,7 @@ def main(work, original):
         assert '--mac-source' not in view() and '--mac-source' not in view(True)
         paths(True)
         rc('stop')
-        clean()
+        clean(True)
         save('mixed')
         rc('start')
         devices([alias])

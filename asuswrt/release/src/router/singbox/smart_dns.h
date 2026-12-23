@@ -1,0 +1,158 @@
+/* Private to config.c. AdGuard Home still filters and caches every ordinary
+ * client request. Only its upstream socket can enter this local DNS route;
+ * sing-box's own ordinary resolver stays on AdGuard Home, port 53. */
+#define SB_SMART_MARK SB_RUNTIME "/smart-dns"
+
+int sb_smart_dns(void)
+{
+	return access(SB_SMART_MARK,F_OK)==0;
+}
+
+/* Publish only on a real render, never while checking a draft. rc starts
+ * AdGuard Home after verifying ownership of the selected listener. */
+static int smart_dns_commit(Json *root)
+{
+	if (get(get(root,"dns"),"rules")) return dns_flag(SB_SMART_MARK);
+	return !unlink(SB_SMART_MARK) || errno==ENOENT;
+}
+
+/* A legacy profile may only have boot addresses for the main pair.
+ * A secondary transport resolving its own hostname through AGH would
+ * recurse. Require both hops to have independently usable addresses. */
+static int dns_pinned(Json *profile, int id)
+{
+	Json *node=find_node(profile,id);
+	if (!node || entry_error(node) || !supports_network(get(node,"outbound"),"tcp")) return 0;
+	Json *entries=json_object_new_object();
+	if (!entries) return 0;
+	int ok=pin_pair(profile,node,entries,0,0);
+	json_object_put(entries);
+	return ok;
+}
+
+struct smart_provider { const char *ip, *host; };
+
+/* Literal dial destinations eliminate bootstrap recursion. Preserve HTTPS
+ * authority, SNI, and system certificate validation for every provider. */
+static void smart_server(Json *servers, const char *tag, const char *out,
+                         const struct smart_provider *provider)
+{
+	for (int i=0; i<count(servers); ++i)
+		if (!strcmp(tag,str(json_object_array_get_idx(servers,i),"tag"))) return;
+	Json *server=parse("{\"type\":\"https\",\"tls\":{\"enabled\":true}}");
+	json_object_object_add(server,"tag",json_object_new_string(tag));
+	json_object_object_add(server,"server",json_object_new_string(provider->ip));
+	json_object_object_add(get(server,"tls"),"server_name",json_object_new_string(provider->host));
+	/* An explicit direct rule uses the native DNS transport's direct dialer.
+	 * Do not require a direct application outbound or change business routes. */
+	if (strcmp(out,"direct")) json_object_object_add(server,"detour",json_object_new_string(out));
+	json_object_array_add(servers,server);
+}
+
+/* Retry on a transport failure or SERVFAIL without changing the chosen
+ * egress. NXDOMAIN and NOERROR (including NODATA) are conclusive answers.
+ * The last route is terminal, including on failure. Never recurse to AGH. */
+static void smart_path(Json *dns, Json *profile, int target, const char *field,
+                       const char *name, int domestic)
+{
+	static const struct smart_provider standard[]={
+		{"1.1.1.1","dns.cloudflare.com"}, {"8.8.8.8","dns.google"},
+		{"208.67.222.222","doh.opendns.com"}
+	};
+	static const struct smart_provider mainland[]={
+		{"223.5.5.5","dns.alidns.com"}, {"1.12.12.12","doh.pub"}
+	};
+	Json *rules=get(dns,"rules");
+	char out[32], tag[48];
+	if (target>0 && !dns_pinned(profile,target)) target=-1;
+	node_tag(out,sizeof(out),target,number(profile,"active"),0);
+	int local=domestic && !target, n=local ? 2 : 3;
+	for (int i=0; i<n; ++i) {
+		snprintf(tag,sizeof(tag),"dns-%s-%d",local ? "cn" : out,i);
+		smart_server(get(dns,"servers"),tag,out,(local ? mainland : standard)+i);
+		Json *rule=parse("{\"inbound\":\"smart-dns\",\"remove_client_subnet\":true,\"timeout\":\"2s\"}");
+		if (field) json_object_object_add(rule,field,json_object_new_string(name));
+		json_object_object_add(rule,"action",json_object_new_string(i+1<n ? "evaluate" : "route"));
+		json_object_object_add(rule,"server",json_object_new_string(tag));
+		json_object_array_add(rules,rule);
+		if (i+1<n) {
+			json_object_array_add(rules,parse("{\"match_response\":true,\"response_rcode\":\"NOERROR\",\"action\":\"respond\"}"));
+			json_object_array_add(rules,parse("{\"match_response\":true,\"response_rcode\":\"NXDOMAIN\",\"action\":\"respond\"}"));
+		}
+	}
+}
+
+static int smart_dns(Json *root, Json *profile)
+{
+	Json *policy=get(profile,"routing"), *custom=get(policy,"custom"), *geo=get(policy,"rules");
+	int regional=json_object_get_boolean(get(policy,"enabled"));
+	const char *mode=str(policy,"dns");
+	if (!get(profile,"nodes") || !json_object_get_boolean(get(profile,"enabled")) ||
+	    !strcmp(mode,"proxy")) return 1;
+
+	Json *dns=get(root,"dns");
+	Json *rules=json_object_new_array();
+	json_object_object_add(dns,"rules",rules);
+	if (!strcmp(mode,"direct")) {
+		smart_path(dns,profile,0,NULL,NULL,0);
+	} else {
+		/* Addresses are unknown before lookup. Only explicit domain rules
+		 * are eligible here, in exactly the same order as business rules. */
+		for (int i=0; i<count(custom); ++i) {
+			Json *item=json_object_array_get_idx(custom,i);
+			const char *value=str(item,"value");
+			if (!is_network(value))
+				smart_path(dns,profile,number(item,"target"),"domain_suffix",value,0);
+		}
+		int fallback=-1;
+		if (regional) {
+			int cn=-1, explicit_cn=0;
+			for (int i=0; i<count(geo); ++i) {
+				Json *item=json_object_array_get_idx(geo,i);
+				const char *country=str(item,"country");
+				int target=number(item,"target");
+				char suffix[3]={tolower((unsigned char)country[0]),tolower((unsigned char)country[1]),0};
+				/* Country codes are only a DNS hint. Never derive a
+				 * business route or grant direct access to an IP here. */
+				if (!strcmp(country,"GB")) strcpy(suffix,"uk");
+				if (!strcmp(country,"CN")) {
+					cn=target;
+					explicit_cn=1;
+				} else if (!target) {
+					/* Generic ccTLDs such as .io or .co cannot safely
+					 * authorize a DNS exception to the default proxy. */
+					continue;
+				}
+				if (target) smart_path(dns,profile,target,"domain_suffix",suffix,0);
+			}
+			if (number(policy,"fallback")>0) fallback=number(policy,"fallback");
+			if (explicit_cn) {
+				if (!cn) {
+					/* A proxy-domain overlap wins over a direct CN
+					 * allowlist, just as it does on mixed ingress. */
+					smart_path(dns,profile,fallback,"rule_set",SB_PROXY_FEED,0);
+					smart_path(dns,profile,0,"domain_suffix","cn",1);
+				}
+				smart_path(dns,profile,cn,"rule_set","dw-cn",1);
+			}
+		}
+		/* Keep the R32 stamped tunnel for global/default-only routing. A
+		 * direct regional fallback is NOT an opt-in to disclose unknown names. */
+		if (!count(rules) && fallback==-1) {
+			json_object_object_del(dns,"rules");
+			return 1;
+		}
+		smart_path(dns,profile,fallback,NULL,NULL,0);
+	}
+
+	Json *in=parse("{\"type\":\"direct\",\"tag\":\"smart-dns\",\"listen\":\"127.0.0.1\","
+	               "\"bind_interface\":\"lo\",\"network\":\"tcp\"}");
+	put_number(in,"listen_port",SB_SMART_DNS_PORT);
+	json_object_array_add(get(root,"inbounds"),in);
+	Json *route=get(root,"route"), *previous=get(route,"rules"), *next=json_object_new_array();
+	json_object_array_add(next,parse("{\"inbound\":\"smart-dns\",\"action\":\"hijack-dns\"}"));
+	for (int i=0; i<count(previous); ++i)
+		json_object_array_add(next,json_object_get(json_object_array_get_idx(previous,i)));
+	json_object_object_add(route,"rules",next);
+	return 1;
+}

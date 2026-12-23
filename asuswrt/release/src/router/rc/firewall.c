@@ -3198,6 +3198,9 @@ start_default_filter(int lanunit)
 
 	/* Keep local DNS enforcement during LAN bring-up and firewall rebuilds. */
 	bt10_dns_filter(fp, 0);
+#ifdef BT10
+	bt10_singbox_filter(fp, 0);
+#endif
 	fprintf(fp, "COMMIT\n\n");
 	fclose(fp);
 
@@ -3265,6 +3268,9 @@ start_default_filter(int lanunit)
 
 	if (ipv6_enabled())
 		bt10_dns_filter(fp, 1);
+#ifdef BT10
+	bt10_singbox_filter(fp, 1);
+#endif
 	fprintf(fp, "COMMIT\n\n");
 	fclose(fp);
 
@@ -6187,6 +6193,9 @@ TRACE_PT("write wl filter\n");
 	// extra filter
 	write_extra_filter(fp);
 	bt10_dns_filter(fp, 0);
+#ifdef BT10
+	bt10_singbox_filter(fp, 0);
+#endif
 
 	fprintf(fp, "COMMIT\n\n");
 	if (fp) fclose(fp);
@@ -6203,6 +6212,9 @@ TRACE_PT("write wl filter\n");
 		// extra filter
 		write_extra_filter6(fp_ipv6);
 		bt10_dns_filter(fp_ipv6, 1);
+#ifdef BT10
+		bt10_singbox_filter(fp_ipv6, 1);
+#endif
 
 		fprintf(fp_ipv6, "COMMIT\n\n");
 		if (fp_ipv6) fclose(fp_ipv6);
@@ -8048,6 +8060,9 @@ TRACE_PT("write wl filter\n");
 	// extra filter
 	write_extra_filter(fp);
 	bt10_dns_filter(fp, 0);
+#ifdef BT10
+	bt10_singbox_filter(fp, 0);
+#endif
 
 	fprintf(fp, "COMMIT\n\n");
 	if (fp) fclose(fp);
@@ -8064,6 +8079,9 @@ TRACE_PT("write wl filter\n");
 		// extra filter
 		write_extra_filter6(fp_ipv6);
 		bt10_dns_filter(fp_ipv6, 1);
+#ifdef BT10
+		bt10_singbox_filter(fp_ipv6, 1);
+#endif
 
 		fprintf(fp_ipv6, "COMMIT\n\n");
 		if (fp_ipv6) fclose(fp_ipv6);
@@ -9360,6 +9378,10 @@ leave:
 
 void enable_ip_forward(void)
 {
+#ifdef BT10
+	/* WAN bring-up can precede the client service and the first full filter. */
+	if (bt10_adguard_enabled() && bt10_singbox_guard()) return;
+#endif
 	/*
 		ip_forward - BOOLEAN
 			0 - disabled (default)
