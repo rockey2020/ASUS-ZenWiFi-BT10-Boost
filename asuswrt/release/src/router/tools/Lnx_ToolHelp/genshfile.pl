@@ -101,6 +101,12 @@ sub readsub {
 	 {
 		 my $filename = basename( $file_t );
 		 my ($ret_exclude)=&excludelist($filename);
+		 # The legacy line processor crashes on these long, dictionary-free
+		 # scripts. Keep the originals for the normal BT10 install/prune step.
+		 if (uc($ModelName) eq "BT10" &&
+		     $file_t =~ m{/(?:calendar/jquery-ui\.js|Captive_Portal_(?:Advanced_)?template\.js)$}) {
+			 $ret_exclude = 1;
+		 }
 		 if ($ret_exclude)
 		 {
 		 printf $file_t;
