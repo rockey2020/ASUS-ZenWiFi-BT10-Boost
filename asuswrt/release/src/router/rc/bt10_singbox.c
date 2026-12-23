@@ -27,7 +27,7 @@
 struct sb_instance {
 	pid_t pid; /* First field is also read by httpd. */
 	ino_t revision;
-	int mode, port, v6, routes, count, geo_version, cn;
+	int mode, port, v6, routes, count, geo_version, cn, latency;
 	char feeds[13];
 	char prefix[SB_MAX_PREFIX][INET6_ADDRSTRLEN + 8];
 	struct in_addr ip, mask;
@@ -67,6 +67,9 @@ static int sb_addresses(struct sb_instance *s)
 	struct ifaddrs *list, *it;
 	int lan = 0;
 
+	/* Both startup and firewall reload compare this snapshot with the
+	 * running client before restoring the matching CN forwarding rules. */
+	s->latency = !nvram_match("bt10_latency", "0");
 	if (getifaddrs(&list))
 		return 0;
 	s->v6 = (s->mode & SB_TRANSPARENT) && ipv6_enabled();
@@ -115,7 +118,7 @@ static int sb_same(const struct sb_instance *a, const struct sb_instance *b)
 	return !memcmp(&a->bypass, &b->bypass, sizeof(a->bypass)) &&
 	       !memcmp(a->feeds, b->feeds, sizeof(a->feeds)) && a->geo_version == b->geo_version &&
 	       a->v6 == b->v6 && a->count == b->count && !memcmp(a->prefix, b->prefix, sizeof(a->prefix)) &&
-	       a->revision == b->revision && a->mode == b->mode && a->port == b->port &&
+	       a->latency == b->latency && a->revision == b->revision && a->mode == b->mode && a->port == b->port &&
 	       a->ip.s_addr == b->ip.s_addr && a->mask.s_addr == b->mask.s_addr;
 }
 
@@ -214,9 +217,13 @@ static int sb_guard_plan(struct sb_instance *s)
 		s->mode=SB_TRANSPARENT;
 		s->bypass.guard=2;
 	} else if (!enabled || !(s->mode & SB_TRANSPARENT) || !s->bypass.guard) return 0;
-	if (sb_lan(&s->ip,&s->mask)) sb_addresses(s);
-	else s->mask.s_addr=0;
-	return 1;
+	/* A negative plan still installs the guard. Never reuse live ipset
+	 * exceptions when the bridge or its current prefixes are unknown. */
+	if (!sb_lan(&s->ip,&s->mask)) {
+		s->mask.s_addr=0;
+		return -1;
+	}
+	return sb_addresses(s) ? 1 : -1;
 }
 
 static void sb_guard_rules(FILE *fp, const struct sb_instance *s, int v6, int present)
@@ -281,7 +288,7 @@ static int sb_guard_sync(const struct sb_instance *live, int family)
 	struct sb_instance plan={0};
 	int protect=sb_guard_plan(&plan), error=0;
 	if (protect) {
-		if (live && sb_same(&plan,live)) plan.cn=live->cn;
+		if (protect>0 && live && sb_same(&plan,live)) plan.cn=live->cn;
 		/* Also initializes the private runtime directory on a cold boot. */
 		if (sb_dns_mode()>0) f_write_string(SB_PROTECTED,"1",0,0600);
 	}
@@ -688,7 +695,7 @@ void start_bt10_singbox(void)
 	stop_bt10_adguard();
 	sb_stop();
 	if (guard_error) goto error;
-	if (!inet_ntop(AF_INET, &s.ip, ip, sizeof(ip)) || sb_render(ip) ||
+	if (!inet_ntop(AF_INET, &s.ip, ip, sizeof(ip)) || sb_render_latency(ip, s.latency) ||
 	    sb_apply(&s, 0, 0) || sb_apply(&s, 1, 0) || _eval(argv, NULL, 0, &s.pid))
 		goto error;
 	/* Cold boots can contend with ASUS services for several seconds. */
@@ -714,6 +721,13 @@ error:
 done:
 	file_unlock(lock);
 	start_bt10_adguard();
+}
+
+/* An explicit latency switch should refresh a running proxy immediately.
+ * Keep service recovery and disabled profiles on their normal schedule. */
+void bt10_singbox_latency_changed(void)
+{
+	if (f_exists(SB_STATE)) start_bt10_singbox();
 }
 
 #ifdef SB_MANAGED_CORE

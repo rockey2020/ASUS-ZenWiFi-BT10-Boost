@@ -1,10 +1,10 @@
 # ASUS ZenWiFi BT10 Boost
 
-**[下载最新正式版 R34（.pkgtb · 57.64 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r34/BT10_3.0.0.6_102_39437-sb11410r34_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r34) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r34/BT10_3.0.0.6_102_39437-sb11410r34_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r34/BT10-R34-validation.md)
+**[下载最新正式版 R35（.pkgtb · 57.66 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r35/BT10_3.0.0.6_102_39437-sb11410r35_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r35) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r35/BT10_3.0.0.6_102_39437-sb11410r35_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r35/BT10-R35-validation.md)
 
 适用于 **ASUS ZenWiFi BT10**，基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)。主路由使用 AdGuard Home 过滤 DNS 请求，由华硕 DHCP 分配地址。内核默认启用 BBR 和 FQ。Sing Box 提供代理上网和远程回家功能，默认关闭。
 
-**R34 支持[自定义国内和国际 DNS 服务商](docs/network.md#自定义-dns-服务商)。** 在 **VPN → Sing Box → 流量策略 → 自动调度 → DNS 服务商** 中，每组可选择 1 至 3 个加密 DNS 上游，调整优先级或单独恢复默认。无需修改现有设置。AdGuard Home 继续过滤广告和缓存查询。
+**R35 新增[智能低延迟](docs/network.md#智能低延迟)，默认开启。** 主路由检测到持续拥塞且现有队列允许时，会临时调节带宽，空闲后撤销限制。无需填写带宽，可在 **Adaptive QoS → 带宽管理设置** 中关闭。
 
 ## 安装与升级
 
@@ -17,7 +17,7 @@
 
 若已自定义 DNS 服务商，回退至 R33 前请在相应分组点击 **恢复默认**，确认两组均为默认后再点 **保存策略**。R33 无法读取含自定义服务商的策略。
 
-R31 已有两台 BT10 无线组网成功的实机反馈。R34 沿用相同的[首次组网流程](docs/network.md#aimesh-无线组网)，本版尚未在实机上验证刷写、组网、重启回连或紧急恢复。
+R31 已有两台 BT10 无线组网成功的实机反馈。R35 沿用相同的[首次组网流程](docs/network.md#aimesh-无线组网)，本版尚未在实机上验证刷写、组网、重启回连或紧急恢复。
 
 ## 首次使用
 

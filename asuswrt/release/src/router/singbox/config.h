@@ -59,6 +59,7 @@ int sb_settings(int *enabled, int *mode, int *port, ino_t *generation, int *geo_
                 char *feeds, struct sb_bypass *bypass);
 void sb_geo_schedule(int feeds);
 int sb_render(const char *lan_ip);
+int sb_render_latency(const char *lan_ip, int enabled);
 int sb_dns_mode(void);
 int sb_smart_dns(void);
 void sb_health_schedule(void);

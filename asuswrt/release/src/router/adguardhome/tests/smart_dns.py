@@ -15,6 +15,7 @@ import struct
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 import doh
 from dns_proxy import (ANSWER, HERE, LOCAL, PORT, SOURCE, USER, Proxy, adguard,
@@ -52,15 +53,34 @@ class Provider(doh.DoH):
         opt = wire[end:]
         assert len(opt) >= 11 and opt[7] & 0x80, 'lost DNSSEC OK bit'
         self.server.seen.append((host, name))
+        if name.startswith('stall.') and host in doh.HOSTS[:2]:
+            # The selected exit is healthy, but two default DoH providers
+            # accept a TLS connection and never answer within their budget.
+            time.sleep(2.2)
+            self.close_connection = True
+            return
+        nx = name.startswith('nxdomain.')
+        if name.startswith('nxdomain.race.'):
+            nx = host == doh.HOSTS[1]
+        slow = name.startswith(('nxdomain.race.', 'retry.')) and host == doh.HOSTS[2]
+        failed = host in self.server.broken
+        if slow:
+            time.sleep(.6)
         reply = doh.response(wire, end, ANSWER)
-        if host in self.server.broken or name.startswith('nxdomain.'):
-            flags = 0x8183 if name.startswith('nxdomain.') else 0x8182
+        if failed or nx:
+            flags = 0x8183 if nx else 0x8182
             reply = reply[:2] + struct.pack('!5H', flags, 1, 0, 0, 0) + wire[12:end]
         self.send_response(200)
         self.send_header('Content-Type', 'application/dns-message')
         self.send_header('Content-Length', str(len(reply)))
-        self.end_headers()
-        self.wfile.write(reply)
+        try:
+            self.end_headers()
+            self.wfile.write(reply)
+        except (BrokenPipeError, ConnectionResetError):
+            # The resolver cancels its losing HTTPS request on NXDOMAIN.
+            if not (slow and name.startswith('nxdomain.race.')):
+                raise
+            self.close_connection = True
 
 
 class Exit(Proxy):
@@ -138,6 +158,39 @@ def test(box, agh, original):
                     dict(value='pinned.example.org', target=fixed.id),
                     dict(value='direct.example.org', target=0)])
         request(cli, 'routing', routing=dict(policy, dns='auto'))
+        config_path = work/'var/run/bt10-singbox/config.json'
+
+        def deadlines(tag):
+            config = json.loads(config_path.read_bytes())
+            return {r['server']: r['timeout'] for r in config['dns']['rules']
+                    if r.get('server', '').startswith('dns-' + tag + '-')}
+
+        for latency in (False, True):
+            with running(cli, box, latency=latency), adguard(agh, work, cert, proxy=True):
+                assert deadlines('cn') == {'dns-cn-0': '2s', 'dns-cn-1': '2s'}
+                prefix = f'proxy-{fixed.id}'
+                assert deadlines(prefix) == {f'dns-{prefix}-{i}': '2s' for i in range(3)}
+                rules = json.loads(config_path.read_bytes())['dns']['rules']
+                assert any(r.get('race') for r in rules) == latency
+                assert any(r.get('speculative') for r in rules) == latency
+                start = time.monotonic()
+                check('stall.example.hk', fixed.seen)
+                elapsed = time.monotonic() - start
+                assert fixed.seen[0][0] == doh.HOSTS[0] and fixed.seen[-1][0] in doh.HOSTS[1:3], groups
+                assert any(h == doh.HOSTS[2] for h, _ in fixed.seen)
+                print('PASS same-exit DNS timeout recovery, latency', latency, round(elapsed, 3))
+                check('nxdomain.example.hk', fixed.seen)
+                assert len(fixed.seen) == 1
+                fixed.broken.add(doh.HOSTS[0])
+                check('nxdomain.race.example.hk', fixed.seen)
+                assert any(h == doh.HOSTS[1] for h, _ in fixed.seen)
+                fixed.broken.update(doh.HOSTS[:3])
+                check('exhausted.example.hk', fixed.seen, failure=True)
+                assert {h for h, _ in fixed.seen} == set(doh.HOSTS[:3]), groups
+                fixed.broken.clear()
+                check('recovered.example.hk', fixed.seen)
+                assert fixed.seen == [(doh.HOSTS[0], 'recovered.example.hk')]
+                print('PASS terminal NXDOMAIN, isolated failure and recovery, latency', latency)
         with running(cli, box), adguard(agh, work, cert, proxy=True):
             info = doh.control('dns_info')
             assert info['upstream_dns'] == ['tcp://127.0.0.1:17895'] and not info['fallback_dns']
@@ -205,6 +258,9 @@ def test(box, agh, original):
         names = [p['host'] for p in INTERNATIONAL]
         request(cli, 'routing', routing=dict(policy, dns='auto', doh=providers))
         with running(cli, box), adguard(agh, work, cert, proxy=True):
+            assert set(deadlines('cn').values()) == set(deadlines('proxy').values()) == {'2s'}
+            assert not any(r.get('race') or r.get('speculative')
+                           for r in json.loads(config_path.read_bytes())['dns']['rules'])
             adguard_api('/control/filtering/set_rules', {'rules': ['||blocked.example.hk^']})
             for events in groups:
                 events.clear()

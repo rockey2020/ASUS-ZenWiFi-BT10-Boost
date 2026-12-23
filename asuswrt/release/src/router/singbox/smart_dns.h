@@ -50,11 +50,11 @@ static void smart_server(Json *servers, const char *tag, const char *out,
 	json_object_array_add(servers,server);
 }
 
-/* Retry on a transport failure or SERVFAIL without changing the chosen
- * egress. NXDOMAIN and NOERROR (including NODATA) are conclusive answers.
- * The last route is terminal, including on failure. Never recurse to AGH. */
+/* Accept NOERROR (including NODATA) or NXDOMAIN. The default international
+ * group has two alternates. Only after its primary fails, race those two
+ * on the same exit with their full timeout. A custom order stays serial. */
 static void smart_path(Json *dns, Json *profile, int target, const char *field,
-                       const char *name, int domestic)
+                       const char *name, int domestic, int low_latency)
 {
 	static const struct smart_provider standard[]={
 		{"1.1.1.1","dns.cloudflare.com",NULL}, {"8.8.8.8","dns.google",NULL},
@@ -72,6 +72,7 @@ static void smart_path(Json *dns, Json *profile, int target, const char *field,
 	/* A configured group replaces all defaults for this path. Never
 	 * append public resolvers when the user's last provider fails. */
 	int n=providers ? count(providers) : (local ? 2 : 3);
+	int race=low_latency && !providers && n==3;
 	for (int i=0; i<n; ++i) {
 		snprintf(tag,sizeof(tag),"dns-%s-%d",local ? "cn" : out,i);
 		if (providers) {
@@ -81,17 +82,31 @@ static void smart_path(Json *dns, Json *profile, int target, const char *field,
 		} else smart_server(get(dns,"servers"),tag,out,(local ? mainland : standard)+i);
 		Json *rule=parse("{\"inbound\":\"smart-dns\",\"remove_client_subnet\":true,\"timeout\":\"2s\"}");
 		if (field) json_object_object_add(rule,field,json_object_new_string(name));
-		json_object_object_add(rule,"action",json_object_new_string(i+1<n ? "evaluate" : "route"));
+		int evaluate=i+1<n || race;
+		json_object_object_add(rule,"action",json_object_new_string(evaluate ? "evaluate" : "route"));
 		json_object_object_add(rule,"server",json_object_new_string(tag));
+		if (race && i==2) json_object_object_add(rule,"speculative",json_object_new_boolean(1));
 		json_object_array_add(rules,rule);
-		if (i+1<n) {
-			json_object_array_add(rules,parse("{\"match_response\":true,\"response_rcode\":\"NOERROR\",\"action\":\"respond\"}"));
-			json_object_array_add(rules,parse("{\"match_response\":true,\"response_rcode\":\"NXDOMAIN\",\"action\":\"respond\"}"));
+		if (evaluate) {
+			for (int j=0; j<2; ++j) {
+				Json *reply=parse("{\"match_response\":true,\"action\":\"respond\"}");
+				json_object_object_add(reply,"response_rcode",json_object_new_string(j ? "NXDOMAIN" : "NOERROR"));
+				if (race && i>0) json_object_object_add(reply,"race",json_object_new_boolean(1));
+				json_object_array_add(rules,reply);
+			}
 		}
+	}
+	if (race) {
+		/* Wait for both pending replies before failing. Keep this terminal
+		 * scoped exactly like its queries; never fall through to another
+		 * path or the local AdGuard resolver on a transport failure. */
+		Json *fail=parse("{\"inbound\":\"smart-dns\",\"action\":\"predefined\",\"rcode\":\"SERVFAIL\"}");
+		if (field) json_object_object_add(fail,field,json_object_new_string(name));
+		json_object_array_add(rules,fail);
 	}
 }
 
-static int smart_dns(Json *root, Json *profile)
+static int smart_dns(Json *root, Json *profile, int low_latency)
 {
 	Json *policy=get(profile,"routing"), *custom=get(policy,"custom"), *geo=get(policy,"rules");
 	int regional=json_object_get_boolean(get(policy,"enabled"));
@@ -105,7 +120,7 @@ static int smart_dns(Json *root, Json *profile)
 	Json *rules=json_object_new_array();
 	json_object_object_add(dns,"rules",rules);
 	if (proxy_only || !strcmp(mode,"direct")) {
-		smart_path(dns,profile,proxy_only ? -1 : 0,NULL,NULL,0);
+		smart_path(dns,profile,proxy_only ? -1 : 0,NULL,NULL,0,low_latency);
 	} else {
 		/* Addresses are unknown before lookup. Only explicit domain rules
 		 * are eligible here, in exactly the same order as business rules. */
@@ -113,7 +128,7 @@ static int smart_dns(Json *root, Json *profile)
 			Json *item=json_object_array_get_idx(custom,i);
 			const char *value=str(item,"value");
 			if (!is_network(value))
-				smart_path(dns,profile,number(item,"target"),"domain_suffix",value,0);
+				smart_path(dns,profile,number(item,"target"),"domain_suffix",value,0,low_latency);
 		}
 		int fallback=-1;
 		if (regional) {
@@ -134,17 +149,17 @@ static int smart_dns(Json *root, Json *profile)
 					 * authorize a DNS exception to the default proxy. */
 					continue;
 				}
-				if (target) smart_path(dns,profile,target,"domain_suffix",suffix,0);
+				if (target) smart_path(dns,profile,target,"domain_suffix",suffix,0,low_latency);
 			}
 			if (number(policy,"fallback")>0) fallback=number(policy,"fallback");
 			if (explicit_cn) {
 				if (!cn) {
 					/* A proxy-domain overlap wins over a direct CN
 					 * allowlist, just as it does on mixed ingress. */
-					smart_path(dns,profile,fallback,"rule_set",SB_PROXY_FEED,0);
-					smart_path(dns,profile,0,"domain_suffix","cn",1);
+					smart_path(dns,profile,fallback,"rule_set",SB_PROXY_FEED,0,low_latency);
+					smart_path(dns,profile,0,"domain_suffix","cn",1,low_latency);
 				}
-				smart_path(dns,profile,cn,"rule_set","dw-cn",1);
+				smart_path(dns,profile,cn,"rule_set","dw-cn",1,low_latency);
 			}
 		}
 		/* Keep the R32 stamped tunnel for global/default-only routing. A
@@ -153,7 +168,7 @@ static int smart_dns(Json *root, Json *profile)
 			json_object_object_del(dns,"rules");
 			return 1;
 		}
-		smart_path(dns,profile,fallback,NULL,NULL,0);
+		smart_path(dns,profile,fallback,NULL,NULL,0,low_latency);
 	}
 
 	Json *in=parse("{\"type\":\"direct\",\"tag\":\"smart-dns\",\"listen\":\"127.0.0.1\","

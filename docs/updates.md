@@ -18,19 +18,19 @@
 
 ## 固件空间
 
-R34 的 NAND SquashFS 镜像大小为 **60,438,988 字节（57.64 MiB）**。镜像保留 AdGuard Home、五个默认广告过滤订阅的配置和 sing-box 分流规则。过滤列表正文和 sing-box 主程序联网下载。
+R35 的 NAND SquashFS 镜像大小为 **60,460,280 字节（57.66 MiB）**。镜像保留 AdGuard Home、五个默认广告过滤订阅的配置和 sing-box 分流规则。过滤列表正文和 sing-box 主程序联网下载。
 
 256 MiB NAND 还要容纳引导、系统数据、JFFS、UBI 开销和旧固件。下表按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各多留 1 MiB，在三种块与页大小组合下估算。
 
-| 保留的旧固件 | 写入 R34 后预计余量 |
+| 保留的旧固件 | 写入 R35 后预计余量 |
 | --- | --- |
 | 原厂 39437 | 36.42–38.87 MiB |
 | R14 | 10.66–12.84 MiB |
 | R15 | 20.18–22.52 MiB |
 | R16 至 R21 | 34.95–37.42 MiB |
-| R22 或 R33 | 39.38–41.90 MiB |
+| R22 或 R34 | 39.38–41.90 MiB |
 
-实际余量受分区、坏块、卷预留和写入顺序影响。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查，也可使用 [R34 只读空间估算脚本](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r34/check-r34-space.sh) 查看不同保留分区下的预计余量。**估算不能保证设备接受镜像或成功启动。请勿删除系统卷或绕过升级校验。**
+实际余量受分区、坏块、卷预留和写入顺序影响。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查，也可使用 [R35 只读空间估算脚本](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r35/check-r35-space.sh) 查看不同保留分区下的预计余量。**估算不能保证设备接受镜像或成功启动。请勿删除系统卷或绕过升级校验。**
 
 ## sing-box 主程序
 

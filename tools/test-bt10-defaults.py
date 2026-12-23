@@ -20,6 +20,7 @@ EXPECTED = {
     'fw_log_x': 'both',
     'misc_ping_x': '1',
     'fw_wl_enable_x': '1',
+    'bt10_latency': '1',
     'qos_enable': '1',
     'qos_type': '1',
     'TM_EULA': '0',

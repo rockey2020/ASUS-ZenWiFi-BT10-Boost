@@ -3806,6 +3806,9 @@ int main(int argc, char **argv)
 	if (argc == 2 && !strcmp(base, "rc") && !strcmp(argv[1], "--bt10-adguard") &&
 	    getppid() == 1 && geteuid() == 0)
 		return bt10_adguard_exec();
+	if (argc == 2 && !strcmp(base, "rc") && !strcmp(argv[1], "--bt10-latency") &&
+	    getppid() == 1 && geteuid() == 0)
+		return bt10_latency_main();
 #endif
 
 #if 0
