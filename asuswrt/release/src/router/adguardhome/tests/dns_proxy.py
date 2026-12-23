@@ -111,6 +111,8 @@ class Proxy(socketserver.BaseRequestHandler):
         kind = read(1)[0]
         if kind == 2:
             host = read(read(1)[0]).decode('ascii')
+        elif kind == 3:
+            host = socket.inet_ntop(socket.AF_INET6, read(16))
         else:
             assert kind == 1
             host = socket.inet_ntoa(read(4))

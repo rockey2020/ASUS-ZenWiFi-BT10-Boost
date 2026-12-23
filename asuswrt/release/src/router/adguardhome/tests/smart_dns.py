@@ -19,11 +19,22 @@ import tempfile
 import doh
 from dns_proxy import (ANSWER, HERE, LOCAL, PORT, SOURCE, USER, Proxy, adguard,
                        build, fixture, monitor, network, request, running, tls_fixture)
-from smoke import question
+from managed import api as adguard_api
+from smoke import question, resolve
 
 HOSTS = dict(zip(doh.BOOTSTRAPS[::2], doh.HOSTS))
 CN = {'223.5.5.5': 'dns.alidns.com', '1.12.12.12': 'doh.pub'}
 HOSTS.update(CN)
+DOMESTIC = [dict(host='domestic.example.net', ip='114.114.114.114', path='/region/cn')]
+INTERNATIONAL = [dict(host='primary.example.net', ip='2620:fe::fe', path='/family/first'),
+                 dict(host='secondary.example.net', ip='9.9.9.9'),
+                 dict(host='third.example.net', ip='149.112.112.112', path='/Third')]
+HOSTS.update({p['ip']: p['host'] for p in DOMESTIC + INTERNATIONAL})
+PATHS = {p['host']: p['path'] for p in DOMESTIC + INTERNATIONAL if 'path' in p}
+
+
+class HTTP6(doh.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 class Provider(doh.DoH):
@@ -32,7 +43,9 @@ class Provider(doh.DoH):
 
     def do_POST(self):
         host = self.headers['Host']
-        assert host == self.connection.sni and self.path == '/dns-query'
+        assert host == self.connection.sni and self.path == PATHS.get(host, '/dns-query')
+        if self.server.server_address[1] == 443:  # direct, outside the VLESS fixture
+            assert host == HOSTS[self.server.server_address[0]]
         assert self.headers['Content-Type'] == 'application/dns-message'
         wire = self.rfile.read(int(self.headers['Content-Length']))
         name, end = doh.decode(wire)
@@ -84,18 +97,20 @@ def test(box, agh, original):
         network(stack, original)
         work = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         cli = build(work, box, SOURCE/'geo/rules', SOURCE/'feeds')
-        doh.HOSTS.extend(CN.values())
+        doh.HOSTS[:] = HOSTS.values()
         tls, cert = tls_fixture(work)
         os.environ['SSL_CERT_FILE'] = str(cert)
-        _, plain, unused = monitor(stack, tls)
-        direct = []
+        _, plain, stock = monitor(stack, tls)
+        direct, direct_broken = [], set()
         for ip in HOSTS:
-            if ip in CN:
-                sp.run(['ip', 'address', 'add', ip + '/32', 'dev', 'lo'], check=True)
-            server = doh.ThreadingHTTPServer((ip, 443), Provider)
+            ipv6 = ':' in ip
+            if ip not in doh.BOOTSTRAPS:
+                sp.run(['ip', 'address', 'add', ip + ('/128' if ipv6 else '/32'), 'dev', 'lo']
+                       + (['nodad'] if ipv6 else []), check=True)
+            server = (HTTP6 if ipv6 else doh.ThreadingHTTPServer)((ip, 443), Provider)
             server.socket = tls.wrap_socket(server.socket, server_side=True)
             fixture(stack, server)
-            server.seen, server.broken = direct, set()
+            server.seen, server.broken = direct, direct_broken
 
         def endpoint():
             peer = fixture(stack, socketserver.ThreadingTCPServer((LOCAL, 0), Exit))
@@ -107,14 +122,14 @@ def test(box, agh, original):
         primary, fixed = endpoint(), endpoint()
         groups = [primary.seen, fixed.seen, direct]
 
-        def check(name, expected):
+        def check(name, expected, *, failure=False):
             for events in groups:
                 events.clear()
-            query(name, expected is not None)
+            query(name, expected is not None and not failure)
             assert all(not rows for rows in groups if rows is not expected), (name, groups)
             if expected is not None:
                 assert expected and all(q == name for _, q in expected), (name, groups)
-            assert not plain and not unused
+            assert not plain and not stock
 
         policy = dict(enabled=True, fallback=0, rules=[
             dict(country='CN', target=0), dict(country='HK', target=fixed.id),
@@ -183,7 +198,74 @@ def test(box, agh, original):
         with running(cli, box), adguard(agh, work, cert, proxy=True):
             assert all(url.startswith('sdns://') for url in doh.control('dns_info')['upstream_dns'])
         print('PASS explicit direct DNS and legacy stamped all-proxy DNS modes')
-        request(cli, 'routing', routing=dict(policy, dns='auto'))
+
+        # Keep the stock DoH and plaintext listeners live so any fallback to
+        # a built-in service is observable even when custom services fail.
+        providers = {'cn': DOMESTIC, 'global': INTERNATIONAL}
+        names = [p['host'] for p in INTERNATIONAL]
+        request(cli, 'routing', routing=dict(policy, dns='auto', doh=providers))
+        with running(cli, box), adguard(agh, work, cert, proxy=True):
+            adguard_api('/control/filtering/set_rules', {'rules': ['||blocked.example.hk^']})
+            for events in groups:
+                events.clear()
+            assert resolve(LOCAL, 53, False, 'blocked.example.hk') == '0.0.0.0'
+            assert not any(groups) and not plain and not stock
+            check('domestic.example.cn', direct)
+            assert direct == [(DOMESTIC[0]['host'], 'domestic.example.cn')]
+            direct_broken.add(DOMESTIC[0]['host'])
+            check('failed.example.cn', direct, failure=True)
+            assert direct == [(DOMESTIC[0]['host'], 'failed.example.cn')]
+            direct_broken.clear()
+            check('custom.example.hk', fixed.seen)
+            assert fixed.seen == [(names[0], 'custom.example.hk')]
+            check('direct.example.org', direct)
+            assert direct == [(names[0], 'direct.example.org')]
+            fixed.broken.update(names[:2])
+            check('ordered.example.hk', fixed.seen)
+            assert [host for host, _ in fixed.seen] == names, groups
+            fixed.broken.add(names[2])
+            check('exhausted.example.hk', fixed.seen, failure=True)
+            assert [host for host, _ in fixed.seen] == names, groups
+            fixed.broken.clear()
+            check('nxdomain.custom.example.hk', fixed.seen)
+            assert len(fixed.seen) == 1
+        print('PASS custom DoH TLS, paths, IPv6, filtering, ordered retries and no implicit fallback')
+
+        request(cli, 'stop')
+        with adguard(agh, work, cert):
+            info = doh.control('dns_info')
+            assert info['upstream_dns'] == [f'https://{h}/dns-query' for h in doh.HOSTS[:3]]
+            assert info['bootstrap_dns'] == doh.BOOTSTRAPS
+            query(doh.NAME)
+            assert plain and all(name in doh.HOSTS[:3] for _, name in plain)
+            assert stock and all(host in doh.HOSTS[:3] for host, _, _ in stock)
+        plain.clear()
+        stock.clear()
+        request(cli, 'start')
+        print('PASS client stop restores independent AdGuard Home upstreams')
+
+        # Older clients send no DoH field. Changing modes must preserve
+        # custom providers, even without active region or domain rules.
+        for mode, enabled, expected in [('proxy', True, primary.seen),
+                                        ('auto', False, primary.seen),
+                                        ('direct', True, direct)]:
+            name = mode + '.example.cn'
+            request(cli, 'routing', routing=dict(policy, dns=mode, enabled=enabled, custom=[]))
+            with running(cli, box), adguard(agh, work, cert, proxy=True):
+                check(name, expected)
+                assert expected == [(names[0], name)], groups
+        print('PASS all-proxy, global and all-direct DNS honor custom international providers')
+        request(cli, 'routing', routing=dict(policy, dns='auto', doh={'cn': DOMESTIC}))
+        with running(cli, box), adguard(agh, work, cert, proxy=True):
+            check('partial.example.hk', fixed.seen)
+            assert fixed.seen == [(doh.HOSTS[0], 'partial.example.hk')]
+            check('partial.example.cn', direct)
+            assert direct == [(DOMESTIC[0]['host'], 'partial.example.cn')]
+        request(cli, 'routing', routing=dict(policy, dns='auto', doh={}))
+        with running(cli, box), adguard(agh, work, cert, proxy=True):
+            check('reset.example.cn', direct)
+            assert direct == [(CN['223.5.5.5'], 'reset.example.cn')]
+        print('PASS independent provider reset and full return to built-in DoH')
         profile = work / 'jffs/bt10-singbox/profile.json'
         saved = json.loads(profile.read_text())
         # Before R33 only the active pair was pinned. A fixed node cannot

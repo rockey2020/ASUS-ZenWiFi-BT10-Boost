@@ -30,7 +30,7 @@ static int dns_pinned(Json *profile, int id)
 	return ok;
 }
 
-struct smart_provider { const char *ip, *host; };
+struct smart_provider { const char *ip, *host, *path; };
 
 /* Literal dial destinations eliminate bootstrap recursion. Preserve HTTPS
  * authority, SNI, and system certificate validation for every provider. */
@@ -42,6 +42,7 @@ static void smart_server(Json *servers, const char *tag, const char *out,
 	Json *server=parse("{\"type\":\"https\",\"tls\":{\"enabled\":true}}");
 	json_object_object_add(server,"tag",json_object_new_string(tag));
 	json_object_object_add(server,"server",json_object_new_string(provider->ip));
+	if (provider->path) json_object_object_add(server,"path",json_object_new_string(provider->path));
 	json_object_object_add(get(server,"tls"),"server_name",json_object_new_string(provider->host));
 	/* An explicit direct rule uses the native DNS transport's direct dialer.
 	 * Do not require a direct application outbound or change business routes. */
@@ -56,20 +57,28 @@ static void smart_path(Json *dns, Json *profile, int target, const char *field,
                        const char *name, int domestic)
 {
 	static const struct smart_provider standard[]={
-		{"1.1.1.1","dns.cloudflare.com"}, {"8.8.8.8","dns.google"},
-		{"208.67.222.222","doh.opendns.com"}
+		{"1.1.1.1","dns.cloudflare.com",NULL}, {"8.8.8.8","dns.google",NULL},
+		{"208.67.222.222","doh.opendns.com",NULL}
 	};
 	static const struct smart_provider mainland[]={
-		{"223.5.5.5","dns.alidns.com"}, {"1.12.12.12","doh.pub"}
+		{"223.5.5.5","dns.alidns.com",NULL}, {"1.12.12.12","doh.pub",NULL}
 	};
 	Json *rules=get(dns,"rules");
 	char out[32], tag[48];
 	if (target>0 && !dns_pinned(profile,target)) target=-1;
 	node_tag(out,sizeof(out),target,number(profile,"active"),0);
-	int local=domestic && !target, n=local ? 2 : 3;
+	int local=domestic && !target;
+	Json *providers=get(get(get(profile,"routing"),"doh"),local ? "cn" : "global");
+	/* A configured group replaces all defaults for this path. Never
+	 * append public resolvers when the user's last provider fails. */
+	int n=providers ? count(providers) : (local ? 2 : 3);
 	for (int i=0; i<n; ++i) {
 		snprintf(tag,sizeof(tag),"dns-%s-%d",local ? "cn" : out,i);
-		smart_server(get(dns,"servers"),tag,out,(local ? mainland : standard)+i);
+		if (providers) {
+			Json *item=json_object_array_get_idx(providers,i);
+			struct smart_provider custom={str(item,"ip"),str(item,"host"),doh_path(item)};
+			smart_server(get(dns,"servers"),tag,out,&custom);
+		} else smart_server(get(dns,"servers"),tag,out,(local ? mainland : standard)+i);
 		Json *rule=parse("{\"inbound\":\"smart-dns\",\"remove_client_subnet\":true,\"timeout\":\"2s\"}");
 		if (field) json_object_object_add(rule,field,json_object_new_string(name));
 		json_object_object_add(rule,"action",json_object_new_string(i+1<n ? "evaluate" : "route"));
@@ -87,14 +96,16 @@ static int smart_dns(Json *root, Json *profile)
 	Json *policy=get(profile,"routing"), *custom=get(policy,"custom"), *geo=get(policy,"rules");
 	int regional=json_object_get_boolean(get(policy,"enabled"));
 	const char *mode=str(policy,"dns");
+	Json *standard=get(get(policy,"doh"),"global");
+	int proxy_only=!strcmp(mode,"proxy");
 	if (!get(profile,"nodes") || !json_object_get_boolean(get(profile,"enabled")) ||
-	    !strcmp(mode,"proxy")) return 1;
+	    (proxy_only && !standard)) return 1;
 
 	Json *dns=get(root,"dns");
 	Json *rules=json_object_new_array();
 	json_object_object_add(dns,"rules",rules);
-	if (!strcmp(mode,"direct")) {
-		smart_path(dns,profile,0,NULL,NULL,0);
+	if (proxy_only || !strcmp(mode,"direct")) {
+		smart_path(dns,profile,proxy_only ? -1 : 0,NULL,NULL,0);
 	} else {
 		/* Addresses are unknown before lookup. Only explicit domain rules
 		 * are eligible here, in exactly the same order as business rules. */
@@ -138,7 +149,7 @@ static int smart_dns(Json *root, Json *profile)
 		}
 		/* Keep the R32 stamped tunnel for global/default-only routing. A
 		 * direct regional fallback is NOT an opt-in to disclose unknown names. */
-		if (!count(rules) && fallback==-1) {
+		if (!count(rules) && fallback==-1 && !standard) {
 			json_object_object_del(dns,"rules");
 			return 1;
 		}

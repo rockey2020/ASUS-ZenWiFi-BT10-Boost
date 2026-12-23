@@ -227,6 +227,43 @@
 </select></label>
 </div>
 <p class="sb-note" id="sb-smart-note"></p>
+<details id="sb-doh-panel">
+<summary>DNS 服务商<span id="sb-doh-state">默认</span></summary>
+<p>AdGuard Home 先过滤并查缓存。启用代理后，自定义组按列表顺序尝试加密解析。停用代理后使用 AdGuard Home 的上游设置。</p>
+<p class="sb-note">每组最多 3 项。点选现有服务商即可替换，选择“自定义”可填写其他 DoH 地址。</p>
+<template id="sb-doh-row">
+<div class="sb-doh-row">
+<select></select>
+<span class="sb-doh-ip"></span>
+<div class="sb-order"></div>
+<div class="sb-grid" hidden>
+<label>DoH 域名<input data-field="host" placeholder="dns.example.com" maxlength="253" autocapitalize="none" spellcheck="false"></label>
+<label>固定公网 IP<input data-field="ip" placeholder="IPv4 或 IPv6" maxlength="45" autocapitalize="none" spellcheck="false"></label>
+<label>路径<span>可选</span><input data-field="path" placeholder="/dns-query" maxlength="128" autocapitalize="none" spellcheck="false"></label>
+<p class="sb-wide">通过固定 IP 连接 HTTPS 443 端口，用域名校验证书。请勿填写账号、密码或密钥。</p>
+</div>
+<p role="alert" hidden></p>
+</div>
+</template>
+<div class="sb-doh-group" role="group" aria-labelledby="sb-doh-cn-title">
+<div class="sb-line sb-toolbar">
+<h3 id="sb-doh-cn-title">国内 DNS</h3>
+<button type="button" id="sb-doh-cn-reset">恢复默认</button>
+<button type="button" id="sb-doh-cn-add">添加</button>
+</div>
+<p>选择“跟随域名规则”并将中国大陆设为直连时，用于匹配的大陆域名。</p>
+<div id="sb-doh-cn"></div>
+</div>
+<div class="sb-doh-group" role="group" aria-labelledby="sb-doh-global-title">
+<div class="sb-line sb-toolbar">
+<h3 id="sb-doh-global-title">国际 DNS</h3>
+<button type="button" id="sb-doh-global-reset">恢复默认</button>
+<button type="button" id="sb-doh-global-add">添加</button>
+</div>
+<p>用于其他普通查询，包括“全部经主节点”和“全部直连”。</p>
+<div id="sb-doh-global"></div>
+</div>
+</details>
 <details id="sb-backup-panel">
 <summary>备用节点<span id="sb-backup-count"></span></summary>
 <p>同组优先匹配名称相同、末尾编号不同的节点。主节点也可选用已在分流中使用的节点。可在这里指定备用或关闭切换。</p>

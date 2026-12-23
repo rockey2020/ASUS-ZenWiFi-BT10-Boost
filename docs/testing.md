@@ -96,6 +96,8 @@ bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM
 
 ## sing-box 客户端与服务端
 
+自定义 DoH 的回归分三部分。`config.py` 检查两组数据的校验、旧页面写入兼容和恢复默认。`ui.py` 在浏览器中检查排序、保存、重载及窄屏错误提示。`smart_dns.py` 在隔离网络里使用本地 HTTPS 上游，检查证书域名、路径、过滤、同出口重试和全部失败时的行为。
+
 `ui.py` 用 Chromium 连到本机编译的配置处理器，覆盖首次接入模式、新版提示与升级确认、节点切换与测速行高、二维码图片导入、筛选与批量操作。测速回包和路由器状态使用模拟数据。`config.py` 和 `server.py` 另测批量请求的版本冲突、非法 ID、整批失败回滚及公网确认。
 
 在 `asuswrt/release/src/router` 下运行。将 `SING_BOX` 指向上游 v1.14.10 的主机版可执行文件。主机需要 C 编译器、pkg-config、json-c 和 OpenSSL 开发包、openssl 命令、curl 和上述隔离网络工具，网页测试还需要 Python Playwright 和 Chromium。安装 Segno、zxing-cpp 和 Pillow 可运行二维码独立交叉验证。分享回连测试需要 zxing-cpp 和 Pillow，使用 Chromium 导出 PNG，从二维码独立重建客户端并在隔离网络连接服务端。可通过 `JSON_C_FLAGS` 指定用主机编译的 SDK json-c 头文件路径和静态库。透明代理测试使用 iptables-legacy，需要内核支持 IPv4 和 IPv6 TPROXY、策略路由及 MAC 匹配。

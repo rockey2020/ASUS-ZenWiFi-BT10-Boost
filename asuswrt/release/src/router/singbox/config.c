@@ -1,5 +1,5 @@
-/* Shared by BT10 httpd and rc. The browser controls node pairs and region assignments, never the
- * listeners, DNS policy, executable arguments, paths, or kernel routes. */
+/* Shared by BT10 httpd and rc. Only validated node pairs, policy and DoH
+ * providers are accepted. Listeners and kernel routes remain firmware-owned. */
 #include "config.h"
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -1048,7 +1048,9 @@ static const char *apply_change(Json *catalog, Json *p, const char *action, int 
 		*draft_check = *id!=number(catalog,"active") &&
 			!(json_object_get_boolean(get(policy,"enabled")) && referenced(policy,*id));
 	} else if (!strcmp(action,"routing") && fields(p,"action routing")) {
-		Json *next=get(p,"routing");
+		Json *next=get(p,"routing"), *doh=NULL;
+		if (json_object_is_type(next,json_type_object) && json_object_object_get_ex(next,"doh",&doh) &&
+		    (!doh || !valid_doh(doh))) return "Invalid DNS provider";
 		if (!valid_regions(catalog,next)) return "Invalid region or target";
 		/* A cached older WebUI only edits regions. Clearing a list requires []. */
 		if (!get(next,"bypass")) copy_key(next,policy,"bypass");
@@ -1056,6 +1058,9 @@ static const char *apply_change(Json *catalog, Json *p, const char *action, int 
 		if (!get(next,"guard")) copy_key(next,policy,"guard");
 		if (!get(next,"fast")) copy_key(next,policy,"fast");
 		if (!get(next,"dns")) copy_key(next,policy,"dns");
+		/* Omission preserves saved providers. Reset restores the old on-disk schema. */
+		if (!doh) copy_key(next,policy,"doh");
+		else if (!get(doh,"cn") && !get(doh,"global")) json_object_object_del(next,"doh");
 		if (!get(next,"backups")) copy_key(next,policy,"backups");
 		if (!valid_bypass(get(next,"bypass"))) return "Invalid device list";
 		if (!valid_custom(catalog,get(next,"custom"))) return "Invalid custom rule";

@@ -837,6 +837,7 @@
             "Invalid region or target":"地区或出口无效，请检查分流规则。",
             "Invalid device list":"请检查设备 MAC 地址，最多可关闭 64 台设备。",
             "Invalid custom rule":"请检查自定义域名和 IP 段，最多可设置 64 条规则。",
+            "Invalid DNS provider":"请检查 DNS 服务商的域名、固定公网 IP 和路径。每组可设置 1 至 3 个不同的地址。",
             "Invalid node or action":"节点或操作无效，请检查配置。",
             "Profile is unreadable":"无法读取已保存的配置，请检查 JFFS。",
             "No saved node to share":"没有可分享的已保存节点，请重新读取。",
@@ -1566,7 +1567,160 @@
         input.focus();
     };
 
+    const dohPresets = [
+        ["阿里 DNS", {host:"dns.alidns.com", ip:"223.5.5.5"}],
+        ["DNSPod", {host:"doh.pub", ip:"1.12.12.12"}],
+        ["Cloudflare", {host:"dns.cloudflare.com", ip:"1.1.1.1"}],
+        ["Google", {host:"dns.google", ip:"8.8.8.8"}],
+        ["OpenDNS", {host:"doh.opendns.com", ip:"208.67.222.222"}]
+    ];
+    const dohDefaults = {cn:dohPresets.slice(0,2).map(p => p[1]), global:dohPresets.slice(2).map(p => p[1])};
+    let dohBaseline;
+
+    function dohValue(row) {
+        const preset = dohPresets.find(([,p]) => p.host === row.querySelector("select").value);
+        if (preset) return preset[1];
+        const [host,ip,path] = Array.from(row.querySelectorAll("input"), field => field.value.trim());
+        const provider = {host:host.toLowerCase(), ip};
+        if (path && path !== "/dns-query") provider.path = path;
+        return provider;
+    }
+
+    function addProvider(group, provider = {}) {
+        const id = "doh-" + group, list = el(id);
+        const row = el("doh-row").content.firstElementChild.cloneNode(true);
+        const select = row.querySelector("select"), fields = row.querySelector(".sb-grid");
+        const title = el(id + "-title").textContent;
+        for (const [name,p] of dohPresets) select.add(new Option(name,p.host));
+        select.add(new Option("自定义", "custom"));
+        const preset = dohPresets.find(([,p]) => sameValue(p,provider));
+        select.value = preset ? provider.host : "custom";
+        if (!preset) {
+            for (const input of fields.querySelectorAll("input")) input.value = provider[input.dataset.field] || "";
+        }
+        select.onchange = () => {
+            fields.hidden = select.value !== "custom";
+            row.querySelector(".sb-doh-ip").textContent = fields.hidden ? dohValue(row).ip : "";
+        };
+        select.onchange();
+        fields.oninput = () => updateStrategy();
+        for (const [action,label] of [["up","上移"],["down","下移"],["delete","移除"]]) {
+            const button = rowAction(action,label,title);
+            button.onclick = () => {
+                const next = row.nextElementSibling, prev = row.previousElementSibling;
+                if (action === "delete") row.remove();
+                else if (action === "up") list.insertBefore(row,prev);
+                else list.insertBefore(next,row);
+                updateStrategy();
+                if (action === "delete") (next || prev).querySelector("select").focus();
+                else (button.disabled ? select : button).focus();
+            };
+            row.querySelector(".sb-order").append(button);
+        }
+        list.append(row);
+        return select;
+    }
+
+    function showProviders(group, providers) {
+        const list = el("doh-" + group);
+        list.textContent = "";
+        for (const provider of providers || dohDefaults[group]) addProvider(group,provider);
+        // An explicitly ordered list can match the stock addresses. Only
+        // reset it on request, since the default may use AGH load balancing.
+        list.dataset.pinnedOrder = providers && sameValue(Array.from(list.children,dohValue),dohDefaults[group]) ? "1" : "0";
+    }
+
+    for (const group of Object.keys(dohDefaults)) {
+        const id = "doh-" + group;
+        el(id + "-add").onclick = () => {
+            const select = addProvider(group);
+            updateStrategy();
+            select.focus();
+        };
+        el(id + "-reset").onclick = () => {
+            showProviders(group);
+            updateStrategy();
+            el(id).querySelector("select").focus();
+        };
+    }
+
+    function dohDraft() {
+        const result = {};
+        for (const group of Object.keys(dohDefaults)) {
+            const id = "doh-" + group, rows = Array.from(el(id).children);
+            rows.forEach((row,i) => {
+                row.querySelector("select").setAttribute("aria-label", el(id + "-title").textContent + " 服务商 " + (i+1));
+                row.querySelector("[data-action=up]").disabled = i === 0;
+                row.querySelector("[data-action=down]").disabled = i === rows.length-1;
+                row.querySelector("[data-action=delete]").disabled = rows.length === 1;
+                row.lastElementChild.hidden = true;
+                for (const field of row.querySelectorAll("[aria-invalid]")) field.removeAttribute("aria-invalid");
+            });
+            const values = rows.map(dohValue);
+            if (el(id).dataset.pinnedOrder === "1" || !sameValue(values,dohDefaults[group])) result[group] = values;
+            el(id + "-add").disabled = rows.length >= 3;
+            el(id + "-reset").disabled = !result[group];
+        }
+        el("doh-state").textContent = !Object.keys(result).length ? "默认" :
+            result.cn && result.global ? "均已自定义" : result.cn ? "国内已自定义" : "国际已自定义";
+        return result;
+    }
+
+    function dohAddress(ip) {
+        const bad = "请填写服务商的固定公网 IPv4 或 IPv6 地址。";
+        requireValue(ip.includes(":") || /^[\d.]+$/.test(ip),bad);
+        requireValue(!ip.includes("/"),bad);
+        const address = destination(ip);
+        if (ip.includes(":")) {
+            const [a,b] = address.split(":").map(x => parseInt(x || "0",16));
+            requireValue(a >= 0x2000 && a < 0x4000 && a !== 0x2002 &&
+                !(a === 0x2001 && (b < 0x200 || b === 0xdb8)) && !(a === 0x3fff && b < 0x1000),bad);
+        } else {
+            const [a,b,c] = address.split(".").map(Number);
+            requireValue(a > 0 && a < 224 && a !== 10 && a !== 127 && !(a === 100 && b >= 64 && b < 128) &&
+                !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b < 32) &&
+                !(a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99))) &&
+                !(a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) &&
+                !(a === 203 && b === 0 && c === 113),bad);
+        }
+        return address;
+    }
+
+    function checkProviders() {
+        for (const group of Object.keys(dohDefaults)) {
+            const seen = new Set();
+            for (const row of el("doh-" + group).children) {
+                const {host,ip,path = "/dns-query"} = dohValue(row);
+                const fields = row.querySelectorAll("input");
+                let field = fields[0];
+                try {
+                    requireValue(/^[a-z\d.-]+$/.test(host) && !host.endsWith(".") && !/^[\d.]+$/.test(host) &&
+                        destination(host) === host, "请填写 DoH 证书域名，无需协议、端口或路径。");
+                    field = fields[1];
+                    const address = dohAddress(ip);
+                    field = fields[2];
+                    requireValue(/^\/[a-z\d._~\/-]*$/i.test(path) && !path.includes("//") &&
+                        !path.split("/").some(s => s === "." || s === ".."), "路径应以 / 开头，不能包含查询参数、连续斜杠或相对目录。");
+                    field = row.querySelector("select");
+                    const key = host + " " + address + " " + path;
+                    requireValue(!seen.has(key), "同组已有相同的 DNS 地址，请修改或移除。");
+                    seen.add(key);
+                } catch (e) {
+                    el("smart").open = el("doh-panel").open = true;
+                    row.lastElementChild.textContent = e.message;
+                    row.lastElementChild.hidden = false;
+                    field.setAttribute("aria-invalid","true");
+                    field.focus();
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     function showSmart(policy) {
+        for (const group of Object.keys(dohDefaults)) showProviders(group,(policy.doh || {})[group]);
+        dohBaseline = dohDraft();
         el("smart-dns").value = policy.dns || "auto";
         el("smart-guard").value = String(policy.guard === undefined ? 1 : policy.guard);
         el("smart-fast").value = policy.fast === false ? "0" : "1";
@@ -1598,6 +1752,8 @@
         const backups = Array.from(el("backups").querySelectorAll("select"), s =>
             ({id:Number(s.dataset.id), target:Number(s.value)})).filter(b => b.target >= 0);
         const prior = saved.routing;
+        const doh = dohDraft();
+        if (Object.keys(doh).length || prior.doh) draft.doh = doh;
         if (dns !== "auto" || prior.dns !== undefined) draft.dns = dns;
         if (guard !== 1 || prior.guard !== undefined) draft.guard = guard;
         if (!fast || prior.fast !== undefined) draft.fast = fast;
@@ -1650,6 +1806,7 @@
         const excluded = previous.bypass || [];
         routeEdits = draft.enabled !== previous.enabled || draft.fallback !== previous.fallback ||
             ["guard","fast","dns"].some(k => draft[k] !== previous[k]) ||
+            !sameValue(draft.doh || {}, dohBaseline) ||
             !sameValue(draft.backups || [], previous.backups || []) ||
             !sameValue(draft.rules, previous.rules) || !sameValue(draft.custom || [], previous.custom || []) ||
             bypass.size !== excluded.length || excluded.some(mac => !bypass.has(mac));
@@ -1753,7 +1910,7 @@
                 return;
             }
         }
-        send("routing", {routing:policy});
+        if (checkProviders()) send("routing", {routing:policy});
     };
 
     function accessChanged() {

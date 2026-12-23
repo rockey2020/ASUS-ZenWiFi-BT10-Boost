@@ -51,6 +51,113 @@ def json_flags(root):
     return ["-I", src, *(src / (m + ".c") for m in modules.split())]
 
 
+def test_dns_providers(page, profile, post, calls):
+    """Only edit provider groups. No live node or network access is needed."""
+    sb = lambda name: page.locator("#sb-" + name)
+    cn = sb("doh-cn").locator(".sb-doh-row")
+    abroad = sb("doh-global").locator(".sb-doh-row")
+
+    def open_panel():
+        for panel in ("smart", "doh-panel"):
+            if not sb(panel).evaluate("d => d.open"):
+                sb(panel).locator("summary").first.click()
+
+    def reload():
+        page.reload()
+        expect(sb("empty")).to_be_visible()
+        sb("route-tab").click()
+        open_panel()
+        expect(sb("route-actions")).to_be_hidden()
+
+    def names(rows):
+        return rows.locator("select").evaluate_all("items => items.map(s => s.value)")
+
+    def save():
+        submitted = post("route-save", "routing")["routing"]
+        expect(sb("route-actions")).to_be_hidden()
+        assert json.loads(profile.read_bytes())["routing"].get("doh", {}) == submitted["doh"]
+        return submitted["doh"]
+
+    open_panel()
+    domestic = ["dns.alidns.com", "doh.pub"]
+    international = ["dns.cloudflare.com", "dns.google", "doh.opendns.com"]
+    assert names(cn) == domestic and names(abroad) == international
+    expect(sb("route-actions")).to_be_hidden()
+    before, count = profile.read_bytes(), len(calls)
+    cn.last.locator("select").select_option(domestic[0])
+    sb("route-save").click()
+    expect(cn.locator("[role=alert]:visible").first).to_be_visible()
+    sb("route-reset").click()
+    assert names(cn) == domestic
+    expect(sb("route-actions")).to_be_hidden()
+
+    page.set_viewport_size({"width": 320, "height": 760})
+    sb("doh-cn-add").click()
+    expect(cn).to_have_count(3)
+    expect(sb("doh-cn-add")).to_be_disabled()
+    provider = dict(host="resolver.example.org", ip="2606:4700:4700::1111", path="/custom/dns-query")
+    fields = {k: cn.last.locator(f'input[data-field="{k}"]') for k in provider}
+    for key, value in provider.items():
+        fields[key].fill(value)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    for key, invalid in (("host", "https://bad.test"), ("ip", "127.0.0.1"), ("path", "/a/../b")):
+        fields[key].fill(invalid)
+        sb("route-save").click()
+        expect(cn.last.locator("[role=alert]:visible")).to_be_visible()
+        fields[key].fill(provider[key])
+    assert profile.read_bytes() == before and len(calls) == count
+    cn.last.locator("[data-action=up]").click()
+    assert names(cn) == [domestic[0], "custom", domestic[1]]
+    abroad.first.locator("[data-action=delete]").click()
+    abroad.first.locator("[data-action=delete]").click()
+    expect(abroad).to_have_count(1)
+    expect(abroad.first.locator("[data-action=delete]")).to_be_disabled()
+    abroad.first.locator("select").select_option("dns.google")
+    saved = save()
+    assert saved["cn"][1] == provider
+    assert [x["host"] for x in saved["global"]] == ["dns.google"]
+    assert saved["global"][0]["ip"] == "8.8.8.8"
+    reload()
+    assert names(cn) == [domestic[0], "custom", domestic[1]] and names(abroad) == ["dns.google"]
+    for key, value in provider.items():
+        expect(cn.nth(1).locator(f'input[data-field="{key}"]')).to_have_value(value)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.set_viewport_size({"width": 1100, "height": 960})
+    for mode in ("proxy", "direct", "auto"):
+        sb("smart-dns").select_option(mode)
+        assert save() == saved
+    sb("doh-cn-reset").click()
+    assert save() == {"global": saved["global"]}
+    reload()
+    assert names(cn) == domestic and names(abroad) == ["dns.google"]
+    sb("doh-global-reset").click()
+    assert save() == {}
+    reload()
+    assert names(cn) == domestic and names(abroad) == international
+    print("PASS DoH groups, invalid fields, priority, 320px, reload, mode changes and independent defaults")
+
+    # An API client may explicitly pin the stock servers in this order.
+    # Keep that routing choice distinct from the load-balanced default.
+    explicit = {"global": [dict(host=h, ip=ip) for h,ip in zip(international,
+                                      ["1.1.1.1", "8.8.8.8", "208.67.222.222"])]}
+    catalog = json.loads(profile.read_bytes())
+    catalog["routing"]["doh"] = explicit
+    profile.write_text(json.dumps(catalog))
+    reload()
+    expect(sb("doh-state")).to_have_text("国际已自定义")
+    expect(sb("doh-global-reset")).to_be_enabled()
+    sb("smart-dns").select_option("proxy")
+    assert save() == explicit
+    reload()
+    sb("smart-dns").select_option("auto")
+    sb("doh-global-reset").click()
+    assert save() == {}
+    assert "doh" not in json.loads(profile.read_bytes())["routing"]
+    reload()
+    expect(sb("doh-state")).to_have_text("默认")
+    print("PASS explicit stock DoH order survives edits and can be reset for downgrade")
+
+
 def test(browser, root, editor_test=None, cli_source=None):
     (root / "var/run").mkdir(parents=True)
     (root / "jffs").mkdir()
@@ -1730,6 +1837,7 @@ def test(browser, root, editor_test=None, cli_source=None):
     global_proxy.click()
     post("route-save", "routing")
     assert not reads[-1]["routing"]["enabled"]
+    test_dns_providers(page, profile, post, calls)
 
     # A damaged profile must still expose the recovery action in the list
     # view, with the correct upstream status and without rewriting JFFS.

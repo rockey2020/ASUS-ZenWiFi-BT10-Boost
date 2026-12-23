@@ -37,6 +37,24 @@ static int valid_bypass(Json *list)
 	return 1;
 }
 
+static int normalize_domain(char *name)
+{
+	if (strlen(name)>253 || !strchr(name,'.')) return 0;
+	int label=0, letters=0;
+	for (char *c=name; *c; ++c) {
+		if (*c=='.') {
+			if (!label || c[-1]=='-') return 0;
+			label=letters=0;
+			continue;
+		}
+		if (*c>='A' && *c<='Z') *c+='a'-'A';
+		if (*c>='a' && *c<='z') letters=1;
+		else if (!(*c>='0' && *c<='9') && !(*c=='-' && label)) return 0;
+		if (++label>63) return 0;
+	}
+	return letters && name[strlen(name)-1]!='-';
+}
+
 /* Normalize suffixes, literals and networks before checking for duplicates.
  * Never silently broaden a mistyped host/prefix to its enclosing network. */
 static int normalize_destination(Json *rule)
@@ -67,20 +85,7 @@ static int normalize_destination(Json *rule)
 		if (bits || af==AF_INET6) return 0;
 		size_t len=strlen(name);
 		if (len && name[len-1]=='.') name[--len]=0;
-		if (len>253 || !strchr(name,'.')) return 0;
-		int label=0, letters=0;
-		for (char *c=name; *c; ++c) {
-			if (*c=='.') {
-				if (!label || c[-1]=='-') return 0;
-				label=letters=0;
-				continue;
-			}
-			if (*c>='A' && *c<='Z') *c+='a'-'A';
-			if (*c>='a' && *c<='z') letters=1;
-			else if (!(*c>='0' && *c<='9') && !(*c=='-' && label)) return 0;
-			if (++label>63) return 0;
-		}
-		if (!letters || name[len-1]=='-') return 0;
+		if (!normalize_domain(name)) return 0;
 	}
 	if (strcmp(name,str(rule,"value")))
 		json_object_object_add(rule,"value",json_object_new_string(name));
@@ -108,6 +113,75 @@ static int uses_custom(Json *routing, int id)
 	for (int i=0;i<count(list);++i)
 		if (number(json_object_array_get_idx(list,i),"target")==id) return 1;
 	return 0;
+}
+
+/* A provider is a public HTTPS endpoint, never a system resolver, LAN
+ * service or loopback listener. Pin the dial address to avoid DNS recursion. */
+static int doh_address(const char *ip, char *canonical)
+{
+	struct in_addr v4;
+	struct in6_addr v6;
+	if (inet_pton(AF_INET,ip,&v4)==1) {
+		const unsigned char *a=(const unsigned char *)&v4.s_addr;
+		if (!a[0] || a[0]==10 || a[0]==127 || a[0]>=224 ||
+		    (a[0]==100 && (a[1]&192)==64) ||
+		    (a[0]==169 && a[1]==254) || (a[0]==172 && (a[1]&240)==16) ||
+		    (a[0]==192 && (a[1]==168 || (!a[1] && (!a[2] || a[2]==2)) ||
+		                   (a[1]==88 && a[2]==99))) ||
+		    (a[0]==198 && ((a[1]&254)==18 || (a[1]==51 && a[2]==100))) ||
+		    (a[0]==203 && !a[1] && a[2]==113)) return 0;
+		return inet_ntop(AF_INET,&v4,canonical,INET6_ADDRSTRLEN)!=NULL;
+	}
+	if (inet_pton(AF_INET6,ip,&v6)!=1) return 0;
+	const unsigned char *a=v6.s6_addr;
+	if ((a[0]&224)!=32 || (a[0]==0x20 && a[1]==2) ||
+	    (a[0]==0x20 && a[1]==1 && (a[2]<2 || (a[2]==0x0d && a[3]==0xb8))) ||
+	    (a[0]==0x3f && a[1]==0xff && a[2]<16)) return 0;
+	return inet_ntop(AF_INET6,&v6,canonical,INET6_ADDRSTRLEN)!=NULL;
+}
+
+static const char *doh_path(Json *item)
+{
+	return get(item,"path") ? str(item,"path") : "/dns-query";
+}
+
+static int valid_doh_group(Json *list)
+{
+	if (!list) return 1;
+	int n=count(list);
+	if (n<1 || n>3) return 0;
+	for (int i=0; i<n; ++i) {
+		Json *item=json_object_array_get_idx(list,i);
+		char name[254], ip[INET6_ADDRSTRLEN];
+		if (!fields(item,"host ip path") || !text_ok(get(item,"host"),sizeof(name)-1) ||
+		    !text_ok(get(item,"ip"),sizeof(ip)-1) || !doh_address(str(item,"ip"),ip) ||
+		    (get(item,"path") && !text_ok(get(item,"path"),128))) return 0;
+		strcpy(name,str(item,"host"));
+		if (!normalize_domain(name)) return 0;
+		const char *path=doh_path(item);
+		if (*path!='/' || path[strspn(path,"/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")])
+			return 0;
+		for (const char *part=path+1; *part; ) {
+			size_t len=strcspn(part,"/");
+			if (!len || (len==1 && *part=='.') || (len==2 && !strncmp(part,"..",2))) return 0;
+			part+=len;
+			if (*part) ++part;
+		}
+		for (int j=0; j<i; ++j) {
+			Json *old=json_object_array_get_idx(list,j);
+			if (!strcmp(name,str(old,"host")) && !strcmp(ip,str(old,"ip")) &&
+			    !strcmp(path,doh_path(old))) return 0;
+		}
+		if (strcmp(name,str(item,"host"))) json_object_object_add(item,"host",json_object_new_string(name));
+		if (strcmp(ip,str(item,"ip"))) json_object_object_add(item,"ip",json_object_new_string(ip));
+	}
+	return 1;
+}
+
+static int valid_doh(Json *doh)
+{
+	return !doh || (fields(doh,"cn global") && valid_doh_group(get(doh,"cn")) &&
+	                valid_doh_group(get(doh,"global")));
 }
 
 static int smart_settings_valid(Json *catalog, Json *policy)

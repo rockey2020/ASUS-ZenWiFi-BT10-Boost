@@ -276,6 +276,64 @@ with tempfile.TemporaryDirectory() as tmp:
     policy = dict(enabled=True,fallback=-1,rules=[dict(country="CN",target=0),dict(country="JP",target=2)])
     def routes(rev, **changes):
         return dict(action="routing",revision=rev,routing={**policy, **changes})
+
+    # Exercise the same API as the UI, including old clients that omit doh.
+    cn = dict(host="dns.alidns.com", ip="223.6.6.6")
+    other = dict(host="dns.quad9.net", ip="2620:fe::fe", path="/dns-query/test")
+    providers = {"cn":[cn], "global":[other, dict(host="dns.google",ip="8.8.4.4")]}
+    def render_dns():
+        sp.run([cli,"render"],check=True)
+        data = json.loads(runtime.read_bytes())["dns"]
+        return {x["tag"]: x for x in data["servers"] if x["type"]=="https"}
+    request(routes(2, doh=providers),notify=1)
+    assert request()["routing"]["doh"]==providers
+    servers = render_dns()
+    assert {x["server"] for x in servers.values()} == {"223.6.6.6","2620:fe::fe","8.8.4.4"}
+    assert servers["dns-cn-0"]["tls"]==dict(enabled=True,server_name=cn["host"])
+    assert "detour" not in servers["dns-cn-0"]
+    for out in ("proxy", "proxy-2"):
+        primary = servers["dns-"+out+"-0"]
+        assert primary["server"]==other["ip"] and primary["path"]==other["path"]
+        assert primary["detour"]==out and servers["dns-"+out+"-1"]["server"]=="8.8.4.4"
+    for mode in ("proxy","auto","direct"):
+        request(routes(request()["revision"],enabled=False,dns=mode),notify=1)
+        assert request()["routing"]["doh"]==providers
+        servers = render_dns()
+        assert len(servers)==2 and {x["server"] for x in servers.values()}=={"2620:fe::fe","8.8.4.4"}
+        assert all(x.get("detour","direct")==("direct" if mode=="direct" else "proxy")
+                   for x in servers.values())
+    request(routes(request()["revision"],dns="auto",doh={"cn":[cn]}),notify=1)
+    servers = render_dns()
+    assert {x["server"] for x in servers.values()}=={"223.6.6.6","1.1.1.1","8.8.8.8","208.67.222.222"}
+    request(routes(request()["revision"],doh={},enabled=False),notify=1)
+    assert not render_dns() and not (runtime.parent/"smart-dns").exists()
+    assert "doh" not in json.loads(profile.read_bytes())["routing"]
+    print("PASS independent DoH groups, priority, fixed IPv6, TLS, legacy edits, three DNS modes and reset")
+
+    revision = request()["revision"]
+    protected = profile.read_bytes()
+    bad_entries = [None, {}, dict(cn,insecure=True), dict(cn,detour="direct"), dict(cn,port=53)]
+    bad_entries += [dict(cn,ip=ip) for ip in (
+        "0.0.0.0","127.0.0.1","192.168.1.254","10.0.0.1","172.17.1.1","100.64.0.1","169.254.1.1",
+        "224.0.0.1","1.1.1.1:53","1.1.1.1\x00","example.com","::1","::ffff:127.0.0.1","fd00::1",
+        "fe80::1%lo","ff02::1","2001:db8::1","2002:7f00:1::")]
+    bad_entries += [dict(cn,host=h) for h in (
+        "", "1.1.1.1", "a..test", "a-.test", "a.test.", "a."+"x"*64, "https://dns.test", "a.test\x00b")]
+    bad_entries += [dict(cn,path=p) for p in (
+        "", "dns-query", "//example.org", "/a/../b", "/.", "/a?secret", "/a#b", "/x\r\n", "/"+"x"*128)]
+    bad_groups = [None, False, [], {"extra":[]}, {"cn":[]}, {"global":None}, {"cn":[cn]*4},
+                  {"cn":[cn, dict(cn,host=cn["host"].upper(),path="/dns-query")]},
+                  {"global":[other,dict(other,ip="2620:fe:0:0:0:0:0:fe")]}]
+    for invalid in bad_groups + [{"global":[cn,entry]} for entry in bad_entries]:
+        assert request(routes(revision,doh=invalid),False)["error"]=="Invalid DNS provider"
+    assert profile.read_bytes()==protected
+    damaged = json.loads(protected)
+    damaged["routing"]["doh"] = {"cn":[dict(cn,ip="127.0.0.1")]}
+    profile.write_text(json.dumps(damaged))
+    assert dns_mode()==-1 and request()["unreadable"] and sp.run([cli,"render"]).returncode
+    profile.write_bytes(stored)
+    print("PASS invalid DoH edits are atomic and invalid on-disk endpoints fail closed")
+
     for invalid in [routes(2,boost=[dict(source="dw-cn",target=2)]),routes(2,fallback=99),routes(2,rules=policy["rules"]*2),
                     routes(2,rules=[dict(country=c,target=0) for c in old["regions"][:65]]),
                     routes(2,rules=[dict(country="JP",target=9)]),
