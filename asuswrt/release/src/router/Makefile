@@ -3930,6 +3930,15 @@ endif
 
 rc: shared libev-4.33 $(if $(BCM_502L07P2),ethctl_lib) nvram$(BCMEX)$(EX7) libdisk $(if $(RTCONFIG_LIB_CODB),libcodb) $(if $(RTCONFIG_FBWIFI),fb_wifi) $(if $(RTCONFIG_QTN),libqcsapi_client) $(if $(CONFIG_LIBBCM),libbcm) $(if $(RTCONFIG_BWDPI),bwdpi_source) $(if $(RTCONFIG_USB_SMS_MODEM),smspdu) $(if $(RTCONFIG_OPENVPN),libvpn) $(if $(RTCONFIG_LANTIQ),libfapi-0.1) $(if $(RTCONFIG_CFGSYNC), $(CFGSYNC_PKG) $(if $(RTCONFIG_AMAS), amas-utils) $(if $(RTCONFIG_LANTIQ),hostapd-2.6)) json-c $(if $(or $(RTCONFIG_FRS_LIVE_UPDATE),$(RTCONFIG_FRS_FEEDBACK),$(RTCONFIG_URLFW),$(RTCONFIG_SOFTWIRE46)), curl) $(RC_EXT_PKG) $(if $(RTCONFIG_BRCM_HOSTAPD),wpa_supplicant-2.7) $(if $(RTCONFIG_MXL371X),mxl371x_sdk) libwebapi
 
+ifeq ($(BUILD_NAME),BT10)
+# bt10-geo-update and bt10-core include generated zconf.h and link libcurl.
+# A direct mk-rc or mk-httpd does not inherit the full firmware's package order.
+rc: zlib curl $(if $(RTCONFIG_LIBASC),libasc)
+httpd: $(if $(RTCONFIG_LETSENCRYPT),libletsencrypt)
+# curl's configure probes the staged headers before the curl recipe runs.
+curl/Makefile: | $(if $(or $(RTCONFIG_OPENSSL11),$(RTCONFIG_OPENSSL10)),openssl)
+endif
+
 rc-install:
 	$(MAKE) -C rc INSTALLDIR=$(INSTALLDIR)/rc install
 
