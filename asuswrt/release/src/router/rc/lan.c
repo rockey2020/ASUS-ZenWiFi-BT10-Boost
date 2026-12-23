@@ -24,6 +24,9 @@
 
 #include <shared.h>
 #include <rc.h>
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+#include <bt10_onboarding.h>
+#endif
 #ifndef UU_INT
 typedef u_int64_t u64;
 typedef u_int32_t u32;
@@ -1597,6 +1600,9 @@ void start_lan(void)
 #endif
 
 #ifdef CONFIG_BCMWL5
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+	bt10_prepare_ob_channel();
+#endif
 	init_wl_compact();
 	wlconf_pre();
 
@@ -5352,6 +5358,9 @@ void start_lan_wl(void)
 #endif
 
 #ifdef CONFIG_BCMWL5
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+	bt10_prepare_ob_channel();
+#endif
 	init_wl_compact();
 	wlconf_pre();
 #ifdef RTCONFIG_AMAS

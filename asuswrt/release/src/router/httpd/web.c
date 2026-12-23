@@ -63,6 +63,9 @@
 #include <common.h>
 #include <shared.h>
 #include <rtstate.h>
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+#include <bt10_onboarding.h>
+#endif
 #include <timezone.h>
 #include <nvram_config.h>
 
@@ -5351,6 +5354,11 @@ int validate_apply(webs_t wp, json_object *root)
 			}
 		}
 
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+		/* Finish first-run setup before committing, including explicit Auto. */
+		bt10_finish_ob_channel(get_cgi_json("wl2_chanspec", root) != NULL ||
+			(nvram_match("wl_unit", "2") && get_cgi_json("wl_chanspec", root) != NULL));
+#endif
 		if (nvram_modified_wl) {
 			nvram_set("w_Setting", "1");
 			if(!nvram_get_int("nmp_db_delete")) {
