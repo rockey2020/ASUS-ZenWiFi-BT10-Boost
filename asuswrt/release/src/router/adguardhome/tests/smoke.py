@@ -5,7 +5,6 @@ import http.client
 import re
 import os
 from pathlib import Path
-import shutil
 import socket
 import socketserver
 import struct
@@ -22,15 +21,13 @@ ANSWER = "192.0.2.42"
 NAME = "allowed.example.org"
 
 
-# One domain specific to each pinned registry snapshot.
-FILTER_DOMAINS = {21: "ad.1kxun.com", 48: "ad.163.com", 1: "ad.bidrich.com",
-                  5: "ads.epltalk.com", 33: "ad.23blogs.com"}
+# Each mock download blocks a different name so a missing list fails the test.
+FILTER_DOMAINS = {n: f"ad-{n}.example.org" for n in (21, 48, 1, 5, 33)}
 
 
 @contextmanager
 def installed_filters():
-    # Run before creating the offline namespace. Set BT10_AGH_SHARE to reuse
-    # the build output instead of fetching a build-time asset for each run.
+    # Check the installation before entering the offline namespace.
     with tempfile.TemporaryDirectory() as tmp:
         if os.environ.get("BT10_AGH_SHARE"):
             share = Path(os.environ["BT10_AGH_SHARE"]).resolve(strict=True)
@@ -38,19 +35,24 @@ def installed_filters():
             subprocess.run(["sh", PACKAGE / "install.sh", tmp], check=True)
             share = Path(tmp) / "usr/share/adguardhome"
         assert (share / "AdGuardHome.yaml").read_bytes() == (PACKAGE / "AdGuardHome.yaml").read_bytes()
+        assert not list(share.glob("[0-9]*.txt")), "packaged filter snapshots"
+        assert not list(share.glob("filter_*.txt")), "packaged filter snapshots"
         yield share
 
 
-def seed_filters(work, share, template):
-    ids = re.findall(r"^  - enabled: true\n    id: (\d+)\n", template, re.M)
-    assert list(map(int, ids)) == list(FILTER_DOMAINS)
+def mock_downloads(work, template):
+    """Model the RAM cache after all five subscriptions have downloaded."""
+    ids = re.findall(r"^  - enabled: true\n    id: (\d+)\n    name: .*\n    url: (\S+)$", template, re.M)
+    assert [int(ident) for ident, _ in ids] == list(FILTER_DOMAINS)
+    assert "filters_update_interval: 24" in template
     target = work / "data/filters"
     target.mkdir(parents=True)
-    for ident in ids:
-        url = f"https://adguardteam.github.io/HostlistsRegistry/assets/filter_{ident}.txt"
-        assert url in template
+    for ident, url in ids:
+        assert url == f"https://adguardteam.github.io/HostlistsRegistry/assets/filter_{ident}.txt"
         template = template.replace(url, f"http://127.0.0.1:1/filter_{ident}.txt")
-        shutil.copyfile(share / f"{ident}.txt", target / f"{ident}.txt")
+        name = FILTER_DOMAINS[int(ident)]
+        rule = f"0.0.0.0 {name}" if ident == "33" else f"||{name}^"
+        (target / f"{ident}.txt").write_text(f"{rule}\n||doubleclick.net^\n")
     return template.replace("filters_update_interval: 24", "filters_update_interval: 0")
 
 
@@ -120,7 +122,8 @@ class SmokeTest(unittest.TestCase):
             port = dns.getsockname()[1]
             http = web.getsockname()[1]
         config = work / "AdGuardHome.yaml"
-        template = (PACKAGE / "AdGuardHome.yaml").read_text()
+        with installed_filters() as share:
+            template = (share / "AdGuardHome.yaml").read_text()
         self.assertIn("dhcp:\n  enabled: false\n", template)
         # Refuse to run if the loopback overrides stop matching the template.
         for old, new in [
@@ -134,8 +137,7 @@ class SmokeTest(unittest.TestCase):
             template, count = re.subn(rf"^  {key}: .+$", f'  {key}: ["{LOCAL}:{upstream}"]',
                                       template, flags=re.M)
             self.assertEqual(count, 1)
-        with installed_filters() as share:
-            config.write_text(seed_filters(work, share, template))
+        config.write_text(mock_downloads(work, template))
         command = [BINARY, "-w", work, "-c", config, "--no-check-update"]
         subprocess.run(command + ["--check-config"], check=True, timeout=10)
         with (work / "run.log").open("w+") as log, subprocess.Popen(command, stdout=log, stderr=log) as proc:

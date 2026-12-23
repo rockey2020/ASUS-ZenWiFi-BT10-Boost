@@ -12,7 +12,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from smoke import installed_filters, resolve, seed_filters
+from smoke import installed_filters, mock_downloads, resolve
 
 HERE = Path(__file__).resolve().parent
 RC = HERE.parents[1] / "rc"
@@ -212,10 +212,10 @@ def main(binary, original_netns, share):
         run("ip6tables-nft-restore", input="*filter\n" + rules6 + "COMMIT\n")
         run("iptables-nft-restore", input="*nat\n" + nat + "COMMIT\n")
 
-        template = (HERE.parent / "AdGuardHome.yaml").read_text()
+        template = (Path(share) / "AdGuardHome.yaml").read_text()
         config = work / "AdGuardHome.yaml"
         template = template.replace("bind_hosts: [127.0.0.1]", "bind_hosts: " + hosts)
-        config.write_text(seed_filters(work, Path(share), template))
+        config.write_text(mock_downloads(work, template))
         agh = stack.enter_context(sp.Popen([binary, "-w", work, "-c", config, "--no-check-update"]))
         stack.callback(agh.terminate)
         for _ in range(600):

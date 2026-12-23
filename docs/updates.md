@@ -14,7 +14,7 @@
 
 **请定期查看[华硕安全公告](https://www.asus.com/content/asus-product-security-advisory/)**，手动评估兼容版本。上述渠道不再下发重要修复。本地上传仍需通过认证和原有镜像校验。各 AiMesh 节点遵循自己正在运行的固件策略。
 
-紧急恢复、独立的 AiProtection DPI 特征库、VPN、网络地图、AdGuard Home 和 sing-box 更新机制保留。AdGuard Home 的[五份过滤列表](network.md#adguard-home-默认值)每 24 小时检查一次。
+紧急恢复、独立的 AiProtection DPI 特征库、VPN、网络地图、AdGuard Home 和 sing-box 更新机制保留。从 R22 源码起，AdGuard Home 的[五个默认订阅](network.md#adguard-home-默认值)和自定义订阅均在校时后下载到内存，默认每 24 小时更新。R21 及更早的集成版本保留内置列表。
 
 ## 固件空间
 

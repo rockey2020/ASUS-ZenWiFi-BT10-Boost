@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Compile the BT10 seed and first-clock-sync paths with isolated rc stubs."""
+"""Compile the BT10 first-clock-sync path with isolated rc stubs."""
 from pathlib import Path
 import subprocess as sp
 import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from smoke import FILTER_DOMAINS, PACKAGE, installed_filters
+PACKAGE = Path(__file__).resolve().parents[1]
 
 RC = PACKAGE.parent / "rc"
 
 
 def fixture(work):
-    agh = (RC / "bt10_adguard.c").read_text()
     ntp = (RC / "ntp.c").read_text()
-    # Only copy files inside the temporary directory. Never set the host clock.
+    # Never set the host clock.
     code = r"""
 #include <arpa/inet.h>
 #include <assert.h>
@@ -22,18 +21,6 @@ def fixture(work):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <sys/wait.h>
-#define SHARE "share"
-#define FILTERS "run/data/filters"
-#define f_exists(f) (access(f, F_OK) == 0)
-#define eval(...) run((char *[]){ __VA_ARGS__, NULL })
-static int run(char **argv) {
-    pid_t child = fork();
-    int status;
-    if (!child) { execvp(argv[0], argv); _exit(127); }
-    return child < 0 || waitpid(child, &status, 0) != child || status;
-}
 #define strlcpy(dst,src,n) snprintf(dst,n,"%s",src)
 #define nvram_safe_get(k) getenv(k)
 #define stop_ntpc() ((void)0)
@@ -45,7 +32,6 @@ static void record(char **args) {
     puts(args[2]);
 }
 """
-    code += agh[agh.index("static int seed_filters("):agh.index("static int prepare_config(")]
     start = ntp.index("static void bt10_ntp_bootstrap(")
     code += ntp[start:ntp.index("#endif", start)]
     # Model the first-sync branch without delivering real signals or timers.
@@ -63,7 +49,7 @@ static void wake(int sig_cur, int managed, int ready) {
     code += r"""
 }
 int main(int argc, char **argv) {
-    if (argc == 1) return seed_filters();
+    assert(argc == 3);
     setenv("ntp_server0", argv[1], 1);
     setenv("ntp_server1", argv[2], 1);
     wake(SIGCHLD, 1, 0);
@@ -84,22 +70,10 @@ int main(int argc, char **argv) {
 
 
 def main():
-    with installed_filters() as share, tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        (work / "share").symlink_to(share, target_is_directory=True)
         fixture(work)
         exe = work / "startup"
-        sp.run([exe], cwd=work, check=True)
-        dest = work / "run/data/filters"
-        assert {p.name for p in dest.iterdir()} == {f"{n}.txt" for n in FILTER_DOMAINS}
-        for path in dest.iterdir():
-            assert path.read_bytes() == (share / path.name).read_bytes()
-        (dest / "21.txt").write_text("updated")
-        (dest / "33.txt").unlink()
-        sp.run([exe], cwd=work, check=True)
-        assert (dest / "21.txt").read_text() == "updated"
-        assert (dest / "33.txt").read_bytes() == (share / "33.txt").read_bytes()
-        print("PASS five seed files, missing file restored, downloaded update preserved")
         for first, second, expected in [
             ("pool.ntp.org", "time.nist.gov", ["162.159.200.1", "162.159.200.123"]),
             ("192.0.2.3", "time.example", ["192.0.2.3"]),

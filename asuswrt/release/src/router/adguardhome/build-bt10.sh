@@ -18,6 +18,7 @@ tar -xzf AdGuardHome-1.0.3.tar.gz -C "$work"
 cd "$work/AdGuardHome-1.0.3"
 patch --batch --fuzz=0 -p1 < "$src/bt10/native.patch"
 cp "$src/bt10/settings.go" internal/home/bt10.go
+cp "$src/bt10/subscriptions.go" internal/filtering/bt10.go
 (
     cd client_v2
     npm ci --no-audit --no-fund --no-progress

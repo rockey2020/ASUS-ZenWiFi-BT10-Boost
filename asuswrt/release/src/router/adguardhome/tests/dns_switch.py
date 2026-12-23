@@ -24,15 +24,20 @@ def fixture():
 #define WORK "run"
 #define CONFIG WORK "/AdGuardHome.yaml"
 #define BINDINGS WORK "/listeners"
+#define SYNC_FILE WORK "/clock-ready"
 #define bt10_adguard_enabled() 1
 #define sb_dns_mode() mode
 #define bt10_singbox_dns_ready() ready
 #define pids(name) agh_running
 #define killall_tk(name) (agh_running = 0)
 #define f_exists(path) rebooting
-#define seed_filters() 0
 #define syslog(...) ((void)0)
 static int mode, ready, agh_running, pending, starts, rebooting, flip, bad_template, launch_error;
+static int ntp_ready, sync_writes;
+static int nvram_match(const char *key, const char *value) {
+    assert(!strcmp(key, "ntp_ready") && !strcmp(value, "1"));
+    return ntp_ready;
+}
 static const char *addresses = "[127.0.0.1, \"192.168.50.1\"]";
 static int listeners(char *out, size_t size) {
     return snprintf(out, size, "%s", addresses) < (int)size ? 0 : -1;
@@ -66,11 +71,16 @@ static int f_read_string(const char *file, char *out, size_t n) {
 static int f_write_string(const char *file, const char *s, int flags, int perms) {
     FILE *fp = fopen(file, "w");
     assert(fp && fputs(s, fp) >= 0 && !fclose(fp) && !chmod(file, perms));
+    if (!strcmp(file, SYNC_FILE)) {
+        assert(ntp_ready && perms == 0600 && !strcmp(s, "1"));
+        ++sync_writes;
+    }
     return strlen(s);
 }
 static int _eval(char **argv, char *path, int timeout, pid_t *pid) {
     char yaml[4096], state[4097];
     assert(!agh_running && (mode == 0 || (mode == 1 && ready)));
+    if (ntp_ready) assert(!access(SYNC_FILE, F_OK));
     assert(!strcmp(argv[0], "/sbin/rc") && !strcmp(argv[1], "--bt10-adguard"));
     assert(f_read_string(BINDINGS, state, sizeof(state)) > 1);
     assert(state[0] == (mode ? 'P' : 'D') && !strcmp(state + 1, addresses));
@@ -91,8 +101,7 @@ static int _eval(char **argv, char *path, int timeout, pid_t *pid) {
     return 0;
 }
 """
-    code += source[source.index("static int current_listeners("):source.index("static int seed_filters(")]
-    code += source[source.index("static int prepare_config("):source.index("int bt10_adguard_exec(")]
+    code += source[source.index("static int current_listeners("):source.index("int bt10_adguard_exec(")]
     code += source[source.index("void start_bt10_adguard("):]
     return code + r"""
 static void watchdog(int expected) {
@@ -111,7 +120,14 @@ int main(void) {
     watchdog(0);
     start_bt10_adguard();
     assert(agh_running && starts == 1);
+    assert(access(WORK "/data/filters", F_OK) == -1 && errno == ENOENT);
     puts("PASS disabled client starts direct AGH once, repeated checks are idle");
+    assert(!sync_writes && access(SYNC_FILE, F_OK) == -1 && errno == ENOENT);
+    ntp_ready = 1;
+    watchdog(0);
+    watchdog(0);
+    assert(agh_running && starts == 1 && sync_writes == 1 && !access(SYNC_FILE, F_OK));
+    puts("PASS first clock sync signaled once without restarting DNS");
     char yaml[4096], changed[] = "newUser\n" AGH_DEFAULT_HASH "\n";
     assert(!mkdir(WORK "/data", 0700));
     f_write_string(WORK "/data/sessions.db", "old session", 0, 0600);
@@ -193,6 +209,11 @@ int main(void) {
     watchdog(1);
     assert(agh_running && starts == 10);
     puts("PASS explicit disable restores direct DNS regardless of lingering proxy sockets");
+    assert(sync_writes == 1 && !unlink(SYNC_FILE));
+    agh_running = 0;
+    start_bt10_adguard();
+    assert(agh_running && starts == 11 && sync_writes == 2);
+    puts("PASS already synchronized clock signaled before launch");
     rebooting = 1;
     agh_running = 0;
     watchdog(0);

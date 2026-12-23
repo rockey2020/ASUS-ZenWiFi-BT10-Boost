@@ -27,6 +27,7 @@ export ADGUARD_HOME="$BT10_AGH_HOST_OUT"
 python3 adguardhome/tests/credentials.py
 python3 adguardhome/tests/wan_ui.py
 python3 adguardhome/tests/managed.py "$ADGUARD_HOME"
+python3 adguardhome/tests/subscriptions.py "$ADGUARD_HOME"
 export BT10_AGH_SHARE="$testdir/rootfs/usr/share/adguardhome"
 python3 adguardhome/tests/startup.py
 python3 adguardhome/tests/dns_switch.py
@@ -38,7 +39,7 @@ python3 adguardhome/tests/smoke.py "$ADGUARD_HOME"
 python3 adguardhome/tests/network.py "$ADGUARD_HOME"
 ```
 
-- [启动测试](../asuswrt/release/src/router/adguardhome/tests/startup.py) 验证首次规则复制、更新保留和首次校时地址选择。[DoH 测试](../asuswrt/release/src/router/adguardhome/tests/doh.py) 在隔离网络中用测试证书模拟 3 个上游和 6 个引导地址，检查 DNSSEC 请求标志、速率设置、日志和统计周期，以及实际写入。
+- [启动测试](../asuswrt/release/src/router/adguardhome/tests/startup.py) 验证首次校时地址选择。[订阅测试](../asuswrt/release/src/router/adguardhome/tests/subscriptions.py) 使用隔离网络和本地订阅源，验证未校时启动、部分失败重试、重启和用户设置。[DoH 测试](../asuswrt/release/src/router/adguardhome/tests/doh.py) 在隔离网络中用测试证书模拟 3 个上游和 6 个引导地址，检查 DNSSEC 请求标志、速率设置、日志和统计周期，以及实际写入。
 - [DHCP 回归测试](../asuswrt/release/src/router/adguardhome/tests/dhcp/test.py) 提取实际的华硕配置生成函数并模拟 NVRAM，检查主路由的出厂默认值、普通启动、恢复出厂和 HTTPS 证书地址参数。可额外传入主机版 dnsmasq 路径，用 `--test` 检查生成的配置。
 - [解析和过滤测试](../asuswrt/release/src/router/adguardhome/tests/smoke.py) 检查配置、正常域名、广告域名、DNS 协议、DHCP 端口和管理接口访问限制。
 - [网络测试](../asuswrt/release/src/router/adguardhome/tests/network.py) 用实际监听地址和防火墙生成函数测试主网、访客网、WAN 桥和模拟 VPN 接口，核查服务中断、移除 NAT 后的 53、853 和对照端口。主机单组命名空间把测试进程组映射为 0，仅用于客户端路径验证。

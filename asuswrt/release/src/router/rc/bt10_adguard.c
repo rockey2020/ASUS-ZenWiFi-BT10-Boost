@@ -11,7 +11,6 @@
 #define SHARE "/usr/share/adguardhome"
 #define WORK  "/var/run/adguardhome"
 #define CONFIG WORK "/AdGuardHome.yaml"
-#define FILTERS WORK "/data/filters"
 #define BINDINGS WORK "/listeners"
 
 /* IPTV may use a WAN bridge such as br101. Only accept active interfaces
@@ -121,24 +120,12 @@ static int current_listeners(const char *hosts, int proxy)
 	       old[0] == (proxy ? 'P' : 'D') && !strcmp(old+1,hosts);
 }
 
-/* Seed each missing subscription once. Restarts must keep downloaded updates. */
-static int seed_filters(void)
+/* NTP may complete well after DNS starts.  The marker is in the private
+ * RAM work directory and only applies to this boot.  Do not gate DNS on it. */
+static void note_clock_sync(void)
 {
-	static const int ids[] = { 1, 5, 21, 33, 48 };
-	char src[80], dest[80];
-	size_t i;
-
-	if (eval("mkdir", "-p", FILTERS))
-		return -1;
-	for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
-		snprintf(dest, sizeof(dest), FILTERS "/%d.txt", ids[i]);
-		if (f_exists(dest))
-			continue;
-		snprintf(src, sizeof(src), SHARE "/%d.txt", ids[i]);
-		if (eval("cp", src, FILTERS "/seed.new") || rename(FILTERS "/seed.new", dest))
-			return -1;
-	}
-	return 0;
+	if (nvram_match("ntp_ready", "1") && access(WORK "/clock-ready", F_OK))
+		f_write_string(WORK "/clock-ready", "1", 0, 0600);
 }
 
 static int prepare_config(const char *hosts, int proxy)
@@ -153,7 +140,8 @@ static int prepare_config(const char *hosts, int proxy)
 	if ((mkdir(WORK, 0700) && errno != EEXIST) || lstat(WORK, &st) ||
 	    !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077))
 		return -1;
-	if (seed_filters() || agh_credentials_read(name, hash))
+	note_clock_sync();
+	if (agh_credentials_read(name, hash))
 		return -1;
 
 	len = f_read_string(SHARE "/AdGuardHome.yaml", buf, sizeof(buf));
@@ -197,6 +185,7 @@ int bt10_adguard_exec(void)
 	if (f_read_string(BINDINGS, state, sizeof(state)) < 1 ||
 	    (state[0] != 'P' && state[0] != 'D') ||
 	    setenv("BT10_AGH_DIR", AGH_CREDENTIAL_DIR, 1) ||
+	    setenv("BT10_AGH_CLOCK", WORK "/clock-ready", 1) ||
 	    setenv("BT10_AGH_PROXY", state[0] == 'P' ? "1" : "0", 1))
 		return 1;
 	if (setgid(BT10_AGH_GID) == 0)
@@ -245,6 +234,7 @@ void check_bt10_adguard(void)
 	char hosts[4096];
 	if (!bt10_adguard_enabled() || f_exists("/tmp/reboot")) return;
 	int proxy=sb_dns_mode(), live=pids("AdGuardHome");
+	if (live) note_clock_sync();
 	if (proxy<0 || (proxy && !bt10_singbox_dns_ready())) {
 		if (live) notify_rc("start_adguardhome"); /* Recheck at dispatch. */
 		return;

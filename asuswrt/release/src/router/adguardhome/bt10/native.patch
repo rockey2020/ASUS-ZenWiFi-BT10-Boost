@@ -80,3 +80,54 @@
 +			http.Error(w, "BT10: only the active sing-box upstreams can be tested", http.StatusConflict)
 +			return
 +		}
+--- a/internal/filtering/filtering.go
++++ b/internal/filtering/filtering.go
+@@ -1051,0 +1052,4 @@
++	if bt10Managed {
++		d.bt10ReserveIDs()
++	}
++
+@@ -1119,0 +1124,4 @@
++	if bt10Managed {
++		return d.bt10Refresh(ivl)
++	}
++
+--- a/internal/filtering/filter.go
++++ b/internal/filtering/filter.go
+@@ -290,0 +291,5 @@
++			// Zero disables periodic updates. Still fetch a missing RAM
++			// copy once per boot for each explicitly enabled subscription.
++			if bt10Managed && d.conf.FiltersUpdateIntervalHours == 0 && !flt.LastUpdated.IsZero() {
++				continue
++			}
+@@ -372,0 +378,4 @@
++			if bt10Managed && uf.LastUpdated.IsZero() {
++				// A failed member of a partially successful batch is still due.
++				continue
++			}
+@@ -442 +451,3 @@
+-	if isNetErr {
++	// A failed allowlist must not suppress successful blocklist
++	// activation (or vice versa).
++	if isNetErr && (!bt10Managed || updNum == 0) {
+@@ -481,0 +493,4 @@
++	if bt10Managed && err != nil {
++		// Preserve the last successful timestamp and file on failure.
++		return false, err
++	}
+@@ -524,0 +540,4 @@
++	if bt10Managed && res.RulesCount == 0 {
++		return false, fmt.Errorf("empty filter list")
++	}
++
+@@ -534 +553,9 @@
+-	resp, err := d.conf.HTTPClient.Get(urlStr)
++	client := d.conf.HTTPClient
++	if bt10Managed && (client.Timeout == 0 || client.Timeout > time.Minute) {
++		// A stalled source would otherwise delay every subsequent list
++		// for five minutes. Keep AGH's own DNS and TLS transport.
++		bounded := *client
++		bounded.Timeout = time.Minute
++		client = &bounded
++	}
++	resp, err := client.Get(urlStr)
