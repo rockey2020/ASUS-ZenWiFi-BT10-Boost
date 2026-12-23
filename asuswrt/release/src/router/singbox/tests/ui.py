@@ -21,7 +21,7 @@ EXE = Path(sys.argv[1]).resolve(strict=True)
 SOURCE = "http://router.asus.com/Advanced_SingBox.asp"
 SHELL = """
 function unload_body() {}
-const isSupport = () => false, isSwMode = mode => mode === 'RT', odmpid = '', usb_index = -1;
+const isSupport = name => name === 'adguard_dns', isSwMode = mode => mode === 'RT', odmpid = '', usb_index = -1;
 const vpn_fusion_support = true, Guest_Network_naming = '', WebDav_support = false;
 let based_modelid = 'BT10', re_mode = '0', factory;
 function define(menu) { factory = menu; }
@@ -174,7 +174,9 @@ def test(browser, root, editor_test=None, cli_source=None):
         catalog = json.loads(profile.read_bytes())
         return next(item for item in catalog["nodes"] if item["id"] == (node_id or catalog["active"]))
 
-    menu = (ROOT / "require/modules/menuTree.js").read_text()
+    # The BT10 www Makefile replaces the stock module with the default menu tree.
+    menu_dir = "menuTrees" if ROOT == WWW else "modules"
+    menu = (ROOT / "require" / menu_dir / "menuTree.js").read_text()
     page = browser.new_page(viewport={"width": 1100, "height": 960})
     page.set_default_timeout(4500)
     calls, errors, reads, status, probes = [], [], [], {}, []
@@ -272,19 +274,25 @@ def test(browser, root, editor_test=None, cli_source=None):
         "items => items.map(s => s.value)") == ["both", "mixed", "transparent"]
     assert reads[-1]["mode"] == "both" and not reads[-1]["enabled"]
     expect(sb("mode-value")).to_have_text("同时启用")
-    assert not page.evaluate("""() => {
+    stock_vpn, stock_parental, bt10_parental = page.evaluate("""() => {
+        const urls = (list, id) => list.find(item => item.index === id).tab.map(t => t.url);
         based_modelid = "other";
-        const tabs = factory().list.find(item => item.index === "menu_VPN").tab;
+        const stock = factory().list;
         based_modelid = "BT10";
-        return tabs.some(t => t.url === "Advanced_SingBox.asp");
+        return [urls(stock, "menu_VPN"), urls(stock, "menu_ParentalControl"),
+                urls(factory().list, "menu_ParentalControl")];
     }""")
+    assert "Advanced_SingBox.asp" not in stock_vpn
+    assert "adGuard_DNS.asp" in stock_parental
+    assert bt10_parental == [url for url in stock_parental if url != "adGuard_DNS.asp"]
+    assert {"AiProtection_WebProtector.asp", "ParentalControl.asp"}.issubset(bt10_parental)
     expect(sb("toggle")).to_be_disabled()
     expect(sb("empty")).to_be_visible()
     expect(sb("dns-value")).to_contain_text("直连")
     expect(sb("route-value")).to_contain_text("全局")
     for panel in ("form", "route-form", "srv", "port"):
         expect(sb(panel)).to_be_hidden()
-    print("PASS BT10-only VPN tab and initial state")
+    print("PASS BT10 VPN and parental control tabs and initial state")
 
     def row(node_id):
         return sb("nodes").locator(f'[data-id="{node_id}"]')
