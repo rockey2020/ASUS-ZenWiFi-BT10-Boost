@@ -6701,6 +6701,8 @@ fi;
 			--enable XZ_DEC_ARM \
 			--enable TCP_CONG_BBR --disable DEFAULT_CUBIC --enable DEFAULT_BBR \
 			--set-str DEFAULT_TCP_CONG bbr \
+			--enable NET_SCH_HTB --enable NET_SCH_FQ_CODEL --enable NET_SCH_CAKE \
+			--enable NET_SCH_INGRESS --enable NET_CLS_MATCHALL --enable NET_ACT_MIRRED --enable IFB \
 			--enable NET_SCH_FQ --enable NET_SCH_DEFAULT --enable DEFAULT_FQ \
 			--set-str DEFAULT_NET_SCH fq; \
 	fi;

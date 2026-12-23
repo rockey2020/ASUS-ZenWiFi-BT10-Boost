@@ -47,7 +47,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 ## 内核与队列
 
-BT10 的[机型构建配置](../asuswrt/release/src-rt/Makefile)将 **BBR** 和 **FQ** 编入内核。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 和 FQ-CoDel 仍然可用。其他机型沿用各自的配置。
+BT10 的[机型构建配置](../asuswrt/release/src-rt/Makefile)将 **BBR** 和 **FQ** 编入内核。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 仍然可用。主分支还将 HTB、FQ-CoDel、CAKE、ingress、matchall、mirred 和 IFB 编入 BT10 内核，用于[可选的 WAN 低延迟队列](latency.md)。其他机型沿用各自的配置。
 
 BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建立的 TCP 出站连接。普通 NAT 转发的 TCP 拥塞控制由两端设备决定，UDP 和 QUIC 也不会因此改用内核 TCP BBR。华硕 QoS 可以为接口单独配置队列，多队列接口、虚拟接口和硬件加速路径也可能使用其他队列。
 

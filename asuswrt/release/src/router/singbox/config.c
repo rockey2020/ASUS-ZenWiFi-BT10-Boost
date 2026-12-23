@@ -679,25 +679,26 @@ static int is_network(const char *value)
 static int custom_routes(Json *root, Json *profile, Json *custom, int *direct)
 {
 	Json *rules=get(get(root,"route"),"rules");
-	if (mode_of(profile)&SB_TRANSPARENT) {
-		for (int i=0; i<count(custom); ++i) {
-			if (is_network(str(json_object_array_get_idx(custom,i),"value"))) continue;
+	int need_sniff=mode_of(profile)&SB_TRANSPARENT;
+	for (int i=0; i<count(custom); ++i) {
+		Json *item=json_object_array_get_idx(custom,i);
+		const char *value=str(item,"value");
+		int network=is_network(value);
+		/* A leading IP rule can route a server-first connection immediately.
+		 * Keep all suffixes and later IP rules in the user's original order. */
+		if (need_sniff && !network) {
 			Json *sniff=parse("{\"inbound\":\"tproxy\",\"action\":\"sniff\","
 			                  "\"sniffer\":[\"http\",\"tls\",\"quic\"],\"timeout\":\"300ms\"}");
 			if (!sniff) return 0;
 			json_object_array_add(rules,sniff);
-			break;
+			need_sniff=0;
 		}
-	}
-	for (int i=0; i<count(custom); ++i) {
-		Json *item=json_object_array_get_idx(custom,i);
-		const char *value=str(item,"value");
 		int target=number(item,"target");
 		char tag[32];
 		node_tag(tag,sizeof(tag),target,number(profile,"active"),0);
 		Json *rule=json_object_new_object();
 		if (!rule) return 0;
-		if (is_network(value)) {
+		if (network) {
 			json_object_object_add(rule,"ip_cidr",json_object_new_string(value));
 		} else {
 			/* An absolute DNS name can include a final root dot. */

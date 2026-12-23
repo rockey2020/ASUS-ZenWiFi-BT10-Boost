@@ -10,6 +10,13 @@ check_config() {
             want["CONFIG_DEFAULT_BBR"] = "y"
             want["CONFIG_DEFAULT_TCP_CONG"] = "\"bbr\""
             want["CONFIG_NET_SCH_FQ"] = "y"
+            want["CONFIG_NET_SCH_HTB"] = "y"
+            want["CONFIG_NET_SCH_FQ_CODEL"] = "y"
+            want["CONFIG_NET_SCH_CAKE"] = "y"
+            want["CONFIG_NET_SCH_INGRESS"] = "y"
+            want["CONFIG_NET_CLS_MATCHALL"] = "y"
+            want["CONFIG_NET_ACT_MIRRED"] = "y"
+            want["CONFIG_IFB"] = "y"
             want["CONFIG_NET_SCH_DEFAULT"] = "y"
             want["CONFIG_DEFAULT_FQ"] = "y"
             want["CONFIG_DEFAULT_NET_SCH"] = "\"fq\""
@@ -24,7 +31,7 @@ check_config() {
             }
             exit failed
         }'
-    echo "Kernel config OK: built-in BBR and FQ selected as defaults"
+    echo "Kernel config OK: BBR and FQ defaults, HTB, FQ-CoDel, CAKE and IFB support"
 }
 
 case $# in

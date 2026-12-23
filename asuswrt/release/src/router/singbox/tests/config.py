@@ -364,6 +364,33 @@ with tempfile.TemporaryDirectory() as tmp:
     assert profile.read_bytes()==stored and dns_mode()==1
     print("PASS reject invalid or duplicate MAC, suffix, IPv4/IPv6 networks and unsafe policy targets")
 
+    # Only IP matches before the first suffix are decisive without reading
+    # the payload. A later network must never preempt an earlier suffix.
+    leading = [custom("8.8.8.8",-1),custom("2001::/48")]
+    ordered = leading + [custom("video.test",2),custom("8.8.8.0/24"),custom("cdn.test",-1)]
+    for mode in ("mixed","transparent","both"):
+        for entries in (leading, ordered):
+            snapshot = json.loads(stored)
+            snapshot.update(mode=mode,routing=dict(enabled=False,fallback=-1,rules=[],guard=2,custom=entries))
+            profile.write_text(json.dumps(snapshot))
+            sp.run([cli,"render"],check=True)
+            rendered = json.loads(runtime.read_bytes())
+            rules = rendered["route"]["rules"]
+            assert [r["action"] for r in rules if r["action"] in ("resolve","reject")] == [
+                "reject","resolve","reject","reject"]
+            custom_rules = rules[next(i for i,r in enumerate(rules) if r.get("ip_cidr")=="8.8.8.8"):]
+            if mode!="mixed" and entries==ordered:
+                assert custom_rules.pop(2)==dict(inbound="tproxy",action="sniff",
+                                                  sniffer=["http","tls","quic"],timeout="300ms")
+                assert sum(r["action"]=="sniff" for r in rules)==1
+            else:
+                assert all(r["action"]!="sniff" for r in rules)
+            assert [r.get("ip_cidr") or r["domain_suffix"][0] for r in custom_rules]==[e["value"] for e in entries]
+            assert [r["outbound"] for r in custom_rules]==["proxy","direct","proxy-2","direct","proxy"][:len(entries)]
+            sp.run([EXE,"check","-c",runtime],check=True)
+    profile.write_bytes(stored)
+    print("PASS transparent sniff follows decisive IP rules and preserves ordered domain exceptions")
+
     custom_list=[custom("Video.Test."),custom("2001:0:0::/48",-1),custom("8.8.8.8/32")]
     request(routes(2,enabled=False,bypass=[devices[12].lower()],custom=custom_list),notify=1)
     assert request()["routing"]["custom"]==[custom("video.test"),custom("2001::/48",-1),custom("8.8.8.8")]

@@ -141,10 +141,44 @@ static int health_line(Json *members, int idx)
 	return tag && !strncmp(tag,"line-",5) ? atoi(tag+5) : 0;
 }
 
-static int health_probe(const int *ids,const int *results,int count_ids,int id)
+/* The stamped DoH tunnels, including the optional safe-browsing service,
+ * use the primary. Other groups carry DNS only through explicit detours.
+ * Restarting AGH for an unrelated selector discards every cached answer. */
+static int health_dns_exit(Json *config, const char *tag)
 {
-	for (int i=0;i<count_ids;++i) if (ids[i]==id) return results[i];
-	return -1;
+	if (!strcmp(tag,"proxy")) return 1;
+	Json *servers=get(get(config,"dns"),"servers");
+	for (int i=0;i<count(servers);++i)
+		if (!strcmp(tag,str(json_object_array_get_idx(servers,i),"detour"))) return 1;
+	return 0;
+}
+
+struct health_pair {
+	Json *group, *row;
+	int probe[2];
+};
+
+static void health_select(Json *config, Json *state, struct health_pair *pair, const int *results, int now)
+{
+	Json *row=pair->row;
+	int up=results[pair->probe[0]], spare=results[pair->probe[1]];
+	int use=health_decide(row,up,spare,now);
+	put_number(row,"available",up);
+	put_number(row,"spare_available",spare);
+	/* PUT of an unchanged choice is a no-op in Selector. Reconcile after
+	 * interruption between a successful switch and the state rename. */
+	if (use!=number(row,"using") || !number(state,"checked") || now-number(row,"confirmed")>=120) {
+		const char *secret=str(get(get(config,"experimental"),"clash_api"),"secret");
+		const char *tag=str(pair->group,"tag");
+		const char *target=json_object_get_string(json_object_array_get_idx(get(pair->group,"outbounds"),use));
+		int fd=health_http(secret,tag,0,target);
+		if (fd>=0 && health_reply(fd)==1) {
+			if (number(row,"using")!=use && health_dns_exit(config,tag))
+				dns_flag(SB_RUNTIME "/dns-refresh");
+			put_number(row,"using",use);
+			put_number(row,"confirmed",now);
+		}
+	}
 }
 
 static int health_cycle(void)
@@ -164,61 +198,67 @@ static int health_cycle(void)
 	}
 	Json *paths=get(state,"paths");
 	struct pollfd fds[SB_NODE_LIMIT];
-	int ids[SB_NODE_LIMIT],results[SB_NODE_LIMIT],n=0;
-	for (int i=0;i<count(out);++i) {
+	struct health_pair pairs[SB_NODE_LIMIT];
+	int ids[SB_NODE_LIMIT],results[SB_NODE_LIMIT],n=0,total=0;
+	for (int i=0;i<count(out) && total<SB_NODE_LIMIT;++i) {
 		Json *group=json_object_array_get_idx(out,i), *members=get(group,"outbounds");
 		if (count(members)!=2) continue;
-		for (int j=0;j<2;++j) {
-			int id=health_line(members,j), k=0;
-			while (k<n && ids[k]!=id) ++k;
-			if (k<n || n==SB_NODE_LIMIT || !id) continue;
-			ids[n]=id;
+		int id=health_line(members,0), backup=health_line(members,1);
+		if (!id || !backup) continue;
+		struct health_pair *pair=&pairs[total];
+		int j;
+		for (j=0;j<2;++j) {
+			int line=j ? backup : id, k=0;
+			while (k<n && ids[k]!=line) ++k;
+			if (k==SB_NODE_LIMIT) break;
+			pair->probe[j]=k;
+			if (k<n) continue;
+			ids[n]=line;
 			results[n]=-1;
 			fds[n].events=POLLIN;
 			fds[n].fd=health_http(secret,json_object_get_string(json_object_array_get_idx(members,j)),
 			                      number(state,"alternate"),NULL);
 			++n;
 		}
+		if (j!=2) continue;
+		pair->group=group;
+		pair->row=health_find(paths,id);
+		if (!pair->row) {
+			pair->row=json_object_new_object();
+			put_number(pair->row,"id",id);
+			put_number(pair->row,"backup",backup);
+			json_object_array_add(paths,pair->row);
+		}
+		++total;
 	}
 	put_number(state,"alternate",!number(state,"alternate"));
 	int deadline=now+7;
-	while (health_time()<deadline) {
-		int remaining=0;
-		for (int i=0;i<n;++i) remaining+=fds[i].fd>=0;
-		if (!remaining || poll(fds,n,1000)<0) break;
+	for (;;) {
+		/* Resolve each pair exactly once as soon as both results are known.
+		 * A stalled unrelated line must not delay DNS or application failover.
+		 * A controller timeout stays inconclusive, never a failed path. */
+		int expired=health_time()>=deadline, waiting=0;
+		for (int i=0;i<total;++i) {
+			struct health_pair *pair=pairs+i;
+			if (!pair->group) continue;
+			if (!expired && (fds[pair->probe[0]].fd>=0 || fds[pair->probe[1]].fd>=0)) {
+				waiting=1;
+				continue;
+			}
+			health_select(config,state,pair,results,now);
+			pair->group=NULL;
+		}
+		if (!waiting) break;
+		if (poll(fds,n,1000)<0) {
+			if (errno!=EINTR) deadline=0;
+			continue;
+		}
 		for (int i=0;i<n;++i) if (fds[i].fd>=0 && fds[i].revents) {
 			results[i]=health_reply(fds[i].fd);
 			fds[i].fd=-1;
 		}
 	}
 	for (int i=0;i<n;++i) if (fds[i].fd>=0) close(fds[i].fd);
-	for (int i=0;i<count(out);++i) {
-		Json *group=json_object_array_get_idx(out,i), *members=get(group,"outbounds");
-		if (count(members)!=2) continue;
-		int id=health_line(members,0), backup=health_line(members,1);
-		Json *row=health_find(paths,id);
-		if (!row) {
-			row=json_object_new_object();
-			put_number(row,"id",id);
-			put_number(row,"backup",backup);
-			json_object_array_add(paths,row);
-		}
-		int up=health_probe(ids,results,n,id), spare=health_probe(ids,results,n,backup);
-		int use=health_decide(row,up,spare,now);
-		put_number(row,"available",up);
-		put_number(row,"spare_available",spare);
-		/* PUT of an unchanged choice is a no-op in Selector. Reconcile after
-		 * interruption between a successful switch and the state rename. */
-		if (use!=number(row,"using") || !number(state,"checked") || now-number(row,"confirmed")>=120) {
-			const char *target=json_object_get_string(json_object_array_get_idx(members,use));
-			int fd=health_http(secret,str(group,"tag"),0,target);
-			if (fd>=0 && health_reply(fd)==1) {
-				if (number(row,"using")!=use) dns_flag(SB_RUNTIME "/dns-refresh");
-				put_number(row,"using",use);
-				put_number(row,"confirmed",now);
-			}
-		}
-	}
 	health_udp_cycle(config,state,now);
 	put_number(state,"checked",now);
 	int ok=!stat(SB_CONFIG,&latest) && initial.st_ino==latest.st_ino && !replace(HEALTH_STATE,state);

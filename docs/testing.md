@@ -12,6 +12,28 @@ python3 -B tools/test-bt10-defaults.py --lib "${ROOTFS:?}/usr/lib/libshared.so"
 
 [默认表检查](../tools/test-bt10-defaults.py)覆盖系统、防火墙、网络监控、NAT、QoS、无线和 WPS。实机还需分别检查恢复出厂后的[默认值](network.md#出厂设置)和保留设置升级后的自定义值。重点验证 PPPoE 向导、地区设置和 AiMesh 配对后的变化。
 
+## 低延迟队列与回程
+
+在仓库根目录运行。需要 Linux、C 编译器、Python 3、json-c 开发包、Python Playwright 和 Chromium。若使用 SDK 的 json-c，请将 `JSON_C_FLAGS` 指向实际头文件目录和静态库。前两项以主机接口替代 NVRAM 和驱动，执行实际的管理页、状态处理器和 SmartHaul 代码。管理页测试默认读取源码，指定 `BT10_WWW="$ROOTFS/www"` 可改测打包后的页面和脚本。
+
+```bash
+python3 -B tools/test-bt10-latency-ui.py
+python3 -B asuswrt/release/src/router/rc/tests/bt10_mlo_latency.py
+out=$(mktemp -d)
+cc -O2 -Wall -Wextra -Werror tools/test-bt10-sqm-policy.c -o "$out/policy"
+cc -O2 -Wall -Wextra -Werror tools/test-bt10-sqm.c -o "$out/queues"
+"$out/policy"
+```
+
+以下两项在隔离 Linux 虚拟机内以 root 运行，测试程序会再创建独立的网络与挂载命名空间。需要 `/usr/sbin/ip`、`/usr/sbin/tc`，以及 veth、IFB、HTB、FQ-CoDel、CAKE、ingress、matchall 和 mirred。网络和挂载命名空间均可用时也可分别加 `unshare -Ur` 以普通用户执行。
+
+```bash
+"$out/queues"
+"$out/policy" --netns
+```
+
+队列回归发送 IPv4 和 IPv6 报文，检查外部队列保护、已占用的 IFB、接口改名、速率更新、部分失败重试及清理。策略测试模拟连续过载和绕过，再启动实际控制进程，检查原厂 QoS 变化和退出。另按[低延迟说明](latency.md)在 BT10 验证实际流量覆盖和满载延迟，记录丢包和吞吐。软件仿真无法替代硬件卸载、无线驱动和双机配对验收。
+
 ## AiMesh 无线组网
 
 以下测试用本地 C 编译器编译固件的信道设置代码，模拟首次启动、完成向导、重启、保留配置升级、切换到节点模式和写入失败后的重试。
@@ -125,7 +147,10 @@ python3 singbox/tests/server_keys.py "$SING_BOX"
 python3 singbox/tests/server_network.py "$SING_BOX"
 python3 singbox/tests/proxy.py "$SING_BOX"
 SB_TEST_TPROXY=1 python3 singbox/tests/regions_network.py "$SING_BOX"
+python3 singbox/tests/listeners.py
 python3 singbox/tests/rc_network.py "$SING_BOX"
+# 在另行安装了 ipset、xt_set、hash:net 与 /usr/share/sing-box/{geo,feeds} 的隔离环境再运行
+SB_TEST_IPSET=1 python3 singbox/tests/rc_network.py "$SING_BOX"
 python3 singbox/tests/ui.py "$SING_BOX"
 python3 singbox/tests/notify.py "$SING_BOX"
 python3 singbox/tests/qr.py

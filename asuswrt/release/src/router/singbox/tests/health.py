@@ -10,6 +10,7 @@ import ssl
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 
 from probe import Relay
@@ -22,6 +23,9 @@ class Hop(Relay):
         self.handshake()
         if self.server.down:
             return
+        if getattr(self.server,'hold',None):
+            self.server.waiting.set()
+            assert self.server.hold.wait(4)
         # The core treats sub-millisecond probes as inconclusive.
         time.sleep(.01)
         with self.server.tls.wrap_socket(self.connection,server_side=True) as conn:
@@ -107,6 +111,45 @@ def run(binary, original):
         assert all(tag.startswith('line-') for ob in forced['outbounds']
                    for tag in ob.get('outbounds',[]))
         print('PASS opt-out, explicit mutual spares without nested selectors')
+        # The two paths share a spare. A slow fixed exit must not delay the
+        # primary's selector switch or trigger a second check of the spare.
+        first.down=second.down=False
+        backups=[dict(id=1,target=2),dict(id=3,target=2)]
+        for dns in ('proxy','auto'):
+            render(dns=dns,backups=backups)
+            with running(cli,binary):
+                marker.unlink(missing_ok=True)
+                cycle()
+                state=json.loads(status.read_bytes())
+                for row in state['paths']:
+                    row['failures']=2
+                status.write_text(json.dumps(state))
+                first.down=True
+                third.waiting,third.hold=threading.Event(),threading.Event()
+                second.seen.clear()
+                with sp.Popen([cli,'health'],stdout=sp.PIPE) as probe:
+                    try:
+                        assert third.waiting.wait(2)
+                        limit=time.monotonic()+2
+                        while not marker.exists() and time.monotonic()<limit:
+                            time.sleep(.02)
+                        assert marker.exists(), 'waiting for unrelated exit'
+                    finally:
+                        third.hold.set()
+                    probe.communicate(timeout=8)
+                assert len(second.seen)==1
+                state=json.loads(status.read_bytes())
+                rows={r['id']:r for r in state['paths']}
+                assert rows[1]['using']==1 and rows[3]['using']==0
+                marker.unlink()
+                rows[3]['failures']=2
+                status.write_text(json.dumps(state))
+                third.down=True
+                cycle()
+                assert marker.exists()==(dns=='auto'), 'only invalidate AGH for DNS exits'
+                assert all(row['using']==1 for row in json.loads(status.read_bytes())['paths'])
+                first.down=third.down=False
+        print('PASS independent selector completion, shared spare deduplication and DNS-aware cache refresh')
         for patch in [dict(backups=[dict(id=1,target=1)]),dict(backups=[dict(id=1,target=99)]),
                       dict(guard=3),dict(guard=False),dict(fast=0),dict(dns='typo')]:
             prior=profile.read_bytes()

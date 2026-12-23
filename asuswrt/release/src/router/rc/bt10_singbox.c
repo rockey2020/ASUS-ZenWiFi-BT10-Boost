@@ -545,72 +545,92 @@ done:
 	file_unlock(lock);
 }
 
-/* Check the listening socket inode belongs to this process. A port collision
- * with an ASUS service must never redirect traffic into that other listener. */
-static int sb_has_socket(pid_t pid, unsigned long inode)
+enum sb_table { SB_TCP4, SB_UDP4, SB_TCP6, SB_UDP6 };
+struct sb_listener {
+	enum sb_table table;
+	const char *address;
+	unsigned port;
+	unsigned long inode;
+};
+
+/* Per-check snapshot only. Match all required addresses, ports and states
+ * before walking the owner's fd directory once. A listener belonging to an
+ * ASUS service (or another sing-box process) must never establish readiness. */
+static int sb_listeners(pid_t pid, const char *config, struct sb_listener *ports, int count)
 {
+	static const char *const tables[]={
+		"/proc/net/tcp", "/proc/net/udp", "/proc/net/tcp6", "/proc/net/udp6"
+	};
 	char dir[48], path[80];
 	struct dirent *e;
 	struct stat st;
 	DIR *dp;
-	int found = 0;
+	int pending=count;
+
+	if (!count || !sb_process(pid,config)) return 0;
+	for (int t=SB_TCP4; t<=SB_UDP6; ++t) {
+		int needed=0;
+		for (int i=0; i<count; ++i) needed+=(int)ports[i].table==t;
+		if (!needed) continue;
+		FILE *fp=fopen(tables[t],"r");
+		if (!fp) return 0;
+		char line[512], addr[33];
+		unsigned port, state, want=(t==SB_TCP4 || t==SB_TCP6) ? 10 : 7;
+		unsigned long inode;
+		while (needed && fgets(line,sizeof(line),fp)) {
+			if (sscanf(line,"%*u: %32[0-9a-fA-F]:%x %*s %x %*s %*s %*s %*s %*s %lu",
+			           addr,&port,&state,&inode)!=4 || state!=want || !inode) continue;
+			for (int i=0; i<count; ++i) {
+				struct sb_listener *s=ports+i;
+				if ((int)s->table==t && !s->inode && s->port==port && !strcmp(s->address,addr)) {
+					s->inode=inode;
+					--needed;
+					break;
+				}
+			}
+		}
+		fclose(fp);
+		if (needed) return 0;
+	}
 
 	snprintf(dir, sizeof(dir), "/proc/%d/fd", (int)pid);
 	if (!(dp = opendir(dir)))
 		return 0;
-	while ((e = readdir(dp)) != NULL) {
+	while (pending && (e = readdir(dp)) != NULL) {
 		if (e->d_name[0] < '0' || e->d_name[0] > '9')
 			continue;
 		snprintf(path, sizeof(path), "%s/%.20s", dir, e->d_name);
-		if (!stat(path, &st) && S_ISSOCK(st.st_mode) && st.st_ino == inode) {
-			found = 1;
-			break;
-		}
+		if (stat(path,&st) || !S_ISSOCK(st.st_mode)) continue;
+		for (int i=0; i<count; ++i)
+			if (ports[i].inode && ports[i].inode==st.st_ino) {
+				ports[i].inode=0;
+				--pending;
+				break;
+			}
 	}
 	closedir(dp);
-	return found;
-}
-
-static int sb_socket(pid_t pid, const char *table, const char *address, unsigned port, unsigned state)
-{
-	char line[512], addr[33];
-	unsigned p, status;
-	unsigned long inode;
-	int found = 0;
-	FILE *fp = fopen(table, "r");
-
-	if (!fp)
-		return 0;
-	while (fgets(line, sizeof(line), fp)) {
-		if (sscanf(line, "%*u: %32[0-9a-fA-F]:%x %*s %x %*s %*s %*s %*s %*s %lu",
-		           addr, &p, &status, &inode) == 4 && status == state && p == port &&
-		    !strcmp(addr, address) && sb_has_socket(pid, inode)) {
-			found = 1;
-			break;
-		}
-	}
-	fclose(fp);
-	return found;
+	return !pending && sb_process(pid,config);
 }
 
 static int sb_ready(const struct sb_instance *s)
 {
 	char addr[9];
 	const char *any6 = "00000000000000000000000000000000";
+	struct sb_listener ports[SB_DOH_COUNT+4];
+	int n=0;
 
 	snprintf(addr, sizeof(addr), "%08X", s->ip.s_addr);
-	if (!sb_process(s->pid, SB_CONFIG) || ((s->mode & SB_MIXED) &&
-	    !sb_socket(s->pid, "/proc/net/tcp", addr, s->port, 10)))
-		return 0;
+	if (s->mode & SB_MIXED)
+		ports[n++]=(struct sb_listener){SB_TCP4,addr,s->port,0};
 	for (int i=0; i<SB_DOH_COUNT; ++i)
-		if (!sb_socket(s->pid,"/proc/net/tcp","0100007F",SB_DOH_PORT+i,10))
-			return 0;
-	if (sb_smart_dns() && !sb_socket(s->pid,"/proc/net/tcp","0100007F",SB_SMART_DNS_PORT,10))
-		return 0;
-	if (!(s->mode & SB_TRANSPARENT))
-		return 1;
-	return sb_socket(s->pid, "/proc/net/tcp6", any6, SB_TRANSPARENT_PORT, 10) &&
-	       sb_socket(s->pid, "/proc/net/udp6", any6, SB_TRANSPARENT_PORT, 7);
+		ports[n++]=(struct sb_listener){SB_TCP4,"0100007F",SB_DOH_PORT+i,0};
+	if (sb_smart_dns())
+		ports[n++]=(struct sb_listener){SB_TCP4,"0100007F",SB_SMART_DNS_PORT,0};
+	if (s->mode & SB_TRANSPARENT) {
+		ports[n++]=(struct sb_listener){SB_TCP6,any6,SB_TRANSPARENT_PORT,0};
+		ports[n++]=(struct sb_listener){SB_UDP6,any6,SB_TRANSPARENT_PORT,0};
+	}
+	return sb_listeners(s->pid,SB_CONFIG,ports,n);
 }
 
 int bt10_singbox_dns_ready(void)

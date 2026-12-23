@@ -77,7 +77,8 @@ int main(int argc, char **argv) {
 
 
 def peer(stack, name, subnet):
-    proc = stack.enter_context(sp.Popen(['unshare', '-n', 'sleep', '120']))
+    # Full emulated runs can exceed two minutes. ExitStack tears down all peers.
+    proc = stack.enter_context(sp.Popen(['unshare', '-n', 'sleep', '900']))
     stack.callback(proc.terminate)
     for _ in range(100):
         if os.stat(f'/proc/{proc.pid}/ns/net').st_ino != os.stat('/proc/self/ns/net').st_ino:
