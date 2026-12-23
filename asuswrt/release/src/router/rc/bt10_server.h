@@ -108,22 +108,22 @@ static int srv_same(const struct srv_instance *a, const struct srv_instance *b)
 
 static int srv_ready(const struct srv_instance *s)
 {
-	char addr[9];
-	int i;
-	pid_t pid = s->live.pid;
+	char lan[9], wan[9];
+	struct sb_listener ports[2*SB_SERVER_MAX];
+	int n=0;
 
-	if (!sb_process(pid, SB_SERVER_CONFIG))
-		return 0;
-	for (i = 0; i < s->plan.count; ++i) {
+	if (s->plan.count<1 || s->plan.count>SB_SERVER_MAX) return 0;
+	snprintf(lan,sizeof(lan),"%08X",s->ip.s_addr);
+	snprintf(wan,sizeof(wan),"%08X",s->wan.s_addr);
+	for (int i = 0; i < s->plan.count; ++i) {
 		const struct sb_server_port *e = &s->plan.entries[i];
 		if (e->wan && !s->live.wan_ready)
 			continue;
-		snprintf(addr, sizeof(addr), "%08X", e->wan ? s->wan.s_addr : s->ip.s_addr);
-		if ((e->tcp && !sb_socket(pid, "/proc/net/tcp", addr, e->port, 10)) ||
-		    (e->udp && !sb_socket(pid, "/proc/net/udp", addr, e->port, 7)))
-			return 0;
+		const char *addr=e->wan ? wan : lan;
+		if (e->tcp) ports[n++]=(struct sb_listener){SB_TCP4,addr,e->port,0};
+		if (e->udp) ports[n++]=(struct sb_listener){SB_UDP4,addr,e->port,0};
 	}
-	return 1;
+	return sb_listeners(s->live.pid,SB_SERVER_CONFIG,ports,n);
 }
 
 static void srv_clear(void)

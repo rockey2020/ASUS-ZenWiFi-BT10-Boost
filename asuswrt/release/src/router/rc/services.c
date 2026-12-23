@@ -12995,6 +12995,7 @@ start_services(void)
 #ifdef BT10
 	start_bt10_singbox();
 	start_bt10_server();
+	start_bt10_sqm();
 #endif
 	/* Link-up LAN ports after DHCP server ready. */
 	start_lan_port(0);
@@ -13501,6 +13502,7 @@ stop_services(void)
 	stop_dnsmasq();
 #endif
 #ifdef BT10
+	stop_bt10_sqm();
 	stop_bt10_server();
 	stop_bt10_singbox();
 	stop_bt10_adguard();
@@ -19550,6 +19552,11 @@ check_ddr_done:
 		if (action & RC_SERVICE_START) start_bt10_singbox();
 		else if (action & RC_SERVICE_STOP) start_bt10_adguard();
 	}
+	else if (strcmp(script, "bt10sqm") == 0)
+	{
+		if (action & RC_SERVICE_STOP) stop_bt10_sqm();
+		if (action & RC_SERVICE_START) start_bt10_sqm();
+	}
 	else if (strcmp(script, "sbcore") == 0)
 	{
 		if (action & RC_SERVICE_START) apply_bt10_core();
@@ -19667,6 +19674,10 @@ check_ddr_done:
 	else if (strcmp(script, "qos") == 0)
 	{
 		nvram_set("restart_qo", "1");
+#ifdef BT10
+		/* The vendor stop script can flush WAN root and ingress. */
+		pause_bt10_sqm();
+#endif
 		if(action&RC_SERVICE_STOP) {
 			stop_iQos();
 #if defined(RTCONFIG_BWDPI)
@@ -19694,6 +19705,9 @@ check_ddr_done:
 		bt10_singbox_reapply("firewall");
 #endif
 		nvram_set("restart_qo", "0");
+#ifdef BT10
+		start_bt10_sqm();
+#endif
 	}
 #if defined(RTCONFIG_HNS)
 	else if (strcmp(script, "hns_his_write") == 0)

@@ -2576,6 +2576,11 @@ extern int dsld_main(int argc, char **argv);
 #define BT10_DNS_IF_MAX (MTLAN_MAXINUM + 5) /* LAN, SDNs and four VPN server slots */
 extern int bt10_dns_interfaces(char names[][IFNAMSIZ]);
 extern int bt10_adguard_exec(void);
+extern int bt10_sqm_main(void);
+extern void start_bt10_sqm(void);
+extern void stop_bt10_sqm(void);
+extern void pause_bt10_sqm(void);
+extern void check_bt10_sqm(void);
 #endif
 
 //services.c

@@ -28607,6 +28607,7 @@ do_esr_get_history_cgi(char *url, FILE *stream)
 //2008.08 magic{
 #ifdef BT10
 #include "../singbox/config.h"
+#include "bt10_latency_status.h"
 #include "agh_auth.h"
 
 /* No generic CGI body logging, no NVRAM setters. Keep this endpoint in
@@ -28688,6 +28689,7 @@ static void sb_output(char *url, FILE *stream)
 struct mime_handler mime_handlers[] =
 {
 #ifdef BT10
+	{ "bt10_latency.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", NULL, bt10_latency_status, do_auth },
 	{ "adguardhome.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", agh_input, agh_output, do_auth },
 	{ "singbox.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", sb_input, sb_output, do_auth },
 #endif

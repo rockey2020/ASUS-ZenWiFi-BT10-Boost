@@ -6,6 +6,8 @@
 
 **R34 支持[自定义国内和国际 DNS 服务商](docs/network.md#自定义-dns-服务商)。** 在 **VPN → Sing Box → 流量策略 → 自动调度 → DNS 服务商** 中，每组可选择 1 至 3 个加密 DNS 上游，调整优先级或单独恢复默认。无需修改现有设置。AdGuard Home 继续过滤广告和缓存查询。
 
+**主分支新增[低延迟设置](docs/latency.md)。** 可单独控制 WAN 上传、下载并选择 HTB + FQ-CoDel 或 CAKE，也可以观察 AiMesh 回程或启用辅助。默认保留原厂 QoS 和回程策略。R34 下载包不含这组功能。
+
 ## 安装与升级
 
 > [!WARNING]

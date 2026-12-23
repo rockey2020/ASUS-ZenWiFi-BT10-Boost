@@ -27,7 +27,17 @@
 <script type="text/javascript" src="/form.js"></script>
 <script type="text/javascript" src="client_function.js"></script>
 <script language="JavaScript" type="text/javascript" src="/js/asus_policy.js?v=5"></script>
+<script type="text/javascript" src="/js/bt10_latency.js"></script>
 <style>
+.bt10-latency td { line-height:1.55; overflow-wrap:anywhere; }
+.bt10-latency select, .bt10-latency input { margin:3px 6px 3px 0; }
+.bt10-latency input { width:82px; padding:2px 4px; }
+.bt10-latency button { margin:4px 8px 4px 0; }
+.bt10-latency button:disabled { opacity:.6; }
+.bt10-latency [role=status] { color:#8ce5fa; }
+.bt10-latency .warning { color:#ffd15c; }
+#bt10Rates label { white-space:nowrap; }
+
 *{
 	box-sizing: content-box;
 }
@@ -401,6 +411,7 @@ if(pm_support) {
 }
 
 function initial(){
+	if (typeof initBt10Latency === "function") initBt10Latency();
 	show_menu();
 
 	if(downsize_4m_support || downsize_8m_support)
@@ -1866,6 +1877,39 @@ function setGroup(name){
 							<tr>
 								<td valign="top">
 									<table style="margin-left:3px;" width="95%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable">
+										<tr class="bt10-latency" id="bt10Queue" style="display:none">
+											<th><label for="bt10_sqm" id="bt10QueueTitle">WAN SQM</label></th>
+											<td colspan="2">
+												<select id="bt10_sqm" class="input_option" disabled>
+													<option value="0">Off</option>
+													<option value="1">HTB + FQ-CoDel</option>
+													<option value="2">CAKE</option>
+												</select>
+												<div id="bt10Rates" style="display:none">
+													<label><span id="bt10Up">Upload</span> <input id="bt10_sqm_up" class="input_12_table" type="text" inputmode="numeric" disabled> kbit/s</label>
+													<label><span id="bt10Down">Download</span> <input id="bt10_sqm_down" class="input_12_table" type="text" inputmode="numeric" disabled> kbit/s</label>
+													<div id="bt10RateHelp"></div>
+												</div>
+												<div id="bt10Conflict" class="warning"></div>
+												<button type="button" id="bt10SaveQueue" class="button_gen" disabled>Apply SQM</button>
+												<button type="button" id="bt10Refresh" class="button_gen">Refresh</button>
+												<div id="bt10QueueStatus" role="status"></div>
+												<div id="bt10Message" class="warning" role="alert"></div>
+											</td>
+										</tr>
+										<tr class="bt10-latency" id="bt10Backhaul" style="display:none">
+											<th><label for="bt10_mlo_latency" id="bt10MloTitle">AiMesh MLO</label></th>
+											<td colspan="2">
+												<select id="bt10_mlo_latency" class="input_option" disabled>
+													<option value="0">Default</option>
+													<option value="1">Observe</option>
+													<option value="2">Assist</option>
+												</select>
+												<button type="button" id="bt10SaveMlo" class="button_gen" disabled>Apply MLO</button>
+												<div id="bt10MloHelp"></div>
+												<div id="bt10MloStatus" role="status"></div>
+											</td>
+										</tr>
 										<tr id="GeForce_upnp" style="display: none;">
 											<th><#GeForce_NOW_itemname#></th>
 											<td colspan="2">
