@@ -1,8 +1,10 @@
 # ASUS ZenWiFi BT10 Boost
 
-**[下载最新正式版 R29（.pkgtb · 57.62 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r29/BT10_3.0.0.6_102_39437-sb11410r29_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r29) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r29/BT10_3.0.0.6_102_39437-sb11410r29_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r29/BT10-R29-validation.md)
+**[下载最新正式版 R30（.pkgtb · 57.62 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r30/BT10_3.0.0.6_102_39437-sb11410r30_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r30) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r30/BT10_3.0.0.6_102_39437-sb11410r30_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r30/BT10-R30-validation.md)
 
 适用于 **ASUS ZenWiFi BT10**，基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)。主路由使用 AdGuard Home 过滤 DNS 请求，由华硕 DHCP 分配地址。内核默认启用 BBR 和 FQ。Sing Box 提供代理上网和远程回家功能，默认关闭。
+
+**R30 默认启用 WPS**，实体 WPS 按钮仍控制 LED。首次初始化或恢复出厂时使用新默认值。保留配置升级会沿用原设置，需要时可在 **无线网络 → WPS** 中手动开启。
 
 ## 安装与升级
 
@@ -13,7 +15,7 @@
 2. 下载固件并核对 SHA-256。在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。若校验失败，请停止安装。
 3. 首次初始化或恢复出厂后，使用 `192.168.123.1` 登录主路由。新配置默认每天 **05:00** 重启，其他选项见[出厂设置](docs/network.md#出厂设置)。保留配置升级时沿用原地址和已有设置。
 
-发布前已完成代码审查和软件测试。零售机验签、刷写、启动、恢复及 WAN 网线识别仍需实机验证。
+发布前已完成代码审查和软件测试。零售机验签、刷写、启动、恢复、WAN 网线识别和 AiMesh 无线配对仍需实机验证。
 
 ## 首次使用
 
