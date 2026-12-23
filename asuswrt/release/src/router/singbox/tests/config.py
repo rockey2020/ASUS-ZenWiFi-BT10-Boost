@@ -38,6 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def dns_mode():
         return int(sp.check_output([cli,"dns_mode"]))
     assert request()["enabled"] is False and dns_mode()==0
+    assert request()["mode"]=="both" and not profile.exists()
     request({"action":"start"},False)
     base = dict(server="proxy.example.org",server_port=443)
     password = 'private-secret-123'
@@ -86,6 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
         node = {**base,**valid[-1]}
         req.update(action="save", mode=mode, outbound=node)
         request(req,notify=1)
+        assert request()["mode"]==mode
         assert sp.check_output([cli,"settings"],text=True).strip()==f"1 {bits} 7890"
         sp.run([cli,"render"],check=True)
         config = json.loads(runtime.read_bytes())
@@ -373,6 +375,39 @@ with tempfile.TemporaryDirectory() as tmp:
                                    for i in range(1,33)])
     profile.write_text(json.dumps(full))
     assert len(request()["nodes"]) == 32
+    # Test atomic deletion against the complete catalog, including highest
+    # slot, dormant references and preserving the generation of a running node.
+    snapshot = profile.read_bytes()
+    ids = list(range(1,33))
+    bulk = dict(action="delete_many", revision=32)
+    for bad in (None, [], {}, 2, [0], [True], [3.0], ["3"], [None], [2,2], [2,33],
+                [2,2147483649], [2,1], ids, ids+[1]):
+        request(dict(bulk,ids=bad), False)
+    for invalid in [bulk,dict(bulk,id=2),dict(bulk,id=2,ids=[2]),dict(bulk,revision=31,ids=[2]),
+                    dict(action="delete_many",ids=[2]),dict(action="delete",ids=[2],revision=32)]:
+        request(invalid,False)
+    assert profile.read_bytes()==snapshot
+    for route in [dict(enabled=False),dict(enabled=False,rules=[],fallback=2)]:
+        request(routes(32,**route),notify=1)
+        protected=profile.read_bytes()
+        assert request(dict(bulk,revision=33,ids=[32,2]),False)["error"]=="Node is used by routing"
+        assert profile.read_bytes()==protected
+        profile.write_bytes(snapshot)
+    result=request(dict(bulk,ids=[32,3,31]))
+    assert result["revision"]==33
+    after=json.loads(profile.read_bytes())
+    assert after["generation"]==full["generation"] and after["active"]==1 and after["enabled"]
+    assert after["nodes"]==[item for item in full["nodes"] if item["id"] not in (32,3,31)]
+    request(dict(bulk,ids=[2]),False)
+    profile.write_bytes(snapshot)
+    request(dict(action="stop",revision=32),notify=-1)
+    request(dict(bulk,revision=33,ids=[1,2]),False)
+    assert request(dict(bulk,revision=33,ids=ids))["revision"]==34
+    status=request()
+    assert not status["nodes"] and status["active"]==0 and not status["enabled"]
+    assert status["mode"]==full["mode"] and status["port"]==full["port"] and dns_mode()==0
+    profile.write_bytes(snapshot)
+    print("PASS fresh both, stored modes, atomic batch delete, running/active, dormant and fallback protection")
     request(dict(standby,revision=32),False)
     request(routes(32,rules=[dict(country=c,target=i%32+1) for i,c in enumerate(old["regions"][:64])],
                    fallback=0),notify=1)

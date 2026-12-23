@@ -51,8 +51,8 @@
 <div>
 <div class="sb-line sb-title">
 <h1>sing-box</h1><span id="sb-version"></span>
-<button type="button" id="sb-core-open" aria-expanded="false" aria-controls="sb-core" title="管理 sing-box 主程序" hidden>
-<span>主程序</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+<button type="button" id="sb-core-open" aria-haspopup="dialog" aria-controls="sb-core" title="管理 sing-box 主程序" hidden>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V5h16v3M4 16v3h16v-3M2 12h20M7 5v3m0 8v3"/></svg><span>主程序</span>
 </button>
 </div>
 <p class="sb-line" id="sb-client-summary"><span id="sb-state" role="status">读取中</span><span id="sb-active"></span></p>
@@ -65,20 +65,25 @@
 </div>
 <div class="sb-line" id="sb-srv-tools" hidden><button id="sb-srv-stop" disabled>全部停用</button></div>
 </header>
-<div id="sb-core" role="region" aria-label="sing-box 主程序" hidden>
+<dialog id="sb-core" aria-labelledby="sb-core-title">
 <div class="sb-line sb-between">
-<h2>主程序</h2>
-<div class="sb-line" id="sb-core-actions">
-<button type="button" id="sb-core-install" class="sb-primary" hidden>立即下载</button>
-<button type="button" id="sb-core-check" hidden>检查更新</button>
-<button type="button" id="sb-core-upgrade" class="sb-primary" hidden>升级</button>
+<h2 id="sb-core-title">主程序管理</h2>
+<button id="sb-core-close" type="button" aria-label="关闭主程序管理" autofocus>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
+</button>
 </div>
-</div>
+<div class="sb-core-body">
 <p id="sb-core-status" role="status"></p>
 <progress id="sb-core-progress" aria-label="主程序下载进度" max="100" hidden></progress>
 <p id="sb-core-note"></p>
 <p id="sb-core-error" role="alert" hidden></p>
 </div>
+<div class="sb-line" id="sb-core-actions">
+<button type="button" id="sb-core-install" class="sb-primary" hidden>立即下载</button>
+<button type="button" id="sb-core-check" hidden>检查更新</button>
+<button type="button" id="sb-core-upgrade" class="sb-primary" hidden>升级</button>
+</div>
+</dialog>
 <nav class="sb-tabs" aria-label="sing-box 功能">
 <button id="sb-client-tab" aria-pressed="true" aria-controls="sb-client">
 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="3"/><circle cx="19" cy="8" r="3"/><circle cx="9" cy="19" r="3"/><path d="m8 6 8 1m1 4-6 6M6 8l2 8"/></svg>节点管理</button>
@@ -120,6 +125,7 @@
 <h3>添加第一个节点</h3><p>点击“导入”粘贴链接、扫描二维码或选择图片，也可手动新增。</p>
 </div>
 <fieldset id="sb-library" disabled>
+<div id="sb-node-batch" hidden></div>
 <div id="sb-nodes" role="list" aria-label="已保存的节点"></div>
 </fieldset>
 <div class="sb-empty-panel" id="sb-no-match" hidden><p>找不到匹配的节点</p><button type="button" id="sb-clear-search">清空搜索</button></div>
@@ -145,6 +151,7 @@
 <h3>地区规则<span id="sb-rule-count"></span></h3>
 <button type="button" id="sb-add-rule">添加地区</button>
 </div>
+<div id="sb-rule-batch"></div>
 <div id="sb-rules"></div>
 <label id="sb-default">其他地区及未知地址<select id="sb-fallback"></select></label>
 <p class="sb-note">同一请求命中多个地区时，代理优先于直连。</p>
@@ -157,6 +164,7 @@
 <button type="button" id="sb-device-refresh">刷新</button>
 </div>
 <p class="sb-note" id="sb-device-status" role="status"></p>
+<div id="sb-device-batch"></div>
 <div id="sb-devices" aria-label="设备代理开关" role="group"></div>
 <button type="button" id="sb-device-add" hidden>关闭此 MAC 的代理</button>
 <p class="sb-note">按 MAC 地址识别，最多关闭 64 台。设备不在列表时可输入 MAC 地址，例如 02:AA:BB:CC:DD:EE。使用随机 MAC 的设备换址后需重新设置。</p>
@@ -168,6 +176,8 @@
 <h3>域名或 IP 段</h3>
 <button type="button" id="sb-add-custom">添加规则</button>
 </div>
+<p class="sb-note">可在空白规则中粘贴多个目标，每行一个，共用该行的出口。</p>
+<div id="sb-custom-batch"></div>
 <div id="sb-custom"></div>
 <p class="sb-note">域名自动覆盖子域名，无需通配符。可匹配手动代理传入的域名和透明代理能识别的 HTTP、TLS、QUIC 域名。无法识别时按 IP 匹配。支持单个 IPv4、IPv6 地址及 CIDR 网段。</p>
 </details>
@@ -200,11 +210,11 @@
 <section>
 <h2>接入方式</h2>
 <div class="sb-modes" role="radiogroup" aria-label="接入方式">
-<label><input type="radio" name="mode" value="mixed" checked><span>手动代理</span></label>
+<label><input type="radio" name="mode" value="both" checked><span>同时启用</span></label>
+<label><input type="radio" name="mode" value="mixed"><span>手动代理</span></label>
 <label><input type="radio" name="mode" value="transparent"><span>透明代理</span></label>
-<label><input type="radio" name="mode" value="both"><span>同时启用</span></label>
 </div>
-<p id="sb-auto" hidden>启用代理的主局域网设备自动接入。公网 TCP 和 UDP 流量按策略转发，内网流量保持直连。</p>
+<p id="sb-auto">启用代理的主局域网设备自动接入。公网 TCP 和 UDP 流量按策略转发，内网流量保持直连。</p>
 <div id="sb-manual">
 <div class="sb-lan-info">
 <span>主局域网地址</span>
@@ -387,7 +397,7 @@
 <span id="sb-via" hidden></span>
 <span id="sb-exit"></span>
 </div>
-<p id="sb-test-result" role="status" hidden></p>
+<p id="sb-test-result" role="status"></p>
 <p>通过当前填写的节点访问 www.gstatic.com/generate_204，测量 HTTPS 请求耗时。测试不会保存配置或切换代理。</p>
 </section>
 <div class="sb-actions">
@@ -413,7 +423,9 @@
 </div>
 <p id="sb-srv-info">服务端独立运行。持有凭据的设备可访问家庭局域网、NAS、路由器管理页和公网。</p>
 <p class="sb-empty-panel" id="sb-srv-empty" hidden>尚未创建服务端。新入口默认停用，选择主局域网即可先在家中测试。</p>
-<fieldset id="sb-srv-library" disabled><div id="sb-srv-list" role="list" aria-label="已保存的服务端"></div></fieldset>
+<fieldset id="sb-srv-library" disabled>
+<div id="sb-srv-batch" hidden></div>
+<div id="sb-srv-list" role="list" aria-label="已保存的服务端"></div></fieldset>
 </section>
 <form id="sb-srv-form" autocomplete="off" hidden>
 <fieldset id="sb-srv-fields">

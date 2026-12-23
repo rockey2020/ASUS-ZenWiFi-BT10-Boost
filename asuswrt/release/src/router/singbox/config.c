@@ -920,7 +920,7 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	json_object_object_add(response,"failed",json_object_new_boolean(!running && !access(SB_RUNTIME "/failed",F_OK)));
 	json_object_object_add(response,"lan_ip",json_object_new_string(srv_lan_ip(ip) ? ip : ""));
 	json_object_object_add(response,"enabled",json_object_new_boolean(json_object_get_boolean(get(profile,"enabled"))));
-	json_object_object_add(response,"mode",json_object_new_string(profile ? str(profile,"mode") : "mixed"));
+	json_object_object_add(response,"mode",json_object_new_string(profile ? str(profile,"mode") : "both"));
 	json_object_object_add(response,"port",json_object_new_int(profile ? json_object_get_int(get(profile,"port")) : 7890));
 	json_object_object_add(response,"outbound",out ? json_object_get(out) : NULL);
 	json_object_put(profile);
@@ -953,7 +953,7 @@ static const char *prepare_draft(Json *p, Json *saved)
 	return NULL;
 }
 
-static const char *apply_change(Json *catalog, Json *p, const char *action, int *id,
+static const char *apply_change(Json *catalog, Json *p, const char *action, int running, int *id,
                                 int *affected, int *draft_check)
 {
 	int active = number(catalog,"active");
@@ -986,17 +986,25 @@ static const char *apply_change(Json *catalog, Json *p, const char *action, int 
 		if (!valid_bypass(get(next,"bypass"))) return "Invalid device list";
 		if (!valid_custom(get(next,"custom"))) return "Invalid custom rule";
 		copy_key(catalog,p,"routing");
-	} else if (word(action,"select delete") && fields(p,"action id") && get(p,"id") && *id) {
-		if (!strcmp(action,"select")) {
-			put_number(catalog,"active",*id);
-		} else {
-			if (referenced(policy,*id)) return "Node is used by routing";
-			if (*id==active && n>1) return "Switch to another node first";
-			if (*id==active && json_object_get_boolean(get(catalog,"enabled")))
+	} else if (!strcmp(action,"select") && fields(p,"action id") && get(p,"id") && *id) {
+		put_number(catalog,"active",*id);
+	} else if ((!strcmp(action,"delete") && fields(p,"action id")) ||
+	           (!strcmp(action,"delete_many") && fields(p,"action ids"))) {
+		unsigned char selected[SB_NODE_LIMIT];
+		Json *nodes=get(catalog,"nodes");
+		int wanted=select_items(nodes,p,selected,SB_NODE_LIMIT);
+		if (!wanted) return "Invalid node or action";
+		for (int i=0;i<n;i++) {
+			if (!selected[i]) continue;
+			int key=number(json_object_array_get_idx(nodes,i),"id");
+			if (referenced(policy,key)) return "Node is used by routing";
+			if (key==active && wanted<n) return "Switch to another node first";
+			if (key==active && (running || json_object_get_boolean(get(catalog,"enabled"))))
 				return "Stop the proxy first";
-			change_node(catalog,*id,NULL);
-			*affected = 0;
 		}
+		remove_items(catalog,"nodes",selected);
+		if (wanted==n) put_number(catalog,"active",0);
+		*affected = 0;
 	} else if (word(action,"start stop restart") && fields(p,"action")) {
 		int enabled = strcmp(action,"stop") != 0;
 		if (enabled && !active) return "Save a node first";
@@ -1010,7 +1018,7 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 {
 	const char *err = NULL;
 	char *response;
-	char action[13];
+	char action[16];
 	int lock = -1, affected = 0, draft_check = 0, id = 0;
 	Json *catalog = NULL, *p = NULL, *result = NULL;
 	*notify = 0;
@@ -1024,7 +1032,7 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		goto done;
 	}
 	if (strlen(body) > SB_REQUEST_MAX || !(p = parse(body)) ||
-	    !text_ok(get(p,"action"),12) ||
+	    !text_ok(get(p,"action"),sizeof(action)-1) ||
 	    (strlen(body)>ITEM_REQUEST_MAX && !word(str(p,"action"),"routing save test check"))) {
 		err = "Invalid JSON request";
 		goto done;
@@ -1094,7 +1102,7 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 	int multi = count(get(catalog,"nodes"))>1;
 	if ((json_object_object_get_ex(p,"revision",&value)
 	     ? !integer(value,revision,revision)
-	     : multi && word(action,"save select delete routing start restart"))) {
+	     : !strcmp(action,"delete_many") || (multi && word(action,"save select delete routing start restart")))) {
 		err = "Configuration changed, reload first";
 		goto done;
 	}
@@ -1150,7 +1158,7 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		err = "Invalid node or action";
 		goto done;
 	}
-	err = apply_change(catalog,p,action,&id,&affected,&draft_check);
+	err = apply_change(catalog,p,action,running,&id,&affected,&draft_check);
 	if (err) goto done;
 	put_number(catalog,"revision",++revision);
 	/* Standby CRUD must not tear down unrelated proxy connections. */

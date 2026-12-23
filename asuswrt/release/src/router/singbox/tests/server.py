@@ -200,6 +200,49 @@ def test(root, binary):
     request('srv_stop', event=-2)
     assert not any(s['enabled'] for s in request()['servers']['items'])
     render(False)
+    snapshot = profile.read_bytes()
+    initial = json.loads(snapshot)
+    ids = [s['id'] for s in initial['items']]
+    assert len(ids)==8 and ids[:2]==[1,3] and ids[-1]>8
+    for bad in (None, 1, [], [1,1], [1,2], [0], [True], [3.0], ['1'], [None], ids+[1]):
+        request('srv_delete_many', ids=bad, ok=False)
+        request('srv_toggle_many', ids=bad, enabled=True, confirm_wan=True, ok=False)
+    for opts in ({}, dict(id=1), dict(id=1,ids=[1]), dict(ids=ids,srv_revision=0),
+                 dict(ids=ids,srv_revision=None)):
+        request('srv_delete_many', ok=False, **opts)
+        request('srv_toggle_many', enabled=True, confirm_wan=True, ok=False, **opts)
+    request('srv_delete', ids=ids, ok=False)
+    request('srv_delete_many', ids=ids, enabled=False, ok=False)
+    request('srv_toggle_many', ids=ids, ok=False)
+    request('srv_toggle_many', ids=ids, enabled=1, confirm_wan=True, ok=False)
+    request('srv_toggle_many', ids=ids, enabled=True, confirm_wan='true', ok=False)
+    request('srv_toggle_many', ids=ids, enabled=True, confirm_wan=True, lan='', ok=False)
+    # LAN readdressing of the first selection must not leak through if a
+    # subsequent WAN item rejects the batch.
+    for kwargs in ({}, dict(confirm_wan=False)):
+        assert request('srv_toggle_many', ids=ids, enabled=True, lan=moved, ok=False,
+                       **kwargs)['error']=='Confirm WAN access'
+    assert profile.read_bytes()==snapshot
+    rev = initial['revision']
+    assert request('srv_toggle_many', ids=ids, enabled=True, confirm_wan=True,
+                   event=2)['srv_revision']==rev+1
+    enabled = json.loads(profile.read_bytes())
+    assert enabled['generation']==rev+1
+    assert enabled['items']==[dict(s,enabled=True) for s in initial['items']]
+    assert len(render(True,'192.0.2.1','eth0')['inbounds'])==8
+    request('srv_toggle_many', ids=[1], enabled=True)
+    request('srv_delete_many', ids=[1,3], srv_revision=rev, ok=False)
+    assert json.loads(profile.read_bytes())==enabled
+    request('srv_toggle_many', ids=[ids[-1],3], enabled=False, event=2)
+    assert [s['id'] for s in request()['servers']['items'] if not s['enabled']]==[3,ids[-1]]
+    request('srv_delete_many', ids=[3,ids[-1]])
+    remaining = json.loads(profile.read_bytes())
+    assert remaining['generation']==rev+2 and remaining['revision']==rev+3
+    assert [s['id'] for s in remaining['items']]==[1]+ids[2:-1]
+    request('srv_delete_many', ids=[1,ids[2]], event=2)
+    request('srv_delete_many', ids=ids[3:-1], event=-2)
+    assert not request()['servers']['items'] and request()['enabled']
+    print('PASS atomic server batches, WAN consent, no-op, stale IDs, selective restart and last listener')
     profile.chmod(0o644)
     assert request()['servers']['unreadable']
     request('srv_share', id=1, ok=False)

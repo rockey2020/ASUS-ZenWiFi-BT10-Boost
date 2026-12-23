@@ -91,7 +91,10 @@ def test(browser, root, editor_test=None):
                     return
                 if body["action"].startswith("srv_"):
                     assert "revision" not in body and type(body["srv_revision"]) is int
-                    assert ("id" in body) == (body["action"] != "srv_stop")
+                    if body["action"].endswith("_many"):
+                        assert "id" not in body and all(type(v) is int for v in body["ids"])
+                    else:
+                        assert ("id" in body) == (body["action"] != "srv_stop")
                     assert "outbound" not in body and "relay" not in body
                 elif body["action"] != "result":
                     assert type(body["revision"]) is int
@@ -152,7 +155,11 @@ def test(browser, root, editor_test=None):
     click = lambda name: sb(name).click()
     expect(sb("state")).to_have_text("已停用")
     assert not errors, errors
-    expect(page.locator("#tabMenu")).to_have_text("sing-box")
+    expect(page.locator("#tabMenu")).to_have_text("Sing Box")
+    assert sb("access-form").locator('input[name="mode"]').evaluate_all(
+        "items => items.map(s => s.value)") == ["both", "mixed", "transparent"]
+    assert reads[-1]["mode"] == "both" and not reads[-1]["enabled"]
+    expect(sb("mode-value")).to_have_text("同时启用")
     assert not page.evaluate("""() => {
         based_modelid = "other";
         const tabs = factory().list.find(item => item.index === "menu_VPN").tab;
@@ -288,7 +295,14 @@ def test(browser, root, editor_test=None):
     status["core"] = core = dict(version="",latest="",state="missing",error="",cached=False,progress=0)
     poll()
     expect(sb("version")).to_have_text("未安装")
+    expect(sb("core")).to_be_hidden()
+    sb("core-open").scroll_into_view_if_needed()
+    def tab_position():
+        return sb("client-tab").evaluate("b => b.offsetTop")
+    tab_top = tab_position()
+    click("core-open")
     expect(sb("core")).to_be_visible()
+    assert sb("core").evaluate("d => d.matches(':modal')") and tab_position() == tab_top
     expect(sb("core-note")).to_contain_text("首次联网")
     core.update(state="downloading", progress=43)
     core_post("install",dict(ok=True,core=core))
@@ -334,7 +348,11 @@ def test(browser, root, editor_test=None):
     expect(sb("version")).to_have_text("v1.14.11")
     expect(sb("core-status")).to_contain_text("已是最新")
     expect(sb("core-upgrade")).to_be_hidden()
+    click("core-close")
+    expect(sb("core-open")).to_be_focused()
     click("core-open")
+    page.keyboard.press("Escape")
+    assert tab_position() == tab_top
     poll()
     expect(sb("core")).to_be_hidden()
     expect(sb("tag")).to_have_value("测试主程序更新")
@@ -556,6 +574,25 @@ def test(browser, root, editor_test=None):
     assert not any(i["enabled"] for i in reads[-1]["servers"]["items"])
     print("PASS WAN creation and toggle confirmations, Reality TCP, Hysteria 2 UDP, stop all and 320px layout")
 
+    sb("srv-batch-all").check()
+    count = len(calls)
+    warnings = []
+    page.once("dialog", lambda d: (warnings.append(d.message), d.dismiss()))
+    click("srv-batch-enable")
+    assert "公网" in warnings[0] and "TCP" in warnings[0] and "UDP" in warnings[0]
+    assert count == len(calls)
+    page.once("dialog", lambda d: d.accept())
+    server_post("srv-batch-enable", "toggle_many")
+    assert calls[-1]["confirm_wan"] and set(calls[-1]["ids"]) == {ws_id, real_id, hy_id}
+    assert all(item["enabled"] for item in reads[-1]["servers"]["items"])
+    expect(sb("srv-batch-disable")).to_be_disabled()
+    sb("srv-batch-all").check()
+    page.once("dialog", lambda d: d.accept())
+    server_post("srv-batch-disable", "toggle_many")
+    assert "confirm_wan" not in calls[-1] and not any(i["enabled"] for i in reads[-1]["servers"]["items"])
+    print("PASS server batch WAN consent, cancel and enable/disable")
+
+
     for server_id, kind in [(ws_id, "ws"), (real_id, "reality"), (hy_id, "hysteria2")]:
         text, node = server_share(server_id, kind)
         page.set_viewport_size({"width": 1100, "height": 960})
@@ -614,7 +651,11 @@ def test(browser, root, editor_test=None):
     expect(sb("srv-count")).to_have_text("8 / 8")
     expect(sb("srv-new")).to_be_disabled()
     for server_id in more:
-        remote("delete", id=server_id)
+        sb("srv-list").locator(f'[data-id="{server_id}"] .sb-select-check').check()
+    page.once("dialog", lambda d: d.accept())
+    server_post("srv-batch-delete", "delete_many")
+    assert calls[-1]["ids"] == more
+    expect(sb("srv-list").locator(".sb-node")).to_have_count(3)
     for server_id in [ws_id, real_id, hy_id]:
         page.once("dialog", lambda d: d.accept())
         server_post(server_action(server_id, "delete"), "delete")
@@ -695,7 +736,7 @@ def test(browser, root, editor_test=None):
     expect(sb("import-error")).to_be_visible()
     click("cancel")
     sb("enable").check()
-    assert post("save")["mode"] == "mixed"
+    assert post("save")["mode"] == "both"
     first = reads[-1]["active"]
     expect(sb("secret")).to_have_value("")
     assert stored_node()["outbound"]["uuid"] == UUID
@@ -761,12 +802,12 @@ def test(browser, root, editor_test=None):
     changed = post("access-save", "save")
     assert changed["id"] == first and changed["port"] == reads[-1]["port"] == 7891
     assert changed["outbound"]["uuid"] == MASK and changed["enabled"]
-    for mode in ["transparent", "both"]:
+    for mode in ["mixed", "transparent", "both"]:
         page.locator(f'input[value="{mode}"] + span').click()
         body = post("access-save", "save")
         assert body["mode"] == mode and body["outbound"]["uuid"] == MASK
         assert stored_node()["outbound"]["uuid"] == UUID
-        assert sb("port").is_visible() == (mode == "both")
+        assert sb("port").is_visible() == (mode != "transparent")
     click("client-tab")
     post("toggle", "stop")
     expect(sb("state")).to_have_text("已停用")
@@ -987,9 +1028,14 @@ def test(browser, root, editor_test=None):
     expect(sb("nodes")).not_to_contain_text("314 ms")
     expect(sb("test-result")).not_to_contain_text("314 ms")
     print("PASS discarded draft probe cannot label the active node or the next editor")
+    def height(node):
+        return row(node).evaluate("r => r.getBoundingClientRect().height")
+
+    before_height = height(second)
     probes.append(dict(ok=True,latency_ms=49))
     action(second, "test").click()
     expect(row(second)).to_contain_text("49 ms")
+    assert height(second) == before_height
     assert calls[-1]["id"] == second and calls[-1]["revision"] == reads[-1]["revision"]
     assert calls[-1]["outbound"]["password"] == MASK and "relay" not in calls[-1]
     expect(sb("form")).to_be_hidden()
@@ -1248,6 +1294,83 @@ def test(browser, root, editor_test=None):
     })""")
     print("PASS shared select gutters and unclipped focus at both ends of the region list")
 
+    # Batch actions only edit the draft, and must not affect filtered-out rows.
+    before = profile.read_bytes()
+    expect(countries).to_have_count(3)
+    sb("rule-batch-all").check()
+    sb("rules").locator(".sb-select-check").nth(1).uncheck()
+    expect(sb("route-actions")).to_be_hidden()
+    sb("rule-batch").locator("select").select_option(str(first))
+    click("rule-batch-apply")
+    expect(targets.first).to_have_value(str(first))
+    expect(targets.nth(1)).to_have_value("-1")
+    expect(targets.last).to_have_value(str(first))
+    sb("rule-batch-all").check()
+    page.once("dialog", lambda dlg: dlg.dismiss())
+    click("rule-batch-delete")
+    expect(countries).to_have_count(3)
+    page.once("dialog", lambda dlg: dlg.accept())
+    click("rule-batch-delete")
+    expect(countries).to_have_count(0)
+    click("route-reset")
+    expect(countries).to_have_count(3)
+    expect(sb("rule-batch-apply")).to_be_disabled()
+
+    page.evaluate("""() => {
+        const rows = {maclist:[]};
+        for (let n = 0; n < 65; ++n) {
+            const mac = "02:AB:CD:00:00:" + n.toString(16).padStart(2, "0");
+            rows.maclist.push(mac);
+            rows[mac] = {mac, isOnline:1, name:n < 2 ? "phones" : "tablets"};
+        }
+        window.httpApi = {hookGetAsync:q => q.success(rows)};
+    }""")
+    sb("device-policy").locator("summary").click()
+    switches = sb("devices").get_by_role("switch", include_hidden=True)
+    expect(switches).to_have_count(65)
+    sb("device-batch-all").check()
+    click("device-batch-disable")
+    expect(sb("message")).to_contain_text("64")
+    expect(sb("route-actions")).to_be_hidden()
+    sb("device-search").fill("phones")
+    click("device-batch-disable")
+    sb("device-search").fill("")
+    expect(sb("devices").locator('[role=switch]:not(:checked)')).to_have_count(2)
+    sb("device-batch-all").check()
+    click("device-batch-enable")
+    expect(sb("devices").locator('[role=switch]:not(:checked)')).to_have_count(0)
+    expect(sb("route-actions")).to_be_hidden()
+    sb("device-policy").locator("summary").click()
+
+    sb("custom-policy").locator("summary").click()
+    click("add-custom")
+    values = sb("custom").locator(".sb-field")
+    def paste_rules(text):
+        values.first.evaluate("""(field, data) => {
+            const clipboardData = new DataTransfer();
+            clipboardData.setData("text/plain", data);
+            field.dispatchEvent(new ClipboardEvent("paste", {clipboardData, cancelable:true}));
+        }""", text)
+    paste_rules("one.test\nONE.test.")
+    expect(values).to_have_count(1)
+    expect(values.first).to_have_value("")
+    expect(sb("custom")).to_contain_text("已存在")
+    paste_rules("one.test\n192.0.2.0/24\n2001:db8::/32")
+    expect(values).to_have_count(3)
+    sb("custom-batch-all").check()
+    sb("custom").locator(".sb-select-check").first.uncheck()
+    sb("custom").locator("[data-action=up]").nth(1).click()
+    click("custom-batch-proxy")
+    assert sb("custom").locator("select").evaluate_all("items => items.map(s => s.value)") == ["-1","0","-1"]
+    sb("custom-batch-all").check()
+    page.once("dialog", lambda dlg: dlg.accept())
+    click("custom-batch-delete")
+    expect(values).to_have_count(0)
+    expect(sb("route-actions")).to_be_hidden()
+    sb("custom-policy").locator("summary").click()
+    assert profile.read_bytes() == before
+    print("PASS batch drafts, selection after filtering and sorting, 64-device cap, multiline paste and clean rollback")
+
     # Simulate the ASUS network map, including names supplied by LAN devices.
     page.evaluate("""() => {
         const mac = "02:00:00:00:12:34";
@@ -1280,7 +1403,7 @@ def test(browser, root, editor_test=None):
     expect(switches.first).not_to_be_checked()
     expect(switches.last).not_to_be_checked()
     sb("custom-policy").locator("summary").click()
-    values = sb("custom").locator("input")
+    values = sb("custom").locator("input.sb-field")
     for value in ("EXAMPLE.com.", "192.0.2.0/24", "2001:db8::/32"):
         click("add-custom")
         values.last.fill(value)
@@ -1451,10 +1574,13 @@ def test(browser, root, editor_test=None):
     profile.write_bytes(b"bad data")
     status["core"] = dict(version="", latest="", state="waiting", error="", cached=False, progress=0)
     page.reload()
+    expect(sb("core-open")).to_be_visible()
+    click("core-open")
     expect(sb("core-note")).to_contain_text("无需停用代理")
     status["core"].update(state="failed",error="dns")
     poll()
     expect(sb("core-note")).to_contain_text("DNS 临时直连")
+    click("core-close")
     expect(sb("message")).to_contain_text("DNS 已暂停")
     expect(sb("dns-value")).to_contain_text("暂停")
     expect(sb("toggle")).to_have_text("停用代理")
@@ -1482,6 +1608,44 @@ def test(browser, root, editor_test=None):
     page.reload()
     click("client-tab")
     expect(sb("nodes").locator(".sb-node")).to_have_count(32)
+    # Work from the rendered subset. The firmware only runs one probe at a time.
+    heights = [height(i) for i in (1, 2)]
+    sb("node-batch-all").check()
+    sb("search").fill("node2.")
+    assert sb("nodes").locator("input:checked").count() == 1
+    sb("search").fill("")
+    row(1).locator(".sb-select-check").check()
+    delayed = []
+    count = len(calls)
+    probes.extend([delayed.append, dict(ok=False, error="Connection test failed")])
+    with page.expect_request(lambda r: r.method == "POST" and r.post_data_json["action"] == "test"):
+        click("node-batch-test")
+    expect(sb("node-batch-test")).to_have_text("停止测试")
+    expect(sb("search")).to_be_disabled()
+    assert len(calls) == count + 1 and [height(i) for i in (1,2)] == heights
+    delayed[0].fulfill(json=dict(ok=True, latency_ms=12345))
+    expect(sb("node-batch-test")).to_have_text("批量测试")
+    expect(sb("search")).to_be_enabled()
+    assert [call["id"] for call in calls[count:]] == [2,1]
+    expect(row(1)).to_contain_text("失败")
+    expect(row(2)).to_contain_text("12345 ms")
+    assert [height(i) for i in (1,2)] == heights
+    delayed.clear()
+    probes.append(delayed.append)
+    with page.expect_request(lambda r: r.method == "POST" and r.post_data_json["action"] == "test"):
+        click("node-batch-test")
+    click("node-batch-test")
+    delayed[0].fulfill(json=dict(ok=True, latency_ms=31))
+    expect(sb("node-batch-test")).to_have_text("批量测试")
+    expect(sb("search")).to_be_enabled()
+    assert len(calls) == count + 3
+    click("node-batch-delete")
+    expect(sb("message")).to_contain_text("切换")
+    assert profile.read_bytes() and json.loads(profile.read_bytes()) == catalog
+    sb("node-batch-all").check()
+    sb("node-batch-all").uncheck()
+    print("PASS filtered batch tests, sequential probes, cancellation and stable mobile row heights")
+
     # Retired protocols survive upgrades and can still be exported, but
     # cannot be selected when editing or importing another node.
     expect(action(1, "edit")).to_be_disabled()
@@ -1507,6 +1671,24 @@ def test(browser, root, editor_test=None):
     expect(sb("add-rule")).to_be_disabled()
     assert not errors, errors
     print("PASS last-node deletion, empty-profile routing, 32 nodes and 64 rules at 320px without Intl.DisplayNames")
+
+    click("route-reset")
+    click("client-tab")
+    for i in (2, 3, 32):
+        row(i).locator(".sb-select-check").check()
+    click("node-batch-delete")
+    expect(sb("message")).to_contain_text("流量策略")
+    row(32).locator(".sb-select-check").uncheck()
+    page.once("dialog", lambda d: d.dismiss())
+    click("node-batch-delete")
+    assert json.loads(profile.read_bytes()) == catalog
+    page.once("dialog", lambda d: d.accept())
+    assert post("node-batch-delete", "delete_many")["ids"] == [2, 3]
+    expect(sb("nodes").locator(".sb-node")).to_have_count(30)
+    expect(sb("node-batch-delete")).to_be_disabled()
+    assert not errors, errors
+    print("PASS atomic node removal, fixed target protection and cancel")
+
 
     page.clock.install()
     page.evaluate("""() => {

@@ -25,6 +25,34 @@ static int count(Json *array)
 		? (int)json_object_array_length(array) : -1;
 }
 
+/* Resolve the entire request against the locked, revision-checked list.
+ * Both clients and servers use stable IDs, never UI row indexes. */
+static int select_items(Json *items, Json *request, unsigned char *selected, int capacity)
+{
+	Json *ids=get(request,"ids");
+	int n=count(items), wanted=ids ? count(ids) : 1;
+	if (wanted<1 || wanted>n || n>capacity) return 0;
+	memset(selected,0,n);
+	for (int i=0;i<wanted;i++) {
+		Json *id=ids ? json_object_array_get_idx(ids,i) : get(request,"id");
+		if (!integer(id,1,SB_MAX_ID)) return 0;
+		int j=0;
+		while (j<n && number(json_object_array_get_idx(items,j),"id")!=json_object_get_int(id)) j++;
+		if (j==n || selected[j]) return 0;
+		selected[j]=1;
+	}
+	return wanted;
+}
+
+/* The SDK uses json-c 0.12, which lacks json_object_array_del_idx. */
+static void remove_items(Json *profile, const char *key, const unsigned char *selected)
+{
+	Json *items=get(profile,key), *remain=json_object_new_array();
+	for (int i=0;i<count(items);i++)
+		if (!selected[i]) json_object_array_add(remain,json_object_get(json_object_array_get_idx(items,i)));
+	json_object_object_add(profile,key,remain);
+}
+
 static Json *find_node(Json *profile, int id)
 {
 	Json *nodes = get(profile,"nodes");
@@ -46,7 +74,7 @@ static Json *make_node(Json *single, int id)
 
 static Json *new_catalog(Json *single)
 {
-	Json *p = parse("{\"mode\":\"mixed\",\"port\":7890,\"enabled\":false,"
+	Json *p = parse("{\"mode\":\"both\",\"port\":7890,\"enabled\":false,"
 		"\"nodes\":[],\"active\":0,\"revision\":0,\"generation\":0,"
 		"\"routing\":{\"enabled\":false,\"fallback\":-1,\"rules\":[]}}");
 	if (p && single) {
@@ -149,21 +177,12 @@ static Json *region_list(void)
 	return codes;
 }
 
-/* Rebuild the small array so deletion works on the SDK's json-c 0.12.
- * replacement == NULL removes the ID. A new ID is appended. */
+/* Replace an existing node in place, or append a new ID. */
 static void change_node(Json *profile, int id, Json *replacement)
 {
-	Json *nodes = get(profile,"nodes"), *next = json_object_new_array();
-	int found = 0;
-	for (int i=0; i<count(nodes); ++i) {
-		Json *node = json_object_array_get_idx(nodes,i);
-		if (number(node,"id") == id) {
-			found = 1;
-			if (replacement) json_object_array_add(next,make_node(replacement,id));
-		} else json_object_array_add(next,json_object_get(node));
-	}
-	if (!found && replacement) json_object_array_add(next,make_node(replacement,id));
-	json_object_object_add(profile,"nodes",next);
-	if (!count(next)) put_number(profile,"active",0);
-	else if (!number(profile,"active")) put_number(profile,"active",id);
+	Json *nodes=get(profile,"nodes");
+	int index=0;
+	while (index<count(nodes) && number(json_object_array_get_idx(nodes,index),"id")!=id) index++;
+	json_object_array_put_idx(nodes,index,make_node(replacement,id));
+	if (!number(profile,"active")) put_number(profile,"active",id);
 }

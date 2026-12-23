@@ -8,7 +8,7 @@
     let editing = 0, routeEdits = false;
     let view = "client", editorOpen = false, accessEdits = false, importingNew = false;
     let baseline = "", probe = null, noticeTimer;
-    const modes = {mixed:"手动代理", transparent:"透明代理", both:"同时启用"};
+    const modes = {both:"同时启用", mixed:"手动代理", transparent:"透明代理"};
     const nodeDraft = () => edits || (editorOpen && !editing);
     const dirtyClient = () => nodeDraft() || routeEdits || accessEdits;
     const tests = new Map();
@@ -83,6 +83,8 @@
         el("enable").parentElement.hidden = standby;
         el("save").textContent = standby ? "保存备用节点" : el("enable").checked ? "保存并应用" : "保存节点";
         el("test").disabled = !!probe;
+        el("search").disabled = !!queue;
+        for (const bar of batchBars) bar.sync();
         for (const button of el("nodes").querySelectorAll('[data-action="test"]')) button.disabled = !!probe;
     }
 
@@ -90,11 +92,15 @@
     // lifecycle, independent of either profile's revision and edit buffers.
     let core = null;
     const coreBusy = () => core && ["checking", "downloading", "applying"].includes(core.state);
-    function expandCore(open) {
-        el("core-open").setAttribute("aria-expanded", String(open));
-        el("core").hidden = !open;
-    }
-    el("core-open").onclick = () => expandCore(el("core").hidden);
+    const corePanel = el("core");
+    el("core-open").onclick = () => corePanel.showModal();
+    el("core-close").onclick = () => corePanel.close();
+    corePanel.onclick = event => {
+        if (event.target !== corePanel) return;
+        const box = corePanel.getBoundingClientRect();
+        if (event.clientX < box.left || event.clientX > box.right ||
+            event.clientY < box.top || event.clientY > box.bottom) corePanel.close();
+    };
 
     function newerCore(installed, latest) {
         if (![installed, latest].every(v => typeof v === "string" && /^\d+\.\d+\.\d+$/.test(v))) return false;
@@ -112,7 +118,7 @@
         el("core-open").hidden = !info;
         if (!info) {
             core = null;
-            expandCore(false);
+            if (corePanel.open) corePanel.close();
             el("version").textContent = legacyVersion ? "v" + legacyVersion : "";
             return;
         }
@@ -137,10 +143,8 @@
         };
         el("version").textContent = version ? "v" + version : "未安装";
         el("core-open").querySelector("span").textContent = busy ? "进度" :
-            failed ? "查看详情" : missing ? "安装" : upgrade ? "可升级" : "主程序";
+            failed ? "详情" : missing ? "安装" : upgrade ? "可升级" : "主程序";
         el("core-open").dataset.alert = failed ? "error" : "";
-        if ((missing && (!previous || previous.version)) || (busy && !previous) ||
-            (failed && (!previous || previous.state !== state || previous.error !== error))) expandCore(true);
         const activity = {
             checking:missing || percent === 100 ? "正在校验主程序…" : "正在检查更新…",
             downloading:"正在下载主程序 · " + percent + "%",
@@ -163,6 +167,7 @@
         if (!previous || previous.state !== state || previous.error !== error || previous.version !== version)
             coreError(failed ? errors[error] || "操作失败，请查看系统日志后重试。" : "");
         el("core-install").hidden = busy || !!(version && cached);
+        el("core-check").textContent = state === "checking" ? "检查中…" : "检查更新";
         el("core-install").textContent = !missing ? "重试缓存" : failed ? "重新下载" : "立即下载";
         el("core-install").classList.toggle("sb-primary", missing);
         el("core-check").hidden = missing;
@@ -183,10 +188,12 @@
         pending = true;
         controls();
         coreError("");
+        if (action === "core_check") el("core-check").textContent = "检查中…";
         try {
             const result = await request(payload);
             if (result.core) showCore(result.core, saved.enabled);
         } catch (error) {
+            el("core-check").textContent = "检查更新";
             coreError(error.message);
         } finally {
             pending = false;
@@ -258,7 +265,7 @@
         el("active").textContent = node ?
             (node.tag || node.server) + " · " + node.type.toUpperCase() : active ? "没有可读取的节点配置" : "请先配置节点";
         syncLan(data.lan_ip);
-        el("mode-value").textContent = modes[data.mode] || modes.mixed;
+        el("mode-value").textContent = modes[data.mode] || modes.both;
         el("route-value").textContent = data.routing && data.routing.enabled ? "地区分流" : "全局代理";
         el("dns-value").textContent = data.unreadable && data.enabled ? "暂停解析" :
             data.enabled ? (active ? "经当前节点" : "等待代理") : active ? "切换中" : "直连 DoH";
@@ -678,6 +685,108 @@
         return item;
     }
 
+    // Only visible rows participate. Drop selections when a row is filtered
+    // out, deleted or replaced by another revision, including on select-all.
+    const batchBars = [];
+    function batchBar(id, {list, actions, extra, run, disabled = () => false}) {
+        const bar = el(id), rows = el(list), selected = new Set();
+        const label = element("label", ""), count = element("output", "");
+        bar.className = "sb-batch";
+        const all = checkbox("全选当前列表");
+        all.id = "sb-" + id + "-all";
+        label.append(all, "全选");
+        bar.append(label, count);
+        const tools = element("div", "sb-batch-tools");
+        if (extra) tools.append(extra);
+        const buttons = new Map();
+        let running = null;
+        for (const [key, text] of actions) {
+            const button = element("button", "", text);
+            button.type = "button";
+            button.id = "sb-" + id + "-" + key;
+            button.dataset.batchAction = key;
+            button.onclick = () => {
+                if (running && running.key === key) return running.stop();
+                sync();
+                if (!button.disabled && selected.size) run(key, Array.from(selected));
+            };
+            tools.append(button);
+            buttons.set(key, button);
+        }
+        bar.append(tools);
+
+        function checkbox(name) {
+            const box = element("input", "sb-select-check");
+            box.type = "checkbox";
+            box.setAttribute("aria-label", name);
+            box.autocomplete = "off";
+            for (const type of ["input", "change"]) box.addEventListener(type, event => event.stopPropagation());
+            return box;
+        }
+
+        function check(key, name) {
+            const box = checkbox("选择 · " + name);
+            box.value = String(key);
+            box.checked = selected.has(box.value);
+            box.onchange = () => {
+                if (box.checked) selected.add(box.value);
+                else selected.delete(box.value);
+                sync();
+            };
+            return box;
+        }
+
+        function visible() {
+            return Array.from(rows.querySelectorAll(".sb-select-check")).filter(box =>
+                !rows.contains(box.closest("[hidden]")));
+        }
+
+        function sync() {
+            const boxes = visible(), locked = disabled() || !!running;
+            const keys = new Set(boxes.map(box => box.value));
+            for (const key of selected) if (!keys.has(key)) selected.delete(key);
+            bar.hidden = !boxes.length && !running;
+            for (const box of rows.querySelectorAll(".sb-select-check")) {
+                box.checked = selected.has(box.value);
+                box.disabled = locked;
+            }
+            all.checked = !!boxes.length && selected.size === boxes.length;
+            all.indeterminate = !!selected.size && !all.checked;
+            all.disabled = !boxes.length || locked;
+            const summary = running ? running.progress : "已选 " + selected.size;
+            if (summary !== count.textContent) count.textContent = summary;
+            if (extra) extra.disabled = locked || !selected.size;
+            for (const [key, text] of actions) {
+                const button = buttons.get(key);
+                const cancel = running && running.key === key;
+                button.disabled = cancel ? running.stopping : locked || !selected.size;
+                button.textContent = cancel ? running.stopping ? "停止中…" : "停止测试" : text;
+            }
+        }
+        all.onchange = () => {
+            selected.clear();
+            if (all.checked) for (const box of visible()) selected.add(box.value);
+            sync();
+        };
+        const api = {
+            check, sync,
+            clear() { selected.clear(); sync(); },
+            task(job) { running = job; sync(); }
+        };
+        batchBars.push(api);
+        return api;
+    }
+
+    const nodeBatch = batchBar("node-batch", {
+        list:"nodes", actions:[["test","批量测试"],["delete","批量删除"]],
+        disabled:() => !!probe || pending || !saved || dirtyClient(),
+        run(key, ids) {
+            const targets = ids.map(Number);
+            if (key === "test") testNodes(targets);
+            else deleteNodes(targets);
+        }
+    });
+
     // The saved row, not the form, is authoritative for quick actions.
     function storedPayload(id, action) {
         const item = saved.nodes.find(row => row.id === id);
@@ -691,9 +800,10 @@
         let hits = 0;
         for (const row of el("nodes").children) {
             const info = row.querySelector(".sb-node-info");
-            row.hidden = !!query && !info.textContent.toLowerCase().includes(query);
+            row.hidden = !!query && !(info.title + " " + row.dataset.id).toLowerCase().includes(query);
             if (!row.hidden) hits++;
         }
+        nodeBatch.sync();
         el("no-match").hidden = hits > 0 || !saved || !saved.nodes.length;
         el("count").textContent = query ? hits + " 个匹配" : (saved ? saved.nodes.length : 0) + " / 32";
     }
@@ -753,14 +863,12 @@
                 (relay ? " · 经 " + label(relay) + " 中转" : "");
             const info = element("div", "sb-node-info");
             info.title = name + "\n" + detail;
-            const latency = element("p", "sb-latency");
+            const latency = element("span", "sb-latency");
             latency.setAttribute("role", "status");
             const test = tests.get(id);
-            if (test) {
-                latency.dataset.alert = test.error ? "error" : "info";
-                latency.textContent = test.text;
-            }
-            info.append(title, element("p", "sb-server", detail), latency);
+            if (test) latencyLabel(latency, test.text, test.error);
+            title.append(latency);
+            info.append(title, element("p", "sb-server", detail));
             const actions = element("div", "sb-line sb-node-actions");
             for (const [action, caption] of [["select", "切换"], ["test", "测试"], ["edit", "编辑"],
                 ["share", "分享"], ["delete", "删除"]]) {
@@ -781,11 +889,66 @@
                 vless:"VL",hysteria2:"H2",trojan:"TR",http:"HT"})[outbound.type]);
             badge.dataset.type = outbound.type;
             badge.setAttribute("aria-hidden","true");
-            row.append(badge, info, actions);
+            row.append(nodeBatch.check(id, name), badge, info, actions);
             list.append(row);
         }
         filterNodes();
         list.scrollTop = scroll;
+    }
+
+    function deleteNodes(ids) {
+        const {rules, fallback} = saved.routing;
+        if (rules.some(rule => ids.includes(rule.target)) || ids.includes(fallback))
+            return notice("流量策略仍在使用所选节点。请先修改对应地区或默认出口并保存。", true);
+        if (ids.includes(saved.active)) {
+            if (ids.length !== saved.nodes.length)
+                return notice("请先切换到其他节点，再删除当前节点。", true);
+            if (saved.enabled || active)
+                return notice("请先停用代理，再删除最后一个节点。", true);
+        }
+        if (window.confirm("确定删除所选的 " + ids.length + " 个节点及其保存的中转配置？此操作无法撤销。"))
+            send("delete_many", {ids});
+    }
+
+    // The router has one probe worker. Finish the in-flight request on stop
+    // so its result never gets attributed to a subsequent probe.
+    let queue = null;
+    async function testNodes(ids) {
+        if (queue || pending || probe || !saved || dirtyClient()) return;
+        const profile = saved;
+        const job = queue = {key:"test", stopping:false, stop() {
+            job.stopping = true;
+            nodeBatch.sync();
+        }};
+        try {
+            for (const [index, id] of ids.entries()) {
+                if (queue !== job || job.stopping || saved !== profile || pending || dirtyClient()) break;
+                job.progress = (index + 1) + " / " + ids.length;
+                nodeBatch.task(job);
+                await testConnection(storedPayload(id, "test"), id);
+            }
+        } finally {
+            if (queue === job) {
+                queue = null;
+                nodeBatch.task(null);
+                controls();
+            }
+        }
+    }
+
+    function latencyLabel(result, text, error) {
+        result.textContent = "";
+        result.title = text;
+        result.dataset.alert = error ? "error" : "info";
+        if (error) {
+            const detail = element("button", "", text.includes("超时") ? "超时" : "失败");
+            detail.type = "button";
+            detail.setAttribute("aria-label", "查看测试详情 · " + text);
+            detail.onclick = () => window.alert(text);
+            result.append(detail);
+        } else {
+            result.textContent = text.replace(/^连接成功 · /, "").replace("正在测试连接…", "测试中…");
+        }
     }
 
     function nodeAction(action, id, name) {
@@ -807,9 +970,9 @@
             send(action, {id});
             return;
         }
+        if (action === "test") return testConnection(storedPayload(id,"test"), id);
         notice("");
         if (action === "share") shareDialog(exit, saved.nodes.find(item => item.id === id));
-        else if (action === "test") testConnection(storedPayload(id,"test"), id);
         else {
             if (id && !editablePair(saved.nodes.find(item => item.id === id))) return;
             editing = id;
@@ -862,6 +1025,34 @@
 
     // Only MAC exceptions are persistent. Names and DHCP leases come from ASUS.
     let bypass = new Set(), clients = new Map(), clientStatus = "";
+    const deviceBatch = batchBar("device-batch", {
+        list:"devices", actions:[["enable","启用代理"], ["disable","关闭代理"]],
+        run(action, ids) {
+            if (setDevices(ids, action === "enable")) deviceBatch.clear();
+        }
+    });
+
+    function setDevices(ids, enabled) {
+        // Preflight the entire selection, including exceptions outside the search results.
+        const next = new Set(bypass);
+        for (const mac of ids) {
+            if (enabled) next.delete(mac);
+            else next.add(mac);
+        }
+        if (next.size > 64) {
+            notice("最多可关闭 64 台设备，请减少所选设备或先启用部分设备。", true);
+            return false;
+        }
+        bypass = next;
+        for (const row of el("devices").children) {
+            const toggle = row.querySelector('[role="switch"]');
+            toggle.checked = !bypass.has(row.dataset.mac);
+            toggle.previousElementSibling.textContent = toggle.checked ? "启用" : "关闭";
+        }
+        updateStrategy();
+        return true;
+    }
+
     function deviceMAC(text) {
         const value = String(text).trim().toUpperCase().replace(/-/g, ":");
         const mac = /^[A-F\d]{12}$/.test(value) ? value.match(/../g).join(":") : value;
@@ -872,9 +1063,10 @@
         const query = val("device-search").toLowerCase(), mac = deviceMAC(query);
         let hits = 0;
         for (const row of el("devices").children) {
-            row.hidden = !!query && row.dataset.mac !== mac && !row.firstElementChild.textContent.toLowerCase().includes(query);
+            row.hidden = !!query && row.dataset.mac !== mac && !row.querySelector(".sb-device-info").textContent.toLowerCase().includes(query);
             if (!row.hidden) hits++;
         }
+        deviceBatch.sync();
         const add = el("device-add");
         add.hidden = !!hits || !mac;
         add.disabled = bypass.size >= 64;
@@ -891,9 +1083,11 @@
         for (const mac of [...(saved.routing.bypass || []), ...bypass]) {
             if (!rows.has(mac)) rows.set(mac, {name:"未检测到的设备"});
         }
+        deviceBatch.clear();
         list.textContent = "";
         for (const [mac, {name,ip}] of rows) {
-            const row = element("label", "sb-device"), info = element("span","sb-device-info");
+            const row = element("div","sb-device-row");
+            const label = element("label", "sb-device"), info = element("span","sb-device-info");
             const toggle = element("input"), state = element("span");
             row.dataset.mac = mac;
             info.append(element("b", "", name), element("small", "", (ip ? ip + " · " : "") + mac));
@@ -901,21 +1095,13 @@
             toggle.setAttribute("role", "switch");
             toggle.setAttribute("aria-label", "代理 · " + name + " · " + mac);
             toggle.checked = !bypass.has(mac);
-            const status = () => { state.textContent = toggle.checked ? "启用" : "关闭"; };
-            status();
+            state.textContent = toggle.checked ? "启用" : "关闭";
             toggle.onchange = event => {
                 event.stopPropagation();
-                if (toggle.checked) bypass.delete(mac);
-                else if (bypass.size < 64) bypass.add(mac);
-                else {
-                    toggle.checked = true;
-                    notice("最多可关闭 64 台设备，请先启用一台。", true);
-                    return;
-                }
-                status();
-                updateStrategy();
+                if (!setDevices([mac], toggle.checked)) toggle.checked = true;
             };
-            row.append(info, state, toggle);
+            label.append(info, state, toggle);
+            row.append(deviceBatch.check(mac, name + " · " + mac), label);
             list.append(row);
         }
         filterDevices();
@@ -1009,8 +1195,78 @@
         return bits === width ? address : address + "/" + bits;
     }
 
-    function addCustom({value = "", target = 0} = {}) {
+    // A draft's values and order can change. A stable key keeps selection attached to its row.
+    let draftKey = 0;
+    const batchTarget = element("select");
+    batchTarget.setAttribute("aria-label", "所选地区的出口");
+    const regionBatch = batchBar("rule-batch", {
+        list:"rules", extra:batchTarget, actions:[["apply","应用出口"], ["delete","移除"]],
+        run:(action, ids) => editRules(true, action, ids)
+    });
+    const customBatch = batchBar("custom-batch", {
+        list:"custom", actions:[["direct","直连"], ["proxy","代理"], ["delete","移除"]],
+        run:(action, ids) => editRules(false, action, ids)
+    });
+
+    function editRules(regional, action, ids) {
+        const selected = new Set(ids);
+        const list = el(regional ? "rules" : "custom");
+        const target = regional ? batchTarget.value : action === "proxy" ? "-1" : "0";
+        if (action === "delete" && !window.confirm("确定移除所选的 " + ids.length + " 条规则？保存策略后生效。")) return;
+        for (const row of Array.from(list.children)) {
+            if (!selected.has(row.dataset.key)) continue;
+            if (action === "delete") row.remove();
+            else row.querySelector(regional ? ".sb-target" : "select").value = target;
+        }
+        if (regional) {
+            regionBatch.clear();
+            updateRouting();
+        } else {
+            customBatch.clear();
+            updateCustom();
+            updateStrategy();
+        }
+    }
+
+    function pasteCustom(event, row) {
+        const text = event.clipboardData && event.clipboardData.getData("text/plain");
+        if (!text || !/[\r\n]/.test(text)) return;
+        const lines = text.trim().split(/\r\n?|\n/).filter(line => line.trim());
+        if (lines.length < 2) return;
+        event.preventDefault();
+        const field = event.target, list = el("custom");
+        const error = row.lastElementChild;
+        try {
+            requireValue(!field.value.trim(), "请先添加一条空白规则，再粘贴多个目标。");
+            requireValue(list.children.length + lines.length - 1 <= 64, "最多可保存 64 条自定义规则，本次未添加。");
+            const seen = new Set();
+            for (const rule of list.querySelectorAll(".sb-field")) {
+                if (rule.value.trim()) {
+                    try { seen.add(destination(rule.value)); } catch (_) { /* Validated on save. */ }
+                }
+            }
+            const values = lines.map((line, i) => {
+                try {
+                    const value = destination(line);
+                    requireValue(!seen.has(value), "此目标已存在，请合并重复规则。");
+                    seen.add(value);
+                    return value;
+                } catch (e) { throw new Error("第 " + (i + 1) + " 个目标无效。" + e.message); }
+            });
+            const target = row.querySelector("select").value, next = row.nextElementSibling;
+            field.value = values.shift();
+            for (const value of values) addCustom({value, target}, next);
+            updateCustom();
+            field.oninput();
+        } catch (e) {
+            error.textContent = e.message;
+            error.hidden = false;
+        }
+    }
+
+    function addCustom({value = "", target = 0} = {}, before = null) {
         const list = el("custom"), row = element("div","sb-custom-rule");
+        row.dataset.key = String(++draftKey);
         const field = element("input","sb-field"), select = element("select");
         field.value = value;
         field.spellcheck = false;
@@ -1023,10 +1279,13 @@
         const actions = element("div","sb-order"), error = element("p");
         error.setAttribute("role","alert");
         error.hidden = true;
+        const check = customBatch.check(row.dataset.key, value || "自定义规则");
+        field.onpaste = event => pasteCustom(event, row);
         field.oninput = () => {
             error.textContent = "";
             error.hidden = true;
             field.removeAttribute("aria-invalid");
+            check.setAttribute("aria-label", "选择规则 " + (field.value.trim() || "（空白）"));
             updateStrategy();
         };
         for (const [action,title] of [["up","上移"],["down","下移"],["delete","移除"]]) {
@@ -1038,13 +1297,13 @@
                 else if (action === "down" && next) list.insertBefore(next,row);
                 updateCustom();
                 updateStrategy();
-                if (action === "delete") (next || prev ? (next || prev).firstElementChild : el("add-custom")).focus();
+                if (action === "delete") (next || prev ? (next || prev).querySelector(".sb-field") : el("add-custom")).focus();
                 else (button.disabled ? field : button).focus();
             };
             actions.append(button);
         }
-        row.append(field,select,actions,error);
-        list.append(row);
+        row.append(check,field,select,actions,error);
+        list.insertBefore(row, before);
         return field;
     }
 
@@ -1054,8 +1313,9 @@
             row.querySelector('[data-action=up]').disabled = index === 0;
             row.querySelector('[data-action=down]').disabled = index === rows.length-1;
             row.lastElementChild.id = "sb-rule-error-" + index;
-            row.firstElementChild.setAttribute("aria-describedby",row.lastElementChild.id);
+            row.querySelector(".sb-field").setAttribute("aria-describedby",row.lastElementChild.id);
         }
+        customBatch.sync();
         el("custom-count").textContent = rows.length + " / 64";
         el("add-custom").disabled = rows.length >= 64;
     }
@@ -1069,10 +1329,10 @@
 
     function routing() {
         const rules = Array.from(el("rules").children, row => ({
-            country:row.children[0].value, target:Number(row.children[1].value)
+            country:row.querySelector(".sb-country").value, target:Number(row.querySelector(".sb-target").value)
         }));
         const custom = Array.from(el("custom").children, row => ({
-            value:row.children[0].value.trim(), target:Number(row.children[1].value)
+            value:row.querySelector(".sb-field").value.trim(), target:Number(row.querySelector("select").value)
         }));
         const draft = {enabled:el("route-form").elements.strategy.value === "regional",
             fallback:Number(el("fallback").value), rules};
@@ -1094,6 +1354,7 @@
             }
         }
         el("rule-count").textContent = draft.rules.length + " / 64";
+        regionBatch.sync();
         el("add-rule").disabled = countries.size >= Math.min(saved.regions.length, 64);
         el("presets").hidden = !saved.regions.includes("CN");
         updateStrategy(draft);
@@ -1114,6 +1375,7 @@
 
     function addRule({country, target}) {
         const row = element("div", "sb-rule");
+        row.dataset.key = String(++draftKey);
         const location = element("select", "sb-country"), destination = element("select", "sb-target");
         location.setAttribute("aria-label", "目标 IP 地区");
         destination.setAttribute("aria-label", "地区出口");
@@ -1129,7 +1391,9 @@
             row.remove();
             updateRouting();
         };
-        row.append(location, destination, remove);
+        const check = regionBatch.check(row.dataset.key, location.selectedIndex < 0 ? country : location.selectedOptions[0].text);
+        location.onchange = () => check.setAttribute("aria-label", "选择地区 " + location.selectedOptions[0].text);
+        row.append(check, location, destination, remove);
         el("rules").append(row);
         return location;
     }
@@ -1137,6 +1401,7 @@
     function showRouting({enabled, rules, fallback, custom = [], bypass:excluded = []}) {
         bypass = new Set(excluded);
         showDevices();
+        customBatch.clear();
         el("custom").textContent = "";
         for (const rule of custom) addCustom(rule);
         updateCustom();
@@ -1146,6 +1411,8 @@
     function showRegions(enabled, rules, fallback) {
         el("route-form").elements.strategy.value = enabled ? "regional" : "global";
         targets(el("fallback"), fallback);
+        targets(batchTarget, -1);
+        regionBatch.clear();
         el("rules").textContent = "";
         for (const rule of rules) addRule(rule);
         updateRouting();
@@ -1174,6 +1441,7 @@
         notice("");
     };
     el("route-form").onchange = event => {
+        if (event.target.closest(".sb-batch, .sb-select-check")) return;
         if (event.target.name === "strategy" || event.target.classList.contains("sb-country")) updateRouting();
         else updateStrategy();
     };
@@ -1182,7 +1450,7 @@
         if (!routeEdits || pending || el("route-edit").disabled) return;
         const policy = routing(), seen = new Set();
         for (const [i,rule] of (policy.custom || []).entries()) {
-            const row = el("custom").children[i], field = row.firstElementChild, error = row.lastElementChild;
+            const row = el("custom").children[i], field = row.querySelector(".sb-field"), error = row.lastElementChild;
             try {
                 rule.value = destination(rule.value);
                 requireValue(!seen.has(rule.value), "此目标已存在，请合并重复规则。");
@@ -1211,7 +1479,7 @@
     }
 
     function restoreAccess() {
-        el("access-form").elements.mode.value = saved.mode || "mixed";
+        el("access-form").elements.mode.value = saved.mode;
         el("port").value = saved.port || 7890;
         accessChanged();
     }
@@ -1238,7 +1506,8 @@
         relay.fill(item.relay || {}, true);
         exit.fill(item.outbound || {}, true);
         el("editing").textContent = item.id ? "编辑 · " + label(item.outbound) : "新增节点";
-        el("edit-note").textContent = !saved.active ? "首个节点将成为当前出口。默认使用手动代理，可在接入设置中更改。" :
+        const access = saved.mode === "both" ? "同时启用手动代理和透明代理" : "使用" + modes[saved.mode];
+        el("edit-note").textContent = !saved.active ? "首个节点将成为当前出口。开启服务后将" + access + "，可在接入设置中更改。" :
             saved.active !== editing ? "保存后保留当前出口。如需使用此节点，请在列表中切换。" :
             "正在编辑当前出口。代理运行时，保存会重新连接。";
         testStatus("");
@@ -1254,7 +1523,9 @@
             cancelProbe();
             tests.clear();
         }
+        nodeBatch.clear();
         saved = data;
+        saved.mode = data.mode || "both";
         saved.nodes = data.nodes || (data.outbound ? [{id:1, outbound:data.outbound, relay:data.relay}] : []);
         saved.active = data.active || (data.outbound ? 1 : 0);
         saved.routing = data.routing || {enabled:false, fallback:-1, rules:[]};
@@ -1313,21 +1584,22 @@
         if (!rowId) {
             el("test-result").textContent = text;
             el("test-result").dataset.alert = error ? "error" : "info";
-            el("test-result").hidden = !text;
+
         }
         const id = rowId || (text && !edits && editing);
         if (id) {
             const result = el("nodes").querySelector('[data-id="' + id + '"] .sb-latency');
             if (text) tests.set(id, {text,error});
             else tests.delete(id);
-            if (result) {
-                result.dataset.alert = error ? "error" : "info";
-                result.textContent = text;
-            }
+            if (result) latencyLabel(result, text, error);
         }
     }
 
     function cancelProbe() {
+        if (queue) {
+            queue = null;
+            nodeBatch.task(null);
+        }
         if (!probe) return;
         testStatus("",false,probe.id);
         if (probe.fromEditor && probe.id) testStatus("");
@@ -1432,12 +1704,13 @@
                         editing = saved.active;
                     }
                     if (action === "delete") tests.delete(options.id);
+                    if (action === "delete_many") for (const id of options.ids) tests.delete(id);
                     saved = null;
                     edits = routeEdits = accessEdits = false;
                     el("secret").value = el("relay-secret").value = "";
                     testStatus("");
                 }
-                const messages = {save:"节点已保存。", access:"接入设置已保存。", select:"已切换当前节点。", delete:"节点已删除。", routing:"流量策略已保存。"};
+                const messages = {save:"节点已保存。", access:"接入设置已保存。", select:"已切换当前节点。", delete:"节点已删除。", delete_many:"已删除所选节点。", routing:"流量策略已保存。"};
                 notice(messages[action] || "已发送服务请求。");
                 await read();
                 if (action === "save" && saved && view === "client") {
@@ -1520,6 +1793,33 @@
         }
     });
 
+    const serverBatch = batchBar("srv-batch", {
+        list:"srv-list", actions:[["enable","启用"], ["disable","停用"], ["delete","删除"]],
+        run(key, keys) {
+            if (!serverData || serverBusy || serverDraft || serverData.unreadable) return;
+            const items = serverData.items.filter(item => keys.includes(String(item.id)));
+            if (items.length !== keys.length) return serverNotice("服务端列表已变化，请重新选择。", true);
+            const ids = items.map(item => item.id);
+            if (key === "delete") {
+                if (window.confirm("确定删除所选的 " + ids.length + " 个服务端及其凭据？原有连接将中断，此操作无法撤销。"))
+                    serverSend("delete_many", {ids}, "已删除所选服务端。");
+                return;
+            }
+            const enabled = key === "enable";
+            const changed = items.filter(item => item.enabled !== enabled);
+            if (!changed.length) return serverNotice(enabled ? "所选服务端均已启用。" : "所选服务端均已停用。");
+            const payload = {ids:changed.map(item => item.id), enabled};
+            const wan = changed.filter(item => item.scope === "wan");
+            if (enabled && wan.length) {
+                const ports = wan.map(item => item.name + " · " + network(item) + " " + item.port).join("\n");
+                if (!window.confirm("确认在主 WAN IPv4 开放以下公网入口？\n" + ports +
+                    "\n持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。")) return;
+                payload.confirm_wan = true;
+            } else if (!enabled && !window.confirm("停用所选服务端将中断现有连接。确定继续？")) return;
+            serverSend("toggle_many", payload, enabled ? "已提交启用请求。" : "已提交停用请求。");
+        }
+    });
+
     function serverControls() {
         const busy = !serverData || serverData.unreadable || serverBusy || !!serverDraft;
         srv("fields").disabled = serverBusy;
@@ -1551,6 +1851,7 @@
         const changed = !serverData || ["revision", "running", "failed", "applied", "wan_ready", "unreadable"]
             .some(key => serverData[key] !== data[key]) ||
             data.items.some((entry, i) => entry.host !== (serverData.items[i] || {}).host);
+        if (!serverData || data.revision !== serverData.revision) serverBatch.clear();
         serverData = data;
         serverControls();
         serverAlert(data.unreadable ? "无法读取服务端配置，请检查 JFFS。" :
@@ -1591,9 +1892,10 @@
                 button.onclick = () => serverAction(action, item);
                 actions.append(button);
             }
-            row.append(info, actions);
+            row.append(serverBatch.check(item.id, item.name), info, actions);
             list.append(row);
         }
+        serverBatch.sync();
         list.scrollTop = scroll;
     }
 
@@ -2983,6 +3285,7 @@
         stopCamera();
         closeShare();
         if (dialog.open) dialog.close();
+        if (corePanel.open) corePanel.close();
     });
 
     el("form").addEventListener("input", change);

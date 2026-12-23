@@ -365,19 +365,53 @@ static int srv_conflicts(Json *items, int id, int port, int http, int https)
 	return conflict;
 }
 
+/* Only edit the in-memory profile under the CGI lock. Validate the new
+ * listeners together, then let srv_request commit and notify rc once. */
+static const char *srv_toggle_items(Json *items, const unsigned char *selected, Json *p,
+                                    const char *ip, int http, int https, int *affected)
+{
+	int enable=srv_on(p);
+	for (int i=0;i<count(items);i++) {
+		Json *o=json_object_array_get_idx(items,i);
+		if (!selected[i]) continue;
+		if (enable && srv_wan(o) && !json_object_get_boolean(get(p,"confirm_wan")))
+			return "Confirm WAN access";
+		if (srv_on(o)==enable) continue;
+		if (enable && srv_conflicts(items,number(o,"id"),number(o,"port"),http,https))
+			return "Server port already in use";
+		if (enable && !srv_wan(o)) {
+			if (!srv_lan_ip(ip)) return "LAN address unavailable";
+			if (strcmp(str(o,"host"),ip) && !srv_readdress(o,ip))
+				return "Server key generation failed";
+		}
+		srv_flag(o,"enabled",enable);
+		*affected=1;
+	}
+	if (enable && *affected) {
+		Json *root=srv_base();
+		for (int i=0;i<count(items);i++)
+			if (selected[i]) srv_inbound(root,json_object_array_get_idx(items,i),ip,"br0");
+		if (!check_config(root)) return "Server configuration check failed";
+	}
+	return NULL;
+}
+
 static Json *srv_request(Json *p, const char *ip, int http, int https, int *notify, const char **err)
 {
 	const char *action=str(p,"action");
-	int save=!strcmp(action,"srv_save"), toggle=!strcmp(action,"srv_toggle");
+	int save=!strcmp(action,"srv_save"), toggle=word(action,"srv_toggle srv_toggle_many");
 	int stop=!strcmp(action,"srv_stop"), reset=!strcmp(action,"srv_reset");
-	int del=!strcmp(action,"srv_delete"), id=number(p,"id");
+	int del=word(action,"srv_delete srv_delete_many"), id=number(p,"id");
+	int many=word(action,"srv_delete_many srv_toggle_many");
 	Json *profile=NULL, *out=NULL, *edit=get(p,"server");
 	*err="Invalid server request";
-	if (!word(action,"srv_save srv_toggle srv_share srv_delete srv_reset srv_stop") ||
+	if (!(save || toggle || stop || reset || del || !strcmp(action,"srv_share")) ||
 	    !fields(p,save ? "action srv_revision id server confirm_wan" :
+	              toggle && many ? "action srv_revision ids enabled confirm_wan" :
 	              toggle ? "action srv_revision id enabled confirm_wan" :
+	              many ? "action srv_revision ids" :
 	              stop ? "action srv_revision" : "action srv_revision id") ||
-	    (!stop && !integer(get(p,"id"),save ? 0 : 1,SB_MAX_ID)) ||
+	    (!stop && !many && !integer(get(p,"id"),save ? 0 : 1,SB_MAX_ID)) ||
 	    (toggle && !json_object_is_type(get(p,"enabled"),json_type_boolean)) ||
 	    (get(p,"confirm_wan") && !json_object_is_type(get(p,"confirm_wan"),json_type_boolean)))
 		return NULL;
@@ -422,18 +456,22 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 		goto done;
 	}
 	if (rev>=SB_MAX_ID) goto done;
-	rev++;
-	int affected=stop || srv_on(old);
+	int affected=stop;
 	if (stop) {
 		for (int i=0;i<count(items);i++)
 			srv_flag(json_object_array_get_idx(items,i),"enabled",0);
-	} else if (del) {
-		Json *remain=json_object_new_array();
-		for (int i=0;i<count(items);i++) {
-			Json *entry=json_object_array_get_idx(items,i);
-			if (entry!=old) json_object_array_add(remain,json_object_get(entry));
+	} else if (del || toggle) {
+		unsigned char selected[SB_SERVER_MAX];
+		if (!select_items(items,p,selected,SB_SERVER_MAX)) goto done;
+		if (del) {
+			for (int i=0;i<count(items);i++)
+				if (selected[i] && srv_on(json_object_array_get_idx(items,i))) affected=1;
+			remove_items(profile,"items",selected);
+		} else {
+			*err=srv_toggle_items(items,selected,p,ip,http,https,&affected);
+			if (*err) goto done;
+			if (!affected) goto success;
 		}
-		json_object_object_add(profile,"items",remain);
 	} else {
 		if (save) {
 			*err="Invalid server settings";
@@ -449,8 +487,7 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 		}
 		if (!id && count(items)>=SB_SERVER_MAX) { *err="Server limit reached"; goto done; }
 		Json *o=save ? edit : old;
-		if (toggle) srv_flag(o,"enabled",srv_on(p));
-		affected |= srv_on(o);
+		affected=srv_on(old) || srv_on(o);
 		if (!reset && srv_on(o) && srv_wan(o) && !json_object_get_boolean(get(p,"confirm_wan"))) {
 			*err="Confirm WAN access";
 			goto done;
@@ -459,9 +496,9 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 			*err="Server port already in use";
 			goto done;
 		}
-		if (!id) id=rev;
+		if (!id) id=rev+1;
 		if (save) put_number(o,"id",id);
-		if (!srv_wan(o) && (reset || srv_on(o)) && !srv_lan_ip(ip)) {
+		if (!srv_wan(o) && !srv_lan_ip(ip)) {
 			*err="LAN address unavailable";
 			goto done;
 		}
@@ -475,24 +512,22 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 					if (word(k,SRV_SECRETS)) json_object_object_add(o,k,json_object_get(v));
 				}
 			}
-			if (!srv_wan(o) && (save || srv_on(o)) && strcmp(str(old,"host"),ip) &&
+			if (!srv_wan(o) && strcmp(str(old,"host"),ip) &&
 			    !srv_readdress(o,ip)) {
 				*err="Server key generation failed";
 				goto done;
 			}
 		}
-		if (save || reset || srv_on(o)) {
-			Json *root=srv_base();
-			srv_inbound(root,o,ip,"br0");
-			if (!check_config(root)) { *err="Server configuration check failed"; goto done; }
-		}
+		Json *root=srv_base();
+		srv_inbound(root,o,ip,"br0");
+		if (!check_config(root)) { *err="Server configuration check failed"; goto done; }
 		if (save) {
 			int index=0;
 			while (index<count(items) && json_object_array_get_idx(items,index)!=old) index++;
 			json_object_array_put_idx(items,index,json_object_get(o));
 		}
 	}
-	put_number(profile,"revision",rev);
+	put_number(profile,"revision",++rev);
 	if (affected) put_number(profile,"generation",rev);
 	if (!srv_store(profile)) {
 		*err="Could not save server settings";
@@ -503,6 +538,7 @@ static Json *srv_request(Json *p, const char *ip, int http, int https, int *noti
 		srv_plan(profile,&plan);
 		*notify=plan.count ? 2 : -2;
 	}
+success:
 	out=json_object_new_object();
 	put_number(out,"id",id);
 	put_number(out,"srv_revision",rev);
