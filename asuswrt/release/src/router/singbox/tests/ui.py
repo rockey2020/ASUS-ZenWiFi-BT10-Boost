@@ -51,14 +51,15 @@ def json_flags(root):
     return ["-I", src, *(src / (m + ".c") for m in modules.split())]
 
 
-def test(browser, root, editor_test=None):
+def test(browser, root, editor_test=None, cli_source=None):
     (root / "var/run").mkdir(parents=True)
     (root / "jffs").mkdir()
     cli = root / "cli"
     sp.run(["cc", "-std=gnu99", f'-DSB_ROOT="{root}"', f'-DSB_BINARY="{EXE}"',
             f'-DSB_GEO_DIR="{HERE.parent / "geo/rules"}"',
             f'-DSB_FEEDS_DIR="{HERE.parent / "feeds"}"',
-            "-include", HERE / "mock_entry.h", HERE / "config.c", HERE.parent / "config.c",
+            "-include", HERE / "mock_entry.h", "-I", HERE.parent,
+            cli_source or HERE / "config.c", HERE.parent / "config.c",
             "-o", cli, *json_flags(root), "-lssl", "-lcrypto"], check=True)
     profile = root / "jffs/bt10-singbox/profile.json"
 
@@ -98,7 +99,7 @@ def test(browser, root, editor_test=None):
                     if body["action"].endswith("_many"):
                         assert "id" not in body and all(type(v) is int for v in body["ids"])
                     else:
-                        assert ("id" in body) == (body["action"] != "srv_stop")
+                        assert ("id" in body) == (body["action"] not in ("srv_stop", "srv_notify"))
                     assert "outbound" not in body and "relay" not in body
                 elif body["action"] != "result":
                     assert type(body["revision"]) is int
@@ -1837,10 +1838,10 @@ def test(browser, root, editor_test=None):
     page.close()
 
 
-def run(editor_test=None):
+def run(editor_test=None, cli_source=None):
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as runner:
         chromium = runner.chromium.launch(executable_path=shutil.which("chromium"))
-        test(chromium, Path(tmp), editor_test)
+        test(chromium, Path(tmp), editor_test, cli_source)
         chromium.close()
 
 

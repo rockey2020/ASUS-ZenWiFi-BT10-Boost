@@ -22,6 +22,15 @@ python3 -B tools/test-bt10-onboarding.py
 
 双机测试按[无线组网步骤](network.md#aimesh-无线组网)操作。分别记录能否发现、能否加入、节点重启后能否重新上线。另行验证主路由完成向导后默认使用 2.4 GHz 信道 11、20 MHz，保留配置升级后沿用已选信道。
 
+## IPTV 和传统访客网络表单
+
+在仓库根目录使用 Node.js 运行校验测试，分别检查源码和固件内的页面。测试覆盖三个 IPTV VLAN ID 字段以及访客网络上下行限速的粘贴、边界和停用场景。
+
+```bash
+node tools/test-bt10-forms.cjs
+node tools/test-bt10-forms.cjs "${ROOTFS:?}/www"
+```
+
 ## 定时重启
 
 在仓库根目录运行以下测试。它用本地 C 编译器编译实际调度回调，以计数器替代重启信号，模拟每周和每月计划。遇到升级、重启或两者同时进行时，调度器应跳过当前请求并保留下一次检查。标记清除后，只有命中计划时间才可发出重启请求。
@@ -55,6 +64,7 @@ export ADGUARD_HOME="$BT10_AGH_HOST_OUT"
 python3 adguardhome/tests/credentials.py
 python3 adguardhome/tests/wan_ui.py
 python3 adguardhome/tests/managed.py "$ADGUARD_HOME"
+python3 adguardhome/tests/recovery.py "$ADGUARD_HOME"
 python3 adguardhome/tests/subscriptions.py "$ADGUARD_HOME"
 export BT10_AGH_SHARE="$testdir/rootfs/usr/share/adguardhome"
 python3 adguardhome/tests/startup.py
@@ -111,6 +121,7 @@ python3 singbox/tests/proxy.py "$SING_BOX"
 SB_TEST_TPROXY=1 python3 singbox/tests/regions_network.py "$SING_BOX"
 python3 singbox/tests/rc_network.py "$SING_BOX"
 python3 singbox/tests/ui.py "$SING_BOX"
+python3 singbox/tests/notify.py "$SING_BOX"
 python3 singbox/tests/qr.py
 python3 singbox/tests/share_network.py "$SING_BOX"
 python3 singbox/tests/probe.py "$SING_BOX"

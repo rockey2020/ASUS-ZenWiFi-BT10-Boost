@@ -5321,6 +5321,14 @@ int validate_apply(webs_t wp, json_object *root)
 	}
 #endif	// RTCONFIG_MULTILAN_CFG	
 
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+	/* An aborted commit may leave identical form values in RAM.  A retry
+	 * must still release the first-run marker before restarting wireless. */
+	if (!nvram_modified && nvram_match("bt10_ob_auto", "1") && nvram_match("x_Setting", "1") &&
+	    (get_cgi_json("wl2_chanspec", root) || get_cgi_json("wl_chanspec", root) ||
+	     get_cgi_json("x_Setting", root)))
+		nvram_modified = 1;
+#endif
 	if(nvram_modified)
 	{
 #ifdef RTCONFIG_TR069w
@@ -5355,9 +5363,34 @@ int validate_apply(webs_t wp, json_object *root)
 		}
 
 #if defined(BT10) && defined(RTCONFIG_AMAS)
-		/* Finish first-run setup before committing, including explicit Auto. */
-		bt10_finish_ob_channel(get_cgi_json("wl2_chanspec", root) != NULL ||
-			(nvram_match("wl_unit", "2") && get_cgi_json("wl_chanspec", root) != NULL));
+		if (nvram_match("bt10_ob_auto", "1")) {
+			char *channel = get_cgi_json("wl2_chanspec", root);
+			char *wl_unit = get_cgi_json("wl_unit", root);
+			char *wl_subunit = get_cgi_json("wl_subunit", root);
+
+			if (!channel && wl_unit && !strcmp(wl_unit, "2") &&
+			    (!wl_subunit || !strcmp(wl_subunit, "-1") || !strcmp(wl_subunit, "0")))
+				channel = get_cgi_json("wl_chanspec", root);
+
+			/* The normal apply paths don't propagate nvram_set errors.
+			 * Retry a missed write through the same checks before giving
+			 * up ownership of the temporary Auto channel. */
+			if (channel && !nvram_match("wl2_chanspec", channel) &&
+			    nvram_match("sw_mode", "1") && !nvram_get_int("re_mode") &&
+#if defined(RTCONFIG_AMAS_CENTRAL_CONTROL) && defined(RTCONFIG_AMAS_CAP_CONFIG)
+			    !is_cap_private_cfg("wl2_chanspec") &&
+#endif
+			    validate_apply_input_value("wl2_chanspec", channel) &&
+			    check_apply_nvram_lan_only("wl2_chanspec"))
+				nvram_check_and_set_for_prefix("wl_chanspec", "wl2_chanspec", channel);
+
+			if ((channel && !nvram_match("wl2_chanspec", channel)) ||
+			    bt10_finish_ob_channel(channel != NULL) != 0) {
+				logmessage("HTTPD", "BT10 first-run channel could not be verified, skipping commit");
+				nvram_modified = -1;
+				goto finish_apply;
+			}
+		}
 #endif
 		if (nvram_modified_wl) {
 			nvram_set("w_Setting", "1");
@@ -5420,6 +5453,9 @@ int validate_apply(webs_t wp, json_object *root)
 		httpd_nvram_commit();
 	}
 
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+finish_apply:
+#endif
 	handle_nvram_modify_log(activity_obj);
 
 	if(activity_obj)
@@ -6200,8 +6236,12 @@ static int ej_update_variables(int eid, webs_t wp, int argc, char_t **argv)
 	if ((do_apply = !strcmp(action_mode, "apply")) ||
 	    !strcmp(action_mode, "apply_new"))
 	{
-		int has_modify;
-		if (!(has_modify = validate_apply(wp, NULL))) {
+		int has_modify = validate_apply(wp, NULL);
+		if (has_modify < 0) {
+			websWrite(wp, "<script>no_changes_and_no_committing();alert('Wireless settings could not be saved. Please retry.');</script>\n");
+			return 0;
+		}
+		if (!has_modify) {
 			websWrite(wp, "<script>no_changes_and_no_committing();</script>\n");
 		}
 		else {
@@ -13361,21 +13401,24 @@ apply_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 	if (!strcmp(action_mode, "apply")) {
 		struct json_object *res=NULL;
 		res = json_object_new_object();
-		if (!validate_apply(wp,root)) {
+		int changed = validate_apply(wp,root);
+		if (changed < 0)
+			json_object_object_add(res, "error", json_object_new_string("wireless_setting_not_saved"));
+		if (changed <= 0) {
 			json_object_object_add(res, "modify", json_object_new_string("0"));
 		}
 		else {
 			json_object_object_add(res, "modify", json_object_new_string("1"));
 		}
 
-		action_para = get_cgi_json("rc_service",root);
+		action_para = changed < 0 ? NULL : get_cgi_json("rc_service",root);
 #ifdef BT10
 		if (bt10_update_service(action_para)) {
 			action_para = NULL;
 			json_object_object_add(res, "error", json_object_new_string("online_update_disabled"));
 		}
 #endif
-		config_name = get_cgi_json("nvram_config", root);
+		config_name = changed < 0 ? NULL : get_cgi_json("nvram_config", root);
 
 		if (config_name != NULL){
 			//_dprintf("apply_cgi: nvram_config = %s\n", config_name);
@@ -28630,8 +28673,7 @@ static void sb_input(char *url, FILE *stream, int len, char *boundary)
 	if (notify && notify_rc(notify == 2 ? "restart_sbserver" :
 	                        notify == -2 ? "stop_sbserver" :
 	                        notify > 0 ? "restart_singbox" : "stop_singbox")) {
-		free(sb_reply);
-		sb_reply = strdup("{\"ok\":false,\"error\":\"Saved, service notification failed\"}");
+		sb_notify_failed(&sb_reply);
 	}
 }
 

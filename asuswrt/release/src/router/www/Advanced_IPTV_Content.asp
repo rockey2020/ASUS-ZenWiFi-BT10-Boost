@@ -588,6 +588,16 @@ function ISP_Profile_Selection(isp){
 
 
 function validForm(){
+	// Keypress filters don't run when the value is pasted.
+	function validVid(field) {
+		if (field.value === "") return true;
+		if (/^[0-9]{1,4}$/.test(field.value) && field.value >= 2 && field.value <= 4094)
+			return true;
+		alert("<#JS_validrange#> 2 <#JS_validrange_to#> 4094.");
+		field.focus();
+		field.select();
+		return false;
+	}
 	if (!dsl_support){
         if(document.form.switch_wantag.value == "manual"){
 			document.form.switch_stb_x.disabled = false;
@@ -600,13 +610,9 @@ function validForm(){
 			else
 				document.form.switch_stb_x.value = "6";
 
-			if(document.form.switch_wan0tagid.value.length > 0 && !validator.rangeNull(document.form.switch_wan0tagid, 2, 4094, ""))
-				return false;
-
-			if(document.form.switch_wan1tagid.value.length > 0 && !validator.rangeNull(document.form.switch_wan1tagid, 2, 4094, ""))
-				return false;
-
-			if(document.form.switch_wan2tagid.value.length > 0 && !validator.rangeNull(document.form.switch_wan2tagid, 2, 4094, ""))
+			if (!validVid(document.form.switch_wan0tagid) ||
+			    !validVid(document.form.switch_wan1tagid) ||
+			    !validVid(document.form.switch_wan2tagid))
 				return false;
 
 			if(document.form.switch_wan0prio.value.length > 0 && !validator.range(document.form.switch_wan0prio, 0, 7))

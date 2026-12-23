@@ -1097,6 +1097,36 @@ char *sb_request(const char *body, const char *lan_ip, int running,
 		goto done;
 	}
 #endif
+	/* A notification retry may only apply the exact saved revision. Derive
+	 * the event under the same lock as writes, without replaying a change. */
+	if (word(action,"notify srv_notify")) {
+		int server = !strcmp(action,"srv_notify");
+		const char *key = server ? "srv_revision" : "revision";
+		if (!fields(p,server ? "action srv_revision" : "action revision") ||
+		    !integer(get(p,key),1,SB_MAX_ID)) {
+			err = server ? "Invalid server request" : "Invalid node or action";
+			goto done;
+		}
+		catalog = server ? srv_read() : read_profile();
+		if (!catalog) {
+			err = server ? "Server profile unreadable" : "Profile is unreadable";
+			goto done;
+		}
+		if (number(p,key) != number(catalog,"revision")) {
+			err = server ? "Server changed, reload first" : "Configuration changed, reload first";
+			goto done;
+		}
+		if (server) {
+			struct sb_server_plan plan;
+			srv_plan(catalog,&plan);
+			*notify = plan.count ? 2 : -2;
+		} else {
+			*notify = json_object_get_boolean(get(catalog,"enabled")) ? 1 : -1;
+		}
+		result = json_object_new_object();
+		copy_key(result,p,key);
+		goto done;
+	}
 	if (!strncmp(action,"srv_",4)) {
 		result=srv_request(p,lan_ip,http_port,https_port,notify,&err);
 		goto done;
@@ -1232,4 +1262,23 @@ done:
 	if (catalog) json_object_put(catalog);
 	if (p) json_object_put(p);
 	return response;
+}
+
+void sb_notify_failed(char **reply)
+{
+	Json *result = *reply ? parse(*reply) : NULL;
+	/* An emergency stop of an unreadable profile can request an event
+	 * without committing anything. Preserve its original error. */
+	if (!result || json_object_get_boolean(get(result,"ok"))) {
+		free(*reply);
+		if (result && (get(result,"revision") || get(result,"srv_revision"))) {
+			json_object_object_add(result,"ok",json_object_new_boolean(0));
+			json_object_object_add(result,"saved",json_object_new_boolean(1));
+			json_object_object_add(result,"error",json_object_new_string("Saved, service notification failed"));
+			*reply = strdup(encode(result));
+		} else {
+			*reply = strdup("{\"ok\":false,\"error\":\"Service notification failed\"}");
+		}
+	}
+	if (result) json_object_put(result);
 }

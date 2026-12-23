@@ -52,6 +52,7 @@
 
     function showNotice(text, level, retry) {
         const node = el("message");
+        if (el("notify")) el("notify").remove();
         node.querySelector("span").textContent = text;
         node.hidden = !text;
         node.dataset.alert = level;
@@ -797,6 +798,7 @@
             "Could not save server settings":"无法保存服务端配置，请检查 JFFS 剩余空间。",
             "Server changed, reload first":"服务端已在其他页面修改，请取消编辑后重试。",
             "Server command failed":"操作失败，请检查服务端状态和系统日志。",
+            "Service notification failed":"服务通知失败，请检查运行状态后重试。",
             "Configuration changed, reload first":"配置已在其他页面更新。请保留需要的修改，刷新页面后重试。",
             "Node not found":"找不到该节点，请刷新页面。",
             "Node limit reached":"最多可保存 32 个节点。",
@@ -826,10 +828,31 @@
             "sing-box check failed. Verify node and TLS settings":"配置检查失败，请核对节点信息和 TLS 设置。",
             "Could not save profile to JFFS":"配置无法写入 JFFS，请检查剩余空间。"
         };
+        // Older firmware only returned the error string. The write succeeded
+        // in either case, so finish the edit and read back the committed state.
+        if (body && result && result.error === "Saved, service notification failed")
+            return {...result, notifyFailed:true};
         // Another administrator or the daily timer may have started the same job.
         if (body && (body.action === "geo_update" || body.action === "feeds_update") && result && result.error === "Update in progress") return;
         requireValue(result && result.ok, result && (messages[result.error] || result.error) || "请求失败，请检查配置。");
         return result;
+    }
+
+    function notificationWarning(result, server) {
+        const text = "配置已保存，但服务通知失败，新配置可能尚未生效。";
+        if (server) serverNotice(text, true);
+        else notice(text, true, !saved);
+        // Pin the notification to this commit, even if a later poll sees a
+        // different revision. Never re-send the node, credentials or edit.
+        const revision = server ? result.srv_revision : result.revision;
+        if (!Number.isInteger(revision)) return;
+        const retry = element("button", "", "重试应用");
+        retry.type = "button";
+        retry.id = server ? "sb-srv-notify" : "sb-notify";
+        retry.onclick = () => server ?
+            serverSend("notify", {srv_revision:revision}, "已重新发送服务请求。") :
+            send("notify", {revision});
+        (server ? srv("message") : el("message")).append(retry);
     }
 
     // The edited node can differ from the primary and the fixed regional exits.
@@ -1752,13 +1775,18 @@
                 "无法读取节点配置，DNS 已暂停。可点“停用代理”暂时恢复直连，请检查 JFFS。" :
                 "无法读取节点配置，已暂时恢复 DNS 直连。请在重启前检查 JFFS。", true);
             else if (data.error) notice(data.error, true);
-            else if (!el("retry").hidden) notice("");
+            else if (!el("retry").hidden) {
+                // Reading status again does not retry an unacknowledged service request.
+                if (el("notify")) el("retry").hidden = true;
+                else notice("");
+            }
         } catch (e) {
             if (id !== generation) return;
             el("state").textContent = "读取失败";
             el("state").dataset.state = "error";
             if (srvEpoch === serverEpoch && !serverBusy) serverAlert(e.message);
-            notice(e.message, true, true);
+            if (el("notify")) el("retry").hidden = false;
+            else notice(e.message, true, true);
         } finally {
             if (id === generation) {
                 controls();
@@ -1828,7 +1856,7 @@
     }
 
     async function send(action, options = {}) {
-        if (pending || !saved) return;
+        if (pending || (!saved && action !== "notify")) return;
         const restoreSelection = action === "select" && document.activeElement.matches('[data-action="select"]:focus-visible');
         const checking = action === "updates";
         const settings = action === "save" || action === "check" || action === "test";
@@ -1879,14 +1907,15 @@
                 if (action === "stop" && dirtyClient()) {
                     el("enable").checked = saved.enabled = false;
                     const initial = JSON.parse(baseline);
-                    initial[2] = false;
+                    initial[3] = false;
                     baseline = JSON.stringify(initial);
                     edits = snapshot() !== baseline;
                     if (Number.isInteger(result.revision)) saved.revision = result.revision;
-                } else {
+                } else if (action !== "notify") {
                     if (action === "select") editing = options.id;
                     if (action === "save") {
                         editorOpen = false;
+                        showView();
                         tests.delete(result.id);
                         el("search").value = "";
                         editing = saved.active;
@@ -1899,8 +1928,9 @@
                     testStatus("");
                 }
                 const messages = {save:"节点已保存。", access:"接入设置已保存。", select:"已切换主节点。", delete:"节点已删除。", delete_many:"已删除所选节点。", routing:"流量策略已保存。"};
-                notice(messages[action] || "已发送服务请求。");
+                if (!result.notifyFailed) notice(messages[action] || "已发送服务请求。");
                 await read();
+                if (result.notifyFailed) notificationWarning(result, false);
                 if (restoreSelection && saved && view === "client" && saved.active === options.id &&
                     document.activeElement === document.body) {
                     const mark = el("nodes").querySelector(".sb-selected");
@@ -1974,7 +2004,7 @@
         view = name;
         showView();
         controls();
-        if (!el("retry").hidden || (saved && saved.unreadable)) return;
+        if (!el("retry").hidden || el("notify") || (saved && saved.unreadable)) return;
         notice("");
     }
     for (const name of ["client","route","access","srv"]) el(name + "-tab").onclick = () => panel(name);
@@ -2135,17 +2165,19 @@
 
     async function serverSend(action, options, message) {
         if (serverBusy) return;
-        const revision = serverDraft ? serverDraft.revision : serverData.revision;
+        const revision = action === "notify" ? options.srv_revision :
+            serverDraft ? serverDraft.revision : serverData.revision;
         ++serverEpoch;
         serverBusy = true;
         serverControls();
         serverNotice("");
         let accepted = false;
         try {
-            await request({action:"srv_" + action, srv_revision:revision, ...options});
+            const result = await request({action:"srv_" + action, srv_revision:revision, ...options});
             accepted = true;
-            if (serverDraft) endServerEdit();
-            serverNotice(message);
+            if (serverDraft && action !== "notify") endServerEdit();
+            if (result.notifyFailed) notificationWarning(result, true);
+            else serverNotice(message);
         } catch (error) {
             serverNotice(error.message, true);
         }
@@ -2154,6 +2186,7 @@
             syncLan(data.lan_ip);
             showServers(data.servers);
         } catch (error) {
+            if (accepted && action !== "notify") serverData = null;
             serverAlert(error.message);
         } finally {
             serverBusy = false;

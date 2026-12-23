@@ -55,8 +55,9 @@ void sb_geo_schedule(int feeds);
 int sb_render(const char *lan_ip);
 int sb_dns_mode(void);
 
-/* A NULL body is a read. Only a validated, persisted write requests an rc event.
+/* A NULL body is a read. A retry requests an event without a second write.
  * Callers own the resulting JSON string and must free it. */
 char *sb_request(const char *body, const char *lan_ip, int running,
                  int http_port, int https_port, int *notify);
+void sb_notify_failed(char **reply);
 #endif

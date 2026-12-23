@@ -24,7 +24,9 @@ if [ -z "$binary" ]; then
     binary="$tmp/AdGuardHome"
     sh ./build-bt10.sh "$binary"
 fi
-grep -aqF 'BT10_AGH_CLOCK' "$binary" && grep -aqF 'BT10_AGH_PROXY' "$binary" && grep -aqF 'BT10_AGH_DIR' "$binary" || {
+grep -aqF 'BT10_AGH_CLOCK' "$binary" && grep -aqF 'BT10_AGH_PROXY' "$binary" && grep -aqF 'BT10_AGH_DIR' "$binary" &&
+    grep -aqF 'BT10 settings recovered from backup' "$binary" &&
+    grep -aqF 'incomplete BT10 settings' "$binary" || {
     echo "BT10 requires the managed AdGuard Home build" >&2
     exit 1
 }

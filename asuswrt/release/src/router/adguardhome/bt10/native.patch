@@ -1,7 +1,7 @@
 --- a/internal/home/config.go
 +++ b/internal/home/config.go
 @@ -409,0 +410,3 @@ func parseConfig(
-+	if err = bt10Load(); err != nil {
++	if err = bt10Load(l); err != nil {
 +		return fmt.Errorf("reading BT10 settings: %w", err)
 +	}
 @@ -660,0 +664,5 @@ func (c *configuration) write(
@@ -26,6 +26,8 @@
 +		// routes this loopback destination exclusively through sing-box.
 +		upsOpts.Bootstrap = upstream.StaticResolver{netip.MustParseAddr("127.0.0.14")}
 +	}
+@@ -953,0 +964,1 @@ func runDNSServer(
++		bt10Started(slogLogger)
 --- a/internal/home/control.go
 +++ b/internal/home/control.go
 @@ -172 +172 @@ func (web *webAPI) handleStatus(w http.R
@@ -131,3 +133,46 @@
 +		client = &bounded
 +	}
 +	resp, err := client.Get(urlStr)
+--- a/internal/dnsforward/dnsforward.go
++++ b/internal/dnsforward/dnsforward.go
+@@ -39,0 +40,40 @@
++// bt10NoResolvers keeps offline validation independent of system resolvers.
++type bt10NoResolvers struct{}
++
++func (bt10NoResolvers) Addrs() []netip.AddrPort { return nil }
++
++// ValidateBT10DNS checks stored dashboard values before selecting a snapshot.
++// Use the same parsers as the DNS API. Never probe upstreams, read system DNS
++// settings, discover local interfaces or bind sockets to classify a file.
++func ValidateBT10DNS(d *configmgr.DNSConfig, f *filtering.Config, nets netutil.SubnetSet) error {
++	req := &jsonDNSConfig{
++		Upstreams:              &d.UpstreamDNS,
++		Bootstraps:             &d.BootstrapDNS,
++		Fallbacks:              &d.FallbackDNS,
++		LocalPTRUpstreams:      &d.PrivateRDNSResolvers,
++		BlockingMode:           &f.BlockingMode,
++		BlockingIPv4:           f.BlockingIPv4,
++		BlockingIPv6:           f.BlockingIPv6,
++		RatelimitSubnetLenIPv4: &d.RatelimitSubnetLenIPv4,
++		RatelimitSubnetLenIPv6: &d.RatelimitSubnetLenIPv6,
++		CacheEnabled:           &d.CacheEnabled,
++		CacheMinTTL:            &d.CacheMinTTL,
++		CacheMaxTTL:            &d.CacheMaxTTL,
++	}
++	if d.UpstreamTimeout != 0 {
++		timeout := int(time.Duration(d.UpstreamTimeout) / time.Second)
++		req.UpstreamTimeout = &timeout
++	}
++	err := req.validate(context.Background(), slogutil.NewDiscardLogger(), emptyAddrPortSet{},
++		bt10NoResolvers{}, nets, "", d.CacheSize)
++	if err != nil {
++		return err
++	}
++
++	if len(d.AllowedClients) == 0 && len(d.DisallowedClients) == 0 {
++		return nil
++	}
++	_, err = newAccessManager(d.AllowedClients, d.DisallowedClients, nil)
++	return err
++}
++

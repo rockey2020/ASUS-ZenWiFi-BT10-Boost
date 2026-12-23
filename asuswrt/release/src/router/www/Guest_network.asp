@@ -710,8 +710,10 @@ function applyRule(){
 			document.form.wl_bw_enabled.value = 1;
 		else
 			document.form.wl_bw_enabled.value = 0;	
-		document.form.wl_bw_dl.value = document.form.wl_bw_dl_x.value*1024;
-		document.form.wl_bw_ul.value = document.form.wl_bw_ul_x.value*1024;		
+		var dl = document.form.wl_bw_dl_x.value * 1024;
+		var ul = document.form.wl_bw_ul_x.value * 1024;
+		document.form.wl_bw_dl.value = isFinite(dl) ? dl : 0;
+		document.form.wl_bw_ul.value = isFinite(ul) ? ul : 0;
 				
 		if((QoS_enable_orig == "0" || QoS_type_orig != "2") && (document.form.bw_enabled_x.value == "1" || document.form.bw_enabled_x[0].checked))
 		{
@@ -876,34 +878,20 @@ function validForm(){
 		}	
 	}
 	
-	//bandwidth limiter
-	if(document.form.bw_enabled_x[0].checked){
-		
-		if(document.form.wl_bw_dl_x.value == ""){
-			alert("<#JS_fieldblank#>");
-			document.form.wl_bw_dl_x.focus();
-			return false;
-		}
-	
-		if(document.form.wl_bw_dl_x.value.split(".").length > 2 || document.form.wl_bw_dl_x.value < 0.1){
-			alert("<#min_bound#> : 0.1 Mb/s");
-			document.form.wl_bw_dl_x.focus();
-			return false;
-		}
-		
-		if(document.form.wl_bw_ul_x.value == ""){
-			alert("<#JS_fieldblank#>");
-			document.form.wl_bw_ul_x.focus();
-			return false;
-		}
-	
-		if(document.form.wl_bw_ul_x.value.split(".").length > 2 || document.form.wl_bw_ul_x.value < 0.1){
-			alert("<#min_bound#> : 0.1 Mb/s");
-			document.form.wl_bw_ul_x.focus();
-			return false;
+	// Only convert decimal rates to Kb/s. Pasted values bypass the key filter.
+	if (document.form.bw_enabled_x[0].checked) {
+		var rates = [document.form.wl_bw_dl_x, document.form.wl_bw_ul_x];
+		for (var i = 0; i < rates.length; i++) {
+			var rate = rates[i].value;
+			if (!/^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/.test(rate) ||
+			    !isFinite(rate * 1024) || Number(rate) < 0.1) {
+				alert(rate === "" ? "<#JS_fieldblank#>" : "<#min_bound#> : 0.1 Mb/s");
+				rates[i].focus();
+				return false;
+			}
 		}
 	}
-	
+
 	return true;
 }
 

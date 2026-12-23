@@ -1,10 +1,10 @@
 # ASUS ZenWiFi BT10 Boost
 
-**[下载最新正式版 R31（.pkgtb · 57.62 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r31/BT10_3.0.0.6_102_39437-sb11410r31_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r31) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r31/BT10_3.0.0.6_102_39437-sb11410r31_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r31/BT10-R31-validation.md)
+**[下载最新正式版 R32（.pkgtb · 57.62 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r32/BT10_3.0.0.6_102_39437-sb11410r32_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r32) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r32/BT10_3.0.0.6_102_39437-sb11410r32_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r32/BT10-R32-validation.md)
 
 适用于 **ASUS ZenWiFi BT10**，基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)。主路由使用 AdGuard Home 过滤 DNS 请求，由华硕 DHCP 分配地址。内核默认启用 BBR 和 FQ。Sing Box 提供代理上网和远程回家功能，默认关闭。
 
-**R31 修复 AiMesh 无线搜索不到节点的问题。** 待加入的 BT10 在首次设置前临时使用 2.4 GHz 自动信道。主路由完成无线路由器模式向导后，默认恢复信道 11、20 MHz。5 GHz 和 6 GHz 默认配置不变。[查看组网步骤](docs/network.md#aimesh-无线组网)
+**R32 修复了五项问题。** AdGuard Home 可从备份恢复损坏的偏好设置。首次设置时，2.4 GHz 显式选择的自动信道会保留。sing-box 保存配置后若通知服务失败，可点 **重试应用**，无需重复保存。手动 IPTV 的 VLAN ID 和传统访客网络的限速输入也增加了校验。
 
 ## 安装与升级
 
@@ -15,7 +15,7 @@
 2. 下载固件并核对 SHA-256。在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。若校验失败，请停止安装。
 3. 首次初始化或恢复出厂后，使用 `192.168.123.1` 登录主路由。新配置默认每天 **05:00** 重启，其他选项见[出厂设置](docs/network.md#出厂设置)。保留配置升级时沿用原地址和已有设置。
 
-已有两台 BT10 通过无线成功组网的实机反馈。节点重启后自动回连、长时间运行和紧急恢复仍需进一步验证。
+R31 已有两台 BT10 无线组网成功的实机反馈。R32 沿用相同的[首次组网流程](docs/network.md#aimesh-无线组网)，本版尚未在实机上验证刷写、组网、重启回连或紧急恢复。
 
 ## 首次使用
 
