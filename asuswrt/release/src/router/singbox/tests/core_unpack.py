@@ -18,16 +18,20 @@ import tempfile
 
 SRC = Path(__file__).resolve().parents[1]
 KERNEL = SRC.parents[2] / "src-rt-5.04behnd.4916/kernel/linux-4.19"
-RELEASE = "sing-box-1.14.10-linux-armv7"
-UPSTREAM_SHA = "5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f"
-ARCHIVE_SHA = "6987de7ebdf2335cd495ab0cab81695978e94297f3719a112f7beecf40562d6d"
-PROGRAM_SHA = "661a57d858cfd91d46ab56d03ff9454e1d42fea0706697fd217fbbc80c0d6165"
+RELEASE = "sing-box-1.14.11-linux-armv7"
+UPSTREAM_SHA = "a5ab2c914082f3f3c20fbb3608ffcc7fc13ca134889a0925dd46e0b64216e137"
+PROGRAM_SHA = "cebd529ac929eddf78360160ae9beb501a4164e33a491d15f76d432b1efea757"
 MIB = 1024 * 1024
 CLI = '''
 #include <stdlib.h>
 #include <stdio.h>
+#include "state.h"
 #include "unpack.h"
 int main(int argc, char **argv) {
+    if (argc==3) {
+        const struct core_asset initial={SB_VERSION,CORE_BASE_SHA,CORE_BASE_SIZE,CORE_BASE_PROGRAM};
+        return -core_unpack(argv[1],argv[2],&initial);
+    }
     if (argc!=7) return 10;
     struct core_asset a={0};
     snprintf(a.version,sizeof(a.version),"%s",argv[3]);
@@ -78,7 +82,7 @@ with tempfile.TemporaryDirectory() as td:
     dest = tmp / "program"
     sample = tmp / "input.xz"
 
-    def run(path, expected, program, digest=None, size=None, version="1.14.11"):
+    def run(path, expected, program, digest=None, size=None, version="1.14.12"):
         status = sp.run([cli, path, dest, version, digest or sha(path),
                          str(size if size is not None else path.stat().st_size), program],
                         timeout=30).returncode
@@ -87,15 +91,16 @@ with tempfile.TemporaryDirectory() as td:
             assert not dest.exists()
 
     if len(sys.argv) > 1:
-        run(Path(sys.argv[1]), 0, PROGRAM_SHA, ARCHIVE_SHA, 14543980, "1.14.10")
+        # Check the published XZ against the firmware's actual first-install pins.
+        sp.run([cli, sys.argv[1], dest], check=True, timeout=30)
     else:
         fixture(sample)
-        run(sample, 0, PROGRAM_SHA, version="1.14.10")
+        run(sample, 0, PROGRAM_SHA, version="1.14.11")
     assert sha(dest) == PROGRAM_SHA
     assert stat.S_IMODE(dest.stat().st_mode) == 0o500
     if os.environ.get("QEMU_ARM"):
         version = sp.check_output([os.environ["QEMU_ARM"], "-cpu", "cortex-a9", dest, "version"])
-        assert version.startswith(b"sing-box version 1.14.10\n")
+        assert version.startswith(b"sing-box version 1.14.11\n")
         print("PASS extracted ARMv7 executable through QEMU")
     with dest.open("rb") as elf:
         header = elf.read(4096)
@@ -123,7 +128,7 @@ with tempfile.TemporaryDirectory() as td:
     run(sample, 2, program, size=len(compressed)+1)
     run(sample, 2, program, digest="0"*64)
     run(sample, 2, "0"*64)
-    run(sample, 2, program, version="1.14.10")
+    run(sample, 2, program, version="1.14.11")
     run(sample, 2, program, version="invalid")
     print("PASS size, both digests, pinned initial program, existing files and symlink guards")
 

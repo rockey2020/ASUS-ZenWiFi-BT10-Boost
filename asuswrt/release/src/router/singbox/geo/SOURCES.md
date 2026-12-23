@@ -35,17 +35,17 @@ SRS files directly and keeps its existing compression for JFFS updates.
 
 Use Linux x86-64 with Python 3.9+, curl, GNU coreutils and tar in this
 directory. Retain a copy of the versioned CSV if upstream rotates old files.
-The compiler comes from the [sing-box v1.14.10 release](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10).
+The compiler comes from the [sing-box v1.14.11 release](https://github.com/SagerNet/sing-box/releases/tag/v1.14.11).
 
 ```sh
 set -eu
 tmp=$(mktemp -d)
-archive="$tmp/sing-box-1.14.10-linux-amd64.tar.gz"
+archive="$tmp/sing-box-1.14.11-linux-amd64.tar.gz"
 csv="$tmp/dbip-country-lite-2026-12.csv.gz"
-curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-linux-amd64.tar.gz -o "$archive"
-echo "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef  $archive" | sha256sum -c -
-tar -xzf "$archive" -C "$tmp" sing-box-1.14.10-linux-amd64/sing-box
-exe="$tmp/sing-box-1.14.10-linux-amd64/sing-box"
+curl -fsSL https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz -o "$archive"
+echo "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec  $archive" | sha256sum -c -
+tar -xzf "$archive" -C "$tmp" sing-box-1.14.11-linux-amd64/sing-box
+exe="$tmp/sing-box-1.14.11-linux-amd64/sing-box"
 curl -fsSL https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz -o "$csv"
 python3 -B rebuild.py "$exe" "$csv"
 python3 -B verify.py "$exe" "$csv"
@@ -85,7 +85,7 @@ families, the supported country list and range counts. An unexpected format
 or region change needs a firmware update before it will be accepted.
 
 The converter preserves the IPv4 and IPv6 inclusive ranges in the SRS IP-set
-format used by sing-box 1.14.10. The same CC BY 4.0 attribution and change
+format used by sing-box 1.14.11. The same CC BY 4.0 attribution and change
 notice apply to the monthly DB-IP data. The management page identifies the
 active release. The worker runs sing-box check in batches, copies the new
 sets into an inactive JFFS slot and verifies the SHA-256 of the complete

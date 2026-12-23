@@ -1,6 +1,6 @@
 /* Stream DB-IP Country Lite into the small subset of SRS v2 used by BT10.
  * Keep only packed IP ranges in RAM, never the CSV, expanded CIDRs or JSON.
- * See sing-box v1.14.10 common/srs/{binary,ip_set}.go and geo/SOURCES.md. */
+ * See sing-box v1.14.11 common/srs/{binary,ip_set}.go and geo/SOURCES.md. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif

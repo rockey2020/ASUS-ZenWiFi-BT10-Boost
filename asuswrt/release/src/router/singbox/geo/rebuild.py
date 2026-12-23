@@ -15,7 +15,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 CSV_HASH = "e6737dffa9fa0b5586ae25ccfebfd8fcc3d81bcc85e842735d414495a1c50fa0"
-COMPILER_HASH = "ad30edb02d7341fdadc7ec9d84e4a31206a001c6a6f99347bac3c3d1a18de39a"
+COMPILER_HASH = "3e061edbe5b44c1d6fcaa56858ed68bd3dec500151c2d183f7788dbc130b04a5"
 RECORDS = 711243
 REGIONS = 250
 
@@ -58,7 +58,7 @@ def compile_sets(binary, groups, tmp):
 def rebuild(exe, archive):
     binary = Path(exe).resolve(strict=True)
     if digest(binary.read_bytes()) != COMPILER_HASH:
-        raise ValueError("Expected the official sing-box v1.14.10 Linux amd64 binary")
+        raise ValueError("Expected the official sing-box v1.14.11 Linux amd64 binary")
     with gzip.open(archive) as csv:
         data = csv.read(40_000_000)
     if digest(data) != CSV_HASH or len(data.splitlines()) != RECORDS:

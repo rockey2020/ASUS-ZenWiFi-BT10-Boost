@@ -41,7 +41,7 @@ suffixes in different categories can also overlap.
 The [source directory](source/) stores the three corresponding DustinWin JSON
 files and the Loyalsoldier CIDR text, each compressed with `gzip -n -9`.
 The [source checksums](source/SHA256SUMS) cover the archived bytes.
-Use Python 3 and a host [sing-box 1.14.10](../geo/SOURCES.md) executable.
+Use Python 3 and a host [sing-box 1.14.11](../geo/SOURCES.md) executable.
 From this directory, the following checks reconstruct all four original
 SRS files and compare every byte. The optional second argument checks the
 files extracted from a firmware image.

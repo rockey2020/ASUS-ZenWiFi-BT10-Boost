@@ -21,10 +21,19 @@
 #define CORE_CACHE SB_DIR "/core.xz"
 #define CORE_R16_CACHE SB_DIR "/core.tar.gz"
 #define CORE_META SB_DIR "/core.asset"
-#define CORE_BASE_SHA "6987de7ebdf2335cd495ab0cab81695978e94297f3719a112f7beecf40562d6d"
-#define CORE_BASE_SIZE 14543980UL
+#define CORE_BASE_SHA "33b4e11316941dc74a06af2140ca2081e6df832b047670ff5aa5feebdf6a0b97"
+#define CORE_BASE_SIZE 14532464UL
+#define CORE_11410_PROGRAM "661a57d858cfd91d46ab56d03ff9454e1d42fea0706697fd217fbbc80c0d6165"
 #define CORE_R16_SHA "5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f"
 #define CORE_R16_SIZE 23966696UL
+
+/* R16 tar.gz and subsequent XZ caches contain the same executable.
+ * Keep the old pin for local restores without lowering the download floor. */
+static const struct core_asset core_11410={
+	"1.14.10","6987de7ebdf2335cd495ab0cab81695978e94297f3719a112f7beecf40562d6d",
+	14543980UL,CORE_11410_PROGRAM
+};
+
 #ifndef CORE_WORKER
 #define CORE_WORKER "/usr/sbin/bt10-core"
 #endif
@@ -67,27 +76,29 @@ static inline int core_valid(const struct core_asset *a)
 		  !strcmp(a->program,CORE_BASE_PROGRAM) && a->size==CORE_BASE_SIZE));
 }
 
-static inline int core_read(const char *path, struct core_asset *a)
-{
-	return geo_read(path,a,sizeof(*a)) && core_valid(a);
-}
-
 static inline int core_same(const struct core_asset *a, const struct core_asset *b)
 {
 	return a->size==b->size && !strcmp(a->version,b->version) &&
 	       !strcmp(a->digest,b->digest) && !strcmp(a->program,b->program);
 }
 
+static inline int core_read(const char *path, struct core_asset *a)
+{
+	if (!geo_read(path,a,sizeof(*a))) return 0;
+	if (core_valid(a)) return 1;
+	return (!strcmp(path,CORE_META) || !strcmp(path,CORE_CURRENT)) &&
+	       !a->version[31] && !a->digest[64] && !a->program[64] && core_same(a,&core_11410);
+}
+
 /* An R16 installation may be booting offline with its original tar.gz.
  * Only accept the exact pinned release and its old native metadata layout.
  * Never send a request for a legacy archive. */
-static inline int core_r16_cached(const struct core_asset *a)
+static inline int core_r16_cached(void)
 {
 	struct { char version[32],digest[65]; unsigned long size; } old;
 	struct stat st;
-	return geo_private(SB_DIR) && !strcmp(a->version,"1.14.10") &&
-	       geo_read(CORE_META,&old,sizeof(old)) && !old.version[31] &&
-	       !strcmp(old.version,"1.14.10") && !memcmp(old.digest,CORE_R16_SHA,65) &&
+	return geo_private(SB_DIR) && geo_read(CORE_META,&old,sizeof(old)) && !old.version[31] &&
+	       !strcmp(old.version,core_11410.version) && !memcmp(old.digest,CORE_R16_SHA,65) &&
 	       old.size==CORE_R16_SIZE && !lstat(CORE_R16_CACHE,&st) && S_ISREG(st.st_mode) &&
 	       st.st_uid==geteuid() && !(st.st_mode&077) && st.st_nlink==1 && st.st_size==CORE_R16_SIZE;
 }
@@ -96,7 +107,7 @@ static inline int core_cached(const struct core_asset *a)
 {
 	struct stat st;
 	struct core_asset meta;
-	if (core_r16_cached(a)) return 1;
+	if (core_same(a,&core_11410) && core_r16_cached()) return 1;
 	return geo_private(SB_DIR) && core_read(CORE_META,&meta) && core_same(&meta,a) &&
 	       !lstat(CORE_CACHE,&st) && S_ISREG(st.st_mode) && st.st_uid==geteuid() &&
 	       !(st.st_mode&077) && st.st_size==(off_t)a->size;

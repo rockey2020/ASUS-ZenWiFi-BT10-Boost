@@ -183,7 +183,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             if mode == 3:
                 assert len(ips) == 2 and set(ips) == ADDRESSES, ips
 
-    version = "1.14.10"
+    version = "1.14.11"
     payload = os.urandom(64000)
     blob = lzma.compress(payload, check=lzma.CHECK_CRC32)
     size = len(blob)
@@ -196,7 +196,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     meta(json.dumps(doc).encode().ljust(2048), True)
     for field in doc:
         meta({k: v for k, v in doc.items() if k != field})
-    for wrong in [dict(version="1.14.10-rc.1"), dict(version="1.14.10\0"), dict(version="v1.14.10"),
+    for wrong in [dict(version="1.14.11-rc.1"), dict(version="1.14.11\0"), dict(version="v1.14.11"),
                   dict(arch="linux-arm64"), dict(format="tar.gz"), dict(size=0), dict(size=-1),
                   dict(size=20*1024*1024+1), dict(size=str(size)), dict(size=True), dict(url="https://example.org"),
                   dict(sha256=None), dict(sha256="g"*64), dict(sha256=digest+"\0"),
@@ -210,7 +210,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     assert fetch(-1, 2) == [] and not seen and not names  # No lookup on bootstrap cache miss.
     print("PASS only cdn.jsdelivr.net, normal and DNS-free TLS, both bootstrap IPs, resolver miss blocked")
 
-    for bad in ["1.2.3.4", "1.14", "v1.14.11", "1.14.10-beta", "1234567.1.1", "1.0.00", "../1.2", "1.14.10/x"]:
+    for bad in ["1.2.3.4", "1.14", "v1.14.11", "1.14.11-beta", "1234567.1.1", "1.0.00", "../1.2", "1.14.11/x"]:
         fetch(-2, tag=bad)
         assert not seen
     for bad in (0, 20*1024*1024+1):
