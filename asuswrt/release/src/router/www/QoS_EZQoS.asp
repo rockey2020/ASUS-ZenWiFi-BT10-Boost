@@ -28,13 +28,6 @@
 <script type="text/javascript" src="client_function.js"></script>
 <script language="JavaScript" type="text/javascript" src="/js/asus_policy.js?v=5"></script>
 <style>
-#bt10LatencySwitch { box-sizing:border-box; position:relative; width:74px; height:32px; padding:0 0 0 27px; color:#fff; font:bold 12px Arial; background:#27383d; border:1px solid #849598; border-radius:6px; cursor:pointer; vertical-align:middle; }
-#bt10LatencySwitch:before { content:""; position:absolute; top:2px; left:2px; width:27px; height:26px; border-radius:4px; background:linear-gradient(#3a5058,#101a1e); }
-#bt10LatencySwitch[aria-checked="true"] { background:#207d28; padding:0 27px 0 0; }
-#bt10LatencySwitch[aria-checked="true"]:before { left:43px; }
-#bt10LatencySwitch:focus-visible { outline:2px solid #7fe4ff; outline-offset:2px; }
-#bt10LatencySwitch:disabled { opacity:.65; cursor:wait; }
-#bt10LatencyHint { display:inline-block; vertical-align:middle; width:calc(100% - 98px); min-width:140px; margin-left:10px; min-height:3em; line-height:1.5; }
 *{
 	box-sizing: content-box;
 }
@@ -407,55 +400,7 @@ if(pm_support) {
 	info.group = new Array();
 }
 
-function initBt10Latency(){
-	if(based_modelid !== "BT10" || !isSwMode("RT") || re_mode === "1") return;
-	var row = document.getElementById("bt10LatencyRow");
-	var button = document.getElementById("bt10LatencySwitch");
-	var hint = document.getElementById("bt10LatencyHint");
-	var cn = document.getElementById("preferred_lang").value === "CN";
-	var current = '<% nvram_match("bt10_latency", "0", "off"); %>' !== "off";
-	var description = cn ? "\u81ea\u52a8\u7f13\u89e3\u7f51\u7edc\u7e41\u5fd9\u65f6\u7684\u5ef6\u8fdf\uff0c\u4fdd\u7559\u624b\u52a8\u5e26\u5bbd\u8bbe\u7f6e\u3002\u66f4\u6539\u4f1a\u7acb\u5373\u4fdd\u5b58\uff0c\u4ee3\u7406\u53ef\u80fd\u77ed\u6682\u91cd\u8fde\u3002" :
-		"Reduces delay under load and keeps manual bandwidth settings. Saves immediately. The proxy may reconnect.";
-	function paint(message){
-		button.setAttribute("aria-checked", current ? "true" : "false");
-		button.innerText = current ? "ON" : "OFF";
-		hint.innerText = message || description;
-	}
-	function failed(){
-		paint(cn ? "\u65e0\u6cd5\u786e\u8ba4\u8bbe\u7f6e\uff0c\u8bf7\u5237\u65b0\u9875\u9762\u540e\u91cd\u8bd5\u3002" : "Could not verify the setting. Refresh the page and try again.");
-		button.disabled = false;
-	}
-	document.getElementById("bt10LatencyTitle").innerText = cn ? "\u667a\u80fd\u4f4e\u5ef6\u8fdf" : "Smart low latency";
-	button.onclick = function(){
-		if(button.disabled) return;
-		button.disabled = true;
-		var value = current ? "0" : "1";
-		paint(cn ? "\u6b63\u5728\u4fdd\u5b58\u2026" : "Saving\u2026");
-		$.ajax({
-			url: "/applyapp.cgi", type: "POST", dataType: "json", timeout: 10000,
-			data: encodeURIComponent(JSON.stringify({action_mode:"apply", rc_service:"restart_bt10latency", bt10_latency:value})),
-			error: failed,
-			success: function(reply){
-				if(!reply || reply.error) return failed();
-				$.ajax({
-					url: "/appGet.cgi?hook=nvram_get(bt10_latency)", dataType: "json", cache: false, timeout: 5000,
-					error: failed,
-					success: function(state){
-						if(!state || state.bt10_latency !== value) return failed();
-						current = value === "1";
-						paint();
-						button.disabled = false;
-					}
-				});
-			}
-		});
-	};
-	paint();
-	row.style.display = "";
-}
-
 function initial(){
-	initBt10Latency();
 	show_menu();
 
 	if(downsize_4m_support || downsize_8m_support)
@@ -1921,13 +1866,6 @@ function setGroup(name){
 							<tr>
 								<td valign="top">
 									<table style="margin-left:3px;" width="95%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable">
-										<tr id="bt10LatencyRow" style="display:none">
-											<th id="bt10LatencyTitle"></th>
-											<td colspan="2">
-												<button type="button" id="bt10LatencySwitch" role="switch" aria-checked="true" aria-labelledby="bt10LatencyTitle" aria-describedby="bt10LatencyHint">ON</button>
-												<span id="bt10LatencyHint" role="status"></span>
-											</td>
-										</tr>
 										<tr id="GeForce_upnp" style="display: none;">
 											<th><#GeForce_NOW_itemname#></th>
 											<td colspan="2">

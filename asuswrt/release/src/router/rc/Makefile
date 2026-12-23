@@ -408,7 +408,7 @@ endif
 OBJS := rc.o init.o interface.o lan.o wireless.o $(if $(RTCONFIG_SOFTWIRE46), s46comm.o) wan.o pppd.o auth.o services.o
 OBJS += firewall.o ppp.o services.o common.o conn_diag_log.o
 ifeq ($(BUILD_NAME),BT10)
-OBJS += bt10_adguard.o bt10_singbox.o bt10_singbox_config.o bt10_latency.o
+OBJS += bt10_adguard.o bt10_singbox.o bt10_singbox_config.o
 endif
 OBJS += watchdog.o check_watchdog.o fwupg_flashing.o ntp.o udhcpc.o ate.o
 ifeq ($(RTCONFIG_MULTIWAN_IF),y)
@@ -2635,8 +2635,6 @@ bt10-core: $(addprefix $(BT10_CORE)/,worker.c fetch.c unpack.c legacy.c state.h 
 		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 
 rc: LDFLAGS2 += -L$(TOP)/zlib -lz
-bt10_latency.o: bt10_latency.h bt10_sqm.h
-smarthaul.o: bt10_mlo_latency.h
 bt10_singbox.o: CFLAGS += -I$(TOP)/zlib
 bt10_singbox.o: bt10_fast.h ../singbox/config.h bt10_server.h bt10_core.h ../singbox/core/state.h ../singbox/core/fetch.h
 bt10_adguard.o: ../singbox/config.h bt10_doh.h ../adguardhome/credentials.h

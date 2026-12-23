@@ -40,7 +40,6 @@ def build(work, binary):
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1],"start")) start_bt10_singbox();
-    else if (!strcmp(argv[1],"latency")) bt10_singbox_latency_changed();
     else if (!strcmp(argv[1],"stop")) stop_bt10_singbox();
     else if (!strcmp(argv[1],"guard")) return bt10_singbox_guard() != 0;
     else if (!strncmp(argv[1],"full",4)) {
@@ -266,16 +265,6 @@ def main(work, original):
             assert not rc('check')
             rc('start')
             assert rc('pid') == pid
-            for value in ('0', '1'):
-                assert rc('check', BT10_LATENCY=value) == 'restart_singbox'
-                rc('start', BT10_LATENCY=value)
-                current = rc('pid')
-                assert current and current != pid and not rc('check', BT10_LATENCY=value)
-                rc('start', BT10_LATENCY=value)
-                assert rc('pid') == current
-                pid = current
-            assert not rc('check')  # Missing key equals explicit enable.
-            print('PASS latency toggles reload the client once and retain dual-stack guards')
             check(lan, LAN, 7890, 'mixed')
             for host in (PUBLIC, PUBLIC6):
                 check(lan, host, 443, 'transparent')
@@ -404,36 +393,8 @@ def main(work, original):
                 rows=sp.check_output([save_cmd,'-c'],text=True).splitlines()
                 counters=[int(row.split(':',1)[0][1:]) for row in rows if '--match-set BT10_CN' in row]
                 assert len(counters)==2 and min(counters)>0, rows
-            def cn_hooks(expected):
-                for v6, name in ((False, 'BT10_CN4'), (True, 'BT10_CN6')):
-                    guarded(v6)
-                    hooks = [row.split()[1] for row in view(v6).splitlines()
-                             if '--match-set ' + name + ' dst' in row]
-                    assert sorted(hooks) == expected, hooks
-            def reload_fast(**env):
-                pid = rc('pid')
-                rc('firewall', **env)
-                assert pid and rc('pid') == pid and not rc('check', **env)
-                cn_hooks([MARK+'FW', MARK+'TP'])
-                forwarded('direct','udp-direct')
-            reload_fast()  # Missing NVRAM key defaults to enabled.
-            for value in ('0', '1'):
-                previous = rc('pid')
-                rc('latency', BT10_LATENCY=value)
-                assert rc('pid') != previous
-                reload_fast(BT10_LATENCY=value)
-            print('PASS matching CN forwarding and TPROXY exceptions after default, off and on firewall reloads')
-            # The saved LAN and IPv6 prefixes still match the live snapshot,
-            # but br0 has temporarily lost its configured IPv4 address.
-            run('ip', 'addr', 'del', LAN+'/24', 'dev', 'br0')
-            try:
-                rc('firewall')
-                cn_hooks([MARK+'TP'])
-            finally:
-                run('ip', 'addr', 'add', LAN+'/24', 'dev', 'br0')
-            drop()
-            reload_fast()
-            print('PASS missing bridge address revokes both CN forwarding exceptions until verified reload')
+            rc('firewall')
+            forwarded('direct','udp-direct')
             devices([],enabled=True,rules=[dict(country='CN',target=-1)])
             for v6 in (False,True):
                 assert 'BT10_CN' not in view(v6)

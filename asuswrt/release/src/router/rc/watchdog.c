@@ -11516,7 +11516,6 @@ void watchdog(int sig)
 	if ((watchdog_period % 5) == 0) {
 		check_bt10_adguard();
 		check_bt10_singbox();
-		check_bt10_latency();
 	}
 #endif
 #ifdef WATCHDOG_PERIOD2

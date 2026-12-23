@@ -12,32 +12,6 @@ python3 -B tools/test-bt10-defaults.py --lib "${ROOTFS:?}/usr/lib/libshared.so"
 
 [默认表检查](../tools/test-bt10-defaults.py)覆盖系统、防火墙、网络监控、NAT、QoS、无线和 WPS。实机还需分别检查恢复出厂后的[默认值](network.md#出厂设置)和保留设置升级后的自定义值。重点验证 PPPoE 向导、地区设置和 AiMesh 配对后的变化。
 
-## 智能低延迟
-
-控制器回放检查空闲基线、突发、上下行判断、速率边界、过载退出和恢复。界面测试同时接受从固件解出的 `www/QoS_EZQoS.asp` 路径作为可选参数。无线回放用模拟的驱动报告和 Unix 套接字运行实际 SmartHaul 逻辑，需要 json-c 开发包。
-
-```bash
-cc -std=gnu99 -Wall -Wextra -Werror tools/test-bt10-latency.c -o /tmp/test-bt10-latency
-/tmp/test-bt10-latency
-node tools/test-bt10-latency-ui.cjs
-python3 -B asuswrt/release/src/router/rc/tests/bt10_mlo_latency.py
-```
-
-在支持网络和挂载命名空间、veth、IFB、HTB、FQ-CoDel、ingress、matchall、mirred 的隔离 Linux 虚拟机内，以 root 运行以下测试。需提供 `/usr/sbin/ip`、`tc`、`iptables`、`ip6tables` 及其 DSCP、comment、CLASSIFY 支持。测试创建独立网络和临时目录。第一项发送双栈测试帧，覆盖安装失败、外部队列、接口改名和同名重建。第二项模拟 NVRAM、流量计数、时钟与 ICMP 回包，运行真实控制器和队列命令。
-
-```bash
-cc -O2 -Wall -Wextra -Werror tools/test-bt10-sqm.c -o /tmp/test-bt10-sqm
-/tmp/test-bt10-sqm
-cc -O2 -Wall -Wextra -Werror -DBT10_TEST_XTABLES tools/test-bt10-latency-path.c -o /tmp/test-bt10-path
-/tmp/test-bt10-path
-```
-
-**实机对照**　固定相同出口、终端位置和负载，分别在关闭和开启时测量。先在有线主网上空闲至少 30 秒，再分别持续上传、下载、双向传输各 60 秒。对比空闲和满载的 P50、P95、P99 往返延迟、丢包、吞吐及各核负载。每种条件至少重复三次。
-
-1. 对照 `BT10 latency` 日志、`tc -s qdisc show` 和 WAN 字节增量。由控制器管理的 HTB 与 FQ-CoDel 句柄为 `b710:` 和 `b711:`，下行接口为 `bt10ifb0`。核实已有 Adaptive QoS 的归属，另测硬件转发和 PPPoE。IPv6 使用独立物理接口时，需单独核对其路径。
-2. 测试断线重连、手动带宽、旁路、关闭开关后的撤回，以及透明代理 TCP/UDP、IPv6、主节点故障阻断和广告过滤。分开记录 DNS 冷查询与已建立连接的小包延迟。
-3. 对比主路由 Wi-Fi、子节点有线和子节点 Wi-Fi，再换用有线回程。记录 MLO 回程、两端实际 TID 映射和无线重试，验证首次组网、短时干扰、持续拥塞与恢复。虚拟机无法验证 Broadcom 硬件加速或射频效果。
-
 ## AiMesh 无线组网
 
 以下测试用本地 C 编译器编译固件的信道设置代码，模拟首次启动、完成向导、重启、保留配置升级、切换到节点模式和写入失败后的重试。

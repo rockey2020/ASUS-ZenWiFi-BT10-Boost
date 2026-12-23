@@ -24,7 +24,6 @@ int main(int argc, char **argv)
 		return sb_server_render(&plan,ip,getenv("WAN"),getenv("WAN_IF"));
 	}
 	if (!strcmp(argv[1],"render")) return sb_render(ip);
-	if (!strcmp(argv[1],"render_legacy")) return sb_render_latency(ip,0);
 	if (!strcmp(argv[1],"health")) { sb_health_schedule();return 0; }
 	if (!strcmp(argv[1],"dns_mode")) { printf("%d\n",sb_dns_mode()); return 0; }
 	if (!strcmp(argv[1],"schedule")) { sb_geo_schedule(0); return 0; }

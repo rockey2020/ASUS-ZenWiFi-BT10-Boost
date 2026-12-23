@@ -38,7 +38,6 @@ static int nvram_get_int(const char *key)
 }
 static int nvram_match(const char *key, const char *val)
 {
-	if (!strcmp(key,"bt10_latency")) return !strcmp(getenv("BT10_LATENCY") ?: "",val);
 	return !strcmp(key,"lan_ifname") && !strcmp(getenv("IFACE") ?: "br0",val);
 }
 static const char *nvram_safe_get(const char *key)

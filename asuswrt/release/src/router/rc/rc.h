@@ -2576,10 +2576,6 @@ extern int dsld_main(int argc, char **argv);
 #define BT10_DNS_IF_MAX (MTLAN_MAXINUM + 5) /* LAN, SDNs and four VPN server slots */
 extern int bt10_dns_interfaces(char names[][IFNAMSIZ]);
 extern int bt10_adguard_exec(void);
-extern int bt10_latency_main(void);
-extern void start_bt10_latency(void);
-extern void stop_bt10_latency(void);
-extern void check_bt10_latency(void);
 #endif
 
 //services.c
@@ -2591,7 +2587,6 @@ extern void start_bt10_adguard(void);
 extern void stop_bt10_adguard(void);
 extern void check_bt10_adguard(void);
 extern void start_bt10_singbox(void);
-extern void bt10_singbox_latency_changed(void);
 extern void apply_bt10_core(void);
 extern int bt10_singbox_dns_ready(void);
 extern void stop_bt10_singbox(void);

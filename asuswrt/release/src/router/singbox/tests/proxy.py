@@ -124,9 +124,7 @@ def network(stack, original):
     if str(os.stat('/proc/self/ns/net').st_ino) == original:
         raise RuntimeError('network namespace was not isolated')
     sp.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
-    # Keep the peer alive for the entire test, even on slow ARM emulation.
-    # If the test exits unexpectedly, closing its pipe also releases the peer.
-    peer = stack.enter_context(sp.Popen(['unshare', '-n', 'cat'], stdin=sp.PIPE))
+    peer = stack.enter_context(sp.Popen(['unshare', '-n', 'sleep', '120']))
     stack.callback(peer.terminate)
     for _ in range(100):
         if os.stat(f'/proc/{peer.pid}/ns/net').st_ino != os.stat('/proc/self/ns/net').st_ino:

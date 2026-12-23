@@ -107,8 +107,8 @@ def request(cli, action=None, **params):
 
 
 @contextmanager
-def running(cli, binary, *, latency=True):
-    sp.run([cli, 'render' if latency else 'render_legacy'], check=True)
+def running(cli, binary):
+    sp.run([cli, 'render'], check=True)
     config = cli.parent/'var/run/bt10-singbox/config.json'
     # On slower routers or under QEMU the mixed socket can be ready several
     # ticks before the last DoH tunnel. Wait for every TCP listener.
@@ -448,48 +448,6 @@ def run(binary, original, geo, feeds):
                   'regional mode' if enabled else 'global mode')
         if transparent:
             print('PASS HTTP Host and TLS SNI route without rewriting the original TCP destination')
-
-            # Select the exit by an earlier IP rule without waiting for a
-            # client preface. Unknown addresses must still inspect Host/SNI.
-            ordered = [dict(value='133.11.1.0/24', target=0),
-                       dict(value='proxy.override.test', target=-1),
-                       dict(value='8.8.8.8', target=0)]
-            request(cli, 'routing', routing=dict(enabled=False, fallback=-1, rules=[], custom=ordered))
-
-            class Banner(socketserver.BaseRequestHandler):
-                def handle(self):
-                    self.request.sendall(b'hello')
-
-            banner_ip = '133.11.1.42'
-            sp.run(['ip', 'addr', 'add', banner_ip + '/32', 'dev', 'lo'], check=True)
-            fixture(stack, socketserver.ThreadingTCPServer((banner_ip, WEB), Banner))
-            client = """
-import socket, statistics, sys, time
-samples = []
-for _ in range(3):
-    start = time.monotonic()
-    with socket.create_connection((sys.argv[1], int(sys.argv[2])), 3) as s:
-        assert s.recv(5, socket.MSG_WAITALL) == b'hello'
-        samples.append((time.monotonic() - start) * 1000)
-print(round(statistics.median(samples), 2))
-"""
-            for latency in (False, True):
-                with running(cli, binary, latency=latency):
-                    config = json.loads((cli.parent/'var/run/bt10-singbox/config.json').read_bytes())
-                    rules = config['route']['rules']
-                    early, sniff, suffix, late = (next(i for i, rule in enumerate(rules)
-                                                       if rule.get(key) == value) for key, value in (
-                        ('ip_cidr', '133.11.1.0/24'), ('action', 'sniff'),
-                        ('domain_suffix', ['proxy.override.test', 'proxy.override.test.']),
-                        ('ip_cidr', '8.8.8.8')))
-                    assert (early < sniff if latency else sniff < early) and max(early, sniff) < suffix < late
-                    assert rules[sniff]['timeout'] == '300ms'
-                    check(TARGETS['jp4.test'], 'direct', proto=None, header='proxy.override.test')
-                    check(TARGETS['other4.test'], 'second', proto=None, header='proxy.override.test')
-                    median = sp.check_output([*ns, sys.executable, '-B', '-c', client, banner_ip, str(WEB)],
-                                             timeout=12, text=True)
-                    print('PASS server-first CIDR median ms, latency', latency, float(median))
-            print('PASS leading CIDR skips sniff only with low latency, higher-priority domain still wins')
 
         # Move a domain before the overlapping CIDR and switch the active
         # node. A regional edit from an older page must not drop the list.

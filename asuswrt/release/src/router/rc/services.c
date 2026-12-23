@@ -12995,7 +12995,6 @@ start_services(void)
 #ifdef BT10
 	start_bt10_singbox();
 	start_bt10_server();
-	start_bt10_latency();
 #endif
 	/* Link-up LAN ports after DHCP server ready. */
 	start_lan_port(0);
@@ -13502,7 +13501,6 @@ stop_services(void)
 	stop_dnsmasq();
 #endif
 #ifdef BT10
-	stop_bt10_latency();
 	stop_bt10_server();
 	stop_bt10_singbox();
 	stop_bt10_adguard();
@@ -19551,14 +19549,6 @@ check_ddr_done:
 		if (action & RC_SERVICE_STOP) stop_bt10_singbox();
 		if (action & RC_SERVICE_START) start_bt10_singbox();
 		else if (action & RC_SERVICE_STOP) start_bt10_adguard();
-	}
-	else if (strcmp(script, "bt10latency") == 0)
-	{
-		if (action & RC_SERVICE_STOP) stop_bt10_latency();
-		if (action & RC_SERVICE_START) {
-			start_bt10_latency();
-			if (action & RC_SERVICE_STOP) bt10_singbox_latency_changed();
-		}
 	}
 	else if (strcmp(script, "sbcore") == 0)
 	{

@@ -2,23 +2,11 @@
  * the network timeout. Only a short-lived status, never credentials or a
  * client-supplied path, crosses the polling interface. Included by config.c. */
 #define SB_TEST_STATUS SB_RUNTIME "/test.json"
-#define SB_TEST_LOCK SB_RUNTIME "/test.lock"
 
 static int test_uptime(void)
 {
 	struct timespec now;
 	return clock_gettime(CLOCK_MONOTONIC,&now) == 0 ? (int)now.tv_sec : -1;
-}
-
-/* The worker publishes its result before exit releases the exclusive lock.
- * A batch can start the next probe as soon as we report completion. */
-static int probe_busy(void)
-{
-	int fd = open(SB_TEST_LOCK,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
-	if (fd < 0) return 1;
-	int busy = flock(fd,LOCK_SH|LOCK_NB);
-	close(fd);
-	return busy;
 }
 
 static Json *probe_result(Json *request, const char **err)
@@ -30,11 +18,8 @@ static Json *probe_result(Json *request, const char **err)
 	    !r || json_object_get_int(id) != json_object_get_int(get(r,"id")) ||
 	    start < 0 || now < start || now - start > 45) {
 		*err = "Test result expired";
-	} else if (json_object_get_boolean(get(r,"pending")) || probe_busy()) {
+	} else if (json_object_get_boolean(get(r,"pending"))) {
 		if (now - start > 15) *err = "Connection test timed out";
-		json_object_object_del(r,"latency_ms");
-		json_object_object_del(r,"error");
-		json_object_object_add(r,"pending",json_object_new_boolean(1));
 	} else if (get(r,"error")) {
 		*err = json_object_get_int(get(r,"error")) == -2 ?
 			"Connection test timed out" : "Connection test failed";
@@ -76,7 +61,7 @@ static Json *start_probe(Json *profile, const char *ip, const char **err)
 	Json *job = NULL, *config = NULL;
 	struct timespec now;
 	int id;
-	int guard = open(SB_TEST_LOCK,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+	int guard = open(SB_RUNTIME "/test.lock",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
 	if (guard < 0 || flock(guard,LOCK_EX|LOCK_NB)) {
 		*err = "Test already running";
 		goto finish;

@@ -6,7 +6,6 @@ Run python3 probe.py /path/to/sing-box. Requires a C compiler, OpenSSL
 No real node or public service is contacted.
 """
 from contextlib import ExitStack
-import fcntl
 import ipaddress
 import json
 import os
@@ -161,25 +160,6 @@ def run(binary, original):
             assert not any(k in (run_dir/'test.json').read_text() for k in ['outbound','relay','password'])
             print('PASS',status,cert,'two hops' if double else 'one hop',
                   'blocked' if blocked else '',result,flush=True)
-
-        # Reproduce the interval between publishing a final result and
-        # releasing the worker lock, without depending on CPU scheduling.
-        run_dir.mkdir(mode=0o700)
-        status = run_dir/'test.json'
-        poll = dict(action='result', id=7)
-        for outcome in (dict(latency_ms=12), dict(error=-2)):
-            with (run_dir/'test.lock').open('a+') as guard:
-                fcntl.flock(guard, fcntl.LOCK_EX)
-                final = dict(id=7, started=int(time.monotonic()), pending=False, **outcome)
-                status.write_text(json.dumps(final))
-                status.chmod(0o600)
-                assert request(poll) == dict(ok=True, error='', id=7, pending=True)
-                assert json.loads(status.read_bytes()) == final
-            if 'latency_ms' in outcome:
-                assert request(poll) == dict(ok=True, error='', id=7, pending=False, latency_ms=12)
-            else:
-                assert request(poll) == dict(ok=False, error='Connection test timed out')
-        print('PASS completed probes remain pending until the worker releases the batch lock')
 
         test()
         test(double=True)

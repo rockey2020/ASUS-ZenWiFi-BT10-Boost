@@ -676,26 +676,20 @@ static int is_network(const char *value)
 /* These rules follow the forced DoH route, DNS/private guards and AGH lookup.
  * Sniff metadata on transparent flows only. Never rewrite the destination or
  * trust an HTTP Host header in place of the explicit mixed-proxy address. */
-static int custom_routes(Json *root, Json *profile, Json *custom, int *direct, int low_latency)
+static int custom_routes(Json *root, Json *profile, Json *custom, int *direct)
 {
 	Json *rules=get(get(root,"route"),"rules");
-	int sniff_at=-1;
 	if (mode_of(profile)&SB_TRANSPARENT) {
 		for (int i=0; i<count(custom); ++i) {
 			if (is_network(str(json_object_array_get_idx(custom,i),"value"))) continue;
-			sniff_at=low_latency ? i : 0;
-			break;
-		}
-	}
-	for (int i=0; i<count(custom); ++i) {
-		/* Only a leading, already decisive IP rule may bypass the read.
-		 * Never move IP matches ahead of a domain or shorten its deadline. */
-		if (i==sniff_at) {
 			Json *sniff=parse("{\"inbound\":\"tproxy\",\"action\":\"sniff\","
 			                  "\"sniffer\":[\"http\",\"tls\",\"quic\"],\"timeout\":\"300ms\"}");
 			if (!sniff) return 0;
 			json_object_array_add(rules,sniff);
+			break;
 		}
+	}
+	for (int i=0; i<count(custom); ++i) {
 		Json *item=json_object_array_get_idx(custom,i);
 		const char *value=str(item,"value");
 		int target=number(item,"target");
@@ -723,7 +717,7 @@ static int custom_routes(Json *root, Json *profile, Json *custom, int *direct, i
 }
 
 /* The global mode honors explicit exceptions but never loads regional sets. */
-static int add_routes(Json *root, Json *profile, int low_latency)
+static int add_routes(Json *root, Json *profile)
 {
 	Json *policy = get(profile,"routing"), *nodes = get(profile,"nodes");
 	Json *route = get(root,"route"), *rules = get(policy,"rules");
@@ -731,7 +725,7 @@ static int add_routes(Json *root, Json *profile, int low_latency)
 	char tag[32];
 	int regional=json_object_get_boolean(get(policy,"enabled"));
 	int needs_direct=regional && referenced(policy,0);
-	if (!custom_routes(root,profile,get(policy,"custom"),&needs_direct,low_latency)) return 0;
+	if (!custom_routes(root,profile,get(policy,"custom"),&needs_direct)) return 0;
 	if (needs_direct) {
 		Json *direct = parse("{\"type\":\"direct\",\"tag\":\"direct\"}");
 		if (!direct) return 0;
@@ -779,7 +773,7 @@ static int add_routes(Json *root, Json *profile, int low_latency)
 
 /* A single draft is used for node checks and connection probes. Such probes
  * must never succeed via a direct fallback or another region's proxy. */
-static Json *runtime_latency(Json *profile, const char *ip, int low_latency)
+static Json *runtime(Json *profile, const char *ip)
 {
 	struct in_addr addr;
 	int mode = mode_of(profile), active = number(profile,"active");
@@ -798,31 +792,21 @@ static Json *runtime_latency(Json *profile, const char *ip, int low_latency)
 		}
 		doh_listeners(root,profile);
 	}
-	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile,low_latency) ||
-	    !smart_dns(root,profile,low_latency) || !health_config(root,profile)) {
+	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile) ||
+	    !smart_dns(root,profile) || !health_config(root,profile)) {
 		json_object_put(root);
 		return NULL;
 	}
 	return root;
 }
 
-static Json *runtime(Json *profile, const char *ip)
-{
-	return runtime_latency(profile,ip,1);
-}
-
 int sb_render(const char *lan_ip)
-{
-	return sb_render_latency(lan_ip,1);
-}
-
-int sb_render_latency(const char *lan_ip, int enabled)
 {
 	Json *p = read_profile(), *root;
 	int result = -1;
 	if (!p) return -1;
 	if (json_object_get_boolean(get(p,"enabled")) && private_dir(SB_RUNTIME)) {
-		root = runtime_latency(p,lan_ip,enabled);
+		root = runtime(p,lan_ip);
 		if (root) {
 			if (smart_dns_commit(root)) result = replace(SB_CONFIG,root);
 			if (!result) health_arm(p,root);
