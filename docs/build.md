@@ -3,9 +3,9 @@
 [返回首页](../README.md) · [镜像空间与缓存](updates.md#固件空间) · [回归测试](testing.md)
 
 > [!IMPORTANT]
-> R19 至 R29 测试包均在已有分阶段构建环境中完成增量打包，尚未验证从干净检出到可启动固件的完整流程。实机验签、分区容量、启动、硬件加速和紧急恢复均未验证。
+> R29 正式版使用已有的分阶段构建环境增量打包，尚未验证从干净检出到可启动固件的完整流程。实机验签、分区容量、启动、硬件加速和紧急恢复均未验证。
 >
-> 测试构建调整过主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个补件未随本项目新增分发到源码树中。
+> 构建时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个补件未随本项目新增分发到源码树中。
 
 ## 构建准备
 
@@ -39,7 +39,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 已分阶段验证 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核提供双栈 REDIRECT、owner 和 IPsec policy 匹配。iptables 1.4.12.2 额外安装 `libip6t_REDIRECT.so`。QEMU ARM 动态加载器可解析 `rc` 所需的共享库，安装后的 ARMv7 AdGuard Home 已在 QEMU 下运行。
 
-镜像沿用 R15 的无损压缩方案。
+镜像使用以下无损压缩方案。
 
 - BT10 的 NAND 启动包改用 U-Boot 已支持的 LZMA 压缩内核。保留 BT10 和 96766 回退设备树、U-Boot 设备树、ATF 和 U-Boot，省去 20 份其他板型的 Linux 设备树。
 - [主机构建工具](../asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs/)对 1 MiB 的 SquashFS 数据块试用多组 XZ 参数和 ARM BCJ 过滤，逐块保留最短结果。BT10 的内核增加相应的解码支持。该步骤会增加主机打包耗时。
@@ -47,7 +47,7 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 ## 内核与队列
 
-从 R14 起，BT10 的[机型构建配置](../asuswrt/release/src-rt/Makefile)将 **BBR** 和 **FQ** 编入内核。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 和 FQ-CoDel 仍然可用。其他机型沿用各自的配置。
+BT10 的[机型构建配置](../asuswrt/release/src-rt/Makefile)将 **BBR** 和 **FQ** 编入内核。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 和 FQ-CoDel 仍然可用。其他机型沿用各自的配置。
 
 BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建立的 TCP 出站连接。普通 NAT 转发的 TCP 拥塞控制由两端设备决定，UDP 和 QUIC 也不会因此改用内核 TCP BBR。华硕 QoS 可以为接口单独配置队列，多队列接口、虚拟接口和硬件加速路径也可能使用其他队列。
 
@@ -59,7 +59,7 @@ BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建�
 sh tools/check-bt10-bbr.sh "$HOME/bt10-build/asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19/.config"
 ```
 
-在已运行 R14 至 R19 的 BT10 上，无参数运行[只读检查脚本](../tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
+在运行本固件的 BT10 上，无参数运行[只读检查脚本](../tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
 
 ```sh
 cat /proc/sys/net/ipv4/tcp_congestion_control
