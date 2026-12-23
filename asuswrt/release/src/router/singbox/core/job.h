@@ -33,7 +33,22 @@ static Json *core_info(void)
 	return o;
 }
 
-static const char *core_launch(const char *mode, const char *version)
+/* Check only the volatile manifest. A successful check or upgrade replaces
+ * it atomically. Failed requests leave the verified offer available for a
+ * manual retry, which always revalidates it before downloading anything. */
+static int core_check_due(void)
+{
+	time_t now=time(NULL);
+	struct stat st;
+	struct core_status last;
+	struct core_asset latest;
+	if (geo_read(CORE_STATUS,&last,sizeof(last)) && last.phase!=C_READY &&
+	    last.updated>0 && last.updated<=now && now-last.updated<3600) return 0;
+	return lstat(CORE_LATEST,&st) || st.st_mtime<=0 || st.st_mtime>now ||
+	       now-st.st_mtime>=86400 || !core_read(CORE_LATEST,&latest);
+}
+
+static const char *core_launch(const char *mode, const char *version, int scheduled_check)
 {
 	const char *error="Core update unavailable";
 	if (!private_dir(SB_RUNTIME) || !private_dir(CORE_RUN)) return error;
@@ -54,6 +69,11 @@ static const char *core_launch(const char *mode, const char *version)
 	}
 	if (!strcmp(mode,"--check") && !installed) {
 		error="Install sing-box first";
+		goto done;
+	}
+	/* Recheck under the worker lock in case a manual update just finished. */
+	if (scheduled_check && !core_check_due()) {
+		error=NULL;
 		goto done;
 	}
 	if (!installed && !strcmp(mode,"--install") && sb_dns_mode()!=0) mode="--bootstrap";
@@ -90,19 +110,27 @@ static const char *core_action(Json *p, const char *action)
 	if (!strcmp(action,"core_upgrade")) {
 		if (!fields(p,"action version") || !text_ok(get(p,"version"),31))
 			return "Invalid core update";
-		return core_launch("--upgrade",str(p,"version"));
+		return core_launch("--upgrade",str(p,"version"),0);
 	}
 	if (!fields(p,"action")) return "Invalid core update";
-	return core_launch(!strcmp(action,"core_check") ? "--check" : "--install",NULL);
+	return core_launch(!strcmp(action,"core_check") ? "--check" : "--install",NULL,0);
 }
 
 void sb_core_schedule(int synced)
 {
-	if (!access(SB_BINARY,X_OK) || core_busy()) return;
-	struct core_status last;
+	static time_t polled;
 	time_t now=time(NULL);
+	if (!access(SB_BINARY,X_OK)) {
+		if (!synced || !geo_month(now) ||
+		    (polled<=now && now-polled<60)) return;
+		polled=now;
+		core_launch("--check",NULL,1);
+		return;
+	}
+	if (core_busy()) return;
+	struct core_status last;
 	int seen=geo_read(CORE_STATUS,&last,sizeof(last));
 	if (seen && last.updated<=now && now-last.updated<300 &&
 	    (last.phase!=C_WAITING || !synced)) return;
-	core_launch(synced ? "--install" : "--restore",NULL);
+	core_launch(synced ? "--install" : "--restore",NULL,0);
 }

@@ -54,6 +54,8 @@ def peers(root):
         server_tls = dict(enabled=True, certificate_path=str(cert), key_path=str(key), alpn=[alpn])
         client_tls = dict(enabled=True, certificate_public_key_sha256=[pin], server_name=HOST, alpn=[alpn])
         inbounds.append(dict(tag=kind, listen=PEER, listen_port=port, users=[auth], tls=server_tls, **common))
+        if kind == "httpupgrade":
+            inbounds[-1]["multiplex"] = dict(enabled=True)
         node = nodes[kind] = dict(server=PEER, server_port=port, tls=client_tls, **auth, **common)
         if hy:
             # Only server_ports leads to the peer. A dropped range must fail.
@@ -102,6 +104,10 @@ def test(original, native, arm=None):
 
         for name, node in nodes.items():
             visit(name, node)
+        upgrade = nodes["httpupgrade"]
+        visit("HTTPUpgrade with Chrome, TFO and h2mux", dict(upgrade, tcp_fast_open=True,
+              tls=dict(upgrade["tls"], utls=dict(enabled=True, fingerprint="chrome")),
+              multiplex=dict(enabled=True, protocol="h2mux")))
         visit("gRPC via Hysteria 2", nodes["grpc"], nodes["salamander"])
         # A wrong password on just the intermediate hop must break the same request.
         visit("rejected invalid relay credentials", nodes["grpc"],

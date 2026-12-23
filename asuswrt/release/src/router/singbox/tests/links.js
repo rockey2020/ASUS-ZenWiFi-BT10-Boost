@@ -134,6 +134,33 @@ for (const node of [valid, hy]) {
     assert.deepEqual(importNode(client, {pin, fingerprint}), pinned);
 }
 const chain = (outbound, relay) => "bt10://chain?" + new URLSearchParams({v:"1", outbound, relay});
+const shadowURI = "vless://" + extra(":" + valid.uuid + "@edge.example.net:443") + "?";
+const packed = shadowURI + "path=/http-upgrade&remarks=%E6%96%B0%E5%8A%A0%E5%9D%A1" +
+    "&obfs=httpupgrade&tls=1&tfo=1&h2=1&udp=1&mux=1&fingerprint=Chrome140";
+const shadow = importNode(packed);
+assert.deepEqual(shadow, {type:"vless", tag:"新加坡", server:"edge.example.net", server_port:443,
+    uuid:valid.uuid, transport:{type:"httpupgrade", path:"/http-upgrade"}, tcp_fast_open:true,
+    tls:{enabled:true, alpn:["http/1.1"], utls:{enabled:true, fingerprint:"chrome"}},
+    multiplex:{enabled:true, protocol:"h2mux"}});
+assert.equal(roundtrip(shadow).get("tfo"), "1");
+assert.deepEqual(importNode(chain(completeLink(valid), packed)).relay, shadow);
+const ipv6 = Buffer.from("none:" + valid.uuid + "@[2001:db8::2]:8443").toString("base64");
+const packed6 = importNode("vless://" + encodeURIComponent(ipv6) + "?tls=1&udp=0&tfo=0&h2=1&mux=0#IPv6");
+assert.deepEqual(packed6, {type:"vless", tag:"IPv6", server:"2001:db8::2", server_port:8443,
+    uuid:valid.uuid, tls:{enabled:true, alpn:["h2","http/1.1"]}, network:"tcp", tcp_fast_open:false});
+assert.equal(roundtrip(packed6).get("tfo"), "0");
+for (const invalid of ["invalid:uuid@edge.example:443", ":" + valid.uuid + "@edge.example:443/extra",
+    valid.uuid + "@host:443?security=none", valid.uuid + "@host:99999", valid.uuid + "@host:0",
+    valid.uuid + "@host:443\n", valid.uuid + "@first@edge.example:443"]) {
+    assert.throws(() => importNode("vless://" + extra(invalid)));
+}
+for (const invalid of ["tls=1&tls=0", "tls=1&security=none", "tls=1&fingerprint=Chrome140&fp=safari",
+    "obfs=httpupgrade&type=ws", "tls=1&allowInsecure=1", "tfo=bad", "mux=2", "h2=false", "udp=-1",
+    "obfs=quic&tls=1&tfo=1", "obfs=quic&tls=1&h2=1", "tls=0&fingerprint=chrome", "remarks=A#B", "obfs=unsupported",
+    "remarks=%0A", "obfs=ws&path=%0A", "tls=1&bt10=" + extra({network:"udp"})]) {
+    assert.throws(() => importNode(shadowURI + invalid), Error, invalid);
+}
+console.log("PASS Shadowrocket VLESS, Base64 and Base64URL endpoints, IPv6, chains, aliases and malformed options");
 assert.deepEqual(importNode(chain(completeLink(reality), completeLink(gecko))), {outbound:reality,relay:gecko});
 assert.throws(() => importNode(chain(completeLink(valid), completeLink(valid))));
 for (const outbound of [hy, {...valid, transport:{type:"quic"}}]) {

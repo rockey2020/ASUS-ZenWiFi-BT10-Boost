@@ -60,6 +60,11 @@ def test(root, binary):
     grpc = dict(type="grpc", service_name="bt10", permit_without_stream=True, idle_timeout="1m", ping_timeout="8s")
     upgrade = dict(type="httpupgrade", host="edge.example.org", path="/upgrade", headers=headers)
     quic = dict(type="quic")
+    fast = dict(v, tcp_fast_open=True, transport=dict(type="httpupgrade", path="/http-upgrade"),
+                tls=dict(enabled=True, alpn=["http/1.1"], utls=dict(enabled=True, fingerprint="chrome")),
+                multiplex=dict(enabled=True, protocol="h2mux"))
+    render(fast)
+    render(dict(v, tcp_fast_open=False), dict(fast, server="relay.example.net"))
     hops = dict(hy, server_ports=["443:443", "9980:9999"], hop_interval="15s", hop_interval_max="1m",
                 up_mbps=20, down_mbps=100, network="tcp", bbr_profile="aggressive", brutal_debug=False,
                 disable_chrome_parrot=True, initial_packet_size=1250, disable_path_mtu_discovery=True,
@@ -127,6 +132,7 @@ def test(root, binary):
         dict(ws, headers={"__proto__":"key"}), dict(ws, max_early_data=-1)]]
     invalid += [dict(v, **bad) for bad in [
         dict(network=["tcp","tcp"]), dict(network="ip"), dict(packet_encoding="bad"),
+        dict(tcp_fast_open="1"), dict(tcp_fast_open=1), dict(tcp_fast_open=True, transport=quic, tls=tls),
         dict(flow="xtls-rprx-vision"), dict(transport=quic, tls=reality),
         dict(flow="xtls-rprx-vision", tls=tls, transport=ws),
         dict(multiplex=dict(enabled=True, protocol="smux", min_streams=2, max_streams=3)),

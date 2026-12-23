@@ -7,7 +7,7 @@
     let saved = null, active = false, pending = false, generation = 0, timer, edits = false;
     let editing = 0, routeEdits = false;
     let view = "client", editorOpen = false, accessEdits = false, importingNew = false;
-    let baseline = "", probe = null, noticeTimer;
+    let baseline = "", probe = null, noticeTimer, serverNoticeTimer;
     const modes = {both:"同时启用", mixed:"手动代理", transparent:"透明代理"};
     const nodeDraft = () => edits || (editorOpen && !editing);
     const dirtyClient = () => nodeDraft() || routeEdits || accessEdits;
@@ -76,6 +76,8 @@
         el("toggle").textContent = stop ? "停用代理" : "启用代理";
         el("retry").disabled = pending;
         for (const button of el("core-actions").children) button.disabled = pending || coreBusy();
+        const prompt = el("core-prompt");
+        prompt.disabled = prompt.dataset.alert === "update" && (pending || coreBusy());
         el("update-all").disabled = busy || updating.size > 0;
         el("update-all").querySelector("span").textContent = updating.size ? "检查中…" : "检查更新";
         el("reset").hidden = !edits;
@@ -93,7 +95,13 @@
     let core = null;
     const coreBusy = () => core && ["checking", "downloading", "applying"].includes(core.state);
     const corePanel = el("core");
-    el("core-open").onclick = () => corePanel.showModal();
+    function openCore() {
+        // The update prompt disappears on success. Give the native dialog a
+        // permanent focus target to restore on close, without scrolling.
+        el("core-open").focus({preventScroll:true});
+        corePanel.showModal();
+    }
+    el("core-open").onclick = openCore;
     el("core-close").onclick = () => corePanel.close();
     corePanel.onclick = event => {
         if (event.target !== corePanel) return;
@@ -115,9 +123,15 @@
     }
 
     function showCore(info, enabled, legacyVersion) {
-        el("core-open").hidden = !info;
+        const versionButton = el("core-open"), prompt = el("core-prompt");
+        versionButton.hidden = !info && !legacyVersion;
+        versionButton.disabled = !info;
         if (!info) {
             core = null;
+            prompt.hidden = true;
+            versionButton.removeAttribute("aria-label");
+            versionButton.removeAttribute("title");
+            versionButton.removeAttribute("data-alert");
             if (corePanel.open) corePanel.close();
             el("version").textContent = legacyVersion ? "v" + legacyVersion : "";
             return;
@@ -142,9 +156,20 @@
             clock:"路由器尚未完成校时，请稍后重试。"
         };
         el("version").textContent = version ? "v" + version : "未安装";
-        el("core-open").querySelector("span").textContent = busy ? "进度" :
-            failed ? "详情" : missing ? "安装" : upgrade ? "可升级" : "主程序";
-        el("core-open").dataset.alert = failed ? "error" : "";
+        const installing = state === "downloading" || state === "applying" || (state === "checking" && percent === 100);
+        const hint = failed ? "检查或安装失败，点击查看详情" : missing ? "查看安装状态" :
+            "每天自动检查更新，点击查看版本详情";
+        versionButton.dataset.alert = failed ? "error" : "";
+        versionButton.title = hint;
+        versionButton.setAttribute("aria-label", el("version").textContent + "，" + hint);
+        // A routine background check is silent. Offer an explicit action only
+        // for a newer release, recovery or an installation already in progress.
+        prompt.hidden = !(upgrade || installing || missing || failed);
+        prompt.dataset.alert = installing ? "progress" : upgrade ? "update" : "detail";
+        const label = installing ? "进度" : upgrade ? "更新" : missing ? "安装" : "详情";
+        prompt.querySelector("span").textContent = label;
+        prompt.title = upgrade && !installing ? "发现新版本，点击更新至 v" + latest : hint;
+        prompt.setAttribute("aria-label", prompt.title);
         const activity = {
             checking:missing || percent === 100 ? "正在校验主程序…" : "正在检查更新…",
             downloading:"正在下载主程序 · " + percent + "%",
@@ -163,7 +188,7 @@
                 "DNS 正在等待主程序。路由器会自动尝试通过预设 IP 下载，无需停用代理。" :
             missing ? "首次联网后通过 jsDelivr 自动下载主程序。地区库和补强规则已内置。" :
             !cached ? "当前版本仅保存在内存中，重启后可能恢复旧版本或需要重新下载。" :
-            "已保存离线缓存。升级仅更换主程序，保留节点、服务端和分流设置。";
+            "每天自动检查更新，确认后才会安装。已保存离线缓存，升级保留节点、服务端和分流设置。";
         if (!previous || previous.state !== state || previous.error !== error || previous.version !== version)
             coreError(failed ? errors[error] || "操作失败，请查看系统日志后重试。" : "");
         el("core-install").hidden = busy || !!(version && cached);
@@ -174,6 +199,11 @@
         el("core-upgrade").hidden = !upgrade || busy;
     }
 
+    el("core-prompt").onclick = () => {
+        if (el("core-prompt").dataset.alert === "update") coreAction("core_upgrade");
+        else openCore();
+    };
+
     async function coreAction(action) {
         if (!core || !saved || pending || coreBusy()) return;
         const payload = {action};
@@ -182,6 +212,7 @@
                 !window.confirm("将 sing-box 主程序从 v" + core.version + " 升级至 v" + core.latest +
                     "？\n已启用的代理和服务端会自动重启，连接可能短暂中断。保留所有设置。")) return;
             payload.version = core.latest;
+            if (!corePanel.open) openCore();
         }
         ++generation;
         clearTimeout(timer);
@@ -264,6 +295,7 @@
         const node = data.outbound;
         el("active").textContent = node ?
             (node.tag || node.server) + " · " + node.type.toUpperCase() : active ? "没有可读取的节点配置" : "请先配置节点";
+        el("active").title = el("active").textContent;
         syncLan(data.lan_ip);
         el("mode-value").textContent = modes[data.mode] || modes.both;
         el("route-value").textContent = data.routing && data.routing.enabled ? "地区分流" : "全局代理";
@@ -375,6 +407,7 @@
             row("flow", tr === "tcp" && tls);
             const vision = !el("flow").disabled && !!val("flow");
             row("mux", !hy && !vision);
+            row("tcp-fast-open", !quic);
             for (const name of muxOptions) row(name, !hy && !vision && !!val("mux"));
             row("packet-encoding", !hy);
             el("network-label").textContent = hy ? "QUIC 与拥塞控制" : vision ? "UDP 封装" : "UDP 封装与多路复用";
@@ -393,6 +426,8 @@
         function fill(o, fromRouter) {
             if (!editableType(o.type)) o = {};
             loaded = o;
+            el("import-note").textContent = importNotes.get(o) || "";
+            el("import-note").hidden = !el("import-note").textContent;
             const tls = o.tls || {}, tr = o.transport || {}, reality = tls.reality || {};
             const mux = o.multiplex || {}, obfs = o.obfs || {}, headers = headerValues(o);
             const secret = o.password || o.uuid || "";
@@ -411,6 +446,7 @@
                 transport:tr.type || "tcp", path:tr.path, host:host ? headers.Host : joinFields(tr.host),
                 headers:lines.join("\n"), "http-method":tr.method, flow:o.flow, network:joinFields(o.network),
                 "packet-encoding":o.packet_encoding === undefined ? "auto" : o.packet_encoding,
+                "tcp-fast-open":o.tcp_fast_open,
                 mux:mux.enabled ? mux.protocol || "h2mux" : "",
                 "server-ports":(o.server_ports || []).map(range => range.replace(":", "-")).join(", "),
                 "hop-interval":o.hop_interval, "hop-interval-max":o.hop_interval_max,
@@ -482,6 +518,7 @@
             if (el("tag").value) o.tag = el("tag").value;
             if (val("network")) o.network = val("network");
             if (t === "vless") {
+                collect(o, ["tcp-fast-open"], loaded);
                 if (!el("flow").disabled && val("flow")) o.flow = val("flow");
                 if (val("packet-encoding") !== "auto") o.packet_encoding = val("packet-encoding");
                 if (!el("mux").disabled && val("mux")) {
@@ -875,6 +912,7 @@
                 const button = rowAction(action, caption, name);
                 if (current && action === "select") {
                     const mark = element("span", "sb-selected", "当前节点");
+                    mark.tabIndex = -1;
                     actions.append(mark);
                     continue;
                 }
@@ -1642,6 +1680,7 @@
 
     async function send(action, options = {}) {
         if (pending || !saved) return;
+        const restoreSelection = action === "select" && document.activeElement.matches('[data-action="select"]:focus-visible');
         const checking = action === "updates";
         const settings = action === "save" || action === "check" || action === "test";
         if (settings && !el("form").reportValidity()) return;
@@ -1713,6 +1752,11 @@
                 const messages = {save:"节点已保存。", access:"接入设置已保存。", select:"已切换当前节点。", delete:"节点已删除。", delete_many:"已删除所选节点。", routing:"流量策略已保存。"};
                 notice(messages[action] || "已发送服务请求。");
                 await read();
+                if (restoreSelection && saved && view === "client" && saved.active === options.id &&
+                    document.activeElement === document.body) {
+                    const mark = el("nodes").querySelector(".sb-selected");
+                    if (mark) mark.focus({preventScroll:true});
+                }
                 if (action === "save" && saved && view === "client") {
                     const target = el("nodes").querySelector('[data-id="' + result.id + '"] [data-action="edit"]');
                     if (target) target.focus();
@@ -1841,6 +1885,9 @@
         target.textContent = text;
         target.hidden = !text;
         target.dataset.alert = error ? "error" : "info";
+        clearTimeout(serverNoticeTimer);
+        if (!serverDraft && text && !error)
+            serverNoticeTimer = setTimeout(() => { target.hidden = true; }, 4500);
     }
 
     function showServers(data) {
@@ -1907,7 +1954,7 @@
         srv("sni").required = reality;
         srv("path").required = type === "ws";
         srv("auth").textContent = reality ? "自动生成 UUID 和 Reality 密钥，使用 xtls-rprx-vision。握手域名应支持 TCP 443 上的 TLS 1.3。" :
-            "BT10 自动生成" + (type === "ws" ? " UUID " : "强密码") + "和自签证书。分享的客户端配置会固定证书公钥。";
+            "自动生成" + (type === "ws" ? " UUID " : "强密码") + "和自签证书。分享的客户端配置会固定证书公钥。";
         const lan = srv("scope").value === "lan";
         srv("warning").hidden = srv("host-row").hidden = srv("host").disabled = lan;
         srv("lan-row").hidden = !lan;
@@ -2104,7 +2151,7 @@
     }
 
     function applyLinkExtras(o, encoded) {
-        requireValue(/^[a-z0-9_-]+$/i.test(encoded), "BT10 扩展格式有误。");
+        requireValue(/^[a-z0-9_-]+$/i.test(encoded), "分享链接中的扩展参数格式有误。");
         const extra = nodeJSON(base64(encoded));
         fields(extra, "tls network " + (o.type === "vless" ? "transport multiplex" : "obfs " + hyExtras));
         for (const [key, names] of [["tls", tlsExtras], ["transport", transportExtras], ["obfs", obfsExtras]]) {
@@ -2178,7 +2225,7 @@
 
     class NeedCertificate extends Error {
         constructor(pem) {
-            super("请提供链接对应的公开证书，或改用 BT10 通用链接。");
+            super("请提供链接对应的公开证书，或改用通用链接。");
             this.pem = pem;
         }
     }
@@ -2288,6 +2335,7 @@
         }
         if ("flow" in o) q.set("flow", o.flow);
         if ("packet_encoding" in o) q.set("packetEncoding", o.packet_encoding);
+        if ("tcp_fast_open" in o) q.set("tfo", o.tcp_fast_open ? "1" : "0");
         if (tr) {
             if ("path" in tr) q.set("path", tr.path);
             if (typeof host === "string") q.set("host", host);
@@ -2332,6 +2380,66 @@
             (o.tag ? "#" + encodeURIComponent(o.tag) : "");
     }
 
+    // Notes belong to the imported draft only. Do not persist source links,
+    // client-specific hints or a second copy of the credentials.
+    const importNotes = new WeakMap();
+
+    function shadowAddress(encoded) {
+        const data = decodeURIComponent(encoded);
+        const invalid = "小火箭链接中的 UUID、地址或端口无效。";
+        requireValue(data.length <= 512 && /^[a-z0-9+/_-]+={0,2}$/i.test(data), invalid);
+        const address = base64(data);
+        requireValue(encode64(address, true) === data.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), invalid);
+        // An empty encryption label is common, e.g. Base64(":UUID@host:port").
+        // Match the whole value before URL parsing, which strips some controls.
+        const match = /^(?:(?:none)?:)?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}@(?:[a-z0-9.-]+|\[[0-9a-f:.]+\]):[0-9]{1,5})$/i.exec(address);
+        requireValue(match, invalid);
+        return match[1];
+    }
+
+    function shadowOptions(o, q) {
+        const notes = [];
+        const duplicate = "小火箭链接中有重复或冲突的参数。";
+        requireValue(!("bt10" in q), duplicate);
+        for (const flag of ["tls", "udp", "mux", "h2"])
+            requireValue(!(flag in q) || /^[01]$/.test(q[flag]), "请检查小火箭链接的开关参数。");
+        if ("remarks" in q) {
+            requireValue(!o.tag || q.remarks === o.tag, duplicate);
+            o.tag = q.remarks;
+        }
+        if ("obfs" in q) {
+            requireValue(!("type" in q), duplicate);
+            const type = q.obfs.toLowerCase();
+            q.type = type === "none" ? "tcp" : type === "websocket" ? "ws" : type;
+        }
+        if ("tls" in q) {
+            requireValue(!("security" in q), duplicate);
+            q.security = q.tls === "0" ? "none" : q.pbk ? "reality" : "tls";
+        }
+        if (q.fp) {
+            if (/^chrome\d{1,3}$/i.test(q.fp)) {
+                notes.push(q.fp + " 使用内核自带的 Chrome 指纹，版本可能不同。");
+                q.fp = "chrome";
+            } else q.fp = q.fp.toLowerCase();
+        }
+        if (q.h2 === "1" && !("alpn" in q)) {
+            requireValue(q.type !== "quic", "QUIC 不支持 HTTP/2，请检查链接中的 h2 开关。");
+            // HTTP Upgrade and WebSocket start with an HTTP/1.1 handshake.
+            // Advertising h2 here can make a working node fail to connect.
+            const upgrade = q.type === "httpupgrade" || q.type === "ws";
+            if (upgrade) notes.push("升级握手使用 HTTP/1.1，已忽略 h2 开关。");
+            if (q.security === "tls" || q.security === "reality")
+                q.alpn = upgrade ? "http/1.1" : q.type === "grpc" ? "h2" : "h2,http/1.1";
+        }
+        if (q.udp === "0") o.network = "tcp"; // Default includes TCP and UDP.
+        if (q.mux === "1") {
+            o.multiplex = {enabled:true, protocol:"h2mux"};
+            notes.push("多路复用采用 h2mux，请确认服务端支持。");
+        }
+        for (const key of ["remarks", "obfs", "tls", "udp", "mux", "h2"]) delete q[key];
+        if (notes.length) importNotes.set(o, "小火箭导入提示 · " + notes.join(""));
+    }
+
     function shareLink(text, proof) {
         // URLSearchParams would replace malformed UTF-8 with U+FFFD.
         decodeURIComponent(text);
@@ -2353,6 +2461,8 @@
             requireValue(split > 0, "无法解析 Shadowsocks 链接。");
             text = "ss://" + encodeURIComponent(data.slice(0, split)) + data.slice(split) + "#" + (tag || "");
         }
+        const shadow = /^vless:\/\/([^?#@]+)([?#].*)?$/i.exec(text);
+        if (shadow) text = "vless://" + shadowAddress(shadow[1]) + (shadow[2] || "");
         // Preserve explicit 80/443 ports and the original host for HTTP proxy URIs.
         const web = /^https?:\/\//i.test(text);
         const url = new URL(web ? text.replace(/^http/i, "proxy") : text);
@@ -2396,6 +2506,7 @@
             q[key] = q[alias];
             delete q[alias];
         }
+        if (shadow) shadowOptions(o, q);
         if (q.type === "raw") q.type = "tcp";
         if (q.type === "h2") q.type = "http";
         if (q.pbk && !("security" in q)) q.security = "reality";
@@ -2404,7 +2515,11 @@
         const common = "security sni alpn insecure pinSHA256 pcs bt10spki bt10";
         if (type === "vless") {
             fields(q, common + " type encryption flow fp pbk sid host path headerType method ed eh serviceName mode " +
-                "packetEncoding quicSecurity key");
+                "packetEncoding quicSecurity key tfo");
+            if ("tfo" in q) {
+                requireValue(/^[01]$/.test(q.tfo), "请检查 TCP 快速打开参数。");
+                o.tcp_fast_open = q.tfo === "1";
+            }
         } else if (type === "hysteria2") {
             fields(q, common + " obfs obfs-password mport hop-interval upmbps downmbps");
         } else {
@@ -2479,13 +2594,13 @@
             const params = url.searchParams;
             requireValue(importer === exit && text.startsWith("bt10://chain?") && !url.hash &&
                 Array.from(params).length === 3 && params.get("v") === "1" &&
-                params.get("outbound") && params.get("relay"), "请从出口节点导入完整的 BT10 双跳链接。");
+                params.get("outbound") && params.get("relay"), "请从出口节点导入完整的双跳链接。");
             // Only two ordinary proxy URIs. No nested profiles, rules, or server-side fetches.
             function hop(name) {
                 try {
                     return importedLink(params.get(name));
                 } catch (e) {
-                    if (e instanceof NeedCertificate) throw new Error("请分别导入带证书的节点，或使用 BT10 完整双跳链接。");
+                    if (e instanceof NeedCertificate) throw new Error("请分别导入带证书的节点，或使用完整双跳链接。");
                     throw e;
                 }
             }
@@ -2693,7 +2808,7 @@
             hysteria2:"password", trojan:"password", vless:"uuid flow packet_encoding", vmess:"uuid security"
         };
         requireValue(typeof t === "string" && Object.prototype.hasOwnProperty.call(strings, t), "请提供单个支持的出站节点。");
-        const extras = t === "vless" ? " network multiplex" : t === "vmess" ? " alter_id" :
+        const extras = t === "vless" ? " network multiplex tcp_fast_open" : t === "vmess" ? " alter_id" :
             t === "hysteria2" ? " network server_ports hop_interval up_mbps down_mbps obfs " + hyExtras : "";
         fields(o, "type tag server server_port tls transport bt10_cert_sha256 " + strings[t] + extras);
         if ("bt10_cert_sha256" in o) {
@@ -2716,6 +2831,8 @@
                 "网络类型应为 TCP、UDP 或两者。");
         }
         if ("packet_encoding" in o) requireValue(["", "xudp", "packetaddr"].includes(o.packet_encoding), "不支持此 UDP 编码。");
+        nodeFlags(o, "tcp_fast_open");
+        requireValue(!("tcp_fast_open" in o) || !tr || tr.type !== "quic", "QUIC 不支持 TCP 快速打开。");
         if ("multiplex" in o) {
             const mux = o.multiplex;
             fields(mux, "enabled protocol max_connections min_streams max_streams padding");
@@ -2737,8 +2854,8 @@
         return o;
     }
 
-    const dialog = el("dialog"), video = el("video"), importError = el("import-error");
-    let importer, scanId = 0, stream, scanTimer;
+    const dialog = el("dialog"), importError = el("import-error");
+    let importer, scanId = 0;
 
     function importDialog(editor) {
         clearImport();
@@ -2752,34 +2869,27 @@
         el("scan-status").hidden = !text;
     }
 
-    function stopCamera() {
+    function cancelScan() {
         scanId++;
-        clearTimeout(scanTimer);
-        if (stream) stream.getTracks().forEach(track => track.stop());
-        stream = null;
-        if (video.srcObject) video.srcObject = null;
-        video.hidden = true;
-        el("camera-label").textContent = "相机扫码";
-        el("camera").disabled = false;
         scanStatus("");
     }
 
     // A new scan replaces the previous candidate, even if decoding fails.
     function clearImport() {
-        stopCamera();
+        cancelScan();
         el("source").value = "";
         el("image").value = "";
         resetCertificate();
     }
 
     function importFailure(message) {
-        stopCamera();
+        cancelScan();
         importError.hidden = false;
         importError.textContent = message;
     }
 
     function scanned(text) {
-        stopCamera();
+        cancelScan();
         resetCertificate();
         try {
             const decoded = importNode(text.trim());
@@ -2800,7 +2910,7 @@
     el("relay-import").onclick = () => importDialog(relay);
     el("cancel").onclick = () => dialog.close();
     el("upload").onclick = () => {
-        stopCamera();
+        cancelScan();
         el("image").click();
     };
     el("image").onchange = async () => {
@@ -2819,50 +2929,6 @@
             }
         }
     };
-    el("camera").onclick = async () => {
-        if (stream) {
-            stopCamera();
-            return;
-        }
-        clearImport();
-        const id = scanId;
-        if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-            importFailure("相机需要在支持扫码的浏览器中通过 HTTPS 打开。也可以使用图片识别。");
-            return;
-        }
-        el("camera").disabled = true;
-        scanStatus("请允许使用相机。");
-        try {
-            const media = await navigator.mediaDevices.getUserMedia({
-                audio:false, video:{facingMode:{ideal:"environment"}}
-            });
-            if (id !== scanId || !dialog.open || document.hidden) {
-                media.getTracks().forEach(track => track.stop());
-                return;
-            }
-            stream = media;
-            video.srcObject = media;
-            video.hidden = false;
-            await video.play();
-            if (id !== scanId) return;
-            el("camera-label").textContent = "停止扫码";
-            el("camera").disabled = false;
-            scanStatus("请将二维码对准镜头。");
-            const frame = () => {
-                if (id !== scanId || !dialog.open) return;
-                try {
-                    const text = window.SBQR.frame(video);
-                    if (text) scanned(text);
-                    else scanTimer = setTimeout(frame, 200);
-                } catch (_) {
-                    importFailure("相机识别失败，请使用图片识别。");
-                }
-            };
-            frame();
-        } catch (_) {
-            if (id === scanId) importFailure("无法使用相机，请检查权限或改用图片识别。");
-        }
-    };
     function resetCertificate() {
         el("import-cert").value = "";
         el("import-cert-row").hidden = true;
@@ -2870,8 +2936,8 @@
         importError.textContent = "";
     }
     el("source").oninput = () => {
-        // Pasting or typing takes precedence over pending file and camera results.
-        stopCamera();
+        // Pasting or typing takes precedence over a pending image decode.
+        cancelScan();
         resetCertificate();
         const text = val("source");
         if (/^(vless|hy2|hysteria2):\/\//i.test(text) && /[?&](pcs|pinsha256)=/i.test(text) &&
@@ -2888,7 +2954,7 @@
     };
     el("import-form").onsubmit = async event => {
         event.preventDefault();
-        stopCamera();
+        cancelScan();
         const id = scanId, text = val("source"), file = el("import-cert").files[0];
         const stale = () => !dialog.open || id !== scanId || text !== val("source") || file !== el("import-cert").files[0];
         try {
@@ -2957,7 +3023,7 @@
 
     function describeChain() {
         el("chain-note").textContent = el("include-relay").checked ?
-            "BT10 双跳链接和二维码包含出口与中转的两套凭据。仅在可信的 BT10 上导入。" :
+            "双跳链接和二维码包含出口与中转的两套凭据。请仅在可信设备上导入。" :
             "只分享出口节点。接收方不会获得中转地址和凭据。";
     }
     el("include-relay").onchange = describeChain;
@@ -3022,7 +3088,7 @@
         return text;
     }
 
-    // The default URI is lossless on BT10. Other clients can require a
+    // The default URI preserves every supported option. Other clients can require a
     // specific query dialect, or a different encoding of the userinfo.
     function clientLink(node, format, certificate) {
         const full = completeLink(node);
@@ -3040,7 +3106,7 @@
         const uri = new URL(full);
         const q = uri.searchParams;
         // Never omit the only pin. Client-specific variants require the
-        // full leaf fingerprint before dropping the BT10-specific SPKI.
+        // full leaf fingerprint before dropping the custom SPKI field.
         if (q.has("bt10spki")) {
             requireValue(q.has("pcs") && q.has("pinSHA256"), "缺少证书指纹，请使用完整链接。");
             q.delete("bt10spki");
@@ -3114,10 +3180,10 @@
             } else {
                 text = clientLink(node, format, draft.certificate);
                 message = {
-                    full: usesExtension(node) ? "含 BT10 扩展参数。请用 BT10 回导，其他客户端可能忽略高级设置。" :
-                        node.bt10_cert_sha256 ? "兼容 BT10 回导，包含证书指纹和公钥校验值。" :
+                    full: usesExtension(node) ? "包含扩展参数。建议在此页面导入，其他客户端可能忽略高级设置。" :
+                        node.bt10_cert_sha256 ? "包含证书指纹和公钥校验值，可在此页面重新导入。" :
                         "链接与二维码包含同一份完整连接信息。",
-                    standard: "使用客户端原生参数。重导回 BT10 请选通用链接。",
+                    standard: "使用客户端原生参数。要在此页面重新导入，请选通用链接。",
                     nekobox: "链接包含公开证书。仅适用于支持 cert 参数的客户端。",
                     hy2: "短前缀链接，适合要求 hy2:// 的客户端。",
                     socks: "账号和密码按 SOCKS 分享格式编码，请妥善保管。"
@@ -3145,7 +3211,7 @@
         const hop = val("share-hop");
         let choices;
         if (hop === "pair") {
-            choices = [["full", "BT10 · 完整双跳"], ["lines", "批量导入 · 每行一个节点"]];
+            choices = [["full", "完整双跳"], ["lines", "批量导入 · 每行一个节点"]];
             if ([draft.outbound, draft.relay].some(usesExtension)) choices.pop();
             else if ([draft.outbound, draft.relay].every(n => !n.tls || (!n.tls.certificate_public_key_sha256 &&
                 !(n.type === "http" && (n.tls.alpn || n.tls.utls)))))
@@ -3249,7 +3315,7 @@
         if (srv("json").value) downloadFile("sing-box-outbound.json", srv("json").value);
     };
     function certName() {
-        return "bt10-" + draft.outbound.bt10_cert_sha256.replace(/:/g, "").slice(0, 16) + ".crt";
+        return "sing-box-" + draft.outbound.bt10_cert_sha256.replace(/:/g, "").slice(0, 16) + ".crt";
     }
     el("download-cert").onclick = () => {
         if (draft && draft.outbound && draft.certificate)
@@ -3257,7 +3323,7 @@
     };
     el("download-hy2").onclick = () => {
         if (!draft || !draft.certificate || !draft.outbound || draft.outbound.type !== "hysteria2") return;
-        downloadFile("bt10-hysteria2.json", JSON.stringify({
+        downloadFile("sing-box-hysteria2.json", JSON.stringify({
             server:completeLink(draft.outbound), tls:{ca:certName(), insecure:false},
             socks5:{listen:"127.0.0.1:1080"}
         }, null, 2));
@@ -3282,7 +3348,7 @@
     srv("copy-json").onclick = () => copyField(srv("json"), "出站 JSON ");
     srv("copy-pin").onclick = () => copyField(srv("fingerprint"), "证书指纹");
     window.addEventListener("pagehide", () => {
-        stopCamera();
+        cancelScan();
         closeShare();
         if (dialog.open) dialog.close();
         if (corePanel.open) corePanel.close();
@@ -3304,7 +3370,6 @@
     document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
             clearTimeout(timer);
-            stopCamera();
             closeShare();
         }
         else read();

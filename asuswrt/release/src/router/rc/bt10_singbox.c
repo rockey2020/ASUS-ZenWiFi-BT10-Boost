@@ -568,10 +568,9 @@ void check_bt10_singbox(void)
 			notify_rc("start_sbcore");
 			return;
 		}
-		if (access(SB_BINARY,X_OK)) {
-			sb_core_schedule(nvram_match("ntp_ready","1"));
-			return;
-		}
+		/* Version checks are independent of proxy and server activity. */
+		sb_core_schedule(nvram_match("ntp_ready","1"));
+		if (access(SB_BINARY,X_OK)) return;
 	}
 #endif
 	srv_check();

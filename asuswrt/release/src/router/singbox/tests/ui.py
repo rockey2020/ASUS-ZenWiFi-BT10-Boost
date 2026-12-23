@@ -278,14 +278,14 @@ def test(browser, root, editor_test=None):
 
     # The test executable is supplied locally. Simulate the firmware worker
     # without touching a release endpoint or leaking a node draft in a POST.
-    def core_post(verb, reply):
+    def core_post(verb, reply, source=None):
         expected = dict(action="core_" + verb)
         if verb == "upgrade":
             expected["version"] = status["core"]["latest"]
             page.once("dialog", lambda d: d.accept())
         core_replies.append((expected, reply))
         with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/singbox.cgi")):
-            click("core-" + verb)
+            click(source or "core-" + verb)
         assert calls[-1] == expected
         expect(sb("edit")).to_be_enabled()
 
@@ -329,16 +329,31 @@ def test(browser, root, editor_test=None):
     core.update(state="ready",latest="1.14.9")
     poll()
     expect(sb("core-upgrade")).to_be_hidden()
+    expect(sb("core-prompt")).to_be_hidden()
+    click("core-close")
+    before = len(calls)
+    assert tab_position() == tab_top
     core.update(latest="1.14.11")
     poll()
+    expect(sb("core-prompt")).to_be_visible()
+    expect(sb("core-prompt")).to_have_text("更新")
+    expect(sb("core-prompt")).to_have_attribute("title", re.compile("1.14.11"))
+    assert tab_position() == tab_top and len(calls) == before
+    expect(sb("core")).to_be_hidden()
+    page.once("dialog",lambda d: d.dismiss())
+    click("core-prompt")
+    assert len(calls) == before
+    click("core-open")
     expect(sb("core-status")).to_contain_text("1.14.11")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     count = len(calls)
     page.once("dialog",lambda d: d.dismiss())
     click("core-upgrade")
     assert len(calls) == count
+    click("core-close")
     core.update(state="applying")
-    core_post("upgrade",dict(ok=True,core=core))
+    core_post("upgrade",dict(ok=True,core=core),"core-prompt")
+    expect(sb("core")).to_be_visible()
     expect(sb("core-status")).to_contain_text("应用")
     core.update(state="failed",error="rollback")
     poll()
@@ -347,6 +362,7 @@ def test(browser, root, editor_test=None):
     poll()
     expect(sb("version")).to_have_text("v1.14.11")
     expect(sb("core-status")).to_contain_text("已是最新")
+    expect(sb("core-prompt")).to_be_hidden()
     expect(sb("core-upgrade")).to_be_hidden()
     click("core-close")
     expect(sb("core-open")).to_be_focused()
@@ -441,6 +457,12 @@ def test(browser, root, editor_test=None):
                 click("download-cert")
             pem = cert.value.path().read_text()
             assert pem == answer["public_certificate"] and "PRIVATE KEY" not in pem
+            assert re.fullmatch(r"sing-box-[0-9A-F]{16}\.crt", cert.value.suggested_filename)
+            if kind == "hysteria2":
+                with page.expect_download() as client:
+                    click("download-hy2")
+                assert client.value.suggested_filename == "sing-box-hysteria2.json"
+                assert json.loads(client.value.path().read_bytes())["tls"]["ca"] == cert.value.suggested_filename
             alt = variant("nekobox" if kind == "ws" else "hy2")
             alt_params = parse_qs(urlsplit(alt).query)
             if kind == "ws":
@@ -730,8 +752,9 @@ def test(browser, root, editor_test=None):
         assert not profile.exists()
     print("PASS VLESS and Hysteria 2 round-trips by link and QR, native sing-box check and rejected unsafe inputs")
     click("import")
-    click("camera")
-    expect(sb("import-error")).to_contain_text("HTTPS")
+    expect(sb("upload")).to_be_visible()
+    expect(page.locator("#sb-camera, #sb video, #sb input[capture]")).to_have_count(0)
+    assert "bt10" not in page.locator("#sb").text_content().lower()
     sb("image").set_input_files({"name":"invalid.png","mimeType":"image/png","buffer":b"bad"})
     expect(sb("import-error")).to_be_visible()
     click("cancel")
@@ -1060,12 +1083,25 @@ def test(browser, root, editor_test=None):
     assert json.loads(profile.read_bytes())["nodes"] == nodes
     click("client-tab")
     print("PASS independent access settings, active relay preserved after editing a standby node")
+    def node_layout():
+        return page.locator("#sb-nodes .sb-node").evaluate_all(
+            "rows => rows.map(n => [n.offsetTop, n.offsetHeight])")
+    initial_rows = node_layout()
     assert post(action(second, "select"), "select")["id"] == second
     expect(row(second)).to_have_attribute("aria-current", "true")
     expect(sb("active")).to_contain_text("香港 03")
+    expect(sb("message")).to_have_css("position", "fixed")
+    expect(sb("message")).to_have_css("pointer-events", "none")
+    assert node_layout() == initial_rows
+    sb("message").evaluate("m => m.hidden=true")
+    assert node_layout() == initial_rows
     action(second, "delete").click()
     expect(sb("message")).to_contain_text("先切换")
-    post(action(first, "select"), "select")
+    action(first, "select").focus()
+    action(first, "select").press("Enter")
+    expect(row(first).locator(".sb-selected")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(action(first, "test")).to_be_focused()
     print("PASS distinct saved nodes, relay/secret isolation, list share/test/edit/switch and active delete guard")
 
     # Model the asynchronous updater without running a network job. Its state
@@ -1500,51 +1536,41 @@ def test(browser, root, editor_test=None):
     status.clear()
     post("toggle", "stop")
     expect(sb("state")).to_have_text("已停用")
-    # HTTPS uses the real camera-handling and frame decoder with a generated
-    # video track. No physical camera, permissions, network or QR service.
+    # Image-only import works on both secure and insecure origins. Decoding
+    # an image must never replace a later paste or a new import dialog.
     page.goto(SOURCE.replace("http://", "https://"))
     expect(sb("state")).to_have_text("已停用")
     edit(first)
-    page.evaluate("""text => {
-        const canvas = document.createElement('canvas');
-        canvas.width = canvas.height = 360;
-        let jobs = 0;
-        window.testTracks = [];
-        Object.defineProperty(navigator, "mediaDevices", {value:{
-            getUserMedia: async () => {
-                const stream = canvas.captureStream(5);
-                testTracks.push(stream.getVideoTracks()[0]);
-                if (++jobs === 1) {
-                    SBQR.draw(canvas, text);
-                    // Trigger a frame even if the consumer starts a little later.
-                    setTimeout(() => SBQR.draw(canvas, text), 120);
-                } else {
-                    canvas.width = 360;
-                    canvas.getContext('2d').fillRect(0,0,360,360);
-                    if (jobs === 3) await new Promise(resolve => window.allowCamera = resolve);
-                }
-                return stream;
-            }
-        }});
-    }""", relay_link)
     click("relay-import")
-    click("camera")
+    expect(page.locator("#sb-camera, #sb video, #sb input[capture]")).to_have_count(0)
+    png = page.evaluate("""text => {
+        const canvas = document.createElement("canvas");
+        SBQR.draw(canvas, text);
+        return canvas.toDataURL().split(",")[1];
+    }""", relay_link)
+    image = {"name":"relay.png", "mimeType":"image/png", "buffer":base64.b64decode(png)}
+    sb("image").set_input_files(image)
     expect(sb("scan-status")).to_contain_text("已识别节点")
     expect(sb("source")).to_have_value(relay_link)
-    assert page.evaluate('testTracks[0].readyState') == "ended"
     click("cancel")
-    click("import")
-    click("camera")
-    expect(sb("video")).to_be_visible()
-    click("cancel")
-    page.wait_for_function("testTracks[1].readyState === 'ended'")
-    click("import")
-    click("camera")
-    page.wait_for_function("testTracks.length === 3")
-    click("cancel")
-    page.evaluate("window.allowCamera()")
-    page.wait_for_function("testTracks[2].readyState === 'ended'")
-    expect(sb("video")).not_to_be_visible()
+    page.evaluate("""() => {
+        window.originalQR = SBQR;
+        window.SBQR = {...SBQR, file: () => new Promise(resolve => {window.finishDecode = resolve;})};
+    }""")
+    for reopen in (False, True):
+        click("import")
+        sb("image").set_input_files(image)
+        expect(sb("scan-status")).to_contain_text("正在识别")
+        if reopen:
+            click("cancel")
+            click("import")
+        else:
+            sb("source").fill("manual input")
+        page.evaluate("text => finishDecode(text)", relay_link)
+        expect(sb("source")).to_have_value("" if reopen else "manual input")
+        expect(sb("scan-status")).to_be_hidden()
+        click("cancel")
+    page.evaluate("window.SBQR = originalQR")
     page.set_viewport_size({"width":320,"height":480})
     click("share")
     click("reveal")
@@ -1555,7 +1581,7 @@ def test(browser, root, editor_test=None):
     expect(sb("copy")).to_be_in_viewport()
     click("dismiss")
     page.set_viewport_size({"width":1100,"height":960})
-    print("PASS QR camera import, cancellation, late media permission and 320px sharing dialog")
+    print("PASS image-only QR import, stale result cancellation and 320px sharing dialog")
     # The last node is removable only after stopping, and routing may be set without a node.
     back()
     page.once("dialog", lambda dialog: dialog.accept())

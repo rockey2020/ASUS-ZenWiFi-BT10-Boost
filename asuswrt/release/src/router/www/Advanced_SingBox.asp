@@ -38,7 +38,7 @@
 </td>
 <td valign="top">
 <div id="tabMenu" class="submenuBlock"></div>
-<nav class="sb-mobile"><a href="/index.asp">‹ BT10</a><a href="/Advanced_VPNClient_Content.asp">VPN</a></nav>
+<nav class="sb-mobile"><a href="/index.asp">‹ 首页</a><a href="/Advanced_VPNClient_Content.asp">VPN</a></nav>
 <main id="sb">
 <header>
 <div class="sb-heading">
@@ -50,9 +50,10 @@
 </svg>
 <div>
 <div class="sb-line sb-title">
-<h1>sing-box</h1><span id="sb-version"></span>
-<button type="button" id="sb-core-open" aria-haspopup="dialog" aria-controls="sb-core" title="管理 sing-box 主程序" hidden>
-<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V5h16v3M4 16v3h16v-3M2 12h20M7 5v3m0 8v3"/></svg><span>主程序</span>
+<h1>sing-box</h1>
+<button type="button" id="sb-core-open" aria-haspopup="dialog" aria-controls="sb-core" title="自动检查更新，点击查看版本详情" hidden><span id="sb-version"></span></button>
+<button type="button" id="sb-core-prompt" hidden>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg><span>更新</span>
 </button>
 </div>
 <p class="sb-line" id="sb-client-summary"><span id="sb-state" role="status">读取中</span><span id="sb-active"></span></p>
@@ -67,8 +68,8 @@
 </header>
 <dialog id="sb-core" aria-labelledby="sb-core-title">
 <div class="sb-line sb-between">
-<h2 id="sb-core-title">主程序管理</h2>
-<button id="sb-core-close" type="button" aria-label="关闭主程序管理" autofocus>
+<h2 id="sb-core-title">版本与更新</h2>
+<button id="sb-core-close" type="button" aria-label="关闭版本与更新" autofocus>
 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg>
 </button>
 </div>
@@ -98,7 +99,7 @@
 <div id="sb-failed" role="alert" hidden>
 启动失败时 DNS 不会回退直连。请检查节点和端口。旧版域名节点需先停用再启用，以获取入口 IP。可查看<a href="/Main_LogStatus_Content.asp">系统日志</a>。
 </div>
-<div id="sb-message" role="alert" hidden><span></span><button id="sb-retry" hidden>重新读取</button></div>
+<div id="sb-message" role="status" aria-atomic="true" hidden><span></span><button id="sb-retry" hidden>重新读取</button></div>
 <div id="sb-draft" hidden><span role="status"></span><button type="button" id="sb-resume">返回修改</button></div>
 <div id="sb-catalog">
 <div id="sb-overview">
@@ -264,6 +265,7 @@
 </div>
 <p id="sb-edit-note"></p>
 <div id="sb-fields">
+<p id="sb-import-note" hidden></p>
 <div class="sb-grid">
 <label>出站协议<select id="sb-type">
 <option value="vless">VLESS</option>
@@ -350,6 +352,7 @@
 <label id="sb-mux-row">多路复用<select id="sb-mux">
 <option value="">关闭</option><option>h2mux</option><option>smux</option><option>yamux</option>
 </select></label>
+<label id="sb-tcp-fast-open-row" class="sb-check"><input id="sb-tcp-fast-open" type="checkbox">TCP 快速打开 (TFO)</label>
 <label id="sb-padding-row" class="sb-check" hidden><input id="sb-padding" type="checkbox">填充数据包</label>
 <label id="sb-max-connections-row" hidden>最大连接数<input id="sb-max-connections" type="number" min="0" max="65535" placeholder="自动"></label>
 <label id="sb-min-streams-row" hidden>每条连接最少流数<input id="sb-min-streams" type="number" min="0" max="65535" placeholder="自动"></label>
@@ -393,7 +396,7 @@
 </button>
 </div>
 <div id="sb-chain">
-<span>BT10</span>
+<span>路由器</span>
 <span id="sb-via" hidden></span>
 <span id="sb-exit"></span>
 </div>
@@ -449,7 +452,7 @@
 <label id="sb-srv-path-row">WebSocket 路径<input id="sb-srv-path" maxlength="128" placeholder="/connect" autocapitalize="off" spellcheck="false"></label>
 </div>
 <p id="sb-srv-auth"></p>
-<p id="sb-srv-warning" hidden>启用后将开放主 WAN 的监听端口。分享地址请填写公网 IPv4 或 DDNS 域名。若上级路由器执行 NAT，请将同一端口转发到 BT10。</p>
+<p id="sb-srv-warning" hidden>启用后将开放主 WAN 的监听端口。分享地址请填写公网 IPv4 或 DDNS 域名。若上级路由器执行 NAT，请将同一端口转发到本路由器。</p>
 <p id="sb-srv-error" role="alert" hidden></p>
 </section>
 <div class="sb-actions">
@@ -465,18 +468,14 @@
 <dialog id="sb-dialog" aria-labelledby="sb-import-title">
 <form id="sb-import-form" autocomplete="off">
 <h2 id="sb-import-title">导入单个节点</h2>
-<p>粘贴 VLESS 或 Hysteria 2 分享链接或单个出站 JSON。BT10 和 Hiddify 双跳链接会同时填入出口和中转。</p>
+<p>粘贴 VLESS、Hysteria 2 分享链接或单个出站 JSON。完整双跳链接和 Hiddify 双跳链接会同时填入出口和中转。</p>
 <div class="sb-scan-tools">
 <input id="sb-image" type="file" accept="image/png,image/jpeg,image/webp" hidden>
-<button type="button" id="sb-upload">
+<button type="button" id="sb-upload" aria-describedby="sb-image-note">
 <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m4 18 5-5 3 3 4-5 5 6"/></svg>识别图片
 </button>
-<button type="button" id="sb-camera">
-<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6m0-3h18"/></svg><span id="sb-camera-label">相机扫码</span>
-</button>
+<p id="sb-image-note">PNG、JPG 或 WebP，最大 8 MiB</p>
 </div>
-<p>图片支持 PNG、JPG、WebP，最大 8 MiB。相机扫码需要 HTTPS。</p>
-<video id="sb-video" muted playsinline hidden></video>
 <p id="sb-scan-status" role="status" hidden></p>
 <textarea id="sb-source" placeholder="在这里粘贴链接或 JSON" rows="4" maxlength="131072" autofocus spellcheck="false" autocapitalize="off" aria-label="分享链接或 JSON" required></textarea>
 <label id="sb-import-cert-row" hidden>配套的公开证书（PEM，最大 2 KiB）。路由器会核对指纹，仅保存公钥校验值和指纹。

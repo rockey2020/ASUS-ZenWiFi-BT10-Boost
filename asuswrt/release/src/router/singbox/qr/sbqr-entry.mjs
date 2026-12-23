@@ -82,17 +82,23 @@ function dimensions(buf) {
     throw new Error(unsupported);
 }
 
-function read(source, width, height, limit) {
+function read(source, width, height, limit, turns = 0) {
     if (!width || !height) return null;
     const ratio = Math.min(limit / Math.max(width, height), 1);
     const scratch = document.createElement("canvas");
-    scratch.width = Math.round(width * ratio);
-    scratch.height = Math.round(height * ratio);
+    const w = Math.round(width * ratio), h = Math.round(height * ratio);
+    scratch.width = turns % 2 ? h : w;
+    scratch.height = turns % 2 ? w : h;
     try {
         const ctx = scratch.getContext("2d", {willReadFrequently:true});
         ctx.fillStyle = "#fff";
         ctx.fillRect(0, 0, scratch.width, scratch.height);
-        ctx.drawImage(source, 0, 0, scratch.width, scratch.height);
+        if (turns) {
+            ctx.translate(scratch.width / 2, scratch.height / 2);
+            ctx.rotate(turns * Math.PI / 2);
+            ctx.translate(-w / 2, -h / 2);
+        }
+        ctx.drawImage(source, 0, 0, w, h);
         const result = decode(ctx.getImageData(0, 0, scratch.width, scratch.height));
         return result && !/[\u0000\ufffd]/.test(result) ? result : null;
     } catch {
@@ -120,17 +126,17 @@ async function file(input) {
         } catch {
             throw new Error(damaged);
         }
-        const text = read(image, image.naturalWidth, image.naturalHeight, 1600);
-        if (!text) throw new Error("未识别到二维码，请保留四周白边后重试。");
-        return text;
+        // A finder-like pattern can confuse the reader in one orientation.
+        // Retry the same pixels at right angles only for imported images.
+        for (let turns = 0; turns < 4; turns++) {
+            const text = read(image, image.naturalWidth, image.naturalHeight, 1600, turns);
+            if (text) return text;
+        }
+        throw new Error("未识别到二维码，请保留四周白边后重试。");
     } finally {
         image.removeAttribute("src");
         URL.revokeObjectURL(url);
     }
 }
 
-function frame(video) {
-    return read(video, video.videoWidth, video.videoHeight, 960);
-}
-
-window.SBQR = Object.freeze({draw, file, frame});
+window.SBQR = Object.freeze({draw, file});

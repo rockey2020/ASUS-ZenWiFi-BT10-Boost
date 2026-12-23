@@ -39,15 +39,25 @@
 }
 #sb .sb-heading { gap: 13px; }
 #sb header > .sb-line { flex: none; }
-#sb .sb-heading p { margin-top: 6px; flex-wrap: wrap; gap: 4px 10px; }
-#sb #sb-version { min-width: 9ch; font: 12px ui-monospace, monospace; color: var(--accent); }
-#sb .sb-title { flex-wrap: wrap; gap: 2px 8px; }
+#sb .sb-heading { flex: 1; }
+#sb .sb-heading p { margin-top: 6px; gap: 4px 10px; }
+#sb .sb-heading p [data-state] { flex: none; }
+#sb .sb-title { gap: 6px; min-height: 32px; }
+#sb .sb-title h1 { flex: none; }
 #sb #sb-core-open {
-  flex: none; width: 78px; min-height: 32px; padding: 4px 6px; gap: 5px;
-  color: var(--accent); font-size: 13px; background: #283648;
+  flex: 0 1 auto; min-height: 32px; padding: 0 4px;
+  font: 12px ui-monospace, monospace; color: var(--accent); background: transparent;
 }
-#sb #sb-core-open:hover, #sb #sb-core-close:hover { background: #334862; }
-#sb #sb-core-open svg { width: 15px; height: 15px; }
+#sb #sb-version { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#sb #sb-core-open:hover:enabled, #sb #sb-core-close:hover { background: #334862; }
+#sb #sb-core-prompt {
+  flex: none; min-height: 30px; padding: 3px 9px; gap: 4px;
+  font-size: 13px; background: #283648; color: var(--accent);
+}
+#sb #sb-core-prompt[data-alert="update"] { color: #082637; background: var(--accent); font-weight: 600; }
+#sb #sb-core-prompt[data-alert="update"]:focus-visible { outline-color: #092737; }
+#sb #sb-core-prompt svg { width: 15px; height: 15px; }
+#sb #sb-core-prompt:not([data-alert="update"]) svg { display: none; }
 #sb #sb-core-open[data-alert="error"], #sb #sb-core-error { color: var(--warn); }
 #sb #sb-core { width: min(460px, 94vw); border: 1px solid var(--line); border-radius: 14px; }
 #sb #sb-core > .sb-between { margin-top: 0; justify-content: space-between; }
@@ -190,6 +200,7 @@
 @media (max-width: 580px) {
   #sb :is(header, section, .sb-actions, #sb-message, #sb-failed, #sb-srv-alert, #sb-srv-message, dialog) { padding: 16px; }
   #sb header { flex-wrap: wrap; gap: 14px; }
+  #sb header .sb-heading { flex-basis: 100%; }
   #sb .sb-title { column-gap: 5px; }
   #sb #sb-core-open { padding-inline: 3px; }
   #sb #sb-core .sb-core-body { min-height: 144px; }
@@ -225,17 +236,16 @@
 #sb #sb-relay-reenter, #sb dialog .sb-warning { color: #ffbdab; }
 #sb dialog { max-height: 92vh; overflow-y: auto; }
 #sb dialog .sb-line { flex-wrap: wrap; }
-#sb .sb-scan-tools { display: flex; gap: 10px; margin: 12px 0; }
-#sb .sb-scan-tools button { flex: 1; }
-#sb #sb-code, #sb #sb-video {
+#sb .sb-scan-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 12px 0; }
+#sb #sb-image-note { margin: 0; }
+#sb #sb-code {
   display: block;
   width: min(100%, 300px);
   height: auto;
   margin: 12px auto;
   border-radius: 8px;
+  image-rendering: pixelated;
 }
-#sb #sb-video { max-height: 30vh; }
-#sb #sb-code { image-rendering: pixelated; }
 #sb #sb-chain-choice { margin: 12px 0; padding: 12px; background: #152b3a; border-radius: 6px; }
 #sb #sb-chain-choice label { display: flex; gap: 8px; align-items: center; }
 #sb #sb-chain-note { margin: 6px 0 0; color: #ffbdab; }
@@ -405,7 +415,15 @@
 #sb .sb-sticky { padding:12px; border-radius:8px; }
 #sb :is(input,select,textarea,button,summary) { scroll-margin:80px 0 98px; }
 #sb :is(#sb-message,#sb-srv-message,#sb-failed,#sb-srv-alert) { position:sticky; top:0; z-index:4; }
-#sb :is(#sb-message,#sb-srv-message) { box-shadow:0 3px 8px #0002; }
+/* Transient feedback must never move the list or intercept the next click.
+ * Persistent failures keep an inline retry button and remain readable. */
+#sb :is(#sb-message,#sb-srv-message)[data-alert="info"] {
+  position: fixed; z-index: 1001; pointer-events: none;
+  inset: auto 0 calc(24px + env(safe-area-inset-bottom, 0px)); margin: auto;
+  width: fit-content; max-width: min(480px, 90vw); padding: 10px 16px;
+  border-radius: 10px; box-shadow: 0 4px 18px #0004;
+  background: #294054; color: #ecf5ff; font-size: 14px;
+}
 #sb #sb-srv-error { margin-top:12px; }
 #sb :is(#sb-srv-warning,#sb-srv-error,.sb-wan) { color: var(--warn); }
 #sb #sb-srv :is(#sb-srv-info,#sb-srv-auth,#sb-srv-warning) { margin-top:12px; }

@@ -42,6 +42,10 @@ int __wrap_statvfs(const char *path, struct statvfs *s)
 
 int core_latest(struct core_asset *a)
 {
+    FILE *fp=fopen(SB_ROOT "/checks","a");
+    if (!fp) return -1;
+    fputs("check\n",fp);
+    fclose(fp);
     if (getenv("METADATA_FAIL")) return -1;
     const char *v=getenv("LATEST");
     snprintf(a->version,sizeof(a->version),"%s",v ? v : "1.14.11");
@@ -105,6 +109,13 @@ CLI = r'''
 #define main api_main
 #include "config.c"
 #undef main
+time_t __real_time(time_t *);
+time_t __wrap_time(time_t *out)
+{
+    time_t now=getenv("TEST_NOW") ? (time_t)atoll(getenv("TEST_NOW")) : __real_time(NULL);
+    if (out) *out=now;
+    return now;
+}
 int main(int argc, char **argv)
 {
     if (argc==2 && (!strcmp(argv[1],"cold") || !strcmp(argv[1],"online"))) {
@@ -129,7 +140,7 @@ def exercise(root):
     sp.run([*flags, "-DCORE_TEST_FS", "-I", CORE, CORE / "worker.c", root / "fake.c",
             CORE / "legacy.c", "-lcrypto", "-lz", "-Wl,--wrap=rename", "-Wl,--wrap=statvfs", "-o", worker], check=True)
     sp.run([*flags, "-I", HERE, root / "entry.c", SRC / "config.c", *shlex.split(sdk),
-            "-lssl", "-lcrypto", "-o", cli], check=True)
+            "-lssl", "-lcrypto", "-Wl,--wrap=time", "-o", cli], check=True)
     run = root / "var/run/bt10-singbox"
     core = run / "core"
     disk = root / "jffs/bt10-singbox"
@@ -208,6 +219,35 @@ def exercise(root):
     assert done(BASE)["cached"] and binary.read_bytes() == first
     assert len(events.read_text().splitlines()) == 1 and archive.stat().st_mtime_ns == stamp
     print("PASS cold boot, first online install, single worker, no offline redownload or rewrite")
+
+    # No profile, no browser and no running proxy. Cold restore is offline.
+    checks = root / "checks"
+    call("cold")
+    call("online", TEST_NOW="60")
+    assert not done(BASE)["latest"] and not checks.exists()
+    with (core / "worker.lock").open("r") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        call("online")
+        assert not checks.exists()
+    call("online")
+    assert done(BASE)["latest"] == NEXT
+    checked = int((core / "latest").stat().st_mtime)
+    call("online", TEST_NOW=str(checked+86399), LATEST=BASE)
+    call("cold", TEST_NOW=str(checked+86400), LATEST=BASE)
+    assert done(BASE)["latest"] == NEXT and len(checks.read_text().splitlines()) == 1
+    call("online", TEST_NOW=str(checked+86400), METADATA_FAIL="1")
+    assert done(BASE, "failed", "network")["latest"] == NEXT
+    # Neither network failure nor an early retry destroys the verified offer.
+    failed = int((core / "status").stat().st_mtime)
+    os.utime(core / "latest", (failed-90000, failed-90000))
+    call("online", TEST_NOW=str(failed+3500))
+    assert done(BASE, "failed", "network")["latest"] == NEXT
+    assert len(checks.read_text().splitlines()) == 2
+    call("online", TEST_NOW=str(failed+3601), LATEST=BASE)
+    assert done(BASE)["latest"] == BASE and len(checks.read_text().splitlines()) == 3
+    assert events.read_text().splitlines() == ["normal " + BASE]
+    assert binary.read_bytes() == first and archive.stat().st_mtime_ns == stamp
+    print("PASS daily metadata only, NTP and worker guards, hourly failure retry, no automatic upgrade")
 
     request("core_upgrade", ok=False, version=NEXT)
     # A delayed service event from an interrupted worker must not be

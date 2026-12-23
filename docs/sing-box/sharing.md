@@ -34,8 +34,19 @@
 | Hysteria 2 | 地址、端口、名称、口令、TLS、SNI、ALPN、`insecure=0`、证书指纹（`pinSHA256` 和 `pcs`）及公钥固定值（`bt10spki`） |
 
 - 页面会回读链接并在本机解码二维码。节点已变更、凭据缺失或双跳不完整时拒绝分享。若超过单张二维码容量（上限 2,953 字节），请复制原始链接。
-- 相机扫码需要浏览器信任的 HTTPS 页面及相机权限。**识别图片** 支持不超过 8 MiB 的 PNG、JPEG、WebP，最长边 8192 像素、总像素不超过 1600 万。浏览器在本机生成和识别二维码，见[组件来源](../../asuswrt/release/src/router/singbox/qr/SOURCES.md)。
+- **识别图片** 支持不超过 8 MiB 的 PNG、JPEG、WebP，最长边 8192 像素、总像素不超过 1600 万。浏览器在本机生成和识别二维码，见[组件来源](../../asuswrt/release/src/router/singbox/qr/SOURCES.md)。
 - 双跳默认用 `bt10://chain` 携带两套凭据，在另一台 BT10 的 **导入出口节点** 还原。也可选 **仅出口** 或 **仅中转**。**批量导入** 的两行链接会生成两个独立节点，需要手动设置中转。BT10 单节点输入框拒绝多行。
+
+### 小火箭导入
+
+在 **节点管理 → 导入** 粘贴小火箭（Shadowrocket）导出的 VLESS 链接，或选择二维码图片。支持将 UUID、域名或 IP、端口一起编码为 Base64 的链接。节点名称从 `remarks` 读取。导入后核对这些选项，再测试连接。
+
+| 链接参数 | 导入结果 |
+| --- | --- |
+| `obfs=httpupgrade`、`path`、`tls=1` | 保留 HTTPUpgrade 路径并开启 TLS。同时出现 `h2=1` 且没有显式 ALPN 时，以 HTTP/1.1 完成升级握手。 |
+| `fingerprint=Chrome140` | 选用内核内置的 Chrome 指纹，具体版本可能不同。 |
+| `tfo=1`、`udp=1` | 启用 TCP Fast Open，允许 TCP 和 UDP。 |
+| `mux=1` | 启用 h2mux。若服务端不支持，请关闭多路复用再测试。 |
 
 ## 第三方客户端
 

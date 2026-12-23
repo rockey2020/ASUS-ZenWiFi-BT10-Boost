@@ -24,12 +24,22 @@ def cross_test(page):
     except ImportError:
         print("SKIP independent readers (requires segno, zxing-cpp and Pillow)")
         return
-    holder = io.BytesIO()
-    segno.make_qr(SAMPLE, mode="byte", encoding="utf-8", eci=True).save(holder, kind="png", scale=6)
-    decoded = page.evaluate("""data => SBQR.file(new Blob([
-        Uint8Array.from(atob(data), c => c.charCodeAt(0))
-    ], {type:'image/png'}))""", base64.b64encode(holder.getvalue()).decode())
-    assert decoded == SAMPLE
+    def read_image(qr, scale):
+        holder = io.BytesIO()
+        qr.save(holder, kind="png", scale=scale)
+        return page.evaluate("""data => SBQR.file(new Blob([
+            Uint8Array.from(atob(data), c => c.charCodeAt(0))
+        ], {type:'image/png'}))""", base64.b64encode(holder.getvalue()).decode())
+
+    assert read_image(segno.make_qr(SAMPLE, mode="byte", encoding="utf-8", eci=True), 6) == SAMPLE
+    # This synthetic Shadowrocket link produces a valid QR the finder misses
+    # at its original orientation. Import must preserve all 3rd-party fields.
+    server = b":4c75bd54-b40d-4e8c-a2bf-629a09202109@node.example.org:443"
+    shadowrocket = ("vless://" + base64.b64encode(server).decode().rstrip("=") +
+                    "?path=/http-upgrade&remarks=%E6%96%B0%E5%8A%A0%E5%9D%A1&obfs=httpupgrade"
+                    "&tls=1&tfo=1&h2=1&udp=1&mux=1&fingerprint=Chrome140")
+    assert read_image(segno.make_qr(shadowrocket, error="M"), 8) == shadowrocket
+    print("PASS independently encoded Shadowrocket VLESS QR with orientation retry")
     png = page.evaluate("""text => {
         const c = document.createElement("canvas");
         SBQR.draw(c, text);
@@ -55,7 +65,7 @@ def pinned_samples():
 def test(page):
     requests = []
     page.on("request", lambda req: requests.append(req.url))
-    page.set_content('<canvas id="qr"></canvas><video muted playsinline></video>')
+    page.set_content('<canvas id="qr"></canvas>')
     page.add_script_tag(path=SCRIPT)
     page.evaluate("""async sample => {
         const check = (fail, message) => {if (!fail) throw new Error(message);};
@@ -102,22 +112,9 @@ def test(page):
         ctx.drawImage(c, 280, 520, 520, 520);
         check(await SBQR.file(await image(shot)) === sample, "QR inside screenshot");
 
-        const video = document.querySelector("video");
-        check(SBQR.frame(video) === null, "Uninitialized video");
-        const stream = c.captureStream(5);
-        try {
-            video.srcObject = stream;
-            const playing = video.play();
-            SBQR.draw(c, sample);
-            await Promise.race([playing, new Promise((_, reject) =>
-                setTimeout(() => reject(new Error("No camera frames")), 5000))]);
-            check(SBQR.frame(video) === sample, "Video decode failed");
-        } finally {
-            for (const track of stream.getTracks()) track.stop();
-            video.srcObject = null;
-        }
+        check(!("frame" in SBQR), "Unexpected video decoder");
     }""", SAMPLE)
-    print("PASS UTF-8, long payloads, PNG/JPEG/WebP, screenshots, video, invalid inputs")
+    print("PASS UTF-8, long payloads, PNG/JPEG/WebP, screenshots, invalid inputs")
     for sample in pinned_samples():
         assert page.evaluate("""async text => {
             const c = document.querySelector("canvas");

@@ -1,8 +1,11 @@
 # BT10 local QR codec
 
-The router serves `sbqr.js` to the signed-in browser. Encoding, image decoding
-and video frame processing run locally. The codec accepts no URLs or remote
-resources. Node parsing and camera permission management belong to the caller.
+The router serves `sbqr.js` to the signed-in browser. QR encoding and image
+decoding run locally. The codec accepts no URLs or remote resources.
+If an image fails to decode, the reader retries at 90°, 180° and 270°
+to handle QR patterns that confuse detection in one orientation. Each
+attempt uses a canvas with a maximum side of 1,600 pixels. The caller
+handles node parsing.
 
 The bundle uses [@paulmillr/qr 0.3.0](https://www.npmjs.com/package/@paulmillr/qr/v/0.3.0)
 under the [MIT license](LICENSES.txt). Its published Git revision is
@@ -25,4 +28,3 @@ downloads were also checked against both npm SHA-512 integrity values.
 Run `python3 ../tests/qr.py` with Playwright and Chromium. Add Segno,
 zxing-cpp and Pillow for cross-checks with independent QR implementations.
 An optional script path runs the same checks on an installed firmware copy.
-The video test uses a real browser MediaStream captured from a canvas.

@@ -4,6 +4,7 @@
 Run python3 outbound_ui.py /path/to/sing-box [staged-www]. Uses ui.py's
 local-only browser fixture and the same SDK json-c build as the firmware.
 """
+import base64
 import json
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -141,6 +142,34 @@ def outbound_editor(page, profile, post, load, share, edit, calls):
     assert checked["outbound"] == dict(out, uuid=MASK)
     rename(node)
     print("PASS two protocols, ordered preset/custom ALPN, TCP, TLS, multiplex, JFFS, credential reuse")
+
+    field("new").click()
+    packed = base64.urlsafe_b64encode(f":{UUID}@edge.example.net:443".encode()).decode().rstrip("=")
+    link = (f"vless://{packed}?path=/http-upgrade&remarks=%E6%96%B0%E5%8A%A0%E5%9D%A1"
+            "&obfs=httpupgrade&tls=1&tfo=1&h2=1&udp=1&mux=1&fingerprint=Chrome140")
+    before = len(calls)
+    load(link + "&tfo=0", valid=False)
+    load(link)
+    assert len(calls) == before
+    expect(field("import-note")).to_be_visible()
+    expect(field("import-note")).to_contain_text("Chrome140")
+    expect(field("import-note")).to_contain_text("HTTP/1.1")
+    expect(field("tag")).to_have_value("新加坡")
+    expect(field("tcp-fast-open")).to_be_checked()
+    expect(field("network")).to_have_value("")
+    responsive()
+    draft, url = reimport()
+    expect(field("import-note")).to_be_hidden()
+    assert draft["outbound"] == dict(type="vless", tag="新加坡", server="edge.example.net", server_port=443,
+        uuid=UUID, transport=dict(type="httpupgrade", path="/http-upgrade"), tcp_fast_open=True,
+        tls=dict(enabled=True, alpn=["http/1.1"], utls=dict(enabled=True, fingerprint="chrome")),
+        multiplex=dict(enabled=True, protocol="h2mux"))
+    assert parse_qs(url.query)["tfo"] == ["1"]
+    node, checked = persist(draft, url)
+    assert checked["outbound"] == dict(draft["outbound"], uuid=MASK)
+    expect(field("tcp-fast-open")).to_be_checked()
+    rename(node)
+    print("PASS Shadowrocket Base64 VLESS, TLS, HTTPUpgrade, TFO, h2mux, QR and masked reload")
 
     for kind, alpn, attrs, expected, uri_fields in [
         ("ws", "http/1.1",

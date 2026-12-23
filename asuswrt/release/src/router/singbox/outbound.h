@@ -308,7 +308,8 @@ static int client_outbound(Json *o)
 	    !valid_network(o) || !outbound_tls(tls,uses_quic(o)) ||
 	    (get(o,"bt10_cert_sha256") && !valid_cert_fingerprint(o))) return 0;
 	if (!strcmp(type,"vless")) {
-		if (!fields(o,"type tag server server_port uuid flow network packet_encoding multiplex transport tls bt10_cert_sha256") ||
+		if (!fields(o,"type tag server server_port uuid flow network packet_encoding tcp_fast_open multiplex transport tls bt10_cert_sha256") ||
+		    !opt_bool(o,"tcp_fast_open") || (get(o,"tcp_fast_open") && uses_quic(o)) ||
 		    !text_ok(get(o,"uuid"),1024) || !*str(o,"uuid") || !valid_transport(t) || !valid_mux(get(o,"multiplex")) ||
 		    !opt_text(o,"packet_encoding",16) ||
 		    (*str(o,"packet_encoding") && !word(str(o,"packet_encoding"),"packetaddr xudp"))) return 0;
