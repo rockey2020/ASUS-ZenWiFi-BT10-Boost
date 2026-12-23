@@ -345,7 +345,7 @@ static int client_outbound(Json *o)
 	                "idle_timeout keep_alive_period stream_receive_window connection_receive_window "
 	                "max_concurrent_streams initial_packet_size disable_path_mtu_discovery") &&
 	       text_ok(get(o,"password"),1024) && *str(o,"password") && valid_hops(o) && valid_obfs(get(o,"obfs")) &&
-	       /* 1.14.10 multiplies Mbps in a native int on ARMv7. Bound it
+	       /* 1.14.11 multiplies Mbps in a native int on ARMv7. Bound it
 	        * at the BT10's 10 GbE line rate before converting to bytes/s. */
 	       opt_int(o,"up_mbps",0,10000) && opt_int(o,"down_mbps",0,10000) &&
 	       opt_bool(o,"brutal_debug") && opt_bool(o,"disable_chrome_parrot") &&

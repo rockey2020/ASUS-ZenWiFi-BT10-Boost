@@ -15,7 +15,7 @@
 #define VERSION_OUTPUT CORE_RUN "/version-output"
 
 static const struct core_asset initial={SB_VERSION,CORE_BASE_SHA,CORE_BASE_SIZE,CORE_BASE_PROGRAM};
-static const struct core_asset r16={"1.14.10",CORE_R16_SHA,CORE_R16_SIZE,CORE_BASE_PROGRAM};
+static const struct core_asset r16={"1.14.10",CORE_R16_SHA,CORE_R16_SIZE,CORE_11410_PROGRAM};
 int core_unpack_r16(const char *,const char *,const struct core_asset *);
 
 static void publish(int phase, int error, int progress)
@@ -93,7 +93,7 @@ static int persist(const struct core_asset *a)
 	if (statvfs(SB_DIR,&fs)) return 0;
 	uint64_t avail=(uint64_t)fs.f_bavail*fs.f_frsize;
 	int moved=0;
-	const char *old=core_r16_cached(&initial) ? CORE_R16_CACHE : CORE_CACHE;
+	const char *old=core_r16_cached() ? CORE_R16_CACHE : CORE_CACHE;
 	if (avail<a->size+8*MIB) {
 		if (!safe_archive(old,&st) || avail+st.st_size<a->size+8*MIB ||
 		    !enough_memory(48) || !copy_file(old,SPARE) || unlink(old)) return 0;
@@ -223,9 +223,10 @@ static int manage(const char *mode, const char *version)
 		/* A reboot does not require a working clock, WAN or DNS. A corrupt
 		 * cache is never executed. Re-fetch the last trusted release. */
 		struct core_asset saved;
-		if (geo_private(SB_DIR) && core_read(CORE_META,&saved)) a=saved;
+		int legacy=core_r16_cached();
+		if (legacy) a=core_11410;
+		else if (geo_private(SB_DIR) && core_read(CORE_META,&saved)) a=saved;
 		struct stat st;
-		int legacy=core_r16_cached(&a);
 		const char *cached=legacy ? CORE_R16_CACHE : CORE_CACHE;
 		if (core_cached(&a) && safe_archive(cached,&st)) {
 			if (!enough_memory(112)) return C_MEMORY;
@@ -237,6 +238,7 @@ static int manage(const char *mode, const char *version)
 			unlink(cached);
 		}
 		if (!strcmp(mode,"--restore")) return C_CLOCK;
+		if (core_newer(SB_VERSION,a.version)) a=initial;
 	}
 	if (time(NULL)<1767225600) return C_CLOCK;
 	if (!enough_memory(installed && !upgrade ? 48 : 144)) return C_MEMORY;

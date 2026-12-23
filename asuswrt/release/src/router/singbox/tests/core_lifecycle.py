@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess as sp
 import tempfile
 import time
@@ -17,8 +18,8 @@ import time
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parent
 CORE = SRC / "core"
-BASE = "1.14.10"
-NEXT = "1.14.11"
+BASE = "1.14.11"
+NEXT = "1.14.12"
 
 STUB = r'''
 #include "state.h"
@@ -48,7 +49,7 @@ int core_latest(struct core_asset *a)
     fclose(fp);
     if (getenv("METADATA_FAIL")) return -1;
     const char *v=getenv("LATEST");
-    snprintf(a->version,sizeof(a->version),"%s",v ? v : "1.14.11");
+    snprintf(a->version,sizeof(a->version),"%s",v ? v : "1.14.12");
     a->size=CORE_BASE_SIZE;
     if (!strcmp(a->version,SB_VERSION)) strcpy(a->digest,CORE_BASE_SHA);
     else memset(a->digest,'a',64);
@@ -103,6 +104,11 @@ int core_unpack(const char *archive, const char *dest, const struct core_asset *
               "esac\n",getenv("WRONG_VERSION") ? "0.0.0" : a->version);
     return fclose(f) || chmod(dest,0500) ? -1 : 0;
 }
+
+int __wrap_core_unpack_r16(const char *archive, const char *dest, const struct core_asset *a)
+{
+    return core_unpack(archive,dest,a);
+}
 '''
 
 CLI = r'''
@@ -138,7 +144,8 @@ def exercise(root):
     sdk = os.getenv("JSON_C_FLAGS") or sp.check_output(
         ["pkg-config", "--cflags", "--libs", "json-c"], text=True)
     sp.run([*flags, "-DCORE_TEST_FS", "-I", CORE, CORE / "worker.c", root / "fake.c",
-            CORE / "legacy.c", "-lcrypto", "-lz", "-Wl,--wrap=rename", "-Wl,--wrap=statvfs", "-o", worker], check=True)
+            CORE / "legacy.c", "-lcrypto", "-lz", "-Wl,--wrap=core_unpack_r16",
+            "-Wl,--wrap=rename", "-Wl,--wrap=statvfs", "-o", worker], check=True)
     sp.run([*flags, "-I", HERE, root / "entry.c", SRC / "config.c", *shlex.split(sdk),
             "-lssl", "-lcrypto", "-Wl,--wrap=time", "-o", cli], check=True)
     run = root / "var/run/bt10-singbox"
@@ -263,7 +270,7 @@ def exercise(root):
     request("core_upgrade", ok=False, version=BASE)
     request("core_upgrade", ok=False, version="1.15.0")
     request("core_upgrade", ok=False, version=NEXT, digest="a"*64)
-    for env in ({"LATEST": "1.14.12"}, {"CHANGED": "1"}, {"CHANGED_PROGRAM": "1"}):
+    for env in ({"LATEST": "1.14.13"}, {"CHANGED": "1"}, {"CHANGED_PROGRAM": "1"}):
         request("core_upgrade", version=NEXT, env=env)
         assert not done(BASE, "failed", "verify")["latest"]
         request("core_upgrade", ok=False, version=NEXT)
@@ -324,6 +331,48 @@ def exercise(root):
     assert profile.read_bytes() == saved
     print("PASS missing core with enabled profile uses DNS-independent bootstrap and preserves policy")
     print("PASS corrupted cache rejected, RAM mode with insufficient JFFS, explicit cache retry")
+
+    # Recreate both native metadata layouts from 1.14.10 firmware. The
+    # extraction fixture reads the expected archive digest from its first 64 bytes.
+    meta, tar = disk / "core.asset", disk / "core.tar.gz"
+
+    def old_cache(path, bad_program=False):
+        shutil.rmtree(run)
+        archive.unlink()
+        events.unlink()
+        if path == tar:
+            size = 23966696
+            digest = b"5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f"
+            meta.write_bytes(struct.pack("@32s65sL", b"1.14.10", digest, size))
+        else:
+            size = 14543980
+            digest = b"6987de7ebdf2335cd495ab0cab81695978e94297f3719a112f7beecf40562d6d"
+            program = b"661a57d858cfd91d46ab56d03ff9454e1d42fea0706697fd217fbbc80c0d6165"
+            meta.write_bytes(struct.pack("@32s65sL65s0L", b"1.14.10", digest, size,
+                                         b"0"*64 if bad_program else program))
+        with path.open("wb") as stream:
+            stream.write(digest)
+            stream.truncate(size)
+        path.chmod(0o600)
+
+    for path in (tar, archive):
+        old_cache(path)
+        call("cold")
+        assert done("1.14.10")["cached"] and not events.exists()
+        call("online", LATEST=BASE)
+        assert done("1.14.10")["latest"] == BASE and not events.exists()
+        request("core_upgrade", version=BASE, env={"LATEST": BASE, "FREE_MIB": "10"})
+        assert done(BASE, trial="accept")["cached"] and archive.exists() and not tar.exists()
+        assert events.read_text().splitlines() == ["normal " + BASE]
+    print("PASS offline 1.14.10 tar.gz and XZ restore, confirmed upgrade to pinned release")
+
+    old_cache(archive, bad_program=True)
+    call("cold")
+    done("", "waiting", "clock")
+    assert not binary.exists()
+    call("online")
+    assert done(BASE)["cached"] and events.read_text().splitlines() == ["static " + BASE]
+    print("PASS altered legacy program digest rejected, bootstrap uses new pin")
 
 
 if __name__ == "__main__":

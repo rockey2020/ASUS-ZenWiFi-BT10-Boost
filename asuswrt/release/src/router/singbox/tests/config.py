@@ -11,7 +11,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 EXE = Path(sys.argv[1]).resolve(strict=True)
-assert "1.14.10" in sp.check_output([EXE, "version"], text=True)
+assert "1.14.11" in sp.check_output([EXE, "version"], text=True)
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root/"var/run").mkdir(parents=True)
