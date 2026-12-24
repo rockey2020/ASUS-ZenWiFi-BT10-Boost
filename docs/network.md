@@ -18,6 +18,7 @@
 | NAT 穿透 | 开启 PPTP、L2TP、IPsec、RTSP、H.323、SIP 穿透和 PPPoE 中继。FTP ALG 端口为 `2021` |
 | 内部网络 | 开启静态路由列表和 DHCP 手动指定。初始路由和地址绑定列表为空 |
 | 带宽管理 | 默认选用 Adaptive QoS，尚未同意使用条款。请在管理页确认启用状态 |
+| 无线回程 | 当前 `main` 默认启用主路由 Smart Haul 调度和 AiMesh 节点上行自动整形。已发布的 `asus-2026.4` 仍默认只读、手动试验。见[默认配置与升级](backhaul.md#默认配置与升级) |
 | 无线网络 | 启用 WPS。2.4 GHz 默认信道 11、20 MHz，首次组网时有[例外](#aimesh-无线组网)。5 GHz 和 6 GHz 自动选信道，自动带宽上限分别为 160 MHz 和 320 MHz。6 GHz 保持 PSC 开启。升级保留旧信道 |
 
 > [!WARNING]

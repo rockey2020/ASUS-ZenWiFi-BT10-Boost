@@ -2,6 +2,10 @@
 
 [返回首页](../README.md) · [构建与组件来源](build.md) · [更新与存储](updates.md)
 
+## 当前源码与发布包
+
+复核 `asus-2026.4` 请使用同名标签中的[测试脚本与说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/blob/asus-2026.4/docs/testing.md)。下方正式版摘要、哈希和 66 项出厂值仅适用于该发布包。当前 `main` 已将调度改为默认启用，增加节点自动整形开关，共检查 67 项出厂值。运行当前源码的[无线回程专项测试](#无线回程专项测试)时，请把 `ROOTFS` 指向同次构建解包的根目录。
+
 ## 本版已验证的内容
 
 本次[增量构建](build.md)的验证范围见 [asus-2026.4 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.4/BT10-asus-2026.4-validation.md)。
@@ -117,17 +121,22 @@ node tools/test-bt10-forms.cjs
 
 ### 无线回程专项测试
 
-下列用例在 Linux 离线运行，需要 C 编译器、pkg-config 和 json-c 开发包。将 `ROOTFS` 设为上面解出的路径并安装 qemu-arm 后可额外覆盖 ARM BusyBox。现场对照方法见[无线回程](backhaul.md)和[实验手册](../tools/backhaul/README.md)。
+在 Linux 离线运行，需要 C 编译器、pkg-config 和 json-c 开发包。涉及 `ROOTFS` 的命令使用与脚本匹配的固件根目录，安装 qemu-arm 后可额外覆盖 ARM BusyBox。现场对照方法见[无线回程](backhaul.md)和[实验手册](../tools/backhaul/README.md)。
 
 ```bash
 python3 -B tools/test-bt10-radio.py
+python3 -B tools/test-bt10-radio.py --lib "${ROOTFS:?}/usr/lib/libshared.so"
+python3 -B tools/test-bt10-backhaul-service.py
 sh tools/test-bt10-smarthaul.sh
 python3 -B tools/test-bt10-probe.py
 node tools/test-bt10-backhaul-ui.cjs
 node tools/test-bt10-backhaul-ui.cjs "${ROOTFS:?}/www"
 BT10_ROOTFS="$ROOTFS" python3 -B tools/test-bt10-affinity.py -v
+BT10_ROOTFS="$ROOTFS" python3 -B tools/test-bt10-auto-qos.py -v
 (cd tools/backhaul && python3 -B -m unittest discover && sh test_bt10_link.sh && sh test_observe.sh)
 ```
+
+自动整形测试用合成计数和网关响应验证默认配置可触发、没有排队时跳过、QoS 冲突、加速绕过、无收益撤销、并发互斥和无线重启。模拟中上行稳定在 100 Mbit/s、空闲 RTT 2 ms、加载后 25 ms 时，预期试验速率为 92,000 kbit/s。这些数字仅为测试输入和预期值。
 
 ## 解包后的配置与管理页面
 
