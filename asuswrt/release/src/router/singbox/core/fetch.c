@@ -175,12 +175,12 @@ done:
 	return ret;
 }
 
-int core_latest(struct core_asset *out)
+int core_latest(struct core_asset *out, int bootstrap)
 {
 	if (!out) return -2;
 	struct sink s={.limit=META_LIMIT,.metadata=malloc(META_LIMIT+1)};
 	if (!s.metadata) return -1;
-	int ret=transfer(RELEASE_API,&s,0);
+	int ret=transfer(RELEASE_API,&s,bootstrap);
 	if (!ret) {
 		s.metadata[s.used]=0;
 		struct json_tokener *tok=json_tokener_new_ex(16);

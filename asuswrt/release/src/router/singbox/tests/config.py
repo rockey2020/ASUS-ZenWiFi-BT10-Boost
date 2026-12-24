@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import subprocess as sp
@@ -11,7 +12,9 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 EXE = Path(sys.argv[1]).resolve(strict=True)
-assert "1.14.10" in sp.check_output([EXE, "version"], text=True)
+version = sp.check_output([EXE, "version"], text=True).splitlines()[0]
+stable = re.fullmatch(r"sing-box version (\d+)\.(\d+)\.(\d+)", version)
+assert stable and tuple(map(int, stable.groups())) >= (1, 14, 10), version
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root/"var/run").mkdir(parents=True)

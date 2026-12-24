@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory() as td:
     run(sample, 2, "0"*64)
     run(sample, 2, program, version="1.14.10")
     run(sample, 2, program, version="invalid")
-    print("PASS size, both digests, pinned initial program, existing files and symlink guards")
+    print("PASS size, both digests, pinned minimum version, existing files and symlink guards")
 
     def changed(at, byte):
         data = bytearray(header)

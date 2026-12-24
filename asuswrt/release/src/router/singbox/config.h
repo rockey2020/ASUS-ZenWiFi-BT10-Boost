@@ -3,7 +3,6 @@
 
 #include <sys/types.h>
 
-#define SB_VERSION "1.14.10"
 #define SB_MIXED 1
 #define SB_TRANSPARENT 2
 #define SB_TRANSPARENT_PORT 17890

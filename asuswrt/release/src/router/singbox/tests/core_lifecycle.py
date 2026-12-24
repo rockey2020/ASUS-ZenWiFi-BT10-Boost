@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess as sp
 import tempfile
 import time
@@ -17,8 +18,8 @@ import time
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parent
 CORE = SRC / "core"
-BASE = "1.14.10"
-NEXT = "1.14.11"
+BASE = "1.14.11"
+NEXT = "1.14.12"
 
 STUB = r'''
 #include "state.h"
@@ -40,17 +41,17 @@ int __wrap_statvfs(const char *path, struct statvfs *s)
     return 0;
 }
 
-int core_latest(struct core_asset *a)
+int core_latest(struct core_asset *a, int bootstrap)
 {
     FILE *fp=fopen(SB_ROOT "/checks","a");
     if (!fp) return -1;
-    fputs("check\n",fp);
+    fputs(bootstrap ? "static\n" : "check\n",fp);
     fclose(fp);
     if (getenv("METADATA_FAIL")) return -1;
     const char *v=getenv("LATEST");
-    snprintf(a->version,sizeof(a->version),"%s",v ? v : "1.14.11");
+    snprintf(a->version,sizeof(a->version),"%s",v ? v : "1.14.12");
     a->size=CORE_BASE_SIZE;
-    if (!strcmp(a->version,SB_VERSION)) strcpy(a->digest,CORE_BASE_SHA);
+    if (!strcmp(a->version,CORE_BASE_VERSION)) strcpy(a->digest,CORE_BASE_SHA);
     else memset(a->digest,'a',64);
     strcpy(a->program,CORE_BASE_PROGRAM);
     if (getenv("CHANGED")) a->digest[0]='b';
@@ -191,7 +192,18 @@ def exercise(root):
     request("core_upgrade", ok=False, version=NEXT)
     call("cold")
     done("", "waiting", "clock")
-    assert not events.exists()
+    checks = root / "checks"
+    assert not events.exists() and not checks.exists()
+    for env, reason in [({"METADATA_FAIL": "1"}, "network"),
+                        ({"LATEST": "1.14.9"}, "verify"),
+                        ({"LATEST": "1.14.10", "CHANGED_PROGRAM": "1"}, "verify"),
+                        ({"LATEST": "1.15.0-rc.1"}, "verify")]:
+        request("core_install", env=env)
+        done("", "failed", reason)
+        assert not events.exists() and not binary.exists()
+    (core / "status").unlink()
+    checks.unlink()
+    print("PASS fresh install rejects unavailable, older, altered or prerelease manifests without downloading")
     for target in (core / "current", binary):
         call("online", CUT=str(target))
         done("", "failed", "interrupted")
@@ -201,7 +213,7 @@ def exercise(root):
     print("PASS interrupted metadata and executable publication allow automatic retry")
     stall.touch()
     try:
-        call("online")
+        call("online", LATEST=BASE)
         limit = time.monotonic()+5
         while request()["core"]["progress"] != 25:
             assert time.monotonic() < limit
@@ -210,7 +222,10 @@ def exercise(root):
         call("online")
     finally:
         stall.unlink()
-    assert done(BASE)["cached"]
+    installed = done(BASE)
+    assert installed["cached"] and installed["latest"] == BASE
+    assert checks.read_text().splitlines() == ["check"] * 3
+    checks.unlink()
     assert events.read_text().splitlines() == ["normal " + BASE]
     first = binary.read_bytes()
     stamp = archive.stat().st_mtime_ns
@@ -221,7 +236,6 @@ def exercise(root):
     print("PASS cold boot, first online install, single worker, no offline redownload or rewrite")
 
     # No profile, no browser and no running proxy. Cold restore is offline.
-    checks = root / "checks"
     call("cold")
     call("online", TEST_NOW="60")
     assert not done(BASE)["latest"] and not checks.exists()
@@ -263,7 +277,7 @@ def exercise(root):
     request("core_upgrade", ok=False, version=BASE)
     request("core_upgrade", ok=False, version="1.15.0")
     request("core_upgrade", ok=False, version=NEXT, digest="a"*64)
-    for env in ({"LATEST": "1.14.12"}, {"CHANGED": "1"}, {"CHANGED_PROGRAM": "1"}):
+    for env in ({"LATEST": "1.14.13"}, {"CHANGED": "1"}, {"CHANGED_PROGRAM": "1"}):
         request("core_upgrade", version=NEXT, env=env)
         assert not done(BASE, "failed", "verify")["latest"]
         request("core_upgrade", ok=False, version=NEXT)
@@ -312,7 +326,8 @@ def exercise(root):
     call("cold")
     done("", "waiting", "clock")
     assert not binary.exists()
-    call("online", FREE_MIB="0")
+    checks.unlink()
+    call("online", FREE_MIB="0", METADATA_FAIL="1")
     assert not done(NEXT, "ready", "cache")["cached"]
     assert events.read_text().splitlines()[-1] == "static " + NEXT
     assert profile.read_bytes() == saved and call("dns_mode").strip() == "1"
@@ -321,9 +336,34 @@ def exercise(root):
     shutil.rmtree(run)
     call("cold", INTERRUPT="1")
     assert done(NEXT)["cached"] and binary.read_bytes() == second
-    assert profile.read_bytes() == saved
+    assert profile.read_bytes() == saved and not checks.exists()
     print("PASS missing core with enabled profile uses DNS-independent bootstrap and preserves policy")
     print("PASS corrupted cache rejected, RAM mode with insufficient JFFS, explicit cache retry")
+
+    # A legacy record still identifies the installed version even when the
+    # old tarball has disappeared. Repair it using the equivalent XZ file.
+    shutil.rmtree(run)
+    archive.unlink()
+    (disk / "core.asset").write_bytes(struct.pack("@32s65sL", b"1.14.10",
+        b"5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f", 23966696))
+    call("online", METADATA_FAIL="1")
+    assert done("1.14.10")["cached"] and not checks.exists()
+    assert events.read_text().splitlines()[-1] == "static 1.14.10"
+    print("PASS missing R16 archive repaired without an unconfirmed upgrade")
+
+    # With no trusted metadata, the enabled profile requires DNS-free TLS
+    # for both the manifest and the archive. Do not reinstall a pinned core.
+    shutil.rmtree(run)
+    (disk / "core.asset").unlink()
+    call("online", METADATA_FAIL="1")
+    done("", "failed", "dns")
+    assert not binary.exists()
+    request("core_install", env={"LATEST": "1.15.3"})
+    assert done("1.15.3")["cached"]
+    assert checks.read_text().splitlines() == ["static", "static"]
+    assert events.read_text().splitlines()[-1] == "static 1.15.3"
+    assert profile.read_bytes() == saved
+    print("PASS DNS-free first install follows the latest manifest on retry")
 
 
 if __name__ == "__main__":

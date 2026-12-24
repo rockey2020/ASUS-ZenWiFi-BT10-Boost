@@ -65,8 +65,9 @@ CURLcode __wrap_curl_easy_perform(CURL *c) {
 }
 int main(int argc, char **argv) {
     struct core_asset a={0};
-    if (argc==1) {
-        int rc=core_latest(&a);
+    if (argc<=2) {
+        if (argc==2) bootstrap=atoi(argv[1]);
+        int rc=core_latest(&a,bootstrap);
         printf("%d %s %s %lu %s",rc,a.version,a.digest,a.size,a.program);
     } else {
         if (argc!=7) return 1;
@@ -193,6 +194,10 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     doc = dict(version=version, size=size, sha256=digest, program_sha256=program,
                arch="linux-armv7", format="xz")
     meta(doc, True)
+    ips = run(f"0 {version} {digest} {size} {program}", "1")
+    assert len(ips) == 1 and ips[0] in ADDRESSES and seen == [(HOST, API)]
+    assert run("-1   0 ", "2") == [] and not seen and not names
+    print("PASS DNS-free manifest fetch and blocked resolver fallback during bootstrap")
     meta(json.dumps(doc).encode().ljust(2048), True)
     for field in doc:
         meta({k: v for k, v in doc.items() if k != field})

@@ -29,7 +29,7 @@ R31 已有两台 BT10 无线组网成功的实机反馈。R32 沿用相同的[�
 | 项目 | 更新方式 |
 | --- | --- |
 | 固件 | 通过 [GitHub Releases](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/latest) 下载并手动上传。原厂在线检查、自动升级、强制升级和安全升级已禁用，请定期查看[华硕安全公告](https://www.asus.com/content/asus-product-security-advisory/)。 |
-| Sing Box 主程序 | 首次联网校时后自动安装，即使代理关闭也会下载。此后每天检查版本，发现新版后点 **升级**，核对目标版本后点 **确认升级**。 |
+| Sing Box 主程序 | 首次联网校时后自动安装[项目清单中的最新稳定版](docs/updates.md#sing-box-主程序)，即使代理关闭也会下载。此后每天检查版本，发现新版后点 **升级**，核对目标版本后点 **确认升级**。 |
 | 地区与补强规则 | 内置 DB-IP、DustinWin 和 Loyalsoldier 规则。地区分流运行且已校时时，每 24 小时检查一次。 |
 | 广告过滤列表 | 默认每 24 小时更新，下载失败会自动重试。 |
 

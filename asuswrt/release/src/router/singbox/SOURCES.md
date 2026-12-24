@@ -1,14 +1,18 @@
-# sing-box v1.14.10 for ZenWiFi BT10
+# sing-box for ZenWiFi BT10
 
-SagerNet published this stable release on 2026-12-18. The BT10 firmware uses
-the unmodified, statically linked Linux ARMv7 executable with CGO disabled.
+The router reads the [latest stable release manifest](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)
+on first install. It uses the unmodified, statically linked Linux ARMv7
+executable with CGO disabled.
 R17 and R18 retain the upstream license, management UI and rule sets in the image.
 R18 uses a separate jsDelivr branch for [DB-IP](geo/SOURCES.md)
 and [supplemental rule updates](feeds/SOURCES.md).
+
+## Minimum supported version and build inputs
+
+SagerNet published v1.14.10 on 2026-12-18. This is the minimum accepted version.
 The release and source archives in this directory are build verification and
 reproducibility inputs. Neither archive nor the executable is packaged in the
-firmware. The router downloads the pinned release at first connectivity,
-then verifies and restores a local archive on subsequent boots when available.
+firmware.
 
 - [Official release](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10)
 - [ARMv7 release archive](https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-linux-armv7.tar.gz)
@@ -31,9 +35,9 @@ archive and license notices available when distributing the firmware.
 ## Distribution via jsDelivr
 
 The [distribution branch](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-core)
-publishes the [version manifest](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)
-and the [1.14.10 ARMv7 package](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/sing-box-1.14.10-linux-armv7.xz).
-The original 23,966,696-byte tarball exceeds jsDelivr's single-file limit.
+publishes `latest.json` and a versioned ARMv7 package, manifest and source
+archive for each release. For the [1.14.10 ARMv7 package](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/sing-box-1.14.10-linux-armv7.xz),
+the original 23,966,696-byte tarball exceeds jsDelivr's single-file limit.
 Lossless XZ compression of the executable reduces the transfer to 14,543,980
 bytes, SHA-256 `6987de7ebdf2335cd495ab0cab81695978e94297f3719a112f7beecf40562d6d`.
 The compressed stream uses CRC32, ARM BCJ and an 8 MiB LZMA2 dictionary.
@@ -49,20 +53,27 @@ also be run against a clean checkout of the distribution branch. Run
 `python3 tools/test-bt10-core-publisher.py` at the repository root for the
 offline publisher tests.
 
-The [worker](core/worker.c) requests only HTTPS resources on cdn.jsdelivr.net
-for core installation, checks and upgrades. No redirects are followed.
-The first install pins both SHA-256 values in the firmware. Future versions
-trust the repository publisher and jsDelivr over TLS. The hashes in a
-manifest check integrity. They provide no independent vendor signature. Protect
-write access to the distribution branch. The worker rechecks the manifest
-after user confirmation, verifies length, both digests, ARM ELF headers,
-version and required features, and checks active runtime configurations
-before restarting the services. See [activation](../rc/bt10_core.h) for
-health checks and rollback. An intact original R16 1.14.10 cache is
-accepted offline with the original pinned tarball digest.
+## Installation, recovery and upgrades
 
-To update the initial version in a future build, verify the stable tag,
-source revision and release digest, update the local archives and
-`SHA256SUMS`, then update `SB_VERSION`, the XZ size and hashes in
-[state.h](core/state.h) and [fetch.h](core/fetch.h), and the corresponding
-tests. Test the ARM program on the target or under QEMU.
+The [worker](core/worker.c) requests only HTTPS resources on cdn.jsdelivr.net
+and refuses redirects. With no saved release metadata, it fetches and validates
+`latest.json` after clock synchronization. If the manifest is unavailable or
+invalid, installation waits for a retry. When DNS is blocked, both manifest
+and package requests use preset IPv4 addresses with TLS host verification.
+
+The firmware checks the minimum version (`CORE_BASE_VERSION`) and pins its
+XZ size and both SHA-256 digests in [state.h](core/state.h) and
+[fetch.h](core/fetch.h). For newer versions, the worker gets the size and
+digests from the manifest. This trusts the publisher and jsDelivr over TLS
+even on first install. The hashes provide integrity checks without an
+independent vendor signature. Protect write access to the distribution branch.
+The worker verifies the package length, both digests, ARM ELF headers,
+version and required features before activation.
+
+On reboot, the worker first tries to restore a verified local cache offline.
+It accepts an intact R16 v1.14.10 cache with its original pinned tarball
+digest. If a cached XZ file is missing or corrupt but its saved metadata is
+valid, the worker downloads that same version again. Upgrades require user
+confirmation. The worker then rechecks the manifest and validates active
+configurations before restarting services. See [activation](../rc/bt10_core.h)
+for health checks and rollback.

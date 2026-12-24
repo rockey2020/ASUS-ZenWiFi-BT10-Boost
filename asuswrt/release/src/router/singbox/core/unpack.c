@@ -1,7 +1,6 @@
 /* A release is one XZ stream containing the original ARM executable.
  * Both the transport bytes and the decoded program have trusted digests. */
 #include "unpack.h"
-#include "../config.h"
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -119,7 +118,7 @@ int core_unpack(const char *archive, const char *dest, const struct core_asset *
 	    strnlen(asset->program,sizeof(asset->program))!=64 ||
 	    !asset->version[0] || !memchr(asset->version,0,sizeof(asset->version)) ||
 	    asset->version[strspn(asset->version,"0123456789.")] ||
-	    (!strcmp(asset->version,SB_VERSION) && strcmp(asset->program,CORE_BASE_PROGRAM)))
+	    (!strcmp(asset->version,CORE_BASE_VERSION) && strcmp(asset->program,CORE_BASE_PROGRAM)))
 		return -2;
 
 	int in=open(archive,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);

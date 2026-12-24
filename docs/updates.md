@@ -36,12 +36,12 @@ R32 的 NAND SquashFS 镜像大小为 **60,422,604 字节（57.62 MiB）**。镜
 
 | 操作 | 行为 |
 | --- | --- |
-| 首次安装 | 主路由联网并完成校时后自动下载 [v1.14.10](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/sing-box-1.14.10-linux-armv7.xz)，即使代理关闭也会下载。安装保留原开关。 |
+| 首次安装 | 主路由联网并完成校时后读取并校验 [bt10-core/latest.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)，自动安装清单中的最新 Linux ARMv7 稳定版。代理关闭时也会安装，开关状态保持不变。若清单不可用或校验失败，主路由会稍后重试，不会改装旧版。 |
 | 后续升级 | 主路由校时后每 24 小时检查一次，即使代理关闭或管理页未打开也会检查。失败后 1 小时重试。打开 **VPN → Sing Box**，有新版时顶部会显示目标版本号。点 **升级**，核对当前和目标版本，点 **确认升级** 才会安装。点击版本号可查看进度、缓存状态或手动复查。下载器核对[清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)、压缩包与程序的 SHA-256、架构、版本、功能和现有配置。试运行会重启正在使用的客户端和服务端，健康检查失败会尝试回退。 |
-| 离线启动 | 从 `/jffs/bt10-singbox/` 解压已校验的 XZ 缓存到内存。若提示仅内存运行，请释放空间再点 **重试缓存**。 |
-| 下载失败 | 自动定期重试，也可点 **重新下载**。检查时钟和 CDN 可用性。若代理已启用但程序缺失，保持 DNS 保护，通过预设 IPv4 访问 CDN，仍验证 TLS 和摘要。预设地址失效也可能导致失败。主动停用代理可恢复直连 DoH。 |
+| 离线启动 | 优先校验并解压 `/jffs/bt10-singbox/` 中的缓存到内存。若缓存包缺失或损坏，但本地版本和校验记录仍有效，联网后会重新下载原版本。若提示仅内存运行，请释放空间再点 **重试缓存**。 |
+| 下载失败 | 自动定期重试，也可点 **重新下载**。检查时钟和 CDN 可用性。若代理已启用但程序缺失，主路由保持 DNS 保护，通过预设 IPv4 访问 CDN 获取所需的清单和程序包，仍验证 TLS 和摘要。预设地址失效也可能导致失败。主动停用代理可恢复直连 DoH。 |
 
-**缓存空间。** 用 `df -k /jffs` 查看可用空间。首次缓存约 13.87 MiB 的 XZ 包需约 21.87 MiB 可用空间（含 8 MiB 余量）。新归档与两套更新后的地区、补强规则合计约 22.76 MiB，默认 JFFS 卷为 50 MiB。首次安装或升级要求至少 144 MiB 可用内存，离线恢复要求 112 MiB。等页面显示“已保存离线缓存”再重启，否则可能恢复旧版或需要重新下载。
+**缓存空间。** 用 `df -k /jffs` 查看可用空间。首次缓存需在清单的 `size`（XZ 包字节数）之外预留 8 MiB。例如，13.87 MiB 的包需约 21.87 MiB 可用空间，与两套更新后的地区、补强规则合计占用约 22.76 MiB。默认 JFFS 卷为 50 MiB。首次安装或升级要求至少 144 MiB 可用内存，离线恢复要求 112 MiB。等页面显示“已保存离线缓存”再重启，否则可能恢复旧版或需要重新下载。
 
 ## 地区与补强规则
 
@@ -63,6 +63,6 @@ GitHub Actions 每天检查上游，按北京时间计划执行。**仓库发布
 | 11:27 | [校验并压缩 sing-box 稳定版](../.github/workflows/bt10-core.yml) | [bt10-core](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-core) |
 | 16:41 | [核验 DB-IP 覆盖范围、DustinWin 摘要和 Loyalsoldier 文件标识](../.github/workflows/bt10-rules.yml) | [bt10-rules](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-rules) |
 
-路由器下载主程序和规则只访问 `cdn.jsdelivr.net`，校验 HTTPS 域名、证书、文件大小和摘要，拒绝重定向。首次安装的程序摘要固定在固件内。后续清单和文件来自同一 CDN，仍需信任发布分支和 CDN。同步和缓存刷新可能延迟。[规则发布脚本](../tools/publish-bt10-rules.py)分组同步，保留上期 DB-IP 和最近八个历史补强版本。
+路由器下载主程序和规则只访问 `cdn.jsdelivr.net`，校验 HTTPS 域名、证书、文件大小和摘要，拒绝重定向。固件拒绝低于 v1.14.10 的主程序，并内置该版本的压缩包和程序摘要。更高版本的两项摘要均来自清单，首次安装和后续升级都需信任发布分支和 CDN。同步和缓存刷新可能延迟。[规则发布脚本](../tools/publish-bt10-rules.py)分组同步，保留上期 DB-IP 和最近八个历史补强版本。
 
 [IP Geolocation by DB-IP](https://db-ip.com/) · [主程序发布说明](../asuswrt/release/src/router/singbox/SOURCES.md)

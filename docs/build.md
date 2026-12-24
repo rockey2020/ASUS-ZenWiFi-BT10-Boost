@@ -73,7 +73,7 @@ tc qdisc show
 | --- | --- | --- |
 | ASUSWRT | 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 压缩包](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
 | AdGuard Home | v1.0.3 | [官方发行版](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) · [上游归档、BT10 修改与配置](../asuswrt/release/src/router/adguardhome/) |
-| sing-box | 首次通过 jsDelivr 安装 v1.14.10，可单独升级稳定版 | [官方发行版](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10) · [二进制、源码与校验说明](../asuswrt/release/src/router/singbox/SOURCES.md) |
+| sing-box | 首次安装时读取 [bt10-core 清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)中的最新 Linux ARMv7 稳定版，后续升级需确认 | [官方稳定版](https://github.com/SagerNet/sing-box/releases/latest) · [二进制、源码与校验说明](../asuswrt/release/src/router/singbox/SOURCES.md) |
 | 地区分流 | DB-IP Country Lite，内置 2026-12，按月更新，250 个国家和地区 | [IP Geolocation by DB-IP](https://db-ip.com/) · [离线规则、CC BY 4.0 授权及复现方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
 | 分流补强 | DustinWin 代理域名、中国大陆域名及 IP，Loyalsoldier 中国大陆 IP | [快照来源、许可证与复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 | DNS 过滤规则 | 五个默认订阅，规则文件仅存于内存 | [订阅配置](../asuswrt/release/src/router/adguardhome/AdGuardHome.yaml) · [来源记录](../asuswrt/release/src/router/adguardhome/SOURCES.txt) |

@@ -14,8 +14,7 @@
 #define CONFIG_LOCK SB_RUNTIME "/lock"
 #define VERSION_OUTPUT CORE_RUN "/version-output"
 
-static const struct core_asset initial={SB_VERSION,CORE_BASE_SHA,CORE_BASE_SIZE,CORE_BASE_PROGRAM};
-static const struct core_asset r16={"1.14.10",CORE_R16_SHA,CORE_R16_SIZE,CORE_BASE_PROGRAM};
+static const struct core_asset r16={CORE_BASE_VERSION,CORE_R16_SHA,CORE_R16_SIZE,CORE_BASE_PROGRAM};
 int core_unpack_r16(const char *,const char *,const struct core_asset *);
 
 static void publish(int phase, int error, int progress)
@@ -93,7 +92,7 @@ static int persist(const struct core_asset *a)
 	if (statvfs(SB_DIR,&fs)) return 0;
 	uint64_t avail=(uint64_t)fs.f_bavail*fs.f_frsize;
 	int moved=0;
-	const char *old=core_r16_cached(&initial) ? CORE_R16_CACHE : CORE_CACHE;
+	const char *old=core_r16_cached(&r16) ? CORE_R16_CACHE : CORE_CACHE;
 	if (avail<a->size+8*MIB) {
 		if (!safe_archive(old,&st) || avail+st.st_size<a->size+8*MIB ||
 		    !enough_memory(48) || !copy_file(old,SPARE) || unlink(old)) return 0;
@@ -196,19 +195,28 @@ static int activate(const struct core_asset *a, int upgrade)
 	return error;
 }
 
+static int read_latest(struct core_asset *asset, int bootstrap)
+{
+	int rc=core_latest(asset,bootstrap);
+	if (rc) return rc==-2 ? C_VERIFY : bootstrap ? C_DNS : C_NETWORK;
+	return core_valid(asset) ? C_OK : C_VERIFY;
+}
+
 static int manage(const char *mode, const char *version)
 {
-	struct core_asset active={0}, a=initial, latest={0};
+	struct core_asset active={0}, a={0}, latest={0};
 	int installed=!access(SB_BINARY,X_OK);
 	int upgrade=!strcmp(mode,"--upgrade");
+	int bootstrap=!strcmp(mode,"--bootstrap");
+	int fresh=0;
 	if (installed && !core_read(CORE_CURRENT,&active)) return C_VERIFY;
 	if (upgrade || !strcmp(mode,"--check")) {
 		if (!installed) return C_CHECK;
 		if (upgrade && (!version || !core_read(CORE_LATEST,&a) ||
 		    strcmp(version,a.version) || !core_newer(version,active.version))) return C_VERIFY;
-		int rc=core_latest(&latest);
-		if (rc) return rc==-2 ? C_VERIFY : C_NETWORK;
-		if (!core_valid(&latest) || core_newer(active.version,latest.version) ||
+		int rc=read_latest(&latest,0);
+		if (rc) return rc;
+		if (core_newer(active.version,latest.version) ||
 		    (!strcmp(latest.version,active.version) && !core_same(&active,&latest))) return C_VERIFY;
 		if (upgrade && !core_same(&a,&latest)) {
 			unlink(CORE_LATEST);
@@ -222,12 +230,17 @@ static int manage(const char *mode, const char *version)
 	} else {
 		/* A reboot does not require a working clock, WAN or DNS. A corrupt
 		 * cache is never executed. Re-fetch the last trusted release. */
-		struct core_asset saved;
-		if (geo_private(SB_DIR) && core_read(CORE_META,&saved)) a=saved;
+		int legacy=0;
+		if (!geo_private(SB_DIR) || !core_read(CORE_META,&a)) {
+			/* A valid R16 record identifies the equivalent XZ release
+			 * even if the original tarball needs to be replaced. */
+			legacy=core_r16_metadata();
+			if (legacy) a=(struct core_asset){CORE_BASE_VERSION,CORE_BASE_SHA,CORE_BASE_SIZE,CORE_BASE_PROGRAM};
+			else fresh=1;
+		}
 		struct stat st;
-		int legacy=core_r16_cached(&a);
 		const char *cached=legacy ? CORE_R16_CACHE : CORE_CACHE;
-		if (core_cached(&a) && safe_archive(cached,&st)) {
+		if (!fresh && core_cached(&a) && safe_archive(cached,&st)) {
 			if (!enough_memory(112)) return C_MEMORY;
 			int rc=legacy ? core_unpack_r16(cached,CORE_NEXT,&r16) : core_unpack(cached,CORE_NEXT,&a);
 			if (!rc) return activate(&a,0);
@@ -240,10 +253,16 @@ static int manage(const char *mode, const char *version)
 	}
 	if (time(NULL)<1767225600) return C_CLOCK;
 	if (!enough_memory(installed && !upgrade ? 48 : 144)) return C_MEMORY;
+	if (fresh) {
+		/* Only a new install follows the manifest. A cache repair must
+		 * never silently upgrade an existing installation. */
+		int rc=read_latest(&a,bootstrap);
+		if (rc) return rc;
+		if (!geo_publish(CORE_LATEST,&a,sizeof(a))) return C_MEMORY;
+	}
 	int fd=open(ARCHIVE,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
 	if (fd<0) return C_MEMORY;
 	progress(0);
-	int bootstrap=!strcmp(mode,"--bootstrap");
 	int ret=(bootstrap ? core_bootstrap : core_fetch)(&a,fd,progress);
 	if (close(fd)) return C_MEMORY;
 	if (ret) return ret==-2 ? C_VERIFY : bootstrap ? C_DNS : C_NETWORK;

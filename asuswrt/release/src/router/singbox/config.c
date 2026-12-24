@@ -914,7 +914,8 @@ static Json *status_response(Json *profile, const char *ip, int running)
 	json_object_object_add(response,"core",core);
 	json_object_object_add(response,"version",json_object_new_string(str(core,"version")));
 #else
-	json_object_object_add(response,"version",json_object_new_string(SB_VERSION));
+	/* An externally supplied SB_BINARY has no managed version metadata. */
+	json_object_object_add(response,"version",json_object_new_string(""));
 #endif
 	json_object_object_add(response,"running",json_object_new_boolean(running));
 	json_object_object_add(response,"failed",json_object_new_boolean(!running && !access(SB_RUNTIME "/failed",F_OK)));
