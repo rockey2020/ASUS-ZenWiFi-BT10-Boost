@@ -33,8 +33,10 @@ SRS files directly and keeps its existing compression for JFFS updates.
 
 ## Reproduction and full coverage check
 
-Use Linux x86-64 with Python 3.9+, curl, GNU coreutils and tar in this
-directory. Retain a copy of the versioned CSV if upstream rotates old files.
+Use Linux x86-64 with Python 3.9+, curl, GNU coreutils and tar. Run in a
+working copy of this directory. `rebuild.py` rewrites the rules, region list
+and checksums. To check existing files without modifying them, skip the
+rebuild command and run `verify.py` directly. Keep the pinned CSV for reuse.
 The compiler comes from the [sing-box v1.14.10 release](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10).
 
 ```sh
@@ -67,16 +69,19 @@ The embedded set is also the offline fallback. The BT10 rc build installs
 regional routing is running and the router clock has synchronized, the
 watchdog schedules a local check every 24 hours. A signed-in administrator
 can also request a check. Neither the watchdog nor the web server performs
-the network transfer. A separate worker holds the same nonblocking lock for
-both entry points and stops after five minutes.
+the network transfer. Manual and automatic checks for the same collection
+share a nonblocking lock. DB-IP and supplemental updates use separate locks.
+Each worker sets a five-minute timeout.
 
-Starting with R18, only the [publisher](../../../../../../tools/publish-bt10-rules.py)
+The [publisher](../../../../../../tools/publish-bt10-rules.py)
 reads the [official release page](https://db-ip.com/db/download/ip-to-country-lite)
 and the monthly CSV archive on `download.db-ip.com`. The router fetches
 [dbip.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/dbip.json)
-and `dbip/<sha256>.csv.gz` from that same jsDelivr branch. It checks the UTC
-month, compressed length, SHA-256 of the archive and the upstream SHA-1 of
-the uncompressed CSV. All transfers require HTTPS and reject redirects.
+and `dbip/<sha256>.csv.gz` via jsDelivr from the `bt10-rules` branch. When
+the active set already matches the UTC month, the check is local. Otherwise,
+the worker verifies the UTC month, compressed length, SHA-256 of the archive
+and the upstream SHA-1 of the uncompressed CSV. Router downloads require
+HTTPS and reject redirects.
 The manifest and data share a trust boundary. A stale month, incomplete
 CDN publication or failed check leaves the previous rules in use.
 The archive is limited to 12 MiB compressed and 64 MiB uncompressed.
@@ -91,8 +96,8 @@ active release. The worker runs sing-box check in batches, copies the new
 sets into an inactive JFFS slot and verifies the SHA-256 of the complete
 ordered set, version and slot before publishing the marker. Only that marker
 selects a new version. An interrupted attempt cannot select a partial set.
-The checksum protects against accidental damage, not a local administrator
-with permission to replace both the data and the marker.
+The checksum detects accidental damage. A local administrator with write
+access can replace both the data and the marker.
 
 The bundled fallback stays available on read-only storage. If a future
 firmware bumps its month, update `GEO_BUILTIN` in store.h and refresh the

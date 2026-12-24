@@ -1,47 +1,44 @@
 # ASUS ZenWiFi BT10 Boost
 
-**[下载正式版 asus-2026.1（.pkgtb · 57.61 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.1) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb.sha256) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)
+仅适用于 **ASUS ZenWiFi BT10**。本项目基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)，集成 AdGuard Home 和 Sing Box，内核默认使用 BBR 和 FQ。
 
-适用于 **ASUS ZenWiFi BT10**，基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)。主路由仅使用集成的 AdGuard Home 提供 DNS 服务，默认由华硕 DHCP 分配地址。内核默认启用 BBR 和 FQ。Sing Box 提供代理上网和远程回家功能，默认关闭。
+**[下载 asus-2026.1 固件（.pkgtb，57.61 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb)** · [下载 SHA-256 校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb.sha256) · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.1) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)
 
-**本次更新**　移除了华硕后台「家长管理」中的原厂 AdGuard 选项卡。要管理 DNS 过滤，请在主路由打开 [外部网络 (WAN) → 互联网连接 → DNS → AdGuard Home](docs/network.md#adguard-home-管理入口)。已有的 AdGuard Home 设置和入口不受此次菜单调整影响。
+管理页完整版本为 `3.0.0.6.102_39437-sb11410-asus-2026.1`。[固件更新](docs/updates.md#华硕固件)需手动下载并上传，原厂在线检查、自动升级和安全升级已禁用。
 
-固件完整版本为 **`3.0.0.6.102_39437-sb11410-asus-2026.1`**。本次更名沿用 2026 年第 1 版的序号。后续版本按[年度编号规则](docs/updates.md#固件版本号)发布。
+## 刷机前必读
+
+> [!WARNING]
+> **先断开 WAN 网线，隔离访客和其他不可信设备。** 默认防火墙允许从 WAN 和访客网访问 AdGuard Home 的 HTTP 管理端口 `17300`，实际可达性还取决于上游网络和隔离策略。初始用户名和密码均为 `admin`，HTTP 会明文传输凭据。请在可信局域网内先[修改账号和密码](docs/network.md#adguard-home-管理入口)，限制外部访问后再联网。
+
+- **无线兼容性尚未实机验证。** 本版只打包了 `6726b0` 无线固件，未包含原厂 39437 镜像另带的 `6717a0`。依赖无线回程且无法现场恢复的设备请暂缓升级。
+- **先准备恢复方案。** 备份配置，保存[原厂固件](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_bios/)，核对[固件空间](docs/updates.md#固件空间)。软件测试无法确认实机刷写、组网、硬件加速或紧急恢复结果。
 
 ## 安装与升级
 
-> [!WARNING]
-> **刷机前请断开 WAN 网线并隔离访客网络。** AdGuard Home 的 HTTP 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请在可信局域网内先[修改账号和密码](docs/network.md#adguard-home-管理入口)，限制外部访问后再联网。HTTP 会明文传输凭据。
+1. 将本页的 `.pkgtb` 和 `.sha256` 下载到同一目录。在该目录下用 Linux 执行以下命令，只有结果为 `OK` 才继续。
 
-1. 备份配置，核对[固件空间](docs/updates.md#固件空间)，准备[华硕恢复工具](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。
-2. 从同一正式版的附件下载 BT10 固件和对应的 `.sha256` 文件。将两者放在同一目录，在 Linux 下运行 `sha256sum -c BT10_*.pkgtb.sha256`，若结果不是 `OK`，请停止安装。
-3. 在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。请勿上传 GitHub 自动生成的源码压缩包。
-4. 首次初始化或恢复出厂后，使用 `192.168.123.1` 登录主路由。新配置默认每天 **05:00** 重启，其他选项见[出厂设置](docs/network.md#出厂设置)。保留配置升级时沿用原地址和已有设置。
+   ```sh
+   sha256sum -c BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb.sha256
+   ```
 
-R31 已有两台 BT10 无线组网成功的实机反馈。asus-2026.1 沿用相同的[首次组网流程](docs/network.md#aimesh-无线组网)，本版按项目源码仅打包 `6726b0` 无线固件，原厂包另带的 `6717a0` 未包含在内。尚未确认所有硬件批次的兼容性。依赖无线回程且无法现场恢复的设备请暂缓升级。本版尚未在实机上验证刷写、组网、重启回连或紧急恢复。
+2. 通过有线连接登录华硕后台，在 **系统管理 → 固件升级** 中上传 `.pkgtb`。校验文件和 GitHub 源码压缩包均不能用于刷机。
+3. 首次初始化或恢复出厂后，主路由默认地址为 `192.168.123.1`。保留配置升级时先尝试原地址。登录后核对完整版本号、管理凭据和[网络设置](docs/network.md#出厂设置)。新配置默认每天按路由器当地时间 **05:00** 重启。
 
 ## 首次使用
 
-- **广告过滤**　主路由默认启用[五个在线订阅](docs/network.md#adguard-home-默认值)。整机重启后，路由器联网并校时才会下载规则到内存。加载前对应列表暂不生效。AP 和 AiMesh 子节点不启动 AdGuard Home。
-- **代理上网**　在 **VPN → Sing Box → 节点管理** 添加或导入 VLESS、Hysteria 2 节点，测试并保存。确认 **接入设置** 后点 **启用代理**。新配置默认选中 **同时启用**，手动代理的 HTTP 和 SOCKS5 共用端口 `7890`，透明代理按策略接管主网设备的公网 TCP 和 UDP 流量。
-- **地区分流**　默认使用全局代理。要让不同地区走不同节点，在 **流量策略 → 地区分流** 中为每个地区选择直连、跟随主节点或固定节点，再点 **保存策略**。切换主节点不会改变固定出口。[查看配置示例](docs/sing-box/README.md#地区规则)
-- **DNS 路径**　启用代理后，AdGuard Home 的上游 DoH 始终走主节点，包括设备直连或地区使用固定出口的情况。主节点故障时暂停上游查询，主动停用代理后恢复直连。
+**DNS 与广告过滤**　主路由由 AdGuard Home 独立提供 DNS，默认由华硕 dnsmasq 分配 DHCP 地址。管理入口在 **外部网络 (WAN) → 互联网连接 → DNS → AdGuard Home**。家长管理中已移除原厂 AdGuard 标签。AP 和 AiMesh 子节点不启动 AdGuard Home。首次启动和整机重启后，[默认过滤列表](docs/network.md#adguard-home-默认值)要等联网、校时并下载成功才生效。
 
-## 更新方式
+**代理与远程回家**　在主路由打开 **VPN → Sing Box**。新配置默认关闭代理，联网校时后仍会自动安装主程序。后续升级需要手动确认。启用代理前请核对[接入范围](docs/sing-box/README.md#接入范围)，默认模式会同时启用透明代理和无需认证的手动代理端口。
 
-| 项目 | 更新方式 |
+## 按任务查阅
+
+| 要做的事 | 操作指南 |
 | --- | --- |
-| 固件 | 通过 [GitHub Releases](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases) 下载并手动上传。原厂在线检查、自动升级、强制升级和安全升级已禁用，请定期查看[华硕安全公告](https://www.asus.com/content/asus-product-security-advisory/)。 |
-| Sing Box 主程序 | 首次联网校时后自动安装[项目清单中的最新稳定版](docs/updates.md#sing-box-主程序)，即使代理关闭也会下载。此后每天检查版本，发现新版后点 **升级**，核对目标版本后点 **确认升级**。 |
-| 地区与补强规则 | 内置 DB-IP、DustinWin 和 Loyalsoldier 规则。地区分流运行且已校时时，每 24 小时检查一次。 |
-| 广告过滤列表 | 默认每 24 小时更新，下载失败会自动重试。 |
-
-## 详细文档
-
-- [局域网与 DNS](docs/network.md) · 出厂设置、DHCP、AdGuard Home、VPN 和解析故障
-- [Sing Box 客户端](docs/sing-box/README.md) · [桌面预览](docs/sing-box/desktop.png)、[手机预览](docs/sing-box/mobile.png)、中转和分流
-- [远程回家与分享](docs/sing-box/sharing.md) · 服务端、公网权限、二维码和第三方客户端
-- [更新与存储](docs/updates.md) · 固件限制、离线缓存和规则同步
-- [构建与组件来源](docs/build.md) · [回归测试](docs/testing.md)
+| 更改登录地址、配置 DHCP 或排查 DNS | [局域网与 DNS](docs/network.md) · [AiMesh 无线组网](docs/network.md#aimesh-无线组网) |
+| 导入节点、设置中转或按地区选择出口 | [Sing Box 客户端](docs/sing-box/README.md) · [地区规则](docs/sing-box/README.md#地区规则) |
+| 从外网访问家中设备、分享连接 | [远程回家与分享](docs/sing-box/sharing.md) |
+| 查看更新条件、检查缓存和存储空间 | [更新与存储](docs/updates.md) · [正式版编号](docs/updates.md#固件版本号) |
+| 构建、复核镜像或运行测试 | [构建与组件来源](docs/build.md) · [回归测试](docs/testing.md) |
 
 [项目许可证](LICENSE) · [第三方许可](docs/build.md#许可证) · [IP Geolocation by DB-IP](https://db-ip.com/)

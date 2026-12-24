@@ -1,111 +1,136 @@
 # 构建与组件来源
 
-[返回首页](../README.md) · [镜像空间与缓存](updates.md#固件空间) · [回归测试](testing.md)
+[返回首页](../README.md) · [固件空间](updates.md#固件空间) · [回归测试](testing.md)
 
-> [!IMPORTANT]
-> asus-2026.1 的镜像检查结果见[软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)。本次沿用上一版的分阶段构建目录，重新编译版本相关组件、更新管理页面并重新打包。构建时补齐主机依赖，使用 QEMU 运行网页工具，调整链接路径和文件权限，并从同版本原厂包补入下列三个文件。尚未验证单条命令从干净环境完成全量构建。
->
-> asus-2026.1 的实机刷写、组网、硬件加速和紧急恢复仍待验证。无线组网成功的实机反馈来自 R31。R32 使用已有的分阶段构建环境增量打包，并做过软件仿真，尚未验证从干净检出到可启动固件的完整流程。
->
-> 构建 R32 时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个补件未随本项目新增分发到源码树中。可从[华硕 39437 原厂 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/FW_ZenWiFi_BT10_300610239437.zip?model=ZenWiFi%20BT10) 提取，归档 SHA-256 为 `c180fe149007b0d9909e4002f5a27df81ad02616678949813ebd6d2617db5f02`。
+## asus-2026.1 的构建范围
+
+| 项目 | 本版取值 |
+| --- | --- |
+| 机型与构建目标 | ASUS ZenWiFi BT10，`96766GW.BT10` |
+| 运行时版本 | `3.0.0.6.102_39437-sb11410-asus-2026.1`，`RT_RCNO` 为 `NULL` |
+| 手动升级文件 | `BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb` |
+| 验收记录 | [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md) |
+
+本版复用了分阶段编译的工作目录，重新生成版本信息，编译 `libshared.so` 和 U-Boot，更新管理页面后重新打包。构建中补齐了宿主机依赖，调整了工具路径和文件权限，借助 QEMU 运行 32 位网页工具，并补入下文列出的三个原厂文件。**从干净检出到完整镜像的一次性构建尚未验证。**
+
+无线固件使用源码提供的 `6726b0`。原厂 39437 升级包另含 `6717a0`，本版未包含。软件验收未覆盖实机刷写、无线组网、硬件加速或紧急恢复。
 
 ## 构建准备
 
-**目标**为 `96766GW.BT10`，用户空间为 32 位 ARM softfp。建议在独立的 Linux x86_64 环境用普通用户构建。验证环境为 Debian 13。
+使用普通用户在 Linux x86_64 上构建。此次使用 Debian 13，主要用户空间程序面向 ARMv7 softfp。以下命令从仓库根目录用 Bash 执行。工具链和构建副本分别使用独立目录，路径仅使用英文字母、数字、斜杠、点、下划线和连字符。
 
-- **依赖**见[华硕说明](../asuswrt/README.TXT)。准备 GNU Make、GCC/G++、Bash、Git、Python 3、curl、Autoconf、Automake、Libtool、Flex、Bison、gawk、bc、CMake、gettext、rsync、cpio、xxd、设备树编译器、U-Boot 工具及 ncurses、zlib、LZO、liblzma（Debian 的 liblzma-dev）、UUID、libelf 等开发包。
-- **工具链**位于 `asuswrt/release/src-rt-5.04behnd.4916/toolchains/brcm/`。官方包中三个 GCC 10.3 压缩包只有 Git LFS 指针。测试使用 [Asuswrt-Merlin/am-toolchains](https://github.com/Asuswrt-Merlin/am-toolchains) 同版本工具链，未确认与原始二进制逐字节一致。
-- **AdGuard Home** 使用 Go 1.27.5、Node.js 24、npm 和 GNU patch。首次编译需要能下载 Go 模块和 npm 锁定的依赖。[构建脚本](../asuswrt/release/src/router/adguardhome/build-bt10.sh) 校验仓库内的 `AdGuardHome-1.0.3.tar.gz`，应用 `bt10/native.patch`、`bt10/settings.go` 和 `bt10/subscriptions.go`，编译原生面板和 ARMv7 程序。
-- **广告过滤列表**仅打包默认订阅配置。构建时无需下载任何列表。路由器校时后由 AdGuard Home 在线获取，详情见[网络说明](network.md#adguard-home-默认值)。
+- **宿主工具**　准备 GNU Make、GCC/G++、Bash、Git、Python 3、Perl、curl、patch、Autoconf、autoconf-archive、Automake、Libtool、Flex、Bison、gawk、bc、CMake、gettext、autopoint、rsync、cpio、xxd、pkg-config、设备树编译器、U-Boot 工具、unzip 和 SquashFS 工具。开发库包括 ncurses、zlib、LZO、liblzma、UUID、libelf、libltdl 和 OpenSSL。另见[华硕原始依赖说明](../asuswrt/README.TXT)和[SDK 预检](../asuswrt/release/src-rt-5.04behnd.4916/build/prebuild_checks.mk)。
+- **网页工具**　`LnxCodePrep`、`LnxDictPrep`、`LnxHtmlEnumDict`、`LnxHtmlPrep` 和 `LnxRmvTabs` 需要 32 位 x86 运行环境。此次在 Debian 上使用 `qemu-i386` 和 `libc6-i386`、`lib32gcc-s1`、`lib32stdc++6` 提供的加载器与运行库。网页处理结束后检查日志、残留的 `.new` 文件及页面功能，尤其要检查含长行的 JavaScript。
+- **AdGuard Home**　准备 Go 1.27.5、Node.js 24、npm 和 GNU patch。首次编译需要下载 Go 模块与 npm 依赖。[构建脚本](../asuswrt/release/src/router/adguardhome/build-bt10.sh)校验 `AdGuardHome-1.0.3.tar.gz`，应用 `bt10/native.patch`、`bt10/settings.go` 和 `bt10/subscriptions.go`，编译面板和 ARMv7 主程序。
 
-## 构建命令
+### 交叉工具链
 
-在本仓库根目录用 Bash 执行以下命令。工具链和构建目录需放在仓库以外，使用不含空格的路径。
+[SDK 工具链目录](../asuswrt/release/src-rt-5.04behnd.4916/toolchains/brcm/)的三个 GCC 10.3 归档在本仓库中均为 Git LFS 指针。以下命令获取本次使用的 [Asuswrt-Merlin 工具链](https://github.com/Asuswrt-Merlin/am-toolchains)。未确认它和华硕原始二进制逐字节相同。
 
 ```bash
-git clone --filter=blob:none --sparse https://github.com/Asuswrt-Merlin/am-toolchains.git "$HOME/am-toolchains"
-git -C "$HOME/am-toolchains" sparse-checkout set \
+toolchain="$HOME/am-toolchains"
+git clone --filter=blob:none --no-checkout https://github.com/Asuswrt-Merlin/am-toolchains.git "$toolchain"
+git -C "$toolchain" sparse-checkout set --cone \
   brcm-arm-hnd/crosstools-{arm_softfp,arm,aarch64}-gcc-10.3-linux-4.19-glibc-2.32-binutils-2.36.1
-git -C "$HOME/am-toolchains" checkout --detach 534d20bd56e90838e4aeeacfcd9cb80199545ac1
-tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
-"$HOME/bt10-build/bt10-make" bt10
+git -C "$toolchain" checkout --detach 534d20bd56e90838e4aeeacfcd9cb80199545ac1
 ```
-
-[准备脚本](../tools/prepare-bt10.sh) 复制本地 Git 的当前提交，恢复 Git 未保存的空目录，并在副本里替换固定工具链路径。未提交的修改不会被复制。主机 GCC 14 及以上版本会使用兼容旧源码的主机编译参数。构建入口为 `asuswrt/release/src-rt-5.04behnd.4916` 下的 `make SHELL=/bin/bash bt10`。华硕的构建过程会改写文件和 Git 标签，建议保留独立副本。
-
-完整固件版本为 `3.0.0.6.102_39437-sb11410-asus-2026.1`。打包后请核对镜像内的版本信息和文件名。正式版文件名为 `BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb`，对应的校验文件在原文件名后追加 `.sha256`。
-
-华硕网页处理工具使用 32 位 x86 可执行文件，需要 i386 的 glibc、libgcc 和 libstdc++。主机无法直接执行时，可使用 QEMU i386 和对应的 32 位动态加载器。分阶段构建时，应先构建 zlib 和 curl，再构建 rc。BT10 的两个更新程序依赖这些库及 zlib 生成的 `zconf.h`。
 
 ## 正式版编号
 
-仓库根目录的 [VERSION](../VERSION) 固定当前正式版标签。准备脚本从检出的提交读取该文件，设置 `RCNO=` 和 `EXTENDNO=39437-sb11410-<标签>`。重建已有版本无需查询网络或更改序号。
+[VERSION](../VERSION) 固定当前提交的发布标签。重建本版只需检查下面两个值，无需查询 GitHub 或重新编号。
 
-发布新版本时，用已登录的 GitHub CLI 查询本仓库的 Releases。以下命令分别预览下一版、将该编号写入 `VERSION`，以及检查传给 Make 的扩展版本。
+```bash
+python3 tools/bt10-version.py current
+python3 tools/bt10-version.py extendno
+```
+
+本版分别输出 `asus-2026.1` 和 `39437-sb11410-asus-2026.1`。仅在准备**新的正式版**时，使用已登录的 GitHub CLI 查询 Releases，再写入新编号。
 
 ```bash
 python3 tools/bt10-version.py next
 python3 tools/bt10-version.py prepare
-python3 tools/bt10-version.py extendno
 ```
 
-[编号脚本](../tools/bt10-version.py) 以 UTC 年份为准，只统计已经公开发布且标签符合 `asus-YYYY.N` 的正式版。新年从 1 开始，同年取已发布的最大序号加 1。草稿和预发布不计入，正式发布前重复执行 `prepare` 会得到同一编号。查询失败或编号将倒退时，脚本停止并保留原文件。
+[编号脚本](../tools/bt10-version.py)按 UTC 年份统计标签为 `asus-YYYY.N` 的已发布正式版，排除草稿和预发布。同年取最大序号加一，新年从 1 开始。发布记录和年份不变时，重复准备得到同一编号。查询失败或编号将倒退时保留原文件。准备新版本后先提交 `VERSION` 和源码，发布前再次确认 `next` 与 `current` 一致。发布成功后 `next` 会指向下一版。
 
-请先提交 `VERSION` 和源码，再运行构建准备脚本。发布前再次核对 `next` 与 `current` 一致。发布时使用 `VERSION` 中的标签，附上同一镜像的校验文件和验收报告。
+## 构建命令
+
+[准备脚本](../tools/prepare-bt10.sh)检查三个交叉编译器，复制当前 Git 提交并恢复空目录。它在副本中调整工具链路径，为 GCC 14 及以上版本设置宿主编译兼容参数，并生成带 `RCNO=` 和 `EXTENDNO` 的 `bt10-make`。未提交的文件不会进入构建副本。下列 `build` 目录必须尚不存在。
+
+```bash
+set -e
+umask 022
+build="$HOME/bt10-build"
+tools/prepare-bt10.sh "$build" "$HOME/am-toolchains/brcm-arm-hnd"
+sdk="$build/asuswrt/release/src-rt-5.04behnd.4916"
+profile="$sdk/targets/96766GW"
+export BT10_AGH_BINARY="$build/AdGuardHome-armv7"
+sh "$build/asuswrt/release/src/router/adguardhome/build-bt10.sh" "$BT10_AGH_BINARY"
+"$build/bt10-make" bt10
+```
+
+这是 SDK 构建入口。分阶段排错时可分别调用 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标，需先有 BT10 配置和相应依赖。BT10 的 [rc 规则](../asuswrt/release/src/router/Makefile)已声明 `zlib`、`curl` 依赖。若编译更新程序时缺少 `zconf.h`，请检查 zlib 的配置和构建日志。
+
+### 原厂补件与最终打包
+
+本版另从[华硕 39437 原厂升级 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/FW_ZenWiFi_BT10_300610239437.zip?model=ZenWiFi%20BT10)提取 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。准备脚本不会自动提取。将 ZIP 保存为 `$HOME/FW_ZenWiFi_BT10_300610239437.zip`，使用前面的 `build` 和 `profile` 变量。以下步骤适用于已完成用户空间安装、`fs.install` 已就绪的构建副本。
+
+```bash
+set -e
+stock="$HOME/FW_ZenWiFi_BT10_300610239437.zip"
+echo "c180fe149007b0d9909e4002f5a27df81ad02616678949813ebd6d2617db5f02  $stock" | sha256sum -c -
+work=$(mktemp -d)
+unzip -p "$stock" '*.pkgtb' > "$work/stock.pkgtb"
+dumpimage -l "$work/stock.pkgtb"
+dumpimage -T flat_dt -p 1 -o "$work/rootfs.img" "$work/stock.pkgtb"
+unsquashfs -d "$work/root" "$work/rootfs.img" usr/sbin/dhd bin/FcStats.sh usr/sbin/public.pem
+export BT10_STOCK_ROOT="$work/root"
+```
+
+在构建副本的 [targets/buildROOTFS](../asuswrt/release/src-rt-5.04behnd.4916/targets/buildROOTFS) 中，找到 `mksquashfs_img` 函数。把下面三条命令放在检查 `BUILD_NAME` 为 BT10 且存在 `bt10-core` 的分支内，在生成排序文件前执行。这样可避免前面的二进制处理步骤改动补件。
+
+```bash
+install -m 755 "${BT10_STOCK_ROOT:?}/usr/sbin/dhd" "$TARGET_FS/usr/sbin/dhd" || exit 1
+install -m 755 "$BT10_STOCK_ROOT/bin/FcStats.sh" "$TARGET_FS/bin/FcStats.sh" || exit 1
+install -m 644 "$BT10_STOCK_ROOT/usr/sbin/public.pem" "$TARGET_FS/usr/sbin/public.pem" || exit 1
+```
+
+确认 `$profile/fs.install/usr/sbin/bt10-core` 已安装，并且内核、模块、设备树和引导程序都已构建，再在同一 Bash 会话中执行 `"$build/bt10-make" mk-strips buildimage`。应在[解包验收](testing.md#校验并解包固件)时逐一用 `cmp` 对照原件。仅发布 `$profile` 下以 `_nand_squashfs.pkgtb` 结尾的 BT10 文件，并附上对应的 `.sha256` 和验收报告。在镜像目录内运行 `sha256sum "$name" > "$name.sha256"`，其中 `name` 为不含路径的固件文件名。不要把带 `_loader` 的镜像用作管理页升级文件。
 
 ## 打包与验证范围
 
-构建阶段由 [dnsmasq-install](../asuswrt/release/src/router/Makefile) 调用 [install.sh](../asuswrt/release/src/router/adguardhome/install.sh)，编译并安装 BT10 版 AdGuard Home 和订阅配置。可通过 `BT10_AGH_BINARY` 指定上述脚本预编译的 ARMv7 程序。原版归档保留用于核验来源，不能替代受管版本。
-
-[sing-box 安装脚本](../asuswrt/release/src/router/singbox/install.sh) 在构建机验证上游归档和许可证，安装规则与许可文件，并清理旧构建残留的可执行文件。固件内置下载器 `bt10-core`，运行时将校验通过的 sing-box 安装到 `/var/run/bt10-singbox/core/sing-box`。
-
-此前已分阶段验证 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核提供双栈 REDIRECT、owner 和 IPsec policy 匹配。iptables 1.4.12.2 额外安装 `libip6t_REDIRECT.so`。QEMU ARM 动态加载器可解析 `rc` 所需的共享库，安装后的 ARMv7 AdGuard Home 已在 QEMU 下运行。
-
-镜像使用以下无损压缩方案。
-
-- BT10 的 NAND 启动包改用 U-Boot 已支持的 LZMA 压缩内核。保留 BT10 和 96766 回退设备树、U-Boot 设备树、ATF 和 U-Boot，省去 20 份其他板型的 Linux 设备树。
-- [主机构建工具](../asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs/)对 1 MiB 的 SquashFS 数据块试用多组 XZ 参数和 ARM BCJ 过滤，逐块保留最短结果。BT10 的内核增加相应的解码支持。该步骤会增加主机打包耗时。
-- [内置地区规则](../asuswrt/release/src/router/singbox/geo/SOURCES.md)保留 SRS v2 和 zlib 格式，使用存储块交给外层 XZ 压缩。安装脚本核对原文件哈希和每个文件的解码内容。JFFS 上的定时更新仍使用原有格式。
+- `dnsmasq-install` 调用 [AdGuard Home 安装脚本](../asuswrt/release/src/router/adguardhome/install.sh)。可复用上面编译的 `BT10_AGH_BINARY`，未设置时会现场编译。上游预编译包仅供核验，缺少 BT10 的配置和 DHCP 保护。五个默认过滤订阅随配置安装，规则正文联网校时后下载到内存。
+- [sing-box 安装脚本](../asuswrt/release/src/router/singbox/install.sh)校验归档并安装规则和许可证，移除暂存目录里的旧主程序。固件内置 `bt10-core`，首次联网校时后按[项目清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)下载 Linux ARMv7 稳定版。最低支持版本为 1.14.10，升级流程见[更新与存储](updates.md)。
+- NAND 启动镜像包含 ATF、U-Boot、U-Boot 设备树、LZMA 内核和 96766、BT10 两份 Linux 设备树。[SquashFS 工具](../asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs/)对 1 MiB 数据块比较多组 XZ 参数，包括 ARM BCJ 过滤，逐块选取最短结果。
+- [地区规则打包脚本](../asuswrt/release/src/router/singbox/geo/stage.py)将 SRS v2 的 zlib 数据改用存储块，交给外层 XZ 压缩，并逐个比对解码后的内容。
 
 ## 内核与队列
 
-BT10 的[机型构建配置](../asuswrt/release/src-rt/Makefile)将 **BBR** 和 **FQ** 编入内核。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 和 FQ-CoDel 仍然可用。其他机型沿用各自的配置。
+本版采用 Linux 4.19.294。更换内核前需确认 Broadcom 无线驱动和 Tuxera 文件系统模块的兼容性。[机型配置](../asuswrt/release/src-rt/Makefile)为 BT10 编入 BBR 和 FQ，并将它们设为默认值。CUBIC 和 FQ-CoDel 也已编入。构建后从仓库根目录检查内核配置。
 
-BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建立的 TCP 出站连接。普通 NAT 转发的 TCP 拥塞控制由两端设备决定，UDP 和 QUIC 也不会因此改用内核 TCP BBR。华硕 QoS 可以为接口单独配置队列，多队列接口、虚拟接口和硬件加速路径也可能使用其他队列。
-
-本版保留华硕 39437 的 **Linux 4.19.294**。Broadcom 的预编译 Wi-Fi 模块依赖厂商数据结构和内核符号，Tuxera 文件系统模块绑定该版本。上游 4.19 系列已停止维护。升级需要兼容新版内核的板级支持和驱动，并在 BT10 上验证启动、无线、交换及硬件转发。
-
-可在构建主机执行以下命令检查生成的配置。
-
-```sh
-sh tools/check-bt10-bbr.sh "$HOME/bt10-build/asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19/.config"
+```bash
+sh tools/check-bt10-bbr.sh "$sdk/kernel/linux-4.19/.config"
 ```
 
-在运行本固件的 BT10 上，无参数运行[只读检查脚本](../tools/check-bt10-bbr.sh)可核对内核配置、运行时默认值和接口队列。也可用下列命令查看，前两项预期依次为 `bbr` 和 `fq`。
+在实机上可将[检查脚本](../tools/check-bt10-bbr.sh)复制到路由器，无参数运行 `sh check-bt10-bbr.sh`，检查 `/proc/config.gz`、TCP 拥塞控制和默认队列。装有 `tc` 时还会列出接口队列。
 
-```sh
-cat /proc/sys/net/ipv4/tcp_congestion_control
-cat /proc/sys/net/core/default_qdisc
-tc qdisc show
-```
+BBR 作用于路由器本机发送的 TCP 连接，例如 sing-box 的 TCP 出站。普通 NAT 转发连接的拥塞控制由两端设备决定。UDP 和 QUIC 不使用内核 TCP BBR。华硕 QoS、多队列网卡、虚拟接口和硬件加速可能改变实际排队路径。
 
 ## 版本与来源
 
-| 组件 | 集成版本 | 来源 |
-| --- | --- | --- |
-| ASUSWRT | 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 压缩包](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
-| AdGuard Home | v1.0.3 | [官方发行版](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) · [上游归档、BT10 修改与配置](../asuswrt/release/src/router/adguardhome/) |
-| sing-box | 首次安装时读取 [bt10-core 清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)中的最新 Linux ARMv7 稳定版，后续升级需确认 | [官方稳定版](https://github.com/SagerNet/sing-box/releases/latest) · [二进制、源码与校验说明](../asuswrt/release/src/router/singbox/SOURCES.md) |
-| 地区分流 | DB-IP Country Lite，内置 2026-12，按月更新，250 个国家和地区 | [IP Geolocation by DB-IP](https://db-ip.com/) · [离线规则、CC BY 4.0 授权及复现方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
-| 分流补强 | DustinWin 代理域名、中国大陆域名及 IP，Loyalsoldier 中国大陆 IP | [快照来源、许可证与复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
-| DNS 过滤规则 | 五个默认订阅，规则文件仅存于内存 | [订阅配置](../asuswrt/release/src/router/adguardhome/AdGuardHome.yaml) · [来源记录](../asuswrt/release/src/router/adguardhome/SOURCES.txt) |
+| 组件 | 本版来源与范围 |
+| --- | --- |
+| ASUSWRT 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 源码 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
+| AdGuard Home v1.0.3 | [上游归档、BT10 修改与配置](../asuswrt/release/src/router/adguardhome/) · [默认订阅来源](../asuswrt/release/src/router/adguardhome/SOURCES.txt) |
+| sing-box | [最低版本源码和二进制、下载校验机制](../asuswrt/release/src/router/singbox/SOURCES.md) · [本地二维码组件](../asuswrt/release/src/router/singbox/qr/SOURCES.md) |
+| 地区分流 | [IP Geolocation by DB-IP](https://db-ip.com/)，Country Lite 2026-12，250 个地区代码。[转换方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
+| 分流补强 | DustinWin 代理域名、中国大陆域名及 IP，Loyalsoldier 中国大陆 IP。[快照和复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 
-原始华硕 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。可用 `git log --oneline` 找到独立的原始导入提交 `98ae5f2d8` 和 AdGuard Home 集成提交 `952cf82c2`。
+华硕 GPL 源码 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。前面提取补件使用的是另一个原厂升级 ZIP。
 
 ## 许可证
 
-补强规则的授权与原始归属见 [DustinWin 的 GPL v3 和 Loyalsoldier 的 CC BY-SA 4.0 说明](../asuswrt/release/src/router/singbox/feeds/NOTICE.txt)。
-
-根目录 [LICENSE](../LICENSE) 保留仓库原有授权。华硕和其他第三方代码遵循各自许可证，见 [ASUSWRT 授权说明](../asuswrt/License)、各源码目录、[sing-box 授权说明](../asuswrt/release/src/router/singbox/LICENSE) 及 [AdGuard Home 和过滤规则许可证](../asuswrt/release/src/router/adguardhome/licenses/)。
-
-StevenBlack 的部分上游数据有署名及非商业使用要求，详见[来源及许可说明](../asuswrt/release/src/router/adguardhome/licenses/StevenBlack-sources.txt)。
+- [项目许可证](../LICENSE)为 MIT。华硕及第三方组件各自适用对应的许可条款，参见 [ASUSWRT 授权说明](../asuswrt/License)和各软件包的许可文件。
+- AdGuard Home 使用 GPLv3。[过滤列表许可](../asuswrt/release/src/router/adguardhome/licenses/)按来源区分，StevenBlack 的部分数据有[署名和非商业使用要求](../asuswrt/release/src/router/adguardhome/licenses/StevenBlack-sources.txt)。
+- [sing-box 授权说明](../asuswrt/release/src/router/singbox/LICENSE)注明 GPLv3 或更新版本，并对衍生作品使用名称或暗示关联作出限制。[二维码组件](../asuswrt/release/src/router/singbox/qr/LICENSES.txt)采用 MIT 许可。
+- DB-IP 地区规则适用 [CC BY 4.0](../asuswrt/release/src/router/singbox/geo/NOTICE.txt)。[补强规则归属](../asuswrt/release/src/router/singbox/feeds/NOTICE.txt)分别为 DustinWin 的 GPLv3 和 Loyalsoldier 的 CC BY-SA 4.0。分发时应保留原始署名、许可和适用的源码说明。

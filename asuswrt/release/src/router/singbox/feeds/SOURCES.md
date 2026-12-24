@@ -16,25 +16,20 @@ Building the firmware does not contact either upstream repository.
 
 [DustinWin/ruleset_geodata](https://github.com/DustinWin/ruleset_geodata)
 publishes the [sing-box-ruleset assets](https://github.com/DustinWin/ruleset_geodata/releases/tag/sing-box-ruleset).
-The 2026-12-22 SRS files and matching JSON sources in the branch at
-`445504b9ac6552b02183f81c2c2aa69fd161c3cc` match the published GitHub
-release asset SHA-256 digests. The
-[build workflow](https://github.com/DustinWin/ruleset_geodata/blob/b36886f0df294f513478bdabfb13e219f7873294/.github/workflows/run.yml)
-schedules daily runs at 03:00 Asia/Shanghai and also accepts other triggers.
+The bundled SRS files and matching JSON sources come from revision
+`445504b9ac6552b02183f81c2c2aa69fd161c3cc` (2026-12-22).
 The repository publishes [GNU GPL version 3](GPL-3.0.txt).
 Keep the corresponding source, reproduction script and license available
 when redistributing the compiled files.
 
-[Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) publishes weekly
-on Thursdays. The release branch snapshot at
+The [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) release branch snapshot at
 `8ab0c3ed11e36face92230aebb10ef45c22c7df7` is dated 2026-12-17.
 The repository publishes [CC BY-SA 4.0](CC-BY-SA-4.0.txt). Retain attribution
 and the license when redistributing. The `cn` category uses BGP-announced
 prefixes from [gaoyifan/china-operator-ip](https://github.com/gaoyifan/china-operator-ip).
-DustinWin uses a broader combination of that project's RIR list and
-[IPNetDB](https://ispip.clang.cn/all_cn_ipv46.txt). The two lists overlap.
-They may disagree with geographic locations assigned by DB-IP. Domain
-suffixes in different categories can also overlap.
+The DustinWin and Loyalsoldier IP lists overlap and can differ from the
+locations assigned by DB-IP. Domain suffixes in different categories can
+also overlap.
 
 ## Offline reproduction
 
@@ -58,12 +53,12 @@ version 2 for the fields present here. For Loyalsoldier the script places
 the ordered lines of `text/cn.txt` in one version 1 `ip_cidr` rule. The
 result is identical to the published SRS version 1 file.
 
-## Runtime updates in R18
+## Runtime updates
 
 The [publisher](../../../../../../tools/publish-bt10-rules.py) checks both upstreams
-and mirrors one complete set per revision. The initial revision 2 corresponds
-to the four bundled files. Keep `FEEDS_BUILTIN` in sync when refreshing the
-snapshot. Existing version 1 JFFS slots remain readable. A device downloads
+and mirrors one complete set per revision. Revision 2 matches the four bundled files.
+Keep [`FEEDS_BUILTIN`](../geo/store.h) in sync when refreshing the snapshot.
+The router downloads
 [feeds.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/feeds.json)
 and only the changed `feeds/<sha256>.srs` objects from jsDelivr over HTTPS.
 It rejects redirects, stale revisions, same-revision changes to valid data,
