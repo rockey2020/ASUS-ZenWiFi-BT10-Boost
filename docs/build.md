@@ -3,9 +3,11 @@
 [返回首页](../README.md) · [镜像空间与缓存](updates.md#固件空间) · [回归测试](testing.md)
 
 > [!IMPORTANT]
-> R34 正式版使用已有的分阶段构建环境增量打包，尚未验证从干净检出到可启动固件的完整流程。无线组网成功的实机反馈来自 R31。R34 已进行软件仿真，实机刷写、组网、硬件加速和紧急恢复仍待验证。
+> R36 以核对过 SHA-256 的 [R34 正式镜像](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r34)为基线增量打包。重新构建 BT10 内核、相关用户程序和管理页面，沿用 R34 中的 ATF、U-Boot、设备树、无线驱动和其他未改动组件。启动包使用 SDK 演示密钥签名，未获华硕官方签名。
 >
-> 构建时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个补件未随本项目新增分发到源码树中。
+> 验收范围为代码检查、软件仿真和镜像回读。尚未验证从干净检出到可启动固件的完整流程，也未在 BT10 实机上验证升级校验、刷写、启动、无线回程、硬件加速和紧急恢复。无线组网成功的实机反馈来自 R31。
+>
+> R34 构建时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。R36 沿用这三个补件，源码树中未新增这些文件。
 
 ## 构建准备
 
@@ -49,7 +51,7 @@ BT10 的 curl 配置步骤会等待 OpenSSL 放入临时安装目录。直接构
 
 ## 内核与队列
 
-BT10 的[机型构建配置](../asuswrt/release/src-rt/Makefile)将 **BBR** 和 **FQ** 编入内核。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 仍然可用。主分支还将 HTB、FQ-CoDel、CAKE、ingress、matchall、mirred 和 IFB 编入 BT10 内核，用于[可选的 WAN 低延迟队列](latency.md)。其他机型沿用各自的配置。
+BT10 的[机型构建配置](../asuswrt/release/src-rt/Makefile)将 **BBR** 和 **FQ** 编入内核。内核启动时将 TCP 默认拥塞控制设为 `bbr`，默认排队规则设为 `fq`。CUBIC 仍然可用。R36 保留 R34 内建的 HTB、FQ-CoDel、ingress、matchall、mirred 和 IFB，新增内建的 CAKE，供 [WAN 低延迟队列](latency.md)使用。其他机型沿用各自的配置。
 
 BBR 作用于由路由器本机控制发送的 TCP 连接，例如 sing-box 建立的 TCP 出站连接。普通 NAT 转发的 TCP 拥塞控制由两端设备决定，UDP 和 QUIC 也不会因此改用内核 TCP BBR。华硕 QoS 可以为接口单独配置队列，多队列接口、虚拟接口和硬件加速路径也可能使用其他队列。
 

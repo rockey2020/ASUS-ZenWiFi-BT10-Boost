@@ -12,6 +12,8 @@ python3 -B tools/test-bt10-defaults.py --lib "${ROOTFS:?}/usr/lib/libshared.so"
 
 [默认表检查](../tools/test-bt10-defaults.py)覆盖系统、防火墙、网络监控、NAT、QoS、无线和 WPS。实机还需分别检查恢复出厂后的[默认值](network.md#出厂设置)和保留设置升级后的自定义值。重点验证 PPPoE 向导、地区设置和 AiMesh 配对后的变化。
 
+向上面的命令追加 `--r34 /path/to/r34/usr/lib/libshared.so` 可逐项比较 R34 的 1,591 条记录。除 R36 新增的四个默认值为 0 的配置项，还会检查旧记录的顺序、重复项、值和字段元数据。
+
 ## 低延迟队列与回程
 
 在仓库根目录运行。需要 Linux、C 编译器、Python 3、json-c 开发包、Python Playwright 和 Chromium。若使用 SDK 的 json-c，请将 `JSON_C_FLAGS` 指向实际头文件目录和静态库。前两项以主机接口替代 NVRAM 和驱动，执行实际的管理页、状态处理器和 SmartHaul 代码。管理页测试默认读取源码，指定 `BT10_WWW="$ROOTFS/www"` 可改测打包后的页面和脚本。
@@ -32,7 +34,17 @@ cc -O2 -Wall -Wextra -Werror tools/test-bt10-sqm.c -o "$out/queues"
 "$out/policy" --netns
 ```
 
-队列回归发送 IPv4 和 IPv6 报文，检查外部队列保护、已占用的 IFB、接口改名、速率更新、部分失败重试及清理。策略测试模拟连续过载和绕过，再启动实际控制进程，检查原厂 QoS 变化和退出。另按[低延迟说明](latency.md)在 BT10 验证实际流量覆盖和满载延迟，记录丢包和吞吐。软件仿真无法替代硬件卸载、无线驱动和双机配对验收。
+队列回归发送 IPv4 和 IPv6 报文，检查跨接口重定向、入口队列被接管、非默认过滤链、IFB 改名与编号复用、状态文件异常、速率更新和部分失败撤销。测试在 HTB 与 CAKE 安装和拆除的 28 个位置强制终止工作进程，再用独立进程的状态验证恢复。策略测试模拟连续过载和绕过，再启动实际控制进程，检查原厂 QoS 变化和退出。另按[低延迟说明](latency.md)在 BT10 验证实际流量覆盖和满载延迟，记录丢包和吞吐。软件仿真无法替代硬件卸载、无线驱动和双机配对验收。
+
+### ARM 4.19 兼容性回归
+
+BT10 的 Linux 4.19 按句柄删除 matchall 规则会返回 `EOPNOTSUPP`，仅跑新版内核会漏掉这个故障。用 [ARM 4.19 测试脚本](../tools/test-bt10-arm419.sh) 复测。脚本将解包固件中的 `ip`、`tc` 和运行库放进没有外部网卡的临时 ARMv7 虚拟机。它使用通用 Debian 内核，无法验证博通驱动和真实无线链路。
+
+准备 QEMU system ARM、GNU cpio、dpkg-deb、BT10 工具链、静态 ARMv7 BusyBox 和 [Debian 4.19.304-1 armmp 内核包](https://archive.debian.org/debian-security/pool/updates/main/l/linux/linux-image-4.19.0-26-armmp_4.19.304-1_armhf.deb)。脚本会核对内核包的 SHA-256。将 `ARMCC` 指向 SDK 的 `arm-linux-gcc`，使用完整路径。将 `ARM_BUSYBOX` 和 `ARM_KERNEL_DEB` 指向对应文件。
+
+```bash
+ARMCC="${ARMCC:?}" bash tools/test-bt10-arm419.sh "${ROOTFS:?}" "${ARM_BUSYBOX:?}" "${ARM_KERNEL_DEB:?}"
+```
 
 ## AiMesh 无线组网
 
@@ -46,7 +58,7 @@ python3 -B tools/test-bt10-onboarding.py
 
 ## IPTV 和传统访客网络表单
 
-在仓库根目录使用 Node.js 运行校验测试，分别检查源码和固件内的页面。测试覆盖三个 IPTV VLAN ID 字段以及访客网络上下行限速的粘贴、边界和停用场景。
+在仓库根目录使用 Node.js 运行校验测试，分别检查源码和固件内的页面。另测主路由管理端口冲突，包含 OpenVPN TCP 与 UDP 的区别。测试覆盖三个 IPTV VLAN ID 字段以及访客网络上下行限速的粘贴、边界和停用场景。
 
 ```bash
 node tools/test-bt10-forms.cjs
@@ -102,7 +114,7 @@ python3 adguardhome/tests/network.py "$ADGUARD_HOME"
 - [启动测试](../asuswrt/release/src/router/adguardhome/tests/startup.py) 验证首次校时地址选择。[订阅测试](../asuswrt/release/src/router/adguardhome/tests/subscriptions.py) 使用隔离网络和本地订阅源，验证未校时启动、部分失败重试、重启和用户设置。[DoH 测试](../asuswrt/release/src/router/adguardhome/tests/doh.py) 在隔离网络中用测试证书模拟 3 个上游和 6 个引导地址，检查 DNSSEC 请求标志、速率设置、日志和统计周期，以及实际写入。
 - [DHCP 回归测试](../asuswrt/release/src/router/adguardhome/tests/dhcp/test.py) 提取实际的华硕配置生成函数并模拟 NVRAM，检查主路由的出厂默认值、普通启动、恢复出厂和 HTTPS 证书地址参数。可额外传入主机版 dnsmasq 路径，用 `--test` 检查生成的配置。
 - [解析和过滤测试](../asuswrt/release/src/router/adguardhome/tests/smoke.py) 检查配置、正常域名、广告域名、DNS 协议、DHCP 端口和管理接口访问限制。
-- [网络测试](../asuswrt/release/src/router/adguardhome/tests/network.py) 用实际监听地址和防火墙生成函数测试主网、访客网、WAN 桥和模拟 VPN 接口，核查服务中断、移除 NAT 后的 53、853 和对照端口。主机单组命名空间把测试进程组映射为 0，仅用于客户端路径验证。
+- [网络测试](../asuswrt/release/src/router/adguardhome/tests/network.py) 用实际监听地址和防火墙生成函数测试主网、访客网、WAN 桥和模拟 VPN 接口，核查服务中断、移除 NAT 后的 53、853 和对照端口。还会从各独立接口访问本机和主 LAN 地址，检查双栈 TCP 17300 的管理边界。主机单组命名空间把测试进程组映射为 0，仅用于客户端路径验证。
 - [VPN 配置测试](../asuswrt/release/src/router/adguardhome/tests/vpn.py) 核对 PPTP、IPsec、WireGuard 的地址和 DNS 配置，以及 OpenVPN 自定义推送中的旧版 DNS、DNS6 和新版 `dns server` 选项。[双 WAN 测试](../asuswrt/release/src/router/adguardhome/tests/failback.py) 用两条隔离链路验证回切逻辑和路由清理。
 - 可运行 `python3 adguardhome/tests/dhcp/ipv6.py /path/to/dnsmasq` 验证真实 RA 和 DHCPv6 报文。程序需支持 DHCPv6 和 RA，使用 ARM 二进制时可传入调用 QEMU 的可执行包装脚本。
 
@@ -114,7 +126,9 @@ python3 adguardhome/tests/network.py "$ADGUARD_HOME"
 bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM_SYSROOT"
 ```
 
-该脚本检查目标程序解析 IPv4/IPv6、TCP/UDP、REDIRECT、owner 和 IPsec policy 参数的行为。规则实际生效还依赖内核。交叉验收在隔离的 ARMv7 Linux 6.12 虚拟机中使用 BT10 的 `rc` 启动器、iptables 安装包和 AdGuard Home，分别用 IPv4、IPv6 模拟上游验证主网、访客网及本机解析，并检查服务暂停、退出及 NAT 清空后的行为。BT10 的 Linux 4.19 内核验证范围为编译、符号和规则接口兼容性。另在隔离环境验证了 WireGuard 和 OpenVPN 隧道、PPTP 模拟接口和 IPsec ESP 数据包。未验证 PPTP 实际拨号、IKE 协商、Instant Guard 官方客户端或真机启动。
+该脚本检查目标程序解析 IPv4/IPv6、TCP/UDP、REDIRECT、owner 和 IPsec policy 参数的行为。规则实际生效还依赖内核。此前在隔离的 ARMv7 Linux 6.12 虚拟机中使用 BT10 的 `rc` 启动器、iptables 安装包和 AdGuard Home，分别用 IPv4、IPv6 模拟上游验证主网、访客网及本机解析，并检查服务暂停、退出及 NAT 清空后的行为。另在隔离环境验证了 WireGuard 和 OpenVPN 隧道、PPTP 模拟接口和 IPsec ESP 数据包。未验证 PPTP 实际拨号、IKE 协商、Instant Guard 官方客户端或真机启动。
+
+在 ARMv7 Debian Linux 4.19.304 虚拟机中，使用 iptables 1.4.12.2 测试 AdGuard Home 管理端口的 IPv4 和 IPv6 访问范围。先确认各接口都能连通两个测试端口。加载规则后，主网桥和本机能连接 TCP `17300`，独立访客桥、模拟 WAN 和路由型 VPN 接口受阻，对照端口 `17301` 仍可连接。此项测试使用模拟监听器。BT10 厂商内核 Linux 4.19.294 的验证范围为编译、符号和规则接口兼容性。
 
 ## sing-box 客户端与服务端
 

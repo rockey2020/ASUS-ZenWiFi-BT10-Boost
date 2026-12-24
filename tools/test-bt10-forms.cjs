@@ -54,3 +54,36 @@ for (const name of ['wl_bw_ul_x', 'wl_bw_dl_x'])
           ['', 'abc', '0', '0.09', '-1', 'NaN', 'Infinity', '1e3', '0x10', '1.2.3', ' 5', '.']);
 assert.deepEqual(failed, []);
 console.log('PASS', count, 'manual VLAN ID and legacy guest bandwidth cases');
+
+// The native AdGuard Home panel owns TCP 17300 only on a BT10 gateway.
+const state = read('state.js');
+const start = state.indexOf('function isPortConflict(');
+const end = state.indexOf('var isNotIE', start);
+assert(start >= 0 && end > start);
+const portCheck = state.slice(start, end);
+const portCtx = vm.createContext({
+    nodm_support: true, WebDav_support: false, ssh_support: true, openvpnd_support: true
+});
+vm.runInContext(portCheck, portCtx);
+for (const gateway of [true, false]) {
+    portCtx.bt10AdGuardHome = gateway;
+    for (const [service, proto] of [['ssh'], [undefined], ['openvpn', 'tcp-server'], ['openvpn', 'udp']]) {
+        for (const value of ['17299', '17300', '017300', '17301']) {
+            const message = portCtx.isPortConflict(value, service, proto);
+            if (gateway && Number(value) === 17300 && proto !== 'udp')
+                assert.match(message, /AdGuard Home/);
+            else
+                assert.equal(message, false);
+        }
+    }
+}
+console.log('PASS 32 panel port, role and TCP/UDP cases');
+
+if (process.argv[2]) {
+    const languageNames = text => text.split(/\r?\n/).filter(line => /^LANG_[A-Z]{2}=/.test(line));
+    const original = languageNames(fs.readFileSync(path.join(__dirname, '../asuswrt/release/src/router/www/Lang_Hdr'), 'utf8'));
+    const installed = languageNames(read('Lang_Hdr.txt'));
+    assert.deepEqual(installed.slice().sort(), original.sort());
+    assert.equal(installed[0], 'LANG_EN=English');
+    console.log('PASS', installed.length, 'firmware language names in UTF-8');
+}

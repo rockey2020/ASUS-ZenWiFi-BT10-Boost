@@ -1117,7 +1117,8 @@ function validate_format_OpenVPN(_obj, _validField){
 			$vpn_server_port.focus();
 			return false;
 		}
-		var conflict_result = isPortConflict($vpn_server_port.val(), "openvpn");
+		var protocol = $(_obj).find("#select_vpn_server_proto").children(".selected").attr("value");
+		var conflict_result = isPortConflict($vpn_server_port.val(), "openvpn", protocol);
 		if(conflict_result){
 			$vpn_server_port.show_validate_hint(conflict_result);
 			$vpn_server_port.focus();

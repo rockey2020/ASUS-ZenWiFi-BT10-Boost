@@ -2771,7 +2771,7 @@ function get_default_wan_name(){
 					<tr><th>DNS</th><td>
 						<a id="agh-open" target="_blank" rel="noopener noreferrer">AdGuard Home <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true"><path d="M3 11L11 3M3 3H11V11" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></a>
 						<button id="agh-edit" class="button_gen" type="button" aria-expanded="false" aria-controls="agh-editor" disabled>Account settings</button>
-						<div id="agh-risk">Public HTTP port 17300. Change the default password immediately.</div>
+						<div id="agh-risk">Use HTTP port 17300 on the main LAN. Change the default password immediately.</div>
 						<div id="agh-editor" hidden>
 							<div><label id="agh-name-label" for="agh-name">Username</label><input id="agh-name" form="agh-account" class="input_32_table" type="text" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" disabled></div>
 							<div><label id="agh-pass-label" for="agh-pass">New password</label><input id="agh-pass" form="agh-account" class="input_32_table" type="password" maxlength="72" autocomplete="new-password" disabled></div>

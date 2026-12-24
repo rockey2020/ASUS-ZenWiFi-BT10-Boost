@@ -238,6 +238,19 @@ def main(work, original):
         lan = peer(stack, 'br0', 123)
         guest = peer(stack, 'br52', 51)
         wan = peer(stack, 'wan0', 52)
+        # Global test addresses use nodad, but link-local DAD is asynchronous.
+        # Do not start the short TCP probes while veth neighbors are tentative.
+        for ns in ([], lan, guest, wan):
+            deadline = time.monotonic() + 8
+            while True:
+                addrs = sp.check_output([*ns, 'ip', '-6', 'addr', 'show'], text=True)
+                if 'dadfailed' in addrs:
+                    raise RuntimeError(f'IPv6 duplicate address in {ns}: {addrs}')
+                if 'tentative' not in addrs:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'IPv6 setup timed out in {ns}: {addrs}')
+                time.sleep(.05)
         stack.callback(rc, 'stop')
         stack.callback(rc, 'server_stop')
         if not FAST:

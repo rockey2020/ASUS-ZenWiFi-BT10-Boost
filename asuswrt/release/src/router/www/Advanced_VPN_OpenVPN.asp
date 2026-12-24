@@ -393,8 +393,8 @@ function applyRule(){
 			if(!validator.numberRange(document.form.vpn_server_port_basic, 1, 65535)) {
 				return false;
 			}
-			else if(isPortConflict(document.form.vpn_server_port_basic.value, "openvpn")){
-				alert(isPortConflict(document.form.vpn_server_port_basic.value, "openvpn"));
+			else if(isPortConflict(document.form.vpn_server_port_basic.value, "openvpn", document.form.vpn_server_proto.value)){
+				alert(isPortConflict(document.form.vpn_server_port_basic.value, "openvpn", document.form.vpn_server_proto.value));
 				document.form.vpn_server_port_basic.focus();
 				return false;
 			}
@@ -414,8 +414,8 @@ function applyRule(){
 			if(!validator.numberRange(document.form.vpn_server_port_adv, 1, 65535)) {
 				return false;
 			}
-			else if(isPortConflict(document.form.vpn_server_port_adv.value, "openvpn")){
-				alert(isPortConflict(document.form.vpn_server_port_adv.value, "openvpn"));
+			else if(isPortConflict(document.form.vpn_server_port_adv.value, "openvpn", document.form.vpn_server_proto.value)){
+				alert(isPortConflict(document.form.vpn_server_port_adv.value, "openvpn", document.form.vpn_server_proto.value));
 				document.form.vpn_server_port_adv.focus();
 				return false;
 			}

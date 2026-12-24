@@ -36,9 +36,9 @@
 /* Our only class always uses an explicit quantum. The unused root r2q
  * divisor distinguishes our tree from a replacement using the same IDs. */
 #define SQM_R2Q 46864
-/* Limit each CAKE queue to 16 MiB plus a distinctive ownership marker.
- * TCA_CAKE_MEMORY reports the configured value, not current allocation. */
-#define SQM_CAKE_MEMORY (16U*1024*1024 + SQM_R2Q)
+/* Both CAKE and FQ-CoDel report the configured memory limit. Use a
+ * distinctive value to recognize a replacement even with the same ID. */
+#define SQM_MEMORY (16U*1024*1024 + SQM_R2Q)
 #define SQM_ROOT 0xb7100000U
 #define SQM_LEAF 0xb7110000U
 #define SQM_ING  0xffff0000U
@@ -50,8 +50,8 @@ struct sqm_state {
 };
 
 struct sqm_view {
-	int root, owned_root, leaf, ingress, external, cls, other_filter, valid;
-	unsigned filters, counted, check_ifb, referenced;
+	int root, owned_root, leaf, ingress, owned_ingress, external, cls, other_filter, valid;
+	unsigned filters, counted, check_ifb, referenced, found_ifb;
 	unsigned long long redirected;
 	unsigned long long bytes, packets;
 };
@@ -74,26 +74,26 @@ static struct rtattr *sqm_attr(struct rtattr *a, unsigned type)
 	return NULL;
 }
 
-/* Classifiers use different attribute numbers for the action list. Walk
- * the nested lists and match a mirred target by ifindex, even after rename. */
-static int sqm_references(struct rtattr *options, unsigned ifb)
+/* Query the mirred action table after detaching our redirects. An action
+ * on another WAN, chain or classifier can still depend on this IFB. */
+static int sqm_actions(struct nlmsghdr *msg, struct sqm_view *v)
 {
-	if (!options || !ifb) return 0;
-	int len=RTA_PAYLOAD(options);
-	for (struct rtattr *list=RTA_DATA(options); RTA_OK(list,len); list=RTA_NEXT(list,len)) {
+	if (msg->nlmsg_len<NLMSG_LENGTH(sizeof(struct tcamsg))) return -1;
+	struct tcamsg *t=NLMSG_DATA(msg);
+	int len=TA_PAYLOAD(msg);
+	for (struct rtattr *list=TA_RTA(t); RTA_OK(list,len); list=RTA_NEXT(list,len)) {
+		if ((list->rta_type & NLA_TYPE_MASK)!=TCA_ACT_TAB) continue;
 		int rem=RTA_PAYLOAD(list);
 		for (struct rtattr *a=RTA_DATA(list); RTA_OK(a,rem); a=RTA_NEXT(a,rem)) {
-			struct rtattr *kind=sqm_attr(a,TCA_ACT_KIND);
-			if (!kind || RTA_PAYLOAD(kind)!=sizeof("mirred") ||
-			    memcmp(RTA_DATA(kind),"mirred",sizeof("mirred"))) continue;
 			struct rtattr *params=sqm_attr(sqm_attr(a,TCA_ACT_OPTIONS),TCA_MIRRED_PARMS);
 			struct tc_mirred redirect;
-			if (!params || RTA_PAYLOAD(params)<sizeof(redirect)) return 1;
+			if (!params || RTA_PAYLOAD(params)<sizeof(redirect)) return -1;
 			memcpy(&redirect,RTA_DATA(params),sizeof(redirect));
-			if (redirect.ifindex==ifb) return 1;
+			if (redirect.ifindex==v->check_ifb) v->referenced=1;
 		}
+		return rem ? -1 : 0;
 	}
-	return 0;
+	return -1;
 }
 
 static int sqm_cookie(struct rtattr *options, struct sqm_view *v)
@@ -116,12 +116,18 @@ static int sqm_cookie(struct rtattr *options, struct sqm_view *v)
 static int sqm_entry(struct sqm_view *v, unsigned parent, struct nlmsghdr *msg)
 {
 	struct tcmsg *t=NLMSG_DATA(msg);
-	unsigned h=t->tcm_handle;
+	unsigned h=t->tcm_handle, chain=0;
 	const char *kind=NULL;
-	struct rtattr *options=NULL;
-	int len=TCA_PAYLOAD(msg);
+	struct rtattr *options=NULL, *stab=NULL;
+	int shared=0, len=TCA_PAYLOAD(msg);
 	for (struct rtattr *a=TCA_RTA(t); RTA_OK(a,len); a=RTA_NEXT(a,len)) {
 		if ((a->rta_type & NLA_TYPE_MASK)==TCA_OPTIONS) options=a;
+		if (a->rta_type==TCA_INGRESS_BLOCK) shared=1;
+		if (a->rta_type==TCA_CHAIN) {
+			if (RTA_PAYLOAD(a)!=sizeof(chain)) return -1;
+			memcpy(&chain,RTA_DATA(a),sizeof(chain));
+		}
+		if ((a->rta_type & NLA_TYPE_MASK)==TCA_STAB) stab=a;
 		if (a->rta_type==TCA_KIND && RTA_PAYLOAD(a) &&
 		    memchr(RTA_DATA(a),0,RTA_PAYLOAD(a))) kind=RTA_DATA(a);
 		if (msg->nlmsg_type!=RTM_NEWQDISC || h!=SQM_ROOT || a->rta_type!=TCA_STATS2) continue;
@@ -142,15 +148,24 @@ static int sqm_entry(struct sqm_view *v, unsigned parent, struct nlmsghdr *msg)
 		else if (TC_H_MAJ(h)==SQM_LEAF && !strcmp(kind,"fq_codel")) return 0;
 		else v->external=1;
 	} else if (msg->nlmsg_type==RTM_NEWTFILTER) {
-		if (sqm_references(options,v->check_ifb)) v->referenced=1;
 		/* The classifier header (handle zero) precedes the rule. */
 		unsigned pref=t->tcm_info>>16, proto=ntohs((unsigned short)t->tcm_info);
-		if (parent!=SQM_ING || strcmp(kind,"matchall") || (h && (h!=pref || !sqm_cookie(options,v))) ||
+		/* The dump includes every chain. Another chain can reference
+		 * the same action and cookie without owning our chain-0 slot. */
+		if (chain || parent!=SQM_ING || strcmp(kind,"matchall") || (h && (h!=pref || !sqm_cookie(options,v))) ||
 		    !((pref==46864 && proto==0x0800) || (pref==46865 && proto==0x86dd)))
 			v->other_filter=1;
 		else if (h) v->filters |= pref==46864 ? 1U : 2U;
 	} else if (t->tcm_parent==TC_H_INGRESS) {
-		v->ingress=(h==SQM_ING && !strcmp(kind,"ingress")) ? 1 : -1;
+		v->ingress=(!shared && h==SQM_ING && !strcmp(kind,"ingress")) ? 1 : -1;
+		struct rtattr *base=sqm_attr(stab,TCA_STAB_BASE);
+		struct tc_sizespec spec;
+		if (v->ingress==1 && base && RTA_PAYLOAD(base)==sizeof(spec)) {
+			memcpy(&spec,RTA_DATA(base),sizeof(spec));
+			v->owned_ingress=spec.mtu==18 && spec.tsize==23 && spec.mpu==1 &&
+			                 !spec.cell_log && !spec.size_log && spec.cell_align==-1 &&
+			                 !spec.overhead && !spec.linklayer;
+		}
 	} else if (h==SQM_ROOT && t->tcm_parent==TC_H_ROOT && !strcmp(kind,"htb")) {
 		v->root=SQM_HTB;
 		struct rtattr *init=sqm_attr(options,TCA_HTB_INIT);
@@ -166,30 +181,63 @@ static int sqm_entry(struct sqm_view *v, unsigned parent, struct nlmsghdr *msg)
 		unsigned bytes=0;
 		if (limit && RTA_PAYLOAD(limit)==sizeof(bytes))
 			memcpy(&bytes,RTA_DATA(limit),sizeof(bytes));
-		v->owned_root=bytes==SQM_CAKE_MEMORY;
+		v->owned_root=bytes==SQM_MEMORY;
 		if (!v->owned_root) v->external=1;
 	} else if (h==SQM_LEAF && t->tcm_parent==(SQM_ROOT|1) && !strcmp(kind,"fq_codel")) {
-		v->leaf=1;
+		struct rtattr *limit=sqm_attr(options,TCA_FQ_CODEL_MEMORY_LIMIT);
+		unsigned bytes=0;
+		if (limit && RTA_PAYLOAD(limit)==sizeof(bytes))
+			memcpy(&bytes,RTA_DATA(limit),sizeof(bytes));
+		if (bytes==SQM_MEMORY) v->leaf=1;
+		else v->external=1;
 	} else if (h || (strcmp(kind,"noqueue") && strcmp(kind,"mq") &&
 	           strcmp(kind,"fq") && strcmp(kind,"fq_codel") && strcmp(kind,"pfifo_fast") &&
 	           strcmp(kind,"pfifo"))) v->external=1;
 	return 0;
 }
 
-static int sqm_dump(unsigned index, unsigned type, unsigned parent, struct sqm_view *v)
+/* A private, locally administered IFB MAC is set atomically by RTM_NEWLINK.
+ * It survives a rename, including one before we could record the ifindex. */
+static void sqm_ifb_mac(unsigned wan, unsigned char mac[6])
 {
-	struct { struct nlmsghdr n; struct tcmsg t; } req={
-		.n={.nlmsg_len=NLMSG_LENGTH(sizeof(struct tcmsg)), .nlmsg_type=type,
-		    .nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP, .nlmsg_seq=1},
-		.t={.tcm_ifindex=index, .tcm_parent=parent}
-	};
+	unsigned id=htonl(wan);
+	mac[0]=0x02;
+	mac[1]=0xb7;
+	memcpy(mac+2,&id,sizeof(id));
+}
+
+static int sqm_link(struct nlmsghdr *msg, unsigned wan, struct sqm_view *v)
+{
+	if (msg->nlmsg_len<NLMSG_LENGTH(sizeof(struct ifinfomsg))) return -1;
+	struct ifinfomsg *link=NLMSG_DATA(msg);
+	unsigned char mac[6];
+	sqm_ifb_mac(wan,mac);
+	int match=0, ifb=0, len=IFLA_PAYLOAD(msg);
+	for (struct rtattr *a=IFLA_RTA(link); RTA_OK(a,len); a=RTA_NEXT(a,len)) {
+		if (a->rta_type==IFLA_ADDRESS && RTA_PAYLOAD(a)==sizeof(mac))
+			match=!memcmp(RTA_DATA(a),mac,sizeof(mac));
+		if ((a->rta_type & NLA_TYPE_MASK)==IFLA_LINKINFO) {
+			struct rtattr *kind=sqm_attr(a,IFLA_INFO_KIND);
+			ifb=kind && RTA_PAYLOAD(kind)==sizeof("ifb") && !memcmp(RTA_DATA(kind),"ifb",sizeof("ifb"));
+		}
+	}
+	if (match && ifb) {
+		if (v->found_ifb || link->ifi_index<=0) return -1;
+		v->found_ifb=link->ifi_index;
+	}
+	return len ? -1 : 0;
+}
+
+static int sqm_request(struct nlmsghdr *req, unsigned index, unsigned parent, struct sqm_view *v)
+{
+	unsigned type=req->nlmsg_type;
 	int fd=socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_ROUTE), ret=-1;
 	if (fd<0) return -1;
 	struct timeval timeout={1,0};
 	struct sockaddr_nl addr={.nl_family=AF_NETLINK};
 	void *buf=malloc(32768);
 	if (!buf || setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout)) ||
-	    sendto(fd,&req,req.n.nlmsg_len,0,(struct sockaddr *)&addr,sizeof(addr))<0) goto out;
+	    sendto(fd,req,req->nlmsg_len,0,(struct sockaddr *)&addr,sizeof(addr))<0) goto out;
 	for (;;) {
 		socklen_t size=sizeof(addr);
 		int n=recvfrom(fd,buf,32768,MSG_TRUNC,(struct sockaddr *)&addr,&size);
@@ -199,6 +247,14 @@ static int sqm_dump(unsigned index, unsigned type, unsigned parent, struct sqm_v
 			if (m->nlmsg_type==NLMSG_DONE) {
 				if (m->nlmsg_len<NLMSG_LENGTH(sizeof(int)) || !*(int *)NLMSG_DATA(m)) ret=0;
 				goto out;
+			}
+			if (type==RTM_GETLINK) {
+				if (m->nlmsg_type!=RTM_NEWLINK || sqm_link(m,index,v)) goto out;
+				continue;
+			}
+			if (type==RTM_GETACTION) {
+				if (m->nlmsg_type!=RTM_GETACTION || sqm_actions(m,v)) goto out;
+				continue;
 			}
 			if (m->nlmsg_type!=type-2 || m->nlmsg_len<NLMSG_LENGTH(sizeof(struct tcmsg))) goto out;
 			struct tcmsg *t=NLMSG_DATA(m);
@@ -210,6 +266,41 @@ out:
 	free(buf);
 	close(fd);
 	return ret;
+}
+
+static int sqm_dump(unsigned index, unsigned type, unsigned parent, struct sqm_view *v)
+{
+	struct { struct nlmsghdr n; struct tcmsg t; } req={
+		.n={.nlmsg_len=NLMSG_LENGTH(sizeof(struct tcmsg)), .nlmsg_type=type,
+		    .nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP, .nlmsg_seq=1},
+		.t={.tcm_ifindex=index, .tcm_parent=parent}
+	};
+	return sqm_request(&req.n,index,parent,v);
+}
+
+static int sqm_referenced(unsigned ifb)
+{
+	struct {
+		struct nlmsghdr n;
+		struct tcamsg t;
+		struct rtattr table, action, kind;
+		char name[8];
+	} req={
+		.n={.nlmsg_len=sizeof(req), .nlmsg_type=RTM_GETACTION,
+		    .nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP, .nlmsg_seq=1},
+		.table={RTA_LENGTH(16),TCA_ACT_TAB}, .action={RTA_LENGTH(12),1},
+		.kind={RTA_LENGTH(sizeof("mirred")),TCA_ACT_KIND}, .name="mirred"
+	};
+	/* cls_matchall releases actions via RCU work after filter deletion.
+	 * Give that deferred release a short grace period. A persistent
+	 * reference or a failed dump always keeps the IFB intact. */
+	for (int i=0; i<4; i++) {
+		struct sqm_view v={.check_ifb=ifb};
+		if (i) usleep(40000);
+		if (sqm_request(&req.n,0,0,&v)) return 1;
+		if (!v.referenced) return 0;
+	}
+	return 1;
 }
 
 static int sqm_view(unsigned index, struct sqm_view *v, int check_tree)
@@ -257,6 +348,11 @@ static inline int sqm_exec(const char *const argv[])
 #define SQM_TC(...) SQM_EXEC((const char *const[]){"/usr/sbin/tc",__VA_ARGS__,NULL})
 #define SQM_IP(...) SQM_EXEC((const char *const[]){"/usr/sbin/ip",__VA_ARGS__,NULL})
 
+static int sqm_rate_valid(unsigned rate)
+{
+	return !rate || (rate>=SQM_MIN_RATE && rate<=SQM_MAX_RATE);
+}
+
 static int sqm_read(struct sqm_state *s)
 {
 	struct stat st;
@@ -266,12 +362,18 @@ static int sqm_read(struct sqm_state *s)
 	int ok=!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==geteuid() &&
 	       !(st.st_mode & 077) && st.st_size==sizeof(*s) && read(fd,s,sizeof(*s))==sizeof(*s);
 	close(fd);
-	return ok && !s->wan[IFNAMSIZ-1] && sqm_device(s->wan) && s->index ? 0 : -1;
+	/* A pending IFB creation may have a rate without an index, never
+	 * the reverse. Reject inconsistent journals before changing links. */
+	return ok && !s->wan[IFNAMSIZ-1] && sqm_device(s->wan) && s->index &&
+	       (s->mode==SQM_HTB || s->mode==SQM_CAKE) &&
+	       sqm_rate_valid(s->up) && sqm_rate_valid(s->down) &&
+	       (!s->ifb || (s->down && s->ifb!=s->index)) &&
+	       (!s->ingress || (s->ifb && (s->ingress==1 || s->ingress==2))) ? 0 : -1;
 }
 
 static int sqm_save(const struct sqm_state *s)
 {
-	if (!s->up && !s->ifb && !s->ingress)
+	if (!s->up && !s->down && !s->ifb && !s->ingress)
 		return !unlink(SQM_STATE) || errno==ENOENT ? 0 : -1;
 	char tmp[]=SQM_STATE ".XXXXXX";
 	int fd=mkstemp(tmp);
@@ -290,7 +392,7 @@ static int sqm_root(const char *dev, unsigned mode, unsigned rate)
 		return SQM_TC("qdisc","add","dev",dev,"root","handle","b710:","htb","default","1","r2q","46864");
 	char speed[24], limit[24];
 	snprintf(speed,sizeof(speed),"%ukbit",rate);
-	snprintf(limit,sizeof(limit),"%u",SQM_CAKE_MEMORY);
+	snprintf(limit,sizeof(limit),"%u",SQM_MEMORY);
 	return SQM_TC("qdisc","add","dev",dev,"root","handle","b710:","cake",
 	              "bandwidth",speed,"besteffort","memlimit",limit,
 	              !strcmp(dev,SQM_IFB) ? "ingress" : "egress");
@@ -308,19 +410,36 @@ static int sqm_class(const char *dev, unsigned rate, int change)
 
 static int sqm_leaf(const char *dev, unsigned rate)
 {
+	char limit[24];
+	snprintf(limit,sizeof(limit),"%u",SQM_MEMORY);
 	if (sqm_class(dev,rate,0)) return -1;
 	return SQM_TC("qdisc","add","dev",dev,"parent","b710:1","handle","b711:",
-	              "fq_codel","target","5ms","interval","100ms","limit","1024","ecn");
+	              "fq_codel","target","5ms","interval","100ms","limit","1024","ecn",
+	              "memory_limit",limit);
 }
 
 static int sqm_filter(const char *dev, int v6, int add)
 {
 	const char *pref=v6 ? "46865" : "46864", *proto=v6 ? "ipv6" : "ip";
+	/* Linux 4.19 mall_delete() rejects deletion by handle. After the
+	 * caller checks chain 0, handle and cookie, remove the single-rule
+	 * matchall classifier at this exact parent, protocol and priority. */
 	if (!add)
 		return SQM_TC("filter","del","dev",dev,"parent","ffff:","protocol",proto,
-		              "pref",pref,"handle",pref,"matchall");
+		              "pref",pref,"matchall");
 	return SQM_TC("filter","add","dev",dev,"parent","ffff:","protocol",proto,
 	              "pref",pref,"handle",pref,"matchall","action","mirred","egress","redirect","dev",SQM_IFB,"cookie","4254313053514d31");
+}
+
+/* Return a unique matching IFB, zero if absent, or -1 on uncertainty. */
+static int sqm_find_ifb(unsigned wan)
+{
+	struct { struct nlmsghdr n; struct ifinfomsg i; } req={
+		.n={.nlmsg_len=sizeof(req), .nlmsg_type=RTM_GETLINK,
+		    .nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP, .nlmsg_seq=1}
+	};
+	struct sqm_view v={0};
+	return sqm_request(&req.n,wan,0,&v) ? -1 : (int)v.found_ifb;
 }
 
 /* Never delete an unrelated qdisc or link, even after a WAN or QoS restart.
@@ -328,7 +447,7 @@ static int sqm_filter(const char *dev, int v6, int add)
  * their ingress qdisc in place. */
 static int sqm_remove(struct sqm_state *s, int up, int down)
 {
-	struct sqm_view v, refs={.check_ifb=s->ifb};
+	struct sqm_view v;
 	/* A renamed WAN retains its filters. Deleting the IFB while a redirect
 	 * survives would drop all its packets. Only skip a confirmed gone link. */
 	char dev[IFNAMSIZ];
@@ -336,28 +455,21 @@ static int sqm_remove(struct sqm_state *s, int up, int down)
 		if (errno!=ENXIO && errno!=ENODEV) return -1;
 	} else if (s->index) {
 		if (!sqm_device(dev) || sqm_view(s->index,&v,1)) return -1;
-		int owned_ingress=v.filters || s->ingress==1;
 		if (down && s->ingress && v.ingress==1 && v.filters) {
-			/* Once the last marked redirect is gone, a retry cannot
-			 * distinguish our empty ingress from a replacement. Record
-			 * the same pending state used while installing the filters. */
-			if (!v.other_filter && s->ingress!=1) {
-				s->ingress=1;
-				if (sqm_save(s)) return -1;
-			}
 			for (int i=0; i<2; i++)
 				if ((v.filters & (1U<<i)) &&
 				    (s->index!=if_nametoindex(dev) || sqm_filter(dev,i,0))) return -1;
 			if (sqm_view(s->index,&v,1) || v.filters) return -1;
 		}
-		if (down && s->ingress && owned_ingress && v.ingress==1 && !v.other_filter && !v.filters &&
+		if (down && s->ingress && v.owned_ingress && !v.other_filter && !v.filters &&
 		    (s->index!=if_nametoindex(dev) ||
 		     SQM_TC("qdisc","del","dev",dev,"handle","ffff:","ingress"))) return -1;
-		/* A third party can replace either redirect while keeping its
-		 * destination. Deleting that IFB would turn the action into a drop. */
-		if (down && s->ifb && v.ingress && (v.other_filter || v.ingress<0) &&
-		    sqm_dump(s->index,RTM_GETTFILTER,v.ingress==1 ? SQM_ING :
-		             SQM_ING|TC_H_MIN_INGRESS,&refs)) return -1;
+		/* Once detached, a later cleanup retry must leave a newly
+		 * installed ingress alone, even if another IFB user persists. */
+		if (down && s->ingress) {
+			s->ingress=0;
+			if (sqm_save(s)) return -1;
+		}
 		if (up && s->up && v.owned_root) {
 			if (v.external || s->index!=if_nametoindex(dev) ||
 			    SQM_TC("qdisc","del","dev",dev,"root","handle","b710:")) return -1;
@@ -366,23 +478,24 @@ static int sqm_remove(struct sqm_state *s, int up, int down)
 	if (up) s->up=0;
 	if (down) {
 		s->ingress=0;
+		if (s->down || s->ifb) {
+			int index=sqm_find_ifb(s->index);
+			if (index<0) return -1;
+			s->ifb=s->ifb && s->ifb!=(unsigned)index ? 0 : (unsigned)index;
+		}
 		if (s->ifb && !if_indextoname(s->ifb,dev)) {
 			if (errno!=ENXIO && errno!=ENODEV) return -1;
 		} else if (s->ifb) {
-			/* A rename can leave the original IFB alive while a different
-			 * device has already claimed its name. Require our marker on
-			 * a renamed interface and recheck the index before deletion. */
-			int renamed=strcmp(dev,SQM_IFB)!=0;
-			if (sqm_view(s->ifb,&v,1)) return -1;
-			if (refs.referenced) {
+			if ((strcmp(dev,SQM_IFB) && !sqm_device(dev)) || sqm_view(s->ifb,&v,1)) return -1;
+			if (v.ingress || sqm_referenced(s->ifb)) {
 				/* Release our rate limit but keep the link and the state
 				 * file until the external rule has been removed. */
-				if (v.owned_root && !v.external && !renamed && s->ifb==if_nametoindex(dev))
+				if (v.owned_root && !v.external && s->ifb==if_nametoindex(dev))
 					SQM_TC("qdisc","del","dev",dev,"root","handle","b710:");
 				return -1;
 			}
-			if (!v.external && !v.ingress && (!renamed || (sqm_device(dev) && v.owned_root)) &&
-			    (s->ifb!=if_nametoindex(dev) || SQM_IP("link","del","dev",dev))) return -1;
+			if (v.external || s->ifb!=if_nametoindex(dev) ||
+			    SQM_IP("link","del","dev",dev)) return -1;
 		}
 		s->ifb=s->down=0;
 	}
@@ -422,28 +535,53 @@ static int sqm_update(struct sqm_state *s, const char *wan, unsigned up, unsigne
 	if (sqm_view(index,&v,1)) return -1;
 	int keep_up=up && s->up && sqm_ready(&v,mode);
 	int keep_down=down && sqm_ifb_up(s->ifb) &&
-	              s->ingress && v.ingress==1 && v.filters==3 && !v.other_filter &&
+	              s->ingress && v.owned_ingress && v.filters==3 && !v.other_filter &&
 	              !sqm_view(s->ifb,&mirror,1) && sqm_ready(&mirror,mode);
-	if ((!keep_up && s->up) || (!keep_down && (s->ifb || s->ingress))) {
+	if ((!keep_up && s->up) || (!keep_down && (s->down || s->ifb || s->ingress))) {
 		if (sqm_remove(s,!keep_up,!keep_down) || sqm_save(s) || sqm_view(index,&v,1)) return -1;
 	}
 	if (v.external || v.ingress<0 || v.other_filter || (v.ingress && !keep_down) ||
 	    (!keep_up && (v.root || v.leaf)) ||
-	    (down && !keep_down && (v.ingress || if_nametoindex(SQM_IFB)))) return SQM_CONFLICT;
+	    (down && !keep_down && (v.ingress || if_nametoindex(SQM_IFB) || sqm_find_ifb(index))))
+		return SQM_CONFLICT;
+	/* Journal intent before each new, independently removable resource.
+	 * A worker can be killed after tc/ip changes the kernel, even before
+	 * the waitpid returns. All child qdiscs belong to a marked root. */
 	if (up && !keep_up) {
-		if (sqm_root(wan,mode,up)) return -1;
 		s->up=up;
-		if (sqm_save(s) || (mode==SQM_HTB && sqm_leaf(wan,up))) return -1;
+		if (sqm_save(s) || index!=if_nametoindex(wan) || sqm_root(wan,mode,up) ||
+		    (mode==SQM_HTB && sqm_leaf(wan,up))) return -1;
 	}
 	if (down && !keep_down) {
-		if (SQM_IP("link","add","name",SQM_IFB,"type","ifb")) return -1;
-		s->ifb=if_nametoindex(SQM_IFB);
+		unsigned char mac[6];
+		char addr[18];
+		sqm_ifb_mac(index,mac);
+		snprintf(addr,sizeof(addr),"%02x:%02x:%02x:%02x:%02x:%02x",
+		         mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
 		s->down=down;
-		if (!s->ifb || sqm_save(s) || SQM_IP("link","set","dev",SQM_IFB,"up") ||
-		    sqm_root(SQM_IFB,mode,down) || (mode==SQM_HTB && sqm_leaf(SQM_IFB,down)) ||
-		    SQM_TC("qdisc","add","dev",wan,"handle","ffff:","ingress")) return -1;
+		if (sqm_save(s) || SQM_IP("link","add","name",SQM_IFB,"address",addr,"type","ifb")) return -1;
+		int created=sqm_find_ifb(index);
+		if (created<=0 || (unsigned)created!=if_nametoindex(SQM_IFB)) return -1;
+		s->ifb=created;
+		if (sqm_save(s) ||
+		    SQM_IP("link","set","dev",SQM_IFB,"up") || sqm_root(SQM_IFB,mode,down) ||
+		    (mode==SQM_HTB && sqm_leaf(SQM_IFB,down))) return -1;
+		if (index!=if_nametoindex(wan) || sqm_view(index,&v,0) || v.ingress) return -1;
 		s->ingress=1;
-		if (sqm_save(s) || sqm_filter(wan,0,1) || sqm_filter(wan,1,1)) return -1;
+		/* All ingress qdiscs use ffff:. Mark ours atomically with an
+		 * identity size table. Slots 1..23, cell_log=0 and align=-1
+		 * preserve every positive length, including beyond the table.
+		 * The table MTU is metadata and never changes the link MTU. */
+		if (sqm_save(s) || SQM_TC("qdisc","add","dev",wan,"handle","ffff:",
+		                          "stab","mtu","18","tsize","23","mpu","1","ingress")) {
+			/* An exclusive add that lost a race did not create this ingress. */
+			s->ingress=0;
+			sqm_save(s);
+			return -1;
+		}
+		if (index!=if_nametoindex(wan) || !sqm_ifb_up(s->ifb) ||
+		    sqm_view(index,&v,1) || !v.owned_ingress || v.other_filter ||
+		    sqm_filter(wan,0,1) || sqm_filter(wan,1,1)) return -1;
 		s->ingress=2;
 		if (sqm_save(s)) return -1;
 	}
@@ -451,17 +589,12 @@ static int sqm_update(struct sqm_state *s, const char *wan, unsigned up, unsigne
 	if (keep_down && down!=s->down && sqm_class(SQM_IFB,down,1)) return -1;
 	if (index!=if_nametoindex(wan) || sqm_view(index,&v,1) ||
 	    (up && !sqm_ready(&v,mode)) ||
-	    (down && (!sqm_ifb_up(s->ifb) || v.ingress!=1 || v.filters!=3 ||
+	    (down && (!sqm_ifb_up(s->ifb) || !v.owned_ingress || v.filters!=3 ||
 	              v.other_filter || sqm_view(s->ifb,&mirror,1) || !sqm_ready(&mirror,mode)))) return -1;
 	if (up==s->up && down==s->down) return 0;
 	s->up=up;
 	s->down=down;
 	return sqm_save(s);
-}
-
-static int sqm_rate_valid(unsigned rate)
-{
-	return !rate || (rate>=SQM_MIN_RATE && rate<=SQM_MAX_RATE);
 }
 
 static int bt10_sqm_apply(const char *wan, unsigned up_kbit, unsigned down_kbit, unsigned mode)
@@ -470,7 +603,9 @@ static int bt10_sqm_apply(const char *wan, unsigned up_kbit, unsigned down_kbit,
 	    (mode!=SQM_HTB && mode!=SQM_CAKE) ||
 	    ((up_kbit || down_kbit) && !sqm_device(wan))) return -1;
 	struct sqm_state s;
-	int ret=-1, fd=open(SQM_STATE ".lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
+	/* Let ip/tc hold this lock until exit, even if the worker dies first.
+	 * A successor must never finish cleanup ahead of a pending mutation. */
+	int ret=-1, fd=open(SQM_STATE ".lock",O_RDWR|O_CREAT|O_NOFOLLOW,0600);
 	if (fd<0) return -1;
 	if (!flock(fd,LOCK_EX|LOCK_NB) && !sqm_read(&s)) {
 		ret=sqm_update(&s,(up_kbit || down_kbit) ? wan : NULL,up_kbit,down_kbit,mode);
@@ -495,7 +630,7 @@ static int sqm_counters(const char *wan, int download, unsigned long long *bytes
 	/* A live IFB without both redirects (or an administratively down
 	 * IFB) cannot account for downloads. Tell the controller to unwind. */
 	if (sqm_view(s.index,&v,0) || v.external || v.ingress<0) return -1;
-	if (download && (!sqm_ifb_up(s.ifb) || v.ingress!=1 ||
+	if (download && (!sqm_ifb_up(s.ifb) || !v.owned_ingress ||
 	    sqm_dump(s.index,RTM_GETTFILTER,SQM_ING,&v) || v.filters!=3 ||
 	    v.other_filter)) return -1;
 	/* Compare WAN RX against the redirect actions, before the IFB drops

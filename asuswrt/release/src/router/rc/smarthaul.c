@@ -25,6 +25,8 @@ struct sh_mbh;
 #include <rc.h>
 #include <json.h>
 #include <sys/un.h>
+#include <sys/socket.h>
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 
@@ -67,6 +69,7 @@ extern int sh_get_mlo_scb_stats(uint32 *, uint32 *, int *, const struct ether_ad
 extern int sh_set_cap_tidmap(int, int, uint8 *, struct ether_addr *);
 #include "bt10_mlo_latency.h"
 static pthread_mutex_t sh_lock = PTHREAD_MUTEX_INITIALIZER;
+static int sh_bt10_apply(sh_mbh_t *bh, uint8 links);
 #endif
 
 /* forward function declaration for algo type 1 */
@@ -162,6 +165,31 @@ void sh_ipc_receive(void* arg, int sockfd)
 	int length = 0;
 	char buf[2048];
 	memset(buf, 0, sizeof(buf));
+#ifdef BT10
+	/* cfgmnt uses a stream. A single event may span more than one read.
+	 * Stop at the end of the JSON object without waiting for a close. */
+	struct timeval timeout = { .tv_sec = 1 };
+	if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
+		return;
+	struct json_tokener *tok = json_tokener_new();
+	if (!tok)
+		return;
+	json_object *rootObj = NULL;
+	while ((size_t)length < sizeof(buf) - 1) {
+		ssize_t n = read(sockfd, buf + length, sizeof(buf) - 1 - length);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		rootObj = json_tokener_parse_ex(tok, buf + length, n);
+		length += n;
+		if (json_tokener_get_error(tok) != json_tokener_continue)
+			break;
+	}
+	json_tokener_free(tok);
+	if (!rootObj)
+		return;
+#else
 	if ((length = read(sockfd, buf, sizeof(buf) - 1)) <= 0)
 	{
 		SMARTHAUL_ERROR("ipc read socket error!\n");
@@ -171,6 +199,7 @@ void sh_ipc_receive(void* arg, int sockfd)
 	SMARTHAUL_TRACE("IPC Receive: %s <<< RCV EVENT >>>\n", buf);
 
 	json_object *rootObj = json_tokener_parse(buf);
+#endif
 	json_object *cfgObj = NULL;
 	json_object *eidObj = NULL;
 	json_object_object_get_ex(rootObj, "CFG", &cfgObj);
@@ -210,7 +239,7 @@ void sh_ipc_receive(void* arg, int sockfd)
 int sh_send_tidmap2re(sh_repeater_node_t *dev_info, sh_tidmap_t *tm)
 {
     int i,j;
-    char re_mac[18], wlc_unitStr[2], json_data[256];
+    char re_mac[18], wlc_unitStr[4], json_data[256];
 
     json_object *root = json_object_new_object();
     json_object *shObj = json_object_new_object();
@@ -260,7 +289,13 @@ int sh_ipc_send_event(const char *ipc_path, char *data)
 
 	memset(&addr_un, 0, sizeof(addr_un));
 	addr_un.sun_family = AF_UNIX;
-	snprintf(addr_un.sun_path, sizeof(addr_un.sun_path), ipc_path);
+	snprintf(addr_un.sun_path, sizeof(addr_un.sun_path), "%s", ipc_path);
+#ifdef BT10
+	/* Do not block the timer/IPC mutex indefinitely on a busy cfgmnt. */
+	struct timeval timeout = { .tv_sec = 1 };
+	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)))
+		goto error;
+#endif
 	if (connect(fd, (struct sockaddr *)&addr_un, sizeof(addr_un)) < 0) {
 		SMARTHAUL_ERROR("ipc connect error\n");
 		goto error;
@@ -268,9 +303,8 @@ int sh_ipc_send_event(const char *ipc_path, char *data)
 
 	SMARTHAUL_TRACE("IPC Send: %s  <<< SEND EVENT >>>\n", data);
 
-	length = write(fd, data, strlen(data));
-
-        if(length < 0) {
+	length = send(fd, data, strlen(data), MSG_NOSIGNAL);
+	if (length < 0 || (size_t)length != strlen(data)) {
                 SMARTHAUL_ERROR("[%s:(%d)] ERROR writing:%s.\n", __FUNCTION__, __LINE__, strerror(errno));
                 goto error;
         }
@@ -282,8 +316,65 @@ error:
         return ret;
 }
 
+#ifdef BT10
+static int sh_read_mac(json_object *obj, const char *key, struct ether_addr *addr)
+{
+	json_object *field;
+	const char *mac;
+	const struct ether_addr zero = {{0}};
+
+	if (!json_object_object_get_ex(obj, key, &field) ||
+	    !json_object_is_type(field, json_type_string))
+		return 0;
+	mac = json_object_get_string(field);
+	if (!mac || strlen(mac) != 17)
+		return 0;
+	for (int i = 0; i < 17; ++i) {
+		if (i % 3 == 2 ? mac[i] != ':' : !strchr("0123456789abcdefABCDEF", mac[i]))
+			return 0;
+	}
+	return ether_atoe(mac, addr->octet) &&
+	       !(addr->octet[0] & 1) && memcmp(addr, &zero, sizeof(zero));
+}
+
+/* Broadcom encodes consecutive link IDs starting at zero. Canonicalize by
+ * the CAP BSSID, not the order of cfgmnt's JSON keys or the RE radio unit.
+ * A peer may omit a trailing radio, but gaps cannot be encoded safely. */
+static int sh_order_links(const sh_mlo_info_t *ap, sh_mlo_info_t *peer)
+{
+	sh_mlo_info_t ordered = {0};
+	unsigned i, j;
+	if (!peer->mlo_num_links || peer->mlo_num_links > ap->mlo_num_links)
+		return 0;
+	ordered.self_mld_addr = peer->self_mld_addr;
+	ordered.mlo_num_links = peer->mlo_num_links;
+	for (i = 0; i < peer->mlo_num_links; ++i) {
+		const sh_mlo_link_info_t *local = &ap->mlo_link_info[i];
+		for (j = 0; j < peer->mlo_num_links; ++j)
+			if (!memcmp(&local->pap_bssid, &peer->mlo_link_info[j].pap_bssid, sizeof(local->pap_bssid)))
+				break;
+		if (j == peer->mlo_num_links || local->link_id != i ||
+		    local->wlc_unit >= MAX_MLO_LINKS ||
+		    (local->bandidx != 6 && local->bandidx != 5 && local->bandidx != 2))
+			return 0;
+		for (unsigned k = 0; k < i; ++k)
+			if (ap->mlo_link_info[k].wlc_unit == local->wlc_unit ||
+			    ordered.mlo_link_info[k].wlc_unit == peer->mlo_link_info[j].wlc_unit)
+				return 0;
+		ordered.mlo_link_info[i] = peer->mlo_link_info[j];
+		ordered.mlo_link_info[i].link_id = i;
+	}
+	*peer = ordered;
+	return 1;
+}
+#endif
+
 int sh_sta_add(void *arg, char *data)
 {
+#ifdef BT10
+	/* cfgmnt replays ADD events after reconnect. */
+	return sh_sta_upd(arg, data);
+#else
     smarthaul_t *smarthaul = (smarthaul_t *)arg;
     sh_dev_info_t *new_dev;
     new_dev = calloc(1, sizeof(sh_dev_info_t));
@@ -296,6 +387,7 @@ int sh_sta_add(void *arg, char *data)
 
     free(new_dev);
     return 1;
+#endif
 }
 
 int sh_sta_upd(void *arg, char *data)
@@ -303,6 +395,27 @@ int sh_sta_upd(void *arg, char *data)
     smarthaul_t *smarthaul = (smarthaul_t *)arg;
     sh_repeater_node_t *curr;
     sh_root_info_t* root_info = (sh_root_info_t *)smarthaul->dev_info;
+#ifdef BT10
+    sh_dev_info_t dev = {0};
+    if (!sh_process_ipc_data(&dev, data))
+        return 0;
+    int mapped = sh_order_links(&root_info->local_dev.mlo_info, &dev.mlo_info);
+    for (curr = root_info->rpt_list; curr; curr = curr->next) {
+        if (memcmp(&curr->self_mac, &dev.self_mac, sizeof(dev.self_mac)))
+            continue;
+        if (mapped && !memcmp(&curr->mlo_info, &dev.mlo_info, sizeof(dev.mlo_info)))
+            return 1;
+        /* A real topology change invalidates both algorithm snapshots.
+         * Retire the old one even if a new mapping is not yet usable. */
+        if (!sh_sta_del(arg, data))
+            return 0;
+        break;
+    }
+    if (!mapped)
+        return 0;
+    sh_add_dev2list(smarthaul, &dev);
+    return root_info->rpt_list && !memcmp(&root_info->rpt_list->self_mac, &dev.self_mac, sizeof(dev.self_mac));
+#else
     sh_dev_info_t *new_dev;
     new_dev = calloc(1, sizeof(sh_dev_info_t));
     char new_mac[18], list_mac[18];
@@ -322,9 +435,6 @@ int sh_sta_upd(void *arg, char *data)
                 free(new_dev);
                 return 1;
             }
-#ifdef BT10
-            bt10_mlo_clear();
-#endif
             if (curr == active_bh){
                 sh_deactivate_bh(smarthaul, curr);
                 memcpy(&curr->mlo_info, &new_dev->mlo_info, sizeof(sh_mlo_info_t));
@@ -346,6 +456,7 @@ int sh_sta_upd(void *arg, char *data)
 
     free(new_dev);
     return 1;
+#endif
 }
 
 int sh_sta_del(void *arg, char *data)
@@ -357,16 +468,28 @@ int sh_sta_del(void *arg, char *data)
 
     json_object *rootObj = json_tokener_parse(data);
     json_object *cfgObj = NULL;
+#ifdef BT10
+    struct ether_addr address;
+#else
     json_object *re_macObj = NULL;
-    
+#endif
+
     if(rootObj == NULL){
         SMARTHAUL_ERROR("fail to parsing json");
         return 0;
     }
 
     json_object_object_get_ex(rootObj, "CFG", &cfgObj);
+#ifdef BT10
+    if (!sh_read_mac(cfgObj, "re_mac", &address)) {
+        json_object_put(rootObj);
+        return 0;
+    }
+    ether_etoa(address.octet, del_mac);
+#else
     json_object_object_get_ex(cfgObj, "re_mac", &re_macObj);
-    snprintf(del_mac, sizeof(del_mac), json_object_get_string(re_macObj));
+    snprintf(del_mac, sizeof(del_mac), "%s", json_object_get_string(re_macObj));
+#endif
     json_object_put(rootObj);
 
     curr = root_info->rpt_list;
@@ -407,6 +530,33 @@ int sh_sta_del(void *arg, char *data)
 
 int sh_process_ipc_data(sh_dev_info_t *new_dev, char *data)
 {
+#ifdef BT10
+	json_object *root = json_tokener_parse(data), *cfg, *dev, *links;
+	sh_mlo_info_t *peer = &new_dev->mlo_info;
+	unsigned count = 0;
+	int result = 0;
+
+	if (!root || !json_object_object_get_ex(root, "CFG", &cfg) ||
+	    !sh_read_mac(cfg, "re_mac", &new_dev->self_mac) ||
+	    !json_object_object_get_ex(cfg, "device_info", &dev) ||
+	    !sh_read_mac(dev, "mld_mac", &peer->self_mld_addr) ||
+	    !json_object_object_get_ex(dev, "mlo_link_info", &links) ||
+	    !json_object_is_type(links, json_type_object))
+		goto done;
+	json_object_object_foreach(links, key, value) {
+		if (count >= MAX_MLO_LINKS || !key[0] || key[1] ||
+		    key[0] < '0' || key[0] >= '0' + MAX_MLO_LINKS)
+			goto done;
+		sh_mlo_link_info_t *link = &peer->mlo_link_info[count++];
+		if (!sh_read_mac(value, "pap_bssid", &link->pap_bssid))
+			goto done;
+		link->wlc_unit = key[0] - '0';
+	}
+	result = peer->mlo_num_links = count;
+done:
+	json_object_put(root);
+	return result;
+#else
     int cnt = 0;
     char cap_bssid[18], mld_mac[18], re_mac[18]/*, wlc_unitStr[2]*/;
 
@@ -457,20 +607,25 @@ int sh_process_ipc_data(sh_dev_info_t *new_dev, char *data)
     new_dev->mlo_info.mlo_num_links = cnt;
 
     return cnt;
+#endif
 }
 
 void sh_add_dev2list(smarthaul_t *smarthaul, sh_dev_info_t *new_dev)
 {
 	sh_root_info_t* root_info = (sh_root_info_t *)smarthaul->dev_info;
 	sh_repeater_node_t *new_node;
-	int i,j;
+	int i;
 
 	SMARTHAUL_TRACE("New added device info\n");
 	dump_sh_dev_info(new_dev);
 
-    new_node = calloc(1, sizeof(sh_repeater_node_t));
+	new_node = calloc(1, sizeof(sh_repeater_node_t));
+	if (!new_node)
+		return;
 	memcpy(&new_node->mlo_info, &new_dev->mlo_info, sizeof(sh_mlo_info_t));
-	eacopy(new_dev->self_mac.octet, new_node->self_mac.octet);
+	new_node->self_mac = new_dev->self_mac;
+#ifndef BT10
+	int j;
 	for(i = 0; i < root_info->local_dev.mlo_info.mlo_num_links; i++){
 		for(j = 0; j < root_info->local_dev.mlo_info.mlo_num_links; j++){
 			if(!eacmp(&root_info->local_dev.mlo_info.mlo_link_info[i].pap_bssid, &new_dev->mlo_info.mlo_link_info[j].pap_bssid)){
@@ -480,14 +635,15 @@ void sh_add_dev2list(smarthaul_t *smarthaul, sh_dev_info_t *new_dev)
 			}
 		}
 	}
-	for (i = 0; i < SH_IDX_MASK_LEN * NBBY; i++) {
+#endif
+	for (i = 0; i < MAP_MAX_AGENT_COUNT; i++) {
 		if (ISCLR(sh_idx_bitvec, i)) {
 			new_node->sh_idx = i;
 			SETBIT(sh_idx_bitvec, i);
 			break;
 		}
 	}
-	if (i >= SH_IDX_MASK_LEN * NBBY) {
+	if (i >= MAP_MAX_AGENT_COUNT) {
 		free(new_node);
 		return;
 	}
@@ -507,7 +663,12 @@ void sh_add_dev2list(smarthaul_t *smarthaul, sh_dev_info_t *new_dev)
 		/* No active link. Record this one for optimization */
 		SMARTHAUL_TRACE("Activate SH bSta with MLD: " MACF "\n",
             ETHER_TO_MACF(new_node->mlo_info.self_mld_addr));
-		sh_activate_bh(smarthaul, new_node, &root_info->local_dev);
+		if (sh_activate_bh(smarthaul, new_node, &root_info->local_dev) != SH_OK) {
+			root_info->rpt_list = new_node->next;
+			root_info->num_repeaters--;
+			CLRBIT(sh_idx_bitvec, new_node->sh_idx);
+			free(new_node);
+		}
 	// } else {
 		/* If new repeater is user preferred for SH link optimzation,
 		*  evict current active one and add new one.
@@ -534,6 +695,14 @@ int sh_activate_bh(smarthaul_t *smarthaul, sh_repeater_node_t *new_dev,
 		SMARTHAUL_SYSLOG("Add bSta: " MACF ", smart haul index : %d\n",
 			ETHER_TO_MACF(new_dev->self_mac), new_dev->sh_idx);
 
+#ifdef BT10
+		/* Arm before sh_add_bh can change the three-link OEM default. */
+		if (sh_add_timer((int)algo_info->cycle_ms) != SH_OK)
+			return SH_ERROR;
+		ret = sh_add_bh(new_dev->sh_idx, &local_dev->mlo_info, &new_dev->mlo_info);
+		if (ret != SH_OK)
+			sh_remove_timer();
+#else
 		ret = sh_add_bh(new_dev->sh_idx, &local_dev->mlo_info, &new_dev->mlo_info);
 		if (ret != SH_OK)
 			return ret;
@@ -548,6 +717,7 @@ int sh_activate_bh(smarthaul_t *smarthaul, sh_repeater_node_t *new_dev,
 			// active_bh = new_dev;
 			ret = SH_OK;
 		}
+#endif
 	} else {  /* for stoping smarthual */
 		// active_bh = new_dev;
 		timer_running = FALSE;
@@ -667,6 +837,15 @@ int sh_add_bh(uint32 sh_idx, const sh_mlo_info_t *bap, const sh_mlo_info_t *bsta
 			goto exit;
 	}
 	ap_bh->bsta = sta_bh;
+#ifdef BT10
+	if (sta_bh && sta_bh->link_cnt < ap_bh->link_cnt) {
+		/* Only the common prefix can be sent in the driver's TID map. */
+		ap_bh->link_cnt = sta_bh->link_cnt;
+		ap_bh->cfg_linkset = ap_bh->cur_linkset = ap_bh->can_linkset = sta_bh->cfg_linkset;
+		for (int i = ap_bh->link_cnt; i < MAX_MLO_LINKS; ++i)
+			ap_bh->link[i].valid = FALSE;
+	}
+#endif
 
 	/* anchar initialization */
 	if (algo->info.anchor_band)
@@ -677,12 +856,19 @@ int sh_add_bh(uint32 sh_idx, const sh_mlo_info_t *bap, const sh_mlo_info_t *bsta
 	algo->mbh = ap_bh;
 	algo->mbh_cnt++;
 	SMARTHAUL_TRACE("mbh_cnt %d\n", algo->mbh_cnt);
-	if (algo->mbh->link[2].band_ix == 2) { //if bh has 2G band, remove it as default
+	if (algo->mbh->link[2].valid && algo->mbh->link[2].band_ix == 2) { //if bh has 2G band, remove it as default
+#ifdef BT10
+		/* A new RE may arrive after the one-shot disable/reset. Do not
+		 * restrict its 2.4 GHz link while the vendor algorithm is off. */
+		if (nvram_get_int("smarthaul_enable") == 1 && !nvram_get_int("sh_algo_stop"))
+			sh_bt10_apply(ap_bh, ap_bh->cur_linkset & ~(1 << 2));
+#else
 		sh_tidmap_t tm;
 		algo->mbh->cur_linkset &= ~(1 << 2);
 		SMARTHAUL_TRACE("mbh %d has 2G link, set linkset to %x\n", algo->mbh->ix, algo->mbh->cur_linkset);
 		sh_mbh_get_tidmap(algo->mbh, algo->mbh->cur_linkset, &tm);
 		sh_tidmap_set(&tm);
+#endif
 	}
 	return SH_OK;
 
@@ -861,7 +1047,7 @@ int sh_mbh_scb_upd(uint32 sh_idx)
 	if (!mbh->bsta || sh_get_mlo_scb_stats(ntx, nrx, rssi,
 	                   &mbh->bsta->mlo_info->self_mld_addr, mbh->link[0].wlc_unit) != SH_OK)
 		return SH_ERROR;
-	for (i = 0; i < mbh->mlo_info->mlo_num_links; i++) {
+	for (i = 0; i < mbh->link_cnt; i++) {
 		sl = &mbh->link[i];
 
 		sl->stats.last_ntx = sl->stats.ntx;
@@ -900,6 +1086,16 @@ static void sh_collect_stats(void)
 		/* mlo_scb data collecting */
 		/* ntx nrx last_ntx last_nrx*/
 		sh_mbh_scb_upd(mbh->ix);
+#ifdef BT10
+		mbh->incomplete = FALSE;
+		for (int i = 0; i < mbh->link_cnt; ++i) {
+			const sh_link_stats_t *st = &mbh->link[i].stats;
+			const unsigned required = SH_STATS_FLAG_CHANIM | SH_STATS_FLAG_SCB;
+			if ((st->flags & required) != required || st->txop > 100 || st->obss > 100 ||
+			    st->ntx < st->last_ntx || st->nrx < st->last_nrx)
+				mbh->incomplete = TRUE;
+		}
+#endif
 		mbh = mbh->next;
 	}
 	sh_algo_run();
@@ -1041,7 +1237,6 @@ int sh_init(smarthaul_t *smarthaul)
 	int ret = SH_OK;
 	sh_mlo_info_t* sh_mlo_info;
 	sh_root_info_t* root_info;
-	sh_dev_info_t* dev_info;
 	int i;
 
 	/* Allocate memory */
@@ -1083,6 +1278,11 @@ int sh_init(smarthaul_t *smarthaul)
 	uint8 link_id, wlc_unit, bandidx;
 	for (i = 0; i < sh_mlo_info->mlo_num_links; i++){
 		/* sysdeps */
+#ifdef BT10
+		/* The BT10 vendor function returns -1 even on success. Validate
+		 * its outputs instead of reusing data from the previous link. */
+		link_id = wlc_unit = bandidx = 0xff;
+#endif
 		sh_mlo_link_info_collect(&link_id, &wlc_unit, &bandidx, &sh_mlo_info->mlo_link_info[i].pap_bssid, i);
 		sh_mlo_info->mlo_link_info[i].link_id = link_id;
 		sh_mlo_info->mlo_link_info[i].wlc_unit = wlc_unit;
@@ -1189,16 +1389,20 @@ int sh_algo_run(void)
         SMARTHAUL_TRACE("sh_algo_stop == 1, skip\n");
         if (stop_flg == 0){
             SMARTHAUL_TRACE("first time stop, reset tidmap\n");
-            sh_reset_tidmap();
-            stop_flg = 1;
+            stop_flg = sh_reset_tidmap() == SH_OK;
         }
         goto exit;
     }
-    else
-        stop_flg = 0;
+    stop_flg = 0;
 
 	/* Strict comparison keeps the first candidate on a tie in both passes. */
 	while (mbh) {
+#ifdef BT10
+		if (mbh->incomplete || mbh->restore_cap) {
+			mbh = mbh->next;
+			continue;
+		}
+#endif
 		err = sh_algo_prep(mbh);
 		if (err) {
 			SMARTHAUL_ERROR("mbh %d prep failed, err=%d\n", mbh->ix, err);
@@ -1232,8 +1436,12 @@ int sh_algo_run(void)
 				algo->cycle, mbh->ix, new_linkset, tm.tids[0],
 				tm.tids[1], tm.tids[2]);
 		sh_dbg_dump_chanim(mbh);
+#ifdef BT10
+		err = sh_bt10_apply(mbh, new_linkset);
+#else
 		sh_tidmap_set(&tm);
 		err = SH_OK;
+#endif
 		goto exit;
 	}
 
@@ -1242,6 +1450,12 @@ int sh_algo_run(void)
 
 	/* check if there could be a linkset reduction */
 	while (mbh) {
+#ifdef BT10
+		if (mbh->incomplete || mbh->restore_cap) {
+			mbh = mbh->next;
+			continue;
+		}
+#endif
 		score = sh_algo_reduce_score(mbh);
 #ifdef BT10
 		if (score > 0 && bt10_mlo_defer(mbh)) {
@@ -1275,8 +1489,12 @@ int sh_algo_run(void)
 				algo->cycle, mbh->ix, new_linkset, tm.tids[0],
 				tm.tids[1], tm.tids[2]);
 		sh_dbg_dump_chanim(mbh);
+#ifdef BT10
+		err = sh_bt10_apply(mbh, new_linkset);
+#else
 		sh_tidmap_set(&tm);
 		err = SH_OK;
+#endif
 		goto exit;
 	}
 
@@ -1285,15 +1503,14 @@ exit:
 	algo->cycle++;
 	SMARTHAUL_TRACE("next cycle is %d\n\n", algo->cycle);
 
-	/*
-	if (cnt_reset_flg){
-		mbh->exp_cnt = 0;
-		mbh->red_cnt = 0;
-	}
-	*/
 	/* all stats have been used, mark it invalid for future cycles */
 	mbh = algo->mbh;
 	while (mbh) {
+#ifdef BT10
+		/* Only an uninterrupted run of wins for this peer counts. */
+		if (cnt_reset_flg || mbh != best_mbh)
+			mbh->red_cnt = mbh->exp_cnt = 0;
+#endif
 		sh_mbh_invalidate_stats(mbh);
 		mbh = mbh->next;
 	}
@@ -1329,7 +1546,6 @@ static void sh_mbh_get_tidmap(struct sh_mbh *mbh, uint8 linkset, sh_tidmap_t *ma
 int sh_tidmap_set(sh_tidmap_t *tm)
 {
 	int ret = SH_OK;
-	int i;
 	smarthaul_t *smarthaul = &g_smarthaul;
 	sh_root_info_t *root_info = (sh_root_info_t *)smarthaul->dev_info;
 	sh_repeater_node_t *rpt_list = root_info->rpt_list;
@@ -1338,6 +1554,8 @@ int sh_tidmap_set(sh_tidmap_t *tm)
 			break;
 		rpt_list = rpt_list->next;
 	}
+	if (!rpt_list)
+		return SH_ERROR;
 	sh_mlo_info_t *mlo_info = &rpt_list->mlo_info;
 	SMARTHAUL_TRACE("MLD: " MACF "\n",
             ETHER_TO_MACF(mlo_info->self_mld_addr));
@@ -1345,6 +1563,33 @@ int sh_tidmap_set(sh_tidmap_t *tm)
 	int num = mlo_info->mlo_num_links;
 
 	/* sysdeps */
+#ifdef BT10
+	sh_mbh_t *bh = sh_algo_find_mbh_by_ix(tm->sh_idx);
+	if (!bh || !num || num != bh->link_cnt || num > MAX_MLO_LINKS ||
+	    !memchr(tm->tids, 0xff, num))
+		return SH_ERROR;
+	int unit = bh->link[0].wlc_unit;
+	if (sh_set_cap_tidmap(num, unit, tm->tids, &mlo_info->self_mld_addr) != SH_OK) {
+		SMARTHAUL_ERROR("Setting tidmap on CAP failed!\n");
+		return SH_ERROR;
+	}
+	/* cfgmnt is one-way, so we can detect send failure but not RE apply
+	 * failure. Restore the last accepted map on the CAP before retrying. */
+	if (sh_send_tidmap2re(rpt_list, tm) != SH_OK) {
+		if (!bh->have_map) {
+			sh_tidmap_t old;
+			sh_mbh_get_tidmap(bh, bh->cur_linkset, &old);
+			memcpy(bh->applied, old.tids, sizeof(bh->applied));
+		}
+		bh->restore_cap = sh_set_cap_tidmap(num, unit, bh->applied,
+		                                   &mlo_info->self_mld_addr) != SH_OK;
+		SMARTHAUL_ERROR("cfgmnt send failed, CAP rollback pending=%d\n", bh->restore_cap);
+		return SH_ERROR;
+	}
+	memcpy(bh->applied, tm->tids, sizeof(bh->applied));
+	bh->have_map = TRUE;
+	bh->restore_cap = FALSE;
+#else
 	ret = sh_set_cap_tidmap(num, mlo_info->mlo_link_info[0].wlc_unit, tm->tids, &mlo_info->self_mld_addr);
 	if (ret != SH_OK){
 		SMARTHAUL_ERROR("Setting tidmap on CAP failed!\n");
@@ -1354,21 +1599,39 @@ int sh_tidmap_set(sh_tidmap_t *tm)
 	if (ret != SH_OK){
 		SMARTHAUL_ERROR("Setting tidmap on Re failed!\n");
 	}
+#endif
 	return ret;
 }
 
-int sh_reset_tidmap()
+#ifdef BT10
+static int sh_bt10_apply(sh_mbh_t *bh, uint8 links)
 {
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh = algo->mbh;
 	sh_tidmap_t tm;
-	while (mbh) {
+	sh_mbh_get_tidmap(bh, links, &tm);
+	if (sh_tidmap_set(&tm) != SH_OK)
+		return SH_ERROR;
+	bh->cur_linkset = links;
+	bh->change_cycle = bh->algo->cycle;
+	return SH_OK;
+}
+#endif
+
+int sh_reset_tidmap(void)
+{
+	int result = SH_OK;
+	for (sh_mbh_t *mbh = g_algo.mbh; mbh; mbh = mbh->next) {
+#ifdef BT10
+		mbh->red_cnt = mbh->exp_cnt = 0;
+		if (sh_bt10_apply(mbh, mbh->cfg_linkset) != SH_OK)
+			result = SH_ERROR;
+#else
+		sh_tidmap_t tm;
 		mbh->cur_linkset = mbh->cfg_linkset;
 		sh_mbh_get_tidmap(mbh, mbh->cfg_linkset, &tm);
 		sh_tidmap_set(&tm);
-		mbh = mbh->next;
+#endif
 	}
-	return SH_OK;
+	return result;
 }
 
 static void sh_mbh_invalidate_stats(struct sh_mbh *mbh)
@@ -1396,8 +1659,10 @@ static int sh_algo_prep(struct sh_mbh *mbh)
 static uint8 sh_algo_expand_linkset(struct sh_mbh *mbh)
 {
 	ASSERT(mbh->can_linkset > mbh->cur_linkset);
+#ifndef BT10
 	mbh->cur_linkset = mbh->can_linkset;
 	mbh->change_cycle = mbh->algo->cycle;
+#endif
 	return mbh->can_linkset;
 }
 
@@ -1434,8 +1699,10 @@ static int sh_algo_expand_score(struct sh_mbh *mbh)
 static uint8 sh_algo_reduce_linkset(struct sh_mbh *mbh)
 {
 	ASSERT(mbh->can_linkset < mbh->cur_linkset);
+#ifndef BT10
 	mbh->cur_linkset = mbh->can_linkset;
 	mbh->change_cycle = mbh->algo->cycle;
+#endif
 	return mbh->can_linkset;
 }
 
@@ -1450,6 +1717,10 @@ static int sh_algo_reduce_score(struct sh_mbh *mbh)
 		return 0;
 
 	/* never exclude the anchor link */
+#ifdef BT10
+	if (mbh->anchor_link >= MAX_MLO_LINKS || !(busy_linkset & (1u << mbh->anchor_link)))
+		return 0;
+#endif
 	busy_linkset &= ~(1 << mbh->anchor_link);
 
 	mbh->can_linkset = mbh->cur_linkset;
@@ -1636,7 +1907,6 @@ exit:
 
 static uint8 sh_ls_next_anchor_link(struct sh_mbh *mbh)
 {
-	struct sh_algo *algo = &g_algo;
 	uint i, best_score = 0;
 	uint8 best_link = 0;
 
@@ -1657,6 +1927,10 @@ static uint8 sh_ls_next_anchor_link(struct sh_mbh *mbh)
 
 		if (!sl->valid)
 			continue;
+#ifdef BT10
+		if (!(mbh->cur_linkset & (1u << i)))
+			continue;
+#endif
 
 		if (!(sl->stats.flags & SH_STATS_FLAG_SCB)) {
 			SMARTHAUL_TRACE("mbh %x link %d scb stats not updated\n", mbh->ix, i);
@@ -1737,6 +2011,14 @@ void timerHandler(int sig){
 	int oem = nvram_get_int("smarthaul_enable") == 1;
 #ifdef BT10
 	bt10_mlo_begin(oem);
+	for (sh_mbh_t *bh = g_algo.mbh; bh; bh = bh->next) {
+		if (!bh->restore_cap || !bh->bsta)
+			continue;
+		struct ether_addr peer = bh->bsta->mlo_info->self_mld_addr;
+		if (sh_set_cap_tidmap(bh->link_cnt, bh->link[0].wlc_unit,
+		                      bh->applied, &peer) == SH_OK)
+			bh->restore_cap = FALSE;
+	}
 	if (bt10_tick.mode && !oem) {
 		/* Read-only diagnostics without starting the vendor algorithm. */
 		for (sh_mbh_t *bh = g_algo.mbh; bh; bh = bh->next) {
@@ -1751,8 +2033,7 @@ void timerHandler(int sig){
 	}
 	else if (disabled == 0) {
 		SMARTHAUL_SYSLOG("Smarthaul algorithm not enable\n");
-		sh_reset_tidmap();
-		disabled = 1;
+		disabled = sh_reset_tidmap() == SH_OK;
 	}
 #ifdef BT10
 	bt10_mlo_publish();
