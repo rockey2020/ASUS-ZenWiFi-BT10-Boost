@@ -227,6 +227,7 @@ typedef struct sh_mbh {
 #ifdef BT10
 	bool incomplete;	/* missing driver statistics for this cycle */
 	bool restore_cap, have_map;
+	bool reset_pending;	/* retry a failed restore for this peer only */
 	uint8 applied[MAX_MLO_LINKS];	/* last CAP map also sent to cfgmnt */
 #endif
 	uint32 stats_cycle;	/* cycle # of last stats update */

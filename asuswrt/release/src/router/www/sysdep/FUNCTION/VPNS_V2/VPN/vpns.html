@@ -178,19 +178,36 @@ function show_vpn_serverlist(){
 		$svr_item_switch_container.unbind("click").click(function(e){
 			e = e || event;
 			e.stopPropagation();
-			var vpn_server_port = httpApi.nvramGet(["vpn_server_port"]).vpn_server_port;
-			if(vpn_server_port == ""){
-				show_customize_alert("<#JS_fieldblank#> [ <#WLANAuthentication11a_ExAuthDBPortNumber_itemname#> ]");
-				var $svr_item_obj = $(this).closest(".svr_item_container").find(".svr_item_text_container");
-				$(".popup_container.popup_customize_alert").find("[data-btn=ok]").click(function(){
-					e = e || event;
-					e.stopPropagation();
-					$svr_item_obj.click();
-					validate_format_OpenVPN($(".profile_setting"), "openvpn_profile");
-				});
-				return false;
-			}
 			var $this_switch_icon = $(this).find(".switch");
+			// A BT10 gateway can always stop a retained or incomplete profile.
+			if(!bt10AdGuardHome || $this_switch_icon.hasClass("off")){
+				// rc starts the selected instance. Unnumbered editor fields may be stale.
+				var vpn_server_port, protocol;
+				if(bt10AdGuardHome){
+					var server = httpApi.nvramGet(["vpn_server_unit", "vpn_server1_port", "vpn_server1_proto",
+						"vpn_server2_port", "vpn_server2_proto"], true);
+					var prefix = "vpn_server" + server.vpn_server_unit;
+					vpn_server_port = server[prefix + "_port"];
+					protocol = server[prefix + "_proto"];
+				}
+				else{
+					vpn_server_port = httpApi.nvramGet(["vpn_server_port"]).vpn_server_port;
+				}
+				var conflict = bt10AdGuardPort(vpn_server_port) && protocol != "udp";
+				var invalid = bt10AdGuardHome && !bt10ValidListenerPort(vpn_server_port);
+				if(!vpn_server_port || invalid || conflict){
+					show_customize_alert(conflict ? isPortConflict(vpn_server_port) :
+						(vpn_server_port ? "<#JS_validport#>" : "<#JS_fieldblank#> [ <#WLANAuthentication11a_ExAuthDBPortNumber_itemname#> ]"));
+					var $svr_item_obj = $(this).closest(".svr_item_container").find(".svr_item_text_container");
+					$(".popup_container.popup_customize_alert").find("[data-btn=ok]").click(function(){
+						e = e || event;
+						e.stopPropagation();
+						$svr_item_obj.click();
+						validate_format_OpenVPN($(".profile_setting"), "openvpn_profile");
+					});
+					return false;
+				}
+			}
 			$this_switch_icon.toggleClass("off on").promise().done(function(){
 				var openvpn_settings = httpApi.nvramGet(["enable_samba", "vpn_serverx_dns"], true);
 				var nvramSet_obj = {"action_mode": "apply"};

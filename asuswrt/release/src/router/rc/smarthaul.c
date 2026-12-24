@@ -390,6 +390,21 @@ int sh_sta_add(void *arg, char *data)
 #endif
 }
 
+static void sh_unlink_repeater(smarthaul_t *smarthaul, sh_repeater_node_t *node,
+                               sh_repeater_node_t *previous)
+{
+    sh_root_info_t *root = (sh_root_info_t *)smarthaul->dev_info;
+    if (previous)
+        previous->next = node->next;
+    else
+        root->rpt_list = node->next;
+    root->num_repeaters--;
+    CLRBIT(sh_idx_bitvec, node->sh_idx);
+    dump_sh(smarthaul);
+    sh_deactivate_bh(smarthaul, node);
+    free(node);
+}
+
 int sh_sta_upd(void *arg, char *data)
 { 
     smarthaul_t *smarthaul = (smarthaul_t *)arg;
@@ -410,15 +425,15 @@ int sh_sta_upd(void *arg, char *data)
         return 0;
     }
     int mapped = sh_order_links(&root_info->local_dev.mlo_info, &dev.mlo_info);
-    for (curr = root_info->rpt_list; curr; curr = curr->next) {
+    sh_repeater_node_t *previous = NULL;
+    for (curr = root_info->rpt_list; curr; previous = curr, curr = curr->next) {
         if (memcmp(&curr->self_mac, &dev.self_mac, sizeof(dev.self_mac)))
             continue;
         if (mapped && !memcmp(&curr->mlo_info, &dev.mlo_info, sizeof(dev.mlo_info)))
             return 1;
         /* A real topology change invalidates both algorithm snapshots.
          * Retire the old one even if a new mapping is not yet usable. */
-        if (!sh_sta_del(arg, data))
-            return 0;
+        sh_unlink_repeater(smarthaul, curr, previous);
         break;
     }
     if (!mapped)
@@ -479,7 +494,9 @@ int sh_sta_del(void *arg, char *data)
     json_object *rootObj = json_tokener_parse(data);
     json_object *cfgObj = NULL;
 #ifdef BT10
-    struct ether_addr address;
+    struct ether_addr address, mld;
+    json_object *device, *field;
+    int has_device, has_mld;
 #else
     json_object *re_macObj = NULL;
 #endif
@@ -495,6 +512,18 @@ int sh_sta_del(void *arg, char *data)
         json_object_put(rootObj);
         return 0;
     }
+    /* Older cfgmnt sends only re_mac. If supplied, the MLD must still
+     * belong to this association, even if the repeater MAC is reused. */
+    has_device = json_object_object_get_ex(cfgObj, "device_info", &device);
+    if (has_device && !json_object_is_type(device, json_type_object)) {
+        json_object_put(rootObj);
+        return 0;
+    }
+    has_mld = has_device && json_object_object_get_ex(device, "mld_mac", &field);
+    if (has_mld && !sh_read_mac(device, "mld_mac", &mld)) {
+        json_object_put(rootObj);
+        return 0;
+    }
     ether_etoa(address.octet, del_mac);
 #else
     json_object_object_get_ex(cfgObj, "re_mac", &re_macObj);
@@ -506,27 +535,12 @@ int sh_sta_del(void *arg, char *data)
     while(curr){
         ether_etoa(curr->self_mac.octet, list_mac);
         if(!strcmp(del_mac, list_mac)){
+#ifdef BT10
+            if (has_mld && memcmp(&curr->mlo_info.self_mld_addr, &mld, sizeof(mld)))
+                return 0;
+#endif
             SMARTHAUL_TRACE("Delete all info of %s\n", del_mac);
-            //Delete the node from list
-            if(curr == root_info->rpt_list)
-                root_info->rpt_list = curr -> next;
-            else 
-                pre -> next = curr->next;
-
-            root_info->num_repeaters--;
-            CLRBIT(sh_idx_bitvec, curr->sh_idx);
-            dump_sh(smarthaul);
-
-            //Stop the algo if the node is the active_bh
-            // if (curr == active_bh){
-                sh_deactivate_bh(smarthaul, curr);
-                //Activate the algo if there is node in list
-                // if (root_info->rpt_list) {
-			    //     sh_activate_bh(smarthaul, root_info->rpt_list,
-				//         &root_info->local_dev);
-		        // }
-            // }
-            free(curr);
+            sh_unlink_repeater(smarthaul, curr, pre);
             return 1;
         }
         else{
@@ -911,29 +925,16 @@ static void sh_mbh_del_link(struct sh_mbh *mbh, int link_id)
 int sh_del_bh(uint32 sh_idx)
 {
 	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh, *nlist;
+	struct sh_mbh **link = &algo->mbh, *mbh;
 
-	mbh = sh_algo_find_mbh_by_ix(sh_idx);
-	if (!mbh) {
+	/* Preserve candidate order, which breaks ties in sh_algo_run. */
+	while (*link && (*link)->ix != sh_idx)
+		link = &(*link)->next;
+	if (!*link)
 		return SH_ERROR;
-	}
-
-	/* detach mbh from the list */
-	nlist = mbh->next;
+	mbh = *link;
+	*link = mbh->next;
 	mbh->next = NULL;
-	while (algo->mbh) {
-		struct sh_mbh *cur = algo->mbh;
-		algo->mbh = cur->next;
-
-		/* take the head of algo->mbh, insert into head of nlist */
-		if (cur != mbh) {
-			cur->next = nlist;
-			nlist = cur;
-		} else
-			break;
-	}
-	/* now algo->mbh list only has the mbh to be deleted */
-	algo->mbh = nlist;
 
 	for (int i = 0; i < MAX_MLO_LINKS; i++) {
 		if (mbh->link[i].valid)
@@ -942,7 +943,14 @@ int sh_del_bh(uint32 sh_idx)
 	sh_mbh_free(mbh);
 	algo->mbh_cnt--;
 #ifdef BT10
-	bt10_mlo_clear();
+	/* Invalidate the aggregate without discarding other peers' cooldowns. */
+	if (!algo->mbh_cnt)
+		bt10_mlo_clear();
+	else {
+		if (sh_idx < MAP_MAX_AGENT_COUNT)
+			memset(&bt10_history[sh_idx], 0, sizeof(bt10_history[sh_idx]));
+		unlink(BT10_MLO_STATUS);
+	}
 #endif
 	return SH_OK;
 }
@@ -1396,6 +1404,26 @@ int sh_algo_init(void *arg)/* no need callback I guess */
 	return SH_OK;
 }
 
+#ifdef BT10
+/* Retry failed peers independently. A join can also install a reduced map
+ * between disabled ticks, even when the previous reset succeeded. */
+static int sh_bt10_restore_links(int force)
+{
+	int result = SH_OK;
+	for (sh_mbh_t *bh = g_algo.mbh; bh; bh = bh->next) {
+		if (!force && !bh->reset_pending && !bh->restore_cap &&
+		    bh->cur_linkset == bh->cfg_linkset)
+			continue;
+		bh->red_cnt = bh->exp_cnt = 0;
+		if (sh_bt10_apply(bh, bh->cfg_linkset) != SH_OK) {
+			bh->reset_pending = TRUE;
+			result = SH_ERROR;
+		}
+	}
+	return result;
+}
+#endif
+
 int sh_algo_run(void)
 {
 	struct sh_algo *algo = &g_algo;
@@ -1409,10 +1437,15 @@ int sh_algo_run(void)
 
     if (nvram_get_int("sh_algo_stop") == 1) {
         SMARTHAUL_TRACE("sh_algo_stop == 1, skip\n");
+#ifdef BT10
+        sh_bt10_restore_links(!stop_flg);
+        stop_flg = 1;
+#else
         if (stop_flg == 0){
             SMARTHAUL_TRACE("first time stop, reset tidmap\n");
             stop_flg = sh_reset_tidmap() == SH_OK;
         }
+#endif
         goto exit;
     }
     stop_flg = 0;
@@ -1632,6 +1665,7 @@ static int sh_bt10_apply(sh_mbh_t *bh, uint8 links)
 	sh_mbh_get_tidmap(bh, links, &tm);
 	if (sh_tidmap_set(&tm) != SH_OK)
 		return SH_ERROR;
+	bh->reset_pending = FALSE;
 	bh->cur_linkset = links;
 	bh->change_cycle = bh->algo->cycle;
 	return SH_OK;
@@ -1640,20 +1674,17 @@ static int sh_bt10_apply(sh_mbh_t *bh, uint8 links)
 
 int sh_reset_tidmap(void)
 {
-	int result = SH_OK;
-	for (sh_mbh_t *mbh = g_algo.mbh; mbh; mbh = mbh->next) {
 #ifdef BT10
-		mbh->red_cnt = mbh->exp_cnt = 0;
-		if (sh_bt10_apply(mbh, mbh->cfg_linkset) != SH_OK)
-			result = SH_ERROR;
+	return sh_bt10_restore_links(1);
 #else
+	for (sh_mbh_t *mbh = g_algo.mbh; mbh; mbh = mbh->next) {
 		sh_tidmap_t tm;
 		mbh->cur_linkset = mbh->cfg_linkset;
 		sh_mbh_get_tidmap(mbh, mbh->cfg_linkset, &tm);
 		sh_tidmap_set(&tm);
-#endif
 	}
-	return result;
+	return SH_OK;
+#endif
 }
 
 static void sh_mbh_invalidate_stats(struct sh_mbh *mbh)
@@ -2053,10 +2084,17 @@ void timerHandler(int sig){
 		sh_collect_stats();
 		disabled = 0;
 	}
+#ifdef BT10
+	else {
+		sh_bt10_restore_links(!disabled);
+		disabled = 1;
+	}
+#else
 	else if (disabled == 0) {
 		SMARTHAUL_SYSLOG("Smarthaul algorithm not enable\n");
 		disabled = sh_reset_tidmap() == SH_OK;
 	}
+#endif
 #ifdef BT10
 	bt10_mlo_publish();
 #endif

@@ -30,31 +30,58 @@ function hideAll(_value){
 
 	if(_value == 1)
 		showPortItem(document.form.st_webdav_mode.value);
+	if(bt10AdGuardHome){
+		document.form.st_webdav_mode.disabled = _value == 0;
+		if(_value == 0){
+			document.form.webdav_http_port.disabled = true;
+			document.form.webdav_https_port.disabled = true;
+		}
+	}
 }
 
 function showPortItem(_value){
-	var http = _value == 0 || (bt10AdGuardHome && _value == 2);
+	// The BT10 WebDAV configuration always includes both listener sockets.
+	var http = bt10AdGuardHome || _value == 0;
+	var https = bt10AdGuardHome || _value != 0;
 	document.getElementById("webdav_http_port_tr").style.display = http ? "" : "none";
 	document.form.webdav_http_port.disabled = !http;
 
-	document.getElementById("webdav_https_port_tr").style.display =  (_value == 0) ? "none" : "";
-	document.form.webdav_https_port.disabled = (_value == 0) ? true : false;
+	document.getElementById("webdav_https_port_tr").style.display = https ? "" : "none";
+	document.form.webdav_https_port.disabled = !https;
 }
 
 function applyRule(){
 	var mode = document.form.st_webdav_mode.value;
 	var enabled = document.form.enable_webdav.value == "1";
-	function validPort(field){
-		return validator.numberRange(field, 1, 65535) && (!enabled || bt10CheckTcpPort(field));
+	var form = document.form;
+	if(bt10AdGuardHome){
+		if(enabled && !bt10CheckWebDav(form)) return false;
 	}
-	if((mode == 0 || (enabled && bt10AdGuardHome && mode == 2)) && !validPort(document.form.webdav_http_port))
-		return false;
-	if(mode != 0 && !validPort(document.form.webdav_https_port))
-		return false;
+	else{
+		if(mode == 0 && !validator.numberRange(form.webdav_http_port, 1, 65535)) return false;
+		if(mode != 0 && !validator.numberRange(form.webdav_https_port, 1, 65535)) return false;
+	}
 
 	showLoading();
-	document.form.next_page.value = "";                
-	document.form.submit();
+	form.next_page.value = "";
+	// start_webdav re-enables the service if either AiCloud switch stays on.
+	// Submit both switches only on an explicit stop, never when editing ports.
+	var flags = [];
+	if(bt10AdGuardHome && !enabled){
+		["webdav_aidisk", "webdav_proxy"].forEach(function(name){
+			var flag = document.createElement("input");
+			flag.type = "hidden";
+			flag.name = name;
+			flag.value = "0";
+			form.appendChild(flag);
+			flags.push(flag);
+		});
+	}
+	try {
+		form.submit();
+	} finally {
+		flags.forEach(function(flag){ form.removeChild(flag); });
+	}
 }
 </script>
 </head>

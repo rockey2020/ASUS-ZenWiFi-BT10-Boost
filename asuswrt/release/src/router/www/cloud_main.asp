@@ -789,6 +789,7 @@ function update_applist(e){
 												<script type="text/javascript">
 													$('#radio_clouddisk_enable').iphoneSwitch('<% nvram_get("webdav_aidisk"); %>', 
 														 function(){
+															if(!bt10CanEnableWebDav()) return;
 															if(window.scrollTo)
 																window.scrollTo(0,0);
 															curState = 1;
@@ -840,6 +841,7 @@ function update_applist(e){
 												<script type="text/javascript">
 													$('#radio_smartAccess_enable').iphoneSwitch('<% nvram_get("webdav_proxy"); %>', 
 														 function() {
+															if(!bt10CanEnableWebDav()) return;
 															document.form.webdav_proxy.value = 1;
 															document.form.enable_webdav.value = 1;
 															FormActions("start_apply.htm", "apply", "restart_webdav", "3");

@@ -34,6 +34,7 @@ var process_times = 0;
 var current_process_times = 0;
 
 function initial(){
+	if(!bt10CanEnableWebDav()) return;
 	
 	var ip_type = valid_is_wan_ip(wanlink_ipaddr());
 	

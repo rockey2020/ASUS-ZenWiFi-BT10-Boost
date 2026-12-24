@@ -44,6 +44,7 @@ function initial(){
 }
 
 function applyRule(){
+	if(bt10AdGuardHome && !bt10CheckWebDav(document.form)) return false;
 	if(	validator.numberRange(document.form.webdav_lock_times, 1, 10)
 		&&validator.numberRange(document.form.webdav_lock_interval, 1, 60)
 		&&validator.numberRange(document.form.webdav_http_port, 1, 65535)

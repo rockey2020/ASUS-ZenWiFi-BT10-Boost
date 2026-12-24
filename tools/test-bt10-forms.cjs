@@ -127,7 +127,7 @@ for (const [model, mode, node] of roles) {
         for (const protocol of ['http', 'https']) {
             const name = 'webdav_' + protocol + '_port';
             const single = protocol === 'http' ? '0' : '1';
-            // Also cover BOTH, switching off the service, and an inactive port.
+            // Also cover BOTH, switching off the service, and a second listener irrespective of the access mode.
             const settings = legacy ? [['1', single], ['1', '2'], ['0', single],
                                        ['1', single === '0' ? '1' : '0']] : [['1', '2']];
             for (const [enable, selected] of settings) {
@@ -139,17 +139,20 @@ for (const [model, mode, node] of roles) {
                         next_page: field(''), submit() { submitted = true; }
                     };
                     form[name].value = port;
-                    ctx.document = {form, getElementById: () => ({style: {}})};
+                    ctx.document = {form, getElementById: () => ({style: {}}), createElement: () => ({})};
+                    const children = new Set();
+                    form.appendChild = n => children.add(n);
+                    form.removeChild = n => assert.ok(children.delete(n));
                     if (legacy) {
                         ctx.hideAll(enable);
                         if (enable === '1') {
-                            const active = selected === single || (selected === '2' && (gateway || single === '1'));
+                            const active = gateway || selected === single || (selected === '2' && single === '1');
                             assert.equal(form[name].disabled, !active);
                         }
                     }
-                    const reserved = gateway && port === '17300' && enable === '1' &&
-                        (selected === single || selected === '2');
+                    const reserved = gateway && port === '17300' && enable === '1';
                     checkPort(form[name], ctx.applyRule, reserved);
+                    assert.equal(children.size, 0);
                 }
             }
         }

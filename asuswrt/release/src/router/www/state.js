@@ -4076,6 +4076,44 @@ function bt10AdGuardPort(value){
 	return bt10AdGuardHome && Number(value) === 17300;
 }
 
+// lighttpd binds both sockets regardless of the WebDAV access mode.
+// Check raw strings before the generic validator strips leading zeroes.
+function bt10ValidListenerPort(port){
+	return /^[0-9]{1,5}$/.test(port) && Number(port) > 0 && Number(port) <= 65535;
+}
+
+function bt10WebDavError(http, https){
+	if(!bt10AdGuardHome) return "";
+	if(!bt10ValidListenerPort(http) || !bt10ValidListenerPort(https)) return "<#JS_validport#>";
+	if(bt10AdGuardPort(http) || bt10AdGuardPort(https)) return isPortConflict(17300);
+	if(Number(http) === Number(https)) return "<#portConflictHint#>: HTTP / HTTPS";
+	return "";
+}
+
+function bt10CheckWebDav(form){
+	var http = form.webdav_http_port, https = form.webdav_https_port;
+	var error = bt10WebDavError(http.value, https.value);
+	if(!error){
+		http.value = String(Number(http.value));
+		https.value = String(Number(https.value));
+		return true;
+	}
+	alert(error);
+	var field = !bt10ValidListenerPort(http.value) || bt10AdGuardPort(http.value) ? http : https;
+	field.focus();
+	field.select();
+	return false;
+}
+
+// Quick switches also activate WebDAV ports saved before an upgrade.
+function bt10CanEnableWebDav(){
+	var error = bt10WebDavError('<% nvram_get("webdav_http_port"); %>', '<% nvram_get("webdav_https_port"); %>');
+	if(!error) return true;
+	alert(error);
+	location.href = "cloud_settings.asp";
+	return false;
+}
+
 // AiCloud, AiDisk and udpxy have their own validators. Check only the
 // additional TCP reservation here so WebDAV never conflicts with itself.
 function bt10CheckTcpPort(field){

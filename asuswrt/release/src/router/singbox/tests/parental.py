@@ -7,7 +7,7 @@ RC = Path(__file__).resolve().parents[2] / 'rc'
 
 
 def build(root):
-    """Use the ASUS pause, block-all and weekly rule writers with one fixture device."""
+    """Use the ASUS pause, block-all and weekly rule writers with fixture devices."""
     pc = (RC / 'pc.c').read_text()
     fw = (RC / 'firewall.c').read_text()
     clamp = next(line.strip() for line in fw.splitlines() if 'fprintf(fp, "-I " PC_FORWARD_CHAIN' in line)
@@ -85,8 +85,18 @@ int main(int argc, char **argv) {
         reward.events=&until;
         config_pc_reward_string_flags(&reward,fp,"br0",flags);
     }
-    config_pause_block_string(&dev,fp,"br0","ACCEPT","DROP",flags);
-    config_daytime_string(&dev,fp,"br0","ACCEPT","DROP",flags);
+    pc_s other={.enabled=1,.events=&event}, *head=&dev;
+    if (!strcmp(mode,"empty-first") || !strcmp(mode,"empty-last")) {
+        /* The ASUS parser omits disabled periods, including both periods
+         * of a new device's W03E21000700<W04122000800 default. */
+        strcpy(other.mac,"02:00:00:00:00:33");
+        event.type=SCHED_V2_TYPE_WEEK_ONLINE;
+        dev.events=NULL;
+        if (!strcmp(mode,"empty-first")) dev.next=&other;
+        else { head=&other; other.next=&dev; }
+    }
+    config_pause_block_string(head,fp,"br0","ACCEPT","DROP",flags);
+    config_daytime_string(head,fp,"br0","ACCEPT","DROP",flags);
 ''' + clamp + r'''
 }
 '''
@@ -139,14 +149,22 @@ def check_policy(root, rc, check, lan, guest, mac, save, devices, paths, drop, f
     rc('stop')
     print('PASS boot with no policy, early ASUS policy and IPv6 disabled', flush=True)
 
-    install('off')
-    forwarded('direct', 'udp-direct')
+    for mode in ('off', 'empty-first', 'empty-last'):
+        install(mode)
+        forwarded('direct', 'udp-direct')
     install('pause', lookup='AMAS')
     drop()
     save('both')
     rc('start')
     pid = rc('pid')
     assert pid and not rc('check')
+    blocked()
+    for mode in ('empty-first', 'empty-last'):
+        install(mode)
+        assert rc('pid') == pid and not rc('check')
+        paths(True)
+    print('PASS online schedule isolated from unscheduled device in both orders, direct and proxied', flush=True)
+    install('pause', lookup='AMAS')
     blocked()
     for addr in (public, public6):
         check(guest, addr, 443, 'direct')

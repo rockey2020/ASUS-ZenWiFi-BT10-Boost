@@ -1120,7 +1120,6 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 #ifdef BLOCKLOCAL
 	char *ftype;
 #endif
-	char *fftype;
 
 	if (!pc_list || !fp || !lan_if || !logaccept || !logdrop)
 		return;
@@ -1128,8 +1127,6 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 #ifdef BLOCKLOCAL
 	ftype = logaccept;
 #endif
-	fftype = logdrop;
-
 	follow_pc = match_enabled_pc_list(pc_list, &enabled_list, 1);
 	if(follow_pc == NULL){
 		_dprintf("Couldn't get the enabled rules of Parental-control correctly!\n");
@@ -1137,6 +1134,9 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 	}
 
 	for(follow_pc = enabled_list; follow_pc != NULL; follow_pc = follow_pc->next){
+		/* A device with no enabled periods must not inherit the previous
+		 * device's online-only schedule and its final deny rule. */
+		char *fftype = logdrop;
 		const char *chk_type;
 		char follow_addr[18] = {0};
 #ifdef RTCONFIG_AMAS

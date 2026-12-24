@@ -757,7 +757,11 @@ function rangeCheck(objArray, min, max, reserveHints){//1: reserve previous hint
 		$(".hint").remove();
 
 	$.each(objArray, function(idx, $obj){
-		if($obj.val().length > 0 && (isNaN($obj.val()) || $obj.val() < min || $obj.val() > max)){
+		// Match the desktop IPTV fields and the firmware's four/one digit limits.
+		var value = $obj.val();
+		var invalidTag = systemVariable.productid === "BT10" && isSwMode("RT") &&
+			$obj.hasClass("textInputIptv") && (!/^[0-9]+$/.test(value) || value.length > String(max).length);
+		if(value.length > 0 && (invalidTag || isNaN(value) || value < min || value > max)){
 			$obj.showTextHint('<#JS_validrange#> ' + min + ' <#JS_validrange_to#> ' + max + '.');
 		}
 	})

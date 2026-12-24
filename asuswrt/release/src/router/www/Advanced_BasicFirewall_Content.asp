@@ -93,6 +93,13 @@ function showPortItem(_value){
 }
 
 function applyRule(){
+	// The firewall page never displays its legacy WebDAV controls. Do not
+	// restore stale ports when settings have changed in another tab.
+	if(bt10AdGuardHome){
+		document.form.st_webdav_mode.disabled = true;
+		document.form.webdav_http_port.disabled = true;
+		document.form.webdav_https_port.disabled = true;
+	}
 	inputRCtrl1(document.form.misc_ping_x, 1);
 	var rule_num = document.getElementById('ipv6_fw_rulelist_table').rows.length;
 	var item_num = document.getElementById('ipv6_fw_rulelist_table').rows[0].cells.length;

@@ -14,6 +14,28 @@ python3 -B tools/test-bt10-defaults.py --lib "${ROOTFS:?}/usr/lib/libshared.so"
 
 向上面的命令追加 `--r34 /path/to/r34/usr/lib/libshared.so` 可逐项比较 R34 的 1,591 条记录。除 R36 新增的四个默认值为 0 的配置项，还会检查旧记录的顺序、重复项、值和字段元数据。
 
+## R38 配置和管理页逐项复测
+
+以解包后的 R37 为对照。将 `R37` 和 `ROOTFS` 指向两份可信的解包目录，`CC` 指向 BT10 SDK 的 ARM 编译器。需安装 QEMU 用户态的 `qemu-arm`、Python Playwright、Chromium 和 Node.js。以下命令从仓库根目录运行，不连接路由器。
+
+```bash
+CC=/path/to/arm-linux-gcc python3 -B tools/test-bt10-config-matrix.py "${R37:?}" "${ROOTFS:?}" --out settings.csv
+python3 -B tools/test-bt10-page-matrix.py "$ROOTFS/www" --baseline "$R37/www" --out pages
+python3 -B tools/test-bt10-oem-forms.py "$ROOTFS/www"
+node tools/test-bt10-menu.cjs "$R37/www" "$ROOTFS/www"
+node tools/test-bt10-forms.cjs "$ROOTFS/www"
+CC=cc python3 -B asuswrt/release/src/router/singbox/tests/pc_schedule.py
+```
+
+| 入口 | 验收范围 | 局限 |
+|---|---|---|
+| [配置表](../tools/test-bt10-config-matrix.py) | 逐行对照四张表的顺序、默认值、字段属性和八组环境下的 ARM 查询结果。扩展无线单元和第一访客网络。对默认表和状态表中除 `rc_service` 外的字段执行长度边界检查 | 模拟 NVRAM 和加密分派。长度通过不保证取值符合业务要求。CSV 只导出键名、长度和计数 |
+| [页面结构](../tools/test-bt10-page-matrix.py) | 清点 ASP、HTM、HTML 文件，比较原生表单、字段归属、默认值和静态选项。逐项改变控件、检查 FormData、恢复原状态 | 禁用页面脚本和网络。没有原生控件的文件只清点。空选择框使用临时选项 |
+| [原厂页面逻辑](../tools/test-bt10-oem-forms.py) | 运行真实表单和脚本片段，测试向导、IPv6、端口冲突、设备图、VPN、WebDAV、AiCloud、关闭和重开。对照主路由、AP、节点和其他机型分支 | 模拟路由器状态、接口和导航。实际服务联动另作测试 |
+| [家长时间表](../asuswrt/release/src/router/singbox/tests/pc_schedule.py) | 使用原厂日程解析器和规则生成器检查设备次序、跨周、停用时段和空列表 | 规则生成层不发送数据包。真实内核规则和代理链路需运行下文网络回归 |
+
+R38 的多链路测试枚举 6 个节点的 720 种离开顺序，检查槽位、计时器、决策顺序和各自的冷却状态。另测多链路设备地址变更、重复离开、三频节点在两次采样间加入以及单节点恢复失败后的重试。
+
 ## 低延迟队列与回程
 
 在仓库根目录运行。需要 Linux、C 编译器、Python 3、json-c 开发包、Python Playwright 和 Chromium。若使用 SDK 的 json-c，请将 `JSON_C_FLAGS` 指向实际头文件目录和静态库。前两项以主机接口替代 NVRAM 和驱动，执行实际的管理页、状态处理器和 SmartHaul 代码。管理页测试默认读取源码，指定 `BT10_WWW="$ROOTFS/www"` 可改测打包后的页面和脚本。

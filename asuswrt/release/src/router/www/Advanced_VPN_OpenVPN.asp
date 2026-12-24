@@ -388,6 +388,25 @@ function openvpnd_connected_status(){
 }
 
 function applyRule(){
+	// A saved TCP port may now belong to AdGuard Home. Stopping must remain
+	// possible without validating or saving the hidden profile and clients.
+	var form = document.form;
+	if(bt10AdGuardHome && form.VPNServer_enable.value == "0"){
+		var stopFields = ["VPNServer_enable", "vpn_server_unit", "action_mode", "action_script",
+			"action_wait", "current_page", "next_page", "modified"];
+		var drafts = $(form.elements).filter(function(){
+			return !this.disabled && this.name && stopFields.indexOf(this.name) == -1;
+		});
+		form.action_script.value = "stop_openvpnd" + (enable_samba == 1 ? ";restart_samba" : "");
+		showLoading();
+		drafts.prop("disabled", true);
+		try {
+			form.submit();
+		} finally {
+			drafts.prop("disabled", false);
+		}
+		return;
+	}
 	var validForm = function() {
 		if(document.getElementById("selSwitchMode").value =="1"){
 			if(!validator.numberRange(document.form.vpn_server_port_basic, 1, 65535)) {

@@ -401,6 +401,145 @@ static void ipc_tests(sh_mlo_info_t *ap) {
     puts("PASS empty topology update, fresh sampling after rejoin and failed timer disarm recovery");
 }
 
+static void multi_peer_tests(sh_mlo_info_t *ap) {
+    setenv("x_Setting","1",1); setenv("sw_mode","1",1); setenv("mld_enable","1",1);
+    setenv("bt10_mlo_latency","2",1); setenv("smarthaul_enable","1",1);
+    event(1,1,DUAL,0); tick(4); congested=1; tick(1);
+    expect_status(2,1,1,1,1);
+    assert(bt10_history[0].held == 1 && bt10_history[0].hold_until==now+30);
+    long until = bt10_history[0].hold_until;
+    event(1,2,DUAL,0); event(3,2,"",0);
+    assert(g_algo.mbh_cnt==1 && g_algo.mbh->ix==0 && timer_running);
+    assert(bt10_history[0].hold_until == until && access(BT10_MLO_STATUS,F_OK));
+    reversed=1; congested=0; tick(4);
+    assert(now < until && bt10_history[0].protect != 2);
+    tick(9);
+    assert(now > until && bt10_history[0].protect == 2);
+    puts("PASS a different repeater leaving preserves the active peer cooldown");
+
+    /* Same repeater, different MLD after a real rejoin. */
+    char newer[]="{\"CFG\":{\"eid\":2,\"re_mac\":\"02:00:00:00:00:01\","
+        "\"device_info\":{\"mld_mac\":\"02:00:00:00:00:09\",\"mlo_link_info\":{" DUAL "}}}}";
+    assert(sh_sta_upd(&g_smarthaul,newer));
+    assert(root.num_repeaters==1 && root.rpt_list->mlo_info.self_mld_addr.octet[5]==9);
+    assert(!bt10_history[0].hold_until);
+    event(3,1,"",0);
+    assert(root.num_repeaters==1 && g_algo.mbh_cnt==1 && timer_running);
+    char legacy[]="{\"CFG\":{\"eid\":3,\"re_mac\":\"02:00:00:00:00:01\"}}";
+    assert(sh_sta_del(&g_smarthaul,legacy) && !root.num_repeaters && !timer_running);
+    puts("PASS delayed deletion for a previous MLD and legacy MAC-only departure");
+
+    ap->mlo_num_links=3;
+    ap->mlo_link_info[2].link_id=ap->mlo_link_info[2].wlc_unit=ap->mlo_link_info[2].bandidx=2;
+    ap->mlo_link_info[2].pap_bssid=mac(12);
+    for (int stopped=0;stopped<2;stopped++) {
+        setenv("smarthaul_enable",stopped?"1":"0",1);
+        setenv("sh_algo_stop",stopped?"1":"0",1);
+        event(1,1,DUAL,0); tick(2); drain(); event(3,1,"",0);
+        setenv("smarthaul_enable","1",1); setenv("sh_algo_stop","0",1);
+        event(1,2,LINK2 "," DUAL,0);
+        assert(g_algo.mbh->cur_linkset==3); drain();
+        setenv("smarthaul_enable",stopped?"1":"0",1);
+        setenv("sh_algo_stop",stopped?"1":"0",1);
+        int before=writes;
+        cap_fail_at=writes+1;
+        tick(1); no_message();
+        assert(writes==before+1 && g_algo.mbh->cur_linkset==3);
+        cap_fail_at=0; tick(3);
+        assert(writes==before+2 && g_algo.mbh->cur_linkset==7);
+        drain(); event(3,2,"",0);
+    }
+    puts("PASS rapid disable or stop after three-band join restores all links and retries once");
+}
+
+static void check_matrix(unsigned mask) {
+    unsigned slots=0, peers=0, bhs=0;
+    int count=0;
+    for(sh_repeater_node_t *p=root.rpt_list;p;p=p->next) {
+        assert(++count<=6);
+        unsigned id=p->self_mac.octet[5];
+        assert(id>=1 && id<=6 && p->sh_idx<6);
+        assert(!(peers&(1u<<(id-1))) && !(slots&(1u<<p->sh_idx)));
+        peers|=1u<<(id-1);
+        slots|=1u<<p->sh_idx;
+        sh_mbh_t *bh=sh_algo_find_mbh_by_ix(p->sh_idx);
+        assert(bh && bh->bsta && bh->bsta->mlo_info==&p->mlo_info);
+    }
+    for(sh_mbh_t *b=g_algo.mbh;b;b=b->next) {
+        if (b->next) assert(b->ix > b->next->ix);
+        assert(b->ix<6 && !(bhs&(1u<<b->ix)));
+        bhs|=1u<<b->ix;
+    }
+    assert(peers==mask && slots==sh_idx_bitvec[0] && slots==bhs);
+    assert(count==g_algo.mbh_cnt && count==root.num_repeaters && !!count==timer_running);
+}
+static unsigned perms=0;
+static void matrix(int depth,unsigned used,int *p) {
+    if(depth<6) {
+        for(int i=0;i<6;i++) if(!(used&(1u<<i))) {
+            p[depth]=i;
+            matrix(depth+1,used|(1u<<i),p);
+        }
+        return;
+    }
+    for(int i=0;i<6;i++) {
+        event(1,i+1,DUAL,0);
+        check_matrix((1u<<(i+1))-1);
+        bt10_history[i].hold_until=now+100+i;
+    }
+    event(1,7,DUAL,0);
+    check_matrix(63);
+    for(int i=0;i<6;i++) {
+        int index=p[i];
+        char stale[256];
+        snprintf(stale,sizeof(stale),"{\"CFG\":{\"eid\":3,\"re_mac\":\"02:00:00:00:00:%02x\",\"device_info\":{\"mld_mac\":\"02:00:00:00:00:99\"}}}",index+1);
+        assert(!sh_sta_del(&g_smarthaul,stale));
+        check_matrix(used);
+        event(3,index+1,"",0); event(3,index+1,"",0);
+        used&=~(1u<<index);
+        check_matrix(used);
+        for(int j=0;j<6;j++) assert(bt10_history[j].hold_until==((used&(1u<<j))?now+100+j:0));
+    }
+    ++perms;
+}
+static void independent(sh_mlo_info_t *ap) {
+    setenv("x_Setting","1",1); setenv("sw_mode","1",1); setenv("mld_enable","1",1);
+    setenv("bt10_mlo_latency","2",1); setenv("smarthaul_enable","1",1);
+    int p[6]; matrix(0,0,p);
+    assert(perms==720);
+    printf("PASS %u departure permutations x six peers, full table, duplicates, unrelated MLD, cooldowns, indices, timers\n",perms);
+    event(1,1,DUAL,0); event(1,2,DUAL,0); event(1,3,DUAL,0);
+    assert(g_algo.mbh->ix==2 && g_algo.mbh->next->ix==1 && g_algo.mbh->next->next->ix==0);
+    event(3,1,"",0);
+    assert(g_algo.mbh->ix==2 && g_algo.mbh->next->ix==1);
+    event(3,2,"",0);
+    char malformed[]="{\"CFG\":{\"eid\":3,\"re_mac\":\"02:00:00:00:00:03\",\"device_info\":null}}";
+    assert(!sh_sta_del(&g_smarthaul,malformed) && root.num_repeaters==1);
+    event(3,3,"",0);
+    ap->mlo_num_links=3;
+    ap->mlo_link_info[2].link_id=ap->mlo_link_info[2].wlc_unit=ap->mlo_link_info[2].bandidx=2;
+    ap->mlo_link_info[2].pap_bssid=mac(12);
+    for (int stop=0; stop<2; ++stop) {
+        setenv("smarthaul_enable","1",1); setenv("sh_algo_stop","0",1);
+        event(1,1,LINK2 "," DUAL,0); drain(); event(1,2,LINK2 "," DUAL,0); drain();
+        setenv("smarthaul_enable",stop?"1":"0",1); setenv("sh_algo_stop",stop?"1":"0",1);
+        int start=writes;
+        for(int i=0;i<4;i++) {
+            cap_fail_at=writes+1;
+            tick(1);
+            if(i==0 || writes==cap_fail_at+1) drain();
+        }
+        assert(writes-start==5); /* One healthy write, four retries on its peer. */
+        cap_fail_at=0;
+        int prior=writes; tick(1);
+        for(int i=prior;i<writes;i++)drain();
+        assert(g_algo.mbh->cur_linkset==7 && g_algo.mbh->next->cur_linkset==7);
+        prior=writes; tick(3); assert(writes==prior);
+        event(3,1,"",0); event(3,2,"",0);
+    }
+    puts("PASS two-peer stop/disable and recovery after repeated failure");
+}
+
 int main(int argc, char **argv) {
     struct sockaddr_un addr={.sun_family=AF_UNIX,.sun_path=CFGMNT_IPC_SOCKET_PATH};
     listener=socket(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0);
@@ -416,7 +555,13 @@ int main(int argc, char **argv) {
         ap->mlo_link_info[i].bandidx=i ? 5 : 6;
         ap->mlo_link_info[i].pap_bssid=mac(10+i);
     }
-    if (argc==2) { ipc_tests(ap); close(listener); return 0; }
+    if (argc==2) {
+        if (!strcmp(argv[1],"peers")) multi_peer_tests(ap);
+        else if (!strcmp(argv[1],"matrix")) independent(ap);
+        else ipc_tests(ap);
+        close(listener);
+        return 0;
+    }
     sh_repeater_node_t node={0};
     add(&node,1);
     setenv("x_Setting","1",1); setenv("sw_mode","1",1); setenv("mld_enable","1",1);
@@ -491,5 +636,6 @@ with tempfile.TemporaryDirectory() as directory:
                     *shlex.split(flags), "-o", work/"test"], input=TEST, text=True, check=True)
     runner = shlex.split(os.getenv("MLO_TEST_RUNNER", ""))
     subprocess.run([*runner, work/"test"], cwd=work, check=True, timeout=60)
-    (work/"ipc").mkdir()
-    subprocess.run([*runner, work/"test", "ipc"], cwd=work/"ipc", check=True, timeout=60)
+    for suite in ("ipc", "peers", "matrix"):
+        (work/suite).mkdir()
+        subprocess.run([*runner, work/"test", suite], cwd=work/suite, check=True, timeout=120)
