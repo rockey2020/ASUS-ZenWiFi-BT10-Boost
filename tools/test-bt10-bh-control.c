@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,11 +15,11 @@ static int trace;
 static unsigned run(struct bh_ctrl *c, struct bh_sample s)
 {
 	unsigned target = bh_step(c, &s);
-	assert(!target || (target >= 1000 && target <= 2500000));
+	assert(!target || (target >= 1000 && target <= 10000000));
 	assert(target == c->target);
 	if (trace)
-		printf("%u,%u,%u,%u,%u,%u,%u,%d,%d,%u\n", s.dt_ms, s.tx, s.rx,
-		       s.qtx, s.backlog, s.drops, s.rate, s.rtt_us, s.retry, target);
+		printf("%u,%u,%u,%u,%u,%u,%u,%d,%d,%d,%u\n", s.dt_ms, s.tx, s.rx,
+		       s.qtx, s.backlog, s.drops, s.rate, s.rtt_us, s.retry, s.air_busy, target);
 	return target;
 }
 
@@ -61,8 +62,8 @@ static void admission(void)
 	for (i = 0; i < 4; i++)
 		assert(!run(&c, load(17, 0, 1500, -1)));
 	for (i = 0; i < 2; i++)
-		assert(!run(&c, load(2400, 180, 9500, -1)));
-	assert(run(&c, load(2400, 180, 9500, -1)) == 2208);
+		assert(!run(&c, load(2400, 180, 9500, 17)));
+	assert(run(&c, load(2400, 180, 9500, 17)) == 2208);
 
 	/* No baseline at startup: probe only after repeated, stable evidence. */
 	memset(&c, 0, sizeof(c));
@@ -111,7 +112,7 @@ static void admission(void)
 	}
 	/* On a busy two-way link each type of local signal can corroborate
 	 * the RTT. A sibling transmitting only ACKs must remain untouched. */
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 4; i++) {
 		struct bh_ctrl a = {0}, b = {0};
 		int j;
 		for (j = 0; j < 5; j++) {
@@ -119,6 +120,7 @@ static void admission(void)
 			if (i == 0) s.retry = 20;
 			if (i == 1) s.backlog = 1200;
 			if (i == 2) s.drops = 3;
+			if (i == 3) s.air_busy = 1;
 			run(&a, s);
 			assert(!run(&b, load(1200, 64000, 22000, 30)));
 		}
@@ -145,7 +147,7 @@ static void faults(void)
 		case 7: s.drops = 2000; break;
 		case 8: s.rx = s.tx * 10; break;
 		case 9: s.retry = 101; break;
-		case 10: s.rtt_us = 80000; break;
+		case 10: s.rtt_us = 2000001; break;
 		case 11: s.tx = s.qtx = UINT_MAX; break;
 		case 12: s.tx = s.qtx = s.rate * 2; break;
 		case 13: s.qtx *= 2; break;
@@ -161,10 +163,92 @@ static void faults(void)
 		unsigned prev;
 		establish(&c, 100000, i == 0 ? 500 : (i == 1 ? 2000 : 10000));
 		prev = c.target;
+		assert(run(&c, queued(&c, 29000)) == prev);
 		assert(run(&c, queued(&c, 29000)) < prev && c.target);
-		assert(run(&c, queued(&c, 29000)));
 		assert(!run(&c, queued(&c, 29000)));
 	}
+}
+
+/* Regressions from the .5 threshold and long-running rate sweeps. */
+static void directions(void)
+{
+	static const unsigned reverse[] = {24999,25000,25001,40000,50000,50001,100000,125000};
+	unsigned i, j, prior = 0;
+	for (i = 0; i < sizeof(reverse)/sizeof(*reverse); i++) {
+		struct bh_ctrl c = {0};
+		for (j = 0; j < 12 && !c.target; j++)
+			run(&c, load(100000, reverse[i], 20000, -1));
+		assert(c.target == 92000 && j >= prior && j >= 8);
+		prior = j;
+	}
+	for (i = 0; i < 5; i++) {
+		struct bh_ctrl c = {0};
+		struct bh_sample s = load(100000, 125001, 20000, -1);
+		for (j = 0; j < 4; j++) run(&c, load(1, 0, 2000, -1));
+		switch (i) {
+		case 0: break;
+		case 1: s = load(1200, 140, 8000, -1); break;
+		case 2: s = load(2, 4, 97526, 45); break;
+		case 3: s = load(1200, 100, 31000, -1); s.air_busy = 2; break;
+		case 4: s = load(100000, 1800, 7242, 40); break;
+		}
+		for (j = 0; j < 120; j++) assert(!run(&c, s));
+	}
+	/* Natural RTT recovery without evidence at the provisional cap. */
+	struct bh_ctrl c = {0};
+	for (j = 0; j < 8; j++) run(&c, load(100000, 15000, 20000, -1));
+	assert(c.target && c.weak);
+	for (j = 0; j < 4 && c.target; j++) {
+		struct bh_sample s = queued(&c, 4000);
+		s.backlog = 0;
+		run(&c, s);
+		assert(!c.confirmed);
+	}
+	assert(!c.target);
+}
+
+static void elastic(void)
+{
+	static const unsigned rates[] = {2500000,2500001,2600000,4000000,8000000,10000000};
+	unsigned i, j;
+	for (i = 0; i < sizeof(rates)/sizeof(*rates); i++) {
+		struct bh_ctrl c = {0};
+		establish(&c, rates[i], 2000);
+		assert(c.target == (unsigned)((uint64_t)rates[i] * 92 / 100));
+	}
+	for (i = 0; i < 2; i++) {
+		struct bh_ctrl c = {0};
+		unsigned saved;
+		establish(&c, 1000000, 2000);
+		for (j = 0; j < 8 && !c.safe; j++) run(&c, queued(&c, 4000));
+		assert(c.safe && c.target > c.safe);
+		saved = c.safe;
+		for (j = 0; j < 2; j++) {
+			struct bh_sample s = queued(&c, i ? 3000 : 50000);
+			if (i) s.tx = s.qtx = saved;
+			run(&c, s);
+		}
+		assert(c.target == saved && c.confirmed && !c.safe && c.hold);
+		for (j = 0; j < 180 && (c.target != 10000000 || c.safe); j++)
+			assert(run(&c, queued(&c, 4000)) >= saved);
+		assert(c.target == 10000000 && !c.safe && c.confirmed);
+	}
+	for (i = 0; i < 3; i++) {
+		struct bh_ctrl c = {0};
+		unsigned rate;
+		establish(&c, 4000000, 2000);
+		rate = c.target;
+		struct bh_sample s = queued(&c, 23348);
+		if (i != 1) s.backlog = 0;
+		if (i == 2) s.rtt_us = 97526;
+		assert(run(&c, s) == rate);
+		if (!i) assert(run(&c, s) == rate);
+		s.rtt_us = 4000;
+		s.tx = s.qtx = rate * (i ? 85 : 75) / 100;
+		for (j = 0; j < 6 && c.target; j++) run(&c, s);
+		assert(!c.target && c.wait_ms && j == (i ? 6U : 2U));
+	}
+	puts("PASS 1-10 Gbit/s demand ramp, rollback on RTT or throughput, shared spikes and slack");
 }
 
 /* Synthetic plant. A saturated upload sees a latency step at capacity.
@@ -179,13 +263,15 @@ static void duration(unsigned count)
 	for (i = 0; i < count; i++) {
 		unsigned hour = i / 1800;
 		unsigned capacity = hour < 8 ? 60000 : hour < 16 ? 120000 :
-			hour < 24 ? 6000 : hour < 48 ? 8000 : hour < 70 ? 300000 : 4000;
+			hour < 24 ? 6000 : hour < 36 ? 8000 : hour < 48 ? 300000 :
+			hour < 60 ? 2600000 : hour < 70 ? 8000000 : 4000;
 		unsigned old = c.target;
 		unsigned tx = old && old < capacity ? old : capacity;
 		unsigned rx = hour % 3 == 0 ? tx * 3 / 4 : tx / 10;
 		int full = tx >= capacity;
 		struct bh_sample s = load(tx, rx, (full ? 39000 : 2400) + (int)(i % 11) * 37,
 					  full ? 18 : 4);
+		s.air_busy = hour % 2 ? -1 : full;
 		s.rate = old;
 		s.qtx = old ? tx : 0;
 		s.backlog = old ? tx / 4 : 0;
@@ -210,7 +296,7 @@ static void duration(unsigned count)
 	       up, down, releases, useful / count, good);
 	assert(on > count * 98 / 100 && max_run > 3600);
 	assert(up > 100 && down > 100 && releases >= 2 && releases < 20);
-	assert(useful / count > 9000 && good > count * 80 / 100);
+	assert(useful / count > 9000 && good > count * 90 / 100);
 	assert(windows == (count / 1800) * 30);
 }
 
@@ -219,28 +305,33 @@ static void duration(unsigned count)
 static int replay(FILE *fp)
 {
 	char line[512];
-	unsigned n = 0;
+	unsigned n = 0, air = 0;
 	struct bh_ctrl c = {0};
 	while (fgets(line, sizeof(line), fp)) {
 		char *p = line, *end;
-		long long v[10];
+		long long v[11];
 		unsigned j, target;
 		struct bh_sample s;
-		if (!strncmp(p, CSV, sizeof(CSV)-1)) continue;
-		for (j = 0; j < 10; j++) {
+		if (!strncmp(p, CSV, sizeof(CSV)-1)) {
+			air = !strncmp(p, CSV ",air_busy", sizeof(CSV ",air_busy") - 1);
+			continue;
+		}
+		for (j = 0; j < 10 + air; j++) {
 			errno = 0;
 			v[j] = strtoll(p, &end, 10);
-			if (errno || p == end || v[j] < ((j == 7 || j == 8) ? -1 : 0) ||
-			    v[j] > ((j == 7 || j == 8) ? (long long)INT_MAX : UINT_MAX))
+			if (errno || p == end || v[j] < ((j == 7 || j == 8 || (air && j == 9)) ? -1 : 0) ||
+			    v[j] > ((j == 7 || j == 8 || (air && j == 9)) ? (long long)INT_MAX : UINT_MAX))
 				return 1;
 			if (*end != ',') break;
 			p = end + 1;
 		}
-		if ((j != 8 && j != 9) || end[strspn(end, "\r\n")]) return 1;
-		s = (struct bh_sample){v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]};
+		if ((j != 8 + air && j != 9 + air) || end[strspn(end, "\r\n")] ||
+		    (air && v[9] > 1)) return 1;
+		s = (struct bh_sample){v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8],
+				       air ? v[9] : 0};
 		target = run(&c, s);
-		if (j == 9 && v[9] != target) {
-			fprintf(stderr, "window %u: expected %lld, computed %u\n", n + 1, v[9], target);
+		if (j == 9 + air && v[j] != target) {
+			fprintf(stderr, "window %u: expected %lld, computed %u\n", n + 1, v[j], target);
 			return 1;
 		}
 		n++;
@@ -253,7 +344,7 @@ int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "--trace")) {
 		trace = 1;
-		puts(CSV ",target");
+		puts(CSV ",air_busy,target");
 		duration(72 * 1800);
 		return 0;
 	}
@@ -262,7 +353,7 @@ int main(int argc, char **argv)
 		int status;
 		if (!fp) return 1;
 		trace = 1;
-		puts(CSV ",target");
+		puts(CSV ",air_busy,target");
 		status = replay(fp);
 		fclose(fp);
 		return status;
@@ -270,6 +361,8 @@ int main(int argc, char **argv)
 	if (argc != 1) return 2;
 	admission();
 	faults();
+	directions();
+	elastic();
 	duration(72 * 1800);
 	puts("PASS per-egress control, cold start, bidirectional evidence, invalid input and 72h simulation");
 	return 0;

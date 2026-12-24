@@ -14,4 +14,10 @@ if [ "$#" -eq 0 ]; then
     "$tmp/control" --trace > "$tmp/trace"
     "$tmp/control" --replay "$tmp/trace" > "$tmp/replayed"
     cmp "$tmp/trace" "$tmp/replayed"
+    # Recorded .5 inputs have no airtime column. Preserve the meaning of
+    # their optional tenth column (previously expected target).
+    printf '%s\n' 'dt_ms,tx,rx,qtx,backlog,drops,rate,rtt_us,retry,target' \
+        '2000,2,4,0,0,0,0,23348,-1,0' > "$tmp/legacy"
+    "$tmp/control" --replay "$tmp/legacy" > "$tmp/replayed"
+    grep -qx '2000,2,4,0,0,0,0,23348,-1,0,0' "$tmp/replayed"
 fi

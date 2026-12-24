@@ -3,6 +3,9 @@
 #include <assert.h>
 #include <sys/wait.h>
 #define SH_STATUS "observations.json"
+#define SH_BH_STATUS "daemon.status"
+static long long fake_ms;
+#define SH_SAMPLE_TIME() fake_ms
 #define SH_SOCKET "local.sock"
 #define SH_CFG_SOCKET "cfg.sock"
 #include "../asuswrt/release/src/router/rc/smarthaul.c"
@@ -23,7 +26,8 @@ static wl_chanim_stats_t cca[SH_LINKS];
 static int fail_cap, fail_sta, fail_scb, calls, last, cfgfd;
 static char *enable, *pause_algo, *disable_band, *mode, *primary;
 static char *legacy, *cycle_ms;
-static int balanced;
+static int balanced, secondary_info, by_link, wrong_scb;
+static unsigned extra_reads, address_reads;
 
 char *nvram_get(const char *name)
 {
@@ -46,17 +50,33 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 	if (!strcmp(op,"mlo")) {
 		uint16 hdr[2];
 		memcpy(hdr, in, sizeof(hdr));
-		assert(!strcmp(iface,primary));
 		if (hdr[0] == WL_MLO_CMD_INFO) {
+			wl_mlo_info_v1_t *response = out;
 			assert(size == 8 && hdr[1] == 4 && space >= info->len);
+			if (strcmp(iface, primary)) {
+				extra_reads++;
+				if (!secondary_info || id != 1) return -1;
+			}
 			memcpy(out, info, info->len);
+			if (secondary_info) {
+				response->no_of_mlo_scb = 1;
+				response->msi[0] = info->msi[id ? 0 : 1];
+				if (id && secondary_info == 2) response->self_mld_addr.octet[5]++;
+				if (id && secondary_info == 3) response->mli[1].bsscfg_unit++;
+				if (id && secondary_info == 4) response->msi[0].peer_mld_addr.octet[5]++;
+			}
 		} else {
 			assert(hdr[0] == WL_MLO_CMD_SCB_STATS && size == 12 && hdr[1] == 6);
-			assert(!memcmp((char *)in + 4, &stats.mld_addr, 6));
+			if (memcmp((char *)in + 4, &stats.mld_addr, 6)) {
+				assert(!memcmp((char *)in + 4, &info->msi[info->num_links-1-id].ea, 6));
+				address_reads++;
+				if (!by_link || id != 1) return -1;
+			} else if (by_link) return -1;
 			assert(!((char *)in)[10] && !((char *)in)[11]);
 			if (fail_scb) return -1;
 			assert(space >= (int)sizeof(stats));
 			memcpy(out, &stats, sizeof(stats));
+			if (wrong_scb) ((wl_scb_mlo_stats_v2_t *)out)->mld_addr.octet[5]++;
 		}
 	} else if (!strcmp(op,"chanim_stats")) {
 		assert(size == 12 && ((wl_chanim_stats_t *)in)->count == 1);
@@ -116,7 +136,9 @@ static struct sh_node *setup(int count)
 	memset(stations, 0, sizeof(stations));
 	enable = legacy = "1";
 	cycle_ms = "1000";
-	balanced = 0;
+	balanced = secondary_info = by_link = wrong_scb = 0;
+	extra_reads = address_reads = 0;
+	fake_ms = 1000;
 	pause_algo = disable_band = mode = NULL;
 	primary = "wl0";
 	stopping = calls = last = fail_cap = fail_sta = fail_scb = 0;
@@ -217,6 +239,7 @@ static void sample_tick(int reset)
 		stations[i].tx_pkts_retries += i && !balanced ? 100 : 0;
 		cca[i].stats[0].timestamp += c.cycle_ms;
 	}
+	fake_ms += c.cycle_ms;
 	sh_tick(&c, reset);
 }
 
@@ -809,10 +832,239 @@ static void lifecycle(void)
 	assert(access(SH_SOCKET,F_OK) && access(SH_STATUS,F_OK));
 }
 
+static struct sh_node *dual(void)
+{
+	struct sh_node *n = setup(2);
+	int i;
+	balanced = 1;
+	info->mli[0].chspec = 0x7041; /* 6g37/320-2 */
+	for (i = 0; i < 2; i++) {
+		chanim_stats_t *cs = cca[i].stats;
+		cs->acc_ccastats[CCASTATS_TXOP] = (i ? 61 : 95)*10000;
+		cs->acc_ccastats[CCASTATS_OBSS] = (i ? 28 : 1)*10000;
+		stations[i].srssi = stats.rssi_perlink[i].rssi_window[0] = i ? -38 : -51;
+		stations[i].tx_rate = i ? 3266700 : 5444400;
+		stations[i].rx_rate = i ? 0 : 5444400;
+		stations[i].tx_rspec = WL_RSPEC_ENCODE_EHT | 0x4b;
+		stations[i].rx_rspec = WL_RSPEC_ENCODE_HE | 0x2a | (2u << WL_RSPEC_HE_GI_SHIFT);
+	}
+	return n;
+}
+
+static void dual_step(int frames)
+{
+	struct sh_config config = sh_configure();
+	int i;
+	for (i = 0; i < 2; i++) {
+		stats.tx_pkts[i] += frames;
+		stats.rx_pkts[i] += frames/2;
+		stations[i].tx_pkts_total += frames;
+		stations[i].rx_ucast_pkts += frames/2;
+		stations[i].tx_ucast_bytes += (uint64)frames*1500;
+		stations[i].rx_ucast_bytes += (uint64)(frames/2)*1500;
+		stations[i].in++;
+		cca[i].stats->timestamp += 1000;
+	}
+	fake_ms += 1000;
+	sh_tick(&config,0);
+}
+
+static int metric(json_object *o, const char *key)
+{
+	json_object *v = sh_get(o,key);
+	assert(v && json_object_is_type(v,json_type_int));
+	return json_object_get_int(v);
+}
+
+static void dual_replay(void)
+{
+	struct sh_node *n = dual();
+	json_object *snapshot, *node, *l, *second;
+	int i;
+	/* The .5 symptom, including two valid CCA readings and only one
+	 * bidirectional TID. No trustworthy SCB fallback yet. */
+	fail_scb = 1;
+	info->msi[0] = info->msi[1];
+	info->no_of_mlo_scb = 1;
+	stations[0].srssi = 0;
+	dual_step(100);
+	dual_step(100);
+	assert(!calls && !n->control && !n->pending && n->count == 2);
+	assert(n->link[0].tid == SH_FULL && n->link[1].tid < 0);
+	assert(!n->link[0].rssi && !n->link[1].rssi);
+	assert(n->link[0].txop == 95 && n->link[1].txop == 61);
+	assert(n->link[0].obss == 1 && n->link[1].obss == 28);
+	assert(!strcmp(n->reason,"identity"));
+
+	/* Same channel and masks, MSI now recovered from the second radio,
+	 * per-STA measurements available despite missing SCB_STATS. */
+	n = dual();
+	secondary_info = fail_scb = 1;
+	stations[0].tx_ucast_bytes = (uint64)1 << 39;
+	dual_step(100);
+	dual_step(100);
+	stations[0].tx_pkts_retries += 25;
+	dual_step(100);
+	assert(extra_reads && address_reads && !calls && n->control && n->active < 0);
+	assert(n->link[0].rssi == -51 && n->link[1].rssi == -38);
+	assert(n->link[0].retry == 20 && n->link[0].tx_bytes == 150000);
+	assert(n->link[1].tid == SH_FULL && n->link[1].windows == 2);
+	snapshot = json_object_from_file(SH_STATUS);
+	assert(snapshot);
+	node = json_object_array_get_idx(sh_get(snapshot,"nodes"),0);
+	l = json_object_array_get_idx(sh_get(node,"links"),0);
+	second = json_object_array_get_idx(sh_get(node,"links"),1);
+	assert(metric(l,"channel")==37 && metric(l,"bw")==320);
+	assert(metric(second,"channel")==48 && metric(second,"bw")==160);
+	assert(metric(l,"tx_kbps")==1200 && metric(l,"rx_kbps")==600 && metric(l,"ms")==1000);
+	assert(metric(l,"tx_mcs")==11 && metric(l,"tx_nss")==4 && metric(l,"tx_gi")==800);
+	assert(metric(l,"rx_mcs")==10 && metric(l,"rx_nss")==2 && metric(l,"rx_gi")==1600);
+	assert(metric(l,"tx_phy")==5444400 && !sh_get(second,"rx_phy") && !sh_get(second,"rx_gi"));
+	assert(metric(l,"tx_pkts")==100 && metric(l,"rx_pkts")==50 && metric(l,"successes")==100);
+	assert(metric(l,"retries")==25 && metric(l,"drops")==0 && metric(l,"tid_ul")==255);
+	assert(!strcmp(json_object_get_string(sh_get(l,"stats_src")), "sta"));
+	assert(!strcmp(json_object_get_string(sh_get(l,"rssi_src")), "sta"));
+	assert(metric(node,"assoc")==3 && !sh_get(node,"active"));
+	if (getenv("BT10_SHOW_REPLAY")) puts(json_object_to_json_string_ext(snapshot,JSON_C_TO_STRING_PLAIN));
+	json_object_put(snapshot);
+	dual_step(3);
+	assert(n->control && n->link[1].retry < 0 && n->link[0].rssi == -51 && !calls);
+	stations[0].tx_ucast_bytes = 0;
+	dual_step(100);
+	assert(!n->link[0].ms && n->link[0].retry < 0 && !n->link[0].windows);
+	by_link = 1; fail_scb = 0;
+	dual_step(100);
+	assert(n->control && n->active == 3 && !n->link[0].ms);
+	dual_step(100);
+	assert(n->link[0].ms == 1000 && !strcmp(n->link[0].rssi_src,"scb"));
+
+	/* Steering is possible only with every supplementary identity
+	 * independently confirmed, including its live station counters. */
+	n = setup(2);
+	secondary_info = fail_scb = 1;
+	stations[0].srssi = -51;
+	stations[1].srssi = -82;
+	stations[1].flags = WL_STA_ASSOC;
+	repeat(4);
+	assert(!n->control && !calls && !strcmp(n->reason, "no_sta"));
+	stations[1].flags |= WL_STA_SCBSTATS;
+	repeat(4);
+	assert(n->control && calls == 1 && last == 1);
+	check_message("\"0\":256,\"1\":192");
+	n = setup(2);
+	secondary_info = 1;
+	memset(&stations[1].peer_mld, 0, sizeof(stations[1].peer_mld));
+	repeat(4);
+	assert(!n->control && !calls && !strcmp(n->reason,"identity"));
+	for (i = 2; i <= 4; i++) {
+		n = setup(2);
+		secondary_info = i;
+		repeat(6);
+		assert(!n->control && !calls && n->link[1].tid < 0);
+	}
+	n = dual();
+	wrong_scb = 1; repeat(4);
+	assert(!n->control && !calls && !strcmp(n->reason,"scb_peer") && !address_reads);
+	wrong_scb = 0; stats.len--; repeat(4);
+	assert(!n->control && !strcmp(n->reason,"scb_length") && !calls);
+	stats.len++; stats.ver = 1; repeat(4);
+	assert(!n->control && !strcmp(n->reason,"scb_version") && !calls);
+	stats.ver = WL_SCB_MLO_STATS_VER_2;
+	stats.active_link_bmp = 0;
+	info->msi[0].ttlm[0]=SH_LIMIT;
+	repeat(4);
+	assert(!n->control && !calls && !strcmp(n->reason,"bitmap"));
+	assert(n->link[1].tid_ul == SH_LIMIT && n->link[1].tid_dl == SH_FULL && n->link[1].tid < 0);
+	activity(3);
+	info->mli[1].bsscfg_unit = 1;
+	repeat(4);
+	assert(!n->control && !calls && n->link[1].bss == 1);
+	info->mli[1].bsscfg_unit = 0;
+	repeat(4);
+	assert(!n->control && !calls && !strcmp(n->reason,"tid"));
+	n = dual();
+	fail_scb = 1;
+	stations[1].srssi = 0;
+	stations[1].rssi[0] = -37; stations[1].rssi[1] = -39;
+	repeat(3);
+	assert(n->link[1].rssi == -38 && n->link[1].tid == SH_FULL);
+	memset(stations[1].rssi,0,sizeof(stations[1].rssi));
+	stations[1].rx_lastpkt_rssi[1] = -43;
+	repeat(3);
+	assert(n->link[1].rssi == -43 && !strcmp(n->link[1].rssi_src,"last") && !n->hits);
+	stations[1].peer_mld.octet[4]++;
+	repeat(4);
+	assert(!n->control && !n->link[1].rssi && !calls);
+	n = dual();
+	info->msi[1].ea = info->msi[0].ea;
+	stations[0].ea = info->msi[1].ea;
+	repeat(4);
+	assert(!n->control && !calls && !strcmp(n->reason,"duplicate"));
+	puts("PASS SmartHaul dual BSS/SCB recovery, station fallback, RSSI, per-link counters, MCS/NSS/GI, TID and identity");
+}
+
+static void daemon_sample(const char *group, int rtt, int dt, long long stamp)
+{
+	FILE *f = fopen(SH_BH_STATUS,"w");
+	assert(f && !fchmod(fileno(f),0600));
+	fprintf(f,"uptime_ms=%lld ports=1\ndown dev=wds0.1 links=2 group=%s state=observing rtt_us=%d dt_ms=%d\n",
+		stamp,group,rtt,dt);
+	assert(!fclose(f));
+}
+
+static void consistency(void)
+{
+	const char *group="d02000000bbaf-02000000cc22-3";
+	struct sh_node *n = setup(2);
+	int i;
+	/* Every bad candidate window is interrupted by an unstable anchor. */
+	for (i = 0; i < 8; i++) {
+		stats.rssi_perlink[0].rssi_window[0] = i&1 ? -55 : -74;
+		tick();
+	}
+	assert(n->link[0].stability < 60 && !n->hits && !calls);
+	n=setup(2);
+	stations[0].tx_rate=100000;
+	for (i=0;i<8;i++) {
+		stations[0].tx_ucast_bytes += 6250000;
+		stations[1].tx_ucast_bytes += 6250000;
+		tick();
+	}
+	assert(n->link[0].mean_tx == 50000 && !calls && !n->hits);
+	n=setup(2);
+	daemon_sample("d02000000bbaf-02000000cc33-3",5000,2000,fake_ms);
+	tick();
+	assert(!n->rtt_us);
+	daemon_sample(group,5000,0,fake_ms);
+	tick();
+	assert(!n->rtt_us);
+	daemon_sample(group,5000,2000,fake_ms+9999);
+	tick();
+	assert(!n->rtt_us);
+	daemon_sample(group,4000,2000,fake_ms);
+	tick();
+	assert(calls==1 && n->base_rtt==4000);
+	check_message("\"0\":256,\"1\":192");
+	daemon_sample(group,20000,2000,fake_ms);
+	tick();
+	tick();
+	assert(n->slow==1 && calls==1);
+	daemon_sample(group,21000,2000,fake_ms);
+	tick();
+	assert(n->pending && calls==2 && last==3);
+	check_message("\"0\":256,\"1\":256");
+	sh_delay(n,fake_ms+7000);
+	assert(!n->rtt_us);
+	unlink(SH_BH_STATUS);
+	puts("PASS SmartHaul rolling confidence, headroom and same-peer RTT reversal, stale and repeated RTT suppression");
+}
+
 int main(int argc, char **argv)
 {
 	cfgfd = listen_cfg();
 	control_channels();
+	dual_replay();
+	consistency();
 	defaults_and_upgrade(argc > 1 ? argv[1] : "1");
 	rescue();
 	policy();

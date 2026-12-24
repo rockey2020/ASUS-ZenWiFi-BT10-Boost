@@ -21,7 +21,7 @@ static unsigned fake_index(const char *dev);
 static struct bh_port ports[] = {
 	{.dev="wl0",.peer="192.168.8.1",.group="parent",.index=1,.links=2,.retry=18},
 	{.dev="wl1",.peer="192.168.8.1",.group="parent",.index=2,.links=2,.retry=18},
-	{.dev="wds0.1",.peer="192.168.8.4",.group="child",.index=3,.down=1,.links=3,.retry=20}
+	{.dev="wds0.1",.peer="192.168.8.4",.group="child",.index=3,.down=1,.links=3,.retry=-1,.air_busy=1}
 };
 static unsigned nports, step, conflict, drops, sets, changes, bypass;
 static uint64_t total[3];
@@ -93,7 +93,7 @@ static void window(int idle,int missing)
 		struct link *l=NULL;
 		struct bh_sample s={0};
 		unsigned rate=stats[j].rate;
-		uint64_t tx=idle?0:250ULL*(rate?rate:100000);
+		uint64_t tx=idle?0:250ULL*(rate?rate:j==2?8000000:100000);
 		int us=missing?-1:idle?2000:j<2?shared:rate?5000:27000;
 		for (int i=0;i<BH_PORTS;i++)
 			if (same(&links[i].port,&ports[j])) l=&links[i];
@@ -104,6 +104,10 @@ static void window(int idle,int missing)
 		counter(ports[j].dev,'t',total[j]);
 		counter(ports[j].dev,'r',0);
 		const char *action=update(l,us,&s,(int64_t)step*2000000);
+		if (conflict!=j+1) {
+			assert(s.air_busy==ports[j].air_busy && s.retry==ports[j].retry);
+			if (j==1) assert(!links[0].ctrl.safe || !links[1].ctrl.safe);
+		}
 		if (conflict==j+1) {
 			assert(!strcmp(action,"conflict"));
 			assert(!drop(l));
@@ -121,6 +125,18 @@ int main(int argc,char **argv)
 	assert(running());
 	assert(!speed(10,10,2000) && speed(0,25000000,2000)==100000);
 	assert(speed(100,0,2000)==UINT_MAX);
+	assert(speed(60000000000ULL,62500000000ULL,2000)==10000000U);
+	assert(speed(60000000000ULL,65000000001ULL,2000)==UINT_MAX);
+	/* Siblings sharing RTT serialize both admission and growth. A
+	 * different peer is independent. */
+	for (int i=0;i<3;i++) links[i].port=ports[i];
+	links[0].ctrl.confirmed=1;
+	links[0].rate=4200000;
+	links[0].ctrl.safe=4000000;
+	assert(probing(&links[1]) && !probing(&links[2]));
+	links[0].ctrl.safe=0;
+	assert(!probing(&links[1]));
+	memset(links,0,sizeof(links));
 	struct in_addr addr;
 	assert(!local_peer("1.1.1.1",&addr) && local_peer("172.22.4.8",&addr));
 	struct echo pkt={.type=8,.id=53,.seq=28};
@@ -130,6 +146,7 @@ int main(int argc,char **argv)
 	for (int j=0;j<4;j++) window(1,0);
 	for (int j=0;j<4;j++) window(0,0);
 	assert(stats[0].owned && !stats[1].owned && stats[2].owned);
+	assert(stats[2].rate==7360000 && total[2]>UINT32_MAX);
 	for (int j=0;j<20;j++) window(0,0);
 	assert(sets==3 && changes>0 && !drops && stats[1].owned);
 	bypass=1; window(0,0); assert(!stats[0].owned && drops==1);
@@ -143,6 +160,6 @@ int main(int argc,char **argv)
 	nports=0; assert(!tick(stdout)); assert(drops==6);
 	unlink(PID_PATH);
 	assert(!running());
-	puts("PASS CAP/RE MLO independent egress, concurrent directions, cold load, AIMD, queue conflicts, bypass, missing RTT and link loss");
+	puts("PASS CAP/RE MLO independent egress, concurrent directions, 8G airtime admission, cold load, queue conflicts, bypass, missing RTT and link loss");
 	return 0;
 }

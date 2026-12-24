@@ -196,7 +196,7 @@ static int probing(const struct link *l)
 	int i;
 	for (i = 0; i < BH_PORTS; i++) {
 		const struct link *b = &links[i];
-		if (b != l && b->rate && !b->ctrl.confirmed &&
+		if (b != l && b->rate && (!b->ctrl.confirmed || b->ctrl.safe) &&
 		    !strcmp(l->port.peer, b->port.peer)) return 1;
 	}
 	return 0;
@@ -219,12 +219,13 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 		s->backlog = q.backlog;
 		s->rate = q.rate;
 		s->rtt_us = delay;
-		s->retry = p->retry;
 	}
+	s->retry = p->retry;
+	s->air_busy = p->air_busy;
 	l->tx = tx; l->rx = rx; l->sent = q.bytes; l->drops = q.drops;
 	l->last = now;
 	if (!s->dt_ms) return "warming";
-	if (!l->rate && probing(l)) return "sibling-probe";
+	l->ctrl.defer = probing(l);
 	rate = bh_step(&l->ctrl, s);
 	if (rate != l->rate) {
 		/* The actual queue counters restart only on install/withdraw.
@@ -240,6 +241,7 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 	}
 	if (rate) return l->ctrl.confirmed ? "regulating" : "probing";
 	if (delay <= 0) return "missing-rtt";
+	if (l->ctrl.defer) return "sibling-probe";
 	return l->ctrl.wait_ms ? "cooldown" : "observing";
 }
 
@@ -264,7 +266,7 @@ static int tick(FILE *out)
 	now = now_us();
 	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now/1000), n);
 	for (i = 0; i < n && running(); i++) {
-		struct bh_sample s = {0};
+		struct bh_sample s = { .retry = -1, .air_busy = -1 };
 		struct link *l;
 		const char *result;
 		if (!p[i].index) continue;
@@ -280,9 +282,10 @@ static int tick(FILE *out)
 		if ((!strcmp(result, "conflict") || !strcmp(result, "interface-changed")) && drop(l))
 			return -1;
 		fprintf(out, "%s dev=%s links=%u group=%s state=%s tx_kbit=%u rx_kbit=%u "
-			"q_kbit=%u rtt_us=%d backlog=%u drops=%u dt_ms=%u retry=%d prev_kbit=%u rate_kbit=%u\n",
+			"q_kbit=%u rtt_us=%d backlog=%u drops=%u dt_ms=%u retry=%d prev_kbit=%u rate_kbit=%u air_busy=%d saved_kbit=%u\n",
 			p[i].down ? "down" : "up", p[i].dev, p[i].links, p[i].group,
-			result, s.tx, s.rx, s.qtx, delay[i], s.backlog, s.drops, s.dt_ms, s.retry, s.rate, l->rate);
+			result, s.tx, s.rx, s.qtx, delay[i], s.backlog, s.drops, s.dt_ms, s.retry, s.rate, l->rate,
+		s.air_busy, l->ctrl.safe);
 	}
 	return 0;
 }

@@ -216,6 +216,9 @@ static int mlo(char *dev, mac_t *peer, void *data, int len)
 	return !wl_iovar_getbuf(dev, "mlo", &req, peer ? 12 : 8, data, len);
 }
 
+struct tx_sample;
+static int station(char *dev, mac_t *addr, mac_t *mld, struct tx_sample *tx);
+
 /* Resolve link IDs through MLI, not the driver's array positions. Only
  * accept an exact set of active, associated SCBs sharing a single MLD. */
 static int aggregate(struct survey *s, struct partner *p, int down)
@@ -239,7 +242,8 @@ static int aggregate(struct survey *s, struct partner *p, int down)
 		    l->mode != (down ? WL_MLO_LINK_MODE_AP : WL_MLO_LINK_MODE_STA))
 			return 0;
 		for (j = 0; j < i; j++)
-			if (m->mli[j].link_id == l->link_id || m->mli[j].wlc_unit == u)
+			if (m->mli[j].link_id == l->link_id || m->mli[j].wlc_unit == u ||
+			    same(&m->mli[j].link_addr, &l->link_addr))
 				return 0;
 		for (j = 0; j < m->no_of_mlo_scb; j++) {
 			wl_mlo_scb_info_v1_t *r = &m->msi[j];
@@ -261,21 +265,39 @@ static int aggregate(struct survey *s, struct partner *p, int down)
 		    r->scb_link_id >= 8 || !(ids & (1u << r->scb_link_id))) return 0;
 		j++;
 	}
-	if (j != __builtin_popcount(mask) ||
-	    !mlo(s->wl[map].dev, &p->mld, &stats, sizeof(stats)) ||
-	    stats.v.ver != WL_SCB_MLO_STATS_VER_2 ||
-	    stats.v.len < sizeof(stats.v) || stats.v.len > sizeof(stats) ||
-	    !same(&stats.v.mld_addr, &p->mld) || (unsigned)stats.v.active_link_bmp != ids)
-		return 0;
+	if (j != __builtin_popcount(mask)) return 0;
+	for (i = 0; i < RADIOS; i++)
+		for (j = 0; j < i; j++)
+			if ((mask & (1u << i)) && (mask & (1u << j)) &&
+			    same(&p->addr[i], &p->addr[j])) return 0;
+	if (mlo(s->wl[map].dev, &p->mld, &stats, sizeof(stats))) {
+		if (stats.v.ver != WL_SCB_MLO_STATS_VER_2 ||
+		    stats.v.len < sizeof(stats.v) || stats.v.len > sizeof(stats) ||
+		    !same(&stats.v.mld_addr, &p->mld) ||
+		    (unsigned)stats.v.active_link_bmp != ids) return 0;
+	} else {
+		/* Some builds expose association data without SCB MLO counters.
+		 * Require independent, current STA confirmation on every radio.
+		 * A malformed or contradictory SCB reply above always vetoes. */
+		for (i = 0; i < RADIOS; i++) {
+			mac_t id = {{0}};
+			if (!(mask & (1u << i))) continue;
+			if (!station(s->wl[i].dev, &p->addr[i], &id, NULL) ||
+			    !same(&id, &p->mld)) return 0;
+		}
+	}
 	p->mask = mask;
 	return 1;
 }
 
 struct candidate {
+	struct partner links;
 	struct bh_port port;
 	mac_t remote, mld;
 	int unit;
 };
+#include "bt10_airtime.h"
+
 struct tx_sample {
 	unsigned index, aid, age, sent, dropped, retried;
 	time_t when;
@@ -340,6 +362,7 @@ static void record(struct candidate *c, struct outlet *o, uint32_t ip,
 	struct in_addr a = {.s_addr = htonl(ip)};
 	const unsigned char *m = p->mld.octet;
 	struct bh_port *out = &c->port;
+	c->links = *p;
 	c->remote = p->addr[o->unit];
 	c->mld = p->mld;
 	c->unit = o->unit;
@@ -533,7 +556,10 @@ static int publish(struct survey *s, struct candidate *items, int n,
 		   struct bh_port *out, int capacity)
 {
 	struct tx_sample next[BH_PORTS] = {0};
+	static struct bh_air_sample air_next[BH_PORTS];
 	int used = 0;
+	memset(air_next, 0, sizeof(air_next));
+	for (int u = 0; u < RADIOS; u++) air_table[u].status = 0;
 	for (int i = 0; i < n;) {
 		int j = i + 1, conflict = 0;
 		while (j < n && !strcmp(items[i].port.group, items[j].port.group)) j++;
@@ -546,6 +572,8 @@ static int publish(struct survey *s, struct candidate *items, int n,
 		if (!conflict && used + j-i <= capacity) {
 			for (int k = i; k < j; k++) {
 				out[used] = items[k].port;
+				out[used].air_busy = j-i == 1 || j-i == (int)out[used].links ?
+					air_sample(s, &items[k], &air_next[used], j-i == 1) : -1;
 				if (j-i == (int)out[used].links)
 					out[used].retry = retries(s, &items[k], &next[used]);
 				used++;
@@ -554,6 +582,7 @@ static int publish(struct survey *s, struct candidate *items, int n,
 		i = j;
 	}
 	memcpy(previous, next, sizeof(previous));
+	memcpy(air_history, air_next, sizeof(air_history));
 	return used;
 }
 

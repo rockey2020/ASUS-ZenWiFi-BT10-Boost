@@ -2626,7 +2626,7 @@ endif
 endif
 
 ifeq ($(BUILD_NAME),BT10)
-bt10-bhd: bt10_bhd.c $(addprefix bt10_bh_,control.c queue.c topology.c control.h queue.h topology.h)
+bt10-bhd: bt10_bhd.c bt10_airtime.h $(addprefix bt10_bh_,control.c queue.c topology.c control.h queue.h topology.h)
 	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -o $@ $(filter %.c,$^) \
 		-L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
 

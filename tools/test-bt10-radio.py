@@ -26,6 +26,7 @@ def production(lib=None):
     keys = ['wl0_chanspec', 'wl1_chanspec', 'wl2_chanspec', 'wl0_bw', 'wl1_bw', 'wl2_bw',
             'smart_haul_enable', 'smarthaul_enable', 'bt10_bh_qos', 'acs_version',
             'qos_enable', 'qos_type', 'qos_obw', 'qos_ibw', 'restore_defaults', 'nvramver']
+    keys += ['bt10_radio_rev', 'wl0_acs_chan_dwell_time', 'wl0_acs_chan_flop_period', 'wl0_acs_ci_scan_timer', 'wl0_acs_ignore_txfail', 'wl0_acs_ignore_txfail_on_far_sta', 'wl1_acs_chan_dwell_time', 'wl1_acs_chan_flop_period', 'wl1_acs_ci_scan_timer', 'wl1_acs_ignore_txfail', 'wl1_acs_ignore_txfail_on_far_sta', 'wl0_dtim', 'wl0_wme_apsd', 'wl0_frameburst', 'wl0_mbo_enable', 'wl1_dtim', 'wl1_wme_apsd', 'wl1_frameburst', 'wl1_mbo_enable']
     # Ignore the earlier non-Broadcom bandwidth profile.
     bcm = defaults[defaults.index('{ "wl_nmode_x"'):]
     entries = [re.search(r'\{ "' + key + r'", (.*?), CKN_',
@@ -40,8 +41,7 @@ def production(lib=None):
         'VERSION': fragment('shared/shared.h', '#define RTCONFIG_NVRAM_VER ', '\n'),
         'RESTORE_FLAG': fragment('rc/init.c', '#define RESTORE_DEFAULTS()', '\n\n'),
         'DEFAULTS': ''.join('{"%s", %s},\n' % pair for pair in zip(keys, entries)),
-        'RESTORE': fragment('rc/init.c', 'for (t = router_defaults;', '#ifdef RTCONFIG_TCODE',
-                            '/* Restore defaults */'),
+        'RESTORE': fragment('rc/init.c', '/* Restore defaults */', '#ifdef RTCONFIG_TCODE'),
         'BANDS': fragment('shared/shared.h', 'enum wl_band_id {', '\n};') + '\n};',
         'ADTBW': fragment('rc/init.c', '#if defined(BT10) && defined(RTCONFIG_AMAS_ADTBW)',
                           '\n\n', 'int init_nvram2(void)'),
@@ -175,6 +175,32 @@ static void test_upgrade(void) {
     assert(nvram_match("nvramver","1") && nvram_match("restore_defaults","0"));
     assert(nvram_match("smart_haul_enable","0"));
     assert(nvram_match("qos_enable","1") && nvram_match("qos_type","1"));
+    assert(nvram_match("wl0_wme_apsd","on") && nvram_match("wl1_dtim","1"));
+    for (int i=0;i<5;i++) {
+        used=0;
+        nvram_set("wl0_chanspec",i==1?"6g37/320-2":"0");
+        nvram_set("wl0_wme_apsd","off"); nvram_set("wl0_frameburst","off");
+        nvram_set("wl0_mbo_enable","1"); nvram_set("wl0_dtim",i==2?"2":"3");
+        nvram_set("wl0_acs_chan_dwell_time","70");
+        nvram_set("wl0_acs_ignore_txfail","1");
+        if (i==2) nvram_set("wl0_acs_ci_scan_timer","18");
+        if (i==3) nvram_set("bt10_radio_rev","0");
+        if (i==4) nvram_set("acs_disable","1");
+        nvram_set("wl1_wme_apsd","off"); nvram_set("wl1_frameburst","on");
+        nvram_set("wl1_dtim","3"); nvram_set("wl1_mbo_enable","1");
+        nvram_set("wl2_dtim","2"); nvram_set("qos_enable","0");
+        restore(0);
+        assert(nvram_match("wl0_wme_apsd",i==2||i==3?"off":"on"));
+        assert(nvram_match("wl0_dtim",i==2?"2":i==3?"3":"1"));
+        assert(nvram_match("wl1_wme_apsd","off") && nvram_match("wl1_dtim","3"));
+        assert(nvram_match("wl2_dtim","2") && nvram_match("qos_enable","0"));
+        assert(nvram_match("wl0_acs_chan_dwell_time",i?"70":"300"));
+        assert(nvram_match("wl0_acs_ignore_txfail",i?"1":"0"));
+        assert(nvram_match("wl0_chanspec",i==1?"6g37/320-2":"0"));
+        nvram_set("wl0_wme_apsd","off"); nvram_set("wl0_dtim","3");
+        restore(0);
+        assert(nvram_match("wl0_wme_apsd","off") && nvram_match("wl0_dtim","3"));
+    }
     // .3 has neither switch. .4 can have an explicit zero or one for Smart Haul.
     const char *old[] = {NULL, "0", "1"};
     for (int i = 0; i < 3; i++) {

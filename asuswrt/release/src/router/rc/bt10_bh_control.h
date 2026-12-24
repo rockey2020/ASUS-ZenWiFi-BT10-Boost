@@ -9,15 +9,17 @@
 struct bh_sample {
 	unsigned dt_ms, tx, rx, qtx, backlog, drops, rate;
 	int rtt_us, retry;
+	int air_busy; /* 1 only if corroborated per-peer driver pressure */
 };
 
 #define BH_HISTORY 8
 struct bh_ctrl {
 	unsigned tx[BH_HISTORY], rx[BH_HISTORY], delay[BH_HISTORY], idle[BH_HISTORY];
 	unsigned pos, count, idle_pos, idle_count, idle_age;
-	unsigned smooth_tx, smooth_us, elapsed, wait_ms, evidence, dominant;
+	unsigned smooth_tx, smooth_us, elapsed, wait_ms, evidence, weak;
 	unsigned target, reference, loaded_us, floor_us, rx_ref, balanced_ms;
-	unsigned confirmed, good, bad, slack, hold;
+	unsigned confirmed, good, bad, slack, hold, slow_ms, delayed;
+	unsigned safe, ramp, probe_ms, backoff, settle, defer; /* defer new moves during a sibling trial */
 };
 
 /* Return 0 to leave/restore the original qdisc, otherwise the desired

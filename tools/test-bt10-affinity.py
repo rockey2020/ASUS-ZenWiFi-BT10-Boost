@@ -86,6 +86,7 @@ tc)
     case "$*" in
         "qdisc add dev wl1 root handle b710: htb default 1") [ "$CASE" != race ] || exit 1; touch active ;;
         "class add dev wl1 parent b710: classid b710:1 htb rate 10000kbit ceil 10000kbit quantum 1514") [ "$CASE" != partial ] ;;
+        "class add dev wl1 parent b710: classid b710:1 htb rate 10000000kbit ceil 10000000kbit quantum 1514") : ;;
         "qdisc add dev wl1 parent b710:1 handle b711: fq_codel") touch ready ;;
         "qdisc del dev wl1 root handle b710:") rm -f active ;;
         *) exit 1 ;;
@@ -158,9 +159,14 @@ class Lab(unittest.TestCase):
         self.invoke("", *TRIAL[:-1])
         for bad in ("br0", "eth0", "wl1.1", "wl0;"):
             self.invoke("", "trial", bad, *TRIAL[2:])
-        for bad in ("-1", "08", "3.1", "2500001", "1234567891234"):
+        for bad in ("-1", "08", "3.1", "999", "10000001", "1234567891234"):
             self.invoke("", "trial", "wl1", bad, *TRIAL[3:])
         self.assertEqual(self.calls(), "")
+
+    def test_10g(self):
+        self.assertIn("RTT regression", self.invoke("delay", *TRIAL[:2], "10000000", *TRIAL[3:]))
+        self.assertIn("rate 10000000kbit ceil 10000000kbit", self.calls())
+        self.assertEqual(self.calls().count("qdisc del"), 1)
 
     def test_conflicts(self):
         for case in ("router", "dpsta", "qos", "guest", "bridge", "multi", "conflict", "ingress",
@@ -239,10 +245,18 @@ class Lab(unittest.TestCase):
         trial = self.d/"trial.sh"
         trial.write_text(trial.read_text().replace("int($1*10)", "int($1)"))
         ping = self.d/"ping"
-        ping.write_text(ping.read_text().replace("sleep 0.22", "sleep 1"))
-        p = subprocess.run(self.arm()+["sh", "trial.sh", *TRIAL], cwd=self.d, timeout=25,
+        ping.write_text(ping.read_text().replace("sleep 0.22", "sleep 1").replace(
+            "step=1000000", "step=1250000000"))
+        self.check_arm_trial(TRIAL)
+        (self.d/"calls").write_text("")
+        self.check_arm_trial([*TRIAL[:2], "10000000", *TRIAL[3:]])
+        self.assertIn("rate 10000000kbit ceil 10000000kbit", self.calls())
+
+    def check_arm_trial(self, args):
+        p = subprocess.run(self.arm()+["sh", "trial.sh", *args], cwd=self.d, timeout=25,
                            env=dict(self.env, CASE="delay"), text=True, capture_output=True)
         self.assertNotEqual(p.returncode, 0)
+        self.assertIn("tx_bytes=1250000000", p.stderr)
         self.assertIn("RTT regression", p.stderr, (p.stdout, p.stderr, self.calls()))
         self.assertEqual(self.calls().count("qdisc del"), 1)
 

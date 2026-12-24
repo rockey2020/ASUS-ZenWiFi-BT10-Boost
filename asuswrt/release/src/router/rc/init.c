@@ -2723,6 +2723,48 @@ restore_defaults(void)
 #endif
 
 	/* Restore defaults */
+#ifdef BT10
+	/* Migrate only the complete, previous physical-radio profile once.
+	 * An existing revision, including an explicit 0, preserves the profile.
+	 * Never write the channel, bandwidth, regulatory or global QoS keys. */
+	if (!restore_defaults && !nvram_get("bt10_radio_rev")) {
+		int u;
+		for (u = 0; u < 2; u++) {
+			char k[64], apsd[24], dtim[24];
+			unsigned i;
+			static const struct { const char *key, *oldval, *newval; } acs[] = {
+				{ "acs_chan_dwell_time", "70", "300" },
+				{ "acs_chan_flop_period", "70", "900" },
+				{ "acs_ci_scan_timer", "10", "15" },
+				{ "acs_ignore_txfail", "1", "0" },
+			};
+			snprintf(apsd, sizeof(apsd), "wl%d_wme_apsd", u);
+			snprintf(dtim, sizeof(dtim), "wl%d_dtim", u);
+			snprintf(k, sizeof(k), "wl%d_frameburst", u);
+			if (nvram_match(apsd, "off") && nvram_match(dtim, "3") &&
+			    nvram_match(k, "off") &&
+			    nvram_match(u ? "wl1_mbo_enable" : "wl0_mbo_enable", "1")) {
+				nvram_set(apsd, "on");
+				nvram_set(dtim, "1");
+			}
+			snprintf(k, sizeof(k), "wl%d_chanspec", u);
+			if (nvram_get_int("acs_disable") || !nvram_match(k, "0"))
+				continue;
+			/* Leave custom ACS tuning intact as a group. */
+			for (i = 0; i < sizeof(acs)/sizeof(acs[0]); i++) {
+				snprintf(k, sizeof(k), "wl%d_%s", u, acs[i].key);
+				if (nvram_get(k) && !nvram_match(k, acs[i].oldval))
+					break;
+			}
+			if (i == sizeof(acs)/sizeof(acs[0]))
+				while (i > 0) {
+					i--;
+					snprintf(k, sizeof(k), "wl%d_%s", u, acs[i].key);
+					nvram_set(k, acs[i].newval);
+				}
+		}
+	}
+#endif
 	for (t = router_defaults; t->name; t++) {
 #if 1	/* TODO: define RTCONFIG_XXX for this */
 		/* Skip change setting when run auto test */

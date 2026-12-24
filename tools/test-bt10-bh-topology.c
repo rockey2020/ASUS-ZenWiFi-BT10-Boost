@@ -11,6 +11,7 @@ static struct survey s;
 static CM_CLIENT_TABLE table;
 static struct bh_port ports[BH_PORTS];
 static mac_t peers[3], mld;
+static int no_stats, no_sta, wrong_sta, duplicate_local;
 static int count, clients_on_ap, bad_wds, bad_scb, bad_peer, bad_mask, bad_len, bad_info;
 static int fail_bssid=-1, sta_list, frames, retry_count;
 static mac_t mac(int n) { mac_t a={{2,1,2,3,4,(unsigned char)n}}; return a; }
@@ -53,14 +54,16 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 {
 	uint16 hdr[2];
 	int bits = (1<<count)-1;
+	if (!strcmp(name,"bs_data")) return -1;
 	if (!strcmp(name,"sta_info")) {
 		sta_info_t *v=out;
+		if (no_sta && unit(dev)==1) return -1;
 		assert(size == 6 && len >= (int)sizeof(*v));
 		v->ver=WL_STA_VER_8; v->len=sizeof(*v); v->ea=peers[unit(dev)];
-		v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
+		v->flags=WL_STA_ASSOC|(no_stats ? 0 : WL_STA_SCBSTATS);
 		v->aid=43; v->in=(uint32)s.now;
 		v->tx_pkts_total=frames; v->tx_pkts_retries=retry_count;
-		if (count>1) v->peer_mld=mld;
+		if (count>1) v->peer_mld=wrong_sta && unit(dev)==1 ? mac(99) : mld;
 		return 0;
 	}
 	assert(!strcmp(name,"mlo") && !strcmp(dev,"wl0"));
@@ -79,7 +82,7 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 			wl_mlo_scb_info_v1_t *r=&m->msi[count-i-1];
 			l->wlc_unit=i;
 			l->link_id=bad_info ? 0 : count-i-1;
-			l->link_addr=mac(100+i);
+			l->link_addr=mac(duplicate_local ? 100 : 100+i);
 			l->mode=s.re ? WL_MLO_LINK_MODE_STA : WL_MLO_LINK_MODE_AP;
 			r->scb_link_id=l->link_id;
 			r->ea=peers[i];
@@ -91,6 +94,7 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 		wl_scb_mlo_stats_v2_t *v=out;
 		assert(hdr[0]==WL_MLO_CMD_SCB_STATS && size==12 && hdr[1]==6);
 		assert(same((char *)in+4,&mld));
+		if (no_stats) return -1;
 		v->ver=WL_SCB_MLO_STATS_VER_2; v->len=sizeof(*v);
 		v->mld_addr=mld; v->active_link_bmp=bits-bad_scb;
 	}
@@ -153,6 +157,7 @@ int main(void)
 		s.wl[1].idx=s.wl[2].idx=0;
 		assert(discover()==1 && ports[0].links==(unsigned)i);
 	}
+	duplicate_local=1; assert(!discover()); duplicate_local=0;
 	bad_peer=1; assert(!discover()); bad_peer=0;
 	bad_mask=1; assert(!discover()); bad_mask=0;
 	bad_scb=1; assert(!discover()); bad_scb=0;
@@ -160,6 +165,13 @@ int main(void)
 	bad_len=1; assert(!discover()); bad_len=0;
 	s.primary=-1; assert(!discover()); s.primary=0;
 	s.gateway=0x08080808; assert(!discover());
+	init(1,2);
+	no_stats=1;
+	assert(discover()==2 && ports[0].retry==-1 && ports[1].retry==-1);
+	no_sta=1; assert(!discover()); no_sta=0;
+	wrong_sta=1; assert(!discover()); wrong_sta=0;
+	bad_mask=1; assert(!discover()); bad_mask=0;
+	no_stats=0;
 	init(1,1); s.wl[0].idx=0; assert(!discover());
 	assert(unit("br0")==-1 && unit("eth0")==-1 && unit("wl0.1")==-1);
 	puts("PASS RE single, two/three-link MLO, one aggregate egress, mismatch and route rejection");
@@ -204,6 +216,9 @@ int main(void)
 	fdb(1,12); assert(!discover());
 	init(0,3); fdb(1,10);
 	assert(discover()==3 && ports[1].down && ports[1].links==3);
+	no_stats=1;
+	assert(discover()==3 && ports[1].down && ports[1].retry==-1);
+	wrong_sta=1; assert(!discover()); wrong_sta=no_stats=0;
 	assert(!resolve(s,&table,ports,2));
 	clients_on_ap=2; assert(!discover());
 	assert(!mkdir("bridge/brif/wds0.1",0700));

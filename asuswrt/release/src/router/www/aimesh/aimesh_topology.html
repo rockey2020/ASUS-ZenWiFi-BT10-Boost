@@ -1287,7 +1287,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	const fmt = (v, suffix = "") => number(v) ? String(v) + suffix : "—";
 	const percent = v => v <= 100 ? fmt(v, "%") : "—";
 	const mask = v => Number.isInteger(v) && v >= 0 && v <= 255 ? "0x" + v.toString(16).padStart(2,"0") : "—";
-	const mac = value => typeof value === "string" && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(value) ? value.toUpperCase() : "";
+	const mac = value => typeof value === "string" && value !== "00:00:00:00:00:00" && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(value) ? value.toUpperCase() : "";
 	let active = null;
 
 	function signal(value){
@@ -1346,34 +1346,132 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	function age(now, sample){
 		return sample && number(now) && number(sample.uptime) && now >= sample.uptime ? now - sample.uptime : null;
 	}
-	function links(panel, data, current){
+	const reasons = {
+		ready:text("条件满足", "Ready"), disabled:text("调度已关闭", "Steering disabled"),
+		no_info:text("缺少 MLO 信息", "No MLO info"), topology:text("回程拓扑不适用", "Unsupported topology"),
+		identity:text("对端身份不一致", "Peer mismatch"), duplicate:text("链路身份重复", "Duplicate link"),
+		no_scb:text("未取得 SCB 统计", "No SCB stats"), scb_version:text("SCB 版本不支持", "Unsupported SCB version"),
+		scb_length:text("SCB 数据长度错误", "Invalid SCB length"), scb_peer:text("SCB 对端不符", "SCB peer mismatch"),
+		bitmap:text("关联或活动位图异常", "Link map mismatch"), no_rssi:text("无有效信号读数", "No valid RSSI"),
+		no_sta:text("无站点统计", "No STA stats"), stale:text("样本已过期", "Stale sample"),
+		warming:text("正在积累样本", "Warming up"), low_traffic:text("业务样本不足", "Too little traffic"),
+		tid:text("TID 映射不符", "TID map mismatch"), cooldown:text("冷却中", "Cooling down"),
+		pending:text("等待确认", "Pending confirmation"), unstable:text("链路不稳定", "Unstable link")
+	};
+	const reason = key => typeof key === "string" && Object.prototype.hasOwnProperty.call(reasons, key) ? reasons[key] : unknown;
+	const integer = (n, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(n) && n >= 0 && n <= max;
+	const count = n => integer(n) ? String(n) : "—";
+	const mbps = n => integer(n) ? String(n / 1000) : "—";
+	const pair = (a,b) => a + " / " + b;
+	const rates = (a,b,phy) => pair(mbps(phy && !a ? null : a), mbps(phy && !b ? null : b));
+	const linkState = (bits, id) => integer(bits,255) && integer(id,7) ? state((bits >> id) & 1) : "—";
+	function mode(mcs,nss,gi){
+		return [integer(mcs,15) ? mcs : "—", integer(nss,4) && nss ? nss : "—",
+			[400,800,1600,3200].includes(gi) ? (gi / 1000) + " μs" : "—"].join(" / ");
+	}
+	function links(panel, data, view){
 		const sample = data.smart;
 		const elapsed = age(data.uptime, sample);
 		const fresh = elapsed !== null && elapsed <= 20;
 		row(panel, text("回程样本", "Backhaul sample"), fresh ? elapsed + text(" 秒前", " s ago") :
 			(sample ? text("已过期", "Stale") : unknown));
-		if(!fresh) return;
-		const node = Array.isArray(sample.nodes) && sample.nodes.find(n => n && mac(n.mac) === current);
-		if(!node){
-			add(panel, text("暂无此节点的链路数据", "No link data for this node"), hint);
+		if(!view.online){
+			add(panel, text("节点离线", "Node offline"), hint);
 			return;
 		}
-		row(panel, text("调度运行 / 节点控制 / 等待确认", "Steering / node control / pending"),
+		if(!fresh) return;
+		const nodes = Array.isArray(sample.nodes) ? sample.nodes.filter(n => n && mac(n.mac) === view.mac) : [];
+		if(nodes.length !== 1){
+			add(panel, text("暂无此节点的可靠链路数据", "No reliable link data for this node"), hint);
+			return;
+		}
+		const node = nodes[0];
+		row(panel, text("调度启用 / 节点可控 / 等待确认", "Steering / control eligible / pending"),
 			[state(sample.enabled), state(node.control), state(node.pending)].join(" / "));
+		row(panel, text("调度状态", "Steering status"), reason(node.reason));
+		row(panel, text("连续确认 / 剩余冷却（周期）", "Confirmations / cooldown left (cycles)"), pair(count(node.hits),count(node.wait)));
+		row(panel, text("对端 MLD", "Peer MLD"), mac(node.mld) || "—");
+		row(panel, text("关联 (MSI) / 活动 (SCB) 位图", "Associated (MSI) / active (SCB) maps"), pair(mask(node.assoc),mask(node.active)));
+		row(panel, text("节点往返时延", "Node RTT"), integer(node.rtt_us) ? node.rtt_us / 1000 + " ms" : "—");
 		if(!Array.isArray(node.links) || !node.links.length) return;
+		add(panel, text("下行从主路由发往节点，上行方向相反。PHY 为最近帧速率，单播速率按采样窗口计算。多条链路活动不代表同时传输。— 表示缺测。", "Downlink runs from the router to the node. PHY uses recent frames, unicast uses the sample window. Active links need not transmit simultaneously. — means unavailable."), hint);
 		node.links.slice(0,3).forEach(link => {
-			if(!link) return;
+			if(!link || typeof link !== "object") return;
 			const band = link.band === 2 ? "2.4" : [5,6].includes(link.band) ? link.band : "—";
 			const signalDbm = signal(link.rssi);
+			const stats = ["scb","sta"].includes(link.stats_src) ? link.stats_src.toUpperCase() : "—";
+			const source = ["scb","sta","last"].includes(link.rssi_src) ? link.rssi_src.toUpperCase() : "—";
 			const entry = add(panel, "", divider);
-			add(entry, band + " GHz · " + text("链路 ", "Link ") + fmt(link.id) + " · wl" + fmt(link.unit), title);
-			row(entry, "RSSI / TXOP / " + text("发送重试", "TX retry"),
+			add(entry, band + " GHz · " + text("链路 ", "Link ") + count(link.id) + " · wl" + count(link.unit) + " · BSS " + count(link.bss), title);
+			row(entry, text("信道 / 工作频宽", "Channel / operating width"), pair(integer(link.channel,233) && link.channel ? link.channel : "—",
+				[20,40,80,160,320].includes(link.bw) ? link.bw + " MHz" : "—"));
+			row(entry, text("关联 / 活动（MSI）", "Associated / active (MSI)"), pair(linkState(link.assoc,link.id),linkState(link.active,link.id)));
+			row(entry, text("链路状态", "Link status"), reason(link.reason));
+			row(entry, text("下行 / 上行 PHY (Mbps)", "Down / up PHY (Mbps)"), rates(link.tx_phy,link.rx_phy,true));
+			row(entry, text("下行 / 上行单播 (Mbps)", "Down / up unicast (Mbps)"), rates(link.tx_kbps,link.rx_kbps,false));
+			row(entry, text("下行 MCS / NSS / GI", "Down MCS / NSS / GI"), mode(link.tx_mcs,link.tx_nss,link.tx_gi));
+			row(entry, text("上行 MCS / NSS / GI", "Up MCS / NSS / GI"), mode(link.rx_mcs,link.rx_nss,link.rx_gi));
+			row(entry, "RSSI (" + source + ") / TXOP / " + text("发送重试", "TX retry"),
 				[signalDbm === null ? "—" : signalDbm + " dBm", percent(link.txop), percent(link.retry)].join(" / "));
-			row(entry, text("邻网占用 / 发送耗尽", "OBSS / TX exhausted"),
-				percent(link.obss) + " / " + percent(link.exhausted));
-			row(entry, text("TID 双向读回 / 请求", "TID readback (both) / request"), mask(link.tid) + " / " + mask(link.requested));
+			row(entry, text("邻网占用 / 发送耗尽", "OBSS / TX exhausted"), pair(percent(link.obss),percent(link.exhausted)));
+			row(entry, text("短时一致度（满分 100） / 窗口数", "Consistency (0–100) / windows"), pair(
+				integer(link.stability,100) && integer(link.windows,3) && link.windows >= 2 ? link.stability : "—",
+				integer(link.windows,3) ? link.windows : "—"));
+			row(entry, text("TID 下行 / 上行 / 请求", "TID down / up / requested"),
+				[mask(link.tid_dl === undefined ? link.tid : link.tid_dl),mask(link.tid_ul === undefined ? link.tid : link.tid_ul),mask(link.requested)].join(" / "));
+			const key = [mac(node.mld),count(link.unit),count(link.id),mac(link.sta)].join("/");
+			const extra = add(entry, "", "margin-top:4px", "details");
+			add(extra, text("链路地址、位图与计数", "Addresses, bitmaps and counters"), "cursor:pointer", "summary");
+			extra.open = view.expanded.has(key);
+			extra.ontoggle = () => {
+				if(extra.isConnected) extra.open ? view.expanded.add(key) : view.expanded.delete(key);
+			};
+			row(extra, "BSSID", mac(link.bssid) || "—");
+			row(extra, "STA", mac(link.sta) || "—");
+			row(extra, text("MSI 关联 / 活动位图", "MSI associated / active maps"), pair(mask(link.assoc),mask(link.active)));
+			row(extra, text("统计窗口", "Sample window"), integer(link.ms) && link.ms ? link.ms + " ms" : "—");
+			row(extra, text("下行 / 上行字节增量", "Down / up bytes Δ"), pair(count(link.tx_bytes),count(link.rx_bytes)));
+			row(extra, text("下行 / 上行包增量", "Down / up packets Δ") + " (" + stats + ")", pair(count(link.tx_pkts),count(link.rx_pkts)));
+			row(extra, text("下行成功 / 耗尽 / 重试增量 (STA)", "Down successes / exhausted / retries Δ (STA)"),
+				[link.successes,link.drops,link.retries].map(count).join(" / "));
 		});
-		add(panel, text("主路由发送重试率按重试次数占成功、耗尽与重试总次数计算。", "CAP TX retry rate = retries / (successes + exhausted + retries)."), hint);
+		add(panel, text("下行重试率 = 重试次数 ÷（成功帧 + 耗尽帧 + 重试次数）。TID 位图反映映射许可，不代表流量占比。", "Downlink retry rate = retries / (successes + exhausted + retries). TID maps show eligibility, not traffic shares."), hint);
+	}
+	// The original diagnostic card addresses the upstream node and a single
+	// MSTA record. Keep its node-relative directions apart from the CAP counters.
+	function station(obj, node, path){
+		const v = active;
+		if(!v || !v.mlo || !current(v) || v.mac !== mac(node.mac)) return;
+		const upstream = mac(path.mac), sta = mac(path.sta_mac);
+		obj.find("#backhaul_mac_title").text(text("上级节点 MAC", "Upstream MAC"));
+		obj.find("#backhaul_mac").text(upstream || "—");
+		obj.find(".conndiag_data").show();
+		const key = [upstream,sta,v.online].join("/");
+		const token = v.stationToken = {};
+		if(v.station) v.station.abort();
+		function show(result){
+			if(!current(v) || v.stationToken !== token) return;
+			const ok = result && String(result.error_status) === "200";
+			const numeric = n => typeof n === "string" && /^[0-9]+(\.[0-9]+)?$/.test(n) ? Number(n) : n;
+			["tx","rx"].forEach(dir => {
+				const field = dir === "tx" ? "rx" : "tx";
+				const phy = numeric(ok && result.phy && result.phy[field]);
+				obj.find("#phy_rate_" + dir).text(number(phy) && phy > 0 ? phy : "—");
+				["cur","avg"].forEach(kind => {
+					const val = numeric(ok && result.data && result.data[(kind === "avg" ? "avg_" : "") + field]);
+					const el = obj.find("#data_rate_" + kind + "_" + dir);
+					const rate = number(val) ? diagnosticApi.transform_unit(val) : null;
+					el.text(rate ? rate.rate : "—");
+					el.next(".transmit_unit").text(rate ? rate.unit : "");
+				});
+			});
+		}
+		if(v.stationKey !== key || v.stationCard !== obj[0]) show(null);
+		v.stationCard = obj[0];
+		v.stationKey = key;
+		if(!v.online || !upstream || !sta) return;
+		v.station = $.ajax({url:"/get_diag_sta_traffic.cgi", type:"GET", data:{node_mac:upstream,sta_mac:sta}, dataType:"json", timeout:4000,
+			success:show,error:(_,status) => { if(status !== "abort") show(null); }});
 	}
 	function diagnostics(view, data){
 		const pane = view.measure;
@@ -1417,7 +1515,8 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		if(!ok) data = {};
 		view.body.textContent = "";
 		if(!ok) add(view.body, text("读取失败，正在重试", "Unavailable, retrying"), hint);
-		links(view.body, data, view.mac);
+		links(view.body, data, view);
+		if(view.mlo) add(view.body, text("原有 MLO 卡片以节点为收发视角，读取一条站点诊断记录。PHY 并非实测吞吐，页面不累加多链。旧接口的流量 0 也可能是缺测。", "The MLO card uses one station record from the node’s perspective. PHY is a link rate. The page does not sum links. Zero traffic may also mean missing data."), hint);
 		const channels = Array.isArray(data.channels) ? data.channels : [];
 		const channel = v => v === 0 || v === "0" ? text("自动", "Auto") : typeof v === "string" && v ? v.slice(0,24) : "—";
 		row(view.body, text("配置信道 6 / 5 / 2.4 GHz", "Configured 6 / 5 / 2.4 GHz"), [0,1,2].map(i => channel(channels[i])).join(" · "));
@@ -1449,6 +1548,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		if(!v) return;
 		clearTimeout(v.timer);
 		if(v.request) v.request.abort();
+		if(v.station) v.station.abort();
 		v.card.remove();
 	}
 	function poll(v){
@@ -1480,10 +1580,10 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const selected = mac(current_click_mac);
 		const node = category === "network" && selected && selected !== mac(cap_mac) &&
 			aimesh_data.cfg_clientlist.find(n => n && mac(n.mac) === selected);
+		const mlo = node && handle_re_path(node.re_path) == "512";
 		const host = node && document.querySelector("#network_block .backhaul_info");
 		if(!host){ close(); return; }
-		if(active && current(active)){
-			active.online = node.online == "1";
+		if(active && current(active) && active.mlo === mlo && active.online === (node.online == "1")){
 			return;
 		}
 		close();
@@ -1491,7 +1591,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		card.className = "card_block_bg";
 		card.style.cssText = "box-sizing:border-box;padding:12px;margin-bottom:8px;line-height:1.75;font-size:13px;overflow-wrap:anywhere;text-align:left";
 		host.insertBefore(card,host.querySelector(".backhaul_content"));
-		const v = active = {mac:selected, card, online:node.online == "1", waitUntil:0};
+		const v = active = {mac:selected, card, mlo, expanded:new Set(), online:node.online == "1", waitUntil:0};
 		const button = "border-radius:5px;border:1px solid #6397a6;padding:6px 10px;cursor:pointer;font:inherit;background:transparent;color:inherit;margin-top:5px";
 		add(card, text("无线回程监控", "Wireless backhaul"), title);
 		v.body = add(card, text("正在读取…", "Loading…"));
@@ -1531,7 +1631,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		};
 		poll(v);
 	}
-	return {quality,select,close};
+	return {quality,select,close,station};
 })() : null;
 // BT10_BACKHAUL_END
 function display_network_block(){
@@ -2101,7 +2201,7 @@ function get_connect_quality(_node_info){
 				result.css = "mlo " + css;
 				result.quality_text = "<#AiMesh_Conn_Quality_OK#>";
 				result.rssi = rssi;
-				$.each(_node_info.mlo_status, function(item, value){
+				$.each(_node_info.mlo_status || {}, function(item, value){
 					if(item.substring(0,4) == "rssi"){
 						const wl_band = item.replace("rssi", "").replace("l", "-1").replace("h", "-2").toUpperCase().replace("G", " GHz");
 						if(value == "") value = `--`;
@@ -2357,7 +2457,7 @@ function network_set_backhaul_info(_node_info, _signal_quality){
 		backhaul_parm.css = "mlo";
 		backhaul_parm.band_text = "<#menu5_1#> - MLO";
 		backhaul_parm.mac = _node_info.papmlo;
-		$.each(_node_info.mlo_status, function(item, value){
+		$.each(_node_info.mlo_status || {}, function(item, value){
 			if(item.substring(0,3) == "pap"){
 				if(value != ""){
 					const pap_mac = value;
@@ -2372,7 +2472,7 @@ function network_set_backhaul_info(_node_info, _signal_quality){
 			}
 		});
 		backhaul_parm.band = "MLO";
-		backhaul_parm.sta_mac = _node_info.mlo_status.msta;
+		backhaul_parm.sta_mac = (_node_info.mlo_status || {}).msta;
 	}
 	else if(re_path <= 0){
 		backhaul_parm.css = "wired";
@@ -2400,9 +2500,10 @@ function network_set_backhaul_info(_node_info, _signal_quality){
 	}
 
 	var set_backhaul_data = function(_obj){
+		if(window.bt10Backhaul && _node_info.mac !== current_click_mac) return;
 		_obj.find("#backhaul_connect_title").removeClass().addClass("connect_title horizontal_line");
 		_obj.find("#backhaul_connect_title").html(backhaul_parm.band_text);
-		_obj.find("#backhaul_mac").html(backhaul_parm.mac);
+		_obj.find("#backhaul_mac").text(backhaul_parm.mac || "—");
 		if(re_path == "1" || re_path == "16" || re_path == "32" || re_path == "64" || re_path <= 0){
 			_obj.find(".wired_hide").hide();
 			_obj.find("#backhaul_mac_title").html("<#MAC_Address#>");
@@ -2432,7 +2533,12 @@ function network_set_backhaul_info(_node_info, _signal_quality){
 		}
 
 		if(conndiag_support){
+			if(window.bt10Backhaul && backhaul_parm.band === "MLO"){
+				window.bt10Backhaul.station(_obj, _node_info, backhaul_parm);
+				return;
+			}
 			var set_backhaul_traffic = function(_data){
+				if(window.bt10Backhaul && _node_info.mac !== current_click_mac) return;
 				var traffic_data_rate = "";
 				_obj.find(".conndiag_data").show();
 				if(re_path == "1" || re_path == "16" || re_path == "32" || re_path == "64" || re_path <= 0){

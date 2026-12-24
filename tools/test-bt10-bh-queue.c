@@ -231,7 +231,11 @@ int main(void)
 	assert(!bh_qread(WL, 1, &q) && q.owned && q.rate == 100000 && q.bytes == 54000000001ULL);
 	assert(!bh_qset(WL, 1, 92000) && d->changes == 1 && d->c.rate.rate == 11500000);
 	assert(!bh_qset(WL, 1, 92000) && d->changes == 1 && d->adds == 3);
-	assert(!bh_qset(WDS, 2, MAX_RATE));
+	assert(MAX_RATE == 10000000U && !bh_qset(WDS, 2, MAX_RATE));
+	assert(!bh_qread(WDS, 2, &q) && q.owned && q.rate == 10000000U);
+	assert(devices[2].c.rate.rate == 1250000000U && devices[2].c.ceil.rate == 1250000000U);
+	assert(devices[2].c.buffer == 15645);
+	assert(!bh_qset(WDS, 2, 2500001) && !bh_qset(WDS, 2, MAX_RATE));
 	assert(!bh_qset("eth1", 3, 1));
 	d->clsact = 1;
 	assert(!bh_qread(WL, 1, &q));

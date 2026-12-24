@@ -14,7 +14,7 @@ usage() {
     echo "       $0 auto [--resume]  (foreground, normally started by rc)"
     echo "       $0 status | stop | shutdown"
     echo "Stop pauses auto until reboot or --resume. rc uses shutdown without pausing."
-    echo "Trial: 1000..2500000 kbit/s, 15..120 seconds, probes private LAN gateway."
+    echo "Trial: 1000..10000000 kbit/s, 15..120 seconds, probes private LAN gateway."
     echo "Manual trial requires traffic, one forwarding wireless STA and no existing QoS."
     echo "Auto monitors eligible CAP and RE links and yields to existing egress queues."
 }
@@ -22,7 +22,7 @@ fail() { echo "bt10-backhaul-qos: $*" >&2; exit 1; }
 valid_if() { case "$1" in wl[012]) return 0 ;; *) return 1 ;; esac; }
 number() {
     case "$1" in ''|0*|*[!0-9]*) return 1 ;; esac
-    [ "${#1}" -le 7 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+    [ "${#1}" -le 8 ] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 now() { awk '{print int($1)}' /proc/uptime; }
 
@@ -307,7 +307,7 @@ case "$action" in
     trial)
         [ "$#" = 5 ] && [ "$5" = --apply ] || fail "trial requires explicit --apply"
         rate=$3; seconds=$4
-        number "$rate" 1000 2500000 && number "$seconds" 15 120 || fail "invalid rate or duration"
+        number "$rate" 1000 10000000 && number "$seconds" 15 120 || fail "invalid rate or duration"
         claim ;;
     ''|help|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;

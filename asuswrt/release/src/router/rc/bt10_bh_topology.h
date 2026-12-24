@@ -7,6 +7,7 @@ struct bh_port {
 	unsigned index;
 	int down, retry;
 	unsigned links;
+	int air_busy; /* 1 only if corroborated per-peer driver pressure */
 };
 
 /* One row per proven kernel egress. A group is never split for capacity. */

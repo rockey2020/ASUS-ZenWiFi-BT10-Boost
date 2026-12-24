@@ -165,9 +165,85 @@ assert.match(host.textContent,/Test unconfirmed/);
 assert.doesNotMatch(host.textContent,/dBm|8 ms/);
 ctx.control_category_block('client');
 assert(!timers.size && !host.children.length);
+// Distinguish link activity from MLD membership. Include a genuine zero
+// and a missing field in the same window, and an asymmetric TID map.
+const ap = '00:11:22:33:44:DD', msta = '02:12:13:14:15:16';
+const full = {id:1,unit:0,band:6,bss:0,channel:37,bw:320,bssid:ap,sta:msta,active:1,assoc:3,
+    tid_dl:255,tid_ul:15,requested:240,reason:'tid',rssi:-57,rssi_src:'scb',windows:3,stability:91,
+    tx_phy:6485300,rx_phy:3629600,tx_mcs:10,tx_nss:3,tx_gi:800,rx_mcs:9,rx_nss:2,rx_gi:1600,
+    ms:3000,tx_kbps:12064200,rx_kbps:0,tx_bytes:4524075000,rx_bytes:0,stats_src:'scb',
+    tx_pkts:75000,rx_pkts:0,successes:74992,retries:123,drops:8};
+const bad = {id:0,unit:1,band:5,tx_phy:0,rx_phy:null,tx_kbps:'33',rx_kbps:-9,tx_mcs:-1,rx_nss:9,
+    tx_gi:99,windows:1,stability:100,reason:'<img>',rssi_src:'constructor',stats_src:'<img>',
+    sta:'<script>',bssid:'00:00:00:00:00:00',assoc:3,active:1,tid_dl:0,tid_ul:256};
+const snapshot = {mac:first,mld:second,control:0,pending:0,reason:'no_scb',
+    active:1,assoc:3,hits:2,wait:5,rtt_us:1234,links:[full,bad]};
+const expanded = {...data, smart:{uptime:1000,enabled:1,nodes:[snapshot]}};
+const info = ctx.aimesh_data.cfg_clientlist[1];
+info.re_path = 512;
+node(first); take().success(expanded);
+for(const value of ['No SCB stats', 'TID map mismatch', '2 / 5',second,'0x03 / 0x01','1.234 ms',
+    '37 / 320 MHz', 'On / Off','6485.3 / 3629.6','12064.2 / 0','10 / 3 / 0.8 μs','9 / 2 / 1.6 μs',
+    '0xff / 0x0f / 0xf0','91 / 3',ap,msta,'3000 ms','4524075000 / 0','75000 / 0',
+    '74992 / 8 / 123','0x00 / — / —','— / 1','one station record','does not sum links'])
+    assert(host.textContent.includes(value),value);
+assert.doesNotMatch(host.textContent, /<img>|<script>|constructor|NaN|undefined|100 \/ 1|00:00:00:00:00:00/);
+const details = el => el.tag === 'details' ? [el] : el.children.flatMap(details);
+let extra = details(host)[0];
+extra.open = true; extra.ontoggle();
+tick(); take().success(expanded);
+assert(details(host)[0].open && !details(host)[1].open);
+tick(); take().success({...expanded,smart:{...expanded.smart,nodes:[snapshot,snapshot]}});
+assert.doesNotMatch(host.textContent,/6485.3/);
+assert.match(host.textContent,/No reliable/);
+
+// Replay the MLO diagnostic card. Its Tx/Rx are from the node's perspective.
+const legacy = part('function network_set_backhaul_info(', 'function network_set_fronthaul_info(');
+assert.match(legacy,/bt10Backhaul\.station\(_obj, _node_info, backhaul_parm\)/);
+assert.match(legacy,/\(_node_info.mlo_status \|\| \{\}\).msta/);
+const fields = {};
+const obj = {find(id){return {show(){},text(v){fields[id]=v;},next(){return thisObj(id);}};}};
+function thisObj(id){return {text(v){fields[id + '_unit']=v;}};}
+ctx.diagnosticApi = {transform_unit:n => ({rate:n,unit:'Kbps'})};
+function station(addr){
+    ctx.bt10Backhaul.station(obj,info,{mac:ap,sta_mac:addr});
+    return requests.shift();
+}
+const old = station(msta);
+assert.equal(old.url,'/get_diag_sta_traffic.cgi');
+assert.equal(old.data.node_mac,ap);
+assert.equal(old.data.sta_mac,msta);
+const current = station(msta);
+assert(old.aborted);
+const values = {error_status:'200',phy:{tx:'6485.3',rx:'3629.6'},
+    data:{tx:'4.07',rx:'1.84',avg_tx:0,avg_rx:'<img>'}};
+current.success(values);
+assert.equal(fields['#backhaul_mac_title'],'Upstream MAC');
+assert.equal(fields['#phy_rate_tx'],3629.6);
+assert.equal(fields['#phy_rate_rx'],6485.3);
+assert.equal(fields['#data_rate_cur_rx'],4.07);
+assert.equal(fields['#data_rate_cur_tx'],1.84);
+assert.equal(fields['#data_rate_avg_tx'],'—');
+assert.equal(fields['#data_rate_avg_rx'],0);
+old.success({...values,phy:{tx:1,rx:2}});
+assert.equal(fields['#phy_rate_tx'],3629.6);
+station(msta).success({...values,phy:{tx:'0',rx:'<img>'}});
+assert.equal(fields['#phy_rate_rx'],'—');
+assert.equal(fields['#phy_rate_tx'],'—');
+assert.equal(station('00:00:00:00:00:00'),undefined);
+assert.equal(fields['#data_rate_cur_tx'],'—');
+info.online=0;
+node(first); take().success(expanded);
+assert.match(host.textContent,/Node offline/);
+assert.doesNotMatch(host.textContent,/6485.3|dBm/);
+assert.equal(station(msta),undefined);
+info.online=1;
 ctx.ui_lang = 'CN'; load();
-node(first); take().success(data);
+node(first); take().success(expanded);
 assert.match(host.textContent,/无线回程监控/);
+assert.match(host.textContent,/未取得 SCB 统计/);
+assert.match(host.textContent,/页面不累加多链/);
+assert.match(host.textContent,/TID 下行/);
 assert.match(host.textContent,/全局启用调度/);
 assert.equal(mlo({rssi5g:'-81'}).quality_text,'弱');
 host.root = false; tick();
@@ -178,4 +254,4 @@ ctx.based_modelid = 'OTHER'; load();
 assert(pending.aborted && !host.children.length && !timers.size);
 node(first);
 assert(!ctx.bt10Backhaul && !requests.length);
-console.log('PASS BT10 backhaul UI, MLO quality, isolation, freshness, probe, global switch and teardown:',root);
+console.log('PASS BT10 backhaul UI, MLO quality, per-link telemetry, diagnostic direction, isolation, freshness, probe, global switch and teardown:',root);

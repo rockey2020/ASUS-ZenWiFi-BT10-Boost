@@ -2494,6 +2494,10 @@ static int dump_file(webs_t wp, char *filename)
 
 extern int wl_wps_info(int eid, webs_t wp, int argc, char_t **argv, int unit);
 
+#ifdef BT10
+#include "bt10_wl_log.h"
+#endif
+
 static int
 ej_dump(int eid, webs_t wp, int argc, char_t **argv)
 {
@@ -2512,10 +2516,17 @@ ej_dump(int eid, webs_t wp, int argc, char_t **argv)
 	// run scrip first to update some status
 	if (strcmp(script,"syscmd.sh")==0) sys_script(script);
 
+#ifdef BT10
+	if (!strcmp(file, "wlan11b.log"))
+		return bt10_wl_log(eid, wp, 0);
+	else if (!strcmp(file, "wlan11b_2g.log"))
+		return bt10_wl_log(eid, wp, 1);
+#else
 	if (strcmp(file, "wlan11b.log")==0)
 		return (ej_wl_status(eid, wp, 0, NULL, 0));	/* FIXME */
 	else if (strcmp(file, "wlan11b_2g.log")==0)
 		return (ej_wl_status_2g(eid, wp, 0, NULL));
+#endif
 	else if (strcmp(file, "leases.log")==0)
 		return (ej_lan_leases(eid, wp, 0, NULL));
 #ifdef RTCONFIG_IPV6
@@ -24000,7 +24011,11 @@ int update_wlan_log(void)
 	unlink("/tmp/wlanlog.txt");
 
 	if((fp = fopen("/tmp/wlanlog2.txt", "w")) != NULL) {
+#ifdef BT10
+		ret = bt10_wl_log(0, fp, 1);
+#else
 		ret = ej_wl_status_2g(0, fp, 0, NULL);
+#endif
 		fclose(fp);
 		rename("/tmp/wlanlog2.txt", "/tmp/wlanlog.txt");
 	}
@@ -37381,7 +37396,7 @@ ej_get_cfg_clientlist(int eid, webs_t wp, int argc, char **argv){
 			snprintf(rssi6g_buf, sizeof(rssi6g_buf), "%d", p_client_tbl->rssi6g[i]);
 		}
 
-		if (memcmp(p_client_tbl->papmlo[i], null_mac, sizeof(null_mac) != 0)) {
+		if (memcmp(p_client_tbl->papmlo[i], null_mac, sizeof(null_mac)) != 0) {
 			snprintf(papmlo_buf, sizeof(papmlo_buf), "%02X:%02X:%02X:%02X:%02X:%02X",
 				p_client_tbl->papmlo[i][0], p_client_tbl->papmlo[i][1],
 				p_client_tbl->papmlo[i][2], p_client_tbl->papmlo[i][3],
