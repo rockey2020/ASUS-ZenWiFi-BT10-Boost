@@ -1964,7 +1964,7 @@ function popAMeshClientListEditTable(event) {
 		}
 	}
 
-	$popupBgHtml.find("#aimesh_node_fw_version").html(node_info.fwver.split("-")[0]);
+	$popupBgHtml.find("#aimesh_node_fw_version").text(formatAiMeshFirmwareVersion(node_info.fwver));
 	$popupBgHtml.find("#aimesh_node_moreconfig").html("<#MoreConfig#>");
 
 	if(!node_capability.usb)

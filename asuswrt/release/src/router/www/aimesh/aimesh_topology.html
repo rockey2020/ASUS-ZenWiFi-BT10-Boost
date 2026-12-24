@@ -3979,7 +3979,7 @@ function set_primary_info(_node_info){
 	$(".primary_info_bg").find("#mac").html(mac);
 	$(".primary_info_bg").find(".fw_version_text").empty();
 	var $fw_version = $("<span>");
-	$fw_version.html(fwver.split('-')[0]);
+	$fw_version.text(formatAiMeshFirmwareVersion(fwver));
 	$(".primary_info_bg").find(".fw_version_text").append($fw_version);
 	$fw_version.unbind("click");
 	$fw_version.click(function(){

@@ -871,6 +871,12 @@ endif
 
 	rm -rf $(INSTALLDIR)/www/require/menuTrees
 
+ifeq ($(BUILD_NAME),BT10)
+	# BT10 has no stock AdGuard DNS page. Drop its tab even if the OEM API advertises it.
+	sed -i -e '/{url: "adGuard_DNS\.asp",/d' \
+		-e '/if(!isSupport("adguard_dns")){/,/^[[:space:]]*}/d' $(INSTALLDIR)/www/require/modules/menuTree.js
+endif
+
 ifneq ($(BUILD_NAME),$(filter $(BUILD_NAME), BRT-AC828))
 	rm -rf $(INSTALLDIR)/www/images/New_ui/networkmap/M2.png
 	rm -rf $(INSTALLDIR)/www/images/New_ui/networkmap/M2_default.png

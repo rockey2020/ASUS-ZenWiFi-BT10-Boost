@@ -520,6 +520,12 @@ function get_wl_unit_by_band(_band){
 }
 
 //wireless end
+function formatAiMeshFirmwareVersion(version){
+	if (/-sb[0-9]+-asus-[0-9]{4}\.[1-9][0-9]*$/.test(version))
+		return version;
+	return version.split("-")[0];
+}
+
 function isSupport(_ptn){
 	var ui_support = [<% get_ui_support(); %>][0];
 	return (ui_support[_ptn]) ? ui_support[_ptn] : 0;

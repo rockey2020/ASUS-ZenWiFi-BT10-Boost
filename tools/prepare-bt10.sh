@@ -25,6 +25,8 @@ git clone --local --no-hardlinks --no-checkout "$repo" "$out"
 cd "$out"
 git checkout --quiet --detach "$(git -C "$repo" rev-parse HEAD)"
 git remote remove origin
+# Use the version pinned in this checkout, including when rebuilding an older tag.
+extendno=$(python3 tools/bt10-version.py extendno)
 
 # Git omits empty directories. Never follow a vendor symlink outside the clone.
 while IFS= read -r path; do
@@ -58,7 +60,7 @@ cd "$out/$target"
 export TOOLCHAIN_BASE="$tools"
 export PATH="$out/.hostbin:\$PATH:$tools/crosstools-arm_softfp-$suffix/usr/bin:$tools/crosstools-aarch64-$suffix/usr/bin"
 export LC_ALL=C LANG=C CONFIG_SHELL=/bin/bash
-exec make SHELL=/bin/bash RCNO= EXTENDNO=39437-sb11410r2026.1_Boost "\$@"
+exec make SHELL=/bin/bash RCNO= EXTENDNO=$extendno "\$@"
 BUILD
 chmod +x bt10-make
 echo "Prepared $(git rev-parse --short HEAD). Start a build with $out/bt10-make bt10"
