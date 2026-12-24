@@ -16,7 +16,11 @@ struct bt10_mlo_group {
 	wl_mlo_scb_info_v1_t peer[BT10_MLO_MAX];
 	sta_info_t sta[BT10_MLO_MAX];
 	wl_scb_mlo_stats_v2_t stats;
-	unsigned ids, units, active, assoc, active_units, scb_source;
+	/* ids/units describe the local MLI table. reported_assoc is a raw
+	 * primary MSI value. Only a successful collect establishes assoc. */
+	unsigned ids, units, reported_assoc, assoc, assoc_units;
+	unsigned active, active_units, scb_source;
+	const char *lookup[BT10_MLO_MAX];
 	int present[3], secondary[3], verified[3], inferred[3], alias, local;
 	unsigned scb_tries, scb_zero, scb_exact, scb_foreign, scb_local, scb_alias, scb_bad, scb_io;
 	const char *issue[3], *reason, *scb;
@@ -239,30 +243,49 @@ static inline void bt10_mlo_peer(struct bt10_mlo_group *g, int i, int id, char *
 	}
 }
 
-/* A list can only disambiguate an AP-side station when it is complete.
- * Do not assume that no other STA belongs to this MLD on lookup failure.
- * A station match does not imply a TID assignment or an active link. */
+/* The wireless log enumerates authe_sta_list. Its entries alone do
+ * not prove association, authorization, or membership. Only use it to
+ * find a candidate if ASSOCLIST returned none. Never retry ambiguity
+ * or partial data against a more permissive list. */
 static inline int bt10_mlo_unique_sta(char *dev, struct bt10_mlo_group *g,
-				      const struct ether_addr *known, sta_info_t *out)
+				      const struct ether_addr *known, sta_info_t *out,
+				      const char **lookup)
 {
-	struct { uint32 count; struct ether_addr ea[16]; } list = {.count = 16};
-	unsigned i;
-	int found = 0;
+	struct { uint32 count; struct ether_addr ea[128]; } list;
 	sta_info_t picked = {0};
-	if (wl_ioctl(dev,WLC_GET_ASSOCLIST,&list,sizeof(list))) return 0;
-	if (list.count >= 16) return -1;
-	for (i=0; i<list.count; i++) {
-		sta_info_t v = {0};
-		if (bt10_mlo_sta(dev,&list.ea[i],&v) <= 0 ||
-		    v.len < offsetof(sta_info_t,peer_mld) + sizeof(v.peer_mld))
-			return -1;
-		if (!bt10_eq(&v.peer_mld,&g->mld)) continue;
-		if (found++ || !(v.aid & 0x3fff) || (known && !bt10_eq(&v.ea,known)))
-			return -1;
-		picked = v;
+	unsigned pass, i, found = 0;
+	*lookup = "no_list";
+	for (pass=0; pass<2; pass++) {
+		memset(&list,0,sizeof(list));
+		if (!pass) {
+			list.count = 16;
+			if (wl_ioctl(dev,WLC_GET_ASSOCLIST,&list,4+16*6)) continue;
+		} else if (wl_iovar_getbuf(dev,"authe_sta_list",NULL,0,&list,sizeof(list)))
+			continue;
+		/* Keep the same bounded work limit for both lists. A full
+		 * buffer or unknown count flags might conceal duplicates. */
+		*lookup = "incomplete";
+		if (list.count >= 16) return -1;
+		for (i=0; i<list.count; i++) {
+			sta_info_t v = {0};
+			if (bt10_mlo_sta(dev,&list.ea[i],&v) <= 0 ||
+			    v.len < offsetof(sta_info_t,peer_mld) + sizeof(v.peer_mld))
+				return -1;
+			if (!bt10_eq(&v.peer_mld,&g->mld)) continue;
+			if (found++ || !(v.aid & 0x3fff) || (known && !bt10_eq(&v.ea,known))) {
+				*lookup = "ambiguous";
+				return -1;
+			}
+			picked = v;
+		}
+		if (found) {
+			*out = picked;
+			*lookup = pass ? "auth" : "assoc";
+			return 1;
+		}
+		*lookup = "no_match";
 	}
-	if (found) *out = picked;
-	return found;
+	return 0;
 }
 
 static inline int bt10_mlo_self(wl_mlo_info_v1_t *m, const struct ether_addr *ea)
@@ -337,6 +360,40 @@ static inline const char *bt10_mlo_scb(struct bt10_mlo_group *g, wl_mlo_info_v1_
 	return bad ? bad : g->scb_zero ? "scb_zero" : "no_scb";
 }
 
+/* Retain the bounded MSI rows, not the driver's reusable output buffer.
+ * A BSS can repeat records for other links. A conflicting copy must not
+ * be hidden by selecting just the row for the interface being queried. */
+struct bt10_mlo_rows {
+	unsigned count;
+	wl_mlo_scb_info_v1_t rows[WL_MAX_MLO_SCB];
+};
+
+static inline int bt10_mlo_consistent(const struct bt10_mlo_group *g,
+				      const wl_mlo_info_v1_t *m, const struct bt10_mlo_rows *aux)
+{
+	unsigned seen = 0;
+	for (unsigned j=0; j<aux->count; j++) {
+		const wl_mlo_scb_info_v1_t *q = &aux->rows[j];
+		int group = bt10_eq(&q->peer_mld_addr,&g->mld);
+		int i;
+		for (i=0; i<m->num_links; i++)
+			if ((g->present[i] || g->verified[i]) && bt10_eq(&q->ea,&g->peer[i].ea)) break;
+		if (i == m->num_links) {
+			if (group || bt10_eq(&q->ea,&g->mld)) return 0;
+			continue; /* Unrelated station on the same AP. */
+		}
+		const wl_mlo_scb_info_v1_t *p = &g->peer[i];
+		if (!g->present[i] || (seen & (1u<<i)) ||
+		    (!group && !bt10_eq(&q->peer_mld_addr,&p->peer_mld_addr)) ||
+		    q->scb_link_id != m->mli[i].link_id || q->aid != p->aid ||
+		    q->assoc_linkid_bmp != p->assoc_linkid_bmp ||
+		    q->active_link_map != p->active_link_map ||
+		    memcmp(q->ttlm,p->ttlm,sizeof(q->ttlm))) return 0;
+		seen |= 1u << i;
+	}
+	return 1;
+}
+
 /* Exactly one anchor is supplied: a reported MLD/EA or known EAs by unit.
  * Individual frames may be observed even when the group fails validation.
  * No caller may act on a partial result when the return value is zero. */
@@ -345,9 +402,11 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 				  const struct ether_addr *known)
 {
 	static union bt10_mlo_buf buf;
-	int i, j, mandatory, verified = 1, local_a = 0, local_b = 0;
-	unsigned active = 0;
-	int anchor = -1, missing = 0;
+	int i, j, mandatory, verified = 1;
+	unsigned local_a = 0, local_b = 0;
+	unsigned active = 0, members, member_units = 0, nmember = 0;
+	int anchor = -1, missing = 0, replies = 0;
+	static struct bt10_mlo_rows tables[BT10_MLO_MAX];
 	memset(g,0,sizeof(*g));
 	g->reason = "topology";
 	g->scb = "no_scb";
@@ -378,6 +437,9 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 			aux = bt10_mlo_info(dev[u],&buf);
 			if (aux && !bt10_mlo_local(m,aux,l)) g->issue[i] = "bss_mismatch";
 			else if (aux) {
+				struct bt10_mlo_rows *t = &tables[replies++];
+				t->count = aux->no_of_mlo_scb; /* bounded by bt10_mlo_info */
+				memcpy(t->rows,aux->msi,t->count * sizeof(*t->rows));
 				bt10_mlo_peer(g,i,id,dev[u],aux,ea);
 				g->secondary[i] = g->present[i];
 			}
@@ -385,7 +447,7 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 		if (!g->present[i]) {
 			rc = !g->issue[i] && l->mode == WL_MLO_LINK_MODE_AP &&
 			     !l->bsscfg_unit && strcmp(primary,dev[u]) ?
-			     bt10_mlo_unique_sta(dev[u],g,ea,v) : 0;
+			     bt10_mlo_unique_sta(dev[u],g,ea,v,&g->lookup[i]) : 0;
 			if (rc > 0) {
 				/* Never substitute a peer row or TID. Only EA and AID
 				 * are supplied by STA, with group validation below. */
@@ -398,12 +460,10 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 					p->ea = v->ea;
 					p->aid = v->aid & 0x3fff;
 					g->verified[i] = 1;
-					missing++;
 					continue;
 				}
 			}
 			if (!g->issue[i]) g->issue[i] = rc < 0 ? "sta_ambiguous" : "msi_missing";
-			verified = 0;
 			continue;
 		}
 		if (!strcmp(primary,dev[u]) && !g->secondary[i]) anchor = i;
@@ -426,7 +486,18 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 			memset(v,0,sizeof(*v));
 		}
 		g->verified[i] = bt10_sta_mld(v) && (v->aid & 0x3fff);
-		if (!g->verified[i]) verified = 0;
+	}
+	/* A peer may negotiate two of the three radios. Use an explicit
+	 * multi-link association on the primary, never the active map, a
+	 * station count or an intersection of incomplete snapshots. Keep
+	 * per-link MSI conventions on their original validation path. */
+	members = g->ids;
+	if (anchor >= 0) {
+		unsigned reported_map = g->peer[anchor].assoc_linkid_bmp;
+		g->reported_assoc = reported_map;
+		if (__builtin_popcount(reported_map) >= 2 && !(reported_map & ~g->ids) &&
+		    (reported_map & (1u << m->mli[anchor].link_id)))
+			members = reported_map;
 	}
 	g->scb = bt10_mlo_scb(g,m,primary,dev);
 	if (g->scb && strcmp(g->scb,"no_scb") && strcmp(g->scb,"scb_zero")) g->reason = g->scb;
@@ -439,28 +510,51 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 	if (!g->reason)
 		for (i=0; i<m->num_links; i++)
 			if (g->issue[i] && !strcmp(g->issue[i],"duplicate")) g->reason="duplicate";
-	if (!g->reason)
-		for (i=0; i<m->num_links; i++)
-			if (g->issue[i]) { g->reason=g->issue[i]; break; }
 	if (g->reason) return 0;
+	for (i=0; i<replies; i++)
+		if (!bt10_mlo_consistent(g,m,&tables[i])) {
+			g->reason = "msi_conflict";
+			return 0;
+		}
+	for (i=0; i<m->num_links; i++) {
+		if (!(members & (1u << m->mli[i].link_id))) {
+			/* Absent membership is different from a missing member.
+			 * A positive row outside the advertised set is a conflict. */
+			if (g->present[i] || g->verified[i]) { g->reason = "bitmap"; return 0; }
+			if (g->issue[i] && strcmp(g->issue[i],"msi_missing")) {
+				g->reason = g->issue[i]; return 0;
+			}
+			continue;
+		}
+		if (g->issue[i]) { g->reason = g->issue[i]; return 0; }
+		nmember++;
+		member_units |= 1u << m->mli[i].wlc_unit;
+		if (!g->verified[i]) verified = 0;
+		if (!g->present[i]) missing++;
+	}
 	if (!m->enab || !m->mlo_active || !bt10_mac(&m->self_mld_addr) || m->num_links < 2) {
 		g->reason = "topology";
 		return 0;
 	}
-	active = g->scb ? g->ids : (unsigned)g->stats.active_link_bmp;
-	if (!active || (active & ~g->ids)) { g->reason="bitmap"; return 0; }
-	mandatory = g->alias || g->scb != NULL || missing;
+	active = g->scb ? members : (unsigned)g->stats.active_link_bmp;
+	if (!active || (active & ~members)) { g->reason="bitmap"; return 0; }
+	mandatory = members != g->ids || g->alias || g->scb != NULL || missing;
 	if (missing) {
 		/* Only direct, complete evidence from the primary MSI can
 		 * supply group activity. Per-link raw maps remain absent. */
-		if (anchor < 0 || !verified || active != g->ids ||
-		    g->peer[anchor].assoc_linkid_bmp != g->ids ||
-		    g->peer[anchor].active_link_map != g->ids) {
+		if (anchor < 0 || !verified || active != members ||
+		    g->peer[anchor].assoc_linkid_bmp != members ||
+		    g->peer[anchor].active_link_map != members) {
 			g->reason = "msi_missing";
 			return 0;
 		}
+	}
+	if (missing || members != g->ids) {
+		if (!verified) { g->reason = "sta_unverified"; return 0; }
 		for (i=0; i<m->num_links; i++) {
-			if (!(g->sta[i].flags & WL_STA_AUTHO)) {
+			if (!(members & (1u << m->mli[i].link_id))) continue;
+			if ((missing || m->mli[i].mode == WL_MLO_LINK_MODE_AP) &&
+			    !(g->sta[i].flags & WL_STA_AUTHO)) {
 				g->reason = "sta_unauthorized";
 				return 0;
 			}
@@ -473,6 +567,7 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 	for (i=0; i<m->num_links; i++) {
 		unsigned own = 1u << m->mli[i].link_id;
 		wl_mlo_scb_info_v1_t *p = &g->peer[i];
+		if (!(members & own)) continue;
 		if (!g->present[i]) {
 			g->active_units |= 1u << m->mli[i].wlc_unit;
 			continue;
@@ -480,10 +575,10 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 		if (g->secondary[i]) mandatory = 1;
 		/* Allow a local-only field only when every radio independently
 		 * proves association, and no group SCB contradicts it. */
-		if (p->assoc_linkid_bmp != g->ids || p->active_link_map != active) {
-			if (active != g->ids ||
-			    (p->assoc_linkid_bmp != own && p->assoc_linkid_bmp != g->ids) ||
-			    (p->active_link_map != own && p->active_link_map != g->ids)) {
+		if (p->assoc_linkid_bmp != members || p->active_link_map != active) {
+			if (active != members ||
+			    (p->assoc_linkid_bmp != own && p->assoc_linkid_bmp != members) ||
+			    (p->active_link_map != own && p->active_link_map != members)) {
 				g->reason = "bitmap";
 				return 0;
 			}
@@ -495,14 +590,16 @@ static inline int bt10_mlo_collect(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m
 	}
 	/* Without group corroboration do not combine two conflicting
 	 * reporting conventions for the same field. */
-	if (g->scb && ((local_a && local_a != m->num_links) ||
-		       (local_b && local_b != m->num_links))) {
+	if (g->scb && ((local_a && local_a != nmember) ||
+		       (local_b && local_b != nmember))) {
 		g->reason = "bitmap";
 		return 0;
 	}
 	if (mandatory && !verified) { g->reason = "sta_unverified"; return 0; }
-	for (i=0; i<m->num_links; i++) g->inferred[i] = !g->present[i];
-	g->assoc = g->ids;
+	for (i=0; i<m->num_links; i++)
+		g->inferred[i] = (members & (1u << m->mli[i].link_id)) && !g->present[i];
+	g->assoc_units = member_units;
+	g->assoc = members;
 	g->active = active;
 	return 1;
 }

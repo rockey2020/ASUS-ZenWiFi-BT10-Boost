@@ -29,7 +29,7 @@ struct sh_counts {
 	uint16 channel, aid;
 	uint64 tx_bytes, rx_bytes;
 	long long sampled;
-	int scb, authorized;
+	int scb, authorized, members;
 	int valid;
 };
 
@@ -53,7 +53,7 @@ struct sh_link {
 	struct sh_sample_counts sample;
 	struct ether_addr bssid, sta;
 	int bss, active, assoc, tid_ul, tid_dl, channel, bw;
-	const char *reason, *rssi_src, *msi, *tid_src;
+	const char *reason, *rssi_src, *msi, *tid_src, *lookup;
 	int verified;
 	uint32 tx_phy, rx_phy, tx_rspec, rx_rspec;
 	uint32 ms, tx_pkts, rx_pkts, retries, drops;
@@ -77,7 +77,7 @@ struct sh_node {
 	struct sh_report report;
 	struct sh_link link[SH_LINKS];
 	int present, control, count;
-	int active, assoc, effective_active, effective_assoc, expected;
+	int active, assoc, effective_active, effective_assoc, expected, reported_assoc;
 	const char *maps, *scb;
 	unsigned scb_tries, scb_zero, scb_exact, scb_foreign, scb_local, scb_alias, scb_bad, scb_io;
 	int rtt_us, base_rtt, slow, rtt_tail_us, rtt_n, base_tail, busy;

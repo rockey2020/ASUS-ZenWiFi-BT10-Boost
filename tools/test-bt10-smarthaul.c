@@ -30,6 +30,7 @@ static int balanced, secondary_info, by_link, wrong_scb;
 static unsigned extra_reads, address_reads;
 
 static int triage, peer_read, peer_calls, scb_case;
+static int pair_rows, last_count, auth_rows, auth_third, auth_calls[SH_LINKS], aux_pair;
 
 /* Independent impl103 v1 response, out of order. Missing MSI on links 1
  * and 2 must never become an implicit FF. The wl binary uses a 38-byte
@@ -42,11 +43,13 @@ static int peer_map(const uint8 *q, int size, uint8 *out, int space)
 	for (int i=18; i<size; i++) assert(!q[i]);
 	peer_calls++;
 	if (!peer_read) return -1;
-	out[0]=1; out[2]=23; out[4]=28; out[5]=8;
+	int rows=pair_rows && peer_read!=13 ? 2 : 3;
+	out[0]=1; out[2]=14+3*rows; out[4]=4+8*rows; out[5]=8;
 	memcpy(out+8,&stats.mld_addr,6);
-	for(int i=0;i<3;i++){
-		out[14+3*i]=2-i;
-		memcpy(out+15+3*i,info->msi[i].ttlm,2);
+	for(int i=0;i<rows;i++){
+		int id=rows-1-i;
+		out[14+3*i]=id;
+		memcpy(out+15+3*i,info->msi[info->num_links-1-id].ttlm,2);
 	}
 	switch(peer_read){
 	case 2: out[5]=0; break;                /* global */
@@ -57,9 +60,9 @@ static int peer_map(const uint8 *q, int size, uint8 *out, int space)
 	case 7: out[14]=3; break;
 	case 8: out[4]|=1; break;               /* default */
 	case 9: out[15]=SH_LIMIT; break;         /* unequal cap directions */
-	case 10: out[21]=out[22]=SH_LIMIT; break;/* disagrees with MSI */
+	case 10: out[12+3*rows]=out[13+3*rows]=SH_LIMIT; break;/* disagrees with MSI */
 	case 11: out[0]=2; break;
-	case 12: out[4]=20; break;              /* incomplete */
+	case 12: out[4]-=8; break;              /* incomplete */
 	}
 	return 0;
 }
@@ -72,6 +75,7 @@ static int scb_reply(int id, const uint8 *key, wl_scb_mlo_stats_v2_t *v)
 	assert(ea < 3 && (!id || !ea || !memcmp(key,&stations[id].ea,6)));
 	*v=stats;
 	memset(&v->mld_addr,0,6);
+	if (scb_case==8 && (id || ea)) return -1;
 	if (scb_case==2 && !id && ea==2) v->mld_addr=stats.mld_addr;
 	if (scb_case==3) {
 		v->mld_addr=stats.mld_addr;
@@ -97,7 +101,7 @@ int wl_ioctl(char *dev, int cmd, void *list, int len)
 	int u=dev[2]-'0';
 	assert(*(uint32 *)list==16);
 	if ((u!=1 && !(triage && u==2)) || !scan) return -1;
-	*(uint32 *)list = scan;
+	*(uint32 *)list = scan < 0 ? 0 : scan;
 	memcpy((char *)list+4, &stations[u].ea, 6);
 	memcpy((char *)list+10, &stations[u].ea, 6);
 	return 0;
@@ -126,7 +130,7 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 		uint16 hdr[2];
 		memcpy(hdr, in, sizeof(hdr));
 		if (hdr[0] == WL_MLO_CMD_TID_MAP) {
-			assert(triage && id==0);
+			assert((triage || pair_rows==1) && id==0);
 			return peer_map(in,size,out,space);
 		}
 		if (hdr[0] == WL_MLO_CMD_INFO) {
@@ -134,9 +138,20 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 			assert(size == 8 && hdr[1] == 4 && space >= info->len);
 			if (strcmp(iface, primary)) {
 				extra_reads++;
-				if (!secondary_info || id != 1) return -1;
+				if ((!secondary_info || id != 1) && (!aux_pair || id != 2)) return -1;
 			}
 			memcpy(out, info, info->len);
+			if (pair_rows) {
+				response->no_of_mlo_scb=pair_rows;
+				response->len=offsetof(wl_mlo_info_v1_t,msi)+pair_rows*sizeof(*response->msi);
+				for (int i=0;i<pair_rows;i++)
+					response->msi[i]=info->msi[info->num_links-1-i];
+			}
+			if (id==2 && aux_pair) {
+				if (aux_pair==2) response->msi[1].ttlm[0]=SH_LIMIT;
+				if (aux_pair==3) response->msi[0].active_link_map=7;
+				if (aux_pair==4) response->msi[1].peer_mld_addr.octet[5]++;
+			}
 			if (triage) {
 				response->no_of_mlo_scb=1;
 				response->msi[0]=info->msi[2];
@@ -182,6 +197,14 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 			memcpy(out, &stats, sizeof(stats));
 			if (wrong_scb) ((wl_scb_mlo_stats_v2_t *)out)->mld_addr.octet[5]++;
 		}
+	} else if (!strcmp(op,"authe_sta_list")) {
+		int rows=id==1 ? auth_rows : id==2 ? auth_third : 0;
+		assert(!in && !size && space>=100);
+		auth_calls[id]++;
+		if (!rows) return -1;
+		*(uint32 *)out=rows;
+		for (int i=0;i<rows;i++) memcpy((char *)out+4+6*i,&stations[id].ea,6);
+		return 0;
 	} else if (!strcmp(op,"chanim_stats")) {
 		assert(size == 12 && ((wl_chanim_stats_t *)in)->count == 1);
 		assert(space >= (int)sizeof(cca[id]));
@@ -199,7 +222,9 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 int sh_set_cap_tidmap(int count, int unit, uint8 *mask, struct ether_addr *peer)
 {
 	int i;
-	assert(count == info->num_links && unit == 0 && sh_equal(peer, &stats.mld_addr));
+	assert(count == (pair_rows ? 2 : info->num_links) && unit == 0 && sh_equal(peer, &stats.mld_addr));
+	last_count=count;
+	for (i=count; i<MAX_MLO_LINKS; i++) assert(mask[i]==0);
 	calls++;
 	if (fail_rollback && calls==2) return -1;
 	last = 0;
@@ -207,7 +232,7 @@ int sh_set_cap_tidmap(int count, int unit, uint8 *mask, struct ether_addr *peer)
 		assert(mask[i] == SH_FULL || mask[i] == SH_LIMIT);
 		if (mask[i] == SH_FULL) last |= 1 << i;
 		if (!fail_cap)
-			memset(info->msi[count-1-i].ttlm, mask[i], 2);
+			memset(info->msi[info->num_links-1-i].ttlm, mask[i], 2);
 	}
 	assert(last != 0);
 	return fail_cap ? -1 : 0;
@@ -242,6 +267,8 @@ static struct sh_node *setup(int count)
 	enable = legacy = "1";
 	cycle_ms = "1000";
 	triage = peer_read = peer_calls = scb_case = 0;
+	pair_rows = last_count = auth_rows = auth_third = aux_pair = 0;
+	memset(auth_calls,0,sizeof(auth_calls));
 	scan = balanced = secondary_info = by_link = wrong_scb = 0;
 	extra_reads = address_reads = 0;
 	fake_ms = 1000;
@@ -1803,10 +1830,276 @@ static void preserve_parallel(void)
 	puts("PASS measured parallel traffic preserved, early recovery under load and dual-link open interval");
 }
 
+/* A tri-radio local MLD and a dual-link peer are distinct objects.
+ * The third BSSID belongs to the CAP and is absent from the peer report. */
+static struct sh_node *pair_on(int radios, int rows)
+{
+	struct sh_node *n=setup(radios);
+	pair_rows=rows;
+	event(2,FIRST,BOTH,0);
+	info->msi[radios-1].ea=stations[0].ea=stats.mld_addr;
+	stats.active_link_bmp=3;
+	for (int i=0;i<2;i++) {
+		wl_mlo_scb_info_v1_t *p=&info->msi[radios-1-i];
+		p->assoc_linkid_bmp=p->active_link_map=3;
+		stations[i].srssi=i ? -82 : -53;
+	}
+	return n;
+}
+
+static void paired_cases(void)
+{
+	struct sh_node *n;
+	int failed=0;
+	for (int i=0; i<2; i++) {
+		n=pair_on(3,1);
+		scb_case=8;
+		if (i) event(2,FIRST,BOTH ",\"2\":{\"pap_bssid\":\"02:00:00:00:aa:99\"}",0);
+		repeat(4);
+		fprintf(stderr,"MSI gap, cfg=%d expected=%d verified=%d/%d SCB tries/zero/io=%u/%u/%u reason=%s CAP=%d\n",
+			n->report.count,n->expected,n->link[0].verified,n->link[1].verified,
+			n->scb_tries,n->scb_zero,n->scb_io,n->reason,calls);
+		assert(!n->control && !n->effective_assoc && !calls && !n->owned && !peer_calls);
+		assert(n->link[0].verified && !n->link[1].verified && n->count==2);
+		assert(n->scb_tries==3 && n->scb_zero==1 && n->scb_io==2);
+		if (strcmp(n->reason,"msi_missing")) failed++;
+	}
+	n=pair_on(3,2);
+	wrong_scb=1;
+	repeat(4);
+	assert(!n->control && !calls && n->scb_foreign);
+	fprintf(stderr,"Foreign SCB, cfg=2 reason=%s CAP=%d\n",n->reason,calls);
+	if (strcmp(n->reason,"scb_peer")) failed++;
+	for (int local=2;local<=3;local++) {
+		n=pair_on(local,2);
+		repeat(4);
+		fprintf(stderr,"Verified pair, local=%d assoc=%d active=%d control=%d reason=%s count=%d CAP=%d\n",
+			n->expected,n->effective_assoc,n->effective_active,n->control,
+			n->reason ? n->reason : "ok",last_count,calls);
+		if (!n->control || !calls) { failed++; continue; }
+		assert(n->expected==SH_ALL(local) && n->count==2);
+		assert(n->effective_assoc==3 && n->effective_active==3 && n->owned);
+		assert(calls==1 && last==1 && last_count==2 && !peer_calls);
+		check_message("\"0\":256,\"1\":192}");
+		tick();
+		assert(!n->pending && n->link[1].tid==SH_LIMIT);
+		enable="0";
+		tick();
+		assert(calls==2 && last==3 && last_count==2);
+		check_message("\"0\":256,\"1\":256}");
+		tick();
+		assert(!n->owned && !n->pending && calls==2);
+		fprintf(stderr,"Verified pair, local=%d CAP/RE reopen and readback FF/FF OK\n",n->expected);
+	}
+	assert(!failed);
+	puts("PASS .8 peer 03 on CAP 03/07, incomplete evidence, foreign SCB, two-slot CAP+RE write and restore");
+}
+
+static void paired_proofs(void)
+{
+	struct sh_node *n;
+	json_object *obs,*node,*link;
+	/* Unknown 5 GHz STA stays unknown. The CAP still reports three
+	 * radios. The primary's two-bit mask is diagnostic only. */
+	n=pair_on(3,1);
+	scb_case=8;
+	repeat(4);
+	obs=json_object_from_file(SH_STATUS);
+	node=json_object_array_get_idx(sh_get(obs,"nodes"),0);
+	link=json_object_array_get_idx(sh_get(node,"links"),1);
+	assert(metric(node,"expected")==7 && metric(node,"reported_assoc")==3);
+	assert(!sh_get(node,"effective_assoc") && !sh_get(node,"effective_active"));
+	assert(!strcmp(json_object_get_string(sh_get(link,"lookup")),"no_list"));
+	assert(!sh_get(link,"tid") && !metric(link,"verified") && !calls);
+	assert(!strcmp(n->link[0].reason,"scb_zero") && !strcmp(n->reason,"msi_missing"));
+	if (getenv("BT10_SHOW_REPLAY")) puts(json_object_to_json_string_ext(obs,JSON_C_TO_STRING_PLAIN));
+	json_object_put(obs);
+	primary=NULL;
+	tick();
+	assert(!n->reported_assoc && !n->control && !n->count);
+	/* A fully proven STA from either list supplies identity only. A
+	 * default TID from sta_info cannot authorize a single write. */
+	for (int via_auth=0;via_auth<=2;via_auth++) {
+		n=pair_on(3,1);
+		scan=via_auth==2 ? -1 : !via_auth; /* empty list vs IO error */
+		auth_rows=!!via_auth;
+		scb_case=8;
+		memset(stations[1].tid_map,SH_FULL,sizeof(stations[1].tid_map));
+		repeat(5);
+		assert(n->effective_assoc==3 && n->effective_active==3 && n->link[1].verified);
+		assert(!strcmp(n->link[1].lookup,via_auth ? "auth" : "assoc"));
+		assert(!n->control && !calls && peer_calls==5 && !strcmp(n->reason,"tid_missing"));
+		assert(n->link[1].active<0 && n->link[1].assoc<0 && n->link[1].tid<0);
+		assert(n->link[1].rssi==-82 && n->link[1].windows==3);
+		peer_read=1;
+		repeat(3);
+		assert(n->control && n->owned && last_count==2 && calls==1);
+		assert(!strcmp(n->link[1].tid_src,"peer") && n->link[1].tid==SH_FULL);
+		check_message("\"0\":256,\"1\":192}");
+		tick();
+		assert(!n->pending && n->link[1].tid==SH_LIMIT);
+		peer_read=0;
+		enable="0";
+		repeat(3);
+		assert(n->pending && !n->control && n->link[1].tid<0 && calls==1);
+		peer_read=1;
+		tick();
+		assert(calls==2 && n->pending && last==3);
+		check_message("\"0\":256,\"1\":256}");
+		tick();
+		assert(!n->owned && !n->pending && calls==2);
+	}
+	for (int i=2;i<=13;i++) {
+		n=pair_on(3,1);
+		auth_rows=1;
+		peer_read=i;
+		repeat(5);
+		assert(!n->control && !calls && !n->owned && peer_calls==5);
+	}
+	for (int i=1;i<=4;i++) {
+		n=pair_on(3,2);
+		aux_pair=i;
+		repeat(2);
+		assert(!calls && n->control==(i==1));
+		if (i>1) assert(!strcmp(n->reason,"msi_conflict"));
+	}
+	for (int i=0;i<19;i++) {
+		n=pair_on(3,2);
+		switch(i) {
+		case 0: pair_rows=3; break; /* positive third MSI */
+		case 1: auth_third=1; break; /* positive third STA */
+		case 2: info->msi[1].ttlm[1]=SH_LIMIT; break;
+		case 3: info->msi[1].assoc_linkid_bmp=7; break;
+		case 4: stats.active_link_bmp=7; break;
+		case 5: activity(1); break; /* one active */
+		case 6: event(2,FIRST,ALL,0); break;
+		case 7: event(2,FIRST,U1 "," U0,1); break;
+		case 8: event(2,FIRST,BOTH,1); break;
+		case 9: n->report.bssid[1].octet[5]++; break;
+		case 10: stations[1].peer_mld.octet[5]++; break;
+		case 11: stations[1].aid++; info->msi[1].aid++; break;
+		case 12: stations[0].flags &= ~WL_STA_AUTHO; break;
+		case 13: stations[1].flags &= ~WL_STA_AUTHO; break;
+		case 14: pair_rows=1; scan=2; auth_rows=1; break;
+		case 15: pair_rows=1; auth_rows=16; break;
+		case 16: pair_rows=1; auth_rows=2; break;
+		case 17: pair_rows=1; auth_rows=1; stations[1].aid++; break;
+		case 18: /* Correct sparse association with no encodable ID 1. */
+			event(2,FIRST,U0 "," U2,0);
+			info->msi[1]=info->msi[0];
+			info->msi[1].assoc_linkid_bmp=info->msi[2].assoc_linkid_bmp=5;
+			activity(5);
+			break;
+		}
+		repeat(5);
+		assert(!n->control && !calls && !n->owned && !peer_calls);
+		if (i==0 || i==1) assert(!strcmp(n->reason,"bitmap"));
+		if (i==14) assert(!auth_calls[1] && !strcmp(n->link[1].lookup,"ambiguous"));
+		if (i==15) assert(!strcmp(n->link[1].lookup,"incomplete"));
+		if (i==18) assert(n->effective_assoc==5 && n->count==2 && n->link[1].id==2);
+	}
+	n=pair_on(3,2);
+	repeat(3);
+	assert(n->hits==2);
+	pair_rows=3;
+	tick();
+	assert(!n->hits && !n->link[0].ms && !calls && !n->control);
+	pair_rows=2;
+	tick();
+	assert(!n->hits && !n->link[0].ms && !calls && n->control);
+	repeat(3);
+	assert(n->owned && calls==1);
+	check_message("\"0\":256,\"1\":192}");
+	pair_rows=1;
+	enable="0";
+	tick();
+	assert(n->pending && !n->control && calls==1 && !strcmp(n->reason,"msi_missing"));
+	pair_rows=2;
+	tick();
+	assert(calls==2 && last==3);
+	check_message("\"0\":256,\"1\":256}");
+	puts("PASS .8 list lookup, per-peer bilateral readback, sparse IDs, foreign third radio, stale votes and pending recovery");
+}
+
+/* A different negotiated membership must never receive the old restore.
+ * Distinguish a new fully-open group from a stale or partial report. */
+static void paired_owner(void)
+{
+	int failed=0;
+	struct sh_node *n;
+	for (int to=2;to<=3;to++) {
+		int from=5-to, all=SH_ALL(to);
+		n=from==2 ? pair_on(3,2) : setup(3);
+		repeat(4);
+		assert(n->owned && calls==1 && last_count==from);
+		check_message(from==2 ? "\"0\":256,\"1\":192}" : "\"0\":256,\"1\":256,\"2\":192}");
+		enable="0";
+		pair_rows=to==2 ? 2 : 0;
+		activity(all);
+		for (int i=0;i<3;i++) {
+			info->msi[i].assoc_linkid_bmp=all;
+			memset(info->msi[i].ttlm,SH_FULL,2);
+		}
+		tick(); /* new MSI but stale report */
+		assert(!n->control && n->owned && n->pending && calls==1);
+		event(2,FIRST,to==2 ? BOTH : ALL,0);
+		memset(info->msi[1].ttlm,SH_LIMIT,2);
+		tick();
+		assert(!n->control && n->owned && calls==1);
+		info->msi[1].ttlm[0]=SH_FULL;
+		tick();
+		assert(!n->control && n->owned && calls==1);
+		info->msi[1].ttlm[1]=SH_FULL;
+		stations[1].flags &= ~WL_STA_AUTHO;
+		tick();
+		assert(!n->control && n->owned && calls==1);
+		stations[1].flags |= WL_STA_AUTHO;
+		stations[1].ea.octet[5]++;
+		info->msi[1].ea=stations[1].ea;
+		tick();
+		assert(!n->control && n->owned && calls==1);
+		stations[1].ea.octet[5]--;
+		info->msi[1].ea=stations[1].ea;
+		info->mli[1].link_addr.octet[5]+=7;
+		n->report.bssid[1]=info->mli[1].link_addr;
+		tick();
+		assert(!n->control && n->owned && calls==1);
+		info->mli[1].link_addr.octet[5]-=7;
+		n->report.bssid[1]=info->mli[1].link_addr;
+		activity(1);
+		tick();
+		assert(!n->control && n->owned && calls==1);
+		activity(all);
+		tick();
+		fprintf(stderr,"Membership %d->%d after full FF: old owner=%d pending=%d writes=%d\n",
+			from,to,n->owned,n->pending,calls);
+		assert(calls==1 && !n->control && n->effective_assoc==all);
+		if (n->owned || n->pending) { failed++; continue; }
+		assert(!n->hits && !n->requested && !n->link[0].ms && !n->link[0].windows);
+		enable="1";
+		repeat(2);
+		assert(n->control && n->hits==2 && calls==1);
+		tick();
+		assert(n->owned && calls==2 && last_count==to);
+		check_message(to==2 ? "\"0\":256,\"1\":192}" : "\"0\":256,\"1\":256,\"2\":192}");
+	}
+	n=setup(3);
+	activity(3);
+	repeat(6);
+	assert(!n->control && n->effective_assoc==7 && n->effective_active==3 && !calls);
+	fprintf(stderr,"Association 07, active 03, reason=%s writes=%d\n",n->reason,calls);
+	if (strcmp(n->reason,"partial_active") || strcmp(n->link[2].reason,"partial_active")) failed++;
+	assert(!failed);
+	puts("PASS .8 membership changes, only verified all-open retirements, fresh votes and partial activity");
+}
+
 int main(int argc, char **argv)
 {
 	cfgfd = listen_cfg();
 	control_channels();
+	paired_cases();
+	paired_proofs();
+	paired_owner();
 	verify_seven();
 	sparse_cases();
 	preserve_parallel();

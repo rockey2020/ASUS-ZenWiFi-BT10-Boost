@@ -334,7 +334,8 @@ static int sh_peer_tids(char *dev, struct bt10_mlo_group *g,
 	wl_mlo_t2l_map_iov_t *q=(void *)req.data, *v=&response.map;
 	const wl_mlo_t2l_map_t *row;
 	unsigned seen=0;
-	int i;
+	int i, count=__builtin_popcount(g->assoc);
+	if (count < 2 || count > SH_LINKS || g->assoc != (unsigned)SH_ALL(count)) return 0;
 	q->version=WL_MLO_TID_MAP_VER_1;
 	WL_MLO_TID_MAP_PEER_SET(q,1);
 	q->length=WL_MLO_TID_MAP_SIZE(q);
@@ -343,21 +344,23 @@ static int sh_peer_tids(char *dev, struct bt10_mlo_group *g,
 	    v->version != WL_MLO_TID_MAP_VER_1 ||
 	    v->control != (WL_MLO_TID_MAP_PEER_MASK |
 			   (EHT_TID_MAP_DIR_BOTH << WL_MLO_TID_MAP_DIR_SHIFT) |
-			   (m->num_links << WL_MLO_TID_MAP_NUM_LINKS_SHIFT)) ||
+			   (count << WL_MLO_TID_MAP_NUM_LINKS_SHIFT)) ||
 	    v->length != WL_MLO_TID_MAP_SIZE(v) ||
 	    memcmp(response.buf+WL_MLO_TID_MAP_PEER_OFFSET(v),&g->mld,6))
 		return 0;
 	row=(const void *)(response.buf+WL_MLO_LINK_TID_MAP_OFFSET(v));
-	for (i=0; i<m->num_links; i++) {
+	for (i=0; i<count; i++) {
 		unsigned id=row[i].link_id;
 		if (id>=SH_LINKS || (seen & (1u<<id))) return 0;
 		seen |= 1u << id;
 		memcpy(tids[id],row[i].tid_map,2);
 	}
-	if (seen != g->ids) return 0;
-	for (i=0; i<m->num_links; i++)
-		if (g->present[i] && memcmp(tids[m->mli[i].link_id],g->peer[i].ttlm,2))
-			return -1;
+	if (seen != g->assoc) return 0;
+	for (i=0; i<m->num_links; i++) {
+		unsigned id=m->mli[i].link_id;
+		if (g->present[i] && (id >= SH_LINKS || !(seen & (1u<<id)) ||
+		    memcmp(tids[id],g->peer[i].ttlm,2))) return -1;
+	}
 	return 1;
 }
 
@@ -450,6 +453,7 @@ static int sh_delta(struct sh_link *l, struct sh_counts now)
 	if (!now.valid || !p.valid || !sh_equal(&now.station, &p.station) ||
 	    !sh_equal(&now.mld,&p.mld) || !sh_equal(&now.cap,&p.cap) ||
 	    now.aid != p.aid || now.authorized != p.authorized || now.scb != p.scb ||
+	    now.members != p.members ||
 	    dt > SH_SAMPLE_MAX_MS || dt < 250 ||
 	    now.channel != p.channel || now.timestamp <= p.timestamp ||
 	    now.age < p.age || now.tx < p.tx || now.rx < p.rx ||
@@ -512,19 +516,28 @@ static int sh_readback(const struct sh_node *n, int set)
 	return 1;
 }
 
-static int sh_same_association(const struct sh_association *a, const struct sh_association *b)
+/* Both writers use consecutive IDs. A changed membership may share a
+ * prefix with the old session. That is enough to forget an obsolete
+ * claim after a proven full reset, never enough to send a restore. */
+static int sh_same_endpoints(const struct sh_association *a, const struct sh_association *b)
 {
 	int i;
-	if (!sh_equal(&a->mld,&b->mld) || !sh_equal(&a->cap, &b->cap) || !sh_equal(&a->report.mac, &b->report.mac) ||
-	    !sh_equal(&a->report.mld, &b->report.mld) ||
-	    a->report.count != b->report.count || a->report.map_unit != b->report.map_unit)
+	if (!sh_equal(&a->mld,&b->mld) || !sh_equal(&a->cap, &b->cap) ||
+	    !sh_equal(&a->report.mac, &b->report.mac) || !sh_equal(&a->report.mld, &b->report.mld) ||
+	    a->report.count < 2 || b->report.count < 2 || a->report.map_unit != b->report.map_unit)
 		return 0;
-	for (i = 0; i < a->report.count; i++)
+	for (i = 0; i < a->report.count && i < b->report.count; i++)
 		if (a->report.unit[i] != b->report.unit[i] ||
 		    !sh_equal(&a->report.bssid[i], &b->report.bssid[i]) ||
-		    !sh_equal(&a->peer[i], &b->peer[i]) || a->aid[i] != b->aid[i])
+		    !sh_equal(&a->peer[i], &b->peer[i]))
 			return 0;
 	return 1;
+}
+
+static int sh_same_association(const struct sh_association *a, const struct sh_association *b)
+{
+	return a->report.count == b->report.count && sh_same_endpoints(a,b) &&
+		!memcmp(a->aid,b->aid,a->report.count*sizeof(a->aid[0]));
 }
 
 /* Forget only our local claim. No restore is sent to a new association,
@@ -552,12 +565,12 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	struct sh_report *r = &n->report;
 	static struct bt10_mlo_group g;
 	char *ifaces[SH_LINKS] = {0};
-	int i, j, ok, fresh = 1, all, active, valid, readback = 0;
+	int i, j, ok, fresh = 1, all, count, hint, active, valid, readback = 0;
 	uint8 tids[SH_LINKS][2] = {{0}};
 	long long sampled = SH_SAMPLE_TIME();
 	n->count = n->control = n->reopen = 0;
 	n->active = n->assoc = -1;
-	n->effective_active = n->effective_assoc = n->expected = 0;
+	n->effective_active = n->effective_assoc = n->expected = n->reported_assoc = 0;
 	n->maps = "unknown";
 	n->scb = NULL;
 	n->scb_tries = n->scb_io = n->scb_zero = n->scb_bad = 0;
@@ -569,12 +582,19 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		n->reason = "no_info";
 		return 0;
 	}
-	all = SH_ALL(m->num_links);
 	n->observed.report = *r;
 	n->observed.cap = m->self_mld_addr;
 	for (i=0; i<m->num_links; i++) ifaces[m->mli[i].wlc_unit] = snap->radio[i].iface;
 	valid = bt10_mlo_collect(&g,m,snap->iface,ifaces,&r->mld,NULL);
 	n->expected = g.ids;
+	n->reported_assoc = g.reported_assoc;
+	/* Only a proven association may narrow the CAP's MLI table.
+	 * On failure the primary's mask can explain an observation, but
+	 * must neither select links for a request nor supply a readback. */
+	count = valid ? __builtin_popcount(g.assoc) : m->num_links;
+	all = SH_ALL(count);
+	hint = (__builtin_popcount(g.reported_assoc) >= 2 && !(g.reported_assoc & ~g.ids) &&
+		(g.reported_assoc & 1)) ? (int)g.reported_assoc : all;
 	n->observed.mld = bt10_mac(&g.mld) ? g.mld : r->mld;
 	n->scb = g.scb ? g.scb : "ok";
 	n->scb_tries = g.scb_tries;
@@ -590,29 +610,39 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	if (valid) {
 		n->effective_active = g.active;
 		n->effective_assoc = g.assoc;
-		n->maps = g.local ? "local" : g.active != g.ids ? "partial" : "full";
+		n->maps = g.local ? "local" : g.active != g.assoc ? "partial" : "full";
 	}
-	n->control = valid && snap->physical && r->count == m->num_links &&
-		r->map_unit == r->unit[0] && g.ids == (unsigned)all;
+	n->control = valid && snap->physical && count >= 2 && r->count == count &&
+		r->map_unit == r->unit[0] && g.assoc == (unsigned)all;
 	if (!n->control) n->reason = g.reason ? g.reason : "topology";
-	else for (i=0; i<m->num_links; i++)
+	/* cfg_client assigns IDs implicitly, in report order. Check the
+	 * exact prefix of sorted local IDs before even requesting peer TIDs. */
+	for (i=0; n->control && i<count; i++) {
+		if (!sh_equal(&r->bssid[i], &m->mli[i].link_addr) ||
+		    r->unit[i] != m->mli[i].wlc_unit || m->mli[i].link_id != i) {
+			n->control = 0;
+			n->reason = "identity";
+		}
+	}
+	for (i=0; n->control && i<count; i++)
 		if (g.inferred[i]) {
 			readback = sh_peer_tids(snap->iface,&g,m,tids);
 			break;
 		}
-	active = ok ? n->active : all;
+	active = ok ? n->active : valid ? (int)g.active : hint;
 	for (i = 0; i < m->num_links && i < SH_LINKS; i++) {
 		wl_mlo_link_info_v1_t *local = &m->mli[i];
 		struct sh_radio *radio = &snap->radio[i];
 		wl_mlo_scb_info_v1_t *peer = g.present[i] ? &g.peer[i] : NULL;
 		struct sh_counts now = {0};
 		struct sh_link *l;
-		int id = local->link_id, sta = 0, usable;
+		int id = local->link_id, sta = 0, usable, slot = n->count;
+		if (valid && !(g.assoc & (1u << id))) continue;
 		for (j = 0; j < r->count; j++)
 			if (sh_equal(&r->bssid[j], &local->link_addr)) break;
 		if (j == r->count) {
 			n->control = 0;
-			n->reason = "identity";
+			if (valid) n->reason = "identity";
 			continue;
 		}
 		l = &n->link[n->count++];
@@ -636,14 +666,15 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		l->rssi = l->tx_phy = l->rx_phy = l->tx_rspec = l->rx_rspec = 0;
 		memset(&l->sta, 0, sizeof(l->sta));
 		l->rssi_src = l->reason = l->tid_src = NULL;
-		if (i != j || id != i || r->unit[j] != l->unit || l->bss)
+		if (slot != j || id != slot || r->unit[j] != l->unit || l->bss)
 			l->reason = "topology";
 		l->verified = g.verified[i];
+		l->lookup = g.lookup[i];
 		l->msi = !peer ? (l->verified ? "sta" : "missing") :
 			g.secondary[i] ? "secondary" : "primary";
 		if (g.issue[i]) l->reason = g.issue[i];
 		if (l->verified) {
-			n->observed.age[i] = g.sta[i].in;
+			n->observed.age[slot] = g.sta[i].in;
 			if (!(g.sta[i].flags & WL_STA_AUTHO) && !l->reason)
 				l->reason = "sta_unauthorized";
 		}
@@ -653,11 +684,11 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			l->reason = "sta_unverified";
 		if (!peer && !l->reason && !g.inferred[i]) l->reason = "msi_missing";
 		if (peer) {
-			n->observed.peer[i] = l->sta = now.station = peer->ea;
-			n->observed.aid[i] = peer->aid;
+			n->observed.peer[slot] = l->sta = now.station = peer->ea;
+			n->observed.aid[slot] = peer->aid;
 			l->active = peer->active_link_map;
 			l->assoc = peer->assoc_linkid_bmp;
-			if (!valid && !l->reason && (l->active != active || l->assoc != all))
+			if (!valid && !l->reason && (l->active != active || l->assoc != hint))
 				l->reason = "bitmap";
 			l->tid_src = "msi";
 			l->tid_ul = peer->ttlm[EHT_TID_MAP_DIR_UPLINK];
@@ -665,8 +696,8 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		} else if (l->verified) {
 			l->sta = g.sta[i].ea;
 			if (g.inferred[i]) {
-				n->observed.peer[i] = l->sta;
-				n->observed.aid[i] = g.peer[i].aid;
+				n->observed.peer[slot] = l->sta;
+				n->observed.aid[slot] = g.peer[i].aid;
 				if (readback > 0 && id < SH_LINKS) {
 					l->tid_src = "peer";
 					l->tid_ul = tids[id][EHT_TID_MAP_DIR_UPLINK];
@@ -678,7 +709,7 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			if (l->tid_ul == l->tid_dl) l->tid = l->tid_ul;
 			if (l->tid != SH_FULL && l->tid != SH_LIMIT) l->reason = "tid";
 		}
-		if (!i) n->assoc = l->assoc;
+		if (!slot) n->assoc = l->assoc;
 		else if (n->assoc != l->assoc) n->assoc = -1;
 		if (l->reason) {
 			if (!n->reason) n->reason = l->reason;
@@ -693,6 +724,7 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			now.scb = g.scb_source;
 		}
 		now.channel = local->chspec;
+		now.members = n->effective_assoc;
 		now.cap = n->observed.cap;
 		now.mld = n->observed.mld;
 		now.timestamp = radio->timestamp;
@@ -712,7 +744,7 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		}
 		now.valid = sta && l->txop >= 0;
 		if (!l->reason && g.scb) l->reason = g.scb;
-		if (!l->reason && !usable) l->reason = "bitmap";
+		if (!l->reason && !usable) l->reason = valid && g.active != g.assoc ? "partial_active" : "bitmap";
 		if (!l->reason && !sta) l->reason = "no_sta";
 		if (!l->reason && !l->rssi) l->reason = "no_rssi";
 		if (!sh_delta(l, now)) {
@@ -724,22 +756,24 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		if (!l->reason && l->retry < 0) l->reason = "low_traffic";
 		if (!l->reason && l->windows >= 2 && l->stability < 60) l->reason = "unstable";
 	}
-	if (n->count != m->num_links) n->assoc = -1;
+	if (n->count != count) n->assoc = -1;
 	for (j = n->count; j < SH_LINKS; j++) n->link[j].prev.valid = 0;
-	if (n->owned && !sh_same_association(&n->observed, &n->owner)) {
-		/* Clear a superseded request only when the *only* changed
-		 * identity field is AID and the newly authorized association
-		 * already has a complete bilateral FF readback. */
-		struct sh_association prior = n->owner;
-		memcpy(prior.aid,n->observed.aid,sizeof(prior.aid));
+	if (n->owned && (n->effective_assoc != SH_ALL(n->owner.report.count) ||
+			 !sh_same_association(&n->observed, &n->owner))) {
+		/* Never write into a new session. Discard the old claim only
+		 * after all current members independently prove authorization
+		 * and a complete bilateral FF map. On a membership change the
+		 * new group must also have one consistent association ID. */
+		int changed = n->observed.report.count != n->owner.report.count;
 		if (n->control && active == all && sh_readback(n,all) &&
-		    sh_same_association(&n->observed,&prior)) {
+		    sh_same_endpoints(&n->observed,&n->owner)) {
 			for (i=0; i<n->count; i++)
-				if (!g.verified[i] || !(g.sta[i].flags & WL_STA_AUTHO)) break;
+				if (!g.verified[i] || !(g.sta[i].flags & WL_STA_AUTHO) ||
+				    (changed && ((g.sta[i].aid ^ g.sta[0].aid) & 0x3fff))) break;
 			if (i == n->count) sh_retire(n);
 		}
 		n->control = 0;
-		n->reason = "identity";
+		if (valid) n->reason = n->owned ? "identity" : "warming";
 	} else if (n->owned) {
 		/* An AID may be reused on reassociation. Never replay the old
 		 * full-map restore to a new session with the same addresses. */
@@ -752,7 +786,11 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			n->owner.age[i] = n->observed.age[i];
 		}
 	}
-	if (ok && active != all) {
+	/* Diagnose partial activity only on a validated association. A raw
+	 * one-bit report with a missing member remains uncorroborated. */
+	if (!valid && ok && active != all && g.reason && !strcmp(g.reason,"msi_missing") &&
+	    __builtin_popcount(g.reported_assoc) < 2) n->reason = "bitmap";
+	if (valid && ok && active != (int)g.assoc) {
 		int expect = n->retry_re ? all : n->requested;
 		/* An unacknowledged reduction may have reached CAP even if
 		 * both the IPC and immediate CAP rollback failed. */
@@ -761,7 +799,7 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			active == n->limited && !(active & (active - 1)) &&
 			(expect == (all ^ active) || expect == all) && sh_readback(n, expect);
 		n->control = 0;
-		n->reason = "bitmap";
+		if (!n->reason) n->reason = "partial_active";
 	}
 	if (!n->reason && g.scb) n->reason = g.scb;
 	return fresh && n->control && active == all;
@@ -834,7 +872,9 @@ static int sh_masks(struct sh_node *n, int set, uint8 *tids)
  * keep retrying the two-sided full map with bounded backoff. */
 static int sh_request(struct sh_node *n, int set, const struct sh_config *c)
 {
-	uint8 tids[SH_LINKS];
+	/* The BT10 CAP helper builds all four SDK rows before copying
+	 * exactly count rows into the peer-specific TID map. */
+	uint8 tids[MAX_MLO_LINKS] = {0};
 	char mac[18], msg[192];
 	int i, len, all = SH_ALL(n->count);
 	/* Never overwrite a different, externally imposed TID policy. */
@@ -871,7 +911,7 @@ static int sh_request(struct sh_node *n, int set, const struct sh_config *c)
 	if (!sh_send(msg)) {
 		n->retry_re = set == all;
 		if (set != all) {
-			memset(tids, SH_FULL, sizeof(tids));
+			memset(tids, SH_FULL, n->count);
 			sh_set_cap_tidmap(n->count, n->link[0].unit, tids, &n->observed.mld);
 		}
 		n->requested = 0;
@@ -1130,6 +1170,7 @@ static void sh_observation(FILE *out, struct sh_link *l)
 	if (l->channel)
 		fprintf(out, ",\"channel\":%d,\"bw\":%d", l->channel, l->bw);
 	fprintf(out, ",\"msi\":\"%s\",\"verified\":%d", l->msi, l->verified);
+	if (l->lookup) fprintf(out, ",\"lookup\":\"%s\"", l->lookup);
 	if (sh_unicast(&l->sta)) {
 		sh_format(&l->sta, mac);
 		fprintf(out, ",\"sta\":\"%s\"", mac);
@@ -1199,6 +1240,8 @@ static void sh_publish(const struct sh_config *c)
 				n->scb_foreign,n->scb_local,n->scb_io,n->scb_bad);
 		if (n->expected)
 			fprintf(out, ",\"expected\":%d,\"maps\":\"%s\"", n->expected,n->maps);
+		if (n->reported_assoc)
+			fprintf(out, ",\"reported_assoc\":%d", n->reported_assoc);
 		if (n->effective_assoc)
 			fprintf(out, ",\"effective_assoc\":%d,\"effective_active\":%d",
 				n->effective_assoc,n->effective_active);
@@ -1266,7 +1309,7 @@ static void sh_delay(struct sh_node *n, long long now)
 	long long stamp;
 	FILE *f;
 	n->rtt_us = n->rtt_tail_us = n->rtt_n = 0;
-	if (n->count < 2 || !n->effective_assoc) return;
+	if (n->count < 2 || n->count != __builtin_popcount(n->effective_assoc)) return;
 	for (i = 0; i < n->count; i++) units |= 1 << n->link[i].unit;
 	snprintf(want, sizeof(want), "d%02x%02x%02x%02x%02x%02x-%02x%02x%02x%02x%02x%02x-%x",
 		 a[0],a[1],a[2],a[3],a[4],a[5],b[0],b[1],b[2],b[3],b[4],b[5],units);

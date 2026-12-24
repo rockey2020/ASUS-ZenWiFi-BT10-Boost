@@ -257,6 +257,33 @@ for(const value of ['SCB peer mismatch','1 / 3','5 / 0 / 1','2 / 1 / 0','17 / 30
 assert.doesNotMatch(host.textContent,/Verified queue coverage|Three links|NaN|undefined/);
 const filled8={...smart7,links:[{...primary8,sample_frames:38,sample_ready:1,sample_ms:6100},
     {...full,id:1,unit:1,verified:1,msi:'sta',tid_src:'peer',tx_bytes:375}]};
+// A local third radio does not invalidate a verified two-link peer.
+const peerPair={...filled8,expected:7,reported_assoc:3,maps:'full',links:[
+    filled8.links[0],{...filled8.links[1],lookup:'auth'}]};
+refresh7(peerPair,[observer8]);
+assert.match(host.textContent,/Two links/);
+assert.match(host.textContent,/0x07 \/ 0x03 \/ 0x03/);
+assert.match(host.textContent,/Authenticated list/);
+assert.doesNotMatch(host.textContent,/Three links|Verified queue coverage/);
+const missingPair = {...peerPair,reason:'msi_missing',maps:'unknown',effective_assoc:undefined,
+    effective_active:undefined,scb:'scb_zero',links:[primary8,{id:1,unit:1,verified:0,msi:'missing',lookup:'no_match'}]};
+refresh7(missingPair,[observer8]);
+for(const v of ['Primary MSI association','0x03','1 / 2','No matching station','Unproven'])
+    assert(host.textContent.includes(v), v);
+assert.doesNotMatch(host.textContent,/Two links|Three links|Verified queue coverage/);
+for(const invalid of [{effective_active:5},{effective_assoc:2},{effective_assoc:4},
+    {reported_assoc:7},{reported_assoc:8},{reported_assoc:undefined},
+    {links:[peerPair.links[0],peerPair.links[0]]},{links:[primary8]},
+    {links:peerPair.links.map(l=>({...l,verified:0})),scb:'ok',active:3}]) {
+    refresh7({...peerPair,...invalid},[observer8]);
+    assert.doesNotMatch(host.textContent,/Two links|Three links/);
+}
+refresh7({...smart7,expected:7,reported_assoc:7,effective_assoc:7,effective_active:3,
+    maps:'partial',scb:'ok',active:3,reason:'partial_active',links:[...smart7.links,
+    {...full,id:2,unit:2,verified:1}]},[observer8]);
+assert.match(host.textContent,/Partial activity, steering paused/);
+assert.match(host.textContent,/Two links/);
+assert.doesNotMatch(host.textContent,/Link map mismatch|Three links/);
 const active8={...port,qos:1,coexist:2,cov30:97,cov_n:4,filled:2,share_pct:83};
 refresh7(filled8,[active8],p8);
 for(const value of ['Verified queue coverage','Regulating','97% / 4','83%','STA only','Peer map','38 / 6100 ms','Two links'])

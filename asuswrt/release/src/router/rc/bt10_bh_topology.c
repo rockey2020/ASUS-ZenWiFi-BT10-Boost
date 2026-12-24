@@ -294,8 +294,12 @@ static int aggregate(struct survey *s, struct partner *p, int down, int port)
 		    l->mode != (down ? WL_MLO_LINK_MODE_AP : WL_MLO_LINK_MODE_STA)) return 0;
 		used |= 1u << u;
 		p->bssid[u] = l->link_addr;
-		if (down && same(&p->addr[u],&zero)) p->filled |= 1u << u;
-		else if (!unicast(&p->addr[u])) { p->detail = "cfg_conflict"; return 0; }
+		if (same(&p->addr[u],&zero)) {
+			if (down) p->filled |= 1u << u;
+			/* A local STA can be idle. upstream() independently checked
+			 * its BSSID and forwarding state. Match the exact set below. */
+			else if (p->mask & (1u << u)) return 0;
+		} else if (!unicast(&p->addr[u])) { p->detail = "cfg_conflict"; return 0; }
 		for (int j = 0; j < i; j++) {
 			if (m->mli[j].link_id == l->link_id || m->mli[j].wlc_unit == u ||
 			    same(&m->mli[j].link_addr, &l->link_addr)) return 0;
@@ -311,14 +315,22 @@ static int aggregate(struct survey *s, struct partner *p, int down, int port)
 		p->detail = g.reason ?: "topology";
 		return 0;
 	}
-	if (!(g.units & (1u << map)) || (!down && g.units != p->mask) ||
-	    !g.active_units || (g.active_units & ~g.units)) return 0;
-	for (int i = 0; i < m->num_links; i++)
-		if (g.inferred[i]) p->filled |= 1u << m->mli[i].wlc_unit;
+	/* Local MLI units may outnumber the negotiated peer links. Keep
+	 * association (group identity) separate from current TX activity. */
+	if (!(g.units & (1u << map)) || (g.assoc_units & ~g.units) ||
+	    (!down && g.assoc_units != p->mask) ||
+	    !g.active_units || (g.active_units & ~g.assoc_units)) return 0;
+	p->filled &= g.assoc_units;
 	p->detail = "cfg_conflict";
 	if (unicast(&mld) && !same(&mld,&g.mld)) return 0;
 	for (int i = 0; i < m->num_links; i++) {
 		int u = m->mli[i].wlc_unit;
+		if (!(g.assoc_units & (1u << u))) {
+			/* Never discard a contradictory cfg station or WDS anchor. */
+			if (!same(&p->addr[u],&zero)) return 0;
+			continue;
+		}
+		if (g.inferred[i]) p->filled |= 1u << u;
 		if (!unicast(&g.peer[i].ea) ||
 		    (unicast(&p->addr[u]) && !same(&g.peer[i].ea,&p->addr[u]))) return 0;
 		if (p->aid[u] && (p->aid[u] != (g.peer[i].aid & 0x3fff) ||
@@ -338,7 +350,7 @@ static int aggregate(struct survey *s, struct partner *p, int down, int port)
 		p->age[u] = g.sta[i].in;
 	}
 	p->mld = g.mld;
-	p->mask = g.units;
+	p->mask = g.assoc_units;
 	p->active = g.active_units;
 	p->detail = NULL;
 	return 1;
@@ -580,7 +592,17 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 		struct outlet *o = &s->wds[j];
 		unsigned bit = 1u << o->unit;
 		if (!(p.mask & bit) || (!same(&o->remote, &p.addr[o->unit]) &&
-		    !same(&o->remote, &p.mld))) continue;
+		    !same(&o->remote, &p.mld))) {
+			/* An unrelated WDS is harmless. An excluded radio claiming
+			 * the same MLD or a member EA makes ownership ambiguous. */
+			if (path != 512) continue;
+			int conflict = same(&o->remote, &p.mld);
+			for (int u = 0; u < RADIOS; u++)
+				if ((p.mask & (1u << u)) && same(&o->remote, &p.addr[u])) conflict = 1;
+			if (!conflict) continue;
+			*why = "wds";
+			return 0;
+		}
 		if (mask & bit || n == cap) { *why = "wds"; return 0; }
 		if ((int)o->brport == port) match++;
 		mask |= bit;

@@ -14,6 +14,10 @@ static mac_t peers[3], mld;
 static int omit,foreign_scb,zero_scb,alias_scb,sta_ambig,untrusted,scb_calls;
 static int split_mli,alias_ea,split_bss,bad_aux,local_maps,active,changed_aid;
 static int no_stats, no_sta, wrong_sta, duplicate_local;
+static int assoc, absent, id_order, stray_wds;
+static int skip_assoc, auth_count=-1, auth_reads, aux_aid, aux_denied;
+static enum { AUX_NONE, AUX_EXTRA, AUX_SAME, AUX_EA, AUX_AID, AUX_ACTIVE, AUX_ASSOC,
+	      AUX_TID, AUX_FOREIGN, AUX_OTHER, AUX_LIMIT } extra_aux;
 static int count, clients_on_ap, bad_wds, bad_scb, bad_peer, bad_mask, bad_len, bad_info;
 static int fail_bssid=-1, sta_list, frames, retry_count;
 static mac_t mac(int n) { mac_t a={{2,1,2,3,4,(unsigned char)n}}; return a; }
@@ -37,9 +41,12 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 	case WLC_WDS_GET_REMOTE_HWADDR:
 		assert(is_wds(dev));
 		memcpy(out, &peers[u], 6);
+		if (u==2 && stray_wds) memcpy(out,stray_wds==1 ? &mld : &peers[0],6);
 		if (bad_wds) ((uint8 *)out)[5]++;
 		break;
 	case WLC_GET_ASSOCLIST:
+		if (absent & (1 << u)) { *(uint32 *)out=0; break; }
+		if (u==1 && skip_assoc) { *(uint32 *)out=0; return skip_assoc<0 ? -1 : 0; }
 		if (u == fail_bssid) {
 			if (sta_list < 0) return -1;
 			*(uint32 *)out=sta_list;
@@ -65,14 +72,28 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 {
 	uint16 hdr[2];
 	int bits = (1<<count)-1;
+	if (!strcmp(name,"authe_sta_list")) {
+		assert(in==NULL && size==0 && len>=100);
+		if (unit(dev)!=1) return -1;
+		auth_reads++;
+		if (auth_count<0) return -1;
+		*(uint32 *)out=auth_count;
+		memcpy((char *)out+4,&peers[1],6);
+		memcpy((char *)out+10,&peers[1],6);
+		return 0;
+	}
 	if (!strcmp(name,"bs_data")) return -1;
 	if (!strcmp(name,"sta_info")) {
 		sta_info_t *v=out;
-		if (no_sta && unit(dev)==1) return -1;
+		if ((no_sta && unit(dev)==1) || (absent & (1 << unit(dev)))) return -1;
 		assert(size == 6 && len >= (int)sizeof(*v));
 		v->ver=WL_STA_VER_8; v->len=sizeof(*v); v->ea=peers[unit(dev)];
 		v->flags=WL_STA_ASSOC|(untrusted ? 0 : WL_STA_AUTHO)|(no_stats ? 0 : WL_STA_SCBSTATS);
 		v->aid=43+changed_aid; v->in=(uint32)s.now;
+		if (unit(dev)==1) {
+			v->aid+=aux_aid;
+			if (aux_denied) v->flags&=~WL_STA_AUTHO;
+		}
 		v->tx_pkts_total=frames; v->tx_pkts_retries=retry_count;
 		if (count>1) v->peer_mld=wrong_sta && unit(dev)==1 ? mac(99) : mld;
 		return 0;
@@ -92,17 +113,27 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 			wl_mlo_link_info_v1_t *l=&m->mli[i];
 			wl_mlo_scb_info_v1_t *r=&m->msi[count-i-1];
 			l->wlc_unit=i;
-			l->link_id=bad_info ? 0 : count-i-1;
+			l->link_id=bad_info ? 0 : id_order ? i : count-i-1;
+			if (id_order==2 && i) l->link_id=3-i;
 			l->link_addr=mac(duplicate_local ? 100 : 100+i);
 			l->mode=s.re ? WL_MLO_LINK_MODE_STA : WL_MLO_LINK_MODE_AP;
 			r->scb_link_id=l->link_id;
 			r->ea=peers[i];
 			r->peer_mld_addr=bad_peer && i==1 ? mac(99) : mld;
 			r->aid=43;
-			r->assoc_linkid_bmp=local_maps ? 1 << l->link_id : bits;
+			r->assoc_linkid_bmp=local_maps ? 1 << l->link_id : (assoc ?: bits);
 			r->active_link_map=local_maps ? 1 << l->link_id : (active ?: bits)-bad_mask;
 			if (alias_ea) r->peer_mld_addr=r->ea;
-			if ((omit & (1 << i)) || (split_bss && i!=unit(dev))) memset(r,0,sizeof(*r));
+			if (extra_aux==AUX_EXTRA && unit(dev)==1 && i==2)
+				r->assoc_linkid_bmp=r->active_link_map=7;
+			else if (extra_aux>=AUX_SAME && unit(dev)==1 && i==0) {
+				if (extra_aux==AUX_EA || extra_aux==AUX_OTHER) r->ea=mac(91);
+				if (extra_aux==AUX_AID) r->aid++;
+				if (extra_aux==AUX_ACTIVE) r->active_link_map=1;
+				if (extra_aux==AUX_ASSOC) r->assoc_linkid_bmp=7;
+				if (extra_aux==AUX_TID) r->ttlm[0]=0xf0;
+				if (extra_aux==AUX_FOREIGN || extra_aux==AUX_OTHER) r->peer_mld_addr=mac(92);
+			} else if ((omit & (1 << i)) || (split_bss && i!=unit(dev))) memset(r,0,sizeof(*r));
 		}
 		if (split_mli) {
 			m->mli[0]=m->mli[unit(dev)];
@@ -223,6 +254,154 @@ static void recovery(void)
 	assert(!discover() && !strcmp(observers[0].detail,"cfg_conflict"));
 	init(0,3);
 	puts("PASS .7 SCB conflict and MSI replay, missing cfg, unique WDS anchor, ambiguity and full refusal");
+}
+
+/* A list entry is only a candidate, never a substitute for an authorized
+ * station with matching MLD and AID. Missing MSI does not create a TID. */
+static void supplemental(void)
+{
+	int n;
+	init(0,3); fdb(1,261);
+	memset(table.sta2g[1],0,6);
+	memset(table.sta5g[1],0,6);
+	id_order=1; assoc=active=3; omit=6; absent=4;
+	zero_scb=1; skip_assoc=1;
+	auth_count=0;
+	assert(!discover() && !strcmp(observers[0].detail,"msi_missing"));
+	skip_assoc=auth_count=-1;
+	assert(!discover()); /* Neither list readable. */
+	auth_reads=0; auth_count=1;
+	n=discover();
+	assert(n==1 && auth_reads==1 && ports[0].filled==2 && ports[0].active_mask==3 &&
+	       ports[0].aid[1]==43 && !ports[0].aid[2] && !strcmp(ports[0].dev,"wds0.1"));
+	skip_assoc=1;
+	assert(discover()==1 && ports[0].filled==2);
+	aux_aid=1; assert(!discover()); aux_aid=0;
+	aux_denied=1; assert(!discover()); aux_denied=0;
+	wrong_sta=1; assert(!discover()); wrong_sta=0;
+	no_sta=1; assert(!discover()); no_sta=0;
+	auth_count=16; assert(!discover());
+	auth_count=2; assert(!discover());
+	/* An ambiguous first list cannot be overridden by a clean second list. */
+	auth_count=1; skip_assoc=0; sta_ambig=1; auth_reads=0;
+	assert(!discover() && !auth_reads);
+	sta_ambig=0; auth_count=-1;
+	assert(discover()==1 && ports[0].filled==2);
+	zero_scb=0; no_stats=1;
+	assert(discover()==1 && ports[0].filled==2);
+	no_stats=0;
+	absent=0;
+	assert(!discover() && !strcmp(observers[0].detail,"bitmap")); /* extra same-MLD STA */
+	omit=0;
+	assert(!discover() && !strcmp(observers[0].detail,"bitmap")); /* extra MSI */
+	active=assoc=id_order=0;
+	puts("PASS missing MSI, fallback list, independent STA checks and contradictory third member");
+}
+
+/* The AP advertises three MLI entries. Only IDs 0 and 1 belong to this
+ * peer. The fixture supplies a forwarding WDS with an exact FDB hit. */
+static void negotiated(void)
+{
+	int down, up, wrong;
+	init(0,3); fdb(1,261);
+	id_order=1;
+	assoc=active=3;
+	memset(table.sta2g[1],0,6);
+	omit=absent=6; zero_scb=1;
+	memset(table.sta5g[1],0,6);
+	assert(!discover() && observer_count==1 && !strcmp(observers[0].observe,"mlo"));
+	fprintf(stderr,"CAP missing 5G MSI+STA+cfg, SCB zero: no outlet (%s)\n",observers[0].detail);
+	memcpy(table.sta5g[1],&peers[1],6);
+	assert(!discover() && observer_count==1 && !strcmp(observers[0].observe,"mlo"));
+	fprintf(stderr,"CAP missing 5G MSI+STA, stale cfg, SCB zero: no outlet (%s)\n",observers[0].detail);
+	omit=absent=4; zero_scb=0;
+	scb_calls=0; foreign_scb=1;
+	assert(!discover() && observer_count==1 && !strcmp(observers[0].detail,"scb_peer"));
+	foreign_scb=0;
+	wrong_sta=1; assert(!discover()); wrong_sta=0;
+	bad_scb=1; assert(!discover()); bad_scb=0;
+	untrusted=1; assert(!discover()); untrusted=0;
+	fprintf(stderr,"CAP foreign SCB, different STA MLD, conflicting active mask, unauthorized STA: refused\n");
+	down=discover();
+	fprintf(stderr,"CAP local=07 assoc=03 active=03 cfg=03 WDS/FDB=261: outlets=%d detail=%s\n",
+	        down,observer_count && observers[0].detail ? observers[0].detail : "-");
+	if (down)
+		assert(down==1 && ports[0].down && !strcmp(ports[0].dev,"wds0.1") &&
+		       ports[0].links==2 && ports[0].active_mask==3 && !ports[0].filled &&
+		       !ports[0].aid[2] && !strcmp(ports[0].group,"d02010203041f-020102030404-3"));
+	memcpy(table.sta2g[1],&peers[2],6);
+	assert(!discover()); /* Nonempty cfg outside the negotiated set. */
+	memset(table.sta2g[1],0,6);
+	fdb(1,10); assert(!discover()); fdb(1,261);
+	init(1,3); fail_bssid=2; s.wl[2].idx=0;
+	up=discover();
+	fprintf(stderr,"RE local=07 assoc=03 active=03 BSSIDs=03: outlets=%d\n",up);
+	assert(down==1 && up==2);
+	assert(!ports[0].down && ports[0].links==2 && ports[0].active_mask==3 &&
+	       !strcmp(ports[0].group,"u02010203040a-020102030404-3") &&
+	       ports[0].index==20 && ports[1].index==21);
+	untrusted=1; assert(discover()==2); untrusted=0; /* STA-mode AUTHO */
+	s.wl[2].idx=22; assert(!discover()); s.wl[2].idx=0;
+	fail_bssid=-1; assert(!discover()); /* unexpected third BSSID */
+	fail_bssid=2;
+	s.wl[1].idx=0;
+	assert(discover()==1 && ports[0].links==2 && ports[0].members[0]==20);
+	fail_bssid=-1;
+	/* wl1's reply must not add the excluded wl2 or contradict the
+	 * primary. Repeating an identical MSI across replies is valid. */
+	init(0,3); fdb(1,261);
+	memset(table.sta2g[1],0,6);
+	split_bss=1;
+	int outlets[AUX_LIMIT];
+	for (extra_aux=AUX_EXTRA; extra_aux<AUX_LIMIT; extra_aux++)
+		outlets[extra_aux]=discover();
+	fprintf(stderr,"CAP aux MSI extra/same/EA/AID/active/assoc/TID/foreign/other: %d/%d/%d/%d/%d/%d/%d/%d/%d\n",
+	        outlets[AUX_EXTRA],outlets[AUX_SAME],outlets[AUX_EA],outlets[AUX_AID],
+	        outlets[AUX_ACTIVE],outlets[AUX_ASSOC],outlets[AUX_TID],outlets[AUX_FOREIGN],outlets[AUX_OTHER]);
+	for (int i=AUX_EXTRA; i<AUX_LIMIT; i++)
+		assert(outlets[i]==(i==AUX_SAME || i==AUX_OTHER));
+	split_bss=0; extra_aux=AUX_NONE;
+	/* A second forwarding WDS claiming this MLD or one of its EAs
+	 * on the excluded radio contradicts an exclusive aggregate. */
+	assert(!mkdir("bridge/brif/wds2.1",0700));
+	write_num("bridge/brif/wds2.1/state",3);
+	write_num("bridge/brif/wds2.1/port_no",263);
+	assert(discover()==1); /* Unrelated WDS. */
+	stray_wds=1; down=discover();
+	stray_wds=2; wrong=discover();
+	fprintf(stderr,"CAP excluded WDS claims MLD / member EA: outlets=%d / %d\n",down,wrong);
+	assert(!down && !wrong && !strcmp(observers[0].observe,"wds"));
+	stray_wds=0;
+	write_num("bridge/brif/wds2.1/state",2);
+	/* A single WDS persists while the peer's negotiated set changes.
+	 * IDs 0,1 now refer to units 0,2. Group keys must change as well. */
+	init(0,3); fdb(1,261);
+	id_order=2; absent=omit=2;
+	memset(table.sta5g[1],0,6);
+	assert(discover()==1 && ports[0].links==2 && ports[0].active_mask==5 &&
+	       !strcmp(ports[0].group,"d02010203041f-020102030404-5") &&
+	       !ports[0].aid[1] && ports[0].aid[2]==43 && !ports[0].filled);
+	absent=omit=0;
+	assoc=active=7;
+	memcpy(table.sta5g[1],&peers[1],6);
+	assert(discover()==1 && ports[0].links==3 && ports[0].active_mask==7 &&
+	       !strcmp(ports[0].group,"d02010203041f-020102030404-7"));
+	/* The peer rejoined all three radios. A secondary claiming that
+	 * the primary belongs to another MLD must still block shaping. */
+	split_bss=1;
+	extra_aux=AUX_SAME;
+	down=discover();
+	extra_aux=AUX_FOREIGN;
+	wrong=discover();
+	fprintf(stderr,"CAP full group secondary same / foreign: outlets=%d / %d\n",down,wrong);
+	assert(down==1 && !wrong);
+	split_bss=0; extra_aux=AUX_NONE;
+	/* A full group with non-contiguous IDs is not an association subset. */
+	init(1,2);
+	assoc=active=5;
+	assert(discover()==2 && ports[0].links==2 && ports[0].active_mask==3);
+	active=assoc=id_order=0;
+	puts("PASS negotiated dual-link AP/STA, group transitions, sparse IDs, idle and conflicting members");
 }
 
 int main(void)
@@ -357,6 +536,9 @@ int main(void)
 	table.macAddr[1][5]--;
 	fdb(1,261);
 	recovery();
+	negotiated();
+	supplemental();
+	init(0,3); fdb(1,261);
 	puts("PASS topology cross-BSS, station-only witnesses, active subsets, WDS and observation-only fallback");
 	bad_wds=1; assert(!discover()); bad_wds=0;
 	write_num("bridge/brif/wds0.1/state",2); assert(!discover());

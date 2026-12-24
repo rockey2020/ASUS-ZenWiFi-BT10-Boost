@@ -1359,6 +1359,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		scb_zero:text("SCB 未填对端地址","SCB address absent"),tid_missing:text("缺少可核实的 TID 读回","TID readback missing"),
 		sta_ambiguous:text("站点无法唯一确认","Ambiguous station"),sta_unauthorized:text("站点未授权","Station not authorized"),
 		cfg_missing:text("节点未上报完整频段地址","Missing band address"),cfg_conflict:text("节点地址冲突","Conflicting band addresses"),
+		partial_active:text("仅部分关联链路活动，暂停新调度","Partial activity, steering paused"),
 		bitmap:text("关联或活动位图异常", "Link map mismatch"), no_rssi:text("无有效信号读数", "No valid RSSI"),
 		no_sta:text("无站点统计", "No STA stats"), stale:text("样本已过期", "Stale sample"),
 		warming:text("正在积累样本", "Warming up"), low_traffic:text("业务样本不足", "Too little traffic"),
@@ -1381,18 +1382,34 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const sources = {full:Array.isArray(node.links) && node.links.some(l=>l && l.msi==="sta") ? text("主位图与逐站核验","Primary map and STA proof") : text("整组一致","Full group"),local:text("逐链核验后合并","Verified per link"),
 			partial:text("部分活动","Partially active"),unknown:text("无法核实","Unverified")};
 		const expected = node.expected, bits = node.effective_active;
-		const ids = Array.from({length:8},(_,i) => i).filter(i => integer(bits,255) && (bits & (1 << i)));
-		const valid = ["full","local","partial"].includes(maps) && integer(expected,255) &&
-			expected > 0 && node.effective_assoc === expected && ids.length && !(bits & ~expected);
+		// A primary MSI mask is an observation, not authorization. A
+		// negotiated subset needs independent proof for every member.
+		const assoc = node.effective_assoc, raw = node.reported_assoc;
+		const subset = assoc !== expected;
 		const measured = Array.isArray(node.links) ? node.links : [];
-		const verified = valid && ids.every(id => measured.filter(l => l && l.id === id &&
-			(l.verified === 1 || (node.scb === "ok" && node.active === bits && maps !== "local"))).length === 1);
+		const memberIds = n => Array.from({length:8},(_,i) => i).filter(i => integer(n,255) && (n & (1 << i)));
+		const ids = memberIds(bits);
+		const unique = id => measured.filter(l => l && l.id === id);
+		const reported = integer(expected,255) && integer(raw,255) && !(raw & ~expected) &&
+			memberIds(raw).length >= 2;
+		const valid = ["full","local","partial"].includes(maps) && integer(expected,255) &&
+			integer(assoc,255) && assoc && !(assoc & ~expected) && ids.length && !(bits & ~assoc) &&
+			(!subset || (reported && raw === assoc && memberIds(assoc).every(id => {
+				const rows = unique(id);
+				return rows.length === 1 && rows[0].verified === 1;
+			})));
+		const verified = valid && ids.every(id => {
+			const rows = unique(id);
+			return rows.length === 1 && (rows[0].verified === 1 ||
+				(node.scb === "ok" && node.active === bits && maps !== "local"));
+		});
 		const verdict = n => n === 1 ? text("单链","Single link") : n === 2 ? text("双链","Two links") :
 			n === 3 ? text("三链","Three links") : text("无法证实","Unproven");
 		row(panel,text("可核实活动链","Verified active links"),verdict(verified ? ids.length : 0));
 		row(panel,text("归并方式 / SCB","Map source / SCB"),
 			pair(Object.prototype.hasOwnProperty.call(sources,maps) ? sources[maps] : unknown, node.scb === "ok" ? "OK" : reason(node.scb)));
-		row(panel,text("期望 / 归并关联 / 归并活动","Expected / merged assoc. / active"),
+		if(integer(raw,255)) row(panel,text("主接口 MSI 关联报告","Primary MSI association"),mask(raw));
+		row(panel,text("本机链路 / 核实关联 / 核实活动","Local / verified assoc. / active"),
 			[expected,node.effective_assoc,bits].map(mask).join(" / "));
 		if(integer(node.scb_tries) && node.scb_tries){
 			row(panel,text("SCB 查询 / 精确匹配 / 未知对端","SCB reads / exact / foreign"),
@@ -1410,10 +1427,13 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		row(panel,text("本窗口单播有增量","Links carrying unicast this window"),
 			complete && !used ? text("未见增量","No increase") : verdict(used));
 		if(!complete && integer(expected,255) && expected){
-			const local = measured.filter(l => l && integer(l.id,7) && (expected & (1 << l.id)) && l.verified === 1 &&
-				measured.filter(x => x && x.id === l.id).length === 1);
-			const total = expected.toString(2).split("1").length-1;
-			row(panel,text("独立核实的站点 / 预期链路","Verified stations / expected links"),pair(local.length,total));
+			const basis = valid ? assoc : reported ? raw : expected;
+			const local = measured.filter(l => l && integer(l.id,7) && (basis & (1 << l.id)) &&
+				l.verified === 1 && unique(l.id).length === 1);
+			const label = valid ? text("已核实站点 / 关联链路","Verified stations / associated links") :
+				reported ? text("已核实站点 / 报告链路","Verified stations / reported links") :
+				text("已核实站点 / 本机链路","Verified stations / local links");
+			row(panel,label,pair(local.length,memberIds(basis).length));
 			const seen = local.filter(l => integer(l.ms,30000) && l.ms >= 250 && integer(l.tx_bytes) &&
 				integer(l.rx_bytes) && (l.tx_bytes || l.rx_bytes));
 			if(seen.length) row(panel,text("各自窗口内有单播的链路 ID","Link IDs with unicast in own windows"),seen.map(l => l.id).join(", "));
@@ -1559,6 +1579,12 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 				text("辅助接口","Secondary") : link.msi === "sta" ? text("仅站点","STA only") : link.msi === "missing" ? text("缺失","Missing") : "—";
 			row(entry,text("MSI 来源 / 站点独立核验","MSI source / STA verified"),pair(msi,
 				link.verified === 1 ? text("已核实","Yes") : link.verified === 0 ? text("未证实","Unverified") : "—"));
+			const lookups = {assoc:text("关联名单","Association list"),auth:text("认证名单","Authenticated list"),
+				no_list:text("名单读取失败","List read failed"),no_match:text("无同组站点","No matching station"),
+				ambiguous:text("站点重复或身份异常","Conflicting stations"),
+				incomplete:text("名单或站点资料不完整","Incomplete list or STA data")};
+			if(typeof link.lookup === "string" && Object.prototype.hasOwnProperty.call(lookups,link.lookup))
+				row(entry,text("辅助站点查询","Station lookup"),lookups[link.lookup]);
 			row(entry, text("链路状态", "Link status"), reason(link.reason));
 			row(entry, text("下行 / 上行 PHY (Mbps)", "Down / up PHY (Mbps)"), rates(link.tx_phy,link.rx_phy,true));
 			row(entry, text("下行 / 上行单播 (Mbps)", "Down / up unicast (Mbps)"), pair(unicast(link.tx_bytes,link.ms),unicast(link.rx_bytes,link.ms)));
