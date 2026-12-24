@@ -2,15 +2,14 @@
 name = "wireguard-ping"
 version = "0.1.0"
 authors = ["jason@zx2c4.com", "me@jake.su"]
+edition = "2021"
 publish = false
 
 [dependencies]
-snow = "^0.1.0-preview"
-base64 = "^0.5"
-rust-crypto = "*"
-byteorder = "*"
-time = "*"
-
-[dependencies.pnet]
-version = "*"
-features = [ ]
+base64 = "0.23.1"
+blake2 = "0.11.0"
+byteorder = "1.5.0"
+pnet_packet = "0.35.0"
+snow = { version = "0.10.3", default-features = false, features = [
+    "std", "use-blake2", "use-chacha20poly1305", "use-curve25519", "use-getrandom",
+] }
