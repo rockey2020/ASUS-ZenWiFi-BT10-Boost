@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the BT10 rules branch publisher."""
+"""Offline tests for the BT10 rules branch publisher and CDN verifier."""
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import datetime as dt
 import gzip
@@ -10,12 +10,20 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 import zlib
 
-spec = importlib.util.spec_from_file_location("rules", Path(__file__).with_name("publish-bt10-rules.py"))
-rules = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(rules)
+
+def load_script(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rules = load_script("publish-bt10-rules")
+cdn = load_script("verify-bt10-rules-cdn")
 CSV = b"0.0.0.0,255.255.255.255,US\n::,ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,CN\n"
 
 
@@ -27,6 +35,77 @@ def metadata(name, data):
     return dict(state="uploaded", name=name, size=len(data),
                 browser_download_url=rules.DW_RELEASE + name,
                 digest="sha256:" + hashlib.sha256(data).hexdigest())
+
+
+def response(url=rules.DW_API):
+    data = io.BytesIO(b"ok")
+    data.url, data.status = url, 200
+    return data
+
+
+def failure(code, headers=None, body=b""):
+    return HTTPError(rules.DW_API, code, "error", headers or {}, io.BytesIO(body))
+
+
+class Downloads(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(rules.os.environ, GH_TOKEN="test-secret"))
+        self.opener = stack.enter_context(patch.object(rules, "build_opener"))
+        self.open = self.opener.return_value.open
+        self.sleep = stack.enter_context(patch.object(rules.time, "sleep"))
+        self.log = stack.enter_context(redirect_stderr(io.StringIO()))
+
+    def test_only_fixed_api_requests_receive_token(self):
+        for url in (rules.DW_API, rules.LS_API, rules.DW_RAW + "cn.srs", rules.LS_RAW,
+                    rules.DB_INDEX, rules.DB_ARCHIVE.format("2026-12"),
+                    "https://api.github.com.invalid/", "https://api.github.com/other"):
+            self.open.return_value = response(url)
+            self.assertEqual(rules.download(url, 2), b"ok")
+            req = self.open.call_args.args[0]
+            expected = "Bearer test-secret" if url in (rules.DW_API, rules.LS_API) else None
+            self.assertEqual(req.get_header("Authorization"), expected)
+            self.assertNotIn("Authorization", req.headers)  # Never forward on redirect.
+        self.opener.assert_called_with(rules.NoRedirect)
+        del rules.os.environ["GH_TOKEN"]
+        self.open.return_value = response()
+        rules.download(rules.DW_API, 2)
+        self.assertFalse(self.open.call_args.args[0].has_header("Authorization"))
+
+    def test_rate_limit_reset_and_retry_after(self):
+        self.open.side_effect = [
+            failure(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1010"}),
+            failure(429, {"Retry-After": "7"}), response()]
+        with patch.object(rules.time, "time", return_value=1000):
+            self.assertEqual(rules.download(rules.DW_API, 2), b"ok")
+        self.assertEqual(self.sleep.call_args_list, [call(11), call(7)])
+        self.assertNotIn("test-secret", self.log.getvalue())
+
+    def test_secondary_limit_and_retry_ceiling(self):
+        self.open.side_effect = [failure(403, body=b'{"message":"Secondary rate limit"}'),
+                                 failure(429, {"Retry-After": "2"}), failure(429, {"Retry-After": "1"})]
+        with self.assertRaises(HTTPError):
+            rules.download(rules.DW_API, 2)
+        self.assertEqual(self.sleep.call_args_list, [call(60), call(2)])
+        self.assertEqual(self.open.call_count, 3)
+
+    def test_no_early_retry_when_delay_exceeds_budget(self):
+        self.open.side_effect = [failure(429, {"Retry-After": "70"}),
+                                 failure(429, {"Retry-After": "51"})]
+        with self.assertRaises(HTTPError):
+            rules.download(rules.DW_API, 2)
+        self.sleep.assert_called_once_with(70)
+
+    def test_do_not_retry_other_errors(self):
+        for url, error in [(rules.DW_API, failure(403, body=b"Access denied")),
+                           (rules.DW_API, failure(302, {"Location": rules.LS_RAW})),
+                           (rules.DW_API, failure(401)), (rules.LS_RAW, failure(429)),
+                           (rules.DW_API, failure(403, {"X-RateLimit-Remaining": "0"}))]:
+            self.open.side_effect = error
+            with self.assertRaises(HTTPError):
+                rules.download(url, 2)
+        self.sleep.assert_not_called()
 
 
 class Publisher(unittest.TestCase):
@@ -78,6 +157,81 @@ class Publisher(unittest.TestCase):
     def snapshot(self):
         return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob("*")
                 if p.is_file()}
+
+    def check_cdn(self, stale_reads=0, damaged=None, expected_status=0):
+        self.assertEqual(rules.main([str(self.root)], self.fetch), 0)
+        files = {cdn.CDN + path.relative_to(self.root).as_posix(): path.read_bytes()
+                 for path in self.root.rglob("*") if path.is_file() and path.parent.name != "source"}
+        requests = []
+
+        def fetch(url, limit):
+            requests.append(url)
+            if url == cdn.PURGE + "feeds.json":
+                return b'{"status":"finished"}'
+            data = files[url]
+            if url == cdn.CDN + "feeds.json" and requests.count(url) <= stale_reads:
+                return b'{"revision":1}'
+            if damaged and url.endswith(damaged):
+                return bytes(len(data))  # Same size, wrong digest.
+            return data
+
+        with patch.object(cdn, "fetch", fetch), patch.object(cdn.time, "sleep"), \
+                redirect_stderr(io.StringIO()) as errors:
+            status = cdn.main([str(self.root), "dbip", "feeds"])
+        self.assertEqual(status, expected_status, errors.getvalue())
+        return files, requests, errors.getvalue()
+
+    def test_current_cdn_needs_no_purge(self):
+        files, requests, _ = self.check_cdn()
+        self.assertCountEqual(requests, files.keys())
+
+    def test_cdn_retries_a_missing_new_object_once(self):
+        rules.update_dbip(self.root, self.fetch, self.month)
+        blob = self.sources[rules.DB_ARCHIVE.format(self.month)]
+        manifest = (self.root / "dbip.json").read_bytes()
+        with patch.object(cdn, "fetch", side_effect=[failure(404), blob, manifest]) as fetch, \
+                patch.object(cdn.time, "sleep") as sleep:
+            cdn.verify(self.root, "dbip")
+        sleep.assert_called_once()
+        self.assertEqual(fetch.call_args_list[0], fetch.call_args_list[1])
+        self.assertEqual(fetch.call_args_list[-1].args[0], cdn.CDN + "dbip.json")
+
+    def test_invalid_cdn_manifest_rejected_before_download(self):
+        rules.update_feeds(self.root, self.fetch)
+        path = self.root / "feeds.json"
+        info = rules.read_manifest(path)
+        first = next(iter(info["files"].values()))
+        with patch.object(cdn, "fetch") as fetch:
+            for size in (True, 2 * rules.MIB + 1):
+                with patch.dict(first, size=size):
+                    path.write_text(json.dumps(info))
+                with self.assertRaisesRegex(ValueError, "metadata"):
+                    cdn.verify(self.root, "feeds")
+            del info["files"]["ls-cn.srs"]
+            path.write_text(json.dumps(info))
+            with self.assertRaisesRegex(ValueError, "rule files"):
+                cdn.verify(self.root, "feeds")
+            fetch.assert_not_called()
+
+    def test_stale_cdn_refreshes_only_manifest_and_rechecks_original_url(self):
+        files, requests, _ = self.check_cdn(stale_reads=1)
+        url = cdn.CDN + "feeds.json"
+        self.assertCountEqual(requests, [*files, cdn.PURGE + "feeds.json", url])
+        self.assertEqual(requests[-3:], [url, cdn.PURGE + "feeds.json", url])
+
+    def test_purge_acknowledgement_does_not_prove_freshness(self):
+        _, requests, errors = self.check_cdn(stale_reads=100, expected_status=1)
+        self.assertIn("still differs", errors)
+        self.assertEqual(requests.count(cdn.PURGE + "feeds.json"), 1)
+
+    def test_corrupt_cdn_object_blocks_purge(self):
+        for suffix in (".srs", ".csv.gz"):
+            with self.subTest(suffix=suffix):
+                _, requests, errors = self.check_cdn(damaged=suffix, expected_status=1)
+                self.assertIn("SHA-256 mismatch", errors)
+                group = "feeds" if suffix == ".srs" else "dbip"
+                self.assertNotIn(cdn.CDN + group + ".json", requests)
+                self.assertFalse(any(url.startswith(cdn.PURGE) for url in requests))
 
     def test_initial_and_unchanged(self):
         self.assertEqual(rules.main([str(self.root)], self.fetch), 0)

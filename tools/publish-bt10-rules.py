@@ -17,6 +17,8 @@ import re
 import socket
 import sys
 import tempfile
+import time
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zlib
 
@@ -47,9 +49,52 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
+def rate_limit_delay(error, attempt):
+    # GitHub reports Retry-After in seconds and X-RateLimit-Reset in UTC epoch seconds.
+    retry = error.headers.get("Retry-After")
+    exhausted = error.headers.get("X-RateLimit-Remaining") == "0"
+    if retry is None and not exhausted:
+        if error.code == 403 and b"rate limit" not in error.read(4096).lower():
+            return None  # Ordinary permission error.
+        return 60 * 2**attempt  # Secondary limit without a retry header.
+    if retry is not None and not retry.isdecimal():
+        return None
+    delay = max(1, int(retry or 0))
+    if exhausted:
+        reset = error.headers.get("X-RateLimit-Reset", "")
+        if not reset.isdecimal():
+            return None
+        delay = max(delay, int(reset) - int(time.time()) + 1)
+    return delay
+
+
+def open_source(url):
+    # Only these two fixed metadata endpoints may receive the Actions token.
+    api = url in (DW_API, LS_API)
+    token = os.getenv("GH_TOKEN") if api else None
+    opener = build_opener(NoRedirect)
+    budget = 120  # Maximum cumulative sleep per endpoint in the 8-minute feeds step.
+    for attempt in range(3):
+        request = Request(url, headers={"User-Agent": "BT10-Boost-rules/1.0"})
+        if token:
+            require(token.isascii() and token.isprintable(), "invalid GH_TOKEN")
+            request.add_unredirected_header("Authorization", "Bearer " + token)
+        try:
+            return opener.open(request, timeout=60)
+        except HTTPError as error:
+            with error:
+                if not api or error.code not in (403, 429) or attempt == 2:
+                    raise
+                delay = rate_limit_delay(error, attempt)
+                if delay is None or delay > budget:
+                    raise
+            print(f"GitHub API rate limit, retrying in {delay}s", file=sys.stderr)
+            time.sleep(delay)
+            budget -= delay
+
+
 def download(url, limit):
-    request = Request(url, headers={"User-Agent": "BT10-Boost-rules/1.0"})
-    with build_opener(NoRedirect).open(request, timeout=60) as response:
+    with open_source(url) as response:
         require(response.status == 200 and response.url == url, "unexpected endpoint")
         data = response.read(limit + 1)
     require(0 < len(data) <= limit, "invalid download size")
