@@ -58,7 +58,7 @@ cd "$out/$target"
 export TOOLCHAIN_BASE="$tools"
 export PATH="$out/.hostbin:\$PATH:$tools/crosstools-arm_softfp-$suffix/usr/bin:$tools/crosstools-aarch64-$suffix/usr/bin"
 export LC_ALL=C LANG=C CONFIG_SHELL=/bin/bash
-exec make SHELL=/bin/bash "\$@"
+exec make SHELL=/bin/bash EXTENDNO=39437-sb11410r2026.1_Boost "\$@"
 BUILD
 chmod +x bt10-make
 echo "Prepared $(git rev-parse --short HEAD). Start a build with $out/bt10-make bt10"
