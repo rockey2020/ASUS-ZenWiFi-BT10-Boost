@@ -3,11 +3,11 @@
 [返回首页](../README.md) · [镜像空间与缓存](updates.md#固件空间) · [回归测试](testing.md)
 
 > [!IMPORTANT]
-> R36 以核对过 SHA-256 的 [R34 正式镜像](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r34)为基线增量打包。重新构建 BT10 内核、相关用户程序和管理页面，沿用 R34 中的 ATF、U-Boot、设备树、无线驱动和其他未改动组件。启动包使用 SDK 演示密钥签名，未获华硕官方签名。
+> R37 以核对过 SHA-256 的 [R36 正式镜像](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r36)为基线增量打包。重新编译 `rc`、`httpd` 和 `libshared.so`，更新六个管理页面资源及两份构建标记。沿用 R36 的内核、ATF、U-Boot、设备树、无线驱动和其他未改动组件。启动包使用 SDK 演示密钥签名，未获华硕官方签名。[R37 正式包与验证记录](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r37)
 >
 > 验收范围为代码检查、软件仿真和镜像回读。尚未验证从干净检出到可启动固件的完整流程，也未在 BT10 实机上验证升级校验、刷写、启动、无线回程、硬件加速和紧急恢复。无线组网成功的实机反馈来自 R31。
 >
-> R34 构建时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。R36 沿用这三个补件，源码树中未新增这些文件。
+> R34 构建时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。R37 沿用这三个补件，源码树中未新增这些文件。
 
 ## 构建准备
 
@@ -34,6 +34,8 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 [准备脚本](../tools/prepare-bt10.sh) 复制本地 Git 的当前提交，恢复 Git 未保存的空目录，并在副本里替换固定工具链路径。未提交的修改不会被复制。主机 GCC 14 及以上版本会使用兼容旧源码的主机编译参数。构建入口为 `asuswrt/release/src-rt-5.04behnd.4916` 下的 `make SHELL=/bin/bash bt10`。华硕的构建过程会改写文件和 Git 标签，建议保留独立副本。
 
 ## 打包与验证范围
+
+本次增量构建在独立的 SDK 副本中运行。仓库没有原厂计数所用的 Git 标签 `asuswrt_3.0.0.6.102`。构建 R37 时在副本的 `shared/version.h` 中明确设置版本后缀 `39437-sb11411r37` 和代码提交短哈希，重新编译共享库，并通过 ARM 加载器检查管理页读取的版本。未修改或补造原厂标签。
 
 构建阶段由 [dnsmasq-install](../asuswrt/release/src/router/Makefile) 调用 [install.sh](../asuswrt/release/src/router/adguardhome/install.sh)，编译并安装 BT10 版 AdGuard Home 和订阅配置。可通过 `BT10_AGH_BINARY` 指定上述脚本预编译的 ARMv7 程序。原版归档保留用于核验来源，不能替代受管版本。
 
