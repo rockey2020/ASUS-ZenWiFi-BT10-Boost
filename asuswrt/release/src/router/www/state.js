@@ -551,9 +551,11 @@ if(isSupport("UI4") && !parent.webWrapper){
 	}
 }
 
+// BT10 delegates DNS to AdGuard Home only on the main router.
+var bt10AdGuardHome = based_modelid === "BT10" && isSwMode("RT") && re_mode !== "1";
 var dnsfilter_support = isSupport("dnsfilter");
 dnsfilter_support = false;
-var dnssec_support = isSupport("dnssec");
+var dnssec_support = !bt10AdGuardHome && isSupport("dnssec");
 var spirit_logo_support = isSupport("spirit");
 var wifilogo_support = isSupport("WIFI_LOGO"); 
 var new_wifi_cert_support = isSupport("wifi2017"); 
@@ -629,8 +631,8 @@ var cloudsync_support = isSupport("cloudsync");
 var nocloudsync_support = isSupport("nocloudsync");
 var aicloudipk_support = isSupport("aicloudipk");
 var yadns_hideqis = isSupport("yadns_hideqis");
-var yadns_support = yadns_hideqis || isSupport("yadns");
-var dnspriv_support = isSupport("dnspriv");
+var yadns_support = !bt10AdGuardHome && (yadns_hideqis || isSupport("yadns"));
+var dnspriv_support = !bt10AdGuardHome && isSupport("dnspriv");
 var manualstb_support = isSupport("manual_stb"); 
 var wps_multiband_support = isSupport("wps_multiband");
 var modem_support = isSupport("modem"); 
@@ -710,7 +712,7 @@ var tr069_support = isSupport("tr069");
 var tor_support = isSupport("tor");
 var stainfo_support = isSupport("stainfo");
 var dhcp_override_support = isSupport("dhcp_override");
-var redirect_dname_support = isSupport("redirect_dname");
+var redirect_dname_support = !bt10AdGuardHome && isSupport("redirect_dname");
 var disnwmd_support = isSupport("disable_nwmd");
 var wtfast_support = isSupport("wtfast");
 var wtf_redeem_support = isSupport("wtf_redeem");

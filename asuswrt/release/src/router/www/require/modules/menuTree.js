@@ -799,5 +799,12 @@ define(function(){
 		});
 	}
 
+	if (based_modelid === "BT10" && isSwMode("RT") && re_mode !== "1") {
+		menuTree.list.forEach(function (item) {
+			if (item.index === "menu_VPN")
+				item.tab.splice(item.tab.length - 1, 0, {url: "Advanced_SingBox.asp", tabName: "Sing Box"});
+		});
+	}
+
 	return menuTree;
 });

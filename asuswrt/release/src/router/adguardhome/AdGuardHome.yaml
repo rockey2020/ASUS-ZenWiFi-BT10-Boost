@@ -1,0 +1,67 @@
+schema_version: 35
+http:
+  address: 0.0.0.0:17300
+# Factory login. rc replaces both fields from the private JFFS record.
+users:
+  - name: 'admin'
+    password: '$2b$10$CWPDHJTZXRiBx99bWKlZu.71jOwR0FXbunOtm6p7bwaeniGfMuEwe'
+dns:
+  bind_hosts: [127.0.0.1]
+  port: 53
+  upstream_dns: ["https://dns.cloudflare.com/dns-query", "https://dns.google/dns-query", "https://doh.opendns.com/dns-query"]
+  bootstrap_dns: ["1.1.1.1", "2606:4700:4700::1111", "8.8.8.8", "2001:4860:4860::8888", "208.67.222.222", "2620:119:35::35"]
+  ratelimit: 0
+  enable_dnssec: true
+  fallback_dns: []
+  use_private_ptr_resolvers: false
+  hostsfile_enabled: true
+  serve_plain_dns: true
+  handle_ddr: false
+dhcp:
+  enabled: false
+filters:
+  - enabled: true
+    id: 21
+    name: "CHN: anti-AD"
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_21.txt
+  - enabled: true
+    id: 48
+    name: "HaGeZi's Pro Blocklist"
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt
+  - enabled: true
+    id: 1
+    name: "AdGuard DNS filter"
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+  - enabled: true
+    id: 5
+    name: "OISD Blocklist Small"
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_5.txt
+  - enabled: true
+    id: 33
+    name: "Steven Black's List"
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_33.txt
+filtering:
+  protection_enabled: true
+  filtering_enabled: true
+  filters_update_interval: 24
+  safebrowsing_enabled: false
+  parental_enabled: false
+  safe_search:
+    enabled: false
+querylog:
+  enabled: true
+  file_enabled: true
+  interval: 7d
+statistics:
+  enabled: true
+  interval: 7d
+clients:
+  runtime_sources:
+    whois: false
+    arp: false
+    rdns: false
+    dhcp: false
+    hosts: false
+log:
+  enabled: true
+  verbose: false

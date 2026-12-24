@@ -334,6 +334,7 @@ function show_current_release_note_result(_status) {
                 $(".confirm_block").children().find("#status_iframe").contents().find("#amas_release_note_hint").val("<#FW_rlnote_failed#>");
 }
 function rbk_fw_confirm(){
+	if(based_modelid === "BT10") return;
 	if($('input[name=rbk_opt]:checked').val() != undefined){
 		document.rollback_fw.model.value = httpApi.nvramGet(["webs_state_odm"],1).webs_state_odm;
 		document.rollback_fw.version.value = $('input[name=rbk_opt]:checked').val();
@@ -348,6 +349,10 @@ function rbk_fw_confirm(){
 	}
 }
 function initial() {
+	if(based_modelid === "BT10"){
+		location.replace("/AiMesh_Node_FirmwareUpgrade.asp");
+		return;
+	}
 	if(odm_support)
 		document.body.className = "bg-odm";
 	else

@@ -1,0 +1,26 @@
+BT10 supplemental sing-box rules
+
+DustinWin/ruleset_geodata
+https://github.com/DustinWin/ruleset_geodata
+GNU General Public License, version 3 (GPL-3.0.txt)
+Data branch sing-box-ruleset
+Bundled revision 445504b9ac6552b02183f81c2c2aa69fd161c3cc (2026-12-22)
+  dw-cn.srs      cn.srs      Mainland China domains
+  dw-cnip.srs    cnip.srs    Mainland China IP networks
+  dw-proxy.srs   proxy.srs   Proxy domains
+
+Loyalsoldier/geoip
+https://github.com/Loyalsoldier/geoip
+Creative Commons Attribution-ShareAlike 4.0 International (CC-BY-SA-4.0.txt)
+https://creativecommons.org/licenses/by-sa/4.0/
+Data branch release
+Bundled revision 8ab0c3ed11e36face92230aebb10ef45c22c7df7 (2026-12-17)
+  ls-cn.srs      srs/cn.srs  BGP-announced Mainland China IP networks
+Source data by gaoyifan/china-operator-ip
+https://github.com/gaoyifan/china-operator-ip
+
+Bundled rule files retain their upstream bytes. Only filenames changed.
+The projects and their licenses remain separate. The revisions above
+identify the firmware snapshots. Newer upstream revisions may be installed
+by the router. Corresponding sources and reproduction instructions:
+https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/main/asuswrt/release/src/router/singbox/feeds

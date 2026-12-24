@@ -199,10 +199,15 @@ function show_revertfw_release_note_result(_status) {
 		$(".confirm_block").children().find("#status_iframe").contents().find("#amas_release_note_hint").val("Previous version is currently unavailable.");/* untranslated */
 }
 function revert_fw_confirm(){
+	if(based_modelid === "BT10") return;
 	document.revert_fw.submit();
 }
 
 function initial() {
+	if(based_modelid === "BT10"){
+		location.replace("/AiMesh_Node_FirmwareUpgrade.asp");
+		return;
+	}
 	if(odm_support)
 		document.body.className = "bg-odm";
 	else

@@ -540,6 +540,11 @@ int pre_ipsec_samba_prof_set()
         //DBG(("pre_ipsec_samba_prof_set#%s\n", p_tmp));
         if('\0' != *p_tmp){
             ipsec_samba_prof_fill(p_tmp);
+            /* Preserve the selected address pool and NetBIOS settings. */
+            if (bt10_adguard_enabled()) {
+                strlcpy(samba_prof.dns1, nvram_safe_get("lan_ipaddr"), sizeof(samba_prof.dns1));
+                samba_prof.dns2[0] = '\0';
+            }
             rc = 1;
         }
 				break;
@@ -1556,7 +1561,9 @@ void ipsec_conf_remote_set(FILE *fp, int prof_idx, ipsec_prof_type_t prof_type)
            ('\0' != prof[prof_type][prof_idx].virtual_subnet[0])){
             fprintf(fp, "#sourceip_en=%s\n  rightsourceip=%s\n"
                  , prof[prof_type][prof_idx].virtual_ip_en, prof[prof_type][prof_idx].virtual_subnet);
-	    fprintf(fp, "  rightdns=%s\n", get_wan_dns_add_comma(wan_dns, sizeof(wan_dns)) ? wan_dns : nvram_safe_get("lan_ipaddr"));
+            fprintf(fp, "  rightdns=%s\n",
+                    !bt10_adguard_enabled() && get_wan_dns_add_comma(wan_dns, sizeof(wan_dns))
+                    ? wan_dns : nvram_safe_get("lan_ipaddr"));
         }
     }
     if((0 != strcmp(prof[prof_type][prof_idx].remote_id, "null")) &&

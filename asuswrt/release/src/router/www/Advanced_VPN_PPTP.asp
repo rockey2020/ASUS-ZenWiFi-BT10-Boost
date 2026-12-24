@@ -78,6 +78,8 @@ var faq_href1 = "https://nw-dlcdnet.asus.com/support/forward.html?model=&type=Fa
 var faq_href2 = "https://nw-dlcdnet.asus.com/support/forward.html?model=&type=Faq&lang="+ui_lang+"&kw=&num=118";
 
 function initial(){
+	if(bt10AdGuardHome)
+		$("input[name=pptpd_dnsenable_x],input[name=pptpd_dns1],input[name=pptpd_dns2]").attr("disabled", true).closest("tr").hide();
 	var pptpd_dns1_orig = '<% nvram_get("pptpd_dns1"); %>';
 	var pptpd_dns2_orig = '<% nvram_get("pptpd_dns2"); %>';
 	var pptpd_wins1_orig = '<% nvram_get("pptpd_wins1"); %>';
@@ -130,7 +132,7 @@ function initial(){
 	
 	/* Advanced Setting start */
 	/* check_dns_wins start */
-	if(pptpd_dns1_orig == "" && pptpd_dns2_orig == "") {
+	if(bt10AdGuardHome || (pptpd_dns1_orig == "" && pptpd_dns2_orig == "")) {
 		document.form.pptpd_dnsenable_x[0].checked = true;
 		change_pptpd_radio(document.form.pptpd_dnsenable_x[0]);
 	}

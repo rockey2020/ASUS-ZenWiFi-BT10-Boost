@@ -367,7 +367,7 @@ function show_vpn_serverlist(){
 			_obj.wgs_lanaccess = wgs_settings.wgs_lanaccess;
 			_obj.wgs_addr = wgs_settings.wgs_addr;
 			_obj.wgs_port = wgs_settings.wgs_port;
-			_obj.wgs_dns = wgs_settings.wgs_dns;
+			_obj.wgs_dns = bt10AdGuardHome ? "1" : wgs_settings.wgs_dns;
 			_obj.wgs_nat6 = wgs_settings.wgs_nat6;
 			_obj.wgs_psk = wgs_settings.wgs_psk;
 			_obj.wgs_alive = wgs_settings.wgs_alive;

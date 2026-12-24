@@ -424,14 +424,16 @@ apply.pppoe = function(){
 	}
 };
 
+// The setup wizard can switch operation modes before the page is submitted.
+function useBt10AdGuardHome(){
+	return systemVariable.productid === "BT10" && isSwMode("RT");
+}
+
 apply.static = function(){
 	if(qisPostData.hasOwnProperty("wan_ipaddr_x")){
-		if(hasBlank([
-			$("#static_ipaddr"), 
-			$("#static_subnet"), 
-			$("#static_gateway"),
-			$("#static_dns1")
-		])) return false;
+		var required = [$("#static_ipaddr"), $("#static_subnet"), $("#static_gateway")];
+		if(!useBt10AdGuardHome()) required.push($("#static_dns1"));
+		if(hasBlank(required)) return false;
 
 		if($("#static_ipaddr").val() == $("#static_gateway").val()){
 			$("#static_ipaddr").showTextHint("<#IPConnection_warning_WANIPEQUALGatewayIP#>");
@@ -588,12 +590,9 @@ apply.dslite = function(){
 
 apply.iptv = function(){
 	if(qisPostData.switch_wantag == "movistar"){
-		if(hasBlank([
-			$("#iptv_ipaddr"), 
-			$("#iptv_netmask"), 
-			$("#iptv_gateway"),
-			$("#iptv_dns1")
-		])) return false;
+		var required = [$("#iptv_ipaddr"), $("#iptv_netmask"), $("#iptv_gateway")];
+		if(!useBt10AdGuardHome()) required.push($("#iptv_dns1"));
+		if(hasBlank(required)) return false;
 
 		qisPostData.wan10_ipaddr_x = $("#iptv_ipaddr").val();
 		qisPostData.wan10_netmask_x = $("#iptv_netmask").val();
@@ -1356,7 +1355,7 @@ apply.submitQIS = function(){
 		// $.get("http://localhost:55555/connectTo?ssid=" + qisPostData.wl0_ssid + "&password=" + qisPostData.wl0_wpa_psk);
 
 		var nextPage = (function(){
-			if(systemVariable.isNewFw != 0){
+			if(systemVariable.productid !== "BT10" && systemVariable.isNewFw != 0){
 				return goTo.Update;
 			}
 			else{
@@ -1461,6 +1460,9 @@ apply.submitQIS = function(){
 		$("#wan_pppoe_passwd").showTextHint("<#QKSet_Internet_Setup_fail_reason2#>");
 		goTo.loadPage("pppoe_setting", true);
 	}
+	else if(systemVariable.productid === "BT10"){
+		updateChanges();
+	}
 	else if(linkInternet && isSupport("fupgrade")){
 		var errCount = 0;
 
@@ -1492,6 +1494,7 @@ apply.submitQIS = function(){
 }
 
 apply.update = function(){
+	if(systemVariable.productid === "BT10") return;
 	$(".btn_upgrade_apply").html(Get_Component_btnLoading);
 
 	setTimeout(function(){
@@ -2493,7 +2496,7 @@ abort.amasbundle = function(){
 		}
 	}
 	else
-		if(systemVariable.isNewFw != 0 && isSupport("amas_bdl") && !(navigator.userAgent.match(/ASUSMultiSiteManager/) || navigator.userAgent.match(/ASUSExpertSiteManager/))){
+		if(systemVariable.productid !== "BT10" && systemVariable.isNewFw != 0 && isSupport("amas_bdl") && !(navigator.userAgent.match(/ASUSMultiSiteManager/) || navigator.userAgent.match(/ASUSExpertSiteManager/))){
 			goTo.Update();
 		}
 		else{
@@ -3399,9 +3402,10 @@ goTo.PPPoE = function(){
 	postDataModel.insert(wanObj.pppoe);
 	qisPostData.wan_proto = "pppoe";
 
-	if(isSupport("ENABLE_IPv6")){
+	// Keep the BT10 IPv6 setting (passthrough on a fresh setup) when selecting PPPoE.
+	if(systemVariable.productid !== "BT10" && isSupport("ENABLE_IPv6")){
 		postDataModel.insert(wanObj.v6plus);
-		qisPostData.ipv6_service = "dhcp6";	
+		qisPostData.ipv6_service = "dhcp6";
 	}
 
 	if(systemVariable.manualWanSetup){
@@ -3551,7 +3555,8 @@ goTo.Static = function(){
 		.val(staticInfo.wan_gateway_x.replace("0.0.0.0", ""))
 		.keyup(function(e){
 			if(e.keyCode == 13){
-				$("#static_dns1").focus();
+				if(useBt10AdGuardHome()) apply.static();
+				else $("#static_dns1").focus();
 			}
 		});
 
@@ -3745,7 +3750,8 @@ goTo.vpnStatic = function(){
 		.val(staticInfo.wan_gateway_x.replace("0.0.0.0", ""))
 		.keyup(function(e){
 			if(e.keyCode == 13){
-				$("#static_dns1").focus();
+				if(useBt10AdGuardHome()) apply.static();
+				else $("#static_dns1").focus();
 			}
 		});
 
@@ -4522,6 +4528,7 @@ goTo.PhoneAsWAN = function(){
 }
 
 goTo.Update = function(){
+	if(systemVariable.productid === "BT10") return goTo.Finish();
 	var applyBtn = (systemVariable.isNewFw == 2) ? "<#CTL_UpgradeNow#>" : "<#CTL_upgrade#>";
 	var abortBtn = (systemVariable.isNewFw == 2) ? "<#CTL_UpgradeNight#>" : "<#CTL_Cancel#>";
 
@@ -4623,6 +4630,10 @@ function sendMessageToSiteManager() {
 		const http_passwd = $("#http_passwd").val();
 
 		const asyncMessageRelatedNvram = async () => {
+			if(systemVariable.productid === "BT10"){
+				const data = await httpApi.nvramGet(["et0macaddr", "reboot_time"]);
+				return { ...data, webs_state_flag: "0", webs_state_info: "", webs_state_level: "0" };
+			}
 			return await httpApi.nvramGet(["et0macaddr", 'webs_state_flag', 'webs_state_info', 'webs_state_level', 'reboot_time']);
 		}
 
@@ -5413,6 +5424,12 @@ goTo.TMToS = function(){
 };
 
 goTo.loadPage = function(page, _reverse, _transition){
+	if(systemVariable.productid === "BT10" && (page === "static_setting" || page === "iptv_setting")){
+		var managed = useBt10AdGuardHome();
+		var dns = $("#static_dns1, #static_dns2, #iptv_dns1, #iptv_dns2");
+		dns.prop("disabled", managed).closest(".inputContainer").parent().toggle(!managed);
+		if(managed) dns.val("");
+	}
 	window.scrollTo({top: 0});
 
 	var last_page = systemVariable.historyPage.slice(-1)[0];

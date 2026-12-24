@@ -596,6 +596,11 @@ function update_all_xip(wanxip, wanxnetmask, wanxgateway, unit){
 }
 
 function update_all_dns(wandns, wanxdns, unit){
+	if(bt10AdGuardHome){
+		$("#DNS1, #secondary_DNS1").text("AdGuard Home");
+		$("#DNS2, #xDNS1, #xDNS2, #ipv6_DNS_servers, #secondary_DNS2, #secondary_xDNS1, #secondary_xDNS2").hide();
+		return;
+	}
 	var dnsArray = wandns.split(" ");
 	var have_dns = (dnsArray[0] || dnsArray[1]);
 	var xdnsArray = wanxdns.split(" ");

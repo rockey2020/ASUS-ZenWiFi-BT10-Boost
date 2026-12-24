@@ -177,6 +177,14 @@ function initial(){
 		document.form.ipv6_dns1_x.parentNode.parentNode.style.display = "none";	
 	}
 
+	if(bt10AdGuardHome){
+		$("input[name=dhcp_dns1_x], input[name=dhcp_dns2_x], input[name=ipv6_dns1_x]")
+			.val("").prop("disabled", true).closest("tr").hide();
+		$("input[name=dhcpd_dns_router], #edit_dhcp_dnsip").prop("disabled", true).closest("tr").hide();
+		$("input[name=dhcp_dnsip_x_0]").prop("disabled", true).hide().after("AdGuard Home");
+		$("#lease_dns_title").text("DNS");
+	}
+
 	if(lyra_hide_support){
 		$("#dhcpEnable").hide();
 	}
@@ -310,7 +318,7 @@ function showdhcp_staticlist(){
 		$.each(sortData, function( index, value ) {
 			const clientIP = value.ip;
 			const clientMac = value.mac.toUpperCase();
-			const clientDNS = (value.dns == "") ? `<#Setting_factorydefault_value#>` : value.dns;
+			const clientDNS = bt10AdGuardHome ? "AdGuard Home" : (value.dns == "") ? `<#Setting_factorydefault_value#>` : value.dns;
 			const clientHostname = value.hostname;
 			const clientIconID = "clientIcon_" + clientMac.replace(/\:/g, "");
 			if(clientList[clientMac]) {
@@ -674,7 +682,7 @@ function edit_dhcp_manual_ok(){
 		return false;
 	}
 
-	if($dhcpDNS.val() !== ""){
+	if(!bt10AdGuardHome && $dhcpDNS.val() !== ""){
 		if(!validator.ipAddrFinal($dhcpDNS[0], 'dhcp_dns1_x')){
 			return false;
 		}
@@ -902,7 +910,7 @@ function edit_dhcp_manual_ok(){
 					<tr>
 						<th><a class="hintstyle" href="javascript:void(0);" onClick="openHint(5,10);"><#Client_Name#> (<#PPPConnection_x_MacAddressForISP_itemname#>)</a></th>
 						<th class="sort_border"  onClick="sortClientIP()"><#IPConnection_ExternalIPAddress_itemname#></th>
-						<th><#LANHostConfig_x_LDNSServer1_itemname#> (Optional)</th>
+						<th id="lease_dns_title"><#LANHostConfig_x_LDNSServer1_itemname#> (Optional)</th>
 						<th><#LANHostConfig_x_DDNSHostNames_itemname#> (Optional)</th>
 						<th><#list_add_delete#></th>
 					</tr>

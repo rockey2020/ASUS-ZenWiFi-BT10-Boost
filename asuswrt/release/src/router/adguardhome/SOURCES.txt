@@ -1,0 +1,47 @@
+AdGuard Home v1.0.3 for Linux ARMv7, released 2026-12-21
+https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/AdGuardHome_linux_armv7.tar.gz
+https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/checksums.txt
+https://github.com/AdguardTeam/AdGuardHome/tree/v1.0.3
+Corresponding source archive included in this repository as AdGuardHome-1.0.3.tar.gz
+https://codeload.github.com/AdguardTeam/AdGuardHome/tar.gz/refs/tags/v1.0.3
+GPLv3, see licenses/AdGuardHome.txt
+BT10 uses a modified build of the included v1.0.3 source, with
+bt10/native.patch, bt10/settings.go and bt10/subscriptions.go. Rebuild using build-bt10.sh.
+The upstream ARM release archive is retained as a reference only.
+
+DNS filters
+-----------
+
+The image contains subscription metadata only. AdGuard Home downloads
+enabled lists to RAM after clock sync. Default update interval: 24 hours.
+See AdGuardHome.yaml for the exact URLs and registry IDs.
+https://adguardteam.github.io/HostlistsRegistry/assets/filters.json
+The registry uses GPLv3. See licenses/HostlistsRegistry.txt.
+Each original list retains its own terms.
+
+21  CHN: anti-AD
+https://github.com/privacy-protection-tools/anti-AD
+https://anti-ad.net/adguard.txt
+MIT, see licenses/anti-AD.txt
+
+48  HaGeZi's Pro Blocklist
+https://github.com/hagezi/dns-blocklists
+https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt
+GPLv3, see the GPL text in licenses/AdGuardHome.txt
+
+1  AdGuard DNS filter
+https://github.com/AdguardTeam/AdguardSDNSFilter
+https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt
+GPLv3, see licenses/AdGuardSDNSFilter.txt
+
+5  OISD Blocklist Small
+https://oisd.nl/faq#license
+https://small.oisd.nl/
+GPLv3, see the GPL text in licenses/AdGuardHome.txt
+
+33  Steven Black's List
+https://github.com/StevenBlack/hosts
+https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts
+Base list only. The project uses MIT. Data sources include attribution
+and non-commercial terms. See licenses/StevenBlack.txt and
+licenses/StevenBlack-sources.txt before redistributing.

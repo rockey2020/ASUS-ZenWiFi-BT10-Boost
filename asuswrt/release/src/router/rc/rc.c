@@ -3113,12 +3113,14 @@ static const applets_t applets[] = {
 	{ "disk_remove",		diskremove_main			},
 #endif
 	{ "firmware_check",		firmware_check_main		},
+#ifndef BT10
 #if defined(RTCONFIG_FRS_LIVE_UPDATE)
 	{ "firmware_check_update",	firmware_check_update_main	},
 #endif
 #ifdef RTCONFIG_CFGSYNC
 	{ "firmware_webs_update",	firmware_webs_update_main	},
 #endif
+#endif /* !BT10 */
 #ifdef RTCONFIG_FRS_FEEDBACK
 	{ "sendfeedback",	start_sendfeedback },
 #endif
@@ -3794,6 +3796,17 @@ int main(int argc, char **argv)
 
 	base = strrchr(argv[0], '/');
 	base = base ? base + 1 : argv[0];
+
+#ifdef BT10
+	/* Older installations may still have symlinks for these two applets. */
+	if (!strcmp(base, "firmware_check_update") || !strcmp(base, "firmware_webs_update"))
+		return 1;
+
+	/* The PID 1 service manager starts the helper with fixed arguments. */
+	if (argc == 2 && !strcmp(base, "rc") && !strcmp(argv[1], "--bt10-adguard") &&
+	    getppid() == 1 && geteuid() == 0)
+		return bt10_adguard_exec();
+#endif
 
 #if 0
 	if (strcmp(base, "rc") == 0) {

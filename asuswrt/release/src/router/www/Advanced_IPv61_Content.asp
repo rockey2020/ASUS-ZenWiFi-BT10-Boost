@@ -52,7 +52,10 @@ new Array("ICMPv6", "icmp6")
 var enable_ftp_orig = httpApi.nvramGet(["enable_ftp"]).enable_ftp;
 var faq_href = "https://nw-dlcdnet.asus.com/support/forward.html?model=&type=Faq&lang="+ui_lang+"&kw=&num=108";
 
-function initial(){	
+function initial(){
+	// Keep the form elements for ASUS mode changes, but exclude them from submission.
+	if(bt10AdGuardHome)
+		$("#ipv61_dns_setting").wrap("<fieldset hidden disabled></fieldset>").find("input[type=text]").val("");
 	show_menu();	
 	document.getElementById("faq").href=faq_href;
 	if(!IPv6_Passthrough_support){

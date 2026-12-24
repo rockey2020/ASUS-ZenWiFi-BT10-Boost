@@ -24,6 +24,8 @@
 var wgc_enable = '<% nvram_get("wgc_enable"); %>';
 
 function initial(){
+	if(bt10AdGuardHome)
+		$("input[name=wgc_dns]").attr("disabled", true).closest("tr").hide();
 	show_menu();
 
 	if (wgc_enable == '1') {

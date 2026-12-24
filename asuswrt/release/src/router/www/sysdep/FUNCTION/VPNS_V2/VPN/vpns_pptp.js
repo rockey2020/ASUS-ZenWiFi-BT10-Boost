@@ -675,9 +675,9 @@ function validate_format_PPTP(_obj, _validField){
 	if(_validField == "pptp_profile"){
 		var $pptpd_dnsenable_x = $(_obj).find("#pptpd_dnsenable_x");
 		var $pptpd_dns1 = $(_obj).find("#pptpd_dns1");
-		$pptpd_dns1.val($pptpd_dns1.val().replace(/\s+/g, ''));//remove space
+		if(!bt10AdGuardHome) $pptpd_dns1.val($pptpd_dns1.val().replace(/\s+/g, ''));//remove space
 		var $pptpd_dns2 = $(_obj).find("#pptpd_dns2");
-		$pptpd_dns2.val($pptpd_dns2.val().replace(/\s+/g, ''));//remove space
+		if(!bt10AdGuardHome) $pptpd_dns2.val($pptpd_dns2.val().replace(/\s+/g, ''));//remove space
 		var $pptpd_winsenable_x = $(_obj).find("#pptpd_winsenable_x");
 		var $pptpd_wins1 = $(_obj).find("#pptpd_wins1");
 		$pptpd_wins1.val($pptpd_wins1.val().replace(/\s+/g, ''));//remove space
@@ -1063,14 +1063,16 @@ function set_apply_btn_status_PPTP(_obj){
 						nvramSet_obj.pptpd_mppe |= cb_value;
 					}
 				});
-				var $pptpd_dnsenable_x = $(_obj).find("#pptpd_dnsenable_x");
-				if($pptpd_dnsenable_x.hasClass("on")){
-					nvramSet_obj.pptpd_dns1 = "";
-					nvramSet_obj.pptpd_dns2 = "";
-				}
-				else{
-					nvramSet_obj.pptpd_dns1 = $(_obj).find("#pptpd_dns1").val();
-					nvramSet_obj.pptpd_dns2 =  $(_obj).find("#pptpd_dns2").val();
+				if(!bt10AdGuardHome){
+					var $pptpd_dnsenable_x = $(_obj).find("#pptpd_dnsenable_x");
+					if($pptpd_dnsenable_x.hasClass("on")){
+						nvramSet_obj.pptpd_dns1 = "";
+						nvramSet_obj.pptpd_dns2 = "";
+					}
+					else{
+						nvramSet_obj.pptpd_dns1 = $(_obj).find("#pptpd_dns1").val();
+						nvramSet_obj.pptpd_dns2 =  $(_obj).find("#pptpd_dns2").val();
+					}
 				}
 				var $pptpd_winsenable_x = $(_obj).find("#pptpd_winsenable_x");
 				if($pptpd_winsenable_x.hasClass("on")){
@@ -1196,36 +1198,38 @@ function Get_Component_Setting_Profile_PPTP(_type){
 			});
 		});
 
-	var pptpd_dnsenable_x_parm = {"title":"<#IPConnection_x_DNSServerEnable_itemname#>", "type":"switch", "id":"pptpd_dnsenable_x", "slide_target":"pptpd_dns"};
-	var $pptpd_dnsenable_x_obj = Get_Component_Switch(pptpd_dnsenable_x_parm).appendTo($detail_adv)
-		.find("#" + pptpd_dnsenable_x_parm.id + "").click(function(e){
-			e = e || event;
-			e.stopPropagation();
-			var $slide_target = $(this).closest(".profile_setting").find("[slide_target='" + pptpd_dnsenable_x_parm.slide_target + "']");
-			if($(this).hasClass("on")){
-				$slide_target.hide();
-			}
-			else{
-				$slide_target.show();
-			}
-			resize_iframe_height();
-			set_apply_btn_status_PPTP($(this).closest(".profile_setting"));
-		});
+	if(!bt10AdGuardHome){
+		var pptpd_dnsenable_x_parm = {"title":"<#IPConnection_x_DNSServerEnable_itemname#>", "type":"switch", "id":"pptpd_dnsenable_x", "slide_target":"pptpd_dns"};
+		var $pptpd_dnsenable_x_obj = Get_Component_Switch(pptpd_dnsenable_x_parm).appendTo($detail_adv)
+			.find("#" + pptpd_dnsenable_x_parm.id + "").click(function(e){
+				e = e || event;
+				e.stopPropagation();
+				var $slide_target = $(this).closest(".profile_setting").find("[slide_target='" + pptpd_dnsenable_x_parm.slide_target + "']");
+				if($(this).hasClass("on")){
+					$slide_target.hide();
+				}
+				else{
+					$slide_target.show();
+				}
+				resize_iframe_height();
+				set_apply_btn_status_PPTP($(this).closest(".profile_setting"));
+			});
 
-	var $pptpd_dns_content_container = $("<div>").attr({"slide_target":"pptpd_dns"}).appendTo($detail_adv);
-	var pptpd_dns1_parm = {"title":"<#IPConnection_x_DNSServer1_itemname#>", "type":"text", "id":"pptpd_dns1", "need_check":true, "maxlength":15};
-	Get_Component_Input(pptpd_dns1_parm).appendTo($pptpd_dns_content_container)
-		.find("#" + pptpd_dns1_parm.id + "")
-		.unbind("keypress").keypress(function(){
-			return validator.isIPAddr(this, event);
-		});
+		var $pptpd_dns_content_container = $("<div>").attr({"slide_target":"pptpd_dns"}).appendTo($detail_adv);
+		var pptpd_dns1_parm = {"title":"<#IPConnection_x_DNSServer1_itemname#>", "type":"text", "id":"pptpd_dns1", "need_check":true, "maxlength":15};
+		Get_Component_Input(pptpd_dns1_parm).appendTo($pptpd_dns_content_container)
+			.find("#" + pptpd_dns1_parm.id + "")
+			.unbind("keypress").keypress(function(){
+				return validator.isIPAddr(this, event);
+			});
 
-	var pptpd_dns2_parm = {"title":"<#IPConnection_x_DNSServer2_itemname#>", "type":"text", "id":"pptpd_dns2", "need_check":true, "maxlength":15};
-	Get_Component_Input(pptpd_dns2_parm).appendTo($pptpd_dns_content_container)
-		.find("#" + pptpd_dns2_parm.id + "")
-		.unbind("keypress").keypress(function(){
-			return validator.isIPAddr(this, event);
-		});
+		var pptpd_dns2_parm = {"title":"<#IPConnection_x_DNSServer2_itemname#>", "type":"text", "id":"pptpd_dns2", "need_check":true, "maxlength":15};
+		Get_Component_Input(pptpd_dns2_parm).appendTo($pptpd_dns_content_container)
+			.find("#" + pptpd_dns2_parm.id + "")
+			.unbind("keypress").keypress(function(){
+				return validator.isIPAddr(this, event);
+			});
+	}
 
 	var pptpd_winsenable_x_parm = {"title":"<#IPConnection_x_WINSServerEnable_itemname#>", "type":"switch", "id":"pptpd_winsenable_x", "slide_target":"pptpd_wins"};
 	Get_Component_Switch(pptpd_winsenable_x_parm).appendTo($detail_adv)

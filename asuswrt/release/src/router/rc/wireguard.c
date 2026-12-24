@@ -1032,6 +1032,36 @@ static char* _wg_server_get_endpoint(char* buf, size_t len)
 	return buf;
 }
 
+/* Split tunnel exports must route the DNS address to this peer. Return
+ * the missing host prefix length, or zero if already covered. */
+static int _wg_dns_host_prefix(const char *addr, char *allowed)
+{
+	unsigned char ip[16], net[16];
+	int af = strchr(addr, ':') ? AF_INET6 : AF_INET;
+	int width = af == AF_INET6 ? 128 : 32;
+	char route[64], *next;
+
+	if (inet_pton(af, addr, ip) != 1)
+		return 0;
+	foreach_44(route, allowed, next)
+	{
+		char *slash = strchr(route, '/');
+		long bits = width;
+		if (slash) {
+			char *end;
+			*slash++ = '\0';
+			bits = strtol(slash, &end, 10);
+			if (end == slash || *end || bits < 0 || bits > width)
+				continue;
+		}
+		if (inet_pton(af, route, net) != 1 || memcmp(ip, net, bits / 8))
+			continue;
+		if (bits % 8 == 0 || !((ip[bits/8] ^ net[bits/8]) >> (8 - bits%8)))
+			return 0;
+	}
+	return width;
+}
+
 static void _wg_server_gen_client_conf(char* s_prefix, char* c_prefix, char* c_path)
 {
 	FILE* fp;
@@ -1041,7 +1071,7 @@ static void _wg_server_gen_client_conf(char* s_prefix, char* c_prefix, char* c_p
 	char caips[4096] = {0};
 	char buf[64] = {0};
 	int psk = nvram_pf_get_int(s_prefix, "psk");
-	int dns = nvram_pf_get_int(s_prefix, "dns");
+	int dns = bt10_adguard_enabled() || nvram_pf_get_int(s_prefix, "dns");
 	int alive = nvram_pf_get_int(s_prefix, "alive");
 
 	snprintf(cpriv, sizeof(cpriv), "%s", nvram_pf_safe_get(c_prefix, "priv"));
@@ -1072,7 +1102,7 @@ static void _wg_server_gen_client_conf(char* s_prefix, char* c_prefix, char* c_p
 
 		if (dns)
 		{
-			char dns[64] = {0};
+			char dns[sizeof(buf) + sizeof("DNS = ")] = {0};
 			char tmp[64] = {0};
 			char *next = NULL;
 			char *p = NULL;
@@ -1098,7 +1128,18 @@ static void _wg_server_gen_client_conf(char* s_prefix, char* c_prefix, char* c_p
 		if (psk && cpsk[0] != '\0')
 			fprintf(fp, "PresharedKey = %s\n", cpsk);
 
-		fprintf(fp, "AllowedIPs = %s\n", caips);
+		fprintf(fp, "AllowedIPs = %s", caips);
+		if (bt10_adguard_enabled()) {
+			char tmp[64], *next;
+			foreach_44(tmp, buf, next) {
+				int width;
+				tmp[strcspn(tmp, "/")] = '\0';
+				width = _wg_dns_host_prefix(tmp, caips);
+				if (width)
+					fprintf(fp, ",%s/%d", tmp, width);
+			}
+		}
+		fputc('\n', fp);
 
 		if (is_valid_ip6(_wg_server_get_endpoint(buf, sizeof(buf))))
 			fprintf(fp, "Endpoint = [%s]:%d\n", buf, nvram_pf_get_int(s_prefix, "port"));
@@ -1650,9 +1691,11 @@ void start_wgc(int unit)
 
 	/// dns
 #ifdef RTCONFIG_VPN_FUSION
-	_wg_client_dns_setup_vpnc(prefix, ifname, vpnc_idx);
+	if (!bt10_adguard_enabled())
+		_wg_client_dns_setup_vpnc(prefix, ifname, vpnc_idx);
 #else
-	_wg_client_dns_setup(prefix, ifname);
+	if (!bt10_adguard_enabled())
+		_wg_client_dns_setup(prefix, ifname);
 	update_resolvconf();
 #endif
 

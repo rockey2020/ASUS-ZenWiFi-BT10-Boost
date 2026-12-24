@@ -407,6 +407,9 @@ endif
 
 OBJS := rc.o init.o interface.o lan.o wireless.o $(if $(RTCONFIG_SOFTWIRE46), s46comm.o) wan.o pppd.o auth.o services.o
 OBJS += firewall.o ppp.o services.o common.o conn_diag_log.o
+ifeq ($(BUILD_NAME),BT10)
+OBJS += bt10_adguard.o bt10_singbox.o bt10_singbox_config.o
+endif
 OBJS += watchdog.o check_watchdog.o fwupg_flashing.o ntp.o udhcpc.o ate.o
 ifeq ($(RTCONFIG_MULTIWAN_IF),y)
 OBJS += qos_multi_wan_if.o
@@ -1281,7 +1284,7 @@ OBJS += bcm_afc.o afc_coldreboot_monitor.o afc_heartbeat.o afc_data_collector.o
 BCMAFC_OBJS += bcm_afc.o
 endif
 
-all: PB rc $(if $(RTCONFIG_BRCM_HOSTAPD), $(WPS_PBCD)) init.prep
+all: $(if $(filter BT10,$(BUILD_NAME)),bt10-geo-update bt10-core) PB rc $(if $(RTCONFIG_BRCM_HOSTAPD), $(WPS_PBCD)) init.prep
 
 PB:
 	[ ! -d prebuild ] || cp prebuild/* ./
@@ -1311,6 +1314,14 @@ install: all
 	@install -D rc $(INSTALLDIR)/sbin/rc
 	$(if $(RTCONFIG_DEBUG),,@$(STRIP) $(INSTALLDIR)/sbin/rc)
 	@chmod 0500 $(INSTALLDIR)/sbin/rc
+ifeq ($(BUILD_NAME),BT10)
+	@install -D bt10-geo-update $(INSTALLDIR)/usr/sbin/bt10-geo-update
+	@$(STRIP) $(INSTALLDIR)/usr/sbin/bt10-geo-update
+	@chmod 0500 $(INSTALLDIR)/usr/sbin/bt10-geo-update
+	@install -D bt10-core $(INSTALLDIR)/usr/sbin/bt10-core
+	@$(STRIP) $(INSTALLDIR)/usr/sbin/bt10-core
+	@chmod 0500 $(INSTALLDIR)/usr/sbin/bt10-core
+endif
 
 ifeq ($(RTCONFIG_BRCM_HOSTAPD),y)
 	@install $(WPS_PBCD) $(INSTALLDIR)/sbin
@@ -2010,7 +2021,7 @@ ifeq ($(RTCONFIG_AFC_POSITIONING),y)
 endif
 
 clean:
-	rm -f rc *.o .*.depend *.prep libconn_diag.so
+	rm -f rc bt10-geo-update bt10-core *.o .*.depend *.prep libconn_diag.so
 ifeq ($(RTCONFIG_BRCM_HOSTAPD),y)
 	rm -f $(WPS_PBCD)
 endif
@@ -2607,6 +2618,28 @@ ifneq ($(wildcard ./prebuild/afc_positioning.o),)
 afc_positioning.o:
 	@-cp -f ./prebuild/afc_positioning.o .
 endif
+endif
+
+ifeq ($(BUILD_NAME),BT10)
+BT10_GEO := ../singbox/geo
+bt10-geo-update: $(addprefix $(BT10_GEO)/,update.c fetch.c feeds.c convert.c store.h cdn.h fetch.h feeds.h convert.h regions.h) ../singbox/config.h
+	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/curl/include -I$(TOP)/zlib -I$(TOP)/openssl/include \
+		$(filter %.c,$^) -o $@ -L$(TOP)/curl/lib/.libs -L$(TOP)/zlib -L$(TOP)/openssl \
+		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
+
+BT10_CORE := ../singbox/core
+BT10_XZ := $(addprefix $(LINUXDIR)/lib/xz/,xz_crc32.c xz_dec_stream.c xz_dec_lzma2.c xz_dec_bcj.c xz_private.h xz_stream.h xz_lzma2.h)
+bt10-core: $(addprefix $(BT10_CORE)/,worker.c fetch.c unpack.c legacy.c state.h fetch.h unpack.h xz/xz_config.h) ../singbox/config.h $(BT10_GEO)/store.h $(BT10_GEO)/regions.h $(BT10_XZ) $(LINUXDIR)/include/linux/xz.h
+	$(CC) $(CFLAGS) -std=gnu99 -I$(BT10_CORE)/xz -idirafter $(LINUXDIR)/include -I$(TOP)/json-c -I$(TOP)/curl/include -I$(TOP)/zlib -I$(TOP)/openssl/include \
+		$(filter %.c,$^) -o $@ -L$(TOP)/curl/lib/.libs -L$(TOP)/zlib -L$(TOP)/openssl \
+		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
+
+bt10_singbox.o: ../singbox/config.h bt10_server.h bt10_core.h ../singbox/core/state.h ../singbox/core/fetch.h
+bt10_adguard.o: ../singbox/config.h bt10_doh.h ../adguardhome/credentials.h
+firewall.o: bt10_doh.h
+bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/outbound.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
+	@echo " [rc] CC $@"
+	@$(CC) $(CFLAGS) -c $< -o $@
 endif
 
 %.o: %.c

@@ -219,9 +219,9 @@ void start_pptpd(void)
 
 	//DNS Server
 	count = 0;
-	if (nvram_invmatch("pptpd_dns1", ""))
+	if (!bt10_adguard_enabled() && nvram_invmatch("pptpd_dns1", ""))
 		count += fprintf(fp, "ms-dns %s\n", nvram_safe_get("pptpd_dns1")) > 0 ? 1 : 0;
-	if (nvram_invmatch("pptpd_dns2", ""))
+	if (!bt10_adguard_enabled() && nvram_invmatch("pptpd_dns2", ""))
 		count += fprintf(fp, "ms-dns %s\n", nvram_safe_get("pptpd_dns2")) > 0 ? 1 : 0;
 	if (count == 0 && lanip[0] != '\0')
 		fprintf(fp, "ms-dns %s\n", lanip);

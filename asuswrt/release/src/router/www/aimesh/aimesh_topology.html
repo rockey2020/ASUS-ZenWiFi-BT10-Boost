@@ -3985,7 +3985,7 @@ function set_primary_info(_node_info){
 	$fw_version.click(function(){
 		parent.window.location.href = "/Advanced_FirmwareUpgrade_Content.asp";
 	});
-	if(newfwver != "" && fwver != newfwver){
+	if(based_modelid !== "BT10" && newfwver != "" && fwver != newfwver){
 		var $fw_icon = $("<span>");
 		$fw_icon.addClass("bubble_icon warn_grey fw_icon hover_pop_hint");
 		$fw_icon.unbind("click");
@@ -4765,9 +4765,11 @@ function initial_AiMesh(){
 			$("#jstree").jstree("open_all");
 			jstree_re_draw_connect_line();
 		}, 150);
-		setTimeout(function() {
-			httpApi.nvramSet({"action_mode": "firmware_check"});
-		}, 5000);
+		if(based_modelid !== "BT10"){
+			setTimeout(function() {
+				httpApi.nvramSet({"action_mode": "firmware_check"});
+			}, 5000);
+		}
 	});
 
 	$(".faq_info_icon").unbind("click");

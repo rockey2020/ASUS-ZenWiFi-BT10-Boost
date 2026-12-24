@@ -3284,6 +3284,9 @@ roldconf: config/conf
 ifeq ($(RTCONFIG_BCMARM),y)
 	$(MAKE) compressed-clean
 endif
+# The BT10 GPL package uses the prebuilt Wi-Fi components and GCC 10.3.
+# Skip the legacy installers that create system-wide 2013.11 and GCC 5 links.
+ifneq ($(BUILD_NAME),BT10)
 ifeq ($(RTCONFIG_DHDAP),y)
 ifeq ($(RTCONFIG_BCM7),y)
 ifneq ($(wildcard $(SRCBASE_FW)/wl/sys),)
@@ -3332,6 +3335,7 @@ ifeq ($(wildcard /opt/toolchains/crosstools-arm-gcc-5.3-linux-4.1-glibc-2.22-bin
 endif
 endif
 endif
+endif # legacy toolchain setup
 
 kconf:
 	$(MAKE) -C $(LINUXDIR) config
@@ -4150,6 +4154,10 @@ dnsmasq:  $(if $(RTCONFIG_DNSSEC_OPENSSL),openssl,) $(if $(RTCONFIG_DNSSEC_NETTL
 dnsmasq-install:
 	install -D dnsmasq/src/dnsmasq $(INSTALLDIR)/dnsmasq/usr/sbin/dnsmasq
 	$(STRIP) $(INSTALLDIR)/dnsmasq/usr/sbin/dnsmasq
+ifeq ($(BUILD_NAME),BT10)
+	sh adguardhome/install.sh "$(INSTALLDIR)/dnsmasq"
+	sh singbox/install.sh "$(INSTALLDIR)/dnsmasq"
+endif
 
 libyaml/configure:
 	cd libyaml && autoreconf -fi

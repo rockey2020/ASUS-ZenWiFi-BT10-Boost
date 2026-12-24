@@ -8776,6 +8776,7 @@ int is_cfg_server_ready()
 }
 #endif
 
+#ifndef BT10
 /* DEBUG DEFINE */
 #define FAUPGRADE_DEBUG             "/tmp/FAUPGRADE_DEBUG"
 
@@ -9339,7 +9340,7 @@ static void auto_firmware_check()
 	}
 
 }
-
+#endif /* !BT10 */
 
 #if defined(RTCONFIG_LP5523) || defined(RTCONFIG_ZENWIFI_RGBLED)
 #define FILE_LP5523 "/tmp/lp5523_log"
@@ -11511,6 +11512,12 @@ void watchdog(int sig)
 		return;
 
 	watchdog_period = (watchdog_period + 1) % 30;
+#ifdef BT10
+	if ((watchdog_period % 5) == 0) {
+		check_bt10_adguard();
+		check_bt10_singbox();
+	}
+#endif
 #ifdef WATCHDOG_PERIOD2
 	watchdog_period2 = (watchdog_period2 + 1) % 10;
 #endif
@@ -11745,10 +11752,14 @@ wdp:
 		modem_flow_check(modem_unit);
 #endif
 #endif
+#ifdef BT10
+	bt10_disable_online_updates();
+#else
 	auto_firmware_check();
 #ifdef RTCONFIG_NOTIFICATION_CENTER
 	noti_new_fw_available();
 #endif
+#endif /* BT10 */
 #if defined(RTCONFIG_LANTIQ) && defined(RTCONFIG_GN_WBL)
 	GN_WBL_restart();
 #endif

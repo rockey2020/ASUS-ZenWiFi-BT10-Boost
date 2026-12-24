@@ -1,0 +1,178 @@
+--- a/internal/home/config.go
++++ b/internal/home/config.go
+@@ -409,0 +410,3 @@ func parseConfig(
++	if err = bt10Load(l); err != nil {
++		return fmt.Errorf("reading BT10 settings: %w", err)
++	}
+@@ -660,0 +664,5 @@ func (c *configuration) write(
++	if bt10Dir != "" && auth != nil {
++		if err = bt10Save(buf.Bytes()); err != nil {
++			return err
++		}
++	}
+--- a/internal/home/home.go
++++ b/internal/home/home.go
+@@ -410 +410,6 @@ func initContextClients(
+-	serverConf := dhcpConfigToInternal(config.DHCP, logger, confModifier, httpReg, workDir)
++	dhcpReg := httpReg
++	if bt10Dir != "" {
++		// The ASUS DHCP service is the sole address allocator on BT10.
++		dhcpReg = aghhttp.EmptyRegistrar{}
++	}
++	serverConf := dhcpConfigToInternal(config.DHCP, logger, confModifier, dhcpReg, workDir)
+@@ -539,0 +545,5 @@ func setupDNSFilteringConf(
++	if bt10Proxy {
++		// Preserve TLS verification for family.adguard-dns.com. The firmware
++		// routes this loopback destination exclusively through sing-box.
++		upsOpts.Bootstrap = upstream.StaticResolver{netip.MustParseAddr("127.0.0.14")}
++	}
+@@ -953,0 +964,1 @@ func runDNSServer(
++		bt10Started(slogLogger)
+--- a/internal/home/control.go
++++ b/internal/home/control.go
+@@ -172 +172 @@ func (web *webAPI) handleStatus(w http.R
+-		resp.IsDHCPAvailable = globalContext.dhcpServer != nil
++		resp.IsDHCPAvailable = bt10Dir == "" && globalContext.dhcpServer != nil
+@@ -183 +183,3 @@ func (web *webAPI) registerControlHandle
+-	web.httpReg.Register(http.MethodPost, "/control/tls/configure", web.handleTLSConfigure)
++	if bt10Dir == "" {
++		web.httpReg.Register(http.MethodPost, "/control/tls/configure", web.handleTLSConfigure)
++	}
+@@ -190 +192,3 @@ func (web *webAPI) registerControlHandle
+-	web.httpReg.Register(http.MethodPost, "/control/update", web.handleUpdate)
++	if bt10Dir == "" {
++		web.httpReg.Register(http.MethodPost, "/control/update", web.handleUpdate)
++	}
+--- a/internal/home/clientshttp.go
++++ b/internal/home/clientshttp.go
+@@ -150,0 +151,3 @@ func (clients *clientsContainer) jsonToC
++	if bt10Dir != "" && len(cj.Upstreams) != 0 {
++		return nil, fmt.Errorf("BT10 uses the shared DNS upstreams for all clients")
++	}
+--- a/internal/dnsforward/http.go
++++ b/internal/dnsforward/http.go
+@@ -11,0 +12 @@
++	"os"
+@@ -599,0 +601,15 @@ func (s *Server) handleSetConfig(w http.
++	if os.Getenv("BT10_AGH_PROXY") == "1" {
++		// Never allow the dashboard to bypass the dedicated sing-box forwards.
++		s.serverLock.RLock()
++		unsafe := (req.Upstreams != nil && !slices.Equal(*req.Upstreams, s.conf.UpstreamDNS)) ||
++			(req.Bootstraps != nil && !slices.Equal(*req.Bootstraps, s.conf.BootstrapDNS)) ||
++			(req.UpstreamsFile != nil && *req.UpstreamsFile != "") ||
++			(req.Fallbacks != nil && len(*req.Fallbacks) != 0) ||
++			(req.LocalPTRUpstreams != nil && len(*req.LocalPTRUpstreams) != 0) ||
++			(req.UsePrivateRDNS != nil && *req.UsePrivateRDNS)
++		s.serverLock.RUnlock()
++		if unsafe {
++			http.Error(w, "BT10: upstreams are managed by sing-box while the proxy is enabled", http.StatusConflict)
++			return
++		}
++	}
+@@ -783,0 +800,12 @@ func (s *Server) handleTestUpstreamDNS(w
++	}
++
++	if os.Getenv("BT10_AGH_PROXY") == "1" {
++		s.serverLock.RLock()
++		safe := slices.Equal(req.Upstreams, s.conf.UpstreamDNS) &&
++			slices.Equal(req.BootstrapDNS, s.conf.BootstrapDNS) &&
++			len(req.FallbackDNS) == 0 && len(req.PrivateUpstreams) == 0
++		s.serverLock.RUnlock()
++		if !safe {
++			http.Error(w, "BT10: only the active sing-box upstreams can be tested", http.StatusConflict)
++			return
++		}
+--- a/internal/filtering/filtering.go
++++ b/internal/filtering/filtering.go
+@@ -1051,0 +1052,4 @@
++	if bt10Managed {
++		d.bt10ReserveIDs()
++	}
++
+@@ -1119,0 +1124,4 @@
++	if bt10Managed {
++		return d.bt10Refresh(ivl)
++	}
++
+--- a/internal/filtering/filter.go
++++ b/internal/filtering/filter.go
+@@ -290,0 +291,5 @@
++			// Zero disables periodic updates. Still fetch a missing RAM
++			// copy once per boot for each explicitly enabled subscription.
++			if bt10Managed && d.conf.FiltersUpdateIntervalHours == 0 && !flt.LastUpdated.IsZero() {
++				continue
++			}
+@@ -372,0 +378,4 @@
++			if bt10Managed && uf.LastUpdated.IsZero() {
++				// A failed member of a partially successful batch is still due.
++				continue
++			}
+@@ -442 +451,3 @@
+-	if isNetErr {
++	// A failed allowlist must not suppress successful blocklist
++	// activation (or vice versa).
++	if isNetErr && (!bt10Managed || updNum == 0) {
+@@ -481,0 +493,4 @@
++	if bt10Managed && err != nil {
++		// Preserve the last successful timestamp and file on failure.
++		return false, err
++	}
+@@ -524,0 +540,4 @@
++	if bt10Managed && res.RulesCount == 0 {
++		return false, fmt.Errorf("empty filter list")
++	}
++
+@@ -534 +553,9 @@
+-	resp, err := d.conf.HTTPClient.Get(urlStr)
++	client := d.conf.HTTPClient
++	if bt10Managed && (client.Timeout == 0 || client.Timeout > time.Minute) {
++		// A stalled source would otherwise delay every subsequent list
++		// for five minutes. Keep AGH's own DNS and TLS transport.
++		bounded := *client
++		bounded.Timeout = time.Minute
++		client = &bounded
++	}
++	resp, err := client.Get(urlStr)
+--- a/internal/dnsforward/dnsforward.go
++++ b/internal/dnsforward/dnsforward.go
+@@ -39,0 +40,40 @@
++// bt10NoResolvers keeps offline validation independent of system resolvers.
++type bt10NoResolvers struct{}
++
++func (bt10NoResolvers) Addrs() []netip.AddrPort { return nil }
++
++// ValidateBT10DNS checks stored dashboard values before selecting a snapshot.
++// Use the same parsers as the DNS API. Never probe upstreams, read system DNS
++// settings, discover local interfaces or bind sockets to classify a file.
++func ValidateBT10DNS(d *configmgr.DNSConfig, f *filtering.Config, nets netutil.SubnetSet) error {
++	req := &jsonDNSConfig{
++		Upstreams:              &d.UpstreamDNS,
++		Bootstraps:             &d.BootstrapDNS,
++		Fallbacks:              &d.FallbackDNS,
++		LocalPTRUpstreams:      &d.PrivateRDNSResolvers,
++		BlockingMode:           &f.BlockingMode,
++		BlockingIPv4:           f.BlockingIPv4,
++		BlockingIPv6:           f.BlockingIPv6,
++		RatelimitSubnetLenIPv4: &d.RatelimitSubnetLenIPv4,
++		RatelimitSubnetLenIPv6: &d.RatelimitSubnetLenIPv6,
++		CacheEnabled:           &d.CacheEnabled,
++		CacheMinTTL:            &d.CacheMinTTL,
++		CacheMaxTTL:            &d.CacheMaxTTL,
++	}
++	if d.UpstreamTimeout != 0 {
++		timeout := int(time.Duration(d.UpstreamTimeout) / time.Second)
++		req.UpstreamTimeout = &timeout
++	}
++	err := req.validate(context.Background(), slogutil.NewDiscardLogger(), emptyAddrPortSet{},
++		bt10NoResolvers{}, nets, "", d.CacheSize)
++	if err != nil {
++		return err
++	}
++
++	if len(d.AllowedClients) == 0 && len(d.DisallowedClients) == 0 {
++		return nil
++	}
++	_, err = newAccessManager(d.AllowedClients, d.DisallowedClients, nil)
++	return err
++}
++

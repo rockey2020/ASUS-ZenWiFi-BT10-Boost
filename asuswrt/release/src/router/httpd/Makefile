@@ -395,6 +395,23 @@ CFLAGS += -I$(TOP)/libcbor-0.11/src -I$(TOP)/libcbor-0.11 -I$(TOP)/jansson-2.7/s
 LIBS += -L$(TOP)/libcbor-0.11/src -lcbor -L$(TOP)/jansson-2.7/src/.libs -ljansson -L$(TOP)/libjwt/libjwt/.libs -ljwt -L$(TOP)/curl-7.21.7/lib/.libs -lcurl
 endif
 
+ifeq ($(BUILD_NAME),BT10)
+.DEFAULT_GOAL := all
+OBJS += bt10_singbox_config.o
+bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/outbound.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
+	$(CC) $(CFLAGS) -I$(TOP)/json-c -o $@ -c $<
+web.o httpd.o: ../singbox/config.h agh_auth.h
+
+# Use the existing GNU Nettle bcrypt implementation (GPLv2+ or LGPLv3+).
+# Build only these portable C units, independently of dnsmasq's DNSSEC backend.
+AGH_NETTLE := $(addprefix agh_nettle_,blowfish.o blowfish-bcrypt.o base64-encode.o base64-decode.o)
+OBJS += agh_auth.o $(AGH_NETTLE)
+agh_auth.o: agh_auth.c agh_auth.h ../adguardhome/credentials.h ../nettle/blowfish.h
+	$(CC) $(CFLAGS) -I$(TOP)/json-c -I$(TOP)/openssl/include -o $@ -c $<
+$(AGH_NETTLE): agh_nettle_%.o: ../nettle/%.c ../nettle/blowfish.h ../nettle/blowfish-internal.h ../nettle/base64.h
+	$(CC) $(CFLAGS) -UHAVE_CONFIG_H -o $@ -c $<
+endif
+
 all: httpd #test_apps
 
 #test_apps: apps.c

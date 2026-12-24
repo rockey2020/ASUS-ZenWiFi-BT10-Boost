@@ -63,6 +63,9 @@
 #include <common.h>
 #include <shared.h>
 #include <rtstate.h>
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+#include <bt10_onboarding.h>
+#endif
 #include <timezone.h>
 #include <nvram_config.h>
 
@@ -4387,6 +4390,70 @@ static inline void validate_apply_set_wl_var(char *nv, char *val)
 static inline void validate_apply_set_wl_var(char *nv, char *val) { }
 #endif
 
+#ifdef BT10
+/* Ignore vendor update settings in otherwise valid QIS, app and browser
+ * submissions. Security update switches have platform-specific key names. */
+static int bt10_update_setting(const char *name)
+{
+	char key[32] = {0};
+
+	if (!strncmp(name, "webs_update_", 12) || !strncmp(name, "webs_state_", 11) ||
+	    !strcmp(name, "webs_notif_flag") || !strcmp(name, "webs_last_info") ||
+	    !strcmp(name, "live_update_pause") || !strcmp(name, "security_update"))
+		return 1;
+	return (webapi_get_b(ASUS_NV_PP_1, key, sizeof(key)) > 0 && !strcmp(name, key)) ||
+	       (webapi_get_b(ASUS_NV_PP_2, key, sizeof(key)) > 0 && !strcmp(name, key));
+}
+
+/* Reject the whole service batch before it reaches cfg_server or rc. Running
+ * the stop_upgrade half alone would shut down services. Local uploads use the
+ * separate authenticated upgrade.cgi handler and its own upgrade_rc calls. */
+static int bt10_update_service(const char *service)
+{
+	static const char *const blocked[] = {
+		"upgrade", "firmware_webs_update", "firmware_check_update", "fw_check",
+		"firmware_upgrade", "firmware_check", "revert_upgrade", "security_update",
+		"revert_fw", "rollback_upgrade", "release_note", "revertfw_release_note"
+	};
+	const char *p = service;
+	size_t i, len;
+	while (p && *p) {
+		p += strspn(p, " ;\t\r\n");
+		if (!strncmp(p, "restart_", 8)) p += 8;
+		else if (!strncmp(p, "start_", 6)) p += 6;
+		else if (!strncmp(p, "stop_", 5)) p += 5;
+		if (!strncmp(p, "webs_", 5)) return 1;
+		len = strcspn(p, " ;\t\r\n");
+		for (i = 0; i < sizeof(blocked)/sizeof(blocked[0]); i++)
+			if (strlen(blocked[i]) == len && !strncmp(p, blocked[i], len))
+				return 1;
+		p = strchr(p, ';');
+	}
+	return 0;
+}
+
+#ifdef RTCONFIG_CFGSYNC
+/* AiMesh node changes are sent directly to cfg_server, outside validate_apply. */
+static int bt10_update_config(const char *config)
+{
+	json_object *obj = json_tokener_parse(config);
+	int reject = !obj || !json_object_is_type(obj, json_type_object);
+	if (!reject) {
+		json_object_object_foreach(obj, key, value) {
+			if (bt10_update_setting(key) ||
+			    ((!strcmp(key, "action_script") || !strcmp(key, "rc_service")) &&
+			     bt10_update_service(json_object_get_string(value)))) {
+				reject = 1;
+				break;
+			}
+		}
+	}
+	if (obj) json_object_put(obj);
+	return reject;
+}
+#endif
+#endif
+
 int validate_apply(webs_t wp, json_object *root)
 {
 	struct nvram_tuple *t;
@@ -4424,6 +4491,9 @@ int validate_apply(webs_t wp, json_object *root)
 	memset(cfg_action_script, 0, sizeof(cfg_action_script));
 	memset(acc_action_script, 0, sizeof(acc_action_script));
 	action_script = check_xss_blacklist(action_script, 0) ? "" : action_script;
+#ifdef BT10
+	if (bt10_update_service(action_script)) action_script = "saveNvram";
+#endif
 #endif
 	json_object *activity_obj = json_object_new_object();
 	/* go through each nvram value */
@@ -4432,6 +4502,9 @@ int validate_apply(webs_t wp, json_object *root)
 		snprintf(name, sizeof(name), t->name);
 
 		value = get_cgi_json(name, root);
+#ifdef BT10
+		if (value && bt10_update_setting(name)) continue;
+#endif
 
 #ifdef RTCONFIG_DEMOUI
 		if(value != NULL && !strcmp(name, "preferred_lang")){
@@ -5188,6 +5261,9 @@ int validate_apply(webs_t wp, json_object *root)
 		snprintf(name, sizeof(name), "%s", t->name);
 
 		value = get_cgi_json(name, root);
+#ifdef BT10
+		if (value && bt10_update_setting(name)) continue;
+#endif
 
 		if(value) {
 			memset(dec_passwd, 0, sizeof(dec_passwd));
@@ -5245,6 +5321,14 @@ int validate_apply(webs_t wp, json_object *root)
 	}
 #endif	// RTCONFIG_MULTILAN_CFG	
 
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+	/* An aborted commit may leave identical form values in RAM.  A retry
+	 * must still release the first-run marker before restarting wireless. */
+	if (!nvram_modified && nvram_match("bt10_ob_auto", "1") && nvram_match("x_Setting", "1") &&
+	    (get_cgi_json("wl2_chanspec", root) || get_cgi_json("wl_chanspec", root) ||
+	     get_cgi_json("x_Setting", root)))
+		nvram_modified = 1;
+#endif
 	if(nvram_modified)
 	{
 #ifdef RTCONFIG_TR069w
@@ -5278,6 +5362,36 @@ int validate_apply(webs_t wp, json_object *root)
 			}
 		}
 
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+		if (nvram_match("bt10_ob_auto", "1")) {
+			char *channel = get_cgi_json("wl2_chanspec", root);
+			char *wl_unit = get_cgi_json("wl_unit", root);
+			char *wl_subunit = get_cgi_json("wl_subunit", root);
+
+			if (!channel && wl_unit && !strcmp(wl_unit, "2") &&
+			    (!wl_subunit || !strcmp(wl_subunit, "-1") || !strcmp(wl_subunit, "0")))
+				channel = get_cgi_json("wl_chanspec", root);
+
+			/* The normal apply paths don't propagate nvram_set errors.
+			 * Retry a missed write through the same checks before giving
+			 * up ownership of the temporary Auto channel. */
+			if (channel && !nvram_match("wl2_chanspec", channel) &&
+			    nvram_match("sw_mode", "1") && !nvram_get_int("re_mode") &&
+#if defined(RTCONFIG_AMAS_CENTRAL_CONTROL) && defined(RTCONFIG_AMAS_CAP_CONFIG)
+			    !is_cap_private_cfg("wl2_chanspec") &&
+#endif
+			    validate_apply_input_value("wl2_chanspec", channel) &&
+			    check_apply_nvram_lan_only("wl2_chanspec"))
+				nvram_check_and_set_for_prefix("wl_chanspec", "wl2_chanspec", channel);
+
+			if ((channel && !nvram_match("wl2_chanspec", channel)) ||
+			    bt10_finish_ob_channel(channel != NULL) != 0) {
+				logmessage("HTTPD", "BT10 first-run channel could not be verified, skipping commit");
+				nvram_modified = -1;
+				goto finish_apply;
+			}
+		}
+#endif
 		if (nvram_modified_wl) {
 			nvram_set("w_Setting", "1");
 			if(!nvram_get_int("nmp_db_delete")) {
@@ -5339,6 +5453,9 @@ int validate_apply(webs_t wp, json_object *root)
 		httpd_nvram_commit();
 	}
 
+#if defined(BT10) && defined(RTCONFIG_AMAS)
+finish_apply:
+#endif
 	handle_nvram_modify_log(activity_obj);
 
 	if(activity_obj)
@@ -6100,6 +6217,9 @@ static int ej_update_variables(int eid, webs_t wp, int argc, char_t **argv)
 	current_page = websGetVar(wp, "current_page", "");
 
 	action_script = check_xss_blacklist(action_script, 0) ? "" : action_script;
+#ifdef BT10
+	if (bt10_update_service(action_script)) action_script = "saveNvram";
+#endif
 
 	_dprintf("update_variables: [%s] [%s] [%s]\n", action_mode, action_script, action_wait);
 
@@ -6116,8 +6236,12 @@ static int ej_update_variables(int eid, webs_t wp, int argc, char_t **argv)
 	if ((do_apply = !strcmp(action_mode, "apply")) ||
 	    !strcmp(action_mode, "apply_new"))
 	{
-		int has_modify;
-		if (!(has_modify = validate_apply(wp, NULL))) {
+		int has_modify = validate_apply(wp, NULL);
+		if (has_modify < 0) {
+			websWrite(wp, "<script>no_changes_and_no_committing();alert('Wireless settings could not be saved. Please retry.');</script>\n");
+			return 0;
+		}
+		if (!has_modify) {
 			websWrite(wp, "<script>no_changes_and_no_committing();</script>\n");
 		}
 		else {
@@ -13208,6 +13332,9 @@ do_wl_apply_cgi(char *url, FILE *stream)
 
 	if(nvram_modified == 1){
 		httpd_nvram_commit();
+#ifdef BT10
+		if (bt10_update_service(action_para)) action_para = NULL;
+#endif
 		if(action_para)
 			notify_rc(action_para);
 	}
@@ -13274,15 +13401,24 @@ apply_cgi(webs_t wp, char_t *urlPrefix, char_t *webDir, int arg,
 	if (!strcmp(action_mode, "apply")) {
 		struct json_object *res=NULL;
 		res = json_object_new_object();
-		if (!validate_apply(wp,root)) {
+		int changed = validate_apply(wp,root);
+		if (changed < 0)
+			json_object_object_add(res, "error", json_object_new_string("wireless_setting_not_saved"));
+		if (changed <= 0) {
 			json_object_object_add(res, "modify", json_object_new_string("0"));
 		}
 		else {
 			json_object_object_add(res, "modify", json_object_new_string("1"));
 		}
 
-		action_para = get_cgi_json("rc_service",root);
-		config_name = get_cgi_json("nvram_config", root);
+		action_para = changed < 0 ? NULL : get_cgi_json("rc_service",root);
+#ifdef BT10
+		if (bt10_update_service(action_para)) {
+			action_para = NULL;
+			json_object_object_add(res, "error", json_object_new_string("online_update_disabled"));
+		}
+#endif
+		config_name = changed < 0 ? NULL : get_cgi_json("nvram_config", root);
 
 		if (config_name != NULL){
 			//_dprintf("apply_cgi: nvram_config = %s\n", config_name);
@@ -14410,6 +14546,13 @@ wps_finish:
 	}
 #endif
 #ifdef RTCONFIG_CFGSYNC
+#ifdef BT10
+	else if (!strcmp(action_mode, "firmware_upgrade") || !strcmp(action_mode, "firmware_check") ||
+		 !strcmp(action_mode, "rbk_fw") || !strcmp(action_mode, "release_note") ||
+		 !strcmp(action_mode, "revertfw_release_note")) {
+		websWrite(wp, "{\"error\":\"online_update_disabled\"}\n");
+	}
+#else
         else if (!strcmp(action_mode, "firmware_upgrade") ||
 		!strcmp(action_mode, "firmware_check")) {
 
@@ -14425,6 +14568,7 @@ wps_finish:
 		else if (!strcmp(action_mode, "firmware_upgrade"))
 			do_firmware_upgrade();
 	}
+#endif
 	else if (!strcmp(action_mode, "remove_slave")
 #ifdef RTCONFIG_BHCOST_OPT
 		|| !strcmp(action_mode, "self_optimize")
@@ -14538,6 +14682,12 @@ wps_finish:
 		char event_msg[4096] = {0};
 		char *re_mac = get_cgi_json("re_mac", root);
 		char *config = get_cgi_json("config", root);
+#ifdef BT10
+		if (config && bt10_update_config(config)) {
+			websWrite(wp, "{\"error\":\"invalid_or_disabled_config\"}\n");
+			goto APPLY_FINISH;
+		}
+#endif
 		if (re_mac && config) {
 			if (!isValidMacAddress(re_mac)) {
 				HTTPD_DBG("invalid re_mac\n");
@@ -14550,6 +14700,7 @@ wps_finish:
 			HTTPD_DBG("re_mac or config invalid");
 		}
 	}
+#ifndef BT10
 	else if (!strcmp(action_mode, "rbk_fw")) {
 		char *model = get_cgi_json("model", root);
 		char *version = get_cgi_json("version", root);
@@ -14577,6 +14728,7 @@ wps_finish:
 		_dprintf("command(%s)", command);
 		notify_rc(command);
 	}
+#endif
 	else if (!strcmp(action_mode, "device_reboot") ||
 		!strcmp(action_mode, "re_reconnect") ||
 		!strcmp(action_mode, "force_roaming")
@@ -16719,6 +16871,10 @@ do_vpnupload_post(char *url, FILE *stream, int len, char *boundary)
 								{
 									*p = '\0';
 								}
+#ifdef BT10
+								if (bt10_update_setting(name) || !strcmp(name, "rc_service"))
+									continue;
+#endif
 								nvram_set(name, value);
 							}
 						}
@@ -17931,6 +18087,10 @@ do_ipsecupload_post(char *url, FILE *stream, int len, char *boundary)
 									continue;
 								}
 								_dprintf("%s=%s\n", name, value);
+#ifdef BT10
+								if (bt10_update_setting(name) || !strcmp(name, "rc_service"))
+									continue;
+#endif
 								nvram_set(name, value);
 								snprintf(upload_fifo, sizeof(upload_fifo), "/jffs/ipsec/%s.crt", value);
 							}
@@ -28445,8 +28605,92 @@ do_esr_get_history_cgi(char *url, FILE *stream)
 #endif
 
 //2008.08 magic{
+#ifdef BT10
+#include "../singbox/config.h"
+#include "agh_auth.h"
+
+/* No generic CGI body logging, no NVRAM setters. Keep this endpoint in
+ * the authenticated ASUS admin session, separate from AdGuard's login. */
+static char agh_reply[192];
+
+static void agh_input(char *url, FILE *stream, int len, char *boundary)
+{
+	extern int auth_result;
+	(void)url;
+	(void)boundary;
+	if (auth_result || !is_routing_enabled() || nvram_match("re_mode", "1")) {
+		strcpy(agh_reply, "{\"ok\":false,\"error\":\"Router administrator required\"}");
+		return;
+	}
+	if (agh_account_request(stream, len, agh_reply) && notify_rc("restart_adguardhome"))
+		strcpy(agh_reply, "{\"ok\":false,\"error\":\"Saved, service notification failed\"}");
+}
+
+static void agh_output(char *url, FILE *stream)
+{
+	(void)url;
+	fputs(agh_reply, stream);
+}
+
+#if defined(RTCONFIG_ASD) || defined(RTCONFIG_AHS)
+/* Retain the stock JSON field type for older ASUS clients. Never forward
+ * a set request to the proprietary setter, including during onboarding. */
+static void bt10_security_update_off(char *url, FILE *stream)
+{
+	(void)url;
+	websWrite(stream, "{\"security_update\":\"0\"}");
+}
+#endif
+
+/* httpd dispatches input and output synchronously on this connection.
+ * Do not pass profile JSON or credentials through the generic CGI debug log. */
+static char *sb_reply;
+
+static void sb_input(char *url, FILE *stream, int len, char *boundary)
+{
+	char *body = NULL;
+	pid_t service_pid = 0;
+	int notify;
+	free(sb_reply);
+	sb_reply = NULL;
+	if (!is_routing_enabled() || nvram_match("re_mode","1")) {
+		sb_reply = strdup("{\"ok\":false,\"error\":\"Router mode required\"}");
+		return;
+	}
+	if (len) {
+		if (len < 0 || len > SB_REQUEST_MAX || !(body = calloc(1,len+1))) return;
+		if (fread(body,1,len,stream) != (size_t)len || memchr(body,0,len)) {
+			free(body);
+			return;
+		}
+	}
+	sb_reply = sb_request(body, nvram_safe_get("lan_ipaddr"),
+	                      /* Ignore the temporary connection test process. */
+	                      f_read(SB_STATE, &service_pid, sizeof(service_pid)) == sizeof(service_pid) &&
+	                      sb_process(service_pid, SB_CONFIG),
+	                      nvram_get_int("http_lanport"), nvram_get_int("https_lanport"), &notify);
+	free(body);
+	if (notify && notify_rc(notify == 2 ? "restart_sbserver" :
+	                        notify == -2 ? "stop_sbserver" :
+	                        notify > 0 ? "restart_singbox" : "stop_singbox")) {
+		sb_notify_failed(&sb_reply);
+	}
+}
+
+static void sb_output(char *url, FILE *stream)
+{
+	fputs(sb_reply ? sb_reply : "{\"ok\":false,\"error\":\"Invalid request\"}",stream);
+	free(sb_reply);
+	sb_reply = NULL;
+}
+#endif
+
 struct mime_handler mime_handlers[] =
 {
+#ifdef BT10
+	{ "adguardhome.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", agh_input, agh_output, do_auth },
+	{ "singbox.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", sb_input, sb_output, do_auth },
+#endif
 	{ "Main_Login.asp", "text/html", no_cache_IE7, do_html_post_and_get, do_ej, NULL },
 #ifdef RTCONFIG_CAPTCHA
 	{ "captcha.gif", "image/gif", no_cache_IE7, NULL, do_captcha_file, NULL },
@@ -28922,8 +29166,13 @@ struct mime_handler mime_handlers[] =
 	{ "s46reset.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_s46reset_cgi, do_auth },
 #endif
 #if defined(RTCONFIG_ASD) || defined(RTCONFIG_AHS)
+#ifdef BT10
+	{ "set_security_update.cgi*", "application/json", no_cache_IE7, do_html_post_and_get, bt10_security_update_off, do_auth },
+	{ "get_security_update.cgi*", "application/json", no_cache_IE7, do_html_post_and_get, bt10_security_update_off, do_auth },
+#else
 	{ "set_security_update.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_set_security_update_cgi, do_auth },
 	{ "get_security_update.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_get_security_update_cgi, do_auth },
+#endif
 #endif
 #ifdef RTCONFIG_MULTILAN_CFG
 	{ "create_sdn_profile.cgi*", "text/html", no_cache_IE7, do_html_post_and_get, do_create_sdn_profile_cgi, do_auth },

@@ -39,12 +39,16 @@ LDFLAGS += -L$(TOP)/json-c/.libs -ljson-c
 TARGET = libasc.so
 
 
-ifeq ($(wildcard $(SRCBASE)/router/libasc/*.c),)
+ifeq ($(BUILD_NAME),BT10)
+all: $(TARGET)
+
+$(TARGET): bt10/download.c libasc.h prebuild/libasc.so Makefile
+	$(CC) $(CFLAGS) -I. -fPIC -Wl,-soname,$(TARGET) -o $@ $< -ldl
+else ifeq ($(wildcard $(SRCBASE)/router/libasc/*.c),)
 all:
 	-cp -f prebuild/libasc.so ./
 else
 all: $(TARGET)
-endif
 
 %.o: %.h
 %.o: %.c
@@ -52,8 +56,14 @@ endif
 
 $(TARGET): $(OBJ)
 	$(CC) -o $@ $(OBJ) $(CFLAGS) $(LIBS) $(LDFLAGS)
+endif
 
+ifeq ($(BUILD_NAME),BT10)
+install: all
+	install -D -m 0755 prebuild/libasc.so $(INSTALLDIR)/libasc/usr/lib/libasc-asus.so
+else
 install:
+endif
 	$(if $(RTCONFIG_DEBUG),,$(STRIP) $(TARGET))
 	install -D $(TARGET) $(INSTALLDIR)/libasc/usr/lib/$(TARGET)
 

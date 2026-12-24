@@ -12,6 +12,7 @@ my $armtf;
 my $optee;
 my $loadables;
 my $chip;
+my $linux_board;
 my $kcompression;
 my $ksuffix;
 my $kentry = "0x100000";
@@ -46,6 +47,7 @@ my $hashnv = q{
 my $support_fallback="0";
 my $usage = q[
 Usage: generate_linux_its [--simple] --dir=direcotry_with_dtbs --arch=arch [--armtf] [--optee] --chip=chipid
+   [--linux-board=boardid]
    [--pmcfw_code_addr=caddr] [--pmcfw_data_addr=daddr] [--sha=rootfs_path] [--support_fallback=<support_fallback>]
    [--securitydefs=file] [--security_policy=file] [ --keyring=keyring_file ... ]
    [--mapper=file] [--nohash] [--smc] [--sign=<key-name-hint>] [--cypher=<key-name-hint>] [--ksm=file]
@@ -58,6 +60,7 @@ GetOptions(
     "optee",                \$optee,
     "arch=s",               \$arch,
     "chip=s",               \$chip,
+    "linux-board=s",        \$linux_board,
     "keyring=s",            \@keyrings,
     "pmcfw_code_addr=s",    \$pmcfw_code_addr,
     "pmcfw_data_addr=s",    \$pmcfw_data_addr,
@@ -138,6 +141,14 @@ if ($nohash) {
 }
 
 my @dtbs = glob("$dir/*.dtb");
+if (defined $linux_board) {
+    die "Invalid Linux board selection\n" if $simple || $linux_board !~ /\A[-\w]+\z/;
+    # conf_linux always references the chip DTB when boardid cannot be matched.
+    @dtbs = ("$dir/9$chip.dtb", "$dir/$linux_board.dtb");
+    for my $dtb (@dtbs) {
+        die "Missing required Linux DTB: $dtb\n" unless -f $dtb && -s _;
+    }
+}
 
 my $fitout = q[
 /*

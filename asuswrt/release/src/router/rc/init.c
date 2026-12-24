@@ -1549,10 +1549,10 @@ restore_defaults_lan(int restore_defaults)
 		//if (!strcmp(nvram_safe_get("territory_code"), "US/01"))
 		if (nvram_contains_word("rc_support", "defip"))
 		{
-			nvram_set("lan_ipaddr", "192.168.50.1");
-			nvram_set("lan_ipaddr_rt", "192.168.50.1");
-			nvram_set("dhcp_start", "192.168.50.2");
-			nvram_set("dhcp_end", "192.168.50.254");
+			nvram_set("lan_ipaddr", DEFIP_LAN_PREFIX "1");
+			nvram_set("lan_ipaddr_rt", DEFIP_LAN_PREFIX "1");
+			nvram_set("dhcp_start", DEFIP_LAN_PREFIX "2");
+			nvram_set("dhcp_end", DEFIP_LAN_PREFIX "254");
 		}
 	}
 }
@@ -2749,6 +2749,15 @@ restore_defaults(void)
 #ifdef RTCONFIG_TCODE
 	/* restore tcode-based defaults */
 	config_tcode(1);
+#ifdef BT10
+	/* Only a factory reset may replace the regional WAN probe settings. */
+	if (restore_defaults) {
+		for (t = router_defaults; t->name; t++) {
+			if (bt10_wan_probe_key(t->name))
+				nvram_set(t->name, t->value);
+		}
+	}
+#endif
 #endif
 
 #ifdef RTAX86U
@@ -23586,6 +23595,7 @@ NO_USB_CAP:
 	add_rc_support("no_finiwl");
 #endif
 
+#ifndef BT10
 #ifdef RTCONFIG_FORCE_AUTO_UPGRADE
 	add_rc_support("fupgrade");
 #endif
@@ -23602,6 +23612,7 @@ NO_USB_CAP:
 #ifdef RTCONFIG_ROLLBACKFW
 	add_rc_support("rbkfw");
 #endif
+#endif /* !BT10 */
 
 #ifdef RTCONFIG_AMAS
 	add_rc_support("amas");
@@ -23857,6 +23868,33 @@ NO_USB_CAP:
 	return 0;
 } // end of init_nvram
 
+#ifdef BT10
+/* Apply after ASUS policy initialization and on watchdog ticks. A settings
+ * restore or AiMesh sync can reintroduce old flags. Do not commit NVRAM
+ * from the watchdog, and do not change the user's privacy agreements. */
+void bt10_disable_online_updates(void)
+{
+	static const char *const switches[] = {
+		"webs_update_enable", "webs_update_beta", "auto_upgrade",
+		"webs_state_flag", "webs_state_dl"
+	};
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(switches); ++i)
+		if (!nvram_match(switches[i], "0"))
+			nvram_set(switches[i], "0");
+
+	/* The two keys are resolved just as in libwebapi's get_security_update.
+	 * Keep the local AHS and ASD engines and the independent DPI service. */
+	for (i = ASUS_NV_PP_1; i <= ASUS_NV_PP_2; ++i) {
+		char key[32] = {0};
+		if (webapi_get_b(i, key, sizeof(key)) > 0 && key[0] &&
+		    !nvram_match(key, "0"))
+			nvram_set(key, "0");
+	}
+}
+#endif
+
 int init_nvram2(void)
 {
 	unsigned char ea[ETHER_ADDR_LEN];
@@ -23867,7 +23905,7 @@ int init_nvram2(void)
 	char word[256],fetch[30], *next;
         int unit;
 #endif
-#ifdef RTCONFIG_AUTO_FW_UPGRADE
+#if defined(RTCONFIG_AUTO_FW_UPGRADE) && !defined(BT10)
 	int rand_hr, rand_min;
 	char tmp_time_str[35] = {0};
 #endif
@@ -24121,7 +24159,7 @@ int init_nvram2(void)
 	}
 //	if(get_ASUS_privacy_policy_state(ASUS_PP_AUTOUPGRADE) == 0)
 //		nvram_set("webs_update_enable", "0");
-#ifdef RTCONFIG_AUTO_FW_UPGRADE
+#if defined(RTCONFIG_AUTO_FW_UPGRADE) && !defined(BT10)
 	/* To setup a random time 2-6 am */
 	rand_hr = get_urand_num(4);
 	rand_hr = rand_hr + 2;
@@ -24244,6 +24282,14 @@ int init_nvram2(void)
 
 	detect_vul_scan();
 	init_asus_pp_eula();
+#ifdef BT10
+	bt10_disable_online_updates();
+	nvram_unset("webs_state_info");
+	nvram_unset("webs_state_REQinfo");
+	nvram_unset("webs_state_url");
+	nvram_unset("webs_update_trigger");
+	nvram_unset("webs_notif_flag");
+#endif
 
 	return 0;
 }  // end of init_nvram2
@@ -25726,6 +25772,15 @@ def_boot_reinit:
 	}
 
 	update_rf_para();
+#endif
+
+#ifdef BT10
+	/* Decide after restoring NVRAM. WAN/VPN renewals cannot change this file. */
+	if (bt10_adguard_enabled()) {
+		unlink("/etc/resolv.conf");
+		if (symlink("/usr/share/adguardhome/resolv.conf", "/etc/resolv.conf"))
+			syslog(LOG_ERR, "BT10: failed to select local resolver");
+	}
 #endif
 
 	/* set hostname after nvram init */

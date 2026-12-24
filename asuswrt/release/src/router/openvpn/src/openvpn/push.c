@@ -334,6 +334,66 @@ send_push_request(struct context *c)
 
 #if P2MP_SERVER
 
+#if defined(ASUSWRT) && defined(__linux__)
+/* The vendor libvpn configuration generator is prebuilt. Apply the gateway
+ * DNS policy at the final server push, including imported/older profiles.
+ * Only a routing BT10 has this resolver symlink (see rc/init.c). */
+static void
+bt10_push_dns(struct context *c, struct gc_arena *gc, struct push_list *push_list)
+{
+    static const char resolver[] = "/usr/share/adguardhome/resolv.conf";
+    char target[sizeof(resolver)];
+    if (readlink("/etc/resolv.conf", target, sizeof(target)) != sizeof(resolver) - 1
+        || memcmp(target, resolver, sizeof(resolver) - 1) != 0)
+    {
+        return;
+    }
+
+    /* Parse exactly as the client does. A literal prefix match misses
+     * quoted arguments, tabs and repeated spaces in custom profiles. */
+    for (struct push_entry *e = c->options.push_list.head; e; e = e->next)
+    {
+        char *args[MAX_PARMS] = { 0 };
+        if (!e->enable
+            || parse_line(e->option, args, SIZE(args), "[BT10_DNS]", 1, D_PUSH_DEBUG, gc) < 2)
+        {
+            continue;
+        }
+
+        /* A 2.4 server can also relay 'dns server' to newer clients. */
+        const char *opt = !strncmp(args[0], "--", 2) ? args[0] + 2 : args[0];
+        if ((streq(opt, "dhcp-option") && (streq(args[1], "DNS") || streq(args[1], "DNS6")))
+            || (streq(opt, "dns") && streq(args[1], "server")))
+        {
+            e->enable = false;
+        }
+    }
+    in_addr_t addr = 0;
+    if (TUNNEL_TYPE(c->c1.tuntap) == DEV_TYPE_TUN)
+    {
+        addr = c->c1.tuntap->local;
+    }
+    else
+    {
+        /* A bridged TAP does not normally own an address. */
+        struct ifreq req = { .ifr_name = "br0" };
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd >= 0)
+        {
+            if (ioctl(fd, SIOCGIFADDR, &req) == 0)
+            {
+                addr = ntohl(((struct sockaddr_in *)&req.ifr_addr)->sin_addr.s_addr);
+            }
+            close(fd);
+        }
+    }
+    if (addr)
+    {
+        push_option_fmt(gc, push_list, M_USAGE, "dhcp-option DNS %s", print_in_addr_t(addr, 0, gc));
+    }
+}
+#endif
+
 /**
  * Prepare push options, based on local options and available peer info.
  *
@@ -351,6 +411,10 @@ prepare_push_reply(struct context *c, struct gc_arena *gc,
     struct tls_multi *tls_multi = c->c2.tls_multi;
     const char *const peer_info = tls_multi->peer_info;
     struct options *o = &c->options;
+
+#if defined(ASUSWRT) && defined(__linux__)
+    bt10_push_dns(c, gc, push_list);
+#endif
 
     /* ipv6 */
     if (c->c2.push_ifconfig_ipv6_defined && !o->push_ifconfig_ipv6_blocked)

@@ -1112,12 +1112,11 @@ static void task_reboot_schedule(void)
 					f_read_string("/tmp/reboot", reboot, sizeof(reboot));
 					f_read_string("/tmp/upgrade", upgrade, sizeof(upgrade));
 
-					if (safe_atoi(reboot) || safe_atoi(upgrade))
-						return;
-
-					nvram_set("sys_reboot_reason", "rbt_scheduler");
-					logmessage("reboot scheduler", "[%s] The system is going down for reboot\n", __FUNCTION__);
-					kill(1, SIGTERM);
+					if (!safe_atoi(reboot) && !safe_atoi(upgrade)) {
+						nvram_set("sys_reboot_reason", "rbt_scheduler");
+						logmessage("reboot scheduler", "[%s] The system is going down for reboot\n", __FUNCTION__);
+						kill(1, SIGTERM);
+					}
 				}
 			}
 		}

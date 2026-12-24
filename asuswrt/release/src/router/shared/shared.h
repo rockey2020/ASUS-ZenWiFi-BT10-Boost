@@ -2601,6 +2601,15 @@ static inline int guest_wlif(char *ifname)
 #endif
 
 #if defined(RTCONFIG_TCODE)
+#ifdef BT10
+/* CN overrides the probe host. AA changes the interval, threshold and timeout. */
+static inline int bt10_wan_probe_key(const char *name)
+{
+	return !strcmp(name, "dns_probe_host") || !strcmp(name, "wandog_interval") ||
+	       !strcmp(name, "wandog_maxfail") || !strcmp(name, "dns_probe_timeout");
+}
+#endif
+
 static inline int __is_tcode_country(char *tcode, char *cc)
 {
 	if (!tcode || !cc)
@@ -3704,9 +3713,16 @@ extern int illegal_ipv4_netmask(char *netmask);
 
 #define HTTPS_CA_JFFS  "/jffs/cert.tgz"
 
+/* Keep the defip reset path, NVRAM defaults and HTTPS certificate in sync. */
+#ifdef BT10
+#define DEFIP_LAN_PREFIX "192.168.123."
+#else
+#define DEFIP_LAN_PREFIX "192.168.50."
+#endif
+
 /* Same compile option for lan_ipaddr in shared/defaults.c */
-#if defined(RTN300) || defined(RTCONFIG_ALL_DEF_LAN50) || defined(RTN300)
-#define DEFAULT_LAN_IP_PARM	"-L", "192.168.50.1"
+#if defined(BT10) || defined(RTN300) || defined(RTCONFIG_ALL_DEF_LAN50)
+#define DEFAULT_LAN_IP_PARM	"-L", DEFIP_LAN_PREFIX "1"
 #elif defined(RTCONFIG_WIFI_SON) || defined(RTCONFIG_LYRA_HIDE)
 #define DEFAULT_LAN_IP_PARM	"-L", "192.168.72.1"
 #else

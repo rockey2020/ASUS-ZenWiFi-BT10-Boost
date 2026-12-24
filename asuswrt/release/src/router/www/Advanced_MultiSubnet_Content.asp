@@ -142,6 +142,10 @@ for(var i = 1; i < vlan_rulelist_row.length; i ++) {
 var restart_net_and_phy = 0; //0: just save nvram  1: restart service
 
 function initial(){
+	if(bt10AdGuardHome){
+		$("input[name=dhcp_dns]").prop("disabled", true).closest("tr").hide();
+		$("input[name=dhcp_dns1_x]").prop("disabled", true);
+	}
 	show_menu();
 	show_subnet_list();
 	parse_LanToLanRoute_to_object();

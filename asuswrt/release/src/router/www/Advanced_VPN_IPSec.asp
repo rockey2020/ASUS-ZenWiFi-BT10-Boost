@@ -122,6 +122,8 @@ var faq_href_android = "https://nw-dlcdnet.asus.com/support/forward.html?model=&
 var faq_href_port_forwarding = "https://nw-dlcdnet.asus.com/support/forward.html?model=&type=Faq&lang="+ui_lang+"&kw=&num=118";
 
 function initial(){
+	if(bt10AdGuardHome)
+		$("input[name=ipsec_dns1],input[name=ipsec_dns2]").attr("disabled", true).closest("tr").hide();
 	show_menu();
 
 	document.getElementById("ipsec_profile_1").value = ipsec_profile_1;
@@ -170,8 +172,8 @@ function initial(){
 		document.form.ipsec_dpd.value = editProfileArray[31];
 		settingRadioItemCheck(document.form.ipsec_dead_peer_detection, editProfileArray[32]);
 		var ipsec_samba_array = editProfileArray[37].split("<");
-		document.form.ipsec_dns1.value = ipsec_samba_array[1];
-		document.form.ipsec_dns2.value = ipsec_samba_array[2];
+		document.form.ipsec_dns1.value = bt10AdGuardHome ? "" : ipsec_samba_array[1];
+		document.form.ipsec_dns2.value = bt10AdGuardHome ? "" : ipsec_samba_array[2];
 		document.form.ipsec_wins1.value = ipsec_samba_array[3];
 		document.form.ipsec_wins2.value = ipsec_samba_array[4];
 	}

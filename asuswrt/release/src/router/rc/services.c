@@ -1566,6 +1566,7 @@ void start_dnsmasq(void)
 	char *lan_ifname, *lan_ipaddr;
 	char *value, *value2;
 	int /*i,*/ have_dhcp = 0;
+	const int adguard = bt10_adguard_enabled();
 #ifdef RTCONFIG_IPSEC
 	int unit;
 	char tmpStr[20];
@@ -1634,6 +1635,12 @@ void start_dnsmasq(void)
 
 	write_etc_hosts();
 
+#ifdef BT10
+	if (adguard)
+		start_bt10_adguard();
+	else
+		stop_bt10_adguard();
+#endif
 #ifdef RTCONFIG_REDIRECT_DNAME
 	if (nvram_invmatch("redirect_dname", "0") && access_point_mode()) {
 #ifdef RTCONFIG_DHCP_OVERRIDE
@@ -1765,36 +1772,40 @@ void start_dnsmasq(void)
 		fprintf(fp, "interface-name=norton.local,%s\n", lan_ifname);
 #endif /* __CONFIG_NORTON__ */
 
-	fprintf(fp, is_routing_enabled() ?
-		"no-resolv\n" :			// no resolv, use only additional list
-		"resolv-file=%s\n", dmresolv);	// the real stuff is here
-	fprintf(fp, "servers-file=%s\n"		// additional servers list
-		    "no-poll\n"			// don't poll resolv file
-		    "no-negcache\n"		// don't cace nxdomain
-		    "cache-size=%u\n"		// dns cache size
-		    "min-port=%u\n",		// min port used for random src port
-		dmservers, 1500, nvram_get_int("dns_minport") ? : 4096);
+	/* Disable only DNS. Keep the ASUS DHCP, RA and lease handlers. */
+	if (adguard)
+		fprintf(fp, "port=0\n");
+	else {
+		fprintf(fp, is_routing_enabled() ?
+			"no-resolv\n" :			// no resolv, use only additional list
+			"resolv-file=%s\n", dmresolv);	// the real stuff is here
+		fprintf(fp, "servers-file=%s\n"		// additional servers list
+			    "no-poll\n"			// don't poll resolv file
+			    "no-negcache\n"		// don't cace nxdomain
+			    "cache-size=%u\n"		// dns cache size
+			    "min-port=%u\n",		// min port used for random src port
+			dmservers, 1500, nvram_get_int("dns_minport") ? : 4096);
 
-	fprintf(fp, "addn-hosts=/etc/hosts\n");
+		fprintf(fp, "addn-hosts=/etc/hosts\n");
 
-	/* limit number of outstanding requests */
-	{
-		int max_queries = nvram_get_int("max_dns_queries");
-//#if defined(RTCONFIG_SOC_IPQ8064)
-		if (max_queries == 0)
-			max_queries = 1500;
-//#endif
-		if (max_queries)
-			fprintf(fp, "dns-forward-max=%d\n", max(150, min(max_queries, 10000)));
+		/* limit number of outstanding requests */
+		{
+			int max_queries = nvram_get_int("max_dns_queries");
+			if (max_queries == 0)
+				max_queries = 1500;
+			if (max_queries)
+				fprintf(fp, "dns-forward-max=%d\n", max(150, min(max_queries, 10000)));
+		}
 	}
 
 	/* lan domain */
 	value = nvram_conf_safe_get("lan_domain");
 	if (*value) {
-		fprintf(fp, "domain=%s\n"
-			    "expand-hosts\n", value);	// expand hostnames in hosts file
+		fprintf(fp, "domain=%s\n", value);
+		if (!adguard)
+			fprintf(fp, "expand-hosts\n");
 	}
-	if (nvram_get_int("dns_fwd_local") != 1) {
+	if (!adguard && nvram_get_int("dns_fwd_local") != 1) {
 		fprintf(fp, "bogus-priv\n"			// don't forward private reverse lookups upstream
 		            "domain-needed\n");			// don't forward plain name queries upstream
 		if (*value)
@@ -1914,15 +1925,19 @@ void start_dnsmasq(void)
 		fprintf(fp, "dhcp-option=lan,3,%s\n", value);
 
 		/* DNS server and additional router address */
-		value = nvram_conf_safe_get("dhcp_dns1_x");
-		value2 = nvram_conf_safe_get("dhcp_dns2_x");
-		if ((*value && inet_addr(value)) || (*value2 && inet_addr(value2)))
-			fprintf(fp, "dhcp-option=lan,6%s%s%s%s%s\n",
-				(*value && inet_addr(value) ? "," : ""),
-				(*value && inet_addr(value) ? value : ""),
-				(*value2 && inet_addr(value2) ? "," : ""),
-				(*value2 && inet_addr(value2) ? value2 : ""),
-				(nvram_match("dhcpd_dns_router","1") ? ",0.0.0.0" : ""));
+		if (adguard)
+			fprintf(fp, "dhcp-option=lan,6,%s\n", lan_ipaddr);
+		else {
+			value = nvram_conf_safe_get("dhcp_dns1_x");
+			value2 = nvram_conf_safe_get("dhcp_dns2_x");
+			if ((*value && inet_addr(value)) || (*value2 && inet_addr(value2)))
+				fprintf(fp, "dhcp-option=lan,6%s%s%s%s%s\n",
+					(*value && inet_addr(value) ? "," : ""),
+					(*value && inet_addr(value) ? value : ""),
+					(*value2 && inet_addr(value2) ? "," : ""),
+					(*value2 && inet_addr(value2) ? value2 : ""),
+					(nvram_match("dhcpd_dns_router","1") ? ",0.0.0.0" : ""));
+		}
 
 		/* LAN Domain */
 		value = nvram_conf_safe_get("lan_domain");
@@ -2080,7 +2095,7 @@ void start_dnsmasq(void)
 #endif
 
 #ifdef RTCONFIG_YANDEXDNS
-		if (nvram_get_int("yadns_enable_x")) {
+		if (!adguard && nvram_get_int("yadns_enable_x")) {
 			unsigned char ea[ETHER_ADDR_LEN];
 			char *name, *mac, *mode, *enable, *server[2];
 			char *nv, *nvp, *b;
@@ -2118,13 +2133,13 @@ void start_dnsmasq(void)
 #endif /* RTCONFIG_YANDEXDNS */
 
 #ifdef RTCONFIG_DNSFILTER
-		if (nvram_get_int("dnsfilter_enable_x"))
+		if (!adguard && nvram_get_int("dnsfilter_enable_x"))
 			dnsfilter_setup_dnsmasq(fp);
 #endif
 
 		/* DNS server */
-		value = nvram_conf_safe_get("ipv6_dns1_x");
-		value2 = nvram_conf_safe_get("ipv6_dns2_x");
+		value = adguard ? "" : nvram_conf_safe_get("ipv6_dns1_x");
+		value2 = adguard ? "" : nvram_conf_safe_get("ipv6_dns2_x");
 		const char *p = NULL, *p2 = NULL;
 		if ((*value && *(p = ipv6_address(value))) || (*value2 && *(p2 = ipv6_address(value2)))) {
 #if defined(RTCONFIG_IPV6) && (defined(RTAX82_XD6) || defined(RTAX82_XD6S) || defined(XD6_V2) || defined(ET12))
@@ -2135,8 +2150,12 @@ void start_dnsmasq(void)
 				(*value && *p ? value : "0.0.0.0"),
 				(*value && *p && *value2 && *p2 ? "," : ""),
 				(*value2 && *p2 ? value2 : ""));
-		} else
-			fprintf(fp, "dhcp-option=lan,option6:23,[::]\n");
+		} else {
+			/* Multi-prefix DHCPv6 Information Requests only carry the
+			 * interface tag, not necessarily the address-range tag. */
+			fprintf(fp, "dhcp-option=%s,option6:23,%s\n",
+				adguard ? lan_ifname : "lan", adguard ? "[fe80::]" : "[::]");
+		}
 
 		/* LAN Domain */
 		value = nvram_conf_safe_get("lan_domain");
@@ -2164,7 +2183,8 @@ void start_dnsmasq(void)
 		if (nvram_get_int("switch_stb_x") > 6 &&
 			nvram_match("switch_wantag", "movistar")) {
 			fprintf(fp, "dhcp-vendorclass=ial,IAL\n");
-			fprintf(fp, "dhcp-option=ial,6,172.26.23.3\n");
+			if (!adguard)
+				fprintf(fp, "dhcp-option=ial,6,172.26.23.3\n");
 			fprintf(fp, "dhcp-option=ial,240,:::::239.0.2.10:22222:v6.0:239.0.2.30:22222\n");
 		}
 #endif
@@ -2172,7 +2192,8 @@ void start_dnsmasq(void)
 		fprintf(fp, "no-dhcp-interface=%s\n", lan_ifname);
 
 #ifdef RTCONFIG_FINDASUS
-	fprintf(fp, "address=/findasus.local/%s\n", lan_ipaddr);
+	if (!adguard)
+		fprintf(fp, "address=/findasus.local/%s\n", lan_ipaddr);
 #endif
 #ifdef RTCONFIG_OPENVPN
 	write_ovpn_dnsmasq_config(fp);
@@ -2213,11 +2234,11 @@ void start_dnsmasq(void)
 
 #ifdef RTCONFIG_DNSSEC
 #ifdef RTCONFIG_DNSPRIVACY
-	if (nvram_get_int("dnspriv_enable") && nvram_get_int("dnssec_enable") == 2) {
+	if (!adguard && nvram_get_int("dnspriv_enable") && nvram_get_int("dnssec_enable") == 2) {
 		fprintf(fp, "proxy-dnssec\n");
 	} else
 #endif
-	if (nvram_get_int("dnssec_enable")) {
+	if (!adguard && nvram_get_int("dnssec_enable")) {
 		fprintf(fp, "trust-anchor=.,20326,8,2,E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n"
 		            "trust-anchor=.,38696,8,2,683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16\n"
 		            "dnssec\n");
@@ -2230,11 +2251,11 @@ void start_dnsmasq(void)
 			fprintf(fp, "dnssec-check-unsigned=no\n");
 	}
 #endif
-	if (nvram_match("dns_norebind", "1"))
+	if (!adguard && nvram_match("dns_norebind", "1"))
 		fprintf(fp, "stop-dns-rebind\n");
 
 	/* Instruct clients like Firefox to not auto-enable DoH */
-	n = nvram_get_int("dns_priv_override");
+	n = adguard ? -1 : nvram_get_int("dns_priv_override");
 	if ((n == 1) ||
 	    (n == 0 && (
 #ifdef RTCONFIG_DNSPRIVACY
@@ -2257,28 +2278,31 @@ void start_dnsmasq(void)
 	fprintf(fp, "script-arp\n");
 #endif
 #if defined(RTCONFIG_DNSMQ_USER)
-	if(*nvram_conf_safe_get("dnsmq_user_domain") && *nvram_conf_safe_get("dnsmq_user_ip"))
+	if (!adguard && *nvram_conf_safe_get("dnsmq_user_domain") && *nvram_conf_safe_get("dnsmq_user_ip"))
 		fprintf(fp, "address=/%s/%s\n", nvram_conf_safe_get("dnsmq_user_domain"), nvram_conf_safe_get("dnsmq_user_ip"));
 #endif
 
-	fprintf(fp, "edns-packet-max=1232\n");
+	if (!adguard)
+		fprintf(fp, "edns-packet-max=1232\n");
 
 	/* close fp move to the last */
 	fclose(fp);
 
-	/* Create resolv.conf with empty nameserver list */
-	f_write(dmresolv, NULL, 0, FW_APPEND, 0666);
-	/* Create resolv.dnsmasq with empty server list */
-	f_write(dmservers, NULL, 0, FW_APPEND, 0666);
+	if (!adguard) {
+		/* Create resolv.conf with empty nameserver list */
+		f_write(dmresolv, NULL, 0, FW_APPEND, 0666);
+		/* Create resolv.dnsmasq with empty server list */
+		f_write(dmservers, NULL, 0, FW_APPEND, 0666);
 
 #ifdef RTCONFIG_DNSPRIVACY
 #ifdef RTCONFIG_MULTILAN_CFG
-	_dprintf("%s: Do start_stubby(%d)\n", __FUNCTION__, sdn_idx);
-	start_stubby(sdn_idx);
+		_dprintf("%s: Do start_stubby(%d)\n", __FUNCTION__, sdn_idx);
+		start_stubby(sdn_idx);
 #else
-	start_stubby();
+		start_stubby();
 #endif
 #endif
+	}
 	eval("dnsmasq", "--log-async");
 
 #ifdef RTCONFIG_MULTILAN_CFG
@@ -2408,6 +2432,9 @@ void start_stubby(void)
 	} addr;
 
 	TRACE_PT("begin\n");
+
+	if (bt10_adguard_enabled())
+		return;
 
 	if (getpid() != 1) {
 		notify_rc("start_stubby");
@@ -4749,6 +4776,7 @@ int stop_8021x(void)
  */
 void write_static_leases(FILE *fp)
 {
+	const int adguard = bt10_adguard_enabled();
 	char *nv, *nvp, *b;
 	char *mac, *ip, *dns, *hostname;
 	char lan_if[IFNAMSIZ];
@@ -4830,6 +4858,8 @@ void write_static_leases(FILE *fp)
 		if (!ether_atoe(mac, ea))
 			continue;
 
+		if (adguard)
+			dns = NULL;
 		if (dns) {
 			struct in_addr in4;
 #ifdef RTCONFIG_IPV6
@@ -12962,6 +12992,10 @@ start_services(void)
 #if defined(RTCONFIG_MDNS)
 	start_mdns();
 #endif
+#ifdef BT10
+	start_bt10_singbox();
+	start_bt10_server();
+#endif
 	/* Link-up LAN ports after DHCP server ready. */
 	start_lan_port(0);
 #ifdef RTCONFIG_CROND
@@ -13465,6 +13499,11 @@ stop_services(void)
 	stop_dnsmasq(ALL_SDN);
 #else
 	stop_dnsmasq();
+#endif
+#ifdef BT10
+	stop_bt10_server();
+	stop_bt10_singbox();
+	stop_bt10_adguard();
 #endif
 #if defined(RTCONFIG_MDNS)
 	stop_mdns();
@@ -15551,6 +15590,30 @@ retry_prepare_cert_in_etc:
 }
 #endif	/* RTCONFIG_HTTPS */
 
+#ifdef BT10
+/* Reject the entire online upgrade transaction before stop_upgrade can
+ * tear down services. A verified local upload uses upgrade on its own. */
+static int bt10_online_upgrade(const char *events)
+{
+	char copy[256], *rest = copy, *entry;
+	strlcpy(copy, events, sizeof(copy));
+	while ((entry = strsep(&rest, ";")) != NULL) {
+		char *name = strtok_r(entry, " ", &entry);
+		if (!name) continue;
+		if (!strncmp(name, "start_", 6)) name += 6;
+		else if (!strncmp(name, "stop_", 5)) name += 5;
+		else if (!strncmp(name, "restart_", 8)) name += 8;
+
+		if (!strncmp(name, "webs_", 5) || !strcmp(name, "revert_fw") ||
+		    !strcmp(name, "rollback_upgrade") || !strcmp(name, "release_note") ||
+		    !strcmp(name, "revertfw_release_note") || !strcmp(name, "fw_check") ||
+		    !strcmp(name, "firmware_webs_update") || !strcmp(name, "firmware_check_update"))
+			return 1;
+	}
+	return 0;
+}
+#endif
+
 void handle_notifications(void)
 {
 	char nv[256], nvtmp[32], *cmd[8], *script;
@@ -15574,6 +15637,13 @@ void handle_notifications(void)
 	// maximum rc_service strlen is 256
 	strlcpy(nv, nvram_safe_get("rc_service"), sizeof(nv));
 	nvram_set("last_rc_service", nv);
+#ifdef BT10
+	if (bt10_online_upgrade(nv)) {
+		nvram_set("rc_service", "");
+		nvram_set("rc_service_pid", "");
+		return;
+	}
+#endif
 	nvptr = nv;
 again:
 	nvp = strsep(&nvptr, ";");
@@ -16257,7 +16327,9 @@ again:
 #ifndef RTCONFIG_PIPEFW
 			int sw = 0, r, ai_done = 0;
 			char upgrade_file[64] = "/tmp/linux.trx";
+#ifndef BT10
 			char *webs_state_info = nvram_safe_get("webs_state_info");
+#endif
 			char ai_upgrade_file[128] = "firmware/aisom.swu", webs_state_ai_info[64] = {0}, abs_ai_upgrade_file[128] = {0};
 			snprintf(webs_state_ai_info, sizeof(webs_state_ai_info), "%s", nvram_safe_get("webs_state_ai_info"));
 			snprintf(abs_ai_upgrade_file, sizeof(abs_ai_upgrade_file), "/ai/%s", ai_upgrade_file);
@@ -16320,6 +16392,7 @@ again:
 
 			limit_page_cache_ratio(90);
 
+#ifndef BT10
 			/* /tmp/linux.trx has the priority */
 			if (!f_exists(upgrade_file) && strlen(webs_state_info) > 5) {
 				snprintf(upgrade_file, sizeof(upgrade_file),
@@ -16332,6 +16405,7 @@ again:
 					webs_state_info+5);
 				_dprintf("upgrade file : %s \n", upgrade_file);
 			}
+#endif /* !BT10 */
 			/* flash it if exists */
 			if (f_exists(upgrade_file)) {
 				pre_firmware_upgrade(upgrade_file);
@@ -19115,7 +19189,11 @@ check_ddr_done:
 	}
 #endif
 #endif
-	else if(!strncmp(script, "webs_", 5) || !strncmp(script, "gobi_", 5))
+	else if (
+#ifndef BT10
+		!strncmp(script, "webs_", 5) ||
+#endif
+		!strncmp(script, "gobi_", 5))
 	{
 		if(action & RC_SERVICE_START) {
 #ifdef RTCONFIG_UIDEBUG // Left for UI debug
@@ -19130,7 +19208,7 @@ check_ddr_done:
 			start_script(count, cmd);
 		}
 	}
-#ifdef RTCONFIG_REVERTFW
+#if defined(RTCONFIG_REVERTFW) && !defined(BT10)
 	else if(strcmp(script, "revert_fw") == 0)
 	{
 		if(action & RC_SERVICE_START) {
@@ -19147,7 +19225,7 @@ check_ddr_done:
 		}
 	}
 #endif
-#ifdef RTCONFIG_ROLLBACKFW
+#if defined(RTCONFIG_ROLLBACKFW) && !defined(BT10)
 	else if(strcmp(script, "rollback_upgrade") == 0)
 	{
 		snprintf(nvtmp, sizeof(nvtmp), "rollback_upgrade.sh");
@@ -19163,7 +19241,7 @@ check_ddr_done:
 			upgrade_aqr113c_fw();
 	}
 #endif
-#ifdef RTCONFIG_REVERTFW
+#if defined(RTCONFIG_REVERTFW) && !defined(BT10)
 	else if(strcmp(script, "revert_fw") == 0)
 	{
 		if(action & RC_SERVICE_START) {
@@ -19350,6 +19428,12 @@ check_ddr_done:
 			handle_sdn_feature(ALL_SDN, SDN_FEATURE_ALL, action);
 		}
 
+#ifdef BT10
+		if (bt10_adguard_enabled()) {
+			start_bt10_adguard();
+			start_firewall(wan_primary_ifunit(), 0);
+		}
+#endif
 #ifdef RTCONFIG_FBWIFI
 		if (action & RC_SERVICE_STOP) {
 			stop_fbwifi();
@@ -19364,10 +19448,12 @@ check_ddr_done:
 	else if(strcmp(script, "sdn_del") == 0)
 	{
 		remove_sdn();
-	}
-	else if(strcmp(script, "sdn_del") == 0)
-	{
-		remove_sdn();
+#ifdef BT10
+		if (bt10_adguard_enabled()) {
+			start_bt10_adguard();
+			start_firewall(wan_primary_ifunit(), 0);
+		}
+#endif
 	}
 	else if(strcmp(script, "urlfilter_sdn") == 0)
 	{
@@ -19455,6 +19541,28 @@ check_ddr_done:
 		{
 			handle_sdn_feature(ALL_SDN, SDN_FEATURE_WAN, 0);
 		}
+	}
+#endif
+#ifdef BT10
+	else if (strcmp(script, "singbox") == 0)
+	{
+		if (action & RC_SERVICE_STOP) stop_bt10_singbox();
+		if (action & RC_SERVICE_START) start_bt10_singbox();
+		else if (action & RC_SERVICE_STOP) start_bt10_adguard();
+	}
+	else if (strcmp(script, "sbcore") == 0)
+	{
+		if (action & RC_SERVICE_START) apply_bt10_core();
+	}
+	else if (strcmp(script, "sbserver") == 0)
+	{
+		if (action & RC_SERVICE_STOP) stop_bt10_server();
+		if (action & RC_SERVICE_START) start_bt10_server();
+	}
+	else if (strcmp(script, "adguardhome") == 0)
+	{
+		if (action & RC_SERVICE_STOP) stop_bt10_adguard();
+		if (action & RC_SERVICE_START) start_bt10_adguard();
 	}
 #endif
 	else if (strcmp(script, "dnsmasq") == 0)
@@ -19582,6 +19690,9 @@ check_ddr_done:
 #endif
 			QOS_CONTROL();
 		}
+#ifdef BT10
+		bt10_singbox_reapply("firewall");
+#endif
 		nvram_set("restart_qo", "0");
 	}
 #if defined(RTCONFIG_HNS)
@@ -21331,6 +21442,7 @@ _dprintf("test 2. turn off the USB power during %d seconds.\n", reset_seconds[re
 		if(action&RC_SERVICE_STOP) stop_cfgsync();
 		if(action&RC_SERVICE_START) start_cfgsync();
 	}
+#ifndef BT10
 	else if (strcmp(script, "release_note")==0)
 	{
 		snprintf(nvtmp, sizeof(nvtmp), "webs_note.sh");
@@ -21342,8 +21454,9 @@ _dprintf("test 2. turn off the USB power during %d seconds.\n", reset_seconds[re
 		if(action&RC_SERVICE_STOP) stop_fw_check();
 		if(action&RC_SERVICE_START) start_fw_check();
 	}
+#endif /* !BT10 */
 #endif
-#ifdef RTCONFIG_REVERTFW
+#if defined(RTCONFIG_REVERTFW) && !defined(BT10)
 	else if (strcmp(script, "revertfw_release_note")==0)
 	{
 		snprintf(nvtmp, sizeof(nvtmp), "revert_note.sh");
@@ -21816,7 +21929,7 @@ _dprintf("test 2. turn off the USB power during %d seconds.\n", reset_seconds[re
 #endif
 	}
 #endif
-#ifdef RTCONFIG_CFGSYNC
+#if defined(RTCONFIG_CFGSYNC) && !defined(BT10)
 	else if (strcmp(script, "firmware_webs_update") == 0)
 	{
 		if (action & RC_SERVICE_STOP) stop_firmware_webs_update();
@@ -25456,6 +25569,7 @@ void stop_cfgsync(void)
 		killall_tk("cfg_client");
 }
 
+#ifndef BT10
 void start_fw_check(void)
 {
 	char *cmd[] = {"/usr/sbin/webs_update.sh", NULL};
@@ -25487,6 +25601,8 @@ void stop_firmware_webs_update(void)
 {
 	killall("firmware_webs_update", SIGTERM);
 }
+
+#endif /* !BT10 */
 
 void send_event_to_cfgmnt(int event_id)
 {

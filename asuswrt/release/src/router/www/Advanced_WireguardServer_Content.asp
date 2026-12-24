@@ -43,6 +43,8 @@ var wgsc_enable = '<% nvram_get("wgsc_enable"); %>';
 var wgsc_status = <% get_wgsc_status(); %>;
 
 function initial(){
+	if(bt10AdGuardHome)
+		$("input[name=wgs_dns]").attr("disabled", true).closest("tr").hide();
 	show_menu();
 
 	if (wgs_enable == '1') {

@@ -72,7 +72,10 @@ if(wan_proto_orig == "v6opt"){
 }
 
 var ipv6_unit = '0';
-function initial(){	
+function initial(){
+	// Keep the form elements for ASUS mode changes, but exclude them from submission.
+	if(bt10AdGuardHome)
+		$("#ipv6_dns_setting").wrap("<fieldset hidden disabled></fieldset>").find("input[type=text]").val("");
 	show_menu();	
 	document.getElementById("faq").href=faq_href;
 	if(!IPv6_Passthrough_support){

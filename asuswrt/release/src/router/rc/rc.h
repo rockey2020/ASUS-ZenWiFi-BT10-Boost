@@ -2569,9 +2569,36 @@ extern int dsld_main(int argc, char **argv);
 
 #endif
 
+#ifdef BT10
+/* AGH runs with its own primary group so that only its sockets can send
+ * upstream DNS. Leave the uid unchanged for port 53 and the root-owned workdir. */
+#define BT10_AGH_GID 45353
+#define BT10_DNS_IF_MAX (MTLAN_MAXINUM + 5) /* LAN, SDNs and four VPN server slots */
+extern int bt10_dns_interfaces(char names[][IFNAMSIZ]);
+extern int bt10_adguard_exec(void);
+#endif
+
 //services.c
 extern int write_etc_hosts();
 extern void write_static_leases(FILE *fp);
+#ifdef BT10
+#define bt10_adguard_enabled() (is_routing_enabled() && !nvram_match("re_mode", "1"))
+extern void start_bt10_adguard(void);
+extern void stop_bt10_adguard(void);
+extern void check_bt10_adguard(void);
+extern void start_bt10_singbox(void);
+extern void apply_bt10_core(void);
+extern int bt10_singbox_dns_ready(void);
+extern void stop_bt10_singbox(void);
+extern void start_bt10_server(void);
+extern void stop_bt10_server(void);
+extern void check_bt10_singbox(void);
+extern void bt10_disable_online_updates(void);
+extern void bt10_singbox_reapply(const char *path);
+#else
+#define bt10_adguard_enabled() 0
+#endif
+
 #ifdef RTCONFIG_DHCP_OVERRIDE
 extern int restart_dnsmasq(int need_link_DownUp);
 #endif

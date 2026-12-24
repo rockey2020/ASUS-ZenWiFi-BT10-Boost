@@ -174,6 +174,10 @@ function get_vlan_portlist(){
 }
 
 function initial(){
+	if(bt10AdGuardHome){
+		$("#DNSsetting").hide();
+		$("input[name^=wan10_dns], input[name^=wan11_dns]").prop("disabled", true);
+	}
 	show_menu();
 	if(!dsl_support) {
 		get_cloud_profiles();
@@ -584,6 +588,16 @@ function ISP_Profile_Selection(isp){
 
 
 function validForm(){
+	// Keypress filters don't run when the value is pasted.
+	function validVid(field) {
+		if (field.value === "") return true;
+		if (/^[0-9]{1,4}$/.test(field.value) && field.value >= 2 && field.value <= 4094)
+			return true;
+		alert("<#JS_validrange#> 2 <#JS_validrange_to#> 4094.");
+		field.focus();
+		field.select();
+		return false;
+	}
 	if (!dsl_support){
         if(document.form.switch_wantag.value == "manual"){
 			document.form.switch_stb_x.disabled = false;
@@ -596,13 +610,9 @@ function validForm(){
 			else
 				document.form.switch_stb_x.value = "6";
 
-			if(document.form.switch_wan0tagid.value.length > 0 && !validator.rangeNull(document.form.switch_wan0tagid, 2, 4094, ""))
-				return false;
-
-			if(document.form.switch_wan1tagid.value.length > 0 && !validator.rangeNull(document.form.switch_wan1tagid, 2, 4094, ""))
-				return false;
-
-			if(document.form.switch_wan2tagid.value.length > 0 && !validator.rangeNull(document.form.switch_wan2tagid, 2, 4094, ""))
+			if (!validVid(document.form.switch_wan0tagid) ||
+			    !validVid(document.form.switch_wan1tagid) ||
+			    !validVid(document.form.switch_wan2tagid))
 				return false;
 
 			if(document.form.switch_wan0prio.value.length > 0 && !validator.range(document.form.switch_wan0prio, 0, 7))
@@ -1141,13 +1151,13 @@ function save_connection_settings(){
 		}
 	}
 
-	if(document.form.wan_dnsenable_x_now.value == "0" && document.form.wan_proto_now.value != "dhcp" && document.form.wan_dns1_x_now.value == "" && document.form.wan_dns2_x_now.value == ""){
+	if(!bt10AdGuardHome && document.form.wan_dnsenable_x_now.value == "0" && document.form.wan_proto_now.value != "dhcp" && document.form.wan_dns1_x_now.value == "" && document.form.wan_dns2_x_now.value == ""){
 		document.form.wan_dns1_x_now.focus();
 		alert("<#IPConnection_x_DNSServer_blank#>");
 		return false;
 	}
 	
-	if(!document.form.wan_dnsenable_x_now.value == "1"){
+	if(!bt10AdGuardHome && !document.form.wan_dnsenable_x_now.value == "1"){
 		if(!valid_IP(document.form.wan_dns1_x_now, "DNS")) return false;  //DNS1
 		if(!valid_IP(document.form.wan_dns2_x_now, "DNS")) return false;  //DNS2
 	}

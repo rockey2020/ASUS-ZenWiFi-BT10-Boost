@@ -4381,6 +4381,12 @@ define RouterOptions
 		sed -i "/CONFIG_NF_CONNTRACK_EVENTS/d" $(1); \
 		echo "CONFIG_NF_CONNTRACK_EVENTS=y" >>$(1); \
 	fi;
+	if [ "$(BUILD_NAME)" = "BT10" ]; then \
+		for opt in ADGUARDDNS DNSQUERY_INTERCEPT DNSPRIVACY DNSFILTER YANDEXDNS DNSSEC DNSSEC_NETTLE DNSSEC_OPENSSL; do \
+			sed -i "/^\(# \)\?RTCONFIG_$${opt}\>/d" $(1); \
+			echo "# RTCONFIG_$${opt} is not set" >>$(1); \
+		done; \
+	fi;
 	if [ "$(ROUTERBOOST)" = "y" ]; then \
 		sed -i "/RTCONFIG_ROUTERBOOST/d" $(1); \
 		echo "RTCONFIG_ROUTERBOOST=y" >>$(1); \
@@ -6685,6 +6691,18 @@ fi;
 		echo "CONFIG_NETFILTER_XT_MATCH_SOCKET=m" >>$(1); \
 		sed -i "/CONFIG_NETFILTER_XT_TARGET_TPROXY/d" $(1); \
 		echo "CONFIG_NETFILTER_XT_TARGET_TPROXY=m" >>$(1); \
+	fi;
+	if [ "$(BUILD_NAME)" = "BT10" ]; then \
+		sed -i "/CONFIG_NETFILTER_XT_TARGET_REDIRECT\>/d" $(1); \
+		echo "CONFIG_NETFILTER_XT_TARGET_REDIRECT=y" >>$(1); \
+		sed -i "/CONFIG_NETFILTER_XT_MATCH_OWNER\>/d" $(1); \
+		echo "CONFIG_NETFILTER_XT_MATCH_OWNER=y" >>$(1); \
+		$(LINUXDIR)/scripts/config --file "$(strip $(1))" \
+			--enable XZ_DEC_ARM \
+			--enable TCP_CONG_BBR --disable DEFAULT_CUBIC --enable DEFAULT_BBR \
+			--set-str DEFAULT_TCP_CONG bbr \
+			--enable NET_SCH_FQ --enable NET_SCH_DEFAULT --enable DEFAULT_FQ \
+			--set-str DEFAULT_NET_SCH fq; \
 	fi;
 	if [ "$(OPENVPN)" = "y" ]; then \
 		sed -i "/CONFIG_TUN\>/d" $(1); \

@@ -14,6 +14,11 @@
 <link rel="stylesheet" type="text/css" href="css/confirm_block.css">
 <link rel="stylesheet" type="text/css" href="device-map/device-map.css">
 <style>
+.bt10-manual-fw #auto_upgrade_setting,
+.bt10-manual-fw #secur_stab_setting,
+.bt10-manual-fw #update_div,
+.bt10-manual-fw #check_beta_div,
+.bt10-manual-fw #fw_note5 { display: none !important; }
 .FormTable{
  	margin-top:10px;	
 }	
@@ -168,7 +173,14 @@ if(pipefw_support || urlfw_support){
 	var hndwr_status = '<% nvram_get("hndwr"); %>';
 }
 
-var webs_update_enable_orig = httpApi.nvramGet(["webs_update_enable"],1).webs_update_enable;
+// Keep local uploads available in every mode, including after an upgrade
+// that retained the original firmware's auto-update and beta preferences.
+var bt10ManualFirmware = based_modelid === "BT10";
+if(bt10ManualFirmware){
+	document.documentElement.classList.add("bt10-manual-fw");
+	afwupg_support = betaupg_support = revertfw_support = rbkfw_support = false;
+}
+var webs_update_enable_orig = bt10ManualFirmware ? "0" : httpApi.nvramGet(["webs_update_enable"],1).webs_update_enable;
 var webs_update_time_orig = httpApi.nvramGet(["webs_update_time"],1).webs_update_time;
 
 var update_time_hour_orig = webs_update_time_orig.split(":")[0].replace(/^0/, '');
@@ -303,6 +315,7 @@ function load_time_min(){
 	}
 }
 function save_update_enable(flag){
+	if(bt10ManualFirmware) return;
 	var hour_tmp="02";
 	var min_tmp="00";
 	
@@ -326,6 +339,7 @@ function save_update_enable(flag){
 	}
 }
 function change_beta_path(flag){
+	if(bt10ManualFirmware) return;
 	
 	document.firmware_form.webs_update_beta.value = (document.form.check_beta.checked)? 1:0;
 	document.firmware_form.webs_update_ts.value = "";
@@ -334,9 +348,17 @@ function change_beta_path(flag){
 
 function initial(){
 	show_menu();	
-	showDST();
-	load_time_hour();
-	load_time_min();
+	if(bt10ManualFirmware){
+		$("#auto_upgrade_setting, #secur_stab_setting, #fw_note5, form[name=firmware_form], form[name=start_update], form[name=revert_fw], form[name=rollback_fw]").remove();
+		$("#bt10_fw_notice").text(ui_lang === "CN"
+			? "BT10 Boost 已禁用华硕自动固件升级、安全升级和在线检查。请手动上传适用于本机的固件。"
+			: "BT10 Boost disables ASUS automatic firmware upgrades, security updates and online checks. Upload a compatible firmware file manually.").show();
+	}
+	else{
+		showDST();
+		load_time_hour();
+		load_time_min();
+	}
 	
 	document.getElementById("asus_link").href = Downloadlink;	//#FW_n2#
 	document.getElementById("asus_link2").href = helplink;	//#FW_desc0#
@@ -559,19 +581,23 @@ function initial(){
 			document.getElementById("sig_update_date").innerHTML = "&nbsp;&nbsp;"+transferTimeFormat(sig_update_t*1000);
 	}
 
-	if(cfg_sync_support){
+	if(!bt10ManualFirmware && cfg_sync_support){
 		if( (cfg_check == "7" && (cfg_upgrade == "1" || cfg_upgrade == "6" || cfg_upgrade == "8")) ||
 			(cfg_check == "0" && cfg_upgrade == "10") ){
 			startDownloading();
 		}
 	}
-	else{
+	else if(!bt10ManualFirmware){
 		if(webs_state_upgrade != "" && webs_state_upgrade != "1"){   //Show firmware is still downloading or fw upgrade loading bar if doing webs_upgrade.sh 
 			startDownloading();
 		}
 	}
 
-	if(no_update_support && exist_update==0){	//no live update in AiMesh
+	if(bt10ManualFirmware){
+		// AiMesh reconstructs the check row even when no live update is supported.
+		$("#update_div, #check_beta_div, #linkpage_div, #check_states, .checkNewFW").remove();
+	}
+	else if(no_update_support && exist_update==0){	//no live update in AiMesh
 		$("table").remove("#auto_upgrade_setting");
 		document.getElementById("update_div").style.display = "none";
 		if(document.getElementById("sig_ver_field").style.display=="none"){
@@ -704,6 +730,7 @@ function replace_isp_name(_str){
 var dead = 0;
 var note_display=0;	//formal path
 function detect_firmware(flag){
+	if(bt10ManualFirmware) return;
 	$.ajax({
 		url: '/detect_firmware.asp',
 		dataType: 'script',
@@ -778,6 +805,7 @@ function detect_firmware(flag){
 }
 
 function do_show_confirm(flag){
+	if(bt10ManualFirmware) return;
 
 					if(flag==1 || flag==2){
 						document.getElementById('update_scan').style.display="none";
@@ -817,6 +845,7 @@ function do_show_confirm(flag){
 }
 
 function cfgsync_firmware_check(){
+	if(bt10ManualFirmware) return;
 	$.ajax({
 			url: '/apply.cgi?action_mode=firmware_check',
 			dataType: 'script',
@@ -831,6 +860,7 @@ function cfgsync_firmware_check(){
 }
 
 function cfgsync_firmware_upgrade(){
+	if(bt10ManualFirmware) return;
 	$.ajax({
 			url: '/apply.cgi?action_mode=firmware_upgrade',
 			dataType: 'script',
@@ -845,6 +875,7 @@ function cfgsync_firmware_upgrade(){
 }
 
 function detect_update(){
+	if(bt10ManualFirmware) return;
 
 	document.getElementById('update_states').style.display="";
 	document.getElementById('update_states').innerHTML="<#check_proceeding#>";
@@ -1242,6 +1273,7 @@ function transferTimeFormat(time){
 }
 
 function show_offline_msg(_checkFlag) {
+	if(bt10ManualFirmware && _checkFlag) return;
 	if(!amesh_offline_flag && _checkFlag) {
 		$("#amas_update").css("display", "none");
 		$(".checkNewFW").css("display", "none");
@@ -1531,6 +1563,7 @@ function show_revertfw_release_note_result(_status) {
 		$(".confirm_block").children().find("#status_iframe").contents().find("#amas_release_note_hint").val("Previous version is currently unavailable.");/* untranslated */
 }
 function revert_fw_confirm(){
+	if(bt10ManualFirmware) return;
 	document.revert_fw.submit();
 }
 function check_reverfw_status(link) {
@@ -1679,6 +1712,7 @@ function close_rbk_selector() {
 	location.reload();
 }
 function rbk_fw_confirm(){
+	if(bt10ManualFirmware) return;
 	if($('input[name=rbk_opt]:checked').val() != undefined){
 		document.rollback_fw.model.value = httpApi.nvramGet(["webs_state_odm"],1).webs_state_odm;
 		document.rollback_fw.version.value = $('input[name=rbk_opt]:checked').val();
@@ -1944,6 +1978,7 @@ function get_mobile_fw_upgrade_status(){
 		  <div class="formfonttitle_help"><i onclick="show_feature_desc(`<#HOWTOSETUP#>`)" class="icon_help"></i></div>
 		  <div style="margin:10px 0 10px 5px;" class="splitLine"></div>
 		  <div class="formfontdesc"><strong><#FW_note#></strong>
+				<p id="bt10_fw_notice" style="display:none;"></p>
 				<ol>
 					<li><#FW_n0#></li>
 					<li><#FW_n1#></li>
@@ -1965,7 +2000,7 @@ function get_mobile_fw_upgrade_status(){
 				<td>
 					<div align="center" class="left" style="width:75px; float:left; cursor:pointer;" id="switch_webs_update_enable"></div>
 					<script type="text/javascript">
-						$('#switch_webs_update_enable').iphoneSwitch('<% nvram_get("webs_update_enable"); %>',
+						if(!bt10ManualFirmware) $('#switch_webs_update_enable').iphoneSwitch('<% nvram_get("webs_update_enable"); %>',
 								function () {
 									PolicyStatus()
                                         .then(data => {
@@ -2026,7 +2061,7 @@ function get_mobile_fw_upgrade_status(){
 				<td>
 					<div align="center" class="left" style="width:75px; float:left; cursor:pointer;" id="switch_security_update_enable"></div>
 					<script type="text/javascript">
-						$('#switch_security_update_enable').iphoneSwitch(httpApi.securityUpdate.get(),
+						if(!bt10ManualFirmware) $('#switch_security_update_enable').iphoneSwitch(httpApi.securityUpdate.get(),
 								function () {
 									//on
 									PolicyStatus()

@@ -309,6 +309,14 @@ else
 	rm -rf $(INSTALLDIR)/www/dashboard
 endif
 
+ifeq ($(BUILD_NAME),BT10)
+	# The ASUS dictionary tools discard non-ASCII text. Escape only the staging copies.
+	perl -CSD -pi -e 's/([^\x00-\x7f])/sprintf("&#%d;",ord($$1))/ge' $(INSTALLDIR)/www/Advanced_SingBox.asp
+	perl -CSD -pi -e 's/([^\x00-\x7f])/sprintf("\\u%04x",ord($$1))/ge' $(INSTALLDIR)/www/js/singbox.js $(INSTALLDIR)/www/js/bt10-adguard.js
+else
+	cd $(INSTALLDIR)/www && rm -f Advanced_SingBox.asp js/singbox.js css/singbox.css js/bt10-adguard.js
+endif
+
 ifeq ($(RTCONFIG_AUTODICT), y)
 	# now dict prep will generate necessary dict files to dest dir
 	rm -f $(INSTALLDIR)/www/*.dict
@@ -323,6 +331,12 @@ else
 	for F in $(wildcard *.dict); do \
 		./gendict.pl $(BUILD_NAME) $$F $(INSTALLDIR)/www/$$F; \
 	done
+endif
+ifeq ($(BUILD_NAME),BT10)
+	# Install the pinned local QR bundle after ASUS comment/dictionary processing.
+	cd $(TOP)/singbox/qr && sha256sum -c SHA256SUMS
+	install -d $(INSTALLDIR)/www/js/sbqr
+	install -m 0644 $(TOP)/singbox/qr/sbqr.js $(INSTALLDIR)/www/js/sbqr/
 endif
 	echo " WWW FOR $(BUILD_NAME)"
 

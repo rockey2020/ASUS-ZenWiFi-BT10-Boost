@@ -69,7 +69,7 @@ validate_oip() {
 RELOAD=0
 BACKUP=0
 ECC256=0
-DEFAULT_LAN_IP=192.168.50.1
+DEFAULT_LAN_IP=
 while [ -n "$1" ] ; do
 	case $1 in
 	-b)
@@ -110,6 +110,12 @@ while [ -n "$1" ] ; do
 	esac
 	shift
 done
+if [ -z "$DEFAULT_LAN_IP" ]; then
+	case "$(nvram get productid)" in
+		BT10) DEFAULT_LAN_IP=192.168.123.1 ;;
+		*) DEFAULT_LAN_IP=192.168.50.1 ;;
+	esac
+fi
 echo "RELOAD=${RELOAD} BACKUP=${BACKUP} ECC256=${ECC256} DEFAULT_LAN_IP=${DEFAULT_LAN_IP}"
 
 ONAME=`nvram get lan_hostname`

@@ -268,6 +268,14 @@ endif
 endif
 endif
 
+ifeq ($(BUILD_NAME),BT10)
+	# Omit online firmware fetchers even on incremental builds. Keep the
+	# local upload validator, its public key and the separate DPI updater.
+	$(RM) $(addprefix $(INSTALLDIR)/usr/sbin/,webs_update.sh webs_upgrade.sh webs_note.sh \
+		webs_download.sh webs_upgrade_enc.sh webs_update_enc.sh rollback_upgrade.sh \
+		revert_note.sh revert_upgrade.sh)
+endif
+
 	# remove comments, compress whitespace
 	sed 's/#.*//g;s/[ \t]\+/ /g;s/^[ \t]*//;s/[ \t]*$$//;/^$$/d' < rom/etc/services > $(INSTALLDIR)/rom/etc/services
 	sed 's/#.*//g;s/[ \t]\+/ /g;s/^[ \t]*//;s/[ \t]*$$//;/^$$/d' < rom/etc/protocols > $(INSTALLDIR)/rom/etc/protocols

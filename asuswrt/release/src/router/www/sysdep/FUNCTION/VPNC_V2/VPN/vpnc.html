@@ -1185,7 +1185,7 @@ function Get_Component_Setting_Profile(_type){
 		$interface_content_container.append(Get_Component_Input(address_parm));
 
 		var dns_server_parm = {"title":"<#LANHostConfig_x_LDNSServer1_itemname#> (<#feedback_optional#>)", "type":"text", "id":"wgc_dns", "need_check":false, "show_item":["wireguard"], "maxlength":128};/* untranslated */
-		$interface_content_container.append(Get_Component_Input(dns_server_parm));
+		if(!bt10AdGuardHome) $interface_content_container.append(Get_Component_Input(dns_server_parm));
 
 		var wgc_mtu_parm = {"title":"MTU (<#feedback_optional#>)", "type":"text", "id":"wgc_mtu", "need_check":false, "show_item":["wireguard"], "maxlength":4};
 		$interface_content_container.append(Get_Component_Input(wgc_mtu_parm));
@@ -3609,7 +3609,7 @@ function set_apply_btn_status(_obj, _data){
 						nvramSet_obj["wgc_nat"] = wgc_nat;
 						nvramSet_obj["wgc_priv"] = wgc_priv;
 						nvramSet_obj["wgc_addr"] = wgc_addr;
-						nvramSet_obj["wgc_dns"] = wgc_dns;
+						if(!bt10AdGuardHome) nvramSet_obj["wgc_dns"] = wgc_dns;
 						nvramSet_obj["wgc_mtu"] = wgc_mtu;
 						nvramSet_obj["wgc_ppub"] = wgc_ppub;
 						nvramSet_obj["wgc_psk"] = wgc_psk;
@@ -3630,7 +3630,7 @@ function set_apply_btn_status(_obj, _data){
 						nvramSet_obj["wgc_nat"] = "1";
 						nvramSet_obj["wgc_priv"] = ssk_wgc_priv;
 						nvramSet_obj["wgc_addr"] = "10.14.0.2/16";
-						nvramSet_obj["wgc_dns"] = "162.252.172.57,149.154.159.92";
+						if(!bt10AdGuardHome) nvramSet_obj["wgc_dns"] = "162.252.172.57,149.154.159.92";
 						nvramSet_obj["wgc_mtu"] = "";
 						nvramSet_obj["wgc_ppub"] = ssk_wgc_ppub;
 						nvramSet_obj["wgc_psk"] = "";
@@ -3866,7 +3866,7 @@ function set_del_profile(_obj, _data){
 					nvramSet_obj["wgc_nat"] = httpApi.nvramDefaultGet(["wgc_nat"]).wgc_nat;
 					nvramSet_obj["wgc_priv"] = httpApi.nvramDefaultGet(["wgc_priv"]).wgc_priv;
 					nvramSet_obj["wgc_addr"] = httpApi.nvramDefaultGet(["wgc_addr"]).wgc_addr;
-					nvramSet_obj["wgc_dns"] = httpApi.nvramDefaultGet(["wgc_dns"]).wgc_dns;
+					if(!bt10AdGuardHome) nvramSet_obj["wgc_dns"] = httpApi.nvramDefaultGet(["wgc_dns"]).wgc_dns;
 					nvramSet_obj["wgc_mtu"] = httpApi.nvramDefaultGet(["wgc_mtu"]).wgc_mtu;
 					nvramSet_obj["wgc_ppub"] = httpApi.nvramDefaultGet(["wgc_ppub"]).wgc_ppub;
 					nvramSet_obj["wgc_psk"] = httpApi.nvramDefaultGet(["wgc_psk"]).wgc_psk;
@@ -4494,34 +4494,36 @@ function validate_format(_obj){
 			return false;
 		}
 
-		var $wgc_dns = $(_obj).find("#wgc_dns");//IPv4, IPv6, host nmae
-		$wgc_dns.val($wgc_dns.val().replace(/\s+/g, ''));//remove space
-		if($wgc_dns.val().substr($wgc_dns.val().length-1) == ",")
-			$wgc_dns.val($wgc_dns.val().slice(0,-1));//remove last ","
-		if($wgc_dns.val() != ""){
-			var isValid_wgc_dns = "";
-			var wgc_dns_array = $wgc_dns.val().split(",");
-			$.each(wgc_dns_array, function(index, item){
-				if(valid_is_IP_format(item, "IPv4")){
-					isValid_wgc_dns = valid_IP_CIDR(item, "IPv4", "0");
-					if(isValid_wgc_dns.isError)
-						return false;
+		if(!bt10AdGuardHome){
+			var $wgc_dns = $(_obj).find("#wgc_dns");//IPv4, IPv6, host nmae
+			$wgc_dns.val($wgc_dns.val().replace(/\s+/g, ''));//remove space
+			if($wgc_dns.val().substr($wgc_dns.val().length-1) == ",")
+				$wgc_dns.val($wgc_dns.val().slice(0,-1));//remove last ","
+			if($wgc_dns.val() != ""){
+				var isValid_wgc_dns = "";
+				var wgc_dns_array = $wgc_dns.val().split(",");
+				$.each(wgc_dns_array, function(index, item){
+					if(valid_is_IP_format(item, "IPv4")){
+						isValid_wgc_dns = valid_IP_CIDR(item, "IPv4", "0");
+						if(isValid_wgc_dns.isError)
+							return false;
+					}
+					else if(valid_is_IP_format(item, "IPv6")){
+						isValid_wgc_dns = valid_IP_CIDR(item, "IPv6", "0");
+						if(isValid_wgc_dns.isError)
+							return false;
+					}
+					else{
+						isValid_wgc_dns = valid_domainName(item);
+						if(isValid_wgc_dns.isError)
+							return false;
+					}
+				});
+				if(isValid_wgc_dns.isError){
+					$wgc_dns.show_validate_hint(isValid_wgc_dns.errReason);
+					$wgc_dns.focus();
+					return false;
 				}
-				else if(valid_is_IP_format(item, "IPv6")){
-					isValid_wgc_dns = valid_IP_CIDR(item, "IPv6", "0");
-					if(isValid_wgc_dns.isError)
-						return false;
-				}
-				else{
-					isValid_wgc_dns = valid_domainName(item);
-					if(isValid_wgc_dns.isError)
-						return false;
-				}
-			});
-			if(isValid_wgc_dns.isError){
-				$wgc_dns.show_validate_hint(isValid_wgc_dns.errReason);
-				$wgc_dns.focus();
-				return false;
 			}
 		}
 
