@@ -66,8 +66,26 @@ class Advice(unittest.TestCase):
         with self.assertRaises(ValueError):
             advise(self.dirs)
 
+    def test_multigig_rates(self):
+        for speed, expected in [
+            (4000, (3_400_000, 2_800_000, 3_800_000)),
+            (10000, (8_500_000, 7_000_000, 9_500_000)),
+            # Measured throughput has 10% tolerance. Advice never exceeds 10 Gbit/s.
+            (11000, (9_350_000, 7_700_000, 10_000_000)),
+        ]:
+            with self.subTest(speed=speed):
+                target = speed * 70 // 100
+                for i in range(6):
+                    self.trial(i, speed=speed if i < 3 else target, target=target)
+                self.assertEqual(advise(self.dirs), expected)
+
+    def test_invalid_business_target(self):
+        self.trial(3, target=10001)
+        with self.assertRaisesRegex(ValueError, '业务速率无效'):
+            advise(self.dirs)
+
     def test_limits(self):
-        for speed in (9, 3000):
+        for speed in (9, 11001):
             for i in range(6):
                 self.trial(i, speed=speed if i < 3 else 5, target=5)
             with self.assertRaises(ValueError):

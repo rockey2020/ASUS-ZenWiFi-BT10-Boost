@@ -2,6 +2,29 @@
 
 [返回首页](../README.md) · [固件空间](updates.md#固件空间) · [回归测试](testing.md)
 
+## asus-2026.6 的构建范围
+
+从 [main 基线](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/65da1c8f722486a937173baf26cf4eb5c2c5634cd673330b46159454d8fd62e7)合入[本版代码](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/e09118042e88cfac331470b8fbe296a3a34e496c818443dcbf66ea5e35021395)。构建使用已核验的 [asus-2026.5 正式包](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.5)，其 SHA-256 见下节。发布提交仅更新文档、电脑端离线速率建议工具及其测试，不改变设备上运行的代码。见[软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.6/BT10-asus-2026.6-validation.md)。
+
+| 项目 | 值 |
+| --- | --- |
+| 运行时版本 | `3.0.0.6.102_39437-sb11410-asus-2026.6`，`RT_RCNO` 为 `NULL` |
+| 手动升级文件 | `BT10_3.0.0.6_102_39437-sb11410-asus-2026.6_nand_squashfs.pkgtb` |
+| 大小和 SHA-256 | 60,468,152 字节，`5ebe1dbf21f560ebfcae0face74589ba823d773ddfd9ce141dfc9450d8dbf928` |
+
+1. 在已配置的 BT10 构建树上用 ARMv7 softfp GCC 10.3.0 和 `BUILD_TIME="Thu Dec 24 20:34:36 UTC 2026"` 更新版本，编译 `libshared.so`、`rc`、`bt10-bhd` 和 `httpd`，移除符号。以该提交重新编译守护进程，比对二进制内容。
+2. 安装这四个 ARM 文件和回程脚本，将新监控和 MLO 信息同步至已按机型筛选的 AiMesh 页面，保留原有的 293 处翻译标记。编译范围为增量构建，沿用底包的启动镜像、内核、闭源无线组件和其余文件。
+3. 重新压缩 1 MiB 分块的 XZ/ARM SquashFS、生成 NAND FIT 并解包。核对 8 项 FIT 摘要、4,052 个路径、权限、属主、链接和内容差异。对成品执行[回归测试](testing.md#无线回程专项测试)。
+
+| 变动路径 | SHA-256 |
+| --- | --- |
+| `/sbin/rc` | `2d40d5a024e5b43be5bd41913106ca360dd618a37453e06a804a5712b2e431a4` |
+| `/usr/lib/libshared.so` | `5e4a3dff095758adc0a7f9a3045d3bb551b341f9f54d2c525e7a36f0245c4d4e` |
+| `/usr/sbin/bt10-backhaul-qos` | `fe9fc6c6efa62e5b014d42164c47fbbfa96995f9424c209b56841914f0aae389` |
+| `/usr/sbin/bt10-bhd` | `3668a38017ec9157a6765e7c7d3fc62827eb84772593fb307fc00e219aa95844` |
+| `/usr/sbin/httpd` | `f7855fb02fc25def727d91cea6a316b909f69fb7b09d025c56d6f7a9d798411c` |
+| `/www/aimesh/aimesh_topology.html` | `b348350ab44f1d95a199f5f5cbbb6c3d034a72198835bfb9e30228404012db5f` |
+
 ## asus-2026.5 的构建范围
 
 从 [main 基线](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/18bf5b8813adb4e68803cb89790adc7e58a8e844d7962e4c7ba655b5d4483cfb) 合入[本版代码](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/381387e33fd97757c06a34f2755f07f9a9f08ea15d18b81edddccc304ee463cc)，以 [asus-2026.4 正式包](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.4)为底包增量构建。底包 SHA-256 为 `4ec48249d827f051f8a37673c41803734d50017cf10a018ea48941662198c531`。发布标签在构建提交上只增加文档。见[软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.5/BT10-asus-2026.5-validation.md)。
@@ -112,14 +135,14 @@ git -C "$toolchain" checkout --detach 534d20bd56e90838e4aeeacfcd9cb80199545ac1
 
 ## 正式版编号
 
-重建已发布固件时，请检出对应标签，如 `asus-2026.5`。`main` 的内置规则会随[规则同步](updates.md#仓库同步)更新，单看 [VERSION](../VERSION) 无法确定规则内容。以下命令只读取当前检出的编号，无需查询 GitHub。
+重建已发布固件时，请检出对应标签，如 `asus-2026.6`。`main` 的内置规则会随[规则同步](updates.md#仓库同步)更新，单看 [VERSION](../VERSION) 无法确定规则内容。以下命令只读取当前检出的编号，无需查询 GitHub。
 
 ```bash
 python3 tools/bt10-version.py current
 python3 tools/bt10-version.py extendno
 ```
 
-本版分别输出 `asus-2026.5` 和 `39437-sb11410-asus-2026.5`。仅在准备**新的正式版**时，使用已登录的 GitHub CLI 查询 Releases，再写入新编号。
+本版分别输出 `asus-2026.6` 和 `39437-sb11410-asus-2026.6`。仅在准备**新的正式版**时，使用已登录的 GitHub CLI 查询 Releases，再写入新编号。
 
 ```bash
 python3 tools/bt10-version.py next
@@ -199,8 +222,8 @@ BBR 作用于路由器本机发送的 TCP 连接，例如 sing-box 的 TCP 出�
 | OpenSSL 1.1.1t | [ASUS 源码](../asuswrt/release/src/router/openssl-1.1/)保留原版本标识，采用 [Debian LTS DLA-4630-1](https://security-tracker.debian.org/tracker/DLA-4630-1) 的补丁，[回补 2026 年 6 月的安全修复](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/c59e50e2c257b0709b87b5a57dae60b4a719ae26b82bc01630ac59f339ed2524)。 |
 | AdGuard Home v1.0.3 | [上游归档、BT10 修改与配置](../asuswrt/release/src/router/adguardhome/) · [默认订阅来源](../asuswrt/release/src/router/adguardhome/SOURCES.txt) |
 | sing-box | [最低版本源码和二进制、下载校验机制](../asuswrt/release/src/router/singbox/SOURCES.md) · [本地二维码组件](../asuswrt/release/src/router/singbox/qr/SOURCES.md) |
-| 地区分流 | [IP Geolocation by DB-IP](https://db-ip.com/)。asus-2026.5 使用 Country Lite 2026-12，包含 250 个地区代码。[当前源码快照](../asuswrt/release/src/router/singbox/geo/snapshot.json) · [转换方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
-| 分流补强 | asus-2026.5 内置修订 3，包含 DustinWin 代理域名、中国大陆域名及 IP 和 Loyalsoldier 中国大陆 IP。[当前源码清单](../asuswrt/release/src/router/singbox/feeds/feeds.json) · [复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
+| 地区分流 | [IP Geolocation by DB-IP](https://db-ip.com/)。asus-2026.6 使用 Country Lite 2026-12，包含 250 个地区代码。[当前源码快照](../asuswrt/release/src/router/singbox/geo/snapshot.json) · [转换方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
+| 分流补强 | asus-2026.6 内置修订 3，包含 DustinWin 代理域名、中国大陆域名及 IP 和 Loyalsoldier 中国大陆 IP。[当前源码清单](../asuswrt/release/src/router/singbox/feeds/feeds.json) · [复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 
 华硕 GPL 源码 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。前面提取补件使用的是另一个原厂升级 ZIP。
 

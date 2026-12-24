@@ -8,6 +8,9 @@ from pathlib import Path
 import backhaul_stats as stats
 from lan_trial import private
 
+MIN_KBIT = 1_000
+MAX_KBIT = 10_000_000
+
 
 def require(ok, reason):
     if not ok:
@@ -20,7 +23,7 @@ def read_trial(folder):
     require(match, '无法识别 lan_trial 记录')
     seconds = int(match[1])
     target = 0 if match[2] == 'max' else int(match[2][:-1]) * 1000
-    require(30 <= seconds <= 300 and (match[2] == 'max' or 1000 <= target <= 10000000),
+    require(30 <= seconds <= 300 and (match[2] == 'max' or MIN_KBIT <= target <= MAX_KBIT),
             '时长或业务速率无效')
     raw = (folder / 'up.json').read_text()
     stats.iperf(raw)
@@ -48,7 +51,7 @@ def read_trial(folder):
         elapsed = stats.number(doc['end'][side]['seconds'], '传输时长')
         require(.95 * seconds <= elapsed <= 1.1 * seconds, '上行传输时长不符')
     speed = doc['end']['sum_received']['bits_per_second'] / 1000
-    require(0 < speed <= 11000000, '无有效吞吐')
+    require(0 < speed <= MAX_KBIT * 110 // 100, '无有效吞吐')
     if target:
         require(.9 * target <= speed <= 1.1 * target, '常规业务速率未稳定达到目标')
     p95 = []
@@ -94,13 +97,14 @@ def advise(folders):
         require(max(rates) <= 1.15 * min(rates), '吞吐波动超过 15%')
     minimum = min(speed for speed, _ in full)
     target = next(iter(targets))
-    require(minimum >= 10000 and target <= minimum * .7, '满载吞吐偏低或常规负载过高')
+    require(minimum >= 10000 and target * 100 <= minimum * 70, '满载吞吐偏低或常规负载过高')
     rises = [delta for _, delta in full]
     require(min(rises) >= 15 and max(rises) <= 2 * min(rises), '满载 P95 膨胀不明显或不稳定')
     require(max(delta for _, delta in normal) <= 5, '常规业务 P95 已恶化')
-    start = int(minimum * .85)
-    require(1000 <= start <= 2500000, '起点超出支持范围')
-    return start, int(minimum * .7), min(2500000, int(minimum * .95))
+    # Multiply before dividing so exact kbit/s boundaries survive rounding.
+    start = int(minimum * 85 / 100)
+    require(MIN_KBIT <= start <= MAX_KBIT, '起点超出支持范围')
+    return start, int(minimum * 70 / 100), min(MAX_KBIT, int(minimum * 95 / 100))
 
 
 def main():
