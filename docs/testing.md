@@ -31,6 +31,14 @@
 | 规则补测 | 对照 DB-IP 源数据复核镜像中 250 份地区规则的 IPv4、IPv6 地址范围。从归档数据重新编译 4 份补强规则，与镜像逐字节一致。 |
 | 实机待测 | 刷写、冷启动、无线组网和回程、硬件加速、紧急恢复。模拟结果不能确认这些行为。 |
 
+## 发布后的依赖核验
+
+在 `asus-2026.2` 正式包中，`/usr/lib/libcrypto.so.1.1` 的 SHA-256 为 `60f4e4d33fdf624f7df8c4cd67f57df906562b0b01d8afd1429f3288e8075d34`。按发布版编译参数从标签重建，结果逐字节相同。该库缺少 [CVE-2026-45447](https://openssl-library.org/news/secadv/20260609.txt) 的修复。检查 770 个 ELF 文件后，仅发现 `/usr/sbin/openssl` 直接动态导入 `PKCS7_verify`。这项检查无法排除间接调用，也不能确认网络服务可触发该问题。
+
+[`main` 的源码回补](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/c59e50e2c257b0709b87b5a57dae60b4a719ae26b82bc01630ac59f339ed2524)采用 [Debian LTS DLA-4630-1](https://security-tracker.debian.org/tracker/DLA-4630-1) 的生产补丁，包含上述高危项和同批 ASN.1、CMS 修复。保留 ASUS 的 1.1.1t 版本标识。增量构建时需重新编译 OpenSSL 并核验新镜像内的库，沿用旧根文件系统会保留旧库。修复后的 ARM 库通过附带正文和分离正文的签名验证，70 个直接依赖该库的可执行文件均通过动态加载检查。尚未实机刷写。
+
+curl HTTP 测试、jq 文档及 WireGuard 外部 Rust 测试使用独立的开发依赖。未在正式包中发现对应 Python 包或 Rust 测试程序。核对 curl 依赖时，需同时检查 `curl/tests` 与 `curl/tests/http` 的 GitHub 扫描记录。父目录扫描也会列入子目录的 `requirements.txt`，单独更新子目录后，旧快照可能仍出现在依赖图中。
+
 ## 校验并解包固件
 
 请检出 `asus-2026.2` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.2)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
