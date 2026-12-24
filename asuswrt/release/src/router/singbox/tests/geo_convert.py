@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Validate the on-router converter using the pinned DB-IP release and native sing-box.
 
-Usage: python3 -B geo_convert.py /path/to/sing-box dbip-country-lite-2026-12.csv.gz
+Usage: python3 -B geo_convert.py /path/to/sing-box CSV.gz
 Requires host zlib and OpenSSL development packages. No downloads or privileges.
 """
 import gzip
 import hashlib
+import ipaddress
+import json
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -41,12 +43,13 @@ def run(exe, archive, tmp):
     packed = archive.read_bytes()
     csv = gzip.decompress(packed)
     checksum = hashlib.sha1(csv).hexdigest()
-    assert checksum == "54e57bdfda449e0be2dc91c3331e1a6aa6f5d7ac", "Expected the pinned CSV"
+    pin = json.loads((GEO / "snapshot.json").read_bytes())
+    assert checksum == pin["csv_sha1"] and hashlib.sha256(packed).hexdigest() == pin["sha256"]
 
     good = tmp / "good"
     good.mkdir()
     assert sp.check_output([tool, archive, good], text=True).strip() == checksum
-    assert len(list(good.iterdir())) == 250
+    assert {p.name for p in good.iterdir()} == {p.name for p in (GEO/"rules").glob("*.srs")}
     for rule in (GEO / "rules").glob("*.srs"):
         actual = (good / rule.name).read_bytes()
         expected = rule.read_bytes()
@@ -72,20 +75,24 @@ def run(exe, archive, tmp):
     reject("second gzip member", packed + gzip.compress(b""))
     print("PASS gzip-only input, size limit, truncation, CRC and trailing data", flush=True)
 
+    # Mutate a real interior range, independent of monthly address assignments.
+    row = csv.split(b"\n", 2)[1].rstrip(b"\r")
+    left, right, _ = row.split(b",")
+    first = ipaddress.IPv4Address(left.decode())
     for label, new in [
-        ("gap", b"1.0.0.1,1.0.0.255,AU"),
-        ("overlap", b"0.255.255.255,1.0.0.255,AU"),
-        ("backwards", b"1.0.0.0,0.255.255.255,AU"),
-        ("mixed families", b"1.0.0.0,::1,AU"),
-        ("unknown region", b"1.0.0.0,1.0.0.255,XX"),
-        ("NUL", b"1.0.0.0,1.0.0.255,AU\0"),
+        ("gap", str(first + 1).encode() + b"," + right + b",AU"),
+        ("overlap", str(first - 1).encode() + b"," + right + b",AU"),
+        ("backwards", left + b"," + str(first - 1).encode() + b",AU"),
+        ("mixed families", left + b",::1,AU"),
+        ("unknown region", left + b"," + right + b",XX"),
+        ("NUL", row+b"\0"),
         ("long row", b"1" * 96),
     ]:
-        edited = csv.replace(b"1.0.0.0,1.0.0.255,AU", new, 1)
+        edited = csv.replace(row, new, 1)
         reject(label, gzip.compress(edited, compresslevel=1))
-    reject("missing region", gzip.compress(csv.replace(b",AD\n", b",AU\n"), compresslevel=1))
+    reject("missing region", gzip.compress(csv.replace(b",AD", b",AU"), compresslevel=1))
     reject("no IPv6", gzip.compress(csv[:csv.index(b"\n::,")+1], compresslevel=1))
-    reject("incomplete IPv6", gzip.compress(csv[:csv.rindex(b"\nfec0::,")+1], compresslevel=1))
+    reject("incomplete IPv6", gzip.compress(csv.rstrip(b"\r\n").rsplit(b"\n", 1)[0], compresslevel=1))
     reject("too few rows", gzip.compress(b"0.0.0.0,255.255.255.255,AU\n"
                                         b"::,ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,AU\n"))
     print("PASS address order, dual-stack coverage, invalid records and missing country", flush=True)

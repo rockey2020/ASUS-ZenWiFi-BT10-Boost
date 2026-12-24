@@ -3,13 +3,15 @@
 download (including the real sing-box check, fork/exec, files, locks, masked
 API, daily gate and generated config) runs unchanged in an isolated tree.
 
-python3 -B geo_update.py /path/to/sing-box dbip-country-lite-2026-12.csv.gz
+python3 -B geo_update.py /path/to/sing-box CSV.gz
 """
 import calendar
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import struct
 import subprocess as sp
@@ -21,6 +23,20 @@ import zlib
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent
 GEO = SOURCE / "geo"
+SNAPSHOT = json.loads((GEO/"snapshot.json").read_text())
+STORE = (GEO/"store.h").read_text()
+BUILTIN = int(re.search(r"^#define FEEDS_BUILTIN (\d+)", STORE, re.M)[1])
+BASE = datetime.date.fromisoformat(SNAPSHOT["month"] + "-01")
+assert re.search(r"^#define GEO_BUILTIN (\d+)", STORE, re.M)[1] == BASE.strftime("%Y%m")
+
+
+def month(offset):
+    years, index = divmod(BASE.month - 1 + offset, 12)
+    return BASE.replace(year=BASE.year + years, month=index + 1)
+
+
+NEXT = month(1).strftime("%Y-%m")
+AFTER = month(2).strftime("%Y-%m")
 BOX, ARCHIVE = [Path(s).resolve(strict=True) for s in sys.argv[1:]]
 
 CLOCK = r'''
@@ -74,7 +90,7 @@ int geo_fetch(const char *version, const char *dest, unsigned char digest[20]) {
         fclose(out);
         return 0;
     }
-    const char *sum="54e57bdfda449e0be2dc91c3331e1a6aa6f5d7ac";
+    const char *sum=getenv("CSV_SHA1");
     for (int i=0; i<20; i++) sscanf(sum+2*i,"%2hhx",digest+i);
     if (!strcmp(how,"checksum")) digest[0]^=1;
     return link(getenv("ARCHIVE"),dest);
@@ -95,6 +111,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Copy into the temporary filesystem, so the mock can use link(2).
     fixture = root/"source.gz"
     fixture.write_bytes(ARCHIVE.read_bytes())
+    assert hashlib.sha256(fixture.read_bytes()).hexdigest() == SNAPSHOT["sha256"]
     flags = ["cc","-std=gnu99","-Wall","-Wextra","-Werror","-O2","-Wl,--wrap=time",
              f'-DSB_ROOT="{root}"',f'-DSB_BINARY="{BOX}"',f'-DGEO_WORKER="{worker}"',
              f'-DSB_FEEDS_DIR="{SOURCE / "feeds"}"', f'-DSB_GEO_DIR="{GEO / "rules"}"']
@@ -104,9 +121,9 @@ with tempfile.TemporaryDirectory() as tmp:
             "-lz","-lcrypto","-o",worker],check=True)
     sp.run([*flags,HERE/"config.c",SOURCE/"config.c",root/"clock.c",
             *shlex.split(sdk),"-lssl","-lcrypto","-o",cli],check=True)
-    env = dict(os.environ,ARCHIVE=str(fixture),FETCH="good")
-    def clock(year, month, day=15):
-        env["WHEN"]=str(calendar.timegm(datetime.date(year,month,day).timetuple()))
+    env = dict(os.environ,ARCHIVE=str(fixture),FETCH="good",CSV_SHA1=SNAPSHOT["csv_sha1"])
+    def clock(offset, day=15):
+        env["WHEN"]=str(calendar.timegm(month(offset).replace(day=day).timetuple()))
     def call(body="get"):
         return sp.check_output([cli,body],env=env,text=True)
     def request(body=None,ok=True,notify=0):
@@ -131,11 +148,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert {"dw-cn", "dw-cnip", "ls-cn", "dw-proxy"} <= {s["tag"] for s in sets}
         return next(Path(s["path"]) for s in sets if s["tag"] == tag)
 
-    clock(2026,12)
+    clock(0)
     assert request()["geo"]["source"]=="builtin"
     request(dict(action="geo_update",url="https://example.com"),False)
     manual()
-    assert done("current")["version"]=="2026-12"
+    assert done("current")["version"]==SNAPSHOT["month"]
     assert not profile.exists() and not (root/"fetches").exists()
     request(dict(action="save",mode="both",port=7890,enabled=True,
                  outbound=dict(type="vless",uuid="e90dfacb-84ff-4369-8c96-a22cb4bda7ed",server="example.org",server_port=1080)),notify=1)
@@ -144,9 +161,9 @@ with tempfile.TemporaryDirectory() as tmp:
                  rules=[dict(country="CN",target=0)])),notify=1)
     original=profile.read_bytes()
     assert render()==GEO/"rules/CN.srs"
-    assert call("geo_version").strip()=="202612"
+    assert call("geo_version").strip()==BASE.strftime("%Y%m")
     print("PASS builtin, same-month skip, manual without nodes, fixed source, global vs regional controller")
-    clock(2027,1)
+    clock(1)
     env["FETCH"]="stall"
     (root/"stall").touch()
     call("schedule")
@@ -156,49 +173,49 @@ with tempfile.TemporaryDirectory() as tmp:
     assert render()==GEO/"rules/CN.srs"
     (root/"stall").unlink()
     info=done("updated")
-    assert info["version"]=="2027-01" and info["source"]=="jffs"
+    assert info["version"]==NEXT and info["source"]=="jffs"
     assert render()==folder/"geo-a/CN.srs"
-    assert call("geo_version").strip()=="202701"
+    assert call("geo_version").strip()==month(1).strftime("%Y%m")
     assert len(list((folder/"geo-a").glob("*.srs")))==250
-    assert (root/"fetches").read_text().splitlines()==["2027-01"]
+    assert (root/"fetches").read_text().splitlines()==[NEXT]
     old=marker.read_bytes()
     old_inode=marker.stat().st_ino
     call("schedule")
     assert request()["geo"]==info
-    clock(2027,1,16)
+    clock(1,16)
     call("schedule")
     assert done("current")["checked"]==int(env["WHEN"])
     assert marker.stat().st_ino==old_inode
     assert profile.read_bytes()==original
     print("PASS automatic rollover, mutex, daily check, no same-month flash writes or profile changes")
-    clock(2027,2)
+    clock(2)
     for mode, error in [("offline","download"), ("badfile","convert"), ("interrupt","interrupted"),
                         ("checksum","verify")]:
         env["FETCH"]=mode
         manual()
-        assert done("failed",error)["version"]=="2027-01"
+        assert done("failed",error)["version"]==NEXT
         assert marker.read_bytes()==old and render()==folder/"geo-a/CN.srs"
     before=(root/"fetches").read_bytes()
     call("schedule")
     assert (root/"fetches").read_bytes()==before and request()["geo"]["state"]=="failed"
-    clock(2027,2,16)
+    clock(2,16)
     env["FETCH"]="good"
     call("schedule")
-    assert done("updated")["version"]=="2027-02" and render()==folder/"geo-b/CN.srs"
+    assert done("updated")["version"]==AFTER and render()==folder/"geo-b/CN.srs"
     assert not (runtime/"country.csv.gz").exists() and not (runtime/"geo-stage").exists()
     print("PASS download, gzip, crash and checksum failures preserve active slot, next-day recovery")
-    clock(2027,1)
+    clock(1)
     manual()
-    assert done("failed","clock")["version"]=="2027-02"
+    assert done("failed","clock")["version"]==AFTER
     committed=marker.read_bytes()
     marker.write_bytes(bytes([committed[0]^1])+committed[1:])
     assert render()==GEO/"rules/CN.srs"
     marker.write_bytes(committed)
     (folder/"geo-b/CN.srs").write_bytes(b"damaged")
     assert render()==GEO/"rules/CN.srs"
-    clock(2027,2,17)
+    clock(2,17)
     manual()
-    assert done("updated")["version"]=="2027-02"
+    assert done("updated")["version"]==AFTER
     assert render()==folder/"geo-a/CN.srs" and profile.read_bytes()==original
     print("PASS clock rollback guard, damaged metadata and rule fallback, repaired slot, DNS/profile preserved")
 
@@ -250,7 +267,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert changed.read_bytes()!=packed
     call("schedule_feeds")
     assert request()["feeds"]["state"]=="current"
-    unchanged(5,-1)
+    unchanged(BUILTIN+3,-1)
     assert render("dw-cn")==SOURCE/"feeds/dw-cn.srs"
     request(dict(action="feeds_update"))
     changed_info=done("updated",key="feeds")
@@ -260,10 +277,19 @@ with tempfile.TemporaryDirectory() as tmp:
     print("PASS automatic regional feeds, independent daily check and manual supplemental switch")
     live_rule=folder/"feeds-a/dw-cn.srs"
     inode=live_rule.stat().st_ino
-    unchanged(8,0)
+    unchanged(BUILTIN+6,0)
     assert live_rule.stat().st_ino==inode
     print("PASS higher revision with identical rule bytes, no repeated marker writes, stale revisions rejected")
-    live=(folder/"feeds.active").read_bytes()
+    live=feeds_marker.read_bytes()
+    # A firmware upgrade supersedes a JFFS snapshot at or below its baseline.
+    # The supplemental digest covers the contents independently of the revision.
+    for revision in (BUILTIN-1, BUILTIN):
+        feeds_marker.write_bytes(struct.pack("=i", revision) + live[4:])
+        assert request()["feeds"]["source"] == "builtin"
+        assert render("dw-cn") == SOURCE/"feeds/dw-cn.srs"
+    feeds_marker.write_bytes(live)
+    assert render("dw-cn") == folder/"feeds-a/dw-cn.srs"
+    print("PASS newer firmware ignores older and equal JFFS revisions, keeps valid newer slots")
     # The mock uses hard links to temporary staging only. The active slot
     # contains a separate copy, exactly as in production.
     changed.write_bytes(b"invalid SRS")
@@ -275,14 +301,14 @@ with tempfile.TemporaryDirectory() as tmp:
     (root/"interrupt").unlink()
     assert (folder/"feeds.active").read_bytes()==live and render("dw-cn")==folder/"feeds-a/dw-cn.srs"
     changed.write_bytes(packed)
-    clock(2027,2,18)
+    clock(2,18)
     call("schedule_feeds")
     assert done("updated",key="feeds")["version"]==current
     assert render("dw-cn")==folder/"feeds-b/dw-cn.srs" and profile.read_bytes()==original
     (folder/"feeds-b/ls-cn.srs").write_bytes(b"broken")
     assert render("dw-cn")==SOURCE/"feeds/dw-cn.srs"
     saved=feeds_marker.read_bytes()
-    env["UNCHANGED_REVISION"]="3"
+    env["UNCHANGED_REVISION"]=str(BUILTIN+1)
     request(dict(action="feeds_update"))
     done("failed","verify","feeds")
     assert feeds_marker.read_bytes()==saved

@@ -4,6 +4,7 @@
 Optional arguments: the published dbip.json and its matching .csv.gz archive.
 GEO_CC, GEO_CURL_FLAGS and GEO_RUNNER select the SDK and ARM emulator.
 """
+import datetime
 import gzip
 import hashlib
 import http.server
@@ -159,7 +160,10 @@ class CDN(http.server.HTTPServer):
 
 def check(root, cdn):
     out = root/"archive"
-    month = "2026-12"
+    month = json.loads((GEO/"snapshot.json").read_text())["month"]
+    first = datetime.date.fromisoformat(month + "-01")
+    previous = (first - datetime.timedelta(days=1)).strftime("%Y-%m")
+    following = (first + datetime.timedelta(days=32)).strftime("%Y-%m")
     blob = gzip.compress(b"CSV\n", mtime=0)
     digest = hashlib.sha1(gzip.decompress(blob)).hexdigest()
     doc = dict(month=month, size=len(blob), sha256=hashlib.sha256(blob).hexdigest(), csv_sha1=digest)
@@ -180,12 +184,12 @@ def check(root, cdn):
     out.unlink()
     print("PASS jsDelivr only, verified TLS, proxy ignored, private archive and no overwrite")
 
-    for bad in ("2026-00", "2026-13", "2026-1", "2026-12?", "xxxx-xx", "2026-.."):
+    for bad in (month[:5]+"00", month[:5]+"13", month[:5]+"1", month+"?", "xxxx-xx", month[:5]+".."):
         run(-2, [], bad)
     for field in doc:
         cdn.replies[INDEX] = json.dumps({k:v for k,v in doc.items() if k!=field}).encode(), 200, True
         run(-2, [INDEX])
-    for wrong in [dict(month="2026-11"), dict(month="2027-01"), dict(month=month+"\0"),
+    for wrong in [dict(month=previous), dict(month=following), dict(month=month+"\0"),
                   dict(size=True), dict(size="24"), dict(size=0), dict(size=1.5),
                   dict(size=12*1024*1024+1), dict(size=2**32+len(blob)), dict(url="https://example.org"),
                   dict(sha256="g"*64), dict(sha256="C"*64), dict(sha256=doc["sha256"]+"\0"),

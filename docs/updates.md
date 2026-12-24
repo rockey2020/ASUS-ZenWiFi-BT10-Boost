@@ -64,11 +64,18 @@ GitHub Actions 按下表计划检查上游。任务可能排队或失败，CDN �
 | 计划时间（北京时间） | 发布分支 | 运行记录 |
 | --- | --- | --- |
 | 每天 11:27 | [bt10-core](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-core) | [主程序同步](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/actions/workflows/bt10-core.yml) |
-| 每天 16:41 | [bt10-rules](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-rules) | [规则同步](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/actions/workflows/bt10-rules.yml) |
+| 每天 16:41 | [main 内置规则](../asuswrt/release/src/router/singbox/) 和 [bt10-rules](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-rules) | [规则同步](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/actions/workflows/bt10-rules.yml) |
 
 补强规则同步使用 GitHub Actions 自动签发的令牌查询 DustinWin 和 Loyalsoldier 的 GitHub API，避免共用匿名请求额度。遇到限流时，脚本会按 GitHub 的提示在时限内重试。路由器无需配置令牌。
 
-规则推送成功后，工作流从 jsDelivr 核对文件大小、SHA-256 和清单。清单与发布分支不一致时，工作流会请求刷新缓存，再从路由器使用的原地址验证。若 CDN 验证失败，已推送的规则保留在 GitHub 上。维护者可以手动运行规则同步，即使上游没有变化也会重新验证 CDN。
+定时和手动运行都会检查 `main` 与 `bt10-rules`。即使上游内容未变，也会补齐落后的内置规则。每组规则通过校验后，工作流把两个分支的改动一次性推送。若远端分支已变化，推送会中止，避免覆盖其他提交。没有改动时不创建提交。
+
+- [内置地区库](../asuswrt/release/src/router/singbox/geo/snapshot.json)记录 DB-IP 月份和源文件摘要。换月时从同一份 CSV 生成 250 份 SRS，逐一核对 IPv4、IPv6 地址范围。
+- [内置补强清单](../asuswrt/release/src/router/singbox/feeds/feeds.json)与发布分支共用修订号。四份 SRS 直接取自发布数据，并由配套源文件重新编译比对。
+
+工作流从 jsDelivr 核对每组已通过检查的文件大小、SHA-256 和清单。清单滞后时请求刷新缓存，再从路由器使用的原地址验证。若 CDN 验证失败，任务会报错，GitHub 上的提交保留。再次运行会重新校验。
+
+**已发布的固件包保持原样。** 新同步的内置规则会进入此后从 `main` 构建的固件。已刷机的路由器可按上面的[规则库更新步骤](#地区与补强规则)获取在线版本。
 
 主程序和分流规则从 `cdn.jsdelivr.net` 下载，校验 HTTPS 证书、文件大小和摘要，拒绝重定向。主程序最低版本为 v1.14.10，固件内置该版本的 XZ 包大小、包和程序的 SHA-256。更高版本的校验值来自同一发布渠道的清单，需信任发布分支和 CDN。详情见[主程序来源与校验](../asuswrt/release/src/router/singbox/SOURCES.md)。
 

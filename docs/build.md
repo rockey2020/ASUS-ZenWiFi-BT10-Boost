@@ -37,7 +37,7 @@ git -C "$toolchain" checkout --detach 534d20bd56e90838e4aeeacfcd9cb80199545ac1
 
 ## 正式版编号
 
-[VERSION](../VERSION) 固定当前提交的发布标签。重建本版只需检查下面两个值，无需查询 GitHub 或重新编号。
+重建已发布固件时，请检出对应标签，如 `asus-2026.1`。`main` 的内置规则会随[规则同步](updates.md#仓库同步)更新，单看 [VERSION](../VERSION) 无法确定规则内容。以下命令只读取当前检出的编号，无需查询 GitHub。
 
 ```bash
 python3 tools/bt10-version.py current
@@ -123,8 +123,8 @@ BBR 作用于路由器本机发送的 TCP 连接，例如 sing-box 的 TCP 出�
 | ASUSWRT 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 源码 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
 | AdGuard Home v1.0.3 | [上游归档、BT10 修改与配置](../asuswrt/release/src/router/adguardhome/) · [默认订阅来源](../asuswrt/release/src/router/adguardhome/SOURCES.txt) |
 | sing-box | [最低版本源码和二进制、下载校验机制](../asuswrt/release/src/router/singbox/SOURCES.md) · [本地二维码组件](../asuswrt/release/src/router/singbox/qr/SOURCES.md) |
-| 地区分流 | [IP Geolocation by DB-IP](https://db-ip.com/)，Country Lite 2026-12，250 个地区代码。[转换方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
-| 分流补强 | DustinWin 代理域名、中国大陆域名及 IP，Loyalsoldier 中国大陆 IP。[快照和复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
+| 地区分流 | [IP Geolocation by DB-IP](https://db-ip.com/)。asus-2026.1 使用 Country Lite 2026-12，包含 250 个地区代码。[当前源码快照](../asuswrt/release/src/router/singbox/geo/snapshot.json) · [转换方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
+| 分流补强 | asus-2026.1 内置修订 2，包含 DustinWin 代理域名、中国大陆域名及 IP 和 Loyalsoldier 中国大陆 IP。[当前源码清单](../asuswrt/release/src/router/singbox/feeds/feeds.json) · [复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 
 华硕 GPL 源码 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。前面提取补件使用的是另一个原厂升级 ZIP。
 

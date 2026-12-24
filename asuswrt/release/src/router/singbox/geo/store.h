@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define GEO_BUILTIN 202612
-#define FEEDS_BUILTIN 2 /* first CDN manifest matches the bundled files */
+#define FEEDS_BUILTIN 2
 /* Keep digest order stable across firmware updates, independently of routing. */
 #define SB_CN_FEEDS "dw-cn dw-cnip ls-cn"
 #define SB_PROXY_FEED "dw-proxy"
@@ -180,9 +180,10 @@ static inline struct geo_marker feeds_active(int recheck)
 	struct geo_marker m;
 	unsigned char digest[32];
 	time_t now=time(NULL);
+	/* Firmware upgrades must not reactivate an older JFFS snapshot. */
 	if (geo_private(SB_DIR) && geo_read(FEEDS_MARKER,&m,sizeof(m)) &&
-	    ((m.version>=FEEDS_BUILTIN && m.slot==-1) ||
-	     (m.version>=1 && (m.slot==0 || m.slot==1) && geo_private(feeds_slot(m.slot))))) {
+	    m.version>FEEDS_BUILTIN && (m.slot==-1 ||
+	     ((m.slot==0 || m.slot==1) && geo_private(feeds_slot(m.slot))))) {
 		if (!recheck && verified<=now && now-verified<3600 && !memcmp(&cached,&m,sizeof(m)))
 			return m;
 		if (geo_digest(feeds_slot(m.slot),NULL,digest) && !memcmp(digest,m.digest,32)) {

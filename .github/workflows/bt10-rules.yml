@@ -19,55 +19,76 @@ jobs:
     # checkout v4 runs git init before fetching this SHA-256 repository.
     env:
       GIT_DEFAULT_HASH: sha256
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
-      - name: Check out the publisher and firmware region list
+      - name: Check out the publisher and firmware rule snapshots
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /tools/publish-bt10-rules.py
-            /tools/verify-bt10-rules-cdn.py
-            /asuswrt/release/src/router/singbox/geo/regions.h
-          persist-credentials: false
-      - name: Check out the distribution branch
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: bt10-rules
-          path: dist
-      - name: Verify the monthly DB-IP database
+            /tools/
+            /asuswrt/release/src/router/singbox/geo/
+            /asuswrt/release/src/router/singbox/feeds/
+      - name: Check out the distribution branch in the same repository
+        run: |
+          git fetch --no-tags --depth=1 origin refs/heads/bt10-rules
+          git worktree add --detach dist FETCH_HEAD
+          git -C dist sparse-checkout disable
+      - name: Verify and sync the monthly DB-IP database
         id: dbip
         continue-on-error: true
-        timeout-minutes: 4
-        run: python3 tools/publish-bt10-rules.py dist dbip
-      - name: Verify the DustinWin and Loyalsoldier set
+        timeout-minutes: 10
+        run: python3 -B tools/sync-bt10-builtins.py dist dbip
+      - name: Verify and sync the DustinWin and Loyalsoldier set
         id: feeds
         continue-on-error: true
         timeout-minutes: 8
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/publish-bt10-rules.py dist feeds
-      - name: Publish successful collections atomically
-        id: publish
-        working-directory: dist
+        run: python3 -B tools/sync-bt10-builtins.py dist feeds
+      - name: Publish verified firmware and distribution snapshots atomically
+        if: steps.dbip.outcome == 'success' || steps.feeds.outcome == 'success'
         env:
           DBIP: ${{ steps.dbip.outcome }}
           FEEDS: ${{ steps.feeds.outcome }}
         run: |
           set -eu
-          if [ "$DBIP" = success ]; then git add -- dbip.json dbip/; fi
-          if [ "$FEEDS" = success ]; then git add -- feeds.json feeds/; fi
-          if git diff --cached --quiet; then exit 0; fi
+          sb=asuswrt/release/src/router/singbox
+          if [ "$DBIP" = success ]; then
+            git add -- "$sb"/geo/{snapshot.json,SHA256SUMS,NOTICE.txt} "$sb/geo/rules/*.srs"
+            git -C dist add -- dbip.json 'dbip/*.csv.gz'
+            if [ -f dist/dbip/history.json ]; then git -C dist add -- dbip/history.json; fi
+          fi
+          if [ "$FEEDS" = success ]; then
+            git add -- "$sb"/feeds/{feeds.json,SHA256SUMS,NOTICE.txt,dw-cn.srs,dw-cnip.srs,dw-proxy.srs,ls-cn.srs} \
+              "$sb"/feeds/source/{SHA256SUMS,dw-cn.json.gz,dw-cnip.json.gz,dw-proxy.json.gz,ls-cn.txt.gz}
+            git -C dist add -- feeds.json 'feeds/*.srs' 'feeds/source/*.json.gz'
+            if [ -f dist/feeds/history.json ]; then git -C dist add -- feeds/history.json; fi
+          fi
+          git add -- "$sb/geo/store.h"
+          # Refuse a stale checkout or a deleted branch, even for a one-sided catch-up.
+          refs=$(git ls-remote --heads origin refs/heads/main refs/heads/bt10-rules)
+          check_tip() {
+            if ! grep -Fxq "$(git -C "$1" rev-parse HEAD)"$'\t'"refs/heads/$2" <<< "$refs"; then
+              echo "::error::Branch $2 moved or disappeared during synchronization"
+              exit 1
+            fi
+          }
+          check_tip . main
+          check_tip dist bt10-rules
+          if git diff --cached --quiet && git -C dist diff --cached --quiet; then exit 0; fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Publish verified BT10 routing rules'
-          git push origin HEAD:refs/heads/bt10-rules
-          echo 'published=true' >> "$GITHUB_OUTPUT"
+          if ! git diff --cached --quiet; then
+            git commit -m 'Sync bundled BT10 routing rules'
+          fi
+          if ! git -C dist diff --cached --quiet; then
+            git -C dist commit -m 'Publish verified BT10 routing rules'
+          fi
+          dist_commit=$(git -C dist rev-parse --verify HEAD)
+          git push --atomic origin HEAD:refs/heads/main "${dist_commit:?}:refs/heads/bt10-rules"
       - name: Verify published rules on jsDelivr
-        if: >-
-          success() &&
-          (github.event_name == 'workflow_dispatch' || steps.publish.outputs.published == 'true') &&
-          (steps.dbip.outcome == 'success' || steps.feeds.outcome == 'success')
+        if: steps.dbip.outcome == 'success' || steps.feeds.outcome == 'success'
         timeout-minutes: 3
         run: >-
           python3 tools/verify-bt10-rules-cdn.py dist

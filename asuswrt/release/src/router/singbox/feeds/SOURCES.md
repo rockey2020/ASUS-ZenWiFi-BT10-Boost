@@ -1,93 +1,87 @@
 # BT10 supplemental rule snapshots
 
-The firmware contains four independent, unmodified SRS files. The local names
-identify their publishers. The build verifies [SHA256SUMS](SHA256SUMS)
-before installing the data, [notice](NOTICE.txt) and two license texts.
-Building the firmware does not contact either upstream repository.
+[feeds.json](feeds.json) records the exact `bt10-rules` revision, byte count
+and SHA-256 of each bundled SRS file. It is copied from the distribution
+branch. The firmware build uses these local snapshots without downloading
+rules or running a compiler. [install.sh](install.sh) verifies
+[SHA256SUMS](SHA256SUMS) before copying the four binaries, [attribution](NOTICE.txt)
+and two license texts. The manifest stays in the source tree.
 
-| Local file | Publisher and upstream file | Snapshot contents |
+| Bundled file | Upstream path | Content |
 | --- | --- | --- |
-| dw-cn.srs | [DustinWin cn.srs](https://github.com/DustinWin/ruleset_geodata/blob/445504b9ac6552b02183f81c2c2aa69fd161c3cc/cn.srs) | 401 exact domains and 108,125 suffixes |
-| dw-cnip.srs | [DustinWin cnip.srs](https://github.com/DustinWin/ruleset_geodata/blob/445504b9ac6552b02183f81c2c2aa69fd161c3cc/cnip.srs) | 6,402 IPv4 and 3,120 IPv6 prefixes |
-| dw-proxy.srs | [DustinWin proxy.srs](https://github.com/DustinWin/ruleset_geodata/blob/445504b9ac6552b02183f81c2c2aa69fd161c3cc/proxy.srs) | 91 exact domains and 25,834 suffixes |
-| ls-cn.srs | [Loyalsoldier srs/cn.srs](https://github.com/Loyalsoldier/geoip/blob/8ab0c3ed11e36face92230aebb10ef45c22c7df7/srs/cn.srs) | 4,134 IPv4 and 1,293 IPv6 prefixes |
+| dw-cn.srs | DustinWin `cn.srs` | Mainland China domains and suffixes |
+| dw-cnip.srs | DustinWin `cnip.srs` | Mainland China IP networks |
+| dw-proxy.srs | DustinWin `proxy.srs` | Proxy domains and suffixes |
+| ls-cn.srs | Loyalsoldier `srs/cn.srs` | BGP-announced Mainland China IP networks |
 
 ## Provenance and redistribution
 
-[DustinWin/ruleset_geodata](https://github.com/DustinWin/ruleset_geodata)
-publishes the [sing-box-ruleset assets](https://github.com/DustinWin/ruleset_geodata/releases/tag/sing-box-ruleset).
-The bundled SRS files and matching JSON sources come from revision
-`445504b9ac6552b02183f81c2c2aa69fd161c3cc` (2026-12-22).
-The repository publishes [GNU GPL version 3](GPL-3.0.txt).
-Keep the corresponding source, reproduction script and license available
-when redistributing the compiled files.
+The [publisher](../../../../../../tools/publish-bt10-rules.py) verifies the
+DustinWin release digests for the SRS and JSON files, and the Loyalsoldier
+Git blob ID for the SRS. The [distribution branch](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-rules)
+stores each SRS as `feeds/<sha256>.srs`. The bundled copies retain the
+upstream bytes under local filenames.
 
-The [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) release branch snapshot at
-`8ab0c3ed11e36face92230aebb10ef45c22c7df7` is dated 2026-12-17.
-The repository publishes [CC BY-SA 4.0](CC-BY-SA-4.0.txt). Retain attribution
-and the license when redistributing. The `cn` category uses BGP-announced
-prefixes from [gaoyifan/china-operator-ip](https://github.com/gaoyifan/china-operator-ip).
-The DustinWin and Loyalsoldier IP lists overlap and can differ from the
-locations assigned by DB-IP. Domain suffixes in different categories can
-also overlap.
+- [DustinWin/ruleset_geodata](https://github.com/DustinWin/ruleset_geodata/releases/tag/sing-box-ruleset)
+  distributes the three `dw-` rules under [GPL v3](GPL-3.0.txt). Each
+  corresponding archive in [source/](source/) is a copy of
+  `feeds/source/<srs-sha256>.json.gz` from the distribution branch. Keep the
+  corresponding sources, reproduction script and license available.
+- [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip/tree/release/srs)
+  distributes `srs/cn.srs` under [CC BY-SA 4.0](CC-BY-SA-4.0.txt) using
+  data from [gaoyifan/china-operator-ip](https://github.com/gaoyifan/china-operator-ip).
+  [ls-cn.txt.gz](source/ls-cn.txt.gz) contains equivalent CIDR text
+  reconstructed by decompiling the bundled SRS. It preserves the ordered
+  IP prefixes for recompilation. The original upstream text was not copied.
+  Retain attribution and the license when redistributing.
+
+IP and domain lists may overlap. IP assignments can differ from the
+[DB-IP geographic data](../geo/SOURCES.md).
 
 ## Offline reproduction
 
-The [source directory](source/) stores the three corresponding DustinWin JSON
-files and the Loyalsoldier CIDR text, each compressed with `gzip -n -9`.
-The [source checksums](source/SHA256SUMS) cover the archived bytes.
-Use Python 3 and a host [sing-box 1.14.10](../geo/SOURCES.md) executable.
-From this directory, the following checks reconstruct all four original
-SRS files and compare every byte. The optional second argument checks the
-files extracted from a firmware image.
+Use Python 3.9+ and the [sing-box v1.14.10 Linux amd64 executable](../geo/SOURCES.md).
+From this directory, set `SING_BOX` to its absolute path. The verifier
+reconstructs the three JSON rule sets and a version 1 `ip_cidr` rule
+from the CIDR list, then compares all four compiled SRS files byte for byte.
 
 ```sh
 sha256sum -c SHA256SUMS
 sha256sum -c source/SHA256SUMS
 python3 -B verify.py "$SING_BOX"
-python3 -B verify.py "$SING_BOX" "$ROOTFS/usr/share/sing-box/feeds"
 ```
 
-The DustinWin JSON uses source format version 5. The compiler emits SRS
-version 2 for the fields present here. For Loyalsoldier the script places
-the ordered lines of `text/cn.txt` in one version 1 `ip_cidr` rule. The
-result is identical to the published SRS version 1 file.
+To verify a staged build or extracted image of this same snapshot,
+run `python3 -B verify.py "$SING_BOX" "$ROOTFS/usr/share/sing-box/feeds"`.
+For a released image, check out its firmware tag before comparing files.
+
+## Refreshing the bundled snapshot
+
+Set `DIST` to a verified checkout of the `bt10-rules` branch. Use a clean
+working copy of the firmware source. Run from this directory.
+
+```sh
+python3 -B sync.py "$DIST" "$SING_BOX"
+python3 -B test_sync.py "$SING_BOX"
+```
+
+[sync.py](sync.py) verifies both local checksum lists, the distribution
+manifest, and the objects named by their SHA-256 digests. An identical
+manifest requires matching SRS files and DustinWin source archives. In
+that case the script exits without running a compiler or writing files.
+For a changed snapshot it checks the compiler SHA-256, reconstructs the
+Loyalsoldier CIDRs, and stages and recompiles all four rules before
+replacing changed files. It rejects older revisions and conflicting
+content at the same revision. The caller updates
+[`FEEDS_BUILTIN`](../geo/store.h) to the manifest revision in the same
+firmware commit.
 
 ## Runtime updates
 
-The [publisher](../../../../../../tools/publish-bt10-rules.py) checks both upstreams
-and mirrors one complete set per revision. Revision 2 matches the four bundled files.
-Keep [`FEEDS_BUILTIN`](../geo/store.h) in sync when refreshing the snapshot.
-The router downloads
-[feeds.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/feeds.json)
-and only the changed `feeds/<sha256>.srs` objects from jsDelivr over HTTPS.
-It rejects redirects, stale revisions, same-revision changes to valid data,
-and incomplete or mismatched objects. The worker verifies the combined
-candidate before switching slots. The two manifests are independent.
-If the device skips an intermediate update and returns to identical content,
-it advances only the revision marker. See the
-[distribution branch](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-rules)
-for the corresponding DustinWin JSON sources and license texts.
-
-## Fetching the same upstream files for offline reproduction
-
-Run from this directory while the upstream commits are available. The
-publishers may replace generated branch history. The archived source
-above remains usable independently of those branches.
-
-```sh
-set -eu
-tmp=$(mktemp -d)
-dw=https://raw.githubusercontent.com/DustinWin/ruleset_geodata/445504b9ac6552b02183f81c2c2aa69fd161c3cc
-lsrepo=https://raw.githubusercontent.com/Loyalsoldier/geoip/8ab0c3ed11e36face92230aebb10ef45c22c7df7
-for file in cn cnip proxy; do
-    curl -fsS "$dw/$file.srs" -o "$tmp/$file.srs"
-    cmp "$tmp/$file.srs" "dw-$file.srs"
-    curl -fsS "$dw/$file.json" -o "$tmp/$file.json"
-    gzip -dc "source/dw-$file.json.gz" | cmp - "$tmp/$file.json"
-done
-curl -fsS "$lsrepo/srs/cn.srs" -o "$tmp/ls-cn.srs"
-cmp "$tmp/ls-cn.srs" ls-cn.srs
-curl -fsS "$lsrepo/text/cn.txt" -o "$tmp/ls-cn.txt"
-gzip -dc source/ls-cn.txt.gz | cmp - "$tmp/ls-cn.txt"
-```
+The router reads [feeds.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/feeds.json)
+and downloads only changed SRS objects over HTTPS. It rejects redirects,
+stale revisions, same-revision changes to valid data, and incomplete or
+mismatched objects. The worker verifies the combined candidate before
+switching slots. If the device skips an intermediate revision and the
+newest content matches its active files, it advances only the revision
+marker. These checks run independently of DB-IP updates.

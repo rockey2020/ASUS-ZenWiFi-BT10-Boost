@@ -178,10 +178,11 @@ python3 -B singbox/tests/hysteria_client.py "$SING_BOX" "${HYSTERIA:?}"
 
 ### 地区库与补强规则
 
-使用同一主机版 sing-box。将 `DBIP_CSV` 指向[复现说明](../asuswrt/release/src/router/singbox/geo/SOURCES.md)中的 2026-12 CSV.gz 文件。地区更新测试在临时目录中回放归档和模拟月份。
+使用[复现说明](../asuswrt/release/src/router/singbox/geo/SOURCES.md)中锁定的 Linux amd64 版 sing-box 1.14.10。将 `SING_BOX` 指向该程序，`DBIP_CSV` 指向与[当前快照](../asuswrt/release/src/router/singbox/geo/snapshot.json)匹配的 CSV.gz 文件。地区更新测试在临时目录中回放归档和模拟月份。
 
 ```bash
 python3 -B singbox/feeds/verify.py "${SING_BOX:?}"
+python3 -B singbox/feeds/test_sync.py "$SING_BOX"
 python3 -B singbox/geo/verify.py "$SING_BOX" "${DBIP_CSV:?}"
 python3 -B singbox/tests/feeds.py
 python3 -B singbox/tests/geo_fetch.py
@@ -189,7 +190,7 @@ python3 -B singbox/tests/geo_convert.py "$SING_BOX" "${DBIP_CSV:?}"
 python3 -B singbox/tests/geo_update.py "$SING_BOX" "$DBIP_CSV"
 ```
 
-若已解包正式版，可直接复核镜像内的规则。以下命令会逐一对比四份补强规则的文件摘要和全部地区的 IPv4、IPv6 地址范围。
+核对已发布镜像时，请先检出该固件的标签并使用对应月份的 CSV。`main` 的规则可能已更新，直接比对会得到不同的摘要。以下命令检查四份补强规则和全部地区的 IPv4、IPv6 地址范围。
 
 ```bash
 python3 -B singbox/feeds/verify.py "${SING_BOX:?}" "${ROOTFS:?}/usr/share/sing-box/feeds"
@@ -198,13 +199,18 @@ python3 -B singbox/geo/verify.py "$SING_BOX" "${DBIP_CSV:?}" "$ROOTFS/usr/share/
 
 ### 本地复现规则发布
 
-回到仓库根目录，将 `DIST` 指向已有 `bt10-rules` 分支的独立检出目录。以下[发布脚本](../tools/publish-bt10-rules.py)会联网查询上游并写入该目录，不会提交或推送。保留原有清单可延续补强规则的版本记录。
+请使用干净的 `main` 工作副本，将 `DIST` 指向 `bt10-rules` 分支的独立检出目录。以下[同步脚本](../tools/sync-bt10-builtins.py)会联网检查上游，验证后更新两个工作副本和内置规则版本号，不会提交或推送。源数据有变化时可用 `--compiler` 指定已校验的 Linux amd64 版 sing-box 1.14.10，省略时脚本按需下载并校验。
 
 ```bash
 cd "$repo"
-python3 -B tools/publish-bt10-rules.py "${DIST:?}" dbip
-python3 -B tools/publish-bt10-rules.py "$DIST" feeds
+python3 -B tools/test-bt10-builtins.py
+python3 -B tools/sync-bt10-builtins.py "${DIST:?}" dbip
+python3 -B tools/sync-bt10-builtins.py "$DIST" feeds
+git diff --stat
+git -C "$DIST" status --short
 ```
+
+检查 `geo/store.h` 的月份和修订号、两组清单与源文件摘要。上游不变时重复执行不应产生新差异。正式发布由[规则同步工作流](../.github/workflows/bt10-rules.yml)一次推送两个分支并校验 CDN。
 
 ## 实机验收
 
