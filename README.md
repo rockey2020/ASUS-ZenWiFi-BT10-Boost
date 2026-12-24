@@ -1,10 +1,10 @@
 # ASUS ZenWiFi BT10 Boost
 
-**[下载最新正式版 R37（.pkgtb · 57.86 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r37/BT10_3.0.0.6_102_39437-sb11411r37_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r37) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r37/BT10_3.0.0.6_102_39437-sb11411r37_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r37/BT10-R37-validation.md)
+**[下载最新正式版 R38（.pkgtb · 57.87 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r38/BT10_3.0.0.6_102_39437-sb11411r38_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r38) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r38/BT10_3.0.0.6_102_39437-sb11411r38_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r38/BT10-R38-validation.md)
 
 适用于 **ASUS ZenWiFi BT10**，基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)。主路由使用 AdGuard Home 过滤 DNS 请求，由华硕 DHCP 分配地址。内核默认启用 BBR 和 FQ。Sing Box 提供代理上网和远程回家功能，默认关闭。
 
-**R37 修复了代理流量未遵循家长管理规则、Instant Guard 访客权限被重置和本地升级误报成功等问题。** 同时修复 AiMesh 节点重连后沿用旧链路数据、低延迟队列与原厂加速设置冲突，以及 AiCloud、AiDisk、IPTV 和 OpenVPN 的设置页问题。
+**R38 修复了多设备家长时间表互相干扰，以及 AiMesh 节点离开后其他节点冷却失效的问题。** 还修复了 AiCloud、AiDisk 和 OpenVPN 启停时的端口冲突、隐藏设置被覆盖，以及手机向导接受无效 IPTV VLAN 的问题。[查看逐项测试范围](docs/testing.md#r38-配置和管理页逐项复测)
 
 **[低延迟设置](docs/latency.md)** 在主路由的 **Adaptive QoS → QoS** 中，可分别设置上传和下载，选择 HTB + FQ-CoDel 或 CAKE。AiMesh 多链路回程支持仅观察或辅助模式。两项均默认保留原厂策略。启用 WAN 低延迟队列前，请先关闭原厂 QoS 和 Router Boost。
 
@@ -13,15 +13,15 @@ sing-box 首次安装版本为 **1.14.11**。保留 [AdGuard Home 管理入口](
 ## 安装与升级
 
 > [!WARNING]
-> **请先备份，在可信的主局域网内操作。** R37 的防火墙只允许本机和主 LAN 网桥访问 AdGuard Home 的 TCP `17300` 管理端口。共用该网桥的设备仍可访问，HTTP 会明文传输凭据。首次使用请立即[修改默认账号和密码](docs/network.md#adguard-home-管理入口)（均为 `admin`）。从 R34 升级前请断开 WAN 并隔离访客网络，旧版默认对外开放该端口。
+> **请先备份，在可信的主局域网内操作。** R38 的防火墙只允许本机和主 LAN 网桥访问 AdGuard Home 的 TCP `17300` 管理端口。共用该网桥的设备仍可访问，HTTP 会明文传输凭据。首次使用请立即[修改默认账号和密码](docs/network.md#adguard-home-管理入口)（均为 `admin`）。从 R34 升级前请断开 WAN 并隔离访客网络，旧版默认对外开放该端口。
 
 1. 备份配置，阅读[保留配置升级注意事项](docs/updates.md#保留配置升级)，核对[固件空间](docs/updates.md#固件空间)，准备[华硕恢复工具](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。
-2. 下载固件并核对 SHA-256。在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。若校验失败，请停止安装。重启后确认版本后缀为 `39437-sb11411r37`，并复查 Instant Guard 访客权限。
+2. 下载固件并核对 SHA-256。在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。若校验失败，请停止安装。重启后确认版本后缀为 `39437-sb11411r38`，并复查 Instant Guard 访客权限。
 3. 首次初始化或恢复出厂后，使用 `192.168.123.1` 登录主路由。新配置默认每天 **05:00** 重启，其他选项见[出厂设置](docs/network.md#出厂设置)。保留配置升级时沿用原地址和已有设置。
 
 若已自定义 DNS 服务商，回退至 R33 前请在相应分组点击 **恢复默认**，确认两组均为默认后再点 **保存策略**。R33 无法读取含自定义服务商的策略。
 
-R37 是使用 SDK 演示密钥签名的第三方固件，已通过软件仿真和镜像校验，尚未在实体 BT10 上验证刷写、[双机无线组网](docs/network.md#aimesh-无线组网)、硬件加速、重启回连或紧急恢复。仿真延迟结果不能代表实机性能。
+R38 是使用 SDK 演示密钥签名的第三方固件，已通过软件仿真和镜像校验，尚未在实体 BT10 上验证刷写、[双机无线组网](docs/network.md#aimesh-无线组网)、硬件加速、重启回连或紧急恢复。仿真延迟结果不能代表实机性能。
 
 ## 首次使用
 
