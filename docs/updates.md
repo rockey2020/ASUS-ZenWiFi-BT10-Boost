@@ -18,7 +18,19 @@
 
 ## 固件空间
 
-R34 的 NAND SquashFS 镜像大小为 **60,438,988 字节（57.64 MiB）**。镜像保留 AdGuard Home、五个默认广告过滤订阅的配置和 sing-box 分流规则。过滤列表正文和 sing-box 主程序联网下载。
+[R36 正式版](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r36) 的 NAND 镜像为 `BT10_3.0.0.6_102_39437-sb11411r36_Boost_nand_squashfs.pkgtb`，大小为 **60,672,612 字节（57.86 MiB）**。镜像保留 AdGuard Home、五个默认广告过滤订阅的配置和 sing-box 分流规则。过滤列表正文和 sing-box 主程序联网下载。
+
+升级前可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查设备。将 [R36 只读空间估算脚本](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r36/check-r36-space.sh) 复制到路由器的 `/tmp` 目录，在路由器上运行以下命令。
+
+```sh
+sh /tmp/check-r36-space.sh
+```
+
+脚本读取 UBI 空闲块和现有卷大小，为新启动卷和根卷各多留 1 MiB 后估算余量。它假设可复用目标卷，分别列出保留不同槽位时的合计余量，不判断当前启动槽位。余量为负时，其绝对值为预计缺少的块数。坏块、卷预留、写入顺序和签名校验仍可能影响升级。**即使余量为正，也不能保证设备接受镜像或成功启动。请勿删除系统卷或绕过升级校验。**
+
+### R34 历史估算
+
+R34 的 NAND SquashFS 镜像大小为 **60,438,988 字节（57.64 MiB）**。下表仅适用于写入 R34，升级 R36 请使用上方的 R36 脚本。
 
 256 MiB NAND 还要容纳引导、系统数据、JFFS、UBI 开销和旧固件。下表按默认卷、2 MiB 引导区、尾部 8 块、坏块预留、每个启动卷和根卷各多留 1 MiB，在三种块与页大小组合下估算。
 
@@ -30,15 +42,15 @@ R34 的 NAND SquashFS 镜像大小为 **60,438,988 字节（57.64 MiB）**。镜
 | R16 至 R21 | 34.95–37.42 MiB |
 | R22 或 R33 | 39.38–41.90 MiB |
 
-实际余量受分区、坏块、卷预留和写入顺序影响。可用 `cat /proc/mtd` 和 `ubinfo -a` 只读核查，也可使用 [R34 只读空间估算脚本](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r34/check-r34-space.sh) 查看不同保留分区下的预计余量。**估算不能保证设备接受镜像或成功启动。请勿删除系统卷或绕过升级校验。**
+如需回退，可用 [R34 只读空间估算脚本](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r34/check-r34-space.sh) 核查，并提前了解 [R34 管理端口的访问范围](network.md#adguard-home-管理入口)。
 
 ## sing-box 主程序
 
 | 操作 | 行为 |
 | --- | --- |
-| 首次安装 | 当前源码构建的固件在主路由联网并完成校时后自动下载 [v1.14.11](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/sing-box-1.14.11-linux-armv7.xz)，即使代理关闭也会下载。已发布的 R34 首次安装 v1.14.10。安装保留原开关。 |
+| 首次安装 | R36 主路由没有可用缓存时，在联网并完成校时后自动下载 [v1.14.11](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/sing-box-1.14.11-linux-armv7.xz)，即使代理关闭也会下载。安装保留原开关。R34 初装版本为 v1.14.10。 |
 | 后续升级 | 主路由校时后每 24 小时检查一次，即使代理关闭或管理页未打开也会检查。失败后 1 小时重试。打开 **VPN → Sing Box**，有新版时顶部会显示目标版本号。点 **升级**，核对当前和目标版本，点 **确认升级** 才会安装。点击版本号可查看进度、缓存状态或手动复查。下载器核对[清单](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/latest.json)、压缩包与程序的 SHA-256、架构、版本、功能和现有配置。试运行会重启正在使用的客户端和服务端，健康检查失败会尝试回退。 |
-| 离线启动 | 从 `/jffs/bt10-singbox/` 解压已校验的缓存到内存。保留配置升级固件时，完整的 v1.14.10 缓存仍可离线启动，联网后可手动升级。若提示仅内存运行，请释放空间再点 **重试缓存**。 |
+| 离线启动 | 从 `/jffs/bt10-singbox/` 解压已校验的缓存到内存。保留配置升级固件时，通过校验的 v1.14.10 缓存（R16 的 tar.gz 或后续的 XZ）仍可离线启动，联网后可手动升级。若提示仅内存运行，请释放空间再点 **重试缓存**。 |
 | 下载失败 | 自动定期重试，也可点 **重新下载**。检查时钟和 CDN 可用性。若代理已启用但程序缺失，保持 DNS 保护，通过预设 IPv4 访问 CDN，仍验证 TLS 和摘要。预设地址失效也可能导致失败。主动停用代理可恢复直连 DoH。 |
 
 **缓存空间。** 用 `df -k /jffs` 查看可用空间。首次缓存约 13.86 MiB 的 XZ 包需约 21.86 MiB 可用空间（含 8 MiB 余量）。新归档与两套更新后的地区、补强规则合计约 22.75 MiB，默认 JFFS 卷为 50 MiB。首次安装或升级要求至少 144 MiB 可用内存，离线恢复要求 112 MiB。等页面显示“已保存离线缓存”再重启，否则可能恢复旧版或需要重新下载。

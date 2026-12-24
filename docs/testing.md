@@ -12,7 +12,7 @@ python3 -B tools/test-bt10-defaults.py --lib "${ROOTFS:?}/usr/lib/libshared.so"
 
 [默认表检查](../tools/test-bt10-defaults.py)覆盖系统、防火墙、网络监控、NAT、QoS、无线和 WPS。实机还需分别检查恢复出厂后的[默认值](network.md#出厂设置)和保留设置升级后的自定义值。重点验证 PPPoE 向导、地区设置和 AiMesh 配对后的变化。
 
-向上面的命令追加 `--r34 /path/to/r34/usr/lib/libshared.so` 可逐项比较 R34 的 1,591 条记录。除本次新增的四个默认关闭项，还会检查旧记录的顺序、重复项、值和字段元数据。
+向上面的命令追加 `--r34 /path/to/r34/usr/lib/libshared.so` 可逐项比较 R34 的 1,591 条记录。除 R36 新增的四个默认值为 0 的配置项，还会检查旧记录的顺序、重复项、值和字段元数据。
 
 ## 低延迟队列与回程
 
@@ -126,7 +126,9 @@ python3 adguardhome/tests/network.py "$ADGUARD_HOME"
 bash adguardhome/tests/xtables.sh "$IPTABLES_DIR" "$(command -v qemu-arm)" "$ARM_SYSROOT"
 ```
 
-该脚本检查目标程序解析 IPv4/IPv6、TCP/UDP、REDIRECT、owner 和 IPsec policy 参数的行为。规则实际生效还依赖内核。交叉验收在隔离的 ARMv7 Linux 6.12 虚拟机中使用 BT10 的 `rc` 启动器、iptables 安装包和 AdGuard Home，分别用 IPv4、IPv6 模拟上游验证主网、访客网及本机解析，并检查服务暂停、退出及 NAT 清空后的行为。BT10 的 Linux 4.19 内核验证范围为编译、符号和规则接口兼容性。另在隔离环境验证了 WireGuard 和 OpenVPN 隧道、PPTP 模拟接口和 IPsec ESP 数据包。未验证 PPTP 实际拨号、IKE 协商、Instant Guard 官方客户端或真机启动。
+该脚本检查目标程序解析 IPv4/IPv6、TCP/UDP、REDIRECT、owner 和 IPsec policy 参数的行为。规则实际生效还依赖内核。此前在隔离的 ARMv7 Linux 6.12 虚拟机中使用 BT10 的 `rc` 启动器、iptables 安装包和 AdGuard Home，分别用 IPv4、IPv6 模拟上游验证主网、访客网及本机解析，并检查服务暂停、退出及 NAT 清空后的行为。另在隔离环境验证了 WireGuard 和 OpenVPN 隧道、PPTP 模拟接口和 IPsec ESP 数据包。未验证 PPTP 实际拨号、IKE 协商、Instant Guard 官方客户端或真机启动。
+
+在 ARMv7 Debian Linux 4.19.304 虚拟机中，使用 iptables 1.4.12.2 测试 AdGuard Home 管理端口的 IPv4 和 IPv6 访问范围。先确认各接口都能连通两个测试端口。加载规则后，主网桥和本机能连接 TCP `17300`，独立访客桥、模拟 WAN 和路由型 VPN 接口受阻，对照端口 `17301` 仍可连接。此项测试使用模拟监听器。BT10 厂商内核 Linux 4.19.294 的验证范围为编译、符号和规则接口兼容性。
 
 ## sing-box 客户端与服务端
 
