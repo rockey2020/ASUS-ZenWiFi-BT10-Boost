@@ -11,7 +11,7 @@
 
 **目标**为 `96766GW.BT10`，用户空间为 32 位 ARM softfp。建议在独立的 Linux x86_64 环境用普通用户构建。验证环境为 Debian 13。
 
-- **依赖**见[华硕说明](../asuswrt/README.TXT)。准备 GNU Make、GCC/G++、Bash、Git、Python 3、curl、Autoconf、Automake、Libtool、Flex、Bison、gawk、bc、CMake、gettext、rsync、cpio、设备树编译器、U-Boot 工具及 ncurses、zlib、LZO、liblzma（Debian 的 liblzma-dev）、UUID、libelf 等开发包。
+- **依赖**见[华硕说明](../asuswrt/README.TXT)。准备 GNU Make、GCC/G++、Bash、Git、Python 3、curl、Autoconf、Automake、Libtool、Flex、Bison、gawk、bc、CMake、gettext、rsync、cpio、xxd、设备树编译器、U-Boot 工具及 ncurses、zlib、LZO、liblzma（Debian 的 liblzma-dev）、UUID、libelf 等开发包。
 - **工具链**位于 `asuswrt/release/src-rt-5.04behnd.4916/toolchains/brcm/`。官方包中三个 GCC 10.3 压缩包只有 Git LFS 指针。测试使用 [Asuswrt-Merlin/am-toolchains](https://github.com/Asuswrt-Merlin/am-toolchains) 同版本工具链，未确认与原始二进制逐字节一致。
 - **AdGuard Home** 使用 Go 1.27.5、Node.js 24、npm 和 GNU patch。首次编译需要能下载 Go 模块和 npm 锁定的依赖。[构建脚本](../asuswrt/release/src/router/adguardhome/build-bt10.sh) 校验仓库内的 `AdGuardHome-1.0.3.tar.gz`，应用 `bt10/native.patch`、`bt10/settings.go` 和 `bt10/subscriptions.go`，编译原生面板和 ARMv7 程序。
 - **广告过滤列表**仅打包默认订阅配置。构建时无需下载任何列表。路由器校时后由 AdGuard Home 在线获取，详情见[网络说明](network.md#adguard-home-默认值)。
@@ -32,6 +32,8 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 [准备脚本](../tools/prepare-bt10.sh) 复制本地 Git 的当前提交，恢复 Git 未保存的空目录，并在副本里替换固定工具链路径。未提交的修改不会被复制。主机 GCC 14 及以上版本会使用兼容旧源码的主机编译参数。构建入口为 `asuswrt/release/src-rt-5.04behnd.4916` 下的 `make SHELL=/bin/bash bt10`。华硕的构建过程会改写文件和 Git 标签，建议保留独立副本。
 
 准备脚本生成的 `bt10-make` 通过 `RCNO=` 清除原厂候选版本号，并将 BT10 版本固定为 `39437-sb11410r2026.1_Boost`。打包后请核对镜像内的版本信息和文件名，确认两处均包含 `r2026.1`。
+
+华硕网页处理工具使用 32 位 x86 可执行文件，需要 i386 的 glibc、libgcc 和 libstdc++。主机无法直接执行时，可使用 QEMU i386 和对应的 32 位动态加载器。分阶段构建时，应先构建 zlib 和 curl，再构建 rc。BT10 的两个更新程序依赖这些库及 zlib 生成的 `zconf.h`。
 
 ## 打包与验证范围
 
