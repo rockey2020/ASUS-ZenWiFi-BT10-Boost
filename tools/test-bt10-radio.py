@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Run the BT10 radio startup and cfgsync branches with host-side test doubles."""
 
+import argparse
+import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import subprocess
 import tempfile
@@ -18,15 +21,24 @@ def fragment(name, start, end, after=''):
     return text[pos:text.index(end, pos)]
 
 
-def production():
+def production(lib=None):
     defaults = (ROUTER / 'shared/defaults.c').read_text(encoding='latin1')
     keys = ['wl0_chanspec', 'wl1_chanspec', 'wl2_chanspec', 'wl0_bw', 'wl1_bw', 'wl2_bw',
-            'smart_haul_enable', 'smarthaul_enable', 'acs_version']
+            'smart_haul_enable', 'smarthaul_enable', 'bt10_bh_qos', 'acs_version',
+            'qos_enable', 'qos_type', 'qos_obw', 'qos_ibw', 'restore_defaults', 'nvramver']
     # Ignore the earlier non-Broadcom bandwidth profile.
     bcm = defaults[defaults.index('{ "wl_nmode_x"'):]
     entries = [re.search(r'\{ "' + key + r'", (.*?), CKN_',
                          bcm if key.endswith('_bw') else defaults).group(1) for key in keys]
+    if lib:
+        # Test the same upgrade paths with actual ARM router_defaults when supplied.
+        reader = runpy.run_path(str(Path(__file__).with_name('test-bt10-defaults.py')))
+        reader['EXPECTED'].update(dict.fromkeys(keys))
+        actual = reader['factory_defaults'](lib.read_bytes())
+        entries = [json.dumps(actual[key]) for key in keys]
     return {
+        'VERSION': fragment('shared/shared.h', '#define RTCONFIG_NVRAM_VER ', '\n'),
+        'RESTORE_FLAG': fragment('rc/init.c', '#define RESTORE_DEFAULTS()', '\n\n'),
         'DEFAULTS': ''.join('{"%s", %s},\n' % pair for pair in zip(keys, entries)),
         'RESTORE': fragment('rc/init.c', 'for (t = router_defaults;', '#ifdef RTCONFIG_TCODE',
                             '/* Restore defaults */'),
@@ -88,6 +100,8 @@ static int nvram_set_int(const char *key, int val) {
 #define nvram_unset(k) nvram_set(k,"")
 #include "bt10_onboarding.h"
 /* BANDS */
+/* VERSION */
+/* RESTORE_FLAG */
 static void restore(int restore_defaults) {
     int skiplan = 0;
     struct tuple { const char *name, *value; } *t, router_defaults[] = {
@@ -150,6 +164,48 @@ static int f_read_string(const char *path, char *buf, size_t len) {
 }
 /* COUNT */
 /* WATCHDOG */
+static void check_profile(const char *steering, const char *shaping) {
+    assert(nvram_match("smarthaul_enable",steering));
+    assert(nvram_match("bt10_bh_qos",shaping));
+}
+static void test_upgrade(void) {
+    // Empty NVRAM and explicit factory resets both use the new defaults.
+    restore(RESTORE_DEFAULTS());
+    check_profile("1","1");
+    assert(nvram_match("nvramver","1") && nvram_match("restore_defaults","0"));
+    assert(nvram_match("smart_haul_enable","0"));
+    assert(nvram_match("qos_enable","1") && nvram_match("qos_type","1"));
+    // .3 has neither switch. .4 can have an explicit zero or one for Smart Haul.
+    const char *old[] = {NULL, "0", "1"};
+    for (int i = 0; i < 3; i++) {
+        used = 0;
+        nvram_set("nvramver","1"); nvram_set("restore_defaults","0");
+        nvram_set("wl0_chanspec","6g37/320-1"); nvram_set("wl1_chanspec","48/160");
+        nvram_set("wl2_chanspec","6"); nvram_set("wl1_bw","3");
+        nvram_set("qos_enable","0"); nvram_set("qos_type","2");
+        nvram_set("qos_obw","10000"); nvram_set("qos_ibw","20000");
+        nvram_set("smart_haul_enable",i ? "1" : "0");
+        if (old[i]) nvram_set("smarthaul_enable",old[i]);
+        assert(!RESTORE_DEFAULTS());
+        restore(RESTORE_DEFAULTS());
+        check_profile(old[i] ? old[i] : "1","1");
+        assert(nvram_match("smart_haul_enable",i ? "1" : "0"));
+        assert(nvram_match("wl0_chanspec","6g37/320-1") && nvram_match("wl1_chanspec","48/160"));
+        assert(nvram_match("wl2_chanspec","6") && nvram_match("wl1_bw","3"));
+        assert(nvram_match("qos_enable","0") && nvram_match("qos_type","2"));
+        assert(nvram_match("qos_obw","10000") && nvram_match("qos_ibw","20000"));
+        nvram_set("bt10_bh_qos","0");
+        restore(RESTORE_DEFAULTS());
+        check_profile(old[i] ? old[i] : "1","0");
+    }
+    nvram_set("smarthaul_enable","0"); nvram_set("restore_defaults","1");
+    restore(RESTORE_DEFAULTS());
+    check_profile("1","1");
+    assert(nvram_match("smart_haul_enable","0"));
+    assert(nvram_match("qos_enable","1") && nvram_match("qos_type","1"));
+    assert(nvram_match("qos_obw","") && nvram_match("qos_ibw",""));
+    used = 0;
+}
 static void test_radio(void) {
     nvram_set("wl_ifnames","wl2 wl1 wl0");
     nvram_set("wl2_nband","2"); nvram_set("wl1_nband","1"); nvram_set("wl0_nband","4");
@@ -169,7 +225,8 @@ static void test_radio(void) {
     init_unit(); restore(1); collect();
     assert(nvram_match("amas_adtbw_unit","1") && nvram_match("acs_ifnames","wl1 wl0"));
     assert(nvram_match("wl0_bw","0") && nvram_match("wl1_bw","0"));
-    assert(nvram_match("smart_haul_enable","0") && nvram_match("smarthaul_enable","0"));
+    assert(nvram_match("smart_haul_enable","0"));
+    check_profile("1","1");
     nvram_set("x_Setting","0"); nvram_set("sw_mode","1"); bt10_prepare_ob_channel(); collect();
     assert(nvram_match("acs_ifnames","wl2 wl1 wl0"));
     nvram_set("x_Setting","1"); bt10_prepare_ob_channel(); collect();
@@ -210,16 +267,20 @@ static void test_sync(void) {
     client = 0; cfgsync_check(); assert(restarts == 2);
 }
 int main(void) {
+    test_upgrade();
     test_radio();
     test_sync();
-    puts("PASS BT10 factory/upgrade, onboarding, ACS admission and launch, ADTBW and cfgsync");
+    puts("PASS BT10 Smart Haul/shaping factory and upgrade, onboarding, ACS admission and launch, ADTBW and cfgsync");
 }
 """
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--lib', type=Path, help='use the built ARM libshared.so defaults')
+    args = parser.parse_args()
     code = HARNESS
-    for name, body in production().items():
+    for name, body in production(args.lib).items():
         code = code.replace('/* ' + name + ' */', body)
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / 'radio'

@@ -43,7 +43,8 @@ EXPECTED = {
     'fw_pt_pppoerelay': '1',
     'vts_ftpport': '2021',
     'smart_haul_enable': '0',
-    'smarthaul_enable': '0',
+    'smarthaul_enable': '1',
+    'bt10_bh_qos': '1',
     'acs_version': '2',
     # BT10 uses wl0 for 6 GHz, wl1 for 5 GHz and wl2 for 2.4 GHz.
     'wl0_nband': '4',

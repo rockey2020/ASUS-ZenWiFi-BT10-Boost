@@ -2870,6 +2870,10 @@ extern void stop_logger(void);
 extern void setup_passwd(void);
 extern void create_passwd(void);
 extern int start_services(void);
+#ifdef BT10
+extern void start_bt10_bh_qos(void);
+extern void stop_bt10_bh_qos(void);
+#endif
 #ifdef RTCONFIG_FBWIFI
 extern void start_httpd_uam();
 extern void stop_httpd_uam();

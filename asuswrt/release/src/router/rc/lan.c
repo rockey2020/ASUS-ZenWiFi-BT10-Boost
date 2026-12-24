@@ -5024,6 +5024,9 @@ void stop_lan_wl(void)
 	int dbg=nvram_get_int("hive_dbg");
 #endif
 
+#ifdef BT10
+	stop_bt10_bh_qos();
+#endif
 #ifndef EBTABLES_BUILTIN
 	if (module_loaded("ebtables"))
 #endif
@@ -6032,6 +6035,9 @@ gmac3_no_swbr:
 	free(lan_ifname);
 
 	post_start_lan_wl();
+#ifdef BT10
+	start_bt10_bh_qos();
+#endif
 }
 
 void restart_wl(void)

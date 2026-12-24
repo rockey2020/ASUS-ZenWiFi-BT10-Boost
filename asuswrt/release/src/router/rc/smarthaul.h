@@ -36,10 +36,20 @@ struct sh_link {
 	struct sh_counts prev;
 };
 
+/* Associations must still identify the original target before a restore.
+ * A link can be inactive for traffic while still associated. */
+struct sh_association {
+	struct sh_report report;
+	struct ether_addr cap, peer[SH_LINKS];
+	uint16 aid[SH_LINKS];
+};
+
 struct sh_node {
 	struct sh_report report;
 	struct sh_link link[SH_LINKS];
 	int present, control, count;
+	struct sh_association observed, owner;
+	int limited, reopen, retry_re;
 	/* requested is a bitmap of unrestricted links. Zero means unknown.
 	 * A successful write is NOT a cfg_client acknowledgement. */
 	int requested, owned, pending, candidate, hits, wait, failures, idle, held;

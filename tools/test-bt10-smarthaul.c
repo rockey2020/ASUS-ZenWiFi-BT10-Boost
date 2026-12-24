@@ -22,15 +22,17 @@ static sta_info_t stations[SH_LINKS];
 static wl_chanim_stats_t cca[SH_LINKS];
 static int fail_cap, fail_sta, fail_scb, calls, last, cfgfd;
 static char *enable, *pause_algo, *disable_band, *mode, *primary;
+static char *legacy, *cycle_ms;
+static int balanced;
 
 char *nvram_get(const char *name)
 {
 	if (!strcmp(name,"smarthaul_enable")) return enable;
-	if (!strcmp(name,"smart_haul_enable")) return "1";
+	if (!strcmp(name,"smart_haul_enable")) return legacy;
 	if (!strcmp(name,"sh_algo_stop")) return pause_algo;
 	if (!strcmp(name,"sh_algo_disable_band")) return disable_band;
 	if (!strcmp(name,"sh_algo_type")) return mode;
-	if (!strcmp(name,"sh_algo_cycle_ms")) return "1000";
+	if (!strcmp(name,"sh_algo_cycle_ms")) return cycle_ms;
 	if (!strcmp(name,"mld_enable")) return "1";
 	if (!strcmp(name,"mld0_numlinks")) return info->num_links == 2 ? "2" : "3";
 	if (!strcmp(name,"mlo_map")) return primary;
@@ -104,17 +106,23 @@ static struct sh_node *setup(int count)
 	int i;
 	char text[32];
 	struct ether_addr a = {{2,0,0,0,0xcc,0x22}};
-	const int channels[] = {0x4025,0xc030,11};
+	/* 6g37/320-1, 48/160, 11. impl103 reports the control chanspec in CCA. */
+	const chanspec_t channels[] = {0x7240,0xeb32,0x100b};
+	const chanspec_t ctrl[] = {0x5025,0xd030,0x100b};
 	memset(nodes, 0, sizeof(nodes));
 	memset(&fixture, 0, sizeof(fixture));
 	memset(cca, 0, sizeof(cca));
 	memset(&stats, 0, sizeof(stats));
 	memset(stations, 0, sizeof(stations));
-	enable = "1";
+	enable = legacy = "1";
+	cycle_ms = "1000";
+	balanced = 0;
 	pause_algo = disable_band = mode = NULL;
 	primary = "wl0";
 	stopping = calls = last = fail_cap = fail_sta = fail_scb = 0;
 	info->ver = 1;
+	info->self_mld_addr = a;
+	info->self_mld_addr.octet[5] = 0x44;
 	info->enab = info->mlo_active = 1;
 	info->num_links = info->no_of_mlo_scb = count;
 	info->len = offsetof(wl_mlo_info_v1_t,msi)+count*sizeof(*info->msi);
@@ -134,10 +142,13 @@ static struct sh_node *setup(int count)
 		s->ea = a;
 		s->ea.octet[5] = 0x30+i;
 		s->scb_link_id = i;
+		s->aid = 12;
 		s->peer_mld_addr = a;
 		s->assoc_linkid_bmp = s->active_link_map = SH_ALL(count);
 		memset(s->ttlm, SH_FULL, sizeof(s->ttlm));
 		stations[i].ea = s->ea;
+		stations[i].aid = 0xc000 | s->aid;
+		stations[i].peer_mld = s->peer_mld_addr;
 		stations[i].ver = 8;
 		stations[i].len = sizeof(stations[i]);
 		stations[i].flags = WL_STA_ASSOC | WL_STA_SCBSTATS;
@@ -145,7 +156,7 @@ static struct sh_node *setup(int count)
 		cca[i].buflen = sizeof(cca[i]);
 		cca[i].count = 1;
 		cs->timestamp = cs->acc_ms = 1000;
-		cs->chanspec = channels[i];
+		cs->chanspec = ctrl[i];
 		cs->acc_ccastats[CCASTATS_TXOP] = (80-30*i)*10000;
 		cs->acc_ccastats[CCASTATS_OBSS] = i*250000;
 		stats.rssi_perlink[i].rssi_window_sz = 1;
@@ -158,20 +169,60 @@ static struct sh_node *setup(int count)
 	return &nodes[SH_NODES-1];
 }
 
-static void tick(void)
+static void control_channels(void)
+{
+	struct sh_radio r = {.iface = "wl0"};
+	static const struct {
+		chanspec_t link, report;
+		int accepted;
+	} cases[] = {
+		{0xeb32, 0xeb32, 1}, /* exact 48/160 */
+		{0xeb32, 0xd030, 1}, /* 48/160 -> 48 */
+		{0xeb32, 0xd02c, 0}, /* wrong primary 44 */
+		{0xeb32, 0xe32a, 0}, /* 48/80, same primary */
+		{0x7240, 0x7240, 1}, /* exact 6g37/320-1 */
+		{0x7240, 0x5025, 1}, /* 6g37/320-1 -> 6g37 */
+		{0x7041, 0x5025, 1}, /* 6g37/320-2 -> 6g37 */
+		{0x7240, 0x7041, 0}, /* same primary, different 320 MHz block */
+		{0x7240, 0x692f, 0}, /* 6g37/160 */
+		{0x7240, 0x5029, 0}, /* wrong primary 6g41 */
+		{0x7040, 0x5005, 1}, /* 6g5/320-1 -> 6g5 */
+		{0x7040, 0x1005, 0}, /* channel 5 on 2.4 GHz */
+		{0x5025, 0x7240, 0}, /* wider report */
+		{0x4025, 0x4025, 0}, /* invalid, even if identical */
+		{0x7240, 0, 0}
+	};
+	size_t i;
+	setup(2);
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		cca[0].stats[0].chanspec = cases[i].report;
+		sh_cca(&r, cases[i].link);
+		if (cases[i].accepted)
+			assert(r.txop == 80 && r.obss == 0 && r.timestamp == 1000);
+		else
+			assert(r.txop == -1 && r.obss == -1 && !r.timestamp);
+	}
+}
+
+static void sample_tick(int reset)
 {
 	struct sh_config c = sh_configure();
 	int i;
 	for (i = 0; i < info->num_links; i++) {
 		stats.tx_pkts[i] += 100;
 		stats.rx_pkts[i] += 40;
-		stations[i].in++;
-		stations[i].tx_pkts_total += i ? 95 : 100;
-		stations[i].tx_pkts_retry_exhausted += i ? 5 : 0;
-		stations[i].tx_pkts_retries += i ? 100 : 0;
-		cca[i].stats[0].timestamp += 1000;
+		stations[i].in += c.cycle_ms / 1000;
+		stations[i].tx_pkts_total += i && !balanced ? 95 : 100;
+		stations[i].tx_pkts_retry_exhausted += i && !balanced ? 5 : 0;
+		stations[i].tx_pkts_retries += i && !balanced ? 100 : 0;
+		cca[i].stats[0].timestamp += c.cycle_ms;
 	}
-	sh_tick(&c, 0);
+	sh_tick(&c, reset);
+}
+
+static void tick(void)
+{
+	sample_tick(0);
 }
 
 static void repeat(int count)
@@ -217,6 +268,222 @@ static void check_observation(void)
 	assert(strstr(buf,"\"retry\":50,\"exhausted\":5,\"tid\":255"));
 	assert(!strstr(buf,"requested"));
 	json_object_put(o);
+}
+
+/* Mirrors the ordinary restore_defaults || !nvram_get(t->name) branch
+ * of rc/init.c. The separate legacy switch stays at its own default 0. */
+static struct sh_node *boot_config(char *factory, char *saved, int reset)
+{
+	struct sh_node *n = setup(2);
+	legacy = "0";
+	cycle_ms = NULL;
+	enable = saved;
+	if (reset || !nvram_get("smarthaul_enable"))
+		enable = factory;
+	sample_tick(1);
+	assert(!calls && !n->hits && !n->owned && n->link[0].retry < 0);
+	return n;
+}
+
+static void defaults_and_upgrade(char *factory)
+{
+	struct sh_node *n = boot_config(factory, NULL, 0); /* .3 missing key */
+	struct sh_config c = sh_configure();
+	assert(c.enabled && c.mode == 2 && c.cycle_ms == 3000 && c.hits == 3 &&
+	       c.cooldown == 5 && c.retry == 25 && c.low == 40 && c.high == 60);
+	repeat(2);
+	assert(!calls && n->hits == 2 && n->control);
+	tick();
+	assert(calls == 1 && last == 1 && n->owned && n->requested == 1);
+	check_message("\"0\":256,\"1\":192");
+	tick();
+	assert(n->link[0].tid == SH_FULL && n->link[1].tid == SH_LIMIT);
+
+	/* Simulate the config-change branch of the daemon. Disable restores
+	 * only its own request, even when the normal cooldown is still active. */
+	enable = "0";
+	sample_tick(1);
+	assert(!sh_configure().enabled && calls == 2 && last == 3 && n->pending);
+	check_message("\"0\":256,\"1\":256");
+	repeat(8);
+	assert(!n->owned && !n->pending && !n->hits && calls == 2);
+
+	n = boot_config(factory, "0", 0); /* .4 saved off, including old default */
+	repeat(8);
+	assert(!sh_configure().enabled && !calls && n->control && !n->hits);
+	check_observation();
+	n = boot_config(factory, "1", 0);
+	assert(sh_configure().enabled);
+	/* A healthy balanced pair must stay fully open indefinitely. */
+	balanced = 1;
+	cca[1].stats[0].acc_ccastats[CCASTATS_TXOP] = 800000;
+	stats.rssi_perlink[1].rssi_window[0] = -55;
+	repeat(SH_RECHECK + 1);
+	assert(!calls && !n->hits && n->control);
+
+	n = boot_config(factory, "0", 1); /* actual factory reset replaces 0 */
+	assert(sh_configure().enabled);
+	/* No eligible data: unavailable primary, incomplete single-radio SCB
+	 * list, stale/mismatched CCA channel, unsupported statistics version,
+	 * or a pre-existing TID restriction not owned by this process. */
+	primary = NULL;
+	repeat(4);
+	assert(!n->count && !calls);
+	primary = "wl0";
+	info->no_of_mlo_scb = 1;
+	repeat(4);
+	assert(!n->control && !calls);
+	info->no_of_mlo_scb = 2;
+	cca[0].stats[0].chanspec = info->mli[1].chspec;
+	repeat(4);
+	assert(!calls && n->link[0].txop < 0);
+	cca[0].stats[0].chanspec = info->mli[0].chspec;
+	stats.ver = 1;
+	repeat(4);
+	assert(!calls && !n->link[0].rssi);
+	stats.ver = 2;
+	memset(info->msi[0].ttlm,SH_LIMIT,2);
+	repeat(5);
+	assert(!calls && !n->owned && n->link[1].tid == SH_LIMIT);
+	enable = "0";
+	sample_tick(1);
+	assert(!calls && !n->pending);
+
+	/* Losing the unrestricted radio after a change leaves a partial
+	 * topology. Never guess new link indices or claim a verified restore. */
+	n = boot_config(factory,NULL,0);
+	repeat(3);
+	check_message("\"0\":256,\"1\":192");
+	stats.active_link_bmp = 2;
+	enable = "0";
+	sample_tick(1);
+	repeat(3);
+	assert(n->pending && !n->control && n->owned && calls == 1);
+	stats.active_link_bmp = 3;
+	tick();
+	assert(n->pending && calls == 2 && last == 3);
+	check_message("\"0\":256,\"1\":256");
+	tick();
+	assert(!n->pending && !n->owned);
+	puts("PASS SmartHaul defaults: .3 missing -> on, .4 saved off, factory reset, stable pair, invalid data, disable and delayed recovery");
+}
+
+static void activity(int mask)
+{
+	int i;
+	stats.active_link_bmp = mask;
+	for (i = 0; i < info->no_of_mlo_scb; i++)
+		info->msi[i].active_link_map = mask;
+}
+
+static struct sh_node *restricted(int count)
+{
+	struct sh_node *n = setup(count);
+	repeat(4);
+	assert(calls == 1 && n->limited == 1 << (count-1) && n->owned);
+	check_message(count == 2 ? "\"0\":256,\"1\":192" :
+		"\"0\":256,\"1\":256,\"2\":192");
+	activity(n->limited);
+	return n;
+}
+
+static void rescue(void)
+{
+	struct sh_node *n;
+	uint8 masks[SH_LINKS];
+	int count;
+	for (count = 2; count <= 3; count++) {
+		n = restricted(count);
+		tick();
+		assert(!n->control && n->reopen && n->pending && calls == 2);
+		assert(last == SH_ALL(count) && !sh_masks(n,1,masks));
+		check_message(count == 2 ? "\"0\":256,\"1\":256" :
+			"\"0\":256,\"1\":256,\"2\":256");
+		repeat(6);
+		assert(calls == 2 && !n->owned && !n->pending && !n->control);
+	}
+	/* The only active radio is a full one: no exceptional write. */
+	n = restricted(2);
+	activity(1);
+	repeat(4);
+	assert(n->pending && !n->reopen && calls == 1);
+	/* Coherent activity alone never overrides other identity checks. */
+	n = restricted(2);
+	info->msi[1].active_link_map = 3;
+	tick();
+	info->msi[1].active_link_map = 2;
+	info->msi[1].assoc_linkid_bmp = 2;
+	tick();
+	info->msi[1].assoc_linkid_bmp = 3;
+	info->msi[0].aid++;
+	tick();
+	info->msi[0].aid--;
+	stations[1].peer_mld.octet[5]++;
+	tick();
+	stations[1].peer_mld.octet[5]--;
+	stations[1].aid++;
+	tick();
+	stations[1].aid--;
+	info->msi[0].ea.octet[5]++;
+	stations[1].ea = info->msi[0].ea;
+	tick();
+	info->msi[0].ea.octet[5]--;
+	stations[1].ea = info->msi[0].ea;
+	info->self_mld_addr.octet[5]++;
+	tick();
+	info->self_mld_addr.octet[5]--;
+	info->mli[0].link_addr.octet[5] += 5;
+	tick();
+	info->mli[0].link_addr.octet[5] -= 5;
+	info->msi[1].peer_mld_addr.octet[5]++;
+	tick();
+	info->msi[1].peer_mld_addr.octet[5]--;
+	info->msi[1].ttlm[1] = SH_LIMIT;
+	tick();
+	info->msi[1].ttlm[1] = SH_FULL;
+	info->no_of_mlo_scb = 1;
+	tick();
+	info->no_of_mlo_scb = 3;
+	info->len += sizeof(*info->msi);
+	info->msi[2] = info->msi[0];
+	info->msi[2].scb_link_id = 2;
+	tick();
+	info->no_of_mlo_scb = 2;
+	info->len -= sizeof(*info->msi);
+	fail_scb = 1;
+	tick();
+	fail_scb = 0;
+	event(2,FIRST,U1 "," U0,1);
+	repeat(3);
+	assert(n->pending && !n->control && !n->reopen && calls == 1);
+	assert(accept(cfgfd,NULL,NULL) < 0 && errno == EAGAIN);
+	/* Failure is not an acknowledgement. Respect the backoff before
+	 * retrying CAP; after a successful CAP call retry only the IPC. */
+	n = restricted(2);
+	fail_cap = 1;
+	tick();
+	assert(n->wait == 2 && n->pending && calls == 2);
+	fail_cap = 0;
+	repeat(2);
+	assert(calls == 2);
+	tick();
+	assert(calls == 3 && last == 3 && n->pending);
+	check_message("\"0\":256,\"1\":256");
+	tick();
+	assert(!n->pending && !n->owned);
+	n = restricted(2);
+	close(cfgfd);
+	enable = "0";
+	sample_tick(1);
+	assert(n->pending && n->retry_re && !n->requested && calls == 2 && last == 3);
+	cfgfd = listen_cfg();
+	repeat(2);
+	assert(accept(cfgfd,NULL,NULL) < 0 && errno == EAGAIN);
+	tick();
+	check_message("\"0\":256,\"1\":256");
+	repeat(6);
+	assert(calls == 2 && !n->pending && !n->owned && !n->retry_re);
+	puts("PASS SmartHaul recovery: only surviving restricted link, identity checks, CAP backoff, IPC-only retry");
 }
 
 static void policy(void)
@@ -542,9 +809,12 @@ static void lifecycle(void)
 	assert(access(SH_SOCKET,F_OK) && access(SH_STATUS,F_OK));
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	cfgfd = listen_cfg();
+	control_channels();
+	defaults_and_upgrade(argc > 1 ? argv[1] : "1");
+	rescue();
 	policy();
 	invalid();
 	topology();
