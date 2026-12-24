@@ -10,9 +10,11 @@ update the two collections independently.
 | DB-IP Country Lite | [dbip.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/dbip.json) | `dbip/<sha256>.csv.gz` |
 | DustinWin and Loyalsoldier | [feeds.json](https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-rules/feeds.json) | `feeds/<sha256>.srs` |
 
-Object names use SHA-256 over the exact distributed file. Previous snapshots
-remain available for a limited time so a cached manifest continues to work.
-The initial revision 2 matches the four supplemental sets in BT10 Boost R18.
+Object names use SHA-256 over the exact distributed file. The publisher keeps the previous
+DB-IP snapshot and up to eight previous supplemental revisions to allow for
+manifest caching.
+The [firmware snapshot](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/blob/main/asuswrt/release/src/router/singbox/feeds/SOURCES.md)
+documents the bundled revision and its sources.
 Preserve increasing revision numbers and do not overwrite existing objects.
 
 ## Attribution and licenses
