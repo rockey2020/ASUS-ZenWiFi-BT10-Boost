@@ -33,6 +33,16 @@ assert.match(read('Advanced_WAN_Content.asp'), /id="agh-open"/);
 assert(read('js/bt10-adguard.js').includes('adguardhome.cgi'));
 
 const state = read('state.js');
+// A browser tab can retain the old menu via window.name during an upgrade.
+const [cacheKey] = state.match(/var menuListKey = [^]*?(?=\s*try\{)/);
+function key(model, extension) {
+    return vm.runInNewContext(cacheKey.replace('<% nvram_get("extendno"); %>', extension) +
+        '\nmenuListKey', {based_modelid: model, ui_lang: 'CN'});
+}
+assert.equal(key('OEM', '39437'), 'menuList.CN');
+assert.notEqual(key('BT10', '39437-sb11410-asus-2026.1'), 'menuList.CN');
+assert.notEqual(key('BT10', '39437-sb11410-asus-2026.1'), key('BT10', '39437-sb11410-asus-2026.2'));
+
 const [formatter] = state.match(/function formatAiMeshFirmwareVersion\(version\)\s*\{[^]*?\n\}/);
 const format = vm.runInNewContext('(' + formatter + ')');
 const base = '3.0.0.6.102_39437';
@@ -43,4 +53,4 @@ for (const id of ['asus-2026.1', 'asus-2026.10', 'asus-2027.1']) {
 assert.equal(format(base + '-g38863cf'), base);
 assert.match(read('device-map/amesh.asp'), /\.text\(formatAiMeshFirmwareVersion\(node_info\.fwver\)\)/);
 assert.match(read('aimesh/aimesh_topology.html'), /\.text\(formatAiMeshFirmwareVersion\(fwver\)\)/);
-console.log('PASS BT10 parental tabs with both OEM flags, WAN, Sing Box and AiMesh versions');
+console.log('PASS BT10 parental tabs with both OEM flags, cache keys, WAN, Sing Box and AiMesh versions');

@@ -1664,12 +1664,14 @@ function show_menu(){
 		}
 	}
 
+	var menuListKey = "menuList." + ui_lang;
+	if (based_modelid === "BT10") menuListKey += '.<% nvram_get("extendno"); %>';
 	try{
-		showMenuTree(Session.get("menuList." + ui_lang), Session.get("menuExclude"));
+		showMenuTree(Session.get(menuListKey), Session.get("menuExclude"));
 
 		setTimeout(function(){
 			require(['/require/modules/menuTree.js'], function(menuTree){
-				Session.set("menuList." + ui_lang, menuTree.list);
+				Session.set(menuListKey, menuTree.list);
 				Session.set("menuExclude", {
 					menus: menuTree.exclude.menus(),
 					tabs: menuTree.exclude.tabs()
@@ -1686,7 +1688,7 @@ function show_menu(){
 				tabs: menuTree.exclude.tabs()
 			};
 
-			Session.set("menuList." + ui_lang, menuList);
+			Session.set(menuListKey, menuList);
 			Session.set("menuExclude", menuExclude);
 			showMenuTree(menuList, menuExclude);
 			if(parent.webWrapper) setTimeout(parent.setupBusinessUI, 100)
