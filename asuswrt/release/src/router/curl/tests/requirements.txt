@@ -2,4 +2,6 @@
 #
 # SPDX-License-Identifier: curl
 
+# Only the optional SMB test server needs impacket.
+# For the HTTP test suite, install http/requirements.txt separately.
 impacket>=0.11.0,<=0.13.0
