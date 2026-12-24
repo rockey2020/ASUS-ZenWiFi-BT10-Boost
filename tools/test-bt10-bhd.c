@@ -28,6 +28,7 @@ static struct bh_port ports[] = {
 	{.dev="wl1",.peer="192.168.8.1",.group="parent",.index=2,.links=2,.retry=18},
 	{.dev="wds0.1",.peer="192.168.8.4",.group="child",.index=3,.down=1,.links=3,.retry=-1,.air_busy=1}
 };
+static char *qos_enable="1",*qos_type="1";
 static unsigned reject, nports, step, conflict, drops, sets, changes, bypass;
 static uint64_t total[3];
 static struct bh_qstat stats[3];
@@ -41,8 +42,8 @@ char *nvram_get(const char *name)
 	if (!strcmp(name,"no_service")) return "0";
 	if (!strcmp(name,"bt10_bh_qos")) return access("disabled",F_OK) ? "1":"0";
 	/* WAN Adaptive QoS and license settings must not become global vetoes. */
-	if (!strcmp(name,"qos_enable") || !strcmp(name,"TM_EULA") ||
-	    !strcmp(name,"qos_type")) return "1";
+	if (!strcmp(name,"qos_enable")) return qos_enable;
+	if (!strcmp(name,"qos_type")) return qos_type;
 	abort();
 }
 int bh_discover(struct bh_port *p,int cap)
@@ -90,6 +91,11 @@ static void counter(const char *dev, char type, uint64_t v)
 	fprintf(out,"%llu\n",(unsigned long long)v);
 	assert(!fclose(out));
 }
+static const char *update(struct link *l, int delay, struct bh_sample *s, int64_t now)
+{
+	const char *result=measure(l,delay,s,now);
+	return result ?: apply(l,s);
+}
 static void window(int idle,int missing)
 {
 	/* Both parent radios see one RTT. The second radio must provide
@@ -121,6 +127,64 @@ static void window(int idle,int missing)
 	}
 	step++;
 }
+static void rolling(void)
+{
+	struct link l={.port=ports[0]};
+	struct observation r={.l=&l};
+	struct bh_sample s={.rate=10000,.dt_ms=2000};
+	assert(qos_mode()==1);
+	qos_enable="0"; assert(!qos_mode());
+	qos_enable=NULL; assert(qos_mode()==-1);
+	qos_enable="1"; qos_type="2"; assert(qos_mode()==2);
+	qos_type="x"; assert(qos_mode()==-1);
+	qos_type="1";
+	/* Default counters can be available before ownership. They never
+	 * certify a shaper, and may not leak into an installation. */
+	l.tx_bytes=l.q_bytes=90000;
+	coverage(&l,&r.s,2000000);
+	assert(!l.cov.count && l.cov.percent<0 && coexist(&r,"idle")==1);
+	l.rate=10000;
+	l.tx_bytes=1000; l.q_bytes=900;
+	coverage(&l,&s,4000000);
+	assert(l.cov.count==1 && l.cov.percent==90 && coexist(&r,"trial")==3);
+	l.tx_bytes=l.q_bytes=9000;
+	coverage(&l,&s,6000000);
+	assert(l.cov.count==2 && l.cov.percent==99 && coexist(&r,"hold")==2);
+	l.q_bytes=0; l.ctrl.byte_gap=1;
+	coverage(&l,&s,8000000); r.s=s;
+	assert(l.cov.count==3 && l.cov.percent==52 && coexist(&r,"coverage")==4);
+	l.ctrl.byte_gap=0; l.tx_bytes=l.q_bytes=9000;
+	coverage(&l,&s,38000000);
+	assert(l.cov.count==1 && l.cov.percent==100 && coexist(&r,"trial")==3);
+	r.s.rate=0; coverage(&l,&r.s,40000000);
+	assert(!l.cov.count && l.cov.percent<0);
+	assert(coexist(&r,"queue")==0 && coexist(&r,"interface")==-1);
+	struct bh_port p=ports[0],other;
+	p.age[1]=300; other=p; other.age[1]=301;
+	assert(same(&p,&other) && !same(&other,&p));
+	other=p; other.bssid[1][5]++;
+	assert(!same(&p,&other));
+	other=p; other.members[0]=1;
+	assert(!same(&p,&other));
+	struct link left={.port=ports[0],.tx_bytes=3000000};
+	struct link right={.port=ports[1],.tx_bytes=9000000};
+	struct observation rows[2]={{.l=&left,.share=-1,.s={.dt_ms=2000,.tx=12000}},
+				    {.l=&right,.share=-1,.s={.dt_ms=2000,.tx=36000}}};
+	for (int i=0;i<2;i++) balance(rows,2,i);
+	assert(rows[0].share==25 && rows[1].share==75 && left.ctrl.sibling_tx==36000 &&
+	       right.ctrl.sibling_tx==12000 && rows[0].priority<rows[1].priority);
+	rows[0].s.air_busy=1;
+	balance(rows,2,0);
+	assert(rows[0].priority>rows[1].priority);
+	rows[1].s.rx=500000;
+	balance(rows,2,0);
+	assert(left.ctrl.sibling_rx==500000 && !left.ctrl.incomplete);
+	rows[0].share=-1; rows[1].result="conflict";
+	balance(rows,2,0);
+	assert(rows[0].share==-1 && left.ctrl.incomplete);
+	puts("PASS QoS modes, byte-weighted 30s coverage per installation, reconnect and sibling priority");
+}
+
 static void telemetry(void)
 {
 	struct bh_port save=ports[0], sibling=ports[1];
@@ -160,8 +224,20 @@ static void telemetry(void)
 	}
 	assert(!l.rate && !strcmp(l.ctrl.reason,"queue") && l.ctrl.wait_ms==60000);
 	reject=0;
+	/* Equal bytes cannot hide a direct HTB packet outside our class. */
+	memset(&l,0,sizeof(l)); l.port=save;
+	stats[0]=(struct bh_qstat){.owned=1,.counted=1,.rate=40000,.bytes=6000,.direct=3};
+	l.rate=l.ctrl.target=40000; l.ctrl.confirmed=1; l.ctrl.loaded_us=22000;
+	l.direct=3; l.last=2000000; l.sent=6000;
+	counter("wl0",'t',10000000);
+	stats[0].bytes+=10000000; stats[0].direct++;
+	struct bh_sample direct={0};
+	update(&l,3500,&direct,4000000);
+	assert(!l.rate && !strcmp(l.ctrl.reason,"coverage") && l.coverage==100 &&
+	       l.bypass==1 && l.cov.percent==100 && drops==1);
+	drops=0;
 	/* Exercise actual wire format, with a concurrent read-only node. */
-	ports[1]=(struct bh_port){.group="02010203041f",.peer="192.168.8.4",.observe="mlo",.down=1};
+	ports[1]=(struct bh_port){.group="02010203041f",.peer="192.168.8.4",.observe="mlo",.detail="scb_peer",.down=1};
 	ports[0].active_mask=3;
 	ports[0].air_us=1800000;
 	nports=2;
@@ -170,8 +246,8 @@ static void telemetry(void)
 	FILE *f=open_memstream(&buf,&len);
 	assert(f && !tick(f) && !fclose(f));
 	assert(strstr(buf,"ports=1\nup dev=wl0") && strstr(buf,"coverage_pct=-1 reason=warming active_mask=3"));
-	assert(strstr(buf," air_us=1800000\n") && strcspn(strchr(buf, '\n')+1, "\n")<511);
-	assert(strstr(buf,"node mac=02010203041f reason=mlo rtt_us=-1 rtt_p95_us=-1 rtt_n=0"));
+	assert(strstr(buf," air_us=1800000 qos=1 coexist=1 cov30=-1 cov_n=0 share_pct=-1 filled=0 direct=-1\n") && strcspn(strchr(buf, '\n')+1, "\n")<511);
+	assert(strstr(buf,"node mac=02010203041f reason=mlo rtt_us=-1 rtt_p95_us=-1 rtt_n=0 qos=1 detail=scb_peer"));
 	free(buf);
 	ports[0]=save;
 	ports[1]=(struct bh_port){.dev="wl1",.peer="192.168.8.1",.group="parent",.index=2,.links=2,.retry=18};
@@ -187,6 +263,7 @@ int main(int argc,char **argv)
 	fprintf(f,"%u\n",getpid());
 	fclose(f);
 	assert(running());
+	rolling();
 	telemetry();
 	assert(!speed(10,10,2000) && speed(0,25000000,2000)==100000);
 	assert(speed(100,0,2000)==UINT_MAX);

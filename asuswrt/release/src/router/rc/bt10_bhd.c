@@ -147,14 +147,23 @@ out:
 	close(fd);
 }
 
+/* Count only continuously owned, measured TX windows in a single
+ * installation. Keep raw bytes: averaging rounded percentages is biased. */
+#define COV_DEPTH 16
+struct coverage {
+	struct { int64_t at; uint64_t tx, q; } win[COV_DEPTH];
+	unsigned pos, streak;
+	int percent, count;
+};
 struct link {
+	struct coverage cov;
 	struct bh_port port;
 	struct bh_ctrl ctrl;
 	int64_t last;
 	uint64_t tx, rx, sent;
-	unsigned drops, rate;
+	unsigned drops, rate, direct;
 	int coverage, local_busy;
-	long long tx_bytes, q_bytes;
+	long long tx_bytes, q_bytes, bypass;
 };
 static struct link links[BH_PORTS];
 static int same_group(const struct bh_port *a, const struct bh_port *b)
@@ -162,11 +171,20 @@ static int same_group(const struct bh_port *a, const struct bh_port *b)
 	return a->down == b->down && a->links == b->links && a->active_mask == b->active_mask &&
 		!memcmp(a->station, b->station, sizeof(a->station)) &&
 		!memcmp(a->aid, b->aid, sizeof(a->aid)) &&
+		!memcmp(a->members, b->members, sizeof(a->members)) &&
+		!memcmp(a->bssid, b->bssid, sizeof(a->bssid)) &&
 		!strcmp(a->peer, b->peer) && !strcmp(a->group, b->group);
+}
+/* Reassociation may reuse the same AID and MAC. A backwards station age
+ * invalidates every sibling window and trial, even on an aggregate port. */
+static int continuous(const struct bh_port *old, const struct bh_port *now)
+{
+	for (int i = 0; i < 3; i++) if (old->age[i] > now->age[i]) return 0;
+	return same_group(old, now);
 }
 static int same(const struct bh_port *a, const struct bh_port *b)
 {
-	return a->index && a->index == b->index && !strcmp(a->dev, b->dev) && same_group(a,b);
+	return a->index && a->index == b->index && !strcmp(a->dev, b->dev) && continuous(a,b);
 }
 
 /* Each echo belongs to a peer, not each of its interfaces. Keep no more
@@ -185,14 +203,14 @@ static int rtt_tail(const struct bh_port *p, int delay, int64_t now, int *count)
 	int i, j, slot = 0, v[RTT_DEPTH], n = 0;
 	struct rtt_series *r;
 	for (i = 0; i < BH_PORTS; i++) {
-		if (series[i].last && same_group(p, &series[i].key)) { slot = i; break; }
+		if (series[i].last && continuous(&series[i].key, p)) { slot = i; break; }
 		if (series[i].last < series[slot].last) slot = i;
 	}
 	r = &series[slot];
 	if (i == BH_PORTS || r->last > now || now - r->last > 6000000) {
 		memset(r, 0, sizeof(*r));
-		r->key = *p;
 	}
+	r->key = *p;
 	if (r->last != now && delay > 0 && delay <= 400000) {
 		r->time[r->pos] = now;
 		r->delay[r->pos] = delay;
@@ -250,14 +268,51 @@ static int probing(const struct link *l)
 	}
 	return 0;
 }
-static const char *update(struct link *l, int delay, struct bh_sample *s, int64_t now)
+static int qos_mode(void)
+{
+	/* Local configuration only. Neither a WAN activity test nor consent
+	 * to modify DPI, classification, packet marks or the WAN hierarchy. */
+	const char *v = nvram_get("qos_enable");
+	if (v && !strcmp(v, "0")) return 0;
+	if (!v || strcmp(v, "1")) return -1;
+	v = nvram_get("qos_type");
+	if (!v || !*v || v[1] || *v < '0' || *v > '9') return -1;
+	return *v == '1' ? 1 : 2;
+}
+
+static void coverage(struct link *l, const struct bh_sample *s, int64_t now)
+{
+	struct coverage *c = &l->cov;
+	uint64_t tx = 0, q = 0;
+	if (!s->rate || l->tx_bytes < 0 || l->q_bytes < 0 || s->dt_ms > 6000) {
+		memset(c, 0, sizeof(*c));
+		c->percent = -1;
+		return;
+	}
+	c->streak = l->tx_bytes && !l->ctrl.byte_gap ? (c->streak < 2 ? c->streak+1 : 2) : 0;
+	if (l->tx_bytes) {
+		c->win[c->pos].at = now;
+		c->win[c->pos].tx = l->tx_bytes;
+		c->win[c->pos].q = l->q_bytes;
+		c->pos = (c->pos+1) % COV_DEPTH;
+	}
+	c->count = 0;
+	for (int i = 0; i < COV_DEPTH; i++) {
+		if (!c->win[i].at || c->win[i].at > now || now-c->win[i].at >= 30000000) continue;
+		tx += c->win[i].tx;
+		q += c->win[i].q;
+		c->count++;
+	}
+	c->percent = !tx ? -1 : q*100 > tx*999 ? 999 : (int)(q*100/tx);
+}
+
+static const char *measure(struct link *l, int delay, struct bh_sample *s, int64_t now)
 {
 	struct bh_port *p = &l->port;
 	uint64_t tx = 0, rx = 0;
 	struct bh_qstat q = {0};
-	unsigned rate;
 	l->coverage = l->local_busy = -1;
-	l->tx_bytes = l->q_bytes = -1;
+	l->tx_bytes = l->q_bytes = l->bypass = -1;
 	l->ctrl.byte_gap = 0;
 	if (bh_qread(p->dev, p->index, &q)) return "conflict";
 	if (q.owned != !!l->rate || q.rate != l->rate) return "owner-changed";
@@ -271,6 +326,12 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 		s->backlog = q.backlog;
 		s->rate = q.rate;
 		s->rtt_us = delay;
+		if (q.owned) {
+			if (q.direct >= l->direct) l->bypass = q.direct - l->direct;
+			/* Even a small direct flow can hide inside byte tolerance.
+			 * A reset is not evidence of uninterrupted ownership. */
+			if (q.direct != l->direct) l->ctrl.byte_gap = 1;
+		}
 		if (s->dt_ms >= 500 && s->dt_ms <= 10000 && s->tx != UINT_MAX) {
 			l->tx_bytes = tx-l->tx;
 			if ((q.counted || q.owned) && s->qtx != UINT_MAX) {
@@ -280,7 +341,7 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 					l->coverage = pct > 999 ? 999 : (int)pct;
 					/* Use exact byte deltas, not rounded kbit/s. A real
 					 * flat counter is distinct from noqueue. */
-					l->ctrl.byte_gap = l->q_bytes*100 < l->tx_bytes*80 ||
+					l->ctrl.byte_gap |= l->q_bytes*100 < l->tx_bytes*80 ||
 						l->q_bytes*100 > l->tx_bytes*125;
 				}
 				if (s->tx && s->drops != UINT_MAX)
@@ -293,7 +354,15 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 	s->air_busy = p->air_busy;
 	l->tx = tx; l->rx = rx; l->sent = q.bytes; l->drops = q.drops;
 	l->last = now;
-	if (!s->dt_ms) return "warming";
+	l->direct = q.direct;
+	coverage(l,s,now);
+	return s->dt_ms ? NULL : "warming";
+}
+
+static const char *apply(struct link *l, struct bh_sample *s)
+{
+	struct bh_port *p = &l->port;
+	unsigned rate;
 	l->ctrl.defer = probing(l);
 	rate = bh_step(&l->ctrl, s);
 	if (rate != l->rate) {
@@ -314,26 +383,95 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 				l->last = l->rate = 0;
 				return "cooldown";
 			}
-			if (!l->rate) { l->sent = 0; l->drops = 0; }
+			if (!l->rate) {
+				/* Rebase both sides after the root, class and leaf all
+				 * exist. Do not count unaffiliated traffic or transient
+				 * HTB direct packets during installation. */
+				struct bh_qstat q = {0};
+				if (bh_qread(p->dev,p->index,&q) || !q.owned || q.rate != rate ||
+				    counters(p,&l->tx,&l->rx)) {
+					if (bh_qdrop(p->dev,p->index)) return "withdraw-failed";
+					memset(&l->ctrl,0,sizeof(l->ctrl));
+					l->ctrl.reason = "queue";
+					l->ctrl.wait_ms = 60000;
+					l->last = 0;
+					return "cooldown";
+				}
+				l->sent = q.bytes;
+				l->drops = q.drops;
+				l->direct = q.direct;
+			}
 		}
 		l->rate = rate;
 	}
 	if (rate) return l->ctrl.confirmed ? "regulating" : "probing";
-	if (delay <= 0) return "missing-rtt";
+	if (s->rtt_us <= 0) return "missing-rtt";
 	if (l->ctrl.defer) return "sibling-probe";
 	return l->ctrl.wait_ms ? "cooldown" : "observing";
+}
+
+struct observation {
+	struct bh_sample s;
+	struct link *l;
+	const char *result;
+	int samples, tail, share;
+	unsigned priority;
+};
+
+/* Compare only contemporaneous byte deltas from the same verified group.
+ * A single aggregate WDS has one queue. Its share is NOT a radio split. */
+static void balance(struct observation *rows, int n, int i)
+{
+	struct observation *r = rows+i;
+	struct bh_ctrl *c = &r->l->ctrl;
+	uint64_t total = 0;
+	int valid = 1;
+	c->multi = c->sibling_tx = c->sibling_rx = c->incomplete = 0;
+	c->tail_us = r->tail > 0 ? (unsigned)r->tail : 0;
+	for (int j = 0; j < n; j++) {
+		struct observation *other = rows+j;
+		if (!other->l || !same_group(&r->l->port,&other->l->port)) continue;
+		if (i != j) c->multi = 1;
+		if (other->result || other->s.dt_ms != r->s.dt_ms ||
+		    other->l->tx_bytes < 0 || other->s.tx == UINT_MAX) {
+			valid = 0;
+			continue;
+		}
+		total += other->l->tx_bytes;
+		if (i != j) {
+			c->sibling_tx += other->s.tx;
+			if (other->s.rx > 20000000 || other->s.rate) c->incomplete = 1;
+			else c->sibling_rx += other->s.rx;
+		}
+	}
+	if (!valid) c->incomplete = 1;
+	if (valid && total) r->share = (int)(100*(uint64_t)r->l->tx_bytes/total);
+	/* Prioritize local overload and then offered load. A peer-wide RTT
+	 * alone cannot choose between radios, nor start simultaneous probes. */
+	if (r->s.tx <= 20000000 && !r->l->ctrl.byte_gap)
+		r->priority = (r->s.air_busy == 1 ? 4U : 0U) + (r->s.retry >= 15 ? 2U : 0U)
+			+ (r->l->local_busy == 1);
+	r->priority = r->priority*101 + (r->share > 0 ? (unsigned)r->share : 0);
+}
+
+static int coexist(const struct observation *r, const char *reason)
+{
+	if (!strcmp(reason,"queue")) return 0;
+	if (r->s.rate && !strcmp(reason,"coverage")) return 4;
+	if (!strcmp(reason,"interface")) return -1;
+	if (!r->l->rate) return 1;
+	return r->l->cov.streak >= 2 ? 2 : 3;
 }
 
 static int tick(FILE *out)
 {
 	struct bh_port p[BH_PORTS] = {0};
+	struct observation rows[BH_PORTS] = {0};
 	int delay[BH_PORTS], i, j, k, n = bh_discover(p, BH_PORTS);
 	int64_t now;
-	int ports = 0;
+	int ports = 0, qos = qos_mode();
 	if (n < 0 || n > BH_PORTS) n = 0;
-	/* Observation rows have no interface and cannot enter update(). */
 	for (i = 0; i < n; i++) if (p[i].observe) p[i].index = 0;
-	/* Duplicate ownership means neither candidate may control this port. */
 	for (i = 0; i < n; i++)
 		for (j = i+1; j < n; j++)
 			if (p[i].index == p[j].index || !strcmp(p[i].dev, p[j].dev))
@@ -346,45 +484,66 @@ static int tick(FILE *out)
 	}
 	sample_peers(p, n, delay);
 	now = now_us();
-	for (i = 0; i < n; i++) if (p[i].index) ports++;
-	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now/1000), ports);
 	for (i = 0; i < n && running(); i++) {
-		struct bh_sample s = { .retry = -1, .air_busy = -1 };
-		struct link *l;
-		const char *result, *reason;
-		int samples, tail;
+		struct observation *r = rows+i;
 		if (!p[i].index && !p[i].observe) continue;
-		tail = rtt_tail(&p[i], delay[i], now, &samples);
-		if (p[i].observe) {
-			fprintf(out, "node mac=%s reason=%s rtt_us=%d rtt_p95_us=%d rtt_n=%d\n",
-				p[i].group, p[i].observe, delay[i], tail, samples);
-			continue;
-		}
+		r->tail = rtt_tail(&p[i], delay[i], now, &r->samples);
+		if (p[i].observe) continue;
 		for (j = 0; j < BH_PORTS; j++) if (same(&links[j].port, &p[i])) break;
 		if (j == BH_PORTS)
 			for (j = 0; j < BH_PORTS && links[j].port.index; j++) {}
 		if (j == BH_PORTS) return -1;
-		l = &links[j];
-		l->port = p[i];
-		result = update(l, delay[i], &s, now);
-		if (!strcmp(result, "apply-failed") || !strcmp(result, "owner-changed") ||
-		    !strcmp(result, "withdraw-failed")) return -1;
+		ports++;
+		r->l = &links[j];
+		r->l->port = p[i];
+		r->share = r->s.air_busy = r->s.retry = -1;
+		r->result = measure(r->l, delay[i], &r->s, now);
+		if (r->result && !strcmp(r->result,"owner-changed")) return -1;
+	}
+	/* Freeze the whole group before any mutation. Keep output order
+	 * stable even if priority or rates change on a later window. */
+	for (i = 0; i < n; i++) if (rows[i].l) balance(rows,n,i);
+	for (;;) {
+		struct observation *best = NULL;
+		for (i = 0; i < n; i++)
+			if (rows[i].l && !rows[i].result && (!best || rows[i].priority > best->priority))
+				best = rows+i;
+		if (!best) break;
+		best->result = apply(best->l, &best->s);
+		if (!strcmp(best->result,"apply-failed") || !strcmp(best->result,"withdraw-failed")) return -1;
+	}
+	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now/1000), ports);
+	for (i = 0; i < n; i++) {
+		struct observation *r = rows+i;
+		struct link *l = r->l;
+		struct bh_sample s = r->s;
+		const char *result = r->result, *reason;
+		if (p[i].observe) {
+			fprintf(out, "node mac=%s reason=%s rtt_us=%d rtt_p95_us=%d rtt_n=%d qos=%d",
+				p[i].group, p[i].observe, delay[i], r->tail, r->samples, qos);
+			if (p[i].detail) fprintf(out, " detail=%s", p[i].detail);
+			fputc('\n',out);
+			continue;
+		}
+		if (!l) continue;
 		reason = l->ctrl.reason;
 		if (!strcmp(result, "warming")) reason = "warming";
 		if (!strcmp(result, "conflict") || !strcmp(result, "interface-changed")) {
 			reason = !strcmp(result, "conflict") ? "queue" : "interface";
 			if (drop(l)) return -1;
-			l->coverage = l->local_busy = -1;
-			l->tx_bytes = l->q_bytes = -1;
+			l->coverage = l->local_busy = l->cov.percent = -1;
+			l->tx_bytes = l->q_bytes = l->bypass = -1;
 		}
+		if (!reason) reason = "invalid";
 		fprintf(out, "%s dev=%s links=%u group=%s state=%s tx_kbit=%u rx_kbit=%u "
 			"q_kbit=%u rtt_us=%d backlog=%u drops=%u dt_ms=%u retry=%d prev_kbit=%u rate_kbit=%u air_busy=%d saved_kbit=%u "
 			"coverage_pct=%d reason=%s active_mask=%u rtt_p95_us=%d rtt_n=%d local_busy=%d "
-			"tx_bytes=%lld q_bytes=%lld air_us=%d\n",
+			"tx_bytes=%lld q_bytes=%lld air_us=%d qos=%d coexist=%d cov30=%d cov_n=%d share_pct=%d filled=%u direct=%lld\n",
 			p[i].down ? "down" : "up", p[i].dev, p[i].links, p[i].group,
 			result, s.tx, s.rx, s.qtx, delay[i], s.backlog, s.drops, s.dt_ms, s.retry, s.rate, l->rate,
-			s.air_busy, l->ctrl.safe, l->coverage, reason ?: "invalid", p[i].active_mask,
-			tail, samples, l->local_busy, l->tx_bytes, l->q_bytes, p[i].air_us);
+			s.air_busy, l->ctrl.safe, l->coverage, reason, p[i].active_mask,
+			r->tail, r->samples, l->local_busy, l->tx_bytes, l->q_bytes, p[i].air_us,
+			qos, coexist(r,reason), l->cov.percent, l->cov.count, r->share, p[i].filled, l->bypass);
 	}
 	for (i = 0; i < BH_PORTS; i++)
 		if (series[i].last != now) series[i].last = 0;

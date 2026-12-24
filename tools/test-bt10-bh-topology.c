@@ -11,6 +11,7 @@ static struct survey s;
 static CM_CLIENT_TABLE table;
 static struct bh_port ports[BH_PORTS];
 static mac_t peers[3], mld;
+static int omit,foreign_scb,zero_scb,alias_scb,sta_ambig,untrusted,scb_calls;
 static int split_mli,alias_ea,split_bss,bad_aux,local_maps,active,changed_aid;
 static int no_stats, no_sta, wrong_sta, duplicate_local;
 static int count, clients_on_ap, bad_wds, bad_scb, bad_peer, bad_mask, bad_len, bad_info;
@@ -44,6 +45,13 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 			*(uint32 *)out=sta_list;
 			break;
 		}
+		if (*(uint32 *)out==16) {
+			assert(size>=100);
+			*(uint32 *)out=sta_ambig ? 2 : 1;
+			memcpy((char *)out+4,&peers[u],6);
+			memcpy((char *)out+10,&peers[u],6);
+			break;
+		}
 		assert(*(uint32 *)out==2 && size>=16);
 		*(uint32 *)out=clients_on_ap;
 		memcpy((char *)out+4,&peers[u],6);
@@ -63,7 +71,7 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 		if (no_sta && unit(dev)==1) return -1;
 		assert(size == 6 && len >= (int)sizeof(*v));
 		v->ver=WL_STA_VER_8; v->len=sizeof(*v); v->ea=peers[unit(dev)];
-		v->flags=WL_STA_ASSOC|(no_stats ? 0 : WL_STA_SCBSTATS);
+		v->flags=WL_STA_ASSOC|(untrusted ? 0 : WL_STA_AUTHO)|(no_stats ? 0 : WL_STA_SCBSTATS);
 		v->aid=43+changed_aid; v->in=(uint32)s.now;
 		v->tx_pkts_total=frames; v->tx_pkts_retries=retry_count;
 		if (count>1) v->peer_mld=wrong_sta && unit(dev)==1 ? mac(99) : mld;
@@ -94,7 +102,7 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 			r->assoc_linkid_bmp=local_maps ? 1 << l->link_id : bits;
 			r->active_link_map=local_maps ? 1 << l->link_id : (active ?: bits)-bad_mask;
 			if (alias_ea) r->peer_mld_addr=r->ea;
-			if (split_bss && i!=unit(dev)) memset(r,0,sizeof(*r));
+			if ((omit & (1 << i)) || (split_bss && i!=unit(dev))) memset(r,0,sizeof(*r));
 		}
 		if (split_mli) {
 			m->mli[0]=m->mli[unit(dev)];
@@ -106,9 +114,13 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 		wl_scb_mlo_stats_v2_t *v=out;
 		assert(hdr[0]==WL_MLO_CMD_SCB_STATS && size==12 && hdr[1]==6);
 		if (no_stats) return -1;
-		assert(same((char *)in+4,&mld));
+		scb_calls++;
+		assert(same((char *)in+4,&mld) || same((char *)in+4,&peers[0]) ||
+		       same((char *)in+4,&peers[1]) || same((char *)in+4,&peers[2]));
 		v->ver=WL_SCB_MLO_STATS_VER_2; v->len=sizeof(*v);
-		v->mld_addr=mld; v->active_link_bmp=(active ?: bits)-bad_scb;
+		v->mld_addr=foreign_scb && scb_calls==1 ? mac(77) : alias_scb ? peers[0] : mld;
+		if (zero_scb) memset(&v->mld_addr,0,6);
+		v->active_link_bmp=(active ?: bits)-bad_scb;
 	}
 	return 0;
 }
@@ -154,6 +166,65 @@ static void write_num(const char *name, int num)
 }
 static int discover(void) { return resolve(s,&table,ports,BH_PORTS); }
 
+/* One exclusive, correctly learned WDS, even with other AP clients.
+ * The .7 combination of a 3-link local MLI, one peer record and a
+ * mismatched SCB must not be mistaken for evidence of all three links. */
+static void recovery(void)
+{
+	init(0,3); fdb(1,261);
+	memset(table.sta2g[1],0,6);
+	assert(discover()==1 && ports[0].filled==4 && ports[0].age[2]==1000);
+	memset(table.sta5g[1],0,6);
+	assert(discover()==1 && ports[0].filled==6 && ports[0].active_mask==7);
+	omit=6;
+	scb_calls=0; foreign_scb=1;
+	assert(!discover() && scb_calls>1 && observer_count==1 &&
+	       !strcmp(observers[0].observe,"mlo") && !strcmp(observers[0].detail,"scb_peer"));
+	foreign_scb=0;
+	no_sta=1;
+	assert(!discover() && observer_count==1);
+	no_sta=0;
+	zero_scb=1;
+	assert(discover()==1 && ports[0].filled==6 && !strcmp(ports[0].dev,"wds0.1"));
+	zero_scb=0; alias_scb=1;
+	assert(discover()==1);
+	alias_scb=0; untrusted=1;
+	assert(!discover() && !strcmp(observers[0].detail,"sta_unverified"));
+	untrusted=0; sta_ambig=1;
+	assert(!discover() && !strcmp(observers[0].detail,"sta_ambiguous"));
+	sta_ambig=0; active=4;
+	assert(!discover());
+	active=0; wrong_sta=1;
+	assert(!discover());
+	wrong_sta=0;
+	memset(table.sta6g[1],0,6);
+	assert(discover()==1 && ports[0].filled==7);
+	fdb(1,11);
+	assert(!discover() && !strcmp(observers[0].detail,"cfg_missing"));
+	fdb(1,261);
+	memcpy(table.sta5g[1],&peers[0],6);
+	assert(!discover());
+	memset(table.sta5g[1],0,6);
+	table.count=3;
+	memcpy(table.sta6g[2],&peers[1],6);
+	assert(!discover() && !strcmp(observers[0].observe,"ambiguous"));
+	table.count=2;
+	init(0,3);
+	assert(discover()==1 && ports[0].filled==6);
+	omit=0;
+	assert(discover()==1 && !ports[0].filled);
+	untrusted=1;
+	assert(!discover() && !strcmp(observers[0].detail,"sta_unauthorized"));
+	untrusted=0;
+	no_sta=1;
+	assert(!discover() && !strcmp(observers[0].detail,"sta_unverified"));
+	no_sta=0;
+	memcpy(table.sta2g[1],table.sta5g[1],6);
+	assert(!discover() && !strcmp(observers[0].detail,"cfg_conflict"));
+	init(0,3);
+	puts("PASS .7 SCB conflict and MSI replay, missing cfg, unique WDS anchor, ambiguity and full refusal");
+}
+
 int main(void)
 {
 	assert(bt10_mlo_units("wl2 wl0",2)==5 && bt10_mlo_units(" wl1  wl2 ",2)==6);
@@ -164,6 +235,8 @@ int main(void)
 	for(int i=1;i<=3;i++) {
 		init(1,i);
 		assert(discover()==i);
+		assert(ports[0].aid[0]==43 && ports[0].age[0]==1000);
+		untrusted=1; assert(discover()==i); untrusted=0; /* STA-mode AUTHO not required */
 		for (int j=0;j<i;j++)
 			assert(ports[j].index==20u+j && !ports[j].down &&
 			    ports[j].links==(unsigned)i && !strcmp(ports[j].peer,"192.168.1.1") &&
@@ -233,6 +306,7 @@ int main(void)
 	puts("PASS idle STA requires proof, per-peer retry deltas, counter reset, aggregate unknown and ambiguous groups");
 
 	init(0,1); fdb(1,10);
+	untrusted=1; assert(!discover() && !strcmp(observers[0].detail,"sta_unauthorized")); untrusted=0;
 	assert(discover()==1 && ports[0].down && !strcmp(ports[0].peer,"192.168.1.2"));
 	clients_on_ap=2; assert(!discover());
 	assert(observer_count==1 && !strcmp(observers[0].observe,"shared"));
@@ -282,6 +356,7 @@ int main(void)
 	}
 	table.macAddr[1][5]--;
 	fdb(1,261);
+	recovery();
 	puts("PASS topology cross-BSS, station-only witnesses, active subsets, WDS and observation-only fallback");
 	bad_wds=1; assert(!discover()); bad_wds=0;
 	write_num("bridge/brif/wds0.1/state",2); assert(!discover());

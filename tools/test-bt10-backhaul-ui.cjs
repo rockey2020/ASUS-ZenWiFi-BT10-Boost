@@ -237,6 +237,46 @@ assert.match(host.textContent,/2.654 ms/);
 assert.match(host.textContent,/ignore ICMP/);
 assert.doesNotMatch(host.textContent,/Missing on both|9.753 ms/);
 
+// .8: reproduce a single independently verified link, then a verified group.
+const primary8 = {...full,unit:0,id:0,msi:'primary',verified:1,tx_bytes:13327,rx_bytes:4406,
+    sample_ms:3004,sample_frames:17,sample_retries:5,sample_ready:0};
+const sparse8 = {...snapshot,expected:7,scb:'scb_peer',maps:'unknown',reason:'scb_peer',
+    scb_tries:5,scb_local:0,scb_zero:2,scb_alias:1,scb_foreign:1,scb_exact:0,scb_io:1,scb_bad:0,
+    links:[primary8,{id:1,unit:1,msi:'missing',verified:0},{id:2,unit:2,msi:'missing',verified:0}]};
+const observer8 = {mac:'0211223344aa',reason:'mlo',detail:'cfg_missing',qos:1};
+const a8 = {...access7,unit:0,bss:1,ap_apsd:1,ap_wmm:1,bi_tu:100,dtim:1,ps_max_us:1700,
+    history:history([2,3]).map((x,i)=>i===55||i===71||i===81 ? 116.912:x),
+    ps_history:Array.from({length:120},(_,i)=>i===71 ? null : i%2),
+    ps_on:{sent:59,received:58,over50:2,p95_us:1000},
+    ps_off:{sent:60,received:59,over50:0,p95_us:1000}};
+const p8 = {...probe7,history:probe7.history.map((x,i)=>i===81 ? 65:x),access:a8};
+refresh7(sparse8,[observer8],p8);
+for(const value of ['SCB peer mismatch','1 / 3','5 / 0 / 1','2 / 1 / 0','17 / 3004 ms','Missing band address',
+    'Adaptive QoS','wl0.1','100 TU / 1','1.7 ms','58 / 59 / 2','59 / 60 / 0','1 / 0 / 1',
+    'P99 / peak','116.912 ms','71, 81'])assert(host.textContent.includes(value),value);
+assert.doesNotMatch(host.textContent,/Verified queue coverage|Three links|NaN|undefined/);
+const filled8={...smart7,links:[{...primary8,sample_frames:38,sample_ready:1,sample_ms:6100},
+    {...full,id:1,unit:1,verified:1,msi:'sta',tid_src:'peer',tx_bytes:375}]};
+const active8={...port,qos:1,coexist:2,cov30:97,cov_n:4,filled:2,share_pct:83};
+refresh7(filled8,[active8],p8);
+for(const value of ['Verified queue coverage','Regulating','97% / 4','83%','STA only','Peer map','38 / 6100 ms','Two links'])
+    assert(host.textContent.includes(value),value);
+for (const invalid of [{q_bytes:0},{tx_bytes:0},{q_bytes:250001},{direct:1},{dt_ms:0},{state:'observing'}]) {
+    refresh7(filled8,[{...active8,...invalid}],p8);
+    assert.doesNotMatch(host.textContent,/Verified queue coverage/);
+    assert.match(host.textContent,/Coverage unverified/);
+}
+refresh7(filled8,[{...active8,coexist:2,rate_kbit:0,cov_n:0,share_pct:101}],
+    {...p8,access:{...a8,reason:'changed'}});
+assert.doesNotMatch(host.textContent,/58 \/ 59 \/ 2|Verified queue coverage|101%|116.912|97%|wl0\.1/);
+refresh7(sparse8,[{...observer8,detail:'<img>'}],
+    {...p8,access:{...a8,ps_history:[1],ps_on:{...a8.ps_on,over50:125},ap_wmm:'<script>'}});
+assert.doesNotMatch(host.textContent,/58 \/ 59 \/ 2|<script>|<img>|NaN|undefined/);
+refresh7(filled8,[{...active8,coexist:4,rate_kbit:0,cov30:56,direct:509}],{...p8,access:{...a8,history:history([]),received:120}});
+assert.match(host.textContent,/Coverage failed/);
+assert.match(host.textContent,/HTB direct packets Δ 509/);
+assert.doesNotMatch(host.textContent,/58 \/ 59 \/ 2|Verified queue coverage/);
+
 // Replay the MLO diagnostic card. Its Tx/Rx are from the node's perspective.
 const legacy = part('function network_set_backhaul_info(', 'function network_set_fronthaul_info(');
 assert.match(legacy,/bt10Backhaul\.station\(_obj, _node_info, backhaul_parm\)/);

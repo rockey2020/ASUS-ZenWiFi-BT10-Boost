@@ -5,6 +5,7 @@
 struct bh_qstat {
 	int owned, counted; /* distinguish noqueue from a measured zero */
 	unsigned long long bytes;
+	unsigned direct; /* HTB packets bypassing the class, cumulative */
 	unsigned backlog, drops, rate; /* bytes, packets, kbit/s */
 };
 

@@ -90,6 +90,8 @@ static int compare_ms(const void *l,const void *r)
 #endif
 #include <wlioctl.h>
 extern char *nvram_get(const char *);
+extern int wl_iovar_getint(char *,char *,int *);
+extern int wl_ioctl(char *,int,void *,int);
 extern int wl_iovar_getbuf(char *,char *,void *,int,void *,int);
 #ifndef BT10_PROBE_ARP
 #define BT10_PROBE_ARP "/proc/net/arp"
@@ -102,12 +104,14 @@ struct access_path {
     const char *reason;
     char ea[18];
     int unit, ps, apsd, rssi;
+    int ap_read, ap_apsd, ap_wmm, bi, dtim, max_us;
+    unsigned char before[COUNT]; /* 0 missing, 1 awake, 2 PS */
     unsigned samples, ps_samples, aid, age, bss;
 };
 static struct access_path client;
 static long started;
 
-static int read_access(const char *ip, struct access_path *p)
+static int read_access(const char *ip, struct access_path *p, int full)
 {
     struct in_addr addr, lan, mask;
     const char *value;
@@ -135,6 +139,7 @@ static int read_access(const char *ip, struct access_path *p)
     /* Include main-LAN virtual APs. Ignore guest bridges and WDS.
      * Query just the confirmed ARP peer. Keep the search bounded. */
     for(i=0;i<3;i++) for(unsigned b=0;b<=15;b++) {
+        if(!full && (p->unit!=i || p->bss!=b)) continue;
         char iface[16], member[128];
         union {sta_info_t sta; unsigned char bytes[2048];} result={0};
         const sta_info_t *s=&result.sta;
@@ -165,6 +170,52 @@ static int read_access(const char *ip, struct access_path *p)
     return 1;
 }
 
+/* Keep client delivery flags separate from the AP's BSS configuration.
+ * These are read-only queries, issued once after the last identity check. */
+static int ap_value(char *dev, char *name, int command, int limit)
+{
+    int v=-1;
+    int rc=name?wl_iovar_getint(dev,name,&v):wl_ioctl(dev,command,&v,sizeof(v));
+    return rc || v<(name?0:1) || v>limit ? -1 : v;
+}
+static void read_ap(struct access_path *p)
+{
+    char iface[16];
+    if(p->bss) snprintf(iface,sizeof(iface),"wl%d.%u",p->unit,p->bss);
+    else snprintf(iface,sizeof(iface),"wl%d",p->unit);
+    p->ap_apsd=ap_value(iface,"wme_apsd",0,1);
+    int disable=ap_value(iface,"wme_bss_disable",0,1);
+    p->ap_wmm=disable<0?-1:!disable;
+    p->bi=ap_value(iface,NULL,WLC_GET_BCNPRD,65535);
+    p->dtim=ap_value(iface,NULL,WLC_GET_DTIMPRD,255);
+    p->ap_read=1;
+}
+static void emit_value(FILE *out,const char *name,int value)
+{
+    fprintf(out,"\"%s\":",name);
+    if(value<0) fputs("null,",out);
+    else fprintf(out,"%d,",value);
+}
+static void emit_group(FILE *out,const struct access_path *p,int flag)
+{
+    unsigned sent=0,n=0,slow=0;
+    double sorted[COUNT];
+    for(unsigned i=0;i<p->echo.sent;i++){
+        if(p->before[i]!=flag+1) continue;
+        sent++;
+        if(!p->echo.seen[i]) continue;
+        sorted[n++]=p->echo.ms[i];
+        slow+=p->echo.ms[i]>50;
+    }
+    fprintf(out,",\"ps_%s\":{\"sent\":%u,\"received\":%u,\"over50\":%u,\"p95_us\":",
+            flag?"on":"off",sent,n,slow);
+    if(n>=20){
+        qsort(sorted,n,sizeof(double),compare_ms);
+        fprintf(out,"%.0f",sorted[(95*n-1)/100]*1000);
+    } else fputs("null",out);
+    fputc('}',out);
+}
+
 static void emit_access(FILE *out,const struct access_path *p)
 {
     const struct sample *s=&p->echo;
@@ -174,6 +225,12 @@ static void emit_access(FILE *out,const struct access_path *p)
             "\"ps_samples\":%u,",started,p->reason?p->reason:"unavailable",p->samples,p->ps_samples);
     if(p->samples) fprintf(out,"\"unit\":%d,\"ps\":%d,\"apsd\":%d,",p->unit,p->ps,p->apsd);
     else fputs("\"unit\":null,\"ps\":null,\"apsd\":null,",out);
+    emit_value(out,"bss",p->samples?(int)p->bss:-1);
+    emit_value(out,"ap_apsd",p->ap_read?p->ap_apsd:-1);
+    emit_value(out,"ap_wmm",p->ap_read?p->ap_wmm:-1);
+    emit_value(out,"bi_tu",p->ap_read?p->bi:-1);
+    emit_value(out,"dtim",p->ap_read?p->dtim:-1);
+    emit_value(out,"ps_max_us",p->max_us?p->max_us:-1);
     if(p->rssi) fprintf(out,"\"rssi_dbm\":%d,",p->rssi);
     else fputs("\"rssi_dbm\":null,",out);
     fprintf(out,"\"sent\":%u,\"received\":%u,\"history\":[",s->sent,s->n);
@@ -188,6 +245,17 @@ static void emit_access(FILE *out,const struct access_path *p)
         qsort(sorted,n,sizeof(double),compare_ms);
         fprintf(out,"%.0f",sorted[(95*n-1)/100]*1000);
     } else fputs("null",out);
+    fputs(",\"ps_history\":[",out);
+    for(i=0;i<s->sent;i++){
+        if(i) fputc(',',out);
+        if(p->before[i]) fprintf(out,"%d",p->before[i]-1);
+        else fputs("null",out);
+    }
+    fputc(']',out);
+    if(p->reason && !strcmp(p->reason,"done")){
+        emit_group(out,p,1);
+        emit_group(out,p,0);
+    }
     fputc('}',out);
 }
 
@@ -295,11 +363,128 @@ static void collect(struct stream *s,struct pollfd *f)
         } else if(s->used<sizeof(s->line)-1) s->line[s->used++]=data[i];
     }
 }
+/* One local 56-byte-payload echo per second, without a second traffic
+ * source. Record power state BEFORE transmission, never on receipt. */
+struct access_echo {
+    uint8_t type, code;
+    uint16_t sum, id, seq;
+    uint32_t stamp[2], pad[12];
+};
+struct access_run {
+    struct sockaddr_in peer;
+    int64_t origin, sent_us[COUNT];
+};
+static int64_t microseconds(void)
+{
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)) return -1;
+    return (int64_t)t.tv_sec*1000000+t.tv_nsec/1000;
+}
+static uint16_t echo_sum(const struct access_echo *pkt)
+{
+    const unsigned char *p=(const unsigned char *)pkt;
+    unsigned sum=0;
+    for(size_t i=0;i<sizeof(*pkt);i+=2) sum+=(unsigned)p[i]*256+p[i+1];
+    while(sum>>16) sum=(sum&65535)+(sum>>16);
+    return htons((uint16_t)~sum);
+}
+static struct access_echo make_echo(unsigned i,int64_t us)
+{
+    struct access_echo e={.type=8,.id=htons(getpid()),.seq=htons(i),
+        .stamp={(uint32_t)us,(uint32_t)(us>>32)}};
+    e.sum=echo_sum(&e);
+    return e;
+}
+static int open_access(struct access_run *run,const char *ip)
+{
+    run->peer.sin_family=AF_INET;
+    if(inet_pton(AF_INET,ip,&run->peer.sin_addr)!=1) return -1;
+    int fd=socket(AF_INET,SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC,IPPROTO_ICMP);
+    if(fd<0) return -1;
+    if(setsockopt(fd,SOL_SOCKET,SO_BINDTODEVICE,"br0",4) ||
+       connect(fd,(struct sockaddr *)&run->peer,sizeof(run->peer))){
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+static void accept_echo(struct access_run *run,struct sample *s,
+                        const unsigned char *buf,int len,int64_t when)
+{
+    struct access_echo e;
+    unsigned off,seq;
+    if(len<20 || buf[0]>>4!=4 || buf[9]!=IPPROTO_ICMP ||
+       memcmp(buf+12,&run->peer.sin_addr,4)) return;
+    off=(buf[0]&15)*4;
+    if(off<20 || off+sizeof(e)!=(size_t)len) return;
+    memcpy(&e,buf+off,sizeof(e));
+    seq=ntohs(e.seq);
+    if(seq>=s->sent || s->seen[seq] || e.type || e.code || e.id!=htons(getpid()) ||
+       echo_sum(&e)) return;
+    int64_t us=run->sent_us[seq];
+    struct access_echo expected=make_echo(seq,us);
+    if(!us || when<us || when-us>2000000 ||
+       memcmp(e.stamp,expected.stamp,sizeof(e.stamp)) ||
+       memcmp(e.pad,expected.pad,sizeof(e.pad))) return;
+    s->ms[seq]=(when-us)/1000.0;
+    s->seen[seq]=1;
+    s->n++;
+}
+static int64_t access_due(const struct access_run *run,unsigned seq)
+{
+    return run->origin+(seq<COUNT?seq:COUNT+1)*1000000LL;
+}
+static void finish_access(struct pollfd *f,const char *reason)
+{
+    if(f->fd>=0) close(f->fd);
+    f->fd=-1;
+    client.reason=reason;
+}
+/* Absolute deadlines bound drift. Late workers never catch up by sending
+ * bursts. A slow station query does not supply a power-state annotation. */
+static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
+{
+    struct sample *s=&client.echo;
+    unsigned i=s->sent;
+    int64_t due=access_due(run,i);
+    if(f->revents&(POLLERR|POLLHUP|POLLNVAL)){
+        finish_access(f,"error");return;
+    }
+    if(f->revents&POLLIN){
+        unsigned char packet[128];
+        ssize_t n=recv(f->fd,packet,sizeof(packet),0);
+        if(n<0 && errno!=EAGAIN && errno!=EINTR){finish_access(f,"error");return;}
+        if(n>0) accept_echo(run,s,packet,(int)n,microseconds());
+    }
+    int64_t now=microseconds();
+    if(now<0){finish_access(f,"error");return;}
+    if(i==COUNT){
+        if(s->n==COUNT || now>=due){
+            if(!read_access(ip,&client,1)) finish_access(f,"changed");
+            else {read_ap(&client);finish_access(f,"done");}
+        }
+        return;
+    }
+    if(now<due) return;
+    /* Full identity check before launch, periodically and at completion.
+     * Otherwise query just the original authorized STA on its original BSS. */
+    if(!read_access(ip,&client,i%8==0)){finish_access(f,"changed");return;}
+    int64_t us=microseconds();
+    if(us<now || us-due>100000){finish_access(f,"error");return;}
+    struct access_echo e=make_echo(i,us);
+    if(send(f->fd,&e,sizeof(e),0)!=sizeof(e)){finish_access(f,"error");return;}
+    run->sent_us[i]=us;
+    s->sent++;
+    if(us-now<=25000){
+        client.before[i]=client.ps+1;
+        if(us-now>client.max_us) client.max_us=us-now;
+    }
+}
 int main(int argc,char **argv)
 {
     struct in_addr a;
     char mac[18];
-    struct stream streams[2]={0};
+    struct stream stream={0};
     struct pollfd f[2]={{-1,0,0},{-1,0,0}};
     struct sample node={0};
     struct totals start;
@@ -310,35 +495,41 @@ int main(int argc,char **argv)
     int lock=open(BT10_PROBE_LOCK,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     if(lock<0 || flock(lock,LOCK_EX|LOCK_NB)) return 3;
     signal(SIGCHLD,SIG_DFL);
-    if(argc==4 && (strcmp(argv[2],argv[3])==0 || !read_access(argv[3],&client)))
+    struct access_run run={0};
+    if(argc==4 && (strcmp(argv[2],argv[3])==0 || !read_access(argv[3],&client,1)))
         client.reason="unverified";
+    if(client.samples){
+        f[1].fd=open_access(&run,argv[3]);
+        f[1].events=POLLIN;
+        client.reason=f[1].fd<0?"error":"running";
+    }
     start=read_totals();
     started=last=seconds_now();
-    if(!launch_ping(&streams[0],&f[0],argv[2],&node)) return 4;
-    if(client.samples)
-        client.reason=launch_ping(&streams[1],&f[1],argv[3],&client.echo)?"running":"error";
+    run.origin=microseconds();
+    if(!launch_ping(&stream,&f[0],argv[2],&node)) return 4;
+    if(f[1].fd>=0) step_access(&run,&f[1],argv[3]);
     publish(mac,&node,1,start);
-    /* Start both BusyBox samplers back to back. Each owns its sequence
-     * space. A missing or roaming client must never cancel the node test. */
+    /* Each path has its own sequence space. A missing or roaming client
+     * must never cancel the node test. Align by sequence only approximately. */
     while((f[0].fd>=0 || f[1].fd>=0) && seconds_now()-started<130) {
-        int r=poll(f,2,1000);
+        int timeout=1000;
+        if(f[1].fd>=0){
+            int64_t left=access_due(&run,client.echo.sent)-microseconds();
+            if(left<1000000) timeout=left<=0?0:(int)((left+999)/1000);
+        }
+        int r=poll(f,2,timeout);
         if(r<0 && errno==EINTR) continue;
         if(r<0) break;
-        for(int i=0;i<2;i++) if(f[i].fd>=0 && f[i].revents) collect(&streams[i],&f[i]);
+        if(f[1].fd>=0) step_access(&run,&f[1],argv[3]);
+        if(f[0].fd>=0 && f[0].revents) collect(&stream,&f[0]);
         long now=seconds_now();
         if(now-last>=2) {
-            if(f[1].fd>=0 && !read_access(argv[3],&client)) {
-                stop_ping(&streams[1],&f[1],1);
-                client.reason="changed";
-            }
             publish(mac,&node,1,start);
             last=now;
         }
     }
-    for(int i=0;i<2;i++) stop_ping(&streams[i],&f[i],1);
-    if(client.samples && !strcmp(client.reason,"running"))
-        client.reason=!read_access(argv[3],&client)?"changed":
-            client.echo.done && client.echo.n==client.echo.reported?"done":"error";
+    stop_ping(&stream,&f[0],1);
+    if(f[1].fd>=0) finish_access(&f[1],"error");
     publish(mac,&node,0,start);
     return !node.done || node.n!=node.reported;
 }

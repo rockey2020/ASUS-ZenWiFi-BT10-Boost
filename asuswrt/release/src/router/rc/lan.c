@@ -395,6 +395,80 @@ void start_snooper(void)
 #endif
 }
 
+#if defined(BT10) && defined(CONFIG_BCMWL5)
+/* wlconf reads wme_apsd per BSS. A missing VIF key otherwise becomes
+ * zero even when the user enabled it on the radio. Use the live BSS
+ * only, after wlconf up, without creating a sticky NVRAM override. */
+static void bt10_vif_apsd(char *ifname, int unit, int subunit)
+{
+	char radio[16], key[48], vif[16], override[48];
+	int b, re, primary, prelink, fh, instance = -1;
+	const char *name;
+	if (unit < 0 || unit > 1 || subunit == 0 || subunit > 15)
+		return;
+	snprintf(key, sizeof(key), "wl%d_ifname", unit);
+	name = nvram_safe_get(key);
+	if (strlen(name) >= sizeof(radio))
+		return;
+	if (*name)
+		strcpy(radio, name);
+	else
+		snprintf(radio, sizeof(radio), "wl%d", unit);
+	primary = subunit < 0;
+	if (!find_in_list(nvram_safe_get("wl_ifnames"), radio) ||
+	    (primary && strcmp(ifname, radio)) ||
+	    wl_ioctl(radio, WLC_GET_INSTANCE, &instance, sizeof(instance)) || instance != unit)
+		return;
+	snprintf(key, sizeof(key), "wl%d_wme", unit);
+	if (!nvram_match(key, "on") && !nvram_match(key, "auto"))
+		return;
+	snprintf(key, sizeof(key), "wl%d_wme_apsd", unit);
+	if (!nvram_match(key, "on"))
+		return;
+	re = nvram_match("re_mode", "1");
+	prelink = nvram_get_int(re ? "plk_re_subunit" : "plk_cap_subunit");
+	fh = nvram_get_int(re ? "fh_re_mssid_subunit" : "fh_cap_mssid_subunit");
+	for (b = primary ? 1 : subunit; b <= (primary ? 15 : subunit); b++) {
+		int disabled = -1, current = -1;
+		const char *mode;
+		snprintf(vif, sizeof(vif), "wl%d.%d", unit, b);
+		snprintf(key, sizeof(key), "wl%d_vifs", unit);
+		if ((!primary && strcmp(ifname, vif)) ||
+		    !find_in_list(nvram_safe_get(key), vif) ||
+		    find_in_list(nvram_safe_get("apg_br0_bh_wlifnames"), vif) ||
+		    (!find_in_list(nvram_safe_get("apg_br0_fh_wlifnames"), vif) &&
+		     (*nvram_safe_get("apg_br0_fh_wlifnames") || (b != 1 && b != fh) ||
+		      !find_in_list(nvram_safe_get("lan_ifnames"), vif))))
+			continue;
+#ifdef RTCONFIG_MSSID_PRELINK
+		if (b == prelink && unit == get_prelink_unit())
+			continue;
+#endif
+		snprintf(key, sizeof(key), "%s_bss_enabled", vif);
+		if (!nvram_match(key, "1"))
+			continue;
+		snprintf(key, sizeof(key), "%s_mode", vif);
+		mode = nvram_safe_get(key);
+		if (*mode && strcmp(mode, "ap"))
+			continue;
+		snprintf(key, sizeof(key), "%s_wme", vif);
+		mode = nvram_safe_get(key);
+		if (*mode && strcmp(mode, "on") && strcmp(mode, "auto"))
+			continue;
+		snprintf(key, sizeof(key), "%s_wme_bss_disable", vif);
+		snprintf(override, sizeof(override), "%s_wme_apsd", vif);
+		if (nvram_get(override) || nvram_match(key, "1") ||
+		    wl_bssiovar_get(radio, "wme_bss_disable", b, &disabled, sizeof(disabled)) || disabled ||
+		    wl_bssiovar_get(radio, "wme_apsd", b, &current, sizeof(current)) || current ||
+		    nvram_get(override))
+			continue;
+		if (wl_bssiovar_setint(radio, "wme_apsd", b, 1) ||
+		    wl_bssiovar_get(radio, "wme_apsd", b, &current, sizeof(current)) || current != 1)
+			logmessage("BT10", "wl%d.%d APSD inheritance unconfirmed", unit, b);
+	}
+}
+#endif
+
 void start_wl(void)
 {
 #ifdef CONFIG_BCMWL5
@@ -2083,6 +2157,9 @@ void start_lan(void)
 				}
 #ifdef CONFIG_BCMWL5
 				if ((find_in_list(nvram_safe_get("wl_ifnames"), ifname) || wl_vif_enabled(ifname, tmp)) && wlconf(ifname, unit, subunit) == 0) {
+#ifdef BT10
+					bt10_vif_apsd(ifname, unit, subunit);
+#endif
 					snprintf(mode, sizeof(mode), "%s", nvram_safe_get(wl_nvname("mode", unit, subunit)));
 
 					if (strcmp(mode, "wet") == 0) {
@@ -5668,6 +5745,9 @@ void start_lan_wl(void)
 #ifdef CONFIG_BCMWL5
 				ether_atoe(get_lan_hwaddr(), (unsigned char *) ifr.ifr_hwaddr.sa_data);
 				if ((find_in_list(nvram_safe_get("wl_ifnames"), ifname) || wl_vif_enabled(ifname, tmp)) && wlconf(ifname, unit, subunit) == 0) {
+#ifdef BT10
+					bt10_vif_apsd(ifname, unit, subunit);
+#endif
 					snprintf(mode, sizeof(mode), "%s", nvram_safe_get(wl_nvname("mode", unit, subunit)));
 
 					if (strcmp(mode, "wet") == 0) {

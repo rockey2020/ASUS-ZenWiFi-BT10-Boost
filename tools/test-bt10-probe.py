@@ -13,9 +13,130 @@ code = r'''
 #define BT10_PROBE_FILE "probe"
 #define BT10_PROBE_ARP "arp"
 #define BT10_PROBE_BRIF "brif/"
+#include <sys/socket.h>
+#include <poll.h>
+#include <time.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
+static int64_t tick=18000000;
+static int wire=-1, queued, reads, sent;
+static unsigned char reply[84];
+static int clock_fake(clockid_t which,struct timespec *t) {
+    assert(which==CLOCK_MONOTONIC);
+    t->tv_sec=tick/1000000;
+    t->tv_nsec=tick%1000000*1000;
+    return 0;
+}
+static int socket_fake(int family,int kind,int proto) {
+    assert(family==AF_INET && kind==(SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC) && proto==IPPROTO_ICMP);
+    return wire=open("/dev/null",O_RDONLY|O_CLOEXEC);
+}
+static int bind_fake(int fd,int level,int opt,const void *v,socklen_t n) {
+    assert(fd==wire && level==SOL_SOCKET && opt==SO_BINDTODEVICE && n==4 && !memcmp(v,"br0",4));
+    return 0;
+}
+static int connect_fake(int fd,const struct sockaddr *a,socklen_t n) {
+    const struct sockaddr_in *to=(void *)a;
+    assert(fd==wire && n==sizeof(*to) && to->sin_family==AF_INET &&
+           ntohl(to->sin_addr.s_addr)==0xc0a80806);
+    return 0;
+}
+static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
+    assert(n==2 && timeout>=0 && timeout<=1000);
+    int r=poll(events,1,events[0].fd<0?0:5);
+    assert(r>=0);
+    events[1].revents=0;
+    if(queued && events[1].fd>=0){
+        tick+=sent%2?3120:116912;
+        events[1].revents=POLLIN;
+        r++;
+    }else if(!r) tick+=timeout*1000;
+    return r;
+}
+static ssize_t recv_fake(int fd,void *buf,size_t size,int flags) {
+    assert(fd==wire && size>=sizeof(reply) && flags==0 && queued);
+    memcpy(buf,reply,sizeof(reply));queued=0;
+    return sizeof(reply);
+}
+static ssize_t send_fake(int fd,const void *buf,size_t size,int flags);
+#define clock_gettime clock_fake
+#define socket socket_fake
+#define setsockopt bind_fake
+#define connect connect_fake
+#define poll(f,n,m) poll_fake(f,n,m)
+#define recv recv_fake
+#define send send_fake
 #define main worker
 #include "rc/bt10_probe.c"
 #undef main
+#undef clock_gettime
+#undef socket
+#undef setsockopt
+#undef connect
+#undef poll
+#undef recv
+#undef send
+static int unsupported;
+int wl_iovar_getint(char *dev,char *name,int *v){
+    assert(!strcmp(dev,"wl1.1"));
+    assert(!strcmp(name,"wme_apsd") || !strcmp(name,"wme_bss_disable"));
+    *v=unsupported?3:!strcmp(name,"wme_apsd");
+    return 0;
+}
+int wl_ioctl(char *dev,int cmd,void *v,int len){
+    assert(!strcmp(dev,"wl1.1") && len==4);
+    assert(cmd==WLC_GET_BCNPRD || cmd==WLC_GET_DTIMPRD);
+    *(int *)v=cmd==WLC_GET_BCNPRD?100:1;
+    return unsupported?-1:0;
+}
+static ssize_t send_fake(int fd,const void *buf,size_t size,int flags) {
+    struct access_echo e;
+    assert(fd==wire && size==sizeof(e) && size==64 && flags==0 && !queued);
+    memcpy(&e,buf,size);
+    assert(ntohs(e.seq)==sent && !echo_sum(&e) && e.type==8);
+    reply[0]=0x45;reply[9]=IPPROTO_ICMP;
+    reply[12]=192;reply[13]=168;reply[14]=8;reply[15]=6;
+    e.type=0;e.sum=0;e.sum=echo_sum(&e);
+    memcpy(reply+20,&e,size);
+    queued=sent!=5;
+    sent++;
+    return size;
+}
+static void replay_packets(void) {
+    struct access_run r={.origin=1000000,.sent_us={1000000}};
+    struct sample s={.sent=1};
+    struct access_echo e=make_echo(0,1000000);
+    unsigned char b[84]={0x45};
+    b[9]=IPPROTO_ICMP;
+    assert(inet_pton(AF_INET,"192.168.8.6",&r.peer.sin_addr)==1);
+    memcpy(b+12,&r.peer.sin_addr,4);
+    e.type=0;e.sum=0;e.sum=echo_sum(&e);memcpy(b+20,&e,64);
+    accept_echo(&r,&s,b,83,1000100);
+    accept_echo(&r,&s,b,84,3000001);
+    accept_echo(&r,&s,b,84,999999);
+    for(int i=0;i<84;i++) {
+        if(i!=0 && i!=9 && i<12) continue;
+        if(i>=16 && i<20) continue;
+        b[i]^=1;accept_echo(&r,&s,b,84,1000100);b[i]^=1;
+    }
+    for(int m=0;m<5;m++){
+        struct access_echo bad=e;
+        if(!m) bad.seq=htons(1);
+        if(m==1) bad.id++;
+        if(m==2) bad.stamp[0]++;
+        if(m==3) bad.code=1;
+        if(m==4) bad.pad[4]=1;
+        bad.sum=0;bad.sum=echo_sum(&bad);memcpy(b+20,&bad,64);
+        accept_echo(&r,&s,b,84,1000100);
+    }
+    assert(s.n==0);
+    memcpy(b+20,&e,64);
+    accept_echo(&r,&s,b,84,1000100);
+    accept_echo(&r,&s,b,84,1000200);
+    assert(s.n==1 && s.ms[0]==0.1 && access_due(&r,119)==120000000);
+}
+
 static int duplicate, unit=1, authorized=1, psm=1, bss=1, aid=11, age=100;
 char *nvram_get(const char *name) {
     return !strcmp(name,"lan_ipaddr")?"192.168.8.1":"255.255.255.0";
@@ -25,6 +146,7 @@ int wl_iovar_getbuf(char *dev,char *key,void *in,int len,void *out,int cap)
     sta_info_t *v=out;
     assert(!strcmp(key,"sta_info") && len==6 && cap>=(int)sizeof(*v));
     if(!duplicate && (dev[2]!='0'+unit || (dev[3] ? atoi(dev+4):0)!=bss)) return -1;
+    if(wire>=0){ reads++;psm=sent%2; tick+=sent==4?26000:500; }
     v->aid=aid; v->in=age;
     v->ver=WL_STA_VER_8;v->len=sizeof(*v);
     memcpy(&v->ea,in,6);
@@ -126,21 +248,25 @@ int main(void) {
            && !mkdir("brif/wl0.1",0700) && !mkdir("brif/wl1.2",0700));
     const char *ip="192.168.8.6";
     arp("192.168.8.6 0x1 0x2 02:11:22:33:44:55 * br1\n");
-    assert(!read_access(ip,&client));
+    assert(!read_access(ip,&client,1));
     arp("192.168.8.6 0x1 0x0 02:11:22:33:44:55 * br0\n");
-    assert(!read_access(ip,&client));
+    assert(!read_access(ip,&client,1));
     arp("192.168.8.6 0x1 0x2 02:11:22:33:44:55 * br0\n");
-    assert(!read_access("192.168.9.6",&client));
-    duplicate=1;assert(!read_access(ip,&client));duplicate=0;
-    authorized=0;assert(!read_access(ip,&client));authorized=1;
-    assert(read_access(ip,&client));
-    psm=0;assert(read_access(ip,&client));
-    bss=2;assert(!read_access(ip,&client));bss=1;
-    aid=12;assert(!read_access(ip,&client));aid=11;
-    age=12;assert(!read_access(ip,&client));age=100;
-    unit=0;assert(!read_access(ip,&client));unit=1;
+    assert(!read_access("192.168.9.6",&client,1));
+    duplicate=1;assert(!read_access(ip,&client,1));duplicate=0;
+    authorized=0;assert(!read_access(ip,&client,1));authorized=1;
+    assert(read_access(ip,&client,1));
+    psm=0;assert(read_access(ip,&client,1));
+    bss=2;assert(!read_access(ip,&client,1));bss=1;
+    aid=12;assert(!read_access(ip,&client,1));aid=11;
+    age=12;assert(!read_access(ip,&client,1));age=100;
+    unit=0;assert(!read_access(ip,&client,1));unit=1;
     arp("192.168.8.6 0x1 0x2 02:11:22:33:44:56 * br0\n");
-    assert(!read_access(ip,&client));
+    assert(!read_access(ip,&client,1));
+    unsupported=1;read_ap(&client);
+    assert(client.bi<0 && client.dtim<0 && client.ap_wmm<0 && client.ap_apsd<0);
+    unsupported=0;
+    replay_packets();
     client.reason="done";
     parse_echo(&client.echo,"seq=1 time=7.235 ms");
     parse_echo(&client.echo,"120 packets transmitted, 1 packets received, 99% packet loss");
@@ -187,6 +313,12 @@ int main(void) {
     arp("192.168.8.6 0x1 0x2 02:11:22:33:44:55 * br0\n");
     char *args[]={"worker",mac,"192.168.8.5","192.168.8.6",NULL};
     assert(worker(4,args)==0);
+    assert(sent==120 && reads==121);
+    struct access_run late={.origin=tick-100001};
+    struct pollfd f={open("/dev/null",O_RDONLY),POLLIN,0};
+    memset(&client,0,sizeof(client));
+    step_access(&late,&f,args[3]);
+    assert(f.fd==-1 && !strcmp(client.reason,"error") && sent==120);
     return 0;
 }
 '''
@@ -205,7 +337,7 @@ set -eu
 [ "$1 $2 $3 $4 $5 $6 $7" = "-4 -I br0 -c 120 -W 2" ]
 case "$8" in
 192.168.8.5) seq=2 ;;
-192.168.8.6) seq=3 ;;
+
 *) exit 1 ;;
 esac
 echo "$8" >> targets
@@ -216,13 +348,23 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
     lines=sp.check_output([*run,'./test'],cwd=tmp,text=True).splitlines()
     ok, fail, loss, paired, *responses, denied, status=map(json.loads,lines)
     trial=json.loads((pathlib.Path(tmp)/'probe').read_text())
-    assert sorted((pathlib.Path(tmp)/'targets').read_text().splitlines())==['192.168.8.5','192.168.8.6']
+    assert sorted((pathlib.Path(tmp)/'targets').read_text().splitlines())==['192.168.8.5']
     assert trial['access']['reason']=='done' and trial['running']==0
-    assert trial['history'][2:4]==[3.12,None] and trial['access']['history'][2:4]==[None,3.12]
-    assert trial['access']['p95_us']==3120 and trial['received']==1
+    a=trial['access']
+    assert trial['history'][2:4]==[3.12,None] and trial['received']==1
+    assert a['history'][:6]==[3.120,116.912,3.120,116.912,3.120,None]
+    assert a['ps_history'][:6]==[0,1,0,1,None,1]
+    assert a['ps_max_us']==500 and len(a['ps_history'])==120
+    assert (a['ap_apsd'],a['ap_wmm'],a['bi_tu'],a['dtim'],a['bss'])==(1,1,100,1,1)
+    assert a['p95_us']==116912 and a['received']==119 and a['sent']==120
+    assert a['ps_on']==dict(sent=60,received=59,over50=59,p95_us=116912)
+    assert a['ps_off']==dict(sent=59,received=59,over50=0,p95_us=3120)
     assert paired['start_uptime']==18 and paired['history']==[None]*120
-    assert paired['access']==dict(reason='done',unit=1,ps=0,apsd=9,rssi_dbm=-52,samples=2,ps_samples=1,
-        sent=120,received=1,p95_us=7235,history=[None,7.235]+[None]*118)
+    a=paired['access']
+    assert a['ps_on']['p95_us'] is None and a['ap_apsd'] is None
+    for k,v in dict(reason='done',unit=1,ps=0,apsd=9,rssi_dbm=-52,samples=2,ps_samples=1,
+                    sent=120,received=1,p95_us=7235,history=[None,7.235]+[None]*118).items():
+        assert a[k]==v
     assert ok['access']['reason']=='unavailable' and ok['access']['unit'] is None
     assert ok['received']==119 and ok['sent']==120 and ok['history'][30] is None and 'error' not in ok
     assert (ok['p95'],ok['p99'],ok['jitter'])==(114.125,118.125,1)
@@ -234,4 +376,4 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
     assert denied=={} and status['channels']==['0']*3 and status['configured'] is True
     assert status['probe']['history']==[None]*120
     assert 'strcmp(handler->pattern, "bt10_backhaul.cgi*")' in (router/'httpd/httpd.c').read_text()
-    print("PASS peer/ARP/STA authorization, roaming, PS/APSD, paired histories, percentiles, jitter, loss, invalid reports, CPU, resets, snapshots, 15 CAP requests and status")
+    print("PASS pre-send PS cohorts, BSS readback, ICMP validation, drift limit, peer/ARP/STA authorization, roaming, PS/APSD, paired histories, percentiles, jitter, loss, invalid reports, CPU, resets, snapshots, 15 CAP requests and status")

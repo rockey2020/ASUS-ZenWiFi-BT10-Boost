@@ -59,8 +59,8 @@ int main(void) {
         "tx_kbit=8000000 rx_kbit=100000 q_kbit=7840000 rtt_us=1234 backlog=400 drops=2 "
         "dt_ms=5000 retry=18 prev_kbit=8300000 rate_kbit=8300000 air_busy=1 saved_kbit=8300000 "
         "coverage_pct=98 reason=hold active_mask=3 rtt_p95_us=3126 rtt_n=12 local_busy=1 "
-        "tx_bytes=5000000000 q_bytes=4900000000 air_us=6543210 other=discard\n"
-        "node mac=020000000003 reason=fdb rtt_us=902 rtt_p95_us=-1 rtt_n=1\n";
+        "tx_bytes=5000000000 q_bytes=4900000000 air_us=6543210 qos=1 coexist=2 cov30=97 cov_n=8 share_pct=70 filled=6 other=discard\n"
+        "node mac=020000000003 reason=mlo detail=scb_peer qos=1 rtt_us=902 rtt_p95_us=-1 rtt_n=1\n";
     char stale[]="uptime_ms=1 ports=0\n", future[]="uptime_ms=99999 ports=0\n",
         short_report[]="uptime_ms=9000 ports=1\n", malformed[]="uptime_ms=9000 ports=0\nnode mac=abc reason=<x>\n";
     assert(!bt10_bhd_status());
@@ -99,5 +99,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert port['group']=='d020000000001-020000000002-3' and port['dt_ms']==5000
     assert port['tx_bytes']==5000000000 and port['coverage_pct']==98 and 'other' not in port
     assert (port['air_us'],port['backlog'],port['drops'])==(6543210,400,2)
-    assert node['reason']=='fdb' and 'rtt_p95_us' not in node
+    assert node['reason']=='mlo' and node['detail']=='scb_peer' and 'rtt_p95_us' not in node
+    assert [port[k] for k in ['qos','coexist','cov30','cov_n','share_pct','filled']]==[1,2,97,8,70,6]
+    assert node['qos']==1 and 'coexist' not in node
     print('PASS 0–10 station samples, gaps/resets, idle, stale DB, queue coverage and isolated node RTT')

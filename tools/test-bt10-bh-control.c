@@ -273,6 +273,54 @@ static void pressure_gate(void)
 	puts("PASS cold-start pressure gate, isolated evidence rejection and coverage veto");
 }
 
+static void shared_egress(void)
+{
+	for (int mode=0;mode<5;mode++) {
+		struct bh_ctrl x={.multi=1};
+		if (mode==0) x.sibling_tx=500000;
+		if (mode==1) x.sibling_rx=500000;
+		if (mode==2) x.incomplete=1;
+		if (mode>=3) { x.sibling_tx=200; x.sibling_rx=216-mode; }
+		for (int i=0;i<3;i++) assert(!run(&x,load(50,50,46000,0)));
+		assert(x.idle_count==(mode==4 ? 3u : 0u)); /* 512 total is quiet, 513 is not */
+		x.sibling_tx=x.sibling_rx=x.incomplete=0;
+		for (int i=0;i<5;i++) run(&x,load(100000,50,25000,25));
+		assert(x.target==(mode==4 ? 0u : 92000u));
+	}
+	struct bh_ctrl c={.multi=1,.sibling_tx=200000};
+	struct bh_sample s=load(100000,0,22000,-1);
+	for (int i=0;i<32;i++) assert(!run(&c,s) && !c.target);
+	assert(!strcmp(c.reason,"evidence"));
+	s.retry=20;
+	for (int i=0;i<3 && !c.target;i++) run(&c,s);
+	assert(c.target && c.sibling_ref==200000);
+	c.sibling_tx=1000;
+	assert(!run(&c,queued(&c,4000)) && !strcmp(c.reason,"shift"));
+	memset(&c,0,sizeof(c));
+	establish(&c,200000,2000);
+	unsigned old=c.target;
+	c.tail_us=28000;
+	/* A high historical tail, without a current regression, cannot lower
+	 * the limit. Elevated retries veto a speculative increase. */
+	for (int i=0;i<8;i++) {
+		s=queued(&c,3000);
+		s.retry=40;
+		assert(run(&c,s)==old);
+	}
+	assert(!strcmp(c.reason,"guard"));
+	s.rtt_us=5600;
+	assert(run(&c,s)==old);
+	assert(run(&c,s)==old);
+	assert(run(&c,s)==old*9/10 && !strcmp(c.reason,"decrease"));
+	memset(&c,0,sizeof(c));
+	establish(&c,200000,2000);
+	old=c.target;
+	c.tail_us=28000;
+	for (int i=0;i<4 && !c.safe;i++) run(&c,queued(&c,3000));
+	assert(c.target>old && c.safe==old);
+	puts("PASS MLO shared-demand collapse, retry guard, tail corroboration and recovery");
+}
+
 /* Synthetic plant. A saturated upload sees a latency step at capacity.
  * It models neither a radio nor a hardware accelerator. A 2 s step with
  * bounded deterministic jitter exercises both AIMD directions. */
@@ -386,6 +434,7 @@ int main(int argc, char **argv)
 	directions();
 	elastic();
 	pressure_gate();
+	shared_egress();
 	duration(72 * 1800);
 	puts("PASS per-egress control, cold start, bidirectional evidence, invalid input and 72h simulation");
 	return 0;

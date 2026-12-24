@@ -15,7 +15,7 @@ static char *mock_name(unsigned, char *);
 #define WDS "wds0.1.1"
 static const char *const names[] = { NULL, WL, WDS, "eth1" };
 static struct device {
-	unsigned tag;
+	unsigned tag, direct;
 	struct tc_htb_opt c;
 	int leaf, noqueue, ingress, clsact, egress, filter, other_class, other_leaf;
 	int fail, malformed, race, captures, adds, changes, deletes, gone, retag, retuned;
@@ -61,7 +61,7 @@ static int trees(struct view *v, struct device *d)
 {
 	struct request r;
 	struct rtattr *opt;
-	struct tc_htb_glob g = { .defcls = 1, .version = 0x30011, .rate2quantum = d->tag };
+	struct tc_htb_glob g = { .defcls = 1, .version = 0x30011, .rate2quantum = d->tag, .direct_pkts = d->direct };
 	unsigned limit = LIMIT, quantum = QUANTUM;
 	unsigned target = d->retuned ? 20000 : 4999, interval = 99999;
 	unsigned flows = 1024, batch = 64, memory = 32 << 20, ecn = 1;
@@ -229,6 +229,8 @@ int main(void)
 	d->ingress = 1;
 	assert(!bh_qset(WL, 1, 100000) && d->adds == 3);
 	assert(!bh_qread(WL, 1, &q) && q.owned && q.counted && q.rate == 100000 && q.bytes == 54000000001ULL);
+	d->direct=5;
+	assert(!bh_qread(WL,1,&q) && q.direct==5 && q.bytes==54000000001ULL);
 	assert(!bh_qset(WL, 1, 92000) && d->changes == 1 && d->c.rate.rate == 11500000);
 	assert(!bh_qset(WL, 1, 92000) && d->changes == 1 && d->adds == 3);
 	assert(MAX_RATE == 10000000U && !bh_qset(WDS, 2, MAX_RATE));

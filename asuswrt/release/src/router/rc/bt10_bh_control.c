@@ -56,6 +56,7 @@ static unsigned withdraw(struct bh_ctrl *c, unsigned pause, const char *reason)
 	c->confirmed = c->good = c->bad = c->slack = c->hold = 0;
 	c->safe = c->ramp = c->probe_ms = c->slow_ms = c->delayed = 0;
 	c->settle = c->backoff = 0;
+	c->sibling_ref = c->retry_run = c->tail_run = 0;
 	c->wait_ms = pause;
 	return 0;
 }
@@ -101,6 +102,12 @@ static unsigned observe(struct bh_ctrl *c, const struct bh_sample *s)
 	/* Without local corroboration, small background flows do not justify
 	 * a probe. Increase observation from 16 to 24 s as RX/TX goes from
 	 * 25% to 100%. Require stable reverse demand through the experiment. */
+	/* An RTT shared by two real TX queues cannot identify the slower
+	 * queue by itself. Keep the weak fallback for a sole egress only. */
+	if (c->multi && (!local || weak)) {
+		c->reason = "evidence";
+		return 0;
+	}
 	if (weak) {
 		unsigned ratio = smaller(100, scale(s->rx, 100, s->tx));
 		unsigned ms = 16000 + (ratio > 25 ? scale(ratio - 25, 8000, 75) : 0);
@@ -138,6 +145,7 @@ static unsigned observe(struct bh_ctrl *c, const struct bh_sample *s)
 	c->reference = seed;
 	c->loaded_us = delay;
 	c->rx_ref = mixed ? s->rx : 0;
+	c->sibling_ref = c->multi ? c->sibling_tx : 0;
 	return c->target = scale(seed, 92, 100);
 }
 
@@ -155,6 +163,11 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 	 * telemetry was inconclusive require local evidence under the cap:
 	 * unrelated recovery of a shared RTT alone cannot confirm it. */
 	if (!c->confirmed) {
+		/* A disappearing sibling can make the shared echo look better
+		 * even if this limiter had no effect. Compare total demand too. */
+		if (c->multi && c->sibling_ref &&
+		    s->tx + c->sibling_tx < scale(c->reference + c->sibling_ref, 80, 100))
+			return withdraw(c, 30000, "shift");
 		if (s->tx < scale(s->rate, 85, 100) || us > c->loaded_us + 10000 ||
 		    (c->rx_ref && (s->rx < scale(c->rx_ref, 80, 100) ||
 		     s->rx > scale(c->rx_ref, 125, 100))))
@@ -184,11 +197,19 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 	if (c->slack >= 2 || c->bad >= 3 || c->slow_ms >= 12000)
 		return withdraw(c, 20000, c->bad >= 3 ? "no-gain" : "slack");
 
+	/* A stale tail cannot trigger a cut. Require consecutive current
+	 * elevations with pressure. A sustained retry rise vetoes capacity
+	 * probes but never lowers a healthy link by itself. */
+	c->retry_run = s->retry >= 25 ? smaller(c->retry_run + 1, 3) : 0;
+	c->tail_run = c->tail_us > threshold && us > c->floor_us + 2000 && local ?
+		smaller(c->tail_run + 1, 3) : 0;
+
 	/* Each increase is a reversible experiment. Require two low-delay
 	 * samples actually delivering more traffic. Bound inconclusive trials
 	 * and revert to the last known good class without replacing the queue. */
 	if (c->safe) {
-		int improved = us <= threshold && demand && s->tx > c->safe;
+		int improved = us <= threshold && demand && s->tx > c->safe &&
+			c->retry_run < 2 && c->tail_run < 2;
 		c->probe_ms += s->dt_ms;
 		c->good = improved ? c->good + 1 : 0;
 		if (c->good >= 2 && c->probe_ms >= 3000) {
@@ -220,7 +241,8 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 	 * The cooldown for raising the rate never delays a necessary cut. */
 	c->hold = c->hold > s->dt_ms ? c->hold - s->dt_ms : 0;
 	c->settle = c->settle > s->dt_ms ? c->settle - s->dt_ms : 0;
-	c->delayed = us > threshold && local && demand && !c->defer ?
+	c->delayed = (us > threshold || (c->tail_run >= 2 && c->retry_run >= 2)) &&
+		local && demand && !c->defer ?
 		smaller(c->delayed + 1, 2) : 0;
 	if (c->delayed >= 2 && !c->settle) {
 		unsigned next = scale(s->rate, 90, 100);
@@ -230,6 +252,8 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 		c->reason = "decrease";
 		c->hold = c->settle = 8000;
 		c->delayed = c->ramp = 0;
+	} else if (!c->hold && !c->defer && (c->retry_run || c->tail_run >= 2)) {
+		c->reason = "guard";
 	} else if (!c->hold && !c->defer && us <= threshold && high <= threshold &&
 		   c->smooth_us <= threshold && demand &&
 		   c->smooth_tx >= scale(s->rate, 90, 100) && s->rate < BH_MAX) {
@@ -261,7 +285,10 @@ unsigned bh_step(struct bh_ctrl *c, const struct bh_sample *s)
 		c->idle_count = c->idle_pos = 0;
 	c->wait_ms = c->wait_ms > s->dt_ms ? c->wait_ms - s->dt_ms : 0;
 	if (s->tx < BH_MIN) {
-		if (!s->rate && s->tx + s->rx <= 512) {
+		/* RTT belongs to the whole group. A load on another local
+		 * egress, including RX alone, must not raise the idle floor. */
+		if (!s->rate && !c->incomplete &&
+		    (uint64_t)s->tx + s->rx + c->sibling_tx + c->sibling_rx <= 512) {
 			c->idle[c->idle_pos] = s->rtt_us;
 			c->idle_pos = (c->idle_pos + 1) % BH_HISTORY;
 			c->idle_count = smaller(BH_HISTORY, c->idle_count + 1);

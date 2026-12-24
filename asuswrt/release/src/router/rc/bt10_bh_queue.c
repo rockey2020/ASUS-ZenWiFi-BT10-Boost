@@ -204,6 +204,7 @@ static int parse(struct view *v, const struct nlmsghdr *h)
 		if (field(opts, TCA_HTB_INIT, &g, sizeof(g)) || g.defcls != 1)
 			return -1;
 		v->tag = g.rate2quantum;
+		v->stats.direct = g.direct_pkts;
 		return 0;
 	}
 	if (t->tcm_parent == CLASS_ID && !v->leaf && !v->fifo) {

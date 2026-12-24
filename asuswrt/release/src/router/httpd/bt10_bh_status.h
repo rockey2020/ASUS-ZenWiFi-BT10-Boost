@@ -9,7 +9,8 @@ static json_object *bt10_bhd_rows(char *buf, long long now)
 {
 	static const char *const known[] = { "tx_kbit", "q_kbit", "rate_kbit", "coverage_pct",
 		"rtt_us", "rtt_p95_us", "rtt_n", "dt_ms", "active_mask", "local_busy", "air_busy",
-		"tx_bytes", "q_bytes", "backlog", "drops", "air_us", NULL };
+		"tx_bytes", "q_bytes", "backlog", "drops", "air_us", "qos", "coexist",
+		"cov30", "cov_n", "share_pct", "filled", "direct", NULL };
 	char *row, *save, *item, *fields, extra;
 	long long stamp;
 	int ports, count = 0, i, nodes = 0;
@@ -38,7 +39,7 @@ static json_object *bt10_bhd_rows(char *buf, long long now)
 			if (!v || !v[1]) goto invalid;
 			*v++ = 0;
 			if (json_object_object_get_ex(o, item, &field)) goto invalid;
-			if (!strcmp(item, "reason") || (node ? !strcmp(item, "mac") :
+			if (!strcmp(item, "reason") || (node && !strcmp(item, "detail")) || (node ? !strcmp(item, "mac") :
 			    (!strcmp(item, "group") || !strcmp(item, "dev") || !strcmp(item, "state")))) {
 				if (strlen(v) > 36 || v[strspn(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")])
 					goto invalid;

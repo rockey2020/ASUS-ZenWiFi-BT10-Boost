@@ -318,25 +318,47 @@ static int sh_antenna(const int8 *values)
 	return count ? sum / count : 0;
 }
 
-/* A station-only match may supply telemetry but never TID or activity.
- * Bound the read-only fallback and reject non-unique or truncated lists. */
-static int sh_observe_sta(char *dev, struct bt10_mlo_group *g, sta_info_t *out)
+/* Missing MSI must never inherit a neighbour's TID or the default map
+ * in sta_info. Ask only for a read of the confirmed peer. impl103 wl
+ * uses command 1 with a maximum-sized payload and returns a bare v1.
+ * A global, default, unidirectional or unlabelled response proves nothing.
+ * Success requires all IDs, a peer echo and agreement with every live MSI. */
+static int sh_peer_tids(char *dev, struct bt10_mlo_group *g,
+			wl_mlo_info_v1_t *m, uint8 tids[][2])
 {
-	struct { uint32 count; struct ether_addr ea[16]; } list = {.count = 16};
-	unsigned i;
-	int j, found = 0;
-	if (wl_ioctl(dev, WLC_GET_ASSOCLIST, &list, sizeof(list)) || list.count >= 16)
+	struct {
+		uint16 cmd, len;
+		uint8 data[(WL_MLO_MAX_TID_MAP_SIZE + 3) & ~3u];
+	} req = { .cmd=WL_MLO_CMD_TID_MAP, .len=WL_MLO_MAX_TID_MAP_SIZE };
+	union { wl_mlo_t2l_map_iov_t map; uint8 buf[256]; } response = {0};
+	wl_mlo_t2l_map_iov_t *q=(void *)req.data, *v=&response.map;
+	const wl_mlo_t2l_map_t *row;
+	unsigned seen=0;
+	int i;
+	q->version=WL_MLO_TID_MAP_VER_1;
+	WL_MLO_TID_MAP_PEER_SET(q,1);
+	q->length=WL_MLO_TID_MAP_SIZE(q);
+	memcpy(req.data+WL_MLO_TID_MAP_PEER_OFFSET(q),&g->mld,6);
+	if (wl_iovar_getbuf(dev,"mlo",&req,sizeof(req),&response,sizeof(response)) ||
+	    v->version != WL_MLO_TID_MAP_VER_1 ||
+	    v->control != (WL_MLO_TID_MAP_PEER_MASK |
+			   (EHT_TID_MAP_DIR_BOTH << WL_MLO_TID_MAP_DIR_SHIFT) |
+			   (m->num_links << WL_MLO_TID_MAP_NUM_LINKS_SHIFT)) ||
+	    v->length != WL_MLO_TID_MAP_SIZE(v) ||
+	    memcmp(response.buf+WL_MLO_TID_MAP_PEER_OFFSET(v),&g->mld,6))
 		return 0;
-	for (i=0; i<list.count; i++) {
-		sta_info_t v = {0};
-		if (bt10_mlo_sta(dev,&list.ea[i],&v) <= 0 || !bt10_sta_mld(&v) ||
-		    !(v.aid & 0x3fff) || !sh_equal(&v.peer_mld,&g->mld)) continue;
-		for (j=0; j<SH_LINKS; j++)
-			if (g->present[j] && sh_equal(&g->peer[j].ea,&v.ea)) return 0;
-		if (found++) return 0;
-		*out = v;
+	row=(const void *)(response.buf+WL_MLO_LINK_TID_MAP_OFFSET(v));
+	for (i=0; i<m->num_links; i++) {
+		unsigned id=row[i].link_id;
+		if (id>=SH_LINKS || (seen & (1u<<id))) return 0;
+		seen |= 1u << id;
+		memcpy(tids[id],row[i].tid_map,2);
 	}
-	return found;
+	if (seen != g->ids) return 0;
+	for (i=0; i<m->num_links; i++)
+		if (g->present[i] && memcmp(tids[m->mli[i].link_id],g->peer[i].ttlm,2))
+			return -1;
+	return 1;
 }
 
 static int sh_station(sta_info_t *s, struct sh_counts *c, struct sh_link *l, int confirmed)
@@ -362,6 +384,7 @@ static int sh_station(sta_info_t *s, struct sh_counts *c, struct sh_link *l, int
 	c->station = s->ea;
 	c->aid = s->aid & 0x3fff;
 	c->age = s->in;
+	c->authorized = !!(s->flags & WL_STA_AUTHO);
 	c->success = s->tx_pkts_total;
 	c->exhausted = s->tx_pkts_retry_exhausted;
 	c->retries = s->tx_pkts_retries;
@@ -379,14 +402,15 @@ static void sh_history(struct sh_link *l)
 	struct sh_window *h = l->history;
 	int min_r = l->rssi, max_r = min_r, min_p = l->retry, max_p = min_p;
 	int i, sum = 0, penalty;
-	unsigned lo = l->tx_kbps, hi = lo, total = 0, rx = 0;
-	if (l->retry < 0 || !l->rssi || l->traffic < SH_MIN_FRAMES) {
+	const struct sh_sample_counts *a = &l->sample;
+	unsigned lo = a->tx_bytes * 8 / a->ms, hi = lo, total = 0, rx = 0;
+	if (l->retry < 0 || !l->rssi || a->traffic < SH_MIN_FRAMES) {
 		l->windows = 0;
 		return;
 	}
 	if (l->windows < 3) l->windows++;
 	memmove(h+1, h, (l->windows-1)*sizeof(*h));
-	h[0] = (struct sh_window){l->rssi, l->retry, l->tx_kbps, l->rx_kbps};
+	h[0] = (struct sh_window){l->rssi, l->retry, lo, a->rx_bytes * 8 / a->ms};
 	for (i = 0; i < l->windows; i++) {
 		if (h[i].rssi < min_r) min_r = h[i].rssi;
 		if (h[i].rssi > max_r) max_r = h[i].rssi;
@@ -414,6 +438,7 @@ static void sh_history(struct sh_link *l)
 static int sh_delta(struct sh_link *l, struct sh_counts now)
 {
 	struct sh_counts p = l->prev;
+	struct sh_sample_counts *a = &l->sample;
 	unsigned long long frames, retries, drops;
 	long long dt = now.sampled - p.sampled;
 	l->prev = now;
@@ -423,14 +448,14 @@ static int sh_delta(struct sh_link *l, struct sh_counts now)
 	if (p.valid && p.channel == now.channel && now.timestamp <= p.timestamp)
 		l->txop = l->obss = -1;
 	if (!now.valid || !p.valid || !sh_equal(&now.station, &p.station) ||
-	    now.aid != p.aid || now.scb != p.scb || dt > 30000 || dt < 0 ||
+	    !sh_equal(&now.mld,&p.mld) || !sh_equal(&now.cap,&p.cap) ||
+	    now.aid != p.aid || now.authorized != p.authorized || now.scb != p.scb ||
+	    dt > SH_SAMPLE_MAX_MS || dt < 250 ||
 	    now.channel != p.channel || now.timestamp <= p.timestamp ||
 	    now.age < p.age || now.tx < p.tx || now.rx < p.rx ||
 	    now.success < p.success || now.exhausted < p.exhausted || now.retries < p.retries ||
-	    now.tx_bytes < p.tx_bytes || now.rx_bytes < p.rx_bytes) {
-		l->windows = 0;
-		return 0;
-	}
+	    now.tx_bytes < p.tx_bytes || now.rx_bytes < p.rx_bytes)
+		goto reset;
 	l->tx_pkts = now.tx - p.tx;
 	l->rx_pkts = now.rx - p.rx;
 	l->traffic = (unsigned long long)l->tx_pkts + l->rx_pkts;
@@ -439,26 +464,41 @@ static int sh_delta(struct sh_link *l, struct sh_counts now)
 	l->retries = now.retries - p.retries;
 	l->tx_bytes = now.tx_bytes - p.tx_bytes;
 	l->rx_bytes = now.rx_bytes - p.rx_bytes;
-	if (dt >= 250) {
+	{
 		uint64 limit = (uint64)dt * 2500000; /* 20 Gbit/s per physical link */
-		if (l->tx_bytes > limit || l->rx_bytes > limit) {
-			l->windows = 0;
-			return 0;
-		}
+		if (l->tx_bytes > limit || l->rx_bytes > limit) goto reset;
 		l->ms = dt;
 		l->tx_kbps = (unsigned)(l->tx_bytes * 8 / l->ms);
 		l->rx_kbps = (unsigned)(l->rx_bytes * 8 / l->ms);
 	}
-	drops = l->drops;
-	frames = l->successes + drops;
-	retries = l->retries;
+	/* A sparse poll is not an independent vote. Accumulate disjoint
+	 * deltas for up to 30 seconds. Raw throughput always stays per poll. */
+	if (a->ready || a->ms + l->ms > SH_SAMPLE_MAX_MS) {
+		if (!a->ready) l->windows = 0;
+		memset(a,0,sizeof(*a));
+	}
+	a->ms += l->ms;
+	a->successes += l->successes;
+	a->drops += l->drops;
+	a->retries += l->retries;
+	a->traffic += l->traffic;
+	a->tx_bytes += l->tx_bytes;
+	a->rx_bytes += l->rx_bytes;
+	drops = a->drops;
+	frames = a->successes + drops;
+	retries = a->retries;
 	if (frames >= SH_MIN_FRAMES) {
+		a->ready = 1;
 		l->exhausted = (int)(100 * drops / frames);
 		if (retries || !drops)
 			l->retry = (int)(100 * retries / (frames + retries));
-	}
-	sh_history(l);
+		sh_history(l);
+	} else if (!l->traffic || !l->rssi) l->windows = 0;
 	return 1;
+reset:
+	memset(a,0,sizeof(*a));
+	l->windows = 0;
+	return 0;
 }
 
 static int sh_readback(const struct sh_node *n, int set)
@@ -487,6 +527,23 @@ static int sh_same_association(const struct sh_association *a, const struct sh_a
 	return 1;
 }
 
+/* Forget only our local claim. No restore is sent to a new association,
+ * and no decision may reuse a previous session's measurements. */
+static void sh_retire(struct sh_node *n)
+{
+	int i;
+	n->owned = n->pending = n->limited = n->retry_re = 0;
+	n->requested = n->candidate = n->hits = n->control = 0;
+	n->wait = n->failures = n->held = n->idle = 0;
+	n->reason = "identity";
+	for (i=0; i<n->count; i++) {
+		struct sh_link *l = &n->link[i];
+		memset(&l->sample,0,sizeof(l->sample));
+		l->windows = l->ms = 0;
+		l->retry = l->exhausted = -1;
+	}
+}
+
 /* Match by BSSID for observation even on a subset. For control both
  * writers implicitly use consecutive IDs 0..n-1. Reject any discrepancy
  * in order, association, primary interface, unit or membership. */
@@ -495,13 +552,16 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	struct sh_report *r = &n->report;
 	static struct bt10_mlo_group g;
 	char *ifaces[SH_LINKS] = {0};
-	int i, j, ok, fresh = 1, all, active, valid;
+	int i, j, ok, fresh = 1, all, active, valid, readback = 0;
+	uint8 tids[SH_LINKS][2] = {{0}};
 	long long sampled = SH_SAMPLE_TIME();
 	n->count = n->control = n->reopen = 0;
 	n->active = n->assoc = -1;
 	n->effective_active = n->effective_assoc = n->expected = 0;
 	n->maps = "unknown";
 	n->scb = NULL;
+	n->scb_tries = n->scb_io = n->scb_zero = n->scb_bad = 0;
+	n->scb_exact = n->scb_alias = n->scb_foreign = n->scb_local = 0;
 	n->reason = NULL;
 	memset(&n->observed, 0, sizeof(n->observed));
 	if (!m) {
@@ -517,6 +577,14 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	n->expected = g.ids;
 	n->observed.mld = bt10_mac(&g.mld) ? g.mld : r->mld;
 	n->scb = g.scb ? g.scb : "ok";
+	n->scb_tries = g.scb_tries;
+	n->scb_io = g.scb_io;
+	n->scb_zero = g.scb_zero;
+	n->scb_exact = g.scb_exact;
+	n->scb_alias = g.scb_alias;
+	n->scb_foreign = g.scb_foreign;
+	n->scb_local = g.scb_local;
+	n->scb_bad = g.scb_bad;
 	ok = !g.scb;
 	if (ok) n->active = g.stats.active_link_bmp;
 	if (valid) {
@@ -527,6 +595,11 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	n->control = valid && snap->physical && r->count == m->num_links &&
 		r->map_unit == r->unit[0] && g.ids == (unsigned)all;
 	if (!n->control) n->reason = g.reason ? g.reason : "topology";
+	else for (i=0; i<m->num_links; i++)
+		if (g.inferred[i]) {
+			readback = sh_peer_tids(snap->iface,&g,m,tids);
+			break;
+		}
 	active = ok ? n->active : all;
 	for (i = 0; i < m->num_links && i < SH_LINKS; i++) {
 		wl_mlo_link_info_v1_t *local = &m->mli[i];
@@ -562,17 +635,23 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		l->tid = l->tid_dl = l->tid_ul = l->active = l->assoc = -1;
 		l->rssi = l->tx_phy = l->rx_phy = l->tx_rspec = l->rx_rspec = 0;
 		memset(&l->sta, 0, sizeof(l->sta));
-		l->rssi_src = l->reason = NULL;
+		l->rssi_src = l->reason = l->tid_src = NULL;
 		if (i != j || id != i || r->unit[j] != l->unit || l->bss)
 			l->reason = "topology";
 		l->verified = g.verified[i];
-		l->msi = !peer ? "missing" : g.secondary[i] ? "secondary" : "primary";
+		l->msi = !peer ? (l->verified ? "sta" : "missing") :
+			g.secondary[i] ? "secondary" : "primary";
 		if (g.issue[i]) l->reason = g.issue[i];
+		if (l->verified) {
+			n->observed.age[i] = g.sta[i].in;
+			if (!(g.sta[i].flags & WL_STA_AUTHO) && !l->reason)
+				l->reason = "sta_unauthorized";
+		}
 		/* An existing owned restriction may still be restored on a
 		 * matching SCB and exact previous association after stats loss. */
 		if (peer && !l->verified && !n->owned && !l->reason)
 			l->reason = "sta_unverified";
-		if (!peer && !l->reason) l->reason = "msi_missing";
+		if (!peer && !l->reason && !g.inferred[i]) l->reason = "msi_missing";
 		if (peer) {
 			n->observed.peer[i] = l->sta = now.station = peer->ea;
 			n->observed.aid[i] = peer->aid;
@@ -580,8 +659,22 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			l->assoc = peer->assoc_linkid_bmp;
 			if (!valid && !l->reason && (l->active != active || l->assoc != all))
 				l->reason = "bitmap";
+			l->tid_src = "msi";
 			l->tid_ul = peer->ttlm[EHT_TID_MAP_DIR_UPLINK];
 			l->tid_dl = peer->ttlm[EHT_TID_MAP_DIR_DNLINK];
+		} else if (l->verified) {
+			l->sta = g.sta[i].ea;
+			if (g.inferred[i]) {
+				n->observed.peer[i] = l->sta;
+				n->observed.aid[i] = g.peer[i].aid;
+				if (readback > 0 && id < SH_LINKS) {
+					l->tid_src = "peer";
+					l->tid_ul = tids[id][EHT_TID_MAP_DIR_UPLINK];
+					l->tid_dl = tids[id][EHT_TID_MAP_DIR_DNLINK];
+				} else if (!l->reason) l->reason = readback < 0 ? "tid" : "tid_missing";
+			}
+		}
+		if (l->tid_src) {
 			if (l->tid_ul == l->tid_dl) l->tid = l->tid_ul;
 			if (l->tid != SH_FULL && l->tid != SH_LIMIT) l->reason = "tid";
 		}
@@ -597,9 +690,11 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			if (l->rssi) l->rssi_src = "scb";
 			now.tx = g.stats.tx_pkts[id];
 			now.rx = g.stats.rx_pkts[id];
-			now.scb = 1;
+			now.scb = g.scb_source;
 		}
 		now.channel = local->chspec;
+		now.cap = n->observed.cap;
+		now.mld = n->observed.mld;
 		now.timestamp = radio->timestamp;
 		now.sampled = sampled;
 		if (peer && id < SH_LINKS && (peer->active_link_map & (1 << id))) {
@@ -611,11 +706,9 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 				if (!l->reason) l->reason = "no_sta";
 				if (!n->reason) n->reason = l->reason;
 			}
-		} else if (!peer && !strcmp(l->reason,"msi_missing") && !l->bss &&
-			   sh_observe_sta(radio->iface,&g,&g.sta[i])) {
-			l->sta = g.sta[i].ea;
-			l->verified = 1;
+		} else if (!peer && l->verified && !g.issue[i]) {
 			sta = sh_station(&g.sta[i], &now, l, 1);
+			if (!sta && !n->owned) n->control = 0;
 		}
 		now.valid = sta && l->txop >= 0;
 		if (!l->reason && g.scb) l->reason = g.scb;
@@ -634,8 +727,30 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	if (n->count != m->num_links) n->assoc = -1;
 	for (j = n->count; j < SH_LINKS; j++) n->link[j].prev.valid = 0;
 	if (n->owned && !sh_same_association(&n->observed, &n->owner)) {
+		/* Clear a superseded request only when the *only* changed
+		 * identity field is AID and the newly authorized association
+		 * already has a complete bilateral FF readback. */
+		struct sh_association prior = n->owner;
+		memcpy(prior.aid,n->observed.aid,sizeof(prior.aid));
+		if (n->control && active == all && sh_readback(n,all) &&
+		    sh_same_association(&n->observed,&prior)) {
+			for (i=0; i<n->count; i++)
+				if (!g.verified[i] || !(g.sta[i].flags & WL_STA_AUTHO)) break;
+			if (i == n->count) sh_retire(n);
+		}
 		n->control = 0;
 		n->reason = "identity";
+	} else if (n->owned) {
+		/* An AID may be reused on reassociation. Never replay the old
+		 * full-map restore to a new session with the same addresses. */
+		for (i=0; i<n->count; i++) {
+			if (!g.verified[i]) continue;
+			if (n->observed.age[i] < n->owner.age[i]) {
+				sh_retire(n);
+				break;
+			}
+			n->owner.age[i] = n->observed.age[i];
+		}
 	}
 	if (ok && active != all) {
 		int expect = n->retry_re ? all : n->requested;
@@ -800,7 +915,8 @@ static int sh_quality(const struct sh_link *l)
 static int sh_tx_healthy(const struct sh_link *l, const struct sh_config *c)
 {
 	/* Neither received traffic nor exhausted frames qualify an anchor. */
-	return l->successes >= SH_MIN_FRAMES && l->traffic >= SH_MIN_FRAMES &&
+	return l->sample.ready && l->sample.successes >= SH_MIN_FRAMES &&
+		l->sample.traffic >= SH_MIN_FRAMES &&
 		l->exhausted >= 0 && l->exhausted < SH_EXHAUST_WARN &&
 		l->retry >= 0 && l->retry < c->retry &&
 		(l->windows < 2 || (l->stability >= 60 && l->mean_retry < c->retry));
@@ -839,6 +955,12 @@ static int sh_score(struct sh_node *n, const struct sh_config *c, int *next)
 			}
 			continue;
 		}
+		/* Preserve useful parallel traffic even if RSSI/CCA are poor.
+		 * Two measured intervals and low loss are required. */
+		if (l->windows >= 2 && (l->mean_tx >= 50000 || l->mean_rx >= 50000) &&
+		    l->mean_retry < c->retry && l->retry >= 0 && l->retry < c->retry &&
+		    l->exhausted >= 0 && l->exhausted < SH_EXHAUST_WARN)
+			continue;
 		/* Avoid concentrating traffic on an already busy anchor. PHY
 		 * rates are an upper bound, never an estimate of goodput. */
 		if (l->windows >= 2 && n->link[anchor].windows >= 2) {
@@ -848,7 +970,7 @@ static int sh_score(struct sh_node *n, const struct sh_config *c, int *next)
 				continue;
 		}
 		if (current != all || (l->exhausted < SH_EXHAUST_HIGH &&
-		    (l->traffic < SH_MIN_FRAMES || l->retry < 0)))
+		    (l->sample.traffic < SH_MIN_FRAMES || l->retry < 0)))
 			continue;
 		/* Severe exhaustion is sufficient evidence even when the retry
 		 * counter is missing or no successful traffic was observed. */
@@ -870,7 +992,10 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 	if (n->owned && n->requested == all &&
 	    (n->control || n->reopen) && sh_readback(n, all)) {
 		n->owned = n->pending = n->limited = n->reopen = n->retry_re = 0;
-		n->wait = c->cooldown;
+		/* A dual-link pair must spend at least as many open cycles as
+		 * its recheck interval before considering another reduction. */
+		n->wait = n->count == 2 && c->cooldown < SH_RECHECK/2 ?
+			SH_RECHECK/2 : c->cooldown;
 	}
 	if (n->owned && (!fresh || !c->enabled || !sh_matches(n, n->requested))) {
 		if (!n->pending)
@@ -880,6 +1005,13 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 	if (n->owned && !n->pending) {
 		for (i = 0; i < n->count; i++) {
 			struct sh_link *l = &n->link[i];
+			/* Reopen early on a productive restricted path or rising
+			 * retries under load. Shared RTT cannot identify a bad link. */
+			if (l->windows >= 2 && l->sample.ready &&
+			    (l->mean_tx >= 50000 || l->mean_rx >= 50000) &&
+			    ((!(n->requested & (1 << i)) && sh_tx_healthy(l,c)) ||
+			     ((n->requested & (1 << i)) && l->mean_retry >= c->retry)))
+				high_load = 1;
 			if ((n->requested & (1 << i)) && l->windows >= 2 &&
 			    ((l->tx_phy && l->mean_tx > l->tx_phy * 8 / 10) ||
 			     (l->rx_phy && l->mean_rx > l->rx_phy * 8 / 10))) high_load = 1;
@@ -901,7 +1033,7 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 		}
 		/* Abort on sustained idle, poor remaining path or a lost anchor. */
 		n->idle = healthy ? 0 : n->idle + 1;
-		if (n->slow >= 2 || n->busy >= 2 || n->idle >= c->hits || ++n->held >= SH_RECHECK) {
+		if (n->slow >= 2 || n->busy >= 2 || n->idle >= c->hits || ++n->held >= (n->count == 2 ? SH_RECHECK/2 : SH_RECHECK)) {
 			n->pending = 1;
 			n->wait = 0;
 		}
@@ -910,8 +1042,32 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 		n->wait--;
 	else if (n->pending && (n->control || n->reopen))
 		sh_request(n, all, c);
-	else if (fresh && c->enabled && !n->pending && (n->owned || sh_matches(n, all)))
+	else if (fresh && c->enabled && !n->pending && (n->owned || sh_matches(n, all))) {
+		if (n->hits && n->link[0].prev.sampled - n->last_hit > SH_SAMPLE_MAX_MS)
+			n->hits = 0;
 		score = sh_score(n, c, &next);
+		/* A third link that is still filling its sample must not
+		 * block two ready links. If either voter is waiting, keep
+		 * but never advance its streak. Idle and stale votes expire. */
+		if (!score && !n->owned && n->hits) {
+			int target = 0, anchor = 0, waiting = 0;
+			for (i=0; i<n->count; i++) {
+				struct sh_link *l = &n->link[i];
+				if (!l->successes && !l->drops) continue;
+				if (!(n->candidate & (1 << i))) {
+					target = 1;
+					if (!l->sample.ready) waiting = 1;
+				} else if ((c->mode != 1 || c->anchor == i) &&
+					   l->rssi >= -75 && l->txop >= c->high &&
+					   (!l->sample.ready || sh_tx_healthy(l,c))) {
+					anchor = 1;
+					if (!l->sample.ready) waiting = 1;
+				}
+			}
+			if (target && anchor && waiting) return 0;
+		}
+	}
+	if (score) n->last_hit = n->link[0].prev.sampled;
 	if (!score || n->candidate != next)
 		n->hits = 0;
 	n->candidate = next;
@@ -978,14 +1134,21 @@ static void sh_observation(FILE *out, struct sh_link *l)
 		sh_format(&l->sta, mac);
 		fprintf(out, ",\"sta\":\"%s\"", mac);
 		if (l->active >= 0)
-			fprintf(out, ",\"active\":%d,\"assoc\":%d,\"tid_ul\":%d,\"tid_dl\":%d",
-				l->active, l->assoc, l->tid_ul, l->tid_dl);
+			fprintf(out, ",\"active\":%d,\"assoc\":%d", l->active, l->assoc);
+		if (l->tid_src)
+			fprintf(out, ",\"tid_src\":\"%s\",\"tid_ul\":%d,\"tid_dl\":%d",
+				l->tid_src, l->tid_ul, l->tid_dl);
 	}
 	if (l->rssi_src)
 		fprintf(out, ",\"rssi_src\":\"%s\"", l->rssi_src);
 	sh_phy(out, "tx", l->tx_phy, l->tx_rspec);
 	sh_phy(out, "rx", l->rx_phy, l->rx_rspec);
 	if (l->ms) {
+		const struct sh_sample_counts *a = &l->sample;
+		fprintf(out, ",\"sample_ms\":%u,\"sample_successes\":%u,\"sample_drops\":%u,"
+			"\"sample_retries\":%u,\"sample_frames\":%llu,\"sample_ready\":%d",
+			a->ms,a->successes,a->drops,a->retries,
+			(unsigned long long)a->successes+a->drops,a->ready);
 		fprintf(out, ",\"ms\":%u,\"stats_src\":\"%s\",\"tx_pkts\":%u,\"rx_pkts\":%u,"
 			"\"successes\":%u,\"retries\":%u,\"drops\":%u", l->ms,
 			l->prev.scb ? "scb" : "sta", l->tx_pkts, l->rx_pkts,
@@ -1029,7 +1192,11 @@ static void sh_publish(const struct sh_config *c)
 			fprintf(out, ",\"reported_mld\":\"%s\"", mac);
 			sh_format(&n->observed.mld,mac);
 		}
-		if (n->scb) fprintf(out, ",\"scb\":\"%s\"", n->scb);
+		if (n->scb)
+			fprintf(out, ",\"scb\":\"%s\",\"scb_tries\":%u,\"scb_exact\":%u,\"scb_zero\":%u,"
+				"\"scb_alias\":%u,\"scb_foreign\":%u,\"scb_local\":%u,\"scb_io\":%u,\"scb_bad\":%u",
+				n->scb,n->scb_tries,n->scb_exact,n->scb_zero,n->scb_alias,
+				n->scb_foreign,n->scb_local,n->scb_io,n->scb_bad);
 		if (n->expected)
 			fprintf(out, ",\"expected\":%d,\"maps\":\"%s\"", n->expected,n->maps);
 		if (n->effective_assoc)
@@ -1094,7 +1261,7 @@ static void sh_delay(struct sh_node *n, long long now)
 {
 	struct stat st;
 	const uint8 *a = n->report.mac.octet, *b = n->observed.mld.octet;
-	char line[512], want[40], group[40];
+	char line[768], want[40], group[40];
 	int fd, i, count, records = 0, rtt = 0, units = 0, tail = 0, samples = 0;
 	long long stamp;
 	FILE *f;

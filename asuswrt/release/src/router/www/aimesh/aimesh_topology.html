@@ -1356,6 +1356,9 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		latency:text("时延恶化保护","Latency protection"),
 		no_scb:text("未取得 SCB 统计，参看逐站核验", "No SCB stats, check STA evidence"), scb_version:text("SCB 版本不支持", "Unsupported SCB version"),
 		scb_length:text("SCB 数据长度错误", "Invalid SCB length"), scb_peer:text("SCB 对端不符", "SCB peer mismatch"),
+		scb_zero:text("SCB 未填对端地址","SCB address absent"),tid_missing:text("缺少可核实的 TID 读回","TID readback missing"),
+		sta_ambiguous:text("站点无法唯一确认","Ambiguous station"),sta_unauthorized:text("站点未授权","Station not authorized"),
+		cfg_missing:text("节点未上报完整频段地址","Missing band address"),cfg_conflict:text("节点地址冲突","Conflicting band addresses"),
 		bitmap:text("关联或活动位图异常", "Link map mismatch"), no_rssi:text("无有效信号读数", "No valid RSSI"),
 		no_sta:text("无站点统计", "No STA stats"), stale:text("样本已过期", "Stale sample"),
 		warming:text("正在积累样本", "Warming up"), low_traffic:text("业务样本不足", "Too little traffic"),
@@ -1375,7 +1378,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	}
 	function evidence(panel,node){
 		const maps = node.maps;
-		const sources = {full:text("整组一致","Full group"),local:text("逐链核验后合并","Verified per link"),
+		const sources = {full:Array.isArray(node.links) && node.links.some(l=>l && l.msi==="sta") ? text("主位图与逐站核验","Primary map and STA proof") : text("整组一致","Full group"),local:text("逐链核验后合并","Verified per link"),
 			partial:text("部分活动","Partially active"),unknown:text("无法核实","Unverified")};
 		const expected = node.expected, bits = node.effective_active;
 		const ids = Array.from({length:8},(_,i) => i).filter(i => integer(bits,255) && (bits & (1 << i)));
@@ -1391,6 +1394,13 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			pair(Object.prototype.hasOwnProperty.call(sources,maps) ? sources[maps] : unknown, node.scb === "ok" ? "OK" : reason(node.scb)));
 		row(panel,text("期望 / 归并关联 / 归并活动","Expected / merged assoc. / active"),
 			[expected,node.effective_assoc,bits].map(mask).join(" / "));
+		if(integer(node.scb_tries) && node.scb_tries){
+			row(panel,text("SCB 查询 / 精确匹配 / 未知对端","SCB reads / exact / foreign"),
+				[node.scb_tries,node.scb_exact,node.scb_foreign].map(count).join(" / "));
+			row(panel,text("空地址 / 候选别名 / 本机","Empty / candidate alias / local"),
+				[node.scb_zero,node.scb_alias,node.scb_local].map(count).join(" / "));
+			if(node.scb_io || node.scb_bad) row(panel,text("读取失败 / 格式异常","Read errors / malformed"),pair(count(node.scb_io),count(node.scb_bad)));
+		}
 		if(mac(node.reported_mld)) row(panel,text("原报告地址","Reported address"),mac(node.reported_mld));
 		// Require a common interval with counters on each verified active link.
 		const group = ids.map(id => measured.find(l => l && l.id === id));
@@ -1399,6 +1409,15 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const used = complete ? group.filter(l => l.tx_bytes > 0 || l.rx_bytes > 0).length : 0;
 		row(panel,text("本窗口单播有增量","Links carrying unicast this window"),
 			complete && !used ? text("未见增量","No increase") : verdict(used));
+		if(!complete && integer(expected,255) && expected){
+			const local = measured.filter(l => l && integer(l.id,7) && (expected & (1 << l.id)) && l.verified === 1 &&
+				measured.filter(x => x && x.id === l.id).length === 1);
+			const total = expected.toString(2).split("1").length-1;
+			row(panel,text("独立核实的站点 / 预期链路","Verified stations / expected links"),pair(local.length,total));
+			const seen = local.filter(l => integer(l.ms,30000) && l.ms >= 250 && integer(l.tx_bytes) &&
+				integer(l.rx_bytes) && (l.tx_bytes || l.rx_bytes));
+			if(seen.length) row(panel,text("各自窗口内有单播的链路 ID","Link IDs with unicast in own windows"),seen.map(l => l.id).join(", "));
+		}
 	}
 	const queueReasons = {
 		mlo:text("MLO 身份或位图未核实","Unverified MLO identity or map"),fdb:text("桥转发表未确认","Unverified bridge entry"),
@@ -1410,6 +1429,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		"missing-rtt":text("无新 RTT","No current RTT"),queue:text("队列冲突或不可核实","Queue unavailable or in use"),
 		interface:text("出口已改变","Interface changed"),invalid:text("计数或时间异常","Invalid counters or time"),
 		coverage:text("覆盖不足或异常","Inconsistent byte coverage"),excess:text("越限或丢弃过多","Excess traffic or drops"),
+		shift:text("同组流量下降，已撤回","Group demand fell, withdrawn"),guard:text("重试或尾时延保护","Retry or tail delay guard"),
 		sibling:text("同组测试中","Group trial"),trial:text("验证收益","Testing benefit"),
 		"no-gain":text("收益不足，已撤回","Withdrawn, no gain"),slack:text("需求下降","Demand fell"),
 		cooldown:reasons.cooldown,hold:text("维持","Holding"),increase:text("提速验证","Testing increase"),
@@ -1437,13 +1457,39 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			return;
 		}
 		const q = selected[0];
+		const qos = [text("已关闭","Disabled"),"Adaptive QoS",text("其他 QoS","Other QoS")];
+		if(integer(q.qos,2) && selected.every(p=>p.qos === q.qos))
+			row(box,text("WAN QoS 配置","WAN QoS setting"),qos[q.qos]);
 		const rtt = selected.every(p => p.rtt_us === q.rtt_us) && millis(q.rtt_us) !== "—";
 		row(box,text("RTT 来源","RTT path"),match ? text("同组节点探测","Group peer probe") : text("仅节点探测，无合格出口","Node only, no eligible port"));
 		row(box,text("当前 / 30 秒 P95 / 样本数","Current / 30 s P95 / samples"),
 			[rtt ? millis(q.rtt_us) : "—",rtt && integer(q.rtt_n,15) && q.rtt_n >= 5 ? millis(q.rtt_p95_us) : "—",count(q.rtt_n)].join(" / "));
 		selected.forEach(p => {
-			const label = match && typeof p.dev === "string" && /^[a-z0-9_.-]{1,15}$/i.test(p.dev) ? p.dev : text("接入判断","Eligibility");
+			const label = match && typeof p.dev === "string" && /^[a-z0-9_.-]{1,15}$/i.test(p.dev) ? p.dev : text("出口判断","Eligibility");
 			row(box,label,Object.prototype.hasOwnProperty.call(queueReasons,p.reason) ? queueReasons[p.reason] : unknown);
+			if(p.detail && reason(p.detail) !== unknown)
+				row(box,text("核验详情","Eligibility detail"),reason(p.detail));
+			if(match && integer(p.coexist,4)){
+				const phases = {observing:text("观察中","Observing"),probing:text("试探中","Trial"),
+					regulating:text("持续调速","Regulating"),warming:reasons.warming,cooldown:reasons.cooldown,
+					"sibling-probe":queueReasons.sibling,"missing-rtt":queueReasons["missing-rtt"]};
+				if(typeof p.state === "string" && Object.prototype.hasOwnProperty.call(phases,p.state))
+					row(box,text("控制阶段","Control phase"),phases[p.state]);
+				const states = [text("队列冲突或未核实","Queue conflict or unverified"),text("可用，未挂载","Eligible, not attached"),
+					text("已验证队列覆盖","Verified queue coverage"),text("已挂载，等待覆盖验证","Attached, checking coverage"),
+					text("覆盖异常，已撤回","Coverage failed, withdrawn")];
+				const valid = ["probing","regulating"].includes(p.state) && integer(p.rate_kbit,10000000) && p.rate_kbit > 0 &&
+					(p.direct === 0 || p.direct === undefined) && integer(p.dt_ms,6000) && p.dt_ms >= 500 && integer(p.tx_bytes) && p.tx_bytes > 0 && integer(p.q_bytes) &&
+					p.q_bytes*100 >= p.tx_bytes*80 && p.q_bytes*100 <= p.tx_bytes*125 && integer(p.cov_n) && p.cov_n >= 2 &&
+					integer(p.cov30,999) && p.cov30 >= 80 && p.cov30 <= 125;
+				const status = p.coexist === 2 && !valid ? text("覆盖待核实","Coverage unverified") : states[p.coexist];
+				row(box,text("回程整形","Backhaul shaping"),status);
+				if(integer(p.cov_n) && p.cov_n && integer(p.cov30,999))
+					row(box,text("近 30 秒覆盖 / 有效窗口","30 s coverage / windows"),pair((p.cov30 === 999 ? "≥" : "") + p.cov30 + "%",count(p.cov_n)));
+				if(integer(p.direct)) row(box,text("HTB 旁路包增量","HTB direct packets Δ"),count(p.direct));
+				if(integer(p.share_pct,100)) row(box,text("同组出口发送字节占比","Port share of group TX bytes"),percent(p.share_pct));
+				if(integer(p.filled,7) && p.filled) row(box,text("独立补核的无线单元位图","Recovered radio mask"),mask(p.filled));
+			}
 			if(!match) return;
 			const usable = integer(p.dt_ms,10000) && p.dt_ms >= 500 && integer(p.tx_bytes);
 			const counted = usable && integer(p.q_bytes);
@@ -1462,7 +1508,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 				usable && integer(p.air_us,21000000) ? p.air_us + " μs" : "—");
 			row(box,text("队列压力 / 空口繁忙","Queue pressure / busy air"),pair(state(p.local_busy),state(p.air_busy)));
 		});
-		if(match) add(box,text("覆盖按该出口同窗队列与接口字节估算，不是无线利用率。","Coverage compares queue and interface bytes over the same window."),hint);
+		if(match) add(box,text("覆盖比较同一出口的队列和接口字节。出口份额不等于频段占比。WAN QoS 仅显示配置。","Coverage compares queue and port bytes. Port shares do not identify radio shares. WAN QoS shows configuration only."),hint);
 	}
 	function unicast(bytes,ms){
 		if(!integer(bytes) || !integer(ms,30000) || ms < 250) return "—";
@@ -1510,7 +1556,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 				[20,40,80,160,320].includes(link.bw) ? link.bw + " MHz" : "—"));
 			row(entry, text("关联 / 活动（MSI）", "Associated / active (MSI)"), pair(linkState(link.assoc,link.id),linkState(link.active,link.id)));
 			const msi = link.msi === "primary" ? text("主接口","Primary") : link.msi === "secondary" ?
-				text("辅助接口","Secondary") : link.msi === "missing" ? text("缺失","Missing") : "—";
+				text("辅助接口","Secondary") : link.msi === "sta" ? text("仅站点","STA only") : link.msi === "missing" ? text("缺失","Missing") : "—";
 			row(entry,text("MSI 来源 / 站点独立核验","MSI source / STA verified"),pair(msi,
 				link.verified === 1 ? text("已核实","Yes") : link.verified === 0 ? text("未证实","Unverified") : "—"));
 			row(entry, text("链路状态", "Link status"), reason(link.reason));
@@ -1521,6 +1567,9 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			row(entry, "RSSI (" + source + ") / TXOP / " + text("发送重试", "TX retry"),
 				[signalDbm === null ? "—" : signalDbm + " dBm", percent(link.txop), percent(link.retry)].join(" / "));
 			row(entry, text("邻网占用 / 发送耗尽", "OBSS / TX exhausted"), pair(percent(link.obss),percent(link.exhausted)));
+			if(integer(link.sample_ms,30000) && link.sample_ms && integer(link.sample_frames))
+				row(entry,text("重试采样帧数 / 时长","Retry sample frames / span"),pair(count(link.sample_frames),link.sample_ms + " ms"));
+			if(link.tid_src === "peer") row(entry,text("TID 读回来源","TID source"),text("对端映射","Peer map"));
 			row(entry, text("短时一致度（满分 100） / 窗口数", "Consistency (0–100) / windows"), pair(
 				integer(link.stability,100) && integer(link.windows,3) && link.windows >= 2 ? link.stability : "—",
 				integer(link.windows,3) ? link.windows : "—"));
@@ -1539,6 +1588,9 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			row(extra, text("统计窗口", "Sample window"), integer(link.ms) && link.ms ? link.ms + " ms" : "—");
 			row(extra, text("下行 / 上行字节增量", "Down / up bytes Δ"), pair(count(link.tx_bytes),count(link.rx_bytes)));
 			row(extra, text("下行 / 上行包增量", "Down / up packets Δ") + " (" + stats + ")", pair(count(link.tx_pkts),count(link.rx_pkts)));
+			if(integer(link.sample_ms,30000) && link.sample_ms)
+				row(extra,text("累计成功 / 耗尽 / 重试","Sample successes / exhausted / retries"),
+					[link.sample_successes,link.sample_drops,link.sample_retries].map(count).join(" / "));
 			row(extra, text("下行成功 / 耗尽 / 重试增量 (STA)", "Down successes / exhausted / retries Δ (STA)"),
 				[link.successes,link.drops,link.retries].map(count).join(" / "));
 		});
@@ -1609,6 +1661,37 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		row(box,text("缺失序号（从 0 起）","Missing seq (zero-based)"),lost.runs.join(", "));
 		row(box,text("缺失段数 / 最长连续缺失","Loss runs / longest"),pair(lost.runs.length,lost.longest));
 	}
+	// Keep the pair denominator separate from loss and power-save counts.
+	function accessTail(box,p,a){
+		const sorted = a.history.filter(number).sort((x,y)=>x-y);
+		const p99 = sorted[Math.ceil(sorted.length*0.99)-1];
+		row(box,text("接入 P99 / 峰值","Access P99 / peak"),pair(fmt(p99," ms"),fmt(sorted[sorted.length-1]," ms")));
+		const spikes = [0,0,0], slow = [];
+		for(let i=0;i<a.sent;i++){
+			const c = a.history[i], n = p.history[i];
+			if(c === null || n === null) continue;
+			if(c > 50){ spikes[n > 50 ? 2 : 0]++; slow.push(i); }
+			else if(n > 50) spikes[1]++;
+		}
+		row(box,text("超过 50 ms · 仅终端 / 仅节点 / 双方","Over 50 ms · client only / node only / both"),spikes.join(" / "));
+		if(slow.length) row(box,text("终端慢包序号（两路均应答，从 0 起）","Slow client seq (paired, zero-based)"),slow.join(", "));
+		if(!Array.isArray(a.ps_history) || a.ps_history.length !== a.sent || a.ps_history.some(v=>v!==null && !flag(v))) return;
+		// Check aggregate counts against the per-sequence flags before displaying them.
+		const rows = [a.ps_off,a.ps_on];
+		if(!rows.every((g,i)=>{
+			const subset = a.history.filter((v,j)=>a.ps_history[j]===i);
+			return g && g.sent === subset.length && g.received === subset.filter(number).length &&
+				g.over50 === subset.filter(v=>v!==null && v>50).length;
+		})) return;
+		if(integer(a.ps_max_us,25000)) row(box,text("状态取样至发送最长间隔","Max sample-to-send gap"),a.ps_max_us/1000 + " ms");
+		rows.forEach((g,i)=>{
+			row(box,(i ? text("省电开","PS on") : text("省电关","PS off")) + text(" · 应答 / 发送 / 超过 50 ms"," · replies / sent / over 50 ms"),
+				[g.received,g.sent,g.over50].join(" / "));
+		});
+		row(box,text("省电开 / 关 P95","PS on / off P95"),pair(...[a.ps_on,a.ps_off].map(g=>g.received>=20 ? millis(g.p95_us) : "—")));
+		row(box,text("发包前状态未知的次数","Unknown pre-send status"),count(a.ps_history.filter(v=>v===null).length));
+		add(box,text("按发包前的省电标志分组，至少 20 个应答才显示各组 P95。分组差异不能证明慢包成因。","Grouped by pre-send PS flag. P95 needs 20 replies per group. Association does not establish cause."),hint);
+	}
 	function access(panel,p){
 		const lost = p.running ? null : losses(p);
 		gaps(panel,lost);
@@ -1625,8 +1708,14 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const dbm = signal(a.rssi_dbm);
 		row(box,text("频段 / 信号","Band / RSSI"),pair(integer(a.unit,2) ? ["6","5","2.4"][a.unit] + " GHz" : "—",
 			dbm === null ? "—" : dbm + " dBm"));
-		row(box,text("省电标志 / 出现次数 / 样本","Power save / flagged / samples"),[state(a.ps),count(a.ps_samples),count(a.samples)].join(" / "));
-		row(box,"APSD · BE / BK / VI / VO",integer(a.apsd,15) ? [0,1,2,3].map(i=>state((a.apsd>>i)&1)).join(" / ") : "—");
+		if(integer(a.bss,15) && integer(a.unit,2)){
+			row(box,text("接入接口 / AP 端 WMM / APSD","Access BSS / AP WMM / APSD"),
+				["wl"+a.unit+(a.bss ? "."+a.bss : ""),state(a.ap_wmm),state(a.ap_apsd)].join(" / "));
+			row(box,text("信标间隔 / DTIM","Beacon interval / DTIM"),pair(
+				integer(a.bi_tu,65535) && a.bi_tu ? a.bi_tu + " TU" : "—",integer(a.dtim,255) && a.dtim ? a.dtim : "—"));
+		}
+		row(box,text("末次省电 / 出现次数 / 采样数","Last PS / flagged / samples"),[state(a.ps),count(a.ps_samples),count(a.samples)].join(" / "));
+		row(box,text("终端 APSD","Client APSD") + " · BE / BK / VI / VO",integer(a.apsd,15) ? [0,1,2,3].map(i=>state((a.apsd>>i)&1)).join(" / ") : "—");
 		if(a.reason !== "done") return;
 		const other = losses(a);
 		if(!other) return;
@@ -1636,7 +1725,8 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			add(box,text("终端可能不响应 ICMP，无法比较。","The client may ignore ICMP. Comparison unavailable."),hint);
 			return;
 		}
-		if(!lost || !p.received || p.sent !== 120 || p.sent !== a.sent || !integer(p.start_uptime) || p.start_uptime > p.uptime) return;
+		if(p.error || !lost || !p.received || p.sent !== 120 || p.sent !== a.sent || !integer(p.start_uptime) || p.start_uptime > p.uptime) return;
+		accessTail(box,p,a);
 		const shared = lost.list.filter(i => other.list.includes(i));
 		row(box,text("两路均缺失 / 仅节点 / 仅终端","Missing on both / node only / client only"),
 			[shared.length,lost.list.length-shared.length,other.list.length-shared.length].join(" / "));
@@ -1674,8 +1764,8 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		else row(pane, text("接收 / 发送 · 丢包", "Received / sent · loss"), fmt(p.received) + " / " + fmt(p.sent) +
 			" · " + (counts ? (100 * (p.sent - p.received) / p.sent).toFixed(1) + "%" : "—"));
 		trend(pane, p.history);
+		row(pane, text("节点 ","Node ") + "P95 / P99 / " + text("相邻时延差均值", "Mean RTT variation"), [p.p95,p.p99,p.jitter].map(v => fmt(v," ms")).join(" / "));
 		access(pane,p);
-		row(pane, "P95 / P99 / " + text("相邻时延差均值", "Mean RTT variation"), [p.p95,p.p99,p.jitter].map(v => fmt(v," ms")).join(" / "));
 		row(pane, "CPU / softnet drops Δ / squeeze Δ", [percent(p.cpu),fmt(p.softdrops),fmt(p.squeeze)].join(" / "));
 		if(Array.isArray(p.squeeze_cpu) && p.squeeze_cpu.length){
 			row(pane,text("各核 squeeze Δ","Per-CPU squeeze Δ"),

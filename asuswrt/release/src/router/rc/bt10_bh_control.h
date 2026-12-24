@@ -21,6 +21,10 @@ struct bh_ctrl {
 	unsigned smooth_tx, smooth_us, elapsed, wait_ms, evidence, weak;
 	unsigned target, reference, loaded_us, floor_us, rx_ref, balanced_ms;
 	unsigned confirmed, good, bad, slack, hold, slow_ms, delayed;
+	/* The daemon fills these per observation, after sampling the entire group.
+	 * tail_us=0 means unavailable. Standalone replay leaves them zero. */
+	unsigned multi, sibling_tx, sibling_rx, incomplete, tail_us;
+	unsigned sibling_ref, retry_run, tail_run;
 	unsigned safe, ramp, probe_ms, backoff, settle, defer; /* defer new moves during a sibling trial */
 };
 

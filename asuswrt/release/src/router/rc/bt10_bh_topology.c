@@ -60,7 +60,10 @@ struct survey {
 };
 struct partner {
 	mac_t addr[RADIOS], mld;
-	unsigned mask, active;
+	unsigned mask, active, filled;
+	unsigned age[RADIOS];
+	mac_t bssid[RADIOS];
+	const char *detail;
 	unsigned short aid[RADIOS];
 };
 
@@ -210,17 +213,67 @@ static int fdb_port(const unsigned char *mac)
 	return port;
 }
 
-/* Resolve radio units through the driver MLI. Never infer link IDs from
- * radio numbers. A subset is accepted only with a proven active bitmap. */
-static int aggregate(struct survey *s, struct partner *p, int down)
+/* An empty cfg slot is not a conflicting address. To recover one, anchor the
+ * group with live per-band cfg stations or a unique exact WDS/FDB endpoint.
+ * A management MAC, radio order or MAC prefix is never a peer MLD. */
+static int anchor(struct survey *s, struct partner *p, unsigned used, int port,
+		  mac_t *mld)
+{
+	int n = 0;
+	for (int u = 0; u < RADIOS; u++) {
+		sta_info_t v = {0};
+		if (!(used & (1u << u)) || !unicast(&p->addr[u])) continue;
+		if (bt10_mlo_sta(s->wl[u].dev, &p->addr[u], &v) != 1 ||
+		    !bt10_sta_mld(&v) || !(v.flags & WL_STA_AUTHO) || !(v.aid & 0x3fff)) {
+			p->detail = "sta_unverified";
+			return 0;
+		}
+		if (n && !same(mld, &v.peer_mld)) {
+			p->detail = "cfg_conflict";
+			return 0;
+		}
+		*mld = v.peer_mld;
+		p->aid[u] = v.aid & 0x3fff;
+		p->age[u] = v.in;
+		n++;
+	}
+	if (n) return 1;
+	p->detail = "cfg_missing";
+	/* With no reported EA, require a single forwarding WDS at the
+	 * traffic FDB port and an exact station record on its radio. */
+	if (port <= 0) return 0;
+	for (int i = 0; i < s->n; i++) {
+		struct outlet *o = &s->wds[i];
+		sta_info_t v = {0};
+		if ((int)o->brport != port) continue;
+		if (n || !(used & (1u << o->unit)) ||
+		    bt10_mlo_sta(s->wl[o->unit].dev, &o->remote, &v) != 1 ||
+		    !bt10_sta_mld(&v) || !(v.flags & WL_STA_AUTHO) || !(v.aid & 0x3fff)) return 0;
+		*mld = v.peer_mld;
+		p->addr[o->unit] = o->remote;
+		p->aid[o->unit] = v.aid & 0x3fff;
+		p->age[o->unit] = v.in;
+		n++;
+	}
+	return n == 1;
+}
+
+/* Resolve radio units through MLI. Never infer link IDs from radio numbers.
+ * A subset is accepted only with a corroborated active bitmap. */
+static int aggregate(struct survey *s, struct partner *p, int down, int port)
 {
 	static union bt10_mlo_buf buf;
-	struct bt10_mlo_group g;
+	static struct bt10_mlo_group g;
+	static const mac_t zero;
+	mac_t mld = {{0}};
+	unsigned used = 0;
 	wl_mlo_info_v1_t *m;
 	char *ifaces[RADIOS];
 	int map = unit(nvram_get("mlo_map"));
-	if (map < 0 || !(m = bt10_mlo_info(s->wl[map].dev, &buf)) ||
-	    !m->enab || !m->mlo_active || !unicast(&m->self_mld_addr) ||
+	p->detail = "no_info";
+	if (map < 0 || !(m = bt10_mlo_info(s->wl[map].dev, &buf))) return 0;
+	p->detail = "topology";
+	if (!m->enab || !m->mlo_active || !unicast(&m->self_mld_addr) ||
 	    m->num_links > RADIOS) return 0;
 	for (int i = 0; i < RADIOS; i++) ifaces[i] = s->wl[i].dev;
 	if (m->num_links == 1) {
@@ -237,26 +290,57 @@ static int aggregate(struct survey *s, struct partner *p, int down)
 		wl_mlo_link_info_v1_t *l = &m->mli[i];
 		int u = l->wlc_unit;
 		if (u >= RADIOS || l->link_id >= 8 || l->bsscfg_unit ||
-		    !unicast(&l->link_addr) || !unicast(&p->addr[u]) ||
-		    s->ap[u] != down ||
+		    !unicast(&l->link_addr) || s->ap[u] != down ||
 		    l->mode != (down ? WL_MLO_LINK_MODE_AP : WL_MLO_LINK_MODE_STA)) return 0;
-		for (int j = 0; j < i; j++)
+		used |= 1u << u;
+		p->bssid[u] = l->link_addr;
+		if (down && same(&p->addr[u],&zero)) p->filled |= 1u << u;
+		else if (!unicast(&p->addr[u])) { p->detail = "cfg_conflict"; return 0; }
+		for (int j = 0; j < i; j++) {
 			if (m->mli[j].link_id == l->link_id || m->mli[j].wlc_unit == u ||
-			    same(&m->mli[j].link_addr, &l->link_addr) ||
-			    same(&p->addr[m->mli[j].wlc_unit], &p->addr[u])) return 0;
+			    same(&m->mli[j].link_addr, &l->link_addr)) return 0;
+			if (unicast(&p->addr[u]) && same(&p->addr[m->mli[j].wlc_unit], &p->addr[u])) {
+				p->detail = "cfg_conflict";
+				return 0;
+			}
+		}
 	}
-	if (!bt10_mlo_collect(&g, m, s->wl[map].dev, ifaces, NULL, p->addr) ||
-	    !(g.units & (1u << map)) || (!down && g.units != p->mask) ||
+	if (p->filled && !anchor(s, p, used, port, &mld)) return 0;
+	if (!bt10_mlo_collect(&g, m, s->wl[map].dev, ifaces,
+	    p->filled ? &mld : NULL, p->filled ? NULL : p->addr)) {
+		p->detail = g.reason ?: "topology";
+		return 0;
+	}
+	if (!(g.units & (1u << map)) || (!down && g.units != p->mask) ||
 	    !g.active_units || (g.active_units & ~g.units)) return 0;
+	for (int i = 0; i < m->num_links; i++)
+		if (g.inferred[i]) p->filled |= 1u << m->mli[i].wlc_unit;
+	p->detail = "cfg_conflict";
+	if (unicast(&mld) && !same(&mld,&g.mld)) return 0;
 	for (int i = 0; i < m->num_links; i++) {
 		int u = m->mli[i].wlc_unit;
-		if (!same(&g.peer[i].ea, &p->addr[u]) ||
-		    (g.active_units != g.units && !g.verified[i])) return 0;
+		if (!unicast(&g.peer[i].ea) ||
+		    (unicast(&p->addr[u]) && !same(&g.peer[i].ea,&p->addr[u]))) return 0;
+		if (p->aid[u] && (p->aid[u] != (g.peer[i].aid & 0x3fff) ||
+		    p->age[u] > g.sta[i].in)) return 0;
+		/* Only an AP can attest authorization of a downstream peer.
+		 * A STA's BSSID record need not expose the same flag. */
+		if ((down || g.active_units != g.units || p->filled) && !g.verified[i]) {
+			p->detail = "sta_unverified";
+			return 0;
+		}
+		if (down && !(g.sta[i].flags & WL_STA_AUTHO)) {
+			p->detail = "sta_unauthorized";
+			return 0;
+		}
+		p->addr[u] = g.peer[i].ea;
 		p->aid[u] = g.peer[i].aid;
+		p->age[u] = g.sta[i].in;
 	}
 	p->mld = g.mld;
 	p->mask = g.units;
 	p->active = g.active_units;
+	p->detail = NULL;
 	return 1;
 }
 
@@ -345,10 +429,13 @@ static void record(struct candidate *c, struct outlet *o, uint32_t ip,
 	out->down = down;
 	out->links = __builtin_popcount(p->mask);
 	out->active_mask = p->active;
+	out->filled = p->filled;
 	for (int u = 0; u < RADIOS; u++) {
 		if (!(p->mask & (1u << u))) continue;
 		memcpy(out->station[u], &p->addr[u], 6);
 		out->aid[u] = p->aid[u];
+		out->age[u] = p->age[u];
+		memcpy(out->bssid[u], &p->bssid[u], 6);
 	}
 	out->retry = -1;
 	out->index = o->idx;
@@ -357,7 +444,6 @@ static void record(struct candidate *c, struct outlet *o, uint32_t ip,
 static int upstream(struct survey *s, struct candidate *out, int capacity)
 {
 	struct partner p = {0};
-	mac_t id = {{0}};
 	int i, n = 0, a = s->primary;
 	if (!s->re || a < 0 || !s->wl[a].idx || s->ap[a] ||
 	    !bt10_on_lan(s->gateway, s->lan, s->mask)) return 0;
@@ -385,9 +471,13 @@ static int upstream(struct survey *s, struct candidate *out, int capacity)
 	}
 	if (!(p.mask & (1u << a))) return 0;
 	if (p.mask == (1u << a)) {
-		if (!station(s->wl[a].dev, &p.addr[a], &id, NULL) || unicast(&id)) return 0;
+		sta_info_t v = {0};
+		if (bt10_mlo_sta(s->wl[a].dev,&p.addr[a],&v) != 1 ||
+		    !(v.aid & 0x3fff) || bt10_sta_mld(&v)) return 0;
+		p.aid[a] = v.aid & 0x3fff;
+		p.age[a] = v.in;
 		p.active = p.mask;
-	} else if (!aggregate(s, &p, 0)) return 0;
+	} else if (!aggregate(s, &p, 0, 0)) return 0;
 	/* A sole forwarding primary STA may carry the whole MLD. With
 	 * separate egresses, never select an inactive member. */
 	unsigned forwarding = 0;
@@ -421,7 +511,7 @@ static int recent(const CM_CLIENT_TABLE *t, int i, time_t now)
 /* macAddr is the node's traffic identity; realMacAddr is its management
  * identity. For MLO, bind every selected SCB to the node's per-band STA. */
 static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
-		 int port, struct candidate *out, int cap, const char **why)
+		 int port, struct candidate *out, int cap, const char **why, const char **detail)
 {
 	struct partner p = {0};
 	uint32_t ip = address(t->ipAddr[i]);
@@ -449,12 +539,29 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 	 * an observation-only RTT even if there is no controllable port. */
 	*why = "mlo";
 	if (path == 512) {
-		if (!aggregate(s, &p, 1)) return 0;
-	} else p.active = p.mask;
+		if (!aggregate(s, &p, 1, unicast(t->macAddr[i]) ? port : 0)) {
+			*detail = p.detail;
+			return 0;
+		}
+	} else {
+		int u = __builtin_ctz(p.mask);
+		sta_info_t v = {0};
+		*why = "shared";
+		*detail = "sta_unverified";
+		if (bt10_mlo_sta(s->wl[u].dev,&p.addr[u],&v) != 1 ||
+		    !(v.aid & 0x3fff) || bt10_sta_mld(&v)) return 0;
+		if (!(v.flags & WL_STA_AUTHO)) { *detail = "sta_unauthorized"; return 0; }
+		p.aid[u] = v.aid & 0x3fff;
+		p.age[u] = v.in;
+		p.active = p.mask;
+		*detail = NULL;
+	}
 	*why = "ambiguous";
 	for (j = 0; j < RADIOS; j++) {
 		if (!(p.mask & (1u << j))) continue;
 		if (!unicast(&p.addr[j])) return 0;
+		for (int k = 0; k < RADIOS; k++)
+			if (j != k && same(&p.addr[j], &p.addr[k])) return 0;
 		for (int k = 0; k < t->count; k++) {
 			if (k == i || (k && !recent(t, k, s->now))) continue;
 			if (same(&p.addr[j], t->sta6g[k]) || same(&p.addr[j], t->sta5g[k]) ||
@@ -591,11 +698,15 @@ static int publish(struct survey *s, struct candidate *items, int n,
 			const struct bh_port *p = &items[k].port;
 			for (int l = 0; l < n; l++)
 				if (l != k && (items[l].port.index == p->index ||
-				    !strcmp(items[l].port.dev, p->dev))) conflict = 1;
+				    !strcmp(items[l].port.dev, p->dev) ||
+				    (strcmp(items[l].port.group, p->group) && unicast(&items[k].mld) &&
+				     same(&items[l].mld, &items[k].mld)))) conflict = 1;
 		}
 		if (!conflict && used + j-i <= capacity) {
 			for (int k = i; k < j; k++) {
 				out[used] = items[k].port;
+				for (int m = i; m < j; m++)
+					out[used].members[items[m].unit] = items[m].port.index;
 				unsigned active = out[used].active_mask ?: items[k].links.mask;
 				out[used].air_us = -1;
 				out[used].air_busy = j-i == 1 || j-i == __builtin_popcount(active) ?
@@ -645,10 +756,10 @@ static int resolve(struct survey s, CM_CLIENT_TABLE *t, struct bh_port *out, int
 	find_wds(&s);
 	for (int i = 1; i < t->count; i++) {
 		int port;
-		const char *why = NULL;
+		const char *why = NULL, *detail = NULL;
 		if (i == self || !recent(t, i, s.now)) continue;
 		port = fdb_port(unicast(t->macAddr[i]) ? t->macAddr[i] : t->realMacAddr[i]);
-		int found = child(&s, t, i, self, port, items+n, RADIOS, &why);
+		int found = child(&s, t, i, self, port, items+n, RADIOS, &why, &detail);
 		n += found;
 		if (why) {
 			const unsigned char *mac = t->realMacAddr[i];
@@ -660,6 +771,7 @@ static int resolve(struct survey s, CM_CLIENT_TABLE *t, struct bh_port *out, int
 				mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
 			o->down = 1;
 			o->observe = found ? "ambiguous" : why;
+			o->detail = detail;
 		}
 	}
 done:
