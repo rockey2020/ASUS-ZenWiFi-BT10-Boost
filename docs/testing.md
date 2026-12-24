@@ -4,17 +4,15 @@
 
 ## 本版已验证的内容
 
-[asus-2026.8 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.8/BT10-asus-2026.8-validation.md)对应[本版增量构建](build.md)。复核其他版本时，使用该版本标签中的脚本、文件名和校验值。
+[asus-2026.9 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.9/BT10-asus-2026.9-validation.md)对应[本版增量构建](build.md)。复核其他版本时，使用该版本标签中的脚本、文件名和校验值。
 
-- **发布包**　验证两层 FIT 的 8 项 SHA-256、启动镜像、根文件系统差异、运行版本、ARM 依赖和 78 项出厂值。
-- **无线接入与 MLO**　检查 5/6 GHz 前传虚拟 AP 的 APSD 继承与读回、关闭和显式值保留。复现 SCB 未填地址、别名、本机及外部冲突、单条 MSI 报三链、对端 TID 缺失与一致读回、稀疏重试累计和重连。
-- **无线回程**　覆盖主路由与节点识别、MLO 聚合及独立出口、上下行负载、加速旁路、限速收益、队列冲突、控制器异常退出与重启恢复。主机与 ARM 对 129,600 个合成窗口的重放结果一致。每个窗口代表 2 秒，模拟跨度为 72 小时。
-- **队列与 QoS**　在隔离 Linux 6.12 虚拟机中实发数据，读回 HTB 速率及字节，验证同一队列的安装、调速、撤销、突发丢弃与外部队列保留。时延和空口压力为合成输入。另以主机和 ARM 回放验证 1–10 Gbit/s 的软件调速边界、出口接管和 HTB 旁路保护。
-- **双路短测和诊断**　回放 120 个序号的接入与节点应答，检查 ARP、授权、BSS、应答校验、发包节拍、慢读取、PS 分组及相同序号的单侧尖峰。隔离虚拟机在本地接口上收发 4 个真实 ICMP 回显，站点身份由测试桩提供。管理页同时测试部分证据、队列覆盖、PS 分组与缺测。
-- **调度保护**　复现链路身份与位图异常，覆盖分 BSS 本地链路表、MLD 别名、重复站点冲突、单链活动、低速率、双向容量保护、缺统计时恢复及两端控制失败后的重试。
-- **其他回归**　检查无线配置、管理页、AdGuard Home、地区和补强规则、OpenSSL 及 ARM 启动依赖。下面的可选测试和实机验收仍需按现场条件执行。
+- **发布包**　核验两层 FIT 共 8 项 SHA-256、启动镜像、解包后的文件和权限、运行版本及 ARM 依赖。两版 `libshared.so` 中的 1,601 个出厂配置键及对应值一致。与上版相比，只有 [4 个文件](build.md)内容有变化。
+- **回程识别**　在 `asus-2026.8` 源码和页面上重放 12 组脱敏合成场景。用 18 组相同输入对比两版，在宿主机与 ARM 模拟环境核对状态输出，并检查管理页的显示。覆盖本机三链但节点关联双链、仅核实一个站点、辅助名单缺失或冲突、三链部分活动。
+- **调度和整形**　在 ARM 模拟环境中用本版 `libshared.so` 和模拟驱动检查 7 组只读查询，覆盖缺站点、完整读回、读取失败、对端未回显或不匹配、Link ID 重复和映射冲突。调度下发、恢复、关联切换与队列归属另用模拟场景检查。整形控制器的 129,600 个合成窗口在宿主机与 ARM 上输出一致，按每窗口 2 秒折算为 72 小时。
+- **内核队列**　在隔离的 Linux 6.12 虚拟机中通过 `veth` 发包，使用实际的 HTB 和 FQ-CoDel 队列，读取接口字节、队列字节、积压和丢弃计数。验证挂载、原地调速和撤销，确认退出后恢复原状态，并保留已有的出站与入站队列。采样间隔由虚拟机单调时钟计量，节点与转发信息、空口压力、RTT 及 Adaptive QoS 配置来自模拟输入。
+- **其他回归**　检查无线接入与双路短测、管理页、出厂值、AdGuard Home、地区及补强规则。下方为可复跑的测试和现场验收步骤，具体执行范围以本版报告为准。
 
-本次没有 BT10 设备对。尚未验证实机连续运行 72 小时、所有 Adaptive QoS 模式、MLO 实际吞吐与射频重传变化。不能用合成测试推算现场收益。
+本次没有成对的 BT10 可供实测。尚未验证实际驱动能否提供完整站点和 TID 读回，也没有实机连续 72 小时运行、双链同时传输、两端队列命中或接入时延改善的结论。
 
 ### asus-2026.1 历史验收与补测
 
@@ -43,17 +41,17 @@ curl HTTP 测试、jq 文档及 WireGuard 外部 Rust 测试使用独立的开�
 
 ## 校验并解包固件
 
-请检出 `asus-2026.8` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.8)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
+请检出 `asus-2026.9` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.9)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
 
 ```bash
 set -eo pipefail
 repo="$PWD"
 downloads="$HOME/Downloads"
-name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.8_nand_squashfs.pkgtb
+name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.9_nand_squashfs.pkgtb
 (cd "$downloads" && sha256sum -c "$name.sha256")
 image="$downloads/$name"
-test "$(stat -Lc %s "$image")" = 60492728
-echo "585dc535ed8bf277717e167173e1eeb8f935eb48328265b50874ca27b95a6a88  $image" | sha256sum -c -
+test "$(stat -Lc %s "$image")" = 60496824
+echo "29ed35786e338faeaf10f79fe84a72000c1314d5623c316f19121a24ea56532d  $image" | sha256sum -c -
 qa=$(mktemp -d)
 LC_ALL=C dumpimage -l "$image" | tee "$qa/outer.txt"
 grep -Fq "Default Configuration: 'conf_6766_a0+_nand_squashfs'" "$qa/outer.txt"
@@ -71,12 +69,12 @@ unsquashfs -d "$ROOTFS" "$qa/rootfs.img"
 echo "fce9700cb3fb712c43ff1bf500ca228b79cf169255f90ae662a1f26fddf43777  $ROOTFS/usr/sbin/bt10-probe" | sha256sum -c -
 echo "11c8e2640ed38f5955f0afce4d4b8286a2ffe35c43c753e426c59c5e6ca18693  $ROOTFS/bin/wlinc.sh" | sha256sum -c -
 echo "e71b2f0d0d0f191d780bf0543acb631ed8591fb2493589d953eb2c17ac242900  $ROOTFS/usr/lib/libcrypto.so.1.1" | sha256sum -c -
-echo "83b3016df418b72641cd1768c0462af077f97439a177fcf13ec57cc133dbef83  $ROOTFS/sbin/rc" | sha256sum -c -
-echo "f7b7b5d0a16d28f3c16a1fa02c6d09a1747c2d2c5e1613c8a8cc0b29dd45a40d  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
+echo "25464070a0a1cc7f0bd33030293766b1ee53cc81b49071c7d32ba7a6d96e0caa  $ROOTFS/sbin/rc" | sha256sum -c -
+echo "39b4815a430ae9355b4d1d19e22b721137c38ac1c5bb960fd4e22012ba14fd47  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
 echo "fe9fc6c6efa62e5b014d42164c47fbbfa96995f9424c209b56841914f0aae389  $ROOTFS/usr/sbin/bt10-backhaul-qos" | sha256sum -c -
-echo "dc40df4d2e93254bcf8cd790e0dbbad6950a6e65459c7390cdce81fc0d968323  $ROOTFS/usr/sbin/bt10-bhd" | sha256sum -c -
+echo "f7168ea747104eac919ce86c964eb16a283f63fe76020e6e80435be58bf9408e  $ROOTFS/usr/sbin/bt10-bhd" | sha256sum -c -
 echo "0b64a8303a635dd1d69aabc2f4f4e1dff31161fa40713fc514ed838f4f1bfc9e  $ROOTFS/usr/sbin/httpd" | sha256sum -c -
-echo "7fe53a3ded15377041523bcb4fd3a5a49fe15ecc8ba76e9ae9085dce7a4a46d7  $ROOTFS/www/aimesh/aimesh_topology.html" | sha256sum -c -
+echo "14dbddc9dd17199bcca5b7f18614f1a7ff1abdf359e849ee5dde498e9606851e  $ROOTFS/www/aimesh/aimesh_topology.html" | sha256sum -c -
 ```
 
 上述命令先检查整包和外层默认配置，再将提取文件的 SHA-256 与两层 FIT 中的 8 个 `Hash value` 逐一比对。内层顺序为 ATF、U-Boot、U-Boot 设备树、LZMA 内核、96766 和 BT10 设备树。任何一项不符都应停止安装。
@@ -145,6 +143,8 @@ BT10_ROOTFS="$ROOTFS" python3 -B tools/test-bt10-affinity.py -v
 BT10_ROOTFS="$ROOTFS" python3 -B tools/test-bt10-auto-qos.py -v
 (cd tools/backhaul && python3 -B -m unittest discover && sh test_bt10_link.sh && sh test_observe.sh)
 ```
+
+[调度测试](../tools/test-bt10-smarthaul.c)、[出口测试](../tools/test-bt10-bh-topology.c)及[页面测试](../tools/test-bt10-backhaul-ui.cjs)可分别复查成员识别、队列归属和显示。重点区分 `0x07` 本机表上的 `0x03` 双链关联与 `0x07` 关联中的 `0x03` 活动子集，检查辅助名单歧义、TID 缺失、双链与三链切换。上文跨版本对照另用了两版源码和专用模拟输入。
 
 自动整形测试使用模拟的交互、队列与驱动计数。覆盖 1 至 10 Gbit/s 负载、2.5 Gbit/s 边界、双向比例、单点尖峰、提速后退回、拥塞、近饱和放开及空口证据。CSV 新增 `air_busy`，保留旧版输入兼容。下面的命令复现单一出口的 72 小时合成序列，检查重放结果。请使用上面创建的 `qa` 临时目录。
 
@@ -301,6 +301,8 @@ git -C "$DIST" status --short
 分别核对[出厂设置](network.md#出厂设置)和保留配置升级后的自定义值。检查首次向导、PPPoE、地区设置、重启回连和升级后首屏菜单。按 [AiMesh 无线组网](network.md#aimesh-无线组网)步骤记录节点发现、加入、无线回程和断电重连。另行验证实际转发、[内核队列](build.md#内核与队列)与恢复流程。
 
 ### 复核无线接入和回程
+
+同时核对两端版本、主接口报告和[已核实的链路](backhaul.md#在管理页定位问题)。只核实 `1/2` 时，查看辅助站点的名单来源、所属 MLD、授权和 AID，确认未按双链下发。双链核实后对照各自单播增量、上下行 TID 与恢复读值。若三条已关联而仅两条活动，检查是否暂停新调度。切换关联后确认旧限制没有重放。分享结果前请移除地址、SSID 和设备标识。
 
 同一位置、频段、供电及业务负载下，先记下终端实际关联点，再对主路由、节点分别做空闲、上行、下行、双向四组测量。每组至少重复三次。用[同期短测](backhaul.md#在管理页定位问题)和[电脑端脚本](../tools/backhaul/README.md)记录 P95、P99、超过 50 ms 次数、丢包及连续缺失段。把缺测与零重试分开，核对链路切换和实际收发方向。无法取得站点证据或客户端禁回 ICMP 时保留未验证结论。
 
