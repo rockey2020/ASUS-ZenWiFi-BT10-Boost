@@ -9,6 +9,6 @@ verify_ssl = true
 jinja2 = "*"
 pyyaml = "*"
 markdown = "*"
-lxml = "*"
+lxml = "<7,>=6.1.0"
 jsonschema = "*"
 importlib_resources = "*"
