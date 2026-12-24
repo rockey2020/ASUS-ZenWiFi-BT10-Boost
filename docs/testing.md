@@ -4,12 +4,14 @@
 
 ## 本版已验证的内容
 
-[asus-2026.6 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.6/BT10-asus-2026.6-validation.md)对应[本版增量构建](build.md)。复核其他版本时，使用该版本标签中的脚本、文件名和校验值。
+[asus-2026.7 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.7/BT10-asus-2026.7-validation.md)对应[本版增量构建](build.md)。复核其他版本时，使用该版本标签中的脚本、文件名和校验值。
 
 - **发布包**　验证两层 FIT 的 8 项 SHA-256、启动镜像、根文件系统差异、运行版本、ARM 依赖和 78 项出厂值。
 - **无线接入与 MLO**　核对 5/6 GHz 默认值、升级迁移、自定义值保留、ACS 及双链数据缺失。覆盖跨 BSS 查询、STA 回退、错误版本及身份拒写、分方向 TID、RSSI 来源、MCS/NSS/GI、64 位字节差分、过期与重置、调度后 RTT 恶化恢复和 BSS 日志缺测。
 - **无线回程**　覆盖主路由与节点识别、MLO 聚合及独立出口、上下行负载、加速旁路、限速收益、队列冲突、控制器异常退出与重启恢复。主机与 ARM 对 129,600 个合成窗口的重放结果一致。每个窗口代表 2 秒，模拟跨度为 72 小时。
 - **队列与 QoS**　Linux 6.12 虚拟机中运行两个独立出口，核对实际数据包、动态调速、外部队列接管、过滤器和独立接口上的限速策略。实发数据后依次读回 2,500,001、4,000,000、10,000,000 kbit/s，拒绝 10,000,001 后恢复 81,000，发送计数保留。此项只验证内核控制和回退。虚拟机未运行华硕闭源 DPI 和 Broadcom 无线驱动。
+- **双路短测和诊断**　用模拟 socket、ARP、STA 和回显进程检查同一 LAN、主路由虚拟 BSS、未授权、重复关联、同频漫游、PS/APSD 和分路缺失。用 SQLite 回放 0 至 10 条样本、断档、重置及真实空闲。用 ARM 模拟环境检查任务启动、互斥与读回。对每个队列比较同窗字节，检查无出口只读观测、重关联和过期样本。
+- **调度保护**　复现链路身份与位图异常，覆盖分 BSS 本地链路表、MLD 别名、重复站点冲突、单链活动、低速率、双向容量保护、缺统计时恢复及两端控制失败后的重试。
 - **其他回归**　检查无线配置、管理页、AdGuard Home、地区和补强规则、OpenSSL 及 ARM 启动依赖。下面的可选测试和实机验收仍需按现场条件执行。
 
 本次没有 BT10 设备对。尚未验证实机连续运行 72 小时、所有 Adaptive QoS 模式、MLO 实际吞吐与射频重传变化。不能用合成测试推算现场收益。
@@ -41,17 +43,17 @@ curl HTTP 测试、jq 文档及 WireGuard 外部 Rust 测试使用独立的开�
 
 ## 校验并解包固件
 
-请检出 `asus-2026.6` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.6)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
+请检出 `asus-2026.7` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.7)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
 
 ```bash
 set -eo pipefail
 repo="$PWD"
 downloads="$HOME/Downloads"
-name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.6_nand_squashfs.pkgtb
+name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.7_nand_squashfs.pkgtb
 (cd "$downloads" && sha256sum -c "$name.sha256")
 image="$downloads/$name"
-test "$(stat -Lc %s "$image")" = 60468152
-echo "5ebe1dbf21f560ebfcae0face74589ba823d773ddfd9ce141dfc9450d8dbf928  $image" | sha256sum -c -
+test "$(stat -Lc %s "$image")" = 60484536
+echo "6543c60b5b6c9a67c1257952ec2fb504008012f8e30fa1742beb879441a0338f  $image" | sha256sum -c -
 qa=$(mktemp -d)
 LC_ALL=C dumpimage -l "$image" | tee "$qa/outer.txt"
 grep -Fq "Default Configuration: 'conf_6766_a0+_nand_squashfs'" "$qa/outer.txt"
@@ -66,13 +68,15 @@ sha256sum "$qa/boot.itb" "$qa/rootfs.img" "$qa"/part-{0..5} | cut -d ' ' -f 1 > 
 cmp "$qa/expected" "$qa/actual"
 export ROOTFS="$qa/root"
 unsquashfs -d "$ROOTFS" "$qa/rootfs.img"
+echo "7ac500e814b0442f73bf16a6909f9004112744698f12873a4dd740627cefa1ba  $ROOTFS/usr/sbin/bt10-probe" | sha256sum -c -
+echo "11c8e2640ed38f5955f0afce4d4b8286a2ffe35c43c753e426c59c5e6ca18693  $ROOTFS/bin/wlinc.sh" | sha256sum -c -
 echo "e71b2f0d0d0f191d780bf0543acb631ed8591fb2493589d953eb2c17ac242900  $ROOTFS/usr/lib/libcrypto.so.1.1" | sha256sum -c -
-echo "2d40d5a024e5b43be5bd41913106ca360dd618a37453e06a804a5712b2e431a4  $ROOTFS/sbin/rc" | sha256sum -c -
-echo "5e4a3dff095758adc0a7f9a3045d3bb551b341f9f54d2c525e7a36f0245c4d4e  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
+echo "51b49ba322f759f9cc900067418ffd883100c7970550798b24f12c2997de4918  $ROOTFS/sbin/rc" | sha256sum -c -
+echo "fa0407db7c9ea481161009af42bd1d81b7eb2d61d33e0f6f209f3308865bcb52  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
 echo "fe9fc6c6efa62e5b014d42164c47fbbfa96995f9424c209b56841914f0aae389  $ROOTFS/usr/sbin/bt10-backhaul-qos" | sha256sum -c -
-echo "3668a38017ec9157a6765e7c7d3fc62827eb84772593fb307fc00e219aa95844  $ROOTFS/usr/sbin/bt10-bhd" | sha256sum -c -
-echo "f7855fb02fc25def727d91cea6a316b909f69fb7b09d025c56d6f7a9d798411c  $ROOTFS/usr/sbin/httpd" | sha256sum -c -
-echo "b348350ab44f1d95a199f5f5cbbb6c3d034a72198835bfb9e30228404012db5f  $ROOTFS/www/aimesh/aimesh_topology.html" | sha256sum -c -
+echo "6bab7d4170e98c702245c79ef2827bb22d695c199bfd6dda0556291d393da915  $ROOTFS/usr/sbin/bt10-bhd" | sha256sum -c -
+echo "903cb72984189c2b6e3d33fa2315771f58765d4306bf7ae154cca1ed470f10e7  $ROOTFS/usr/sbin/httpd" | sha256sum -c -
+echo "75130b947913348f1b751c8b60b5cb62acad0dcb555cf270c39d07889f880a77  $ROOTFS/www/aimesh/aimesh_topology.html" | sha256sum -c -
 ```
 
 上述命令先检查整包和外层默认配置，再将提取文件的 SHA-256 与两层 FIT 中的 8 个 `Hash value` 逐一比对。内层顺序为 ATF、U-Boot、U-Boot 设备树、LZMA 内核、96766 和 BT10 设备树。任何一项不符都应停止安装。
@@ -118,7 +122,7 @@ node tools/test-bt10-forms.cjs
 
 ### 无线回程专项测试
 
-在 Linux 离线运行，需要 C 编译器、pkg-config 和 json-c 开发包。涉及 `ROOTFS` 的命令使用与脚本匹配的固件根目录，安装 qemu-arm 后可额外覆盖 ARM BusyBox。现场对照方法见[无线回程](backhaul.md)和[实验手册](../tools/backhaul/README.md)。
+在 Linux 离线运行，需要 C 编译器、pkg-config、json-c 开发包和 SQLite 3 运行库。涉及 `ROOTFS` 的命令使用与脚本匹配的固件根目录，安装 qemu-arm 后可额外覆盖 ARM BusyBox。现场对照方法见[无线回程](backhaul.md)和[实验手册](../tools/backhaul/README.md)。
 
 ```bash
 python3 -B tools/test-bt10-radio.py
@@ -132,6 +136,8 @@ cc -std=c99 -O2 -Wall -Wextra -Werror tools/test-bt10-wl-log.c -o "${qa:?}/wl-lo
 sh tools/test-bt10-bh-queue.sh
 sh tools/test-bt10-bh-control.sh
 python3 -B tools/test-bt10-probe.py
+python3 -B tools/test-bt10-monitor.py
+python3 -B tools/backhaul/check_mac_link.py
 node tools/test-bt10-backhaul-ui.cjs
 node tools/test-bt10-backhaul-ui.cjs "${ROOTFS:?}/www"
 BT10_ROOTFS="$ROOTFS" python3 -B tools/test-bt10-affinity.py -v
@@ -292,6 +298,10 @@ git -C "$DIST" status --short
 刷机前备份配置、断开 WAN 并隔离访客网络。在可信局域网中修改 [AdGuard Home 初始凭据](network.md#adguard-home-管理入口)，限制 17300 端口的外部访问后再联网。
 
 分别核对[出厂设置](network.md#出厂设置)和保留配置升级后的自定义值。检查首次向导、PPPoE、地区设置、重启回连和升级后首屏菜单。按 [AiMesh 无线组网](network.md#aimesh-无线组网)步骤记录节点发现、加入、无线回程和断电重连。另行验证实际转发、[内核队列](build.md#内核与队列)与恢复流程。
+
+### 复核无线接入和回程
+
+同一位置、频段、供电及业务负载下，先记下终端实际关联点，再对主路由、节点分别做空闲、上行、下行、双向四组测量。每组至少重复三次。用[同期短测](backhaul.md#在管理页定位问题)和[电脑端脚本](../tools/backhaul/README.md)记录 P95、P99、超过 50 ms 次数、丢包及连续缺失段。把缺测与零重试分开，核对链路切换和实际收发方向。无法取得站点证据或客户端禁回 ICMP 时保留未验证结论。
 
 ### 双向回程和 Adaptive QoS 实机验收
 
