@@ -3,6 +3,8 @@
 [返回首页](../README.md) · [镜像空间与缓存](updates.md#固件空间) · [回归测试](testing.md)
 
 > [!IMPORTANT]
+> r2026.1 已从独立源码副本分阶段编译并打包，通过[镜像解包和软件验收](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r2026.1/BT10-r2026.1-validation.md)。构建时补齐主机依赖，使用 QEMU 运行网页工具，调整链接路径和文件权限，并从同版本原厂包补入下列三个文件。尚未验证单条命令从干净环境完成全量构建。
+>
 > r2026.1 的实机刷写、组网、硬件加速和紧急恢复仍待验证。无线组网成功的实机反馈来自 R31。R32 使用已有的分阶段构建环境增量打包，并做过软件仿真，尚未验证从干净检出到可启动固件的完整流程。
 >
 > 构建 R32 时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个补件未随本项目新增分发到源码树中。可从[华硕 39437 原厂 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/FW_ZenWiFi_BT10_300610239437.zip?model=ZenWiFi%20BT10) 提取，归档 SHA-256 为 `c180fe149007b0d9909e4002f5a27df81ad02616678949813ebd6d2617db5f02`。
