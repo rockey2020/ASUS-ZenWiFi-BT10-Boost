@@ -2,9 +2,9 @@
 
 仅适用于 **ASUS ZenWiFi BT10**。本项目基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)，集成 AdGuard Home 和 Sing Box，内核默认使用 BBR 和 FQ。
 
-**[下载 asus-2026.1 固件（.pkgtb，57.61 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb)** · [下载 SHA-256 校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb.sha256) · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.1) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)
+**[下载 asus-2026.2 固件（.pkgtb，57.64 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.2/BT10_3.0.0.6_102_39437-sb11410-asus-2026.2_nand_squashfs.pkgtb)** · [下载 SHA-256 校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.2/BT10_3.0.0.6_102_39437-sb11410-asus-2026.2_nand_squashfs.pkgtb.sha256) · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.2) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.2/BT10-asus-2026.2-validation.md)
 
-管理页完整版本为 `3.0.0.6.102_39437-sb11410-asus-2026.1`。[固件更新](docs/updates.md#华硕固件)需手动下载并上传，原厂在线检查、自动升级和安全升级已禁用。
+管理页完整版本为 `3.0.0.6.102_39437-sb11410-asus-2026.2`。[固件更新](docs/updates.md#华硕固件)需手动下载并上传，原厂在线检查、自动升级和安全升级已禁用。
 
 ## 刷机前必读
 
@@ -14,12 +14,18 @@
 - **无线兼容性尚未实机验证。** 本版只打包了 `6726b0` 无线固件，未包含原厂 39437 镜像另带的 `6717a0`。依赖无线回程且无法现场恢复的设备请暂缓升级。
 - **先准备恢复方案。** 备份配置，保存[原厂固件](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_bios/)，核对[固件空间](docs/updates.md#固件空间)。软件测试无法确认实机刷写、组网、硬件加速或紧急恢复结果。
 
+## 从 asus-2026.1 升级
+
+`asus-2026.2` 将 Sing Box 的 4 份补强规则更新至**修订 3**。保留配置升级时，JFFS 中修订号为 3 或更低的副本不会覆盖内置规则。更新的副本通过校验后仍可使用。DB-IP 地区库沿用 2026 年 12 月的数据。
+
+只需更新分流数据时，可直接在 **VPN → Sing Box → 流量策略 → 规则库** [检查更新](docs/updates.md#地区与补强规则)。规则更新不会改变旧固件选择本地副本的逻辑。
+
 ## 安装与升级
 
 1. 将本页的 `.pkgtb` 和 `.sha256` 下载到同一目录。在该目录下用 Linux 执行以下命令，只有结果为 `OK` 才继续。
 
    ```sh
-   sha256sum -c BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb.sha256
+   sha256sum -c BT10_3.0.0.6_102_39437-sb11410-asus-2026.2_nand_squashfs.pkgtb.sha256
    ```
 
 2. 通过有线连接登录华硕后台，在 **系统管理 → 固件升级** 中上传 `.pkgtb`。校验文件和 GitHub 源码压缩包均不能用于刷机。

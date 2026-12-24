@@ -4,7 +4,21 @@
 
 ## 本版已验证的内容
 
-[asus-2026.1 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)记录发布时的检查结果。下表另列发布后的软件补测和待实机验证项目。
+本次[增量构建](build.md)的验证范围见 [asus-2026.2 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.2/BT10-asus-2026.2-validation.md)。
+
+- **最终镜像**　用 U-Boot 工具独立解包，验证两层 FIT 的 8 项 SHA-256，检查根文件系统的 4,049 个条目和 3 个原厂补件。内核配置确认 BBR 和 FQ 为默认值。
+- **版本与管理页**　QEMU ARM 直接从 `libshared.so` 读取机型、版本和空的候选版编号。检查 63 项出厂值、73 个表单用例、菜单缓存、家长管理和 AiMesh 版本格式。在 Chromium 中以模拟接口验证 WAN 页的 AdGuard Home 管理功能。用 Chromium、主机版 sing-box 1.14.10 和暂存网页测试 Sing Box 的规则检查、节点管理、升级和恢复界面。路由器状态由测试程序模拟。最终镜像的网页与测试副本一致。
+- **服务程序**　QEMU ARM 查询 AdGuard Home 版本为 v1.0.3，检查 `rc`、`httpd`、`bt10-core`、`bt10-geo-update` 和 `dnsmasq` 的动态库和符号解析。IPv4、IPv6 的 TCP 和 UDP 规则语法通过，`owner` 修订 1 的内核支持仍需实机确认。
+- **规则数据**　从归档源文件重新编译 4 份补强规则，与最终镜像逐字节比对。逐一核对 250 份 DB-IP 地区规则和 2026 年 12 月 CSV 的 IPv4、IPv6 覆盖范围。
+- **源码与组件**　回归覆盖年度编号、首次组网、重启计划、升级策略、发布流程、规则同步和切换，以及 sing-box 主程序安装、缓存和回滚。
+
+**补强规则选择**　用主机编译器直接调用[源码中的 `feeds_active()`](../asuswrt/release/src/router/singbox/geo/store.h)，在临时目录模拟 6 种 JFFS 记录。无记录、修订 2、修订 3、高修订号但摘要错误时均选中内置修订 3。有效的修订 4 记录可指向本地更新目录，也可在规则内容未变时继续引用内置文件。另将相同选择逻辑交叉编译后用 QEMU ARM 测试 A、B 两个目录的旧版、同版、有效新版和损坏新版，共 8 个场景。修订 4 为模拟数据。
+
+**实机待测**　BT10 刷写、冷启动、无线组网和回程、硬件加速、紧急恢复。升级前请阅读[刷机前必读](../README.md#刷机前必读)。
+
+### asus-2026.1 历史验收与补测
+
+下表记录[上一版发布时的检查](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)和后续补测，仅适用于 `asus-2026.1`。其中的四份补强规则对应修订 2。
 
 | 范围 | 证据与边界 |
 | --- | --- |
@@ -19,31 +33,46 @@
 
 ## 校验并解包固件
 
-以下命令从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.1)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
+请检出 `asus-2026.2` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.2)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
 
 ```bash
-set -e
+set -eo pipefail
 repo="$PWD"
 downloads="$HOME/Downloads"
-name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb
+name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.2_nand_squashfs.pkgtb
 (cd "$downloads" && sha256sum -c "$name.sha256")
 image="$downloads/$name"
-test "$(stat -c %s "$image")" = 60410808
-dumpimage -l "$image"
+test "$(stat -Lc %s "$image")" = 60435384
+echo "cab88f7da1467f974b5dc420517a2e76027669b4b0fd3b0074e74f759eeb6078  $image" | sha256sum -c -
 qa=$(mktemp -d)
+LC_ALL=C dumpimage -l "$image" | tee "$qa/outer.txt"
+grep -Fq "Default Configuration: 'conf_6766_a0+_nand_squashfs'" "$qa/outer.txt"
 dumpimage -T flat_dt -p 0 -o "$qa/boot.itb" "$image"
 dumpimage -T flat_dt -p 1 -o "$qa/rootfs.img" "$image"
-sha256sum "$qa/boot.itb" "$qa/rootfs.img"
-dumpimage -l "$qa/boot.itb"
+LC_ALL=C dumpimage -l "$qa/boot.itb" | tee "$qa/inner.txt"
 for i in 0 1 2 3 4 5; do
   dumpimage -T flat_dt -p "$i" -o "$qa/part-$i" "$qa/boot.itb"
-  sha256sum "$qa/part-$i"
 done
+awk '$1 == "Hash" && $2 == "value:" {print $3}' "$qa/outer.txt" "$qa/inner.txt" > "$qa/expected"
+sha256sum "$qa/boot.itb" "$qa/rootfs.img" "$qa"/part-{0..5} | cut -d ' ' -f 1 > "$qa/actual"
+cmp "$qa/expected" "$qa/actual"
 export ROOTFS="$qa/root"
 unsquashfs -d "$ROOTFS" "$qa/rootfs.img"
 ```
 
-整包 SHA-256 应为 `20c84faed7dbdd33ac6b80c0a676f5dc4a903528654c1812233d5066ba1397ac`。将 8 个提取文件的摘要与对应 FIT 中的 `Hash value` 逐一比对。外层默认配置应为 `conf_6766_a0+_nand_squashfs`。内层顺序为 ATF、U-Boot、U-Boot 设备树、LZMA 内核、96766 和 BT10 设备树。任何一项不符都应停止安装。
+上述命令先检查整包和外层默认配置，再将提取文件的 SHA-256 与两层 FIT 中的 8 个 `Hash value` 逐一比对。内层顺序为 ATF、U-Boot、U-Boot 设备树、LZMA 内核、96766 和 BT10 设备树。任何一项不符都应停止安装。
+
+继续核对本版的补强规则和随附许可。以下检查使用发布标签中的清单和文件，无需联网。通过后仍需分别检查规则切换行为和实际转发。
+
+```bash
+sb="$repo/asuswrt/release/src/router/singbox"
+python3 -B tools/test-bt10-builtins.py
+(cd "$sb/feeds" && sha256sum -c SHA256SUMS)
+grep -Fx '#define FEEDS_BUILTIN 3' "$sb/geo/store.h"
+for f in dw-cn.srs dw-cnip.srs dw-proxy.srs ls-cn.srs NOTICE.txt GPL-3.0.txt CC-BY-SA-4.0.txt; do
+  cmp "$sb/feeds/$f" "${ROOTFS:?}/usr/share/sing-box/feeds/$f"
+done
+```
 
 如已按[原厂补件与最终打包](build.md#原厂补件与最终打包)提取原厂文件，继续在同一 Bash 会话运行。
 
@@ -217,5 +246,7 @@ git -C "$DIST" status --short
 刷机前备份配置、断开 WAN 并隔离访客网络。在可信局域网中修改 [AdGuard Home 初始凭据](network.md#adguard-home-管理入口)，限制 17300 端口的外部访问后再联网。
 
 分别核对[出厂设置](network.md#出厂设置)和保留配置升级后的自定义值。检查首次向导、PPPoE、地区设置、重启回连和升级后首屏菜单。按 [AiMesh 无线组网](network.md#aimesh-无线组网)步骤记录节点发现、加入、无线回程和断电重连。另行验证实际转发、[内核队列](build.md#内核与队列)与恢复流程。
+
+保留配置升级前，记录 **VPN → Sing Box → 流量策略 → 规则库** 显示的补强规则指纹和来源。升级后先在离线环境核对[本地规则选择](updates.md#地区与补强规则)。使用内置规则时应显示 `70029a5da8a5 · 固件内置`。恢复联网后，再检查更新及实际分流结果。
 
 [IP Geolocation by DB-IP](https://db-ip.com/)
