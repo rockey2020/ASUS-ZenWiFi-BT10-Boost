@@ -4,21 +4,22 @@
 
 ## 本版已验证的内容
 
-本次[增量构建](build.md)的验证范围见 [asus-2026.2 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.2/BT10-asus-2026.2-validation.md)。
+本次[增量构建](build.md)的验证范围见 [asus-2026.3 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.3/BT10-asus-2026.3-validation.md)。
 
 - **最终镜像**　用 U-Boot 工具独立解包，验证两层 FIT 的 8 项 SHA-256，检查根文件系统的 4,049 个条目和 3 个原厂补件。内核配置确认 BBR 和 FQ 为默认值。
+- **安全修复**　对比 `asus-2026.2` 的 3,021 个普通文件，仅 `libcrypto.so.1.1` 和 `libshared.so` 内容变化。核对两份库的摘要和动态符号，使用 QEMU ARM 测试签名验证与加载依赖。
 - **版本与管理页**　QEMU ARM 直接从 `libshared.so` 读取机型、版本和空的候选版编号。检查 63 项出厂值、73 个表单用例、菜单缓存、家长管理和 AiMesh 版本格式。在 Chromium 中以模拟接口验证 WAN 页的 AdGuard Home 管理功能。用 Chromium、主机版 sing-box 1.14.10 和暂存网页测试 Sing Box 的规则检查、节点管理、升级和恢复界面。路由器状态由测试程序模拟。最终镜像的网页与测试副本一致。
 - **服务程序**　QEMU ARM 查询 AdGuard Home 版本为 v1.0.3，检查 `rc`、`httpd`、`bt10-core`、`bt10-geo-update` 和 `dnsmasq` 的动态库和符号解析。IPv4、IPv6 的 TCP 和 UDP 规则语法通过，`owner` 修订 1 的内核支持仍需实机确认。
 - **规则数据**　从归档源文件重新编译 4 份补强规则，与最终镜像逐字节比对。逐一核对 250 份 DB-IP 地区规则和 2026 年 12 月 CSV 的 IPv4、IPv6 覆盖范围。
 - **源码与组件**　回归覆盖年度编号、首次组网、重启计划、升级策略、发布流程、规则同步和切换，以及 sing-box 主程序安装、缓存和回滚。
 
-**补强规则选择**　用主机编译器直接调用[源码中的 `feeds_active()`](../asuswrt/release/src/router/singbox/geo/store.h)，在临时目录模拟 6 种 JFFS 记录。无记录、修订 2、修订 3、高修订号但摘要错误时均选中内置修订 3。有效的修订 4 记录可指向本地更新目录，也可在规则内容未变时继续引用内置文件。另将相同选择逻辑交叉编译后用 QEMU ARM 测试 A、B 两个目录的旧版、同版、有效新版和损坏新版，共 8 个场景。修订 4 为模拟数据。
+**补强规则选择**　上一版用主机编译器直接调用[源码中的 `feeds_active()`](../asuswrt/release/src/router/singbox/geo/store.h)，在临时目录模拟 6 种 JFFS 记录。无记录、修订 2、修订 3、高修订号但摘要错误时均选中内置修订 3。有效的修订 4 记录可指向本地更新目录，也可在规则内容未变时继续引用内置文件。本版将相同选择逻辑交叉编译后用 QEMU ARM 测试 A、B 两个目录的旧版、同版、有效新版和损坏新版，共 8 个场景。修订 4 为模拟数据。
 
 **实机待测**　BT10 刷写、冷启动、无线组网和回程、硬件加速、紧急恢复。升级前请阅读[刷机前必读](../README.md#刷机前必读)。
 
 ### asus-2026.1 历史验收与补测
 
-下表记录[上一版发布时的检查](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)和后续补测，仅适用于 `asus-2026.1`。其中的四份补强规则对应修订 2。
+下表记录[asus-2026.1 发布时的检查](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)和后续补测，仅适用于 `asus-2026.1`。其中的四份补强规则对应修订 2。
 
 | 范围 | 证据与边界 |
 | --- | --- |
@@ -31,27 +32,29 @@
 | 规则补测 | 对照 DB-IP 源数据复核镜像中 250 份地区规则的 IPv4、IPv6 地址范围。从归档数据重新编译 4 份补强规则，与镜像逐字节一致。 |
 | 实机待测 | 刷写、冷启动、无线组网和回程、硬件加速、紧急恢复。模拟结果不能确认这些行为。 |
 
-## 发布后的依赖核验
+## 固件中的 OpenSSL 修复
 
-在 `asus-2026.2` 正式包中，`/usr/lib/libcrypto.so.1.1` 的 SHA-256 为 `60f4e4d33fdf624f7df8c4cd67f57df906562b0b01d8afd1429f3288e8075d34`。按发布版编译参数从标签重建，结果逐字节相同。该库缺少 [CVE-2026-45447](https://openssl-library.org/news/secadv/20260609.txt) 的修复。检查 770 个 ELF 文件后，仅发现 `/usr/sbin/openssl` 直接动态导入 `PKCS7_verify`。这项检查无法排除间接调用，也不能确认网络服务可触发该问题。
+本版升级包内的 `libcrypto.so.1.1` 与从构建提交重编的 ARM 库逐字节一致。下面的[解包检查](#校验并解包固件)同时核对安全库和记录固件版本的 `libshared.so`。
 
-[`main` 的源码回补](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/c59e50e2c257b0709b87b5a57dae60b4a719ae26b82bc01630ac59f339ed2524)采用 [Debian LTS DLA-4630-1](https://security-tracker.debian.org/tracker/DLA-4630-1) 的生产补丁，包含上述高危项和同批 ASN.1、CMS 修复。保留 ASUS 的 1.1.1t 版本标识。增量构建时需重新编译 OpenSSL 并核验新镜像内的库，沿用旧根文件系统会保留旧库。修复后的 ARM 库通过附带正文和分离正文的签名验证，70 个直接依赖该库的可执行文件均通过动态加载检查。尚未实机刷写。
+在 [asus-2026.2 正式包](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.2)中，`/usr/lib/libcrypto.so.1.1` 的 SHA-256 为 `60f4e4d33fdf624f7df8c4cd67f57df906562b0b01d8afd1429f3288e8075d34`。按发布版编译参数从标签重建，结果逐字节相同。该库缺少 [CVE-2026-45447](https://openssl-library.org/news/secadv/20260609.txt) 的修复。检查 770 个 ELF 文件后，仅发现 `/usr/sbin/openssl` 直接动态导入 `PKCS7_verify`。这项检查无法排除间接调用，也不能确认网络服务可触发该问题。
+
+[`asus-2026.3` 的源码回补](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/c59e50e2c257b0709b87b5a57dae60b4a719ae26b82bc01630ac59f339ed2524)采用 [Debian LTS DLA-4630-1](https://security-tracker.debian.org/tracker/DLA-4630-1) 的生产补丁，包含上述高危项及 CVE-2026-7383、CVE-2026-9076、CVE-2026-34180、CVE-2026-42766。CVE-2026-34180 仅影响 64 位 Unix 类系统，在 BT10 的 32 位用户空间属于预防性回补。保留 ASUS 的 1.1.1t 版本标识，仅凭版本字符串无法判断是否包含这些补丁。修复后的 ARM 库通过附带正文和分离正文的签名验证，70 个直接依赖该库的可执行文件均通过动态加载检查。尚未实机刷写。
 
 curl HTTP 测试、jq 文档及 WireGuard 外部 Rust 测试使用独立的开发依赖。未在正式包中发现对应 Python 包或 Rust 测试程序。核对 curl 依赖时，需同时检查 `curl/tests` 与 `curl/tests/http` 的 GitHub 扫描记录。父目录扫描也会列入子目录的 `requirements.txt`，单独更新子目录后，旧快照可能仍出现在依赖图中。
 
 ## 校验并解包固件
 
-请检出 `asus-2026.2` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.2)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
+请检出 `asus-2026.3` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.3)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
 
 ```bash
 set -eo pipefail
 repo="$PWD"
 downloads="$HOME/Downloads"
-name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.2_nand_squashfs.pkgtb
+name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.3_nand_squashfs.pkgtb
 (cd "$downloads" && sha256sum -c "$name.sha256")
 image="$downloads/$name"
 test "$(stat -Lc %s "$image")" = 60435384
-echo "cab88f7da1467f974b5dc420517a2e76027669b4b0fd3b0074e74f759eeb6078  $image" | sha256sum -c -
+echo "8c3f7affcd026a77544274f0bfc3a3286a729b1806043a25750047929f639000  $image" | sha256sum -c -
 qa=$(mktemp -d)
 LC_ALL=C dumpimage -l "$image" | tee "$qa/outer.txt"
 grep -Fq "Default Configuration: 'conf_6766_a0+_nand_squashfs'" "$qa/outer.txt"
@@ -66,6 +69,8 @@ sha256sum "$qa/boot.itb" "$qa/rootfs.img" "$qa"/part-{0..5} | cut -d ' ' -f 1 > 
 cmp "$qa/expected" "$qa/actual"
 export ROOTFS="$qa/root"
 unsquashfs -d "$ROOTFS" "$qa/rootfs.img"
+echo "e71b2f0d0d0f191d780bf0543acb631ed8591fb2493589d953eb2c17ac242900  $ROOTFS/usr/lib/libcrypto.so.1.1" | sha256sum -c -
+echo "ffdae0617fd5789904640006afabc1275a7544b0e7e05b04ead1ccf7c455b449  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
 ```
 
 上述命令先检查整包和外层默认配置，再将提取文件的 SHA-256 与两层 FIT 中的 8 个 `Hash value` 逐一比对。内层顺序为 ATF、U-Boot、U-Boot 设备树、LZMA 内核、96766 和 BT10 设备树。任何一项不符都应停止安装。

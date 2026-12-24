@@ -2,18 +2,35 @@
 
 [返回首页](../README.md) · [固件空间](updates.md#固件空间) · [回归测试](testing.md)
 
-## asus-2026.2 的构建范围
+## asus-2026.3 的构建范围
 
 | 项目 | 本版取值 |
 | --- | --- |
 | 机型与构建目标 | ASUS ZenWiFi BT10，`96766GW.BT10` |
-| 运行时版本 | `3.0.0.6.102_39437-sb11410-asus-2026.2`，`RT_RCNO` 为 `NULL` |
-| 手动升级文件 | `BT10_3.0.0.6_102_39437-sb11410-asus-2026.2_nand_squashfs.pkgtb` |
-| 验收记录 | [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.2/BT10-asus-2026.2-validation.md) |
+| 运行时版本 | `3.0.0.6.102_39437-sb11410-asus-2026.3`，`RT_RCNO` 为 `NULL` |
+| 手动升级文件 | `BT10_3.0.0.6_102_39437-sb11410-asus-2026.3_nand_squashfs.pkgtb` |
+| 验收记录 | [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.3/BT10-asus-2026.3-validation.md) |
 
-本版采用增量构建。基线为 [asus-2026.1 的 NAND SquashFS 升级包](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.1)，SHA-256 为 `20c84faed7dbdd33ac6b80c0a676f5dc4a903528654c1812233d5066ba1397ac`。沿用其 `bootfs` 和根文件系统中未变动的组件，按本版源码交叉编译受影响的组件，更新内置规则，再生成 SquashFS 和外层 FIT。
+本版在 [asus-2026.2 正式包](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.2) 上增量构建，基线文件的 SHA-256 为 `cab88f7da1467f974b5dc420517a2e76027669b4b0fd3b0074e74f759eeb6078`。沿用基线的 `bootfs` 和内置规则，根文件系统中只有下列两个库的内容变化。此次未全量重编 SDK。
 
-构建提交为 [`891c32ba9`](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/891c32ba954071c9acfbc314b4435174fe9818ec2f00d77c0c47f89ee8cb690b)，仅在 [`4a41c940e`](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/4a41c940eb79e7513b7024bb8489fceec4ab04f632b64ac38fddfdfd7782f222) 上更新 `VERSION`。发布标签另含文档更新。以下是本次在 Debian 13 x86_64 上实际使用的步骤。
+构建提交 [`0f0947548`](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/0f0947548644d28a5ae5ca9844d12d984d8a47c3b28b781ab6836a1a7642b799) 仅在父提交 [`2effd6a7f`](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/2effd6a7f7c5cb2884635eebbbd75b5f8dab9cc2364fe5367e4c85261d899282) 上更新 `VERSION`。发布标签另含文档更新。
+
+| 镜像中的文件 | SHA-256 |
+| --- | --- |
+| `/usr/lib/libcrypto.so.1.1` | `e71b2f0d0d0f191d780bf0543acb631ed8591fb2493589d953eb2c17ac242900` |
+| `/usr/lib/libshared.so` | `ffdae0617fd5789904640006afabc1275a7544b0e7e05b04ead1ccf7c455b449` |
+
+1. **OpenSSL**　用 `git archive` 导出构建提交的 [openssl-1.1](../asuswrt/release/src/router/openssl-1.1/)，对照 Git 树和已核验的 SDK 构建目录逐项检查 3,098 个输入文件。仅复用 SDK 的 `configdata.pm` 和 `Makefile`，确认目录中没有旧的 `*.o` 后，用 `SOURCE_DATE_EPOCH=1798113509 make -j4 build_libs` 重新编译两个库的全部对象。用 `arm-linux-strip` 去除符号后，`libcrypto.so.1.1` 与独立复编结果一致，`libssl.so.1.1` 与基线逐字节一致。
+2. **libshared.so**　沿用上版的 BT10 配置和 ARMv7 softfp GCC 10.3.0，用 `rt_ver` 生成正式版头文件，指定 `RCNO=`、`EXTENDNO=39437-sb11410-asus-2026.3` 和 `BUILD_TIME="Thu Dec 24 17:31:15 UTC 2026"`。重编 `defaults.o`、`version.o` 后链接 `libshared.so`，再以相同时间重编该库的 43 个对象并重新链接。两次去除符号后的库逐字节一致。
+3. **打包**　按原权限替换两个库，沿用下节第 4、5 步的 SquashFS 与 FIT 打包参数。整包包含打包时间，库文件复编一致不保证整包哈希相同。
+
+无线固件使用源码提供的 `6726b0`。原厂 39437 升级包另含 `6717a0`，本版未包含。软件验收未覆盖实机刷写、无线组网、硬件加速或紧急恢复。
+
+## asus-2026.2 的构建范围
+
+以下为 [asus-2026.2 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.2/BT10-asus-2026.2-validation.md) 对应的历史构建记录。该版基线为 [asus-2026.1 的 NAND SquashFS 升级包](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.1)，SHA-256 为 `20c84faed7dbdd33ac6b80c0a676f5dc4a903528654c1812233d5066ba1397ac`。沿用其 `bootfs` 和根文件系统中未变动的组件，按 asus-2026.2 源码交叉编译受影响的组件，更新内置规则，再生成 SquashFS 和外层 FIT。
+
+构建提交为 [`891c32ba9`](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/891c32ba954071c9acfbc314b4435174fe9818ec2f00d77c0c47f89ee8cb690b)，仅在 [`4a41c940e`](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/4a41c940eb79e7513b7024bb8489fceec4ab04f632b64ac38fddfdfd7782f222) 上更新 `VERSION`。发布标签另含文档更新。以下是当时在 Debian 13 x86_64 上实际使用的步骤。
 
 1. 用下文的工具链和 `tools/prepare-bt10.sh` 准备构建副本。在副本的 `src-rt/Makefile` 中将 `setprofile` 后的 `all` 改为 `rt_ver`，用 `bt10-make bt10` 生成机型配置和正式版头文件。补齐 zlib、json-c、OpenSSL、CMS 和 BCM6766 DPI 所需头文件，并执行 `router/rc` 的 `PB` 目标。
 2. 通过 SDK 和 router 两级 Makefile 传入机型配置，使用 GCC 10.3.0 ARMv7 softfp 交叉编译 `shared/libshared.so`、`rc/rc`、`rc/bt10-geo-update`、`rc/bt10-core` 和 `httpd/httpd`。链接时使用基线根文件系统提供的库。用 `arm-linux-strip` 去除调试符号，按原权限替换五个文件。构建时未修改 shared、rc、httpd 和 singbox 目录中受版本管理的源码或 Makefile。
@@ -23,9 +40,7 @@
 
 固定首次编译的构建时间后，在第二个干净副本中重新交叉编译。五个去除调试符号的 ARM 文件均与首轮产物和打包目录逐字节一致。该比对只覆盖这五个文件，整包会记录新的打包时间。
 
-本次变更同时涉及[补强规则文件](../asuswrt/release/src/router/singbox/feeds/)和[本地规则选择逻辑](../asuswrt/release/src/router/singbox/geo/store.h)。只更换四份 SRS 文件会保留旧的选择逻辑。增量构建时需检查 [rc 及更新程序](../asuswrt/release/src/router/rc/Makefile)和 [httpd](../asuswrt/release/src/router/httpd/Makefile) 对 `store.h` 的依赖，确保使用本版的 `FEEDS_BUILTIN` 和 `feeds_active()`。
-
-无线固件使用源码提供的 `6726b0`。原厂 39437 升级包另含 `6717a0`，本版未包含。软件验收未覆盖实机刷写、无线组网、硬件加速或紧急恢复。
+asus-2026.2 的变更同时涉及[补强规则文件](../asuswrt/release/src/router/singbox/feeds/)和[本地规则选择逻辑](../asuswrt/release/src/router/singbox/geo/store.h)。只更换四份 SRS 文件会保留旧的选择逻辑。增量构建时需检查 [rc 及更新程序](../asuswrt/release/src/router/rc/Makefile)和 [httpd](../asuswrt/release/src/router/httpd/Makefile) 对 `store.h` 的依赖，确保使用对应版本的 `FEEDS_BUILTIN` 和 `feeds_active()`。
 
 ## 构建准备
 
@@ -49,14 +64,14 @@ git -C "$toolchain" checkout --detach 534d20bd56e90838e4aeeacfcd9cb80199545ac1
 
 ## 正式版编号
 
-重建已发布固件时，请检出对应标签，如 `asus-2026.2`。`main` 的内置规则会随[规则同步](updates.md#仓库同步)更新，单看 [VERSION](../VERSION) 无法确定规则内容。以下命令只读取当前检出的编号，无需查询 GitHub。
+重建已发布固件时，请检出对应标签，如 `asus-2026.3`。`main` 的内置规则会随[规则同步](updates.md#仓库同步)更新，单看 [VERSION](../VERSION) 无法确定规则内容。以下命令只读取当前检出的编号，无需查询 GitHub。
 
 ```bash
 python3 tools/bt10-version.py current
 python3 tools/bt10-version.py extendno
 ```
 
-本版分别输出 `asus-2026.2` 和 `39437-sb11410-asus-2026.2`。仅在准备**新的正式版**时，使用已登录的 GitHub CLI 查询 Releases，再写入新编号。
+本版分别输出 `asus-2026.3` 和 `39437-sb11410-asus-2026.3`。仅在准备**新的正式版**时，使用已登录的 GitHub CLI 查询 Releases，再写入新编号。
 
 ```bash
 python3 tools/bt10-version.py next
@@ -133,10 +148,11 @@ BBR 作用于路由器本机发送的 TCP 连接，例如 sing-box 的 TCP 出�
 | 组件 | 本版来源与范围 |
 | --- | --- |
 | ASUSWRT 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 源码 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip) |
+| OpenSSL 1.1.1t | [ASUS 源码](../asuswrt/release/src/router/openssl-1.1/)保留原版本标识，采用 [Debian LTS DLA-4630-1](https://security-tracker.debian.org/tracker/DLA-4630-1) 的补丁，[回补 2026 年 6 月的安全修复](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/c59e50e2c257b0709b87b5a57dae60b4a719ae26b82bc01630ac59f339ed2524)。 |
 | AdGuard Home v1.0.3 | [上游归档、BT10 修改与配置](../asuswrt/release/src/router/adguardhome/) · [默认订阅来源](../asuswrt/release/src/router/adguardhome/SOURCES.txt) |
 | sing-box | [最低版本源码和二进制、下载校验机制](../asuswrt/release/src/router/singbox/SOURCES.md) · [本地二维码组件](../asuswrt/release/src/router/singbox/qr/SOURCES.md) |
-| 地区分流 | [IP Geolocation by DB-IP](https://db-ip.com/)。asus-2026.2 使用 Country Lite 2026-12，包含 250 个地区代码。[当前源码快照](../asuswrt/release/src/router/singbox/geo/snapshot.json) · [转换方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
-| 分流补强 | asus-2026.2 内置修订 3，包含 DustinWin 代理域名、中国大陆域名及 IP 和 Loyalsoldier 中国大陆 IP。[当前源码清单](../asuswrt/release/src/router/singbox/feeds/feeds.json) · [复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
+| 地区分流 | [IP Geolocation by DB-IP](https://db-ip.com/)。asus-2026.3 使用 Country Lite 2026-12，包含 250 个地区代码。[当前源码快照](../asuswrt/release/src/router/singbox/geo/snapshot.json) · [转换方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
+| 分流补强 | asus-2026.3 内置修订 3，包含 DustinWin 代理域名、中国大陆域名及 IP 和 Loyalsoldier 中国大陆 IP。[当前源码清单](../asuswrt/release/src/router/singbox/feeds/feeds.json) · [复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 
 华硕 GPL 源码 ZIP 的 SHA-256 为 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`。前面提取补件使用的是另一个原厂升级 ZIP。
 
