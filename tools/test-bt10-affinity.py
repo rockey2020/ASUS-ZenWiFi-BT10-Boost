@@ -115,7 +115,28 @@ class Lab(unittest.TestCase):
         # Speed up only the clock and sleeps. No device /sys or /var paths.
         s = QOS.read_text().replace("/sys/class/net", "./net").replace("/var/run/", "./")
         s = s.replace("int($1)", "int($1*10)").replace("sleep 1", "sleep 0.1")
+        # The independent timeout guard may outlive the foreground script.
+        # Wait for its last lock acquisition before removing the mock filesystem.
+        s = s.replace("watch=$!", 'watch=$!\necho "$watch" >> watchdogs')
         (self.d/"trial.sh").write_text(s)
+        self.addCleanup(self.wait_watchdogs)
+
+    def wait_watchdogs(self):
+        record = self.d/"watchdogs"
+        if not record.exists():
+            return
+        for pid in record.read_text().splitlines():
+            self.assertTrue(pid.isdecimal())
+            stat = Path("/proc")/pid/"stat"
+            for _ in range(150):
+                try:
+                    if stat.read_text().rsplit(")", 1)[1].strip().startswith("Z"):
+                        break
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                time.sleep(.02)
+            else:
+                self.fail("timeout guard still running: " + pid)
 
     def calls(self):
         return (self.d/"calls").read_text()
