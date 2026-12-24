@@ -5,6 +5,7 @@ Usage: python3 rc_network.py /path/to/sing-box
 Requires Linux user namespaces, iproute2, iptables-legacy, cc, json-c and Python 3.
 SB_TEST_IPSET=1 runs only the separate DB-IP acceleration scenario. It requires
 ipset, xt_set, hash:net, zlib and installed geo/feeds trees (all inside the VM).
+SB_TEST_PARENTAL=1 adds ASUS parental rules and requires xt_time and xt_TCPMSS.
 """
 from contextlib import ExitStack
 from ipaddress import ip_address
@@ -253,7 +254,8 @@ def main(work, original):
                 time.sleep(.05)
         stack.callback(rc, 'stop')
         stack.callback(rc, 'server_stop')
-        if not FAST:
+        parental = os.environ.get('SB_TEST_PARENTAL') == '1'
+        if not FAST and not parental:
             rc('start')
             clean()
             save('both')
@@ -390,6 +392,12 @@ def main(work, original):
 
         def drop():
             forwarded('blocked','udp-blocked')
+
+        if parental:
+            from parental import check_policy
+            check_policy(root, rc, check, lan, guest, mac, save, devices, paths, drop, forwarded,
+                         LAN, PUBLIC, PUBLIC6)
+            return
 
         if FAST:
             direct=[dict(country='CN',target=0)]

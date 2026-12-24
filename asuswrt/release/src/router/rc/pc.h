@@ -14,6 +14,25 @@
 
 //#define BLOCKLOCAL
 
+/* Keep the temporary-rule values (0/1/2) in the low bits. On BT10, an
+ * IPv6 writer must skip IPv4-only AiMesh and captive portal lookups and
+ * use the same verified MAC fallback as a missing address. */
+#ifdef BT10
+#define PC_FILTER_IPV6 (1 << 8)
+#else
+#define PC_FILTER_IPV6 0
+#endif
+
+/* INPUT cannot reference a PMTU clamp. Share the policy below a
+ * forwarding-only chain that holds any required TCPMSS rule. */
+#ifdef BT10
+#define PC_FORWARD_CHAIN "BT10_PC_FWD"
+#define PC_FORWARD_INIT ":" PC_FORWARD_CHAIN " - [0:0]\n-A " PC_FORWARD_CHAIN " -j PControls\n"
+#else
+#define PC_FORWARD_CHAIN "PControls"
+#define PC_FORWARD_INIT ""
+#endif
+
 #define iptables_chk_mac "-m mac --mac-source"
 #define iptables_chk_ip "-s"
 extern char *datestr[];
@@ -121,6 +140,7 @@ extern void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *l
 extern void config_pause_block_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccept, char *logdrop, int temp);
 #ifdef RTCONFIG_PC_REWARD
 extern void config_pc_reward_string(pc_s *pc_list, FILE *fp, char *lan_if);
+extern void config_pc_reward_string_flags(pc_s *pc_list, FILE *fp, char *lan_if, int flags);
 #endif
 #ifdef RTCONFIG_ISP_OPTUS
 // For optus customization

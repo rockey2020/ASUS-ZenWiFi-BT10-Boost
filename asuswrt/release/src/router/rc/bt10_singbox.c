@@ -227,6 +227,8 @@ static void sb_guard_rules(FILE *fp, const struct sb_instance *s, int v6, int pr
 	fprintf(fp, "-I FORWARD -i br0 -j " SB_FW "\n");
 }
 
+static void sb_input(FILE *fp, const struct sb_instance *s, int v6, int insert);
+
 /* Full table replacements must commit the guard alongside the new rules,
  * before an established-connection ACCEPT can be reached. The live CN
  * optimization is restored only by the post-commit, generation-checked hook. */
@@ -234,6 +236,12 @@ void bt10_singbox_filter(FILE *fp, int v6)
 {
 	struct sb_instance s={0};
 	if (sb_guard_plan(&s)) sb_guard_rules(fp,&s,v6,0);
+	/* Commit listener restrictions in the same transaction. The stock LAN
+	 * INPUT accept must never become the only rule during a filter reload. */
+	if (bt10_adguard_enabled() && sb_read(&s) && sb_process(s.pid,SB_CONFIG) &&
+	    (!v6 || (s.mode & SB_TRANSPARENT)) &&
+	    s.bypass.count >= 0 && s.bypass.count <= SB_BYPASS_MAX)
+		sb_input(fp,&s,v6,1);
 }
 
 /* Called under SB_LOCK. In a restore failure leave a conservative block
@@ -302,39 +310,67 @@ int bt10_singbox_guard(void)
 	return result;
 }
 
+/* Proxy connections end at INPUT, not FORWARD. Keep the stock block-all
+ * switch ahead of rewards, and reuse the live ASUS per-device rules so
+ * schedule changes and exceptions take effect on existing sessions too. */
+enum { SB_PC_ALL = 1, SB_PC_RULES = 2, SB_IC_RULES = 4 };
+
+static int sb_parental(void)
+{
+	int policy = 0;
+#ifdef RTCONFIG_PARENTALCTRL
+	if (nvram_get_int("MULTIFILTER_BLOCK_ALL") == 1) return SB_PC_ALL;
+	if (nvram_get_int("MULTIFILTER_ALL") || *nvram_safe_get("MULTIFILTER_TMP")) policy |= SB_PC_RULES;
+#endif
+#ifdef RTCONFIG_INTERNETCTRL
+	if (*nvram_safe_get("ICFILTER_MAC")) policy |= SB_IC_RULES;
+#endif
+	return policy;
+}
+
 /* TPROXY retains the original destination. Never accept direct connections
  * to the transparent listener, even from a host on the main LAN. */
-static void sb_input(FILE *fp, const struct sb_instance *s, int v6, const char *ip, const char *mask)
+static void sb_input(FILE *fp, const struct sb_instance *s, int v6, int insert)
 {
 	const char *proto[] = { "tcp", "udp", NULL };
-	int i;
+	char ip[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN];
+	int i, parental = sb_parental();
+	const char *verdict = parental == SB_PC_ALL ? "DROP" : "ACCEPT";
 
+	fprintf(fp, ":" SB_IN " - [0:0]\n");
 	if (!v6 && (s->mode & SB_MIXED)) {
-		/* Scan the device list only for connections to the mixed listener.
-		 * Excluded clients must not be able to opt back in over HTTP/SOCKS. */
-		if (s->bypass.count) {
-			sb_devices(fp, s, SB_ACL, "DROP");
-			fprintf(fp, "-A " SB_ACL " -j ACCEPT\n");
-		}
+		inet_ntop(AF_INET, &s->ip, ip, sizeof(ip));
+		inet_ntop(AF_INET, &s->mask, mask, sizeof(mask));
+		/* A parental allowance cannot opt a disabled MAC back into the proxy. */
+		fprintf(fp, ":" SB_ACL " - [0:0]\n");
+		sb_devices(fp, s, SB_ACL, "DROP");
+		if (parental & SB_IC_RULES) fprintf(fp, "-A " SB_ACL " -j IControls\n");
+		if (parental & SB_PC_RULES) fprintf(fp, "-A " SB_ACL " -j PControls\n");
+		fprintf(fp, "-A " SB_ACL " -j %s\n", verdict);
 		for (i = 0; proto[i]; ++i) {
-			fprintf(fp, "-A " SB_IN " -i br0 -s %s/%s -d %s -p %s --dport %d -j %s\n",
-			        ip, mask, ip, proto[i], s->port, s->bypass.count ? SB_ACL : "ACCEPT");
+			fprintf(fp, "-A " SB_IN " -i br0 -s %s/%s -d %s -p %s --dport %d -j " SB_ACL "\n",
+			        ip, mask, ip, proto[i], s->port);
 			fprintf(fp, "-A " SB_IN " -d %s -p %s --dport %d -j DROP\n", ip, proto[i], s->port);
 		}
 	}
 	if (s->mode & SB_TRANSPARENT) {
-		/* Always check access to the local mixed port before accepting marks. */
-		fprintf(fp, "-A " SB_IN " -i br0 -m mark --mark " SB_MARK " -j ACCEPT\n");
+		/* MAC exclusions were already applied before TPROXY. Leave the
+		 * hot path unchanged when parental controls are off. */
+		if (!v6 || s->v6) {
+			if (parental & SB_IC_RULES) fprintf(fp, "-A " SB_IN " -i br0 -m mark --mark " SB_MARK " -j IControls\n");
+			if (parental & SB_PC_RULES) fprintf(fp, "-A " SB_IN " -i br0 -m mark --mark " SB_MARK " -j PControls\n");
+		}
+		fprintf(fp, "-A " SB_IN " -i br0 -m mark --mark " SB_MARK " -j %s\n", verdict);
 		for (i = 0; proto[i]; ++i)
 			fprintf(fp, "-A " SB_IN " -p %s --dport %d -j DROP\n", proto[i], SB_TRANSPARENT_PORT);
 	}
+	if (insert) fprintf(fp, "-I INPUT -j " SB_IN "\n");
 }
 
 /* --noflush only replaces the declared private chain. Append to mangle so
  * existing ASUS QoS and multi-WAN marks are preserved. */
 static int sb_apply(const struct sb_instance *s, int v6, int mangle)
 {
-	char ip[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN];
 	char *cmd = v6 ? "ip6tables" : "iptables";
 	FILE *fp;
 	int ret;
@@ -346,8 +382,6 @@ static int sb_apply(const struct sb_instance *s, int v6, int mangle)
 	if (s->bypass.count < 0 || s->bypass.count > SB_BYPASS_MAX ||
 	    s->count < 0 || s->count > SB_MAX_PREFIX ||
 	    s->bypass.fast_count < 0 || s->bypass.fast_count > 64 ||
-	    !inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)) ||
-	    !inet_ntop(AF_INET, &s->mask, mask, sizeof(mask)) ||
 	    !(fp = fopen(SB_RULES, "w")))
 		return -1;
 	if (mangle) {
@@ -356,12 +390,8 @@ static int sb_apply(const struct sb_instance *s, int v6, int mangle)
 		if (eval(cmd, "-t", "mangle", "-C", "PREROUTING", "-i", "br0", "-j", SB_TP))
 			fprintf(fp, "-A PREROUTING -i br0 -j " SB_TP "\n");
 	} else {
-		fprintf(fp, "*filter\n:" SB_IN " - [0:0]\n");
-		if (!v6 && (s->mode & SB_MIXED) && s->bypass.count)
-			fprintf(fp, ":" SB_ACL " - [0:0]\n");
-		sb_input(fp, s, v6, ip, mask);
-		if (eval(cmd, "-C", "INPUT", "-j", SB_IN))
-			fprintf(fp, "-I INPUT -j " SB_IN "\n");
+		fprintf(fp, "*filter\n");
+		sb_input(fp, s, v6, eval(cmd, "-C", "INPUT", "-j", SB_IN));
 	}
 	fprintf(fp, "COMMIT\n");
 	ret = ferror(fp);
@@ -430,7 +460,7 @@ static void sb_clear(const struct sb_instance *s)
 		eval(cmd, "-D", "INPUT", "-j", SB_IN);
 		eval(cmd, "-F", SB_IN);
 		eval(cmd, "-X", SB_IN);
-		if (!v6 && (s->mode & SB_MIXED) && s->bypass.count) {
+		if (!v6 && (s->mode & SB_MIXED)) {
 			eval(cmd, "-F", SB_ACL);
 			eval(cmd, "-X", SB_ACL);
 		}
@@ -466,15 +496,27 @@ static int sb_healthy(const struct sb_instance *s)
 	int v6, found;
 	FILE *fp;
 
-	/* A firewall refresh can leave the jump intact but empty its target.
-	 * Check both paths to the MAC list as well as its final verdict. */
-	if ((s->mode & SB_MIXED) && s->bypass.count) {
+	/* A firewall refresh can leave the jump intact but empty its target. */
+	int parental = sb_parental();
+	char *verdict = parental == SB_PC_ALL ? "DROP" : "ACCEPT";
+	for (v6 = 0; v6 <= s->v6; ++v6) {
+		char *cmd = v6 ? "ip6tables" : "iptables";
+		if (eval(cmd,"-C","INPUT","-j",SB_IN)) return 0;
+		if ((s->mode & SB_TRANSPARENT) &&
+		    (eval(cmd,"-C",SB_IN,"-i","br0","-m","mark","--mark",SB_MARK,"-j",verdict) ||
+		     ((parental & SB_IC_RULES) && eval(cmd,"-C",SB_IN,"-i","br0","-m","mark","--mark",SB_MARK,"-j","IControls")) ||
+		     ((parental & SB_PC_RULES) && eval(cmd,"-C",SB_IN,"-i","br0","-m","mark","--mark",SB_MARK,"-j","PControls"))))
+			return 0;
+	}
+	if (s->mode & SB_MIXED) {
 		char ip[INET_ADDRSTRLEN], mask[INET_ADDRSTRLEN], lan[2*INET_ADDRSTRLEN], port[6];
 		if (!inet_ntop(AF_INET,&s->ip,ip,sizeof(ip)) || !inet_ntop(AF_INET,&s->mask,mask,sizeof(mask)))
 			return 0;
 		snprintf(lan,sizeof(lan),"%s/%s",ip,mask);
 		snprintf(port,sizeof(port),"%u",(unsigned short)s->port);
-		if (eval("iptables","-C","INPUT","-j",SB_IN) || eval("iptables","-C",SB_ACL,"-j","ACCEPT"))
+		if (eval("iptables","-C",SB_ACL,"-j",verdict) ||
+		    ((parental & SB_IC_RULES) && eval("iptables","-C",SB_ACL,"-j","IControls")) ||
+		    ((parental & SB_PC_RULES) && eval("iptables","-C",SB_ACL,"-j","PControls")))
 			return 0;
 		for (int udp=0; udp<2; ++udp)
 			if (eval("iptables","-C",SB_IN,"-i","br0","-s",lan,"-d",ip,"-p",udp ? "udp" : "tcp",
@@ -537,7 +579,7 @@ void bt10_singbox_reapply(const char *path)
 	if (all ? (sb_apply(&s, 0, 0) || sb_apply(&s, 1, 0) ||
 	            sb_apply(&s, 0, 1) || sb_apply(&s, 1, 1)) : sb_apply(&s, v6, 0)) {
 		/* A filter reload may already have removed the mixed port ACL. */
-		if (s.bypass.count && (s.mode & SB_MIXED))
+		if (sb_parental() || (s.bypass.count && (s.mode & SB_MIXED)))
 			sb_terminate(s.pid, SB_CONFIG);
 		f_write_string(SB_RETRY, "1", 0, 0600);
 	}
@@ -773,7 +815,7 @@ void check_bt10_singbox(void)
 		if (nvram_match("ntp_ready","1")) sb_health_schedule();
 #endif
 		if (want.geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want.feeds[0]!=0);
-		if (((live.mode & SB_TRANSPARENT) || live.bypass.count) && now >= next_probe) {
+		if (now >= next_probe) {
 			next_probe = now + 30;
 			if (!sb_healthy(&live)) {
 				f_write_string(SB_RETRY, "1", 0, 0600);

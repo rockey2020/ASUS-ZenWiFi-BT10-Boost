@@ -1141,7 +1141,7 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 		char follow_addr[18] = {0};
 #ifdef RTCONFIG_AMAS
 		_dprintf("config_daytime_string\n");
-		if (strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
+		if (!(temp & PC_FILTER_IPV6) && strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
 			chk_type = iptables_chk_ip;
 			if (illegal_ipv4_address(follow_addr))
 				continue;
@@ -1149,7 +1149,7 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 #endif
 		{
 #ifdef RTCONFIG_CAPTIVE_PORTAL
-			if(check_chilli_ip(lan_if)) { // check if get ip from chilli needed
+			if (!(temp & PC_FILTER_IPV6) && check_chilli_ip(lan_if)) { // check if get ip from chilli needed
 				if (get_ip_from_chilli(follow_pc->mac, follow_addr, sizeof(follow_addr)) > 0) {
 					chk_type = iptables_chk_ip;
 					if (illegal_ipv4_address(follow_addr))
@@ -1340,7 +1340,7 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 #ifdef BLOCKLOCAL
 			fprintf(fp, "-A INPUT -i %s %s %s -j ACCEPT\n", lan_if, chk_type, follow_addr);
 #endif
-			fprintf(fp, "-A FORWARD -i %s %s %s -j PControls\n", lan_if, chk_type, follow_addr);
+			fprintf(fp, "-A FORWARD -i %s %s %s -j " PC_FORWARD_CHAIN "\n", lan_if, chk_type, follow_addr);
 		//}
 	}
 
@@ -1381,7 +1381,7 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 		char follow_addr[18] = {0};
 #ifdef RTCONFIG_AMAS
 		_dprintf("config_daytime_string\n");
-		if (strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
+		if (!(temp & PC_FILTER_IPV6) && strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
 			chk_type = iptables_chk_ip;
 			if (illegal_ipv4_address(follow_addr))
 				continue;
@@ -1389,7 +1389,7 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 #endif
 		{
 #ifdef RTCONFIG_CAPTIVE_PORTAL
-			if(check_chilli_ip(lan_if)) { // check if get ip from chilli needed
+			if (!(temp & PC_FILTER_IPV6) && check_chilli_ip(lan_if)) { // check if get ip from chilli needed
 				if (get_ip_from_chilli(follow_pc->mac, follow_addr, sizeof(follow_addr)) > 0) {
 					chk_type = iptables_chk_ip;
 					if (illegal_ipv4_address(follow_addr))
@@ -1505,7 +1505,7 @@ void config_daytime_string(pc_s *pc_list, FILE *fp, char *lan_if, char *logaccep
 			fprintf(fp, "-A INPUT -i %s %s %s -j DROP\n", lan_if, chk_type, follow_addr);
 #endif
 			fprintf(fp, "-A PControls -i %s %s %s -j %s\n", lan_if, chk_type, follow_addr, logdrop);
-			fprintf(fp, "-A FORWARD -i %s %s %s -j PControls\n", lan_if, chk_type, follow_addr);
+			fprintf(fp, "-A FORWARD -i %s %s %s -j " PC_FORWARD_CHAIN "\n", lan_if, chk_type, follow_addr);
 		//}
 	}
 
@@ -1539,7 +1539,7 @@ void config_pause_block_string(pc_s *pc_list, FILE *fp, char *lan_if, char *loga
 		char follow_addr[18] = {0};
 #ifdef RTCONFIG_AMAS
 		_dprintf("config_pause_block_string\n");
-		if (strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
+		if (!(temp & PC_FILTER_IPV6) && strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
 			chk_type = iptables_chk_ip;
 			if (illegal_ipv4_address(follow_addr))
 				continue;
@@ -1547,7 +1547,7 @@ void config_pause_block_string(pc_s *pc_list, FILE *fp, char *lan_if, char *loga
 #endif
 		{
 #ifdef RTCONFIG_CAPTIVE_PORTAL
-			if(check_chilli_ip(lan_if)) { // check if get ip from chilli needed
+			if (!(temp & PC_FILTER_IPV6) && check_chilli_ip(lan_if)) { // check if get ip from chilli needed
 				if (get_ip_from_chilli(follow_pc->mac, follow_addr, sizeof(follow_addr)) > 0) {
 					chk_type = iptables_chk_ip;
 					if (illegal_ipv4_address(follow_addr))
@@ -1570,7 +1570,7 @@ void config_pause_block_string(pc_s *pc_list, FILE *fp, char *lan_if, char *loga
 		if (!strcmp(follow_pc->mac, "")) continue;
 #endif
 		// MAC address in list and not in time period -> DROP.
-		if(!temp){
+		if (!(temp & ~PC_FILTER_IPV6)) {
 			char wgn_ifnames[6 * IFNAMSIZ];
 #if defined(RTCONFIG_AMAS_WGN)
 			char *next, iface[IFNAMSIZ];
@@ -1579,7 +1579,7 @@ void config_pause_block_string(pc_s *pc_list, FILE *fp, char *lan_if, char *loga
 			fprintf(fp, "-A INPUT -i %s %s %s -j DROP\n", lan_if, chk_type, follow_addr);
 #endif
 			fprintf(fp, "-A PControls -i %s %s %s -j DROP\n", lan_if, chk_type, follow_addr);
-			fprintf(fp, "-A FORWARD -i %s %s %s -j PControls\n", lan_if, chk_type, follow_addr);
+			fprintf(fp, "-A FORWARD -i %s %s %s -j " PC_FORWARD_CHAIN "\n", lan_if, chk_type, follow_addr);
 #if defined(RTCONFIG_AMAS_WGN)
 			strlcpy(wgn_ifnames, nvram_safe_get("wgn_ifnames"), sizeof(wgn_ifnames));
 			foreach(iface, wgn_ifnames, next) {
@@ -1777,7 +1777,7 @@ void op_config_pause_block_string(pc_s *pc_list, FILE *fp, char *lan_if, char *l
 		char follow_addr[18] = {0};
 #ifdef RTCONFIG_AMAS
 		_dprintf("config_pause_block_string\n");
-		if (strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
+		if (!(temp & PC_FILTER_IPV6) && strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
 			chk_type = iptables_chk_ip;
 			if (illegal_ipv4_address(follow_addr))
 				continue;
@@ -1785,7 +1785,7 @@ void op_config_pause_block_string(pc_s *pc_list, FILE *fp, char *lan_if, char *l
 #endif
 		{
 #ifdef RTCONFIG_CAPTIVE_PORTAL
-			if(check_chilli_ip(lan_if)) { // check if get ip from chilli needed
+			if (!(temp & PC_FILTER_IPV6) && check_chilli_ip(lan_if)) { // check if get ip from chilli needed
 				if (get_ip_from_chilli(follow_pc->mac, follow_addr, sizeof(follow_addr)) > 0) {
 					chk_type = iptables_chk_ip;
 					if (illegal_ipv4_address(follow_addr))
@@ -1808,7 +1808,7 @@ void op_config_pause_block_string(pc_s *pc_list, FILE *fp, char *lan_if, char *l
 		if (!strcmp(follow_pc->mac, "")) continue;
 #endif
 		// MAC address in list and not in time period -> DROP.
-		if(!temp){
+		if (!(temp & ~PC_FILTER_IPV6)) {
 #ifdef BLOCKLOCAL
 			fprintf(fp, "-A INPUT -i %s %s %s -j OPTUS_PAUSE\n", lan_if, chk_type, follow_addr);
 #endif
@@ -1933,7 +1933,7 @@ void handle_sdn_parental_ctrl_related(int feature, pc_s *pc_list, FILE *fp, char
 					_dprintf("\n[pc] SDN_PARENTAL_CTRL_TIME_SCHED name=[%s], br=[%s], if=[%s]\n", pmtl[i].name, pmtl[i].nw_t.br_ifname, pmtl[i].nw_t.ifname);
 				}
 				if ((feature & SDN_PARENTAL_CTRL_REWARD) > 0) {
-					config_pc_reward_string(pc_list, fp, pmtl[i].nw_t.ifname);
+					config_pc_reward_string_flags(pc_list, fp, pmtl[i].nw_t.ifname, temp);
 					_dprintf("\n[pc] SDN_PARENTAL_CTRL_REWARD name=[%s], br=[%s], if=[%s]\n", pmtl[i].name, pmtl[i].nw_t.br_ifname, pmtl[i].nw_t.ifname);
 				}
 #ifdef RTCONFIG_ISP_OPTUS

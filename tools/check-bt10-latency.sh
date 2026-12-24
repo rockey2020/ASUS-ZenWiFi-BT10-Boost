@@ -17,7 +17,7 @@ wan=$1
 if [ "$#" = 2 ]; then
     case "$2" in eth[0-9]*) ;; *) usage ;; esac
 fi
-for key in sw_mode re_mode qos_enable rb_enable bt10_sqm bt10_sqm_up bt10_sqm_down \
+for key in sw_mode re_mode qos_enable rb_enable rog_enable bt10_sqm bt10_sqm_up bt10_sqm_down \
            smart_haul_enable smarthaul_enable mld_enable bt10_mlo_latency; do
     printf '%s=%s\n' "$key" "$(nvram get "$key")"
 done

@@ -1,6 +1,10 @@
 /* Manual BT10 WAN shaping. All tc operations and monitoring run in a
  * separate process. Never disable hardware acceleration or change ASUS QoS. */
 #include "rc.h"
+#ifdef RTCONFIG_BWDPI
+#include <bwdpi.h>
+#endif
+#include "../shared/bt10_qos.h"
 #include "bt10_sqm.h"
 #include <limits.h>
 #include <sys/prctl.h>
@@ -148,8 +152,7 @@ invalid:
 
 static const char *sqm_poll(struct sqm_monitor *m)
 {
-	if (!nvram_match("qos_enable","0") || nvram_match("rb_enable","1") ||
-	    nvram_match("restart_qo","1")) return "qos";
+	if (bt10_qos_conflict() || nvram_match("restart_qo","1")) return "qos";
 	const char *dev=sqm_wan();
 	unsigned index=dev ? if_nametoindex(dev) : 0;
 	if (!index) return "wan";
@@ -168,6 +171,7 @@ static const char *sqm_poll(struct sqm_monitor *m)
 	int failed=sqm_measure(m,&now);
 	/* A link may get renamed or replaced while ip/tc or netlink runs. */
 	if (!sqm_same_wan(m)) return "wan";
+	if (bt10_qos_conflict() || nvram_match("restart_qo","1")) return "qos";
 	if (failed) return "error";
 	const char *state=m->last.ms ? sqm_evaluate(m,&now) : "active";
 	m->last=now;
@@ -208,6 +212,29 @@ static void sqm_report(const char *state, const struct sqm_monitor *m)
 	if (close(fd) || !ok || rename(tmp,SQM_STATUS)) unlink(tmp);
 }
 
+/* A watchdog replacement is not an explicit retry. Recover a recorded
+ * trip from this boot, even when the last report is too old for the UI.
+ * A normal stop writes "off" and a change of settings clears the trip
+ * in sqm_refresh(). Never restore an active queue from a status file. */
+static const char *sqm_restore_trip(struct sqm_monitor *m)
+{
+	FILE *fp=fopen(SQM_STATUS,"r");
+	if (!fp) return NULL;
+	struct sqm_monitor last={0};
+	char state[16], extra;
+	long stamp;
+	int fields=fscanf(fp,"%15[a-z] %15[a-zA-Z0-9_.-] %1u %8u %8u %3u %4d %4d %9ld %c",
+	                  state,last.wan,&last.mode,&last.rate[0],&last.rate[1],&last.cpu,
+	                  &last.coverage[0],&last.coverage[1],&stamp,&extra);
+	fclose(fp);
+	if (fields!=9 || !sqm_device(last.wan) || stamp<0 || stamp>uptime() ||
+	    last.cpu>100 || last.coverage[0]<-1 || last.coverage[0]>100 ||
+	    last.coverage[1]<-1 || last.coverage[1]>100) return NULL;
+	const char *trip=!strcmp(state,"cpu") ? "cpu" : !strcmp(state,"bypass") ? "bypass" : NULL;
+	if (trip) *m=last;
+	return trip;
+}
+
 static void sqm_signal(int sig)
 {
 	(void)sig;
@@ -242,7 +269,7 @@ int bt10_sqm_main(void)
 	close(gate);
 	struct sqm_monitor m={0};
 	sqm_reset_windows(&m);
-	const char *blocked=NULL;
+	const char *blocked=sqm_restore_trip(&m);
 	/* Clean stale state after a crash. CPU/bypass trips stay latched until
 	 * restart_bt10sqm or reboot, even if the WAN temporarily disconnects. */
 	int cleanup=sqm_pending();
@@ -309,7 +336,10 @@ void stop_bt10_sqm(void)
 	pid_t pid=sqm_pid();
 	if (pid>1) {
 		if (!kill(pid,SIGTERM)) sqm_stopping=pid;
-	} else if (!sqm_requested() && sqm_pending()) start_bt10_sqm();
+	} else if (!sqm_pending()) {
+		/* Explicit stop/reapply while a failed worker is absent. */
+		unlink(SQM_STATUS);
+	} else if (!sqm_requested()) start_bt10_sqm();
 }
 
 void pause_bt10_sqm(void)

@@ -36,6 +36,8 @@ cc -O2 -Wall -Wextra -Werror tools/test-bt10-sqm.c -o "$out/queues"
 
 队列回归发送 IPv4 和 IPv6 报文，检查跨接口重定向、入口队列被接管、非默认过滤链、IFB 改名与编号复用、状态文件异常、速率更新和部分失败撤销。测试在 HTB 与 CAKE 安装和拆除的 28 个位置强制终止工作进程，再用独立进程的状态验证恢复。策略测试模拟连续过载和绕过，再启动实际控制进程，检查原厂 QoS 变化和退出。另按[低延迟说明](latency.md)在 BT10 验证实际流量覆盖和满载延迟，记录丢包和吞吐。软件仿真无法替代硬件卸载、无线驱动和双机配对验收。
 
+R37 新增外部限速和分类器变更、IFB 入口与目标替换、CPU 保护后的看门狗接管、Gear Accelerator 冲突和连贯采样测试。无线夹具模拟统计缺失、固定锚点、空链路通知和停止计时器失败后的再次加入。
+
 ### ARM 4.19 兼容性回归
 
 BT10 的 Linux 4.19 按句柄删除 matchall 规则会返回 `EOPNOTSUPP`，仅跑新版内核会漏掉这个故障。用 [ARM 4.19 测试脚本](../tools/test-bt10-arm419.sh) 复测。脚本将解包固件中的 `ip`、`tc` 和运行库放进没有外部网卡的临时 ARMv7 虚拟机。它使用通用 Debian 内核，无法验证博通驱动和真实无线链路。
@@ -56,13 +58,25 @@ python3 -B tools/test-bt10-onboarding.py
 
 双机测试按[无线组网步骤](network.md#aimesh-无线组网)操作。分别记录能否发现、能否加入、节点重启后能否重新上线。另行验证主路由完成向导后默认使用 2.4 GHz 信道 11、20 MHz，保留配置升级后沿用已选信道。
 
-## IPTV 和传统访客网络表单
+## 管理页、IPTV 和传统访客网络表单
 
-在仓库根目录使用 Node.js 运行校验测试，分别检查源码和固件内的页面。另测主路由管理端口冲突，包含 OpenVPN TCP 与 UDP 的区别。测试覆盖三个 IPTV VLAN ID 字段以及访客网络上下行限速的粘贴、边界和停用场景。
+在仓库根目录使用 Node.js 运行校验测试，分别检查源码和固件内的页面。覆盖 AiCloud、AiDisk、IPTV 组播代理与 AdGuard Home 的端口冲突、账号解锁时草稿隔离、旧版 OpenVPN 访问模式回读以及 TCP 与 UDP 的区别。测试覆盖三个 IPTV VLAN ID 字段以及访客网络上下行限速的粘贴、边界和停用场景。
 
 ```bash
 node tools/test-bt10-forms.cjs
 node tools/test-bt10-forms.cjs "${ROOTFS:?}/www"
+node tools/test-bt10-menu.cjs "${R36_ROOTFS:?}/www" "${ROOTFS:?}/www"
+```
+
+菜单差分使用两份已解包的网页资源。R36 对照应包含 25 份语言词典。比较八种角色与网络配置的菜单、隐藏项及本地页面是否存在。该检查不能替代真实页面提交测试。
+
+## Instant Guard 访客升级
+
+在仓库根目录运行以下测试。合成的访客列表覆盖旧格式、已有访问权限、混合版本、未知字段和接近 NVRAM 上限的记录。每个样本连续执行两次初始化逻辑，第二次不得重复写入。
+
+```bash
+python3 tools/test-bt10-ig.py
+CC="${ARMCC:?}" IG_RUNNER="qemu-arm -L ${ROOTFS:?}" python3 tools/test-bt10-ig.py
 ```
 
 ## 定时重启
@@ -163,6 +177,8 @@ python3 singbox/tests/proxy.py "$SING_BOX"
 SB_TEST_TPROXY=1 python3 singbox/tests/regions_network.py "$SING_BOX"
 python3 singbox/tests/listeners.py
 python3 singbox/tests/rc_network.py "$SING_BOX"
+# 在隔离来宾内加载 xt_time 和 xt_TCPMSS，保留同一源码树下的 rc 目录
+SB_TEST_PARENTAL=1 python3 singbox/tests/rc_network.py "$SING_BOX"
 # 在另行安装了 ipset、xt_set、hash:net 与 /usr/share/sing-box/{geo,feeds} 的隔离环境再运行
 SB_TEST_IPSET=1 python3 singbox/tests/rc_network.py "$SING_BOX"
 python3 singbox/tests/ui.py "$SING_BOX"

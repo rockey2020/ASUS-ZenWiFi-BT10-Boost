@@ -10,6 +10,8 @@
 #include <syslog.h>
 #include <unistd.h>
 #define FW_SILENT 4
+#define RTCONFIG_PARENTALCTRL
+#define RTCONFIG_INTERNETCTRL
 #define modprobe(x) ((void)0)
 #define NAT_RULES "/tmp/nat_rules"
 #define REDIRECT_RULES "/tmp/redirect_rules"
@@ -30,6 +32,9 @@ static const char *get_wan_ifname(int unit) { return getenv("WAN_IF") ?: "wan0";
 static const char *get_wanip(void) { return getenv("WAN_IP") ?: "192.168.52.1"; }
 static int nvram_get_int(const char *key)
 {
+	const char *pc = getenv("PC_MODE");
+	if (!strcmp(key, "MULTIFILTER_BLOCK_ALL")) return pc && !strcmp(pc, "all");
+	if (!strcmp(key, "MULTIFILTER_ALL")) return pc && strcmp(pc, "off");
 	if (!strcmp(key, "misc_http_x")) return !!getenv("WAN_ADMIN_PORT");
 	if (!strcmp(key, "misc_httpsport_x")) return atoi(getenv("WAN_ADMIN_PORT") ?: "0");
 	if (!strcmp(key, "sshd_enable")) return !!getenv("SSH_PORT");
@@ -42,6 +47,8 @@ static int nvram_match(const char *key, const char *val)
 }
 static const char *nvram_safe_get(const char *key)
 {
+	if (!strcmp(key,"ICFILTER_MAC")) return getenv("IC_MAC") ?: "";
+	if (!strcmp(key,"MULTIFILTER_TMP")) return "";
 	return !strcmp(key,"lan_ipaddr") ? (getenv("LAN") ?: "192.168.123.1") : "255.255.255.0";
 }
 static int f_read(const char *path, void *b, int n)

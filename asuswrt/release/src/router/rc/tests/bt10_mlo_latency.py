@@ -360,6 +360,45 @@ static void ipc_tests(sh_mlo_info_t *ap) {
         }
     }
     puts("PASS late 3-band joins across disabled, stopped and enabled OEM states in all three modes");
+
+    /* A fixed link index also applies when it is the third (2 GHz) radio.
+     * Joining or updating a peer must not remove its pinned anchor. */
+    for (int mode=0;mode<3;mode++) {
+        char setting[2]={'0'+mode,0}; setenv("bt10_mlo_latency",setting,1);
+        g_algo.info.anchor_band=2;
+        before=writes;
+        event(1,1,LINK2 "," DUAL,0);
+        assert(g_algo.mbh && g_algo.mbh->anchor_link==2 && g_algo.mbh->cur_linkset==7);
+        tick(2);
+        assert(writes==before && g_algo.mbh->cur_linkset==7);
+        no_message();
+        event(3,1,"",0);
+    }
+    g_algo.info.anchor_band=0;
+    puts("PASS pinned 2 GHz anchor remains active at join and across OEM cycles in all modes");
+
+    event(1,1,DUAL,0); tick(4);
+    expect_status(2,1,1,1,0);
+    event(2,1,"\"0\":{}",0); /* malformed row must not evict a healthy peer */
+    event(2,2,"",0); /* unrelated peer */
+    assert(root.num_repeaters==1 && g_algo.mbh && timer_running);
+    event(2,1,"",0); /* explicit empty inventory retires this topology */
+    assert(!root.num_repeaters && !g_algo.mbh && !timer_running);
+    expect_status(0,0,0,0,0);
+    event(2,1,DUAL,0); tick(1);
+    expect_status(2,1,0,0,0);
+    timer_fail=1;
+    event(3,1,"",0);
+    assert(timer_running && !g_algo.mbh);
+    event(1,1,DUAL,0);
+    assert(!root.num_repeaters && !g_algo.mbh);
+    timer_fail=0;
+    event(1,1,DUAL,0);
+    assert(root.num_repeaters==1 && g_algo.mbh && timer_running);
+    tick(1); expect_status(2,1,0,0,0);
+    event(3,1,"",0);
+    assert(!timer_running && !g_algo.mbh);
+    puts("PASS empty topology update, fresh sampling after rejoin and failed timer disarm recovery");
 }
 
 int main(int argc, char **argv) {
@@ -413,6 +452,12 @@ int main(int argc, char **argv) {
     congested=0; sh_reset_tidmap(); drain();
     setenv("bt10_mlo_latency","2",1);
     tick(3); expect_status(2,1,1,0,0);
+    /* Station reports can fail while bs_data and channel counters are
+     * still healthy. No pre-failure window may help veto a later change. */
+    scb_fail=1; tick(2); expect_status(2,1,0,0,0);
+    scb_fail=0; tick(1); expect_status(2,1,0,0,0);
+    tick(2); expect_status(2,1,1,0,0);
+    puts("PASS missing station statistics invalidate the entire assisted window");
     congested=1; tick(1); expect_status(2,1,1,1,1);
     assert(writes==3 && g_algo.mbh->cur_linkset==3);
     reversed=1; congested=0;

@@ -2635,12 +2635,14 @@ bt10-core: $(addprefix $(BT10_CORE)/,worker.c fetch.c unpack.c legacy.c state.h 
 		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 
 rc: LDFLAGS2 += -L$(TOP)/zlib -lz
-bt10_sqm.o: bt10_sqm.h
+bt10_sqm.o: bt10_sqm.h ../shared/bt10_qos.h
 smarthaul.o: bt10_mlo_latency.h
 bt10_singbox.o: CFLAGS += -I$(TOP)/zlib
 bt10_singbox.o: bt10_fast.h ../singbox/config.h bt10_server.h bt10_core.h ../singbox/core/state.h ../singbox/core/fetch.h
 bt10_adguard.o: ../singbox/config.h bt10_doh.h ../adguardhome/credentials.h
-firewall.o: bt10_doh.h
+firewall.o: bt10_doh.h pc.h ic.h
+ic.o: ic.h pc.h
+pc.o pc_block.o pc_reward.o pc_tmp.o pctime.o services.o time_quota.o: pc.h
 bt10_singbox_config.o: ../singbox/config.c ../singbox/health.h ../singbox/health_udp.h ../singbox/smart_dns.h ../singbox/schedule.h ../singbox/config.h ../singbox/outbound.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
 	@echo " [rc] CC $@"
 	@$(CC) $(CFLAGS) -c $< -o $@

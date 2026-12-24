@@ -399,6 +399,16 @@ int sh_sta_upd(void *arg, char *data)
     sh_dev_info_t dev = {0};
     if (!sh_process_ipc_data(&dev, data))
         return 0;
+    /* A valid empty inventory revokes the old topology, but a delayed
+     * withdrawal from a previous MLD must not evict its replacement. */
+    if (!dev.mlo_info.mlo_num_links) {
+        for (curr = root_info->rpt_list; curr; curr = curr->next)
+            if (!memcmp(&curr->self_mac, &dev.self_mac, sizeof(dev.self_mac)) &&
+                !memcmp(&curr->mlo_info.self_mld_addr, &dev.mlo_info.self_mld_addr,
+                        sizeof(dev.mlo_info.self_mld_addr)))
+                return sh_sta_del(arg, data);
+        return 0;
+    }
     int mapped = sh_order_links(&root_info->local_dev.mlo_info, &dev.mlo_info);
     for (curr = root_info->rpt_list; curr; curr = curr->next) {
         if (memcmp(&curr->self_mac, &dev.self_mac, sizeof(dev.self_mac)))
@@ -552,7 +562,8 @@ int sh_process_ipc_data(sh_dev_info_t *new_dev, char *data)
 			goto done;
 		link->wlc_unit = key[0] - '0';
 	}
-	result = peer->mlo_num_links = count;
+	peer->mlo_num_links = count;
+	result = 1; /* Distinguish a valid empty object from a malformed report. */
 done:
 	json_object_put(root);
 	return result;
@@ -859,8 +870,10 @@ int sh_add_bh(uint32 sh_idx, const sh_mlo_info_t *bap, const sh_mlo_info_t *bsta
 	if (algo->mbh->link[2].valid && algo->mbh->link[2].band_ix == 2) { //if bh has 2G band, remove it as default
 #ifdef BT10
 		/* A new RE may arrive after the one-shot disable/reset. Do not
-		 * restrict its 2.4 GHz link while the vendor algorithm is off. */
-		if (nvram_get_int("smarthaul_enable") == 1 && !nvram_get_int("sh_algo_stop"))
+		 * restrict its 2.4 GHz link while the vendor algorithm is off
+		 * or the operator has explicitly pinned that link as anchor. */
+		if (ap_bh->anchor_link != 2 && nvram_get_int("smarthaul_enable") == 1 &&
+		    !nvram_get_int("sh_algo_stop"))
 			sh_bt10_apply(ap_bh, ap_bh->cur_linkset & ~(1 << 2));
 #else
 		sh_tidmap_t tm;
@@ -1080,7 +1093,7 @@ static void sh_collect_stats(void)
 
 		/* bs_data collecting */
 		/* retry */
-#if defined (RTCONFIG_HND_ROUTER_BE_4916)
+#if defined (RTCONFIG_HND_ROUTER_BE_4916) && !defined(BT10)
 		sh_mbh_bs_data_upd(mbh->ix);
 #endif
 		/* mlo_scb data collecting */
@@ -1095,6 +1108,9 @@ static void sh_collect_stats(void)
 			    st->ntx < st->last_ntx || st->nrx < st->last_nrx)
 				mbh->incomplete = TRUE;
 		}
+		/* Collect the optional sample only after the OEM station and
+		 * radio counters for this tick have been validated. */
+		sh_mbh_bs_data_upd(mbh->ix);
 #endif
 		mbh = mbh->next;
 	}
@@ -1126,7 +1142,13 @@ int sh_add_timer(int cycle_ms)
 {
 	struct sh_algo *algo = &g_algo;
 	struct sh_mbh *mbh = algo->mbh;
+#ifdef BT10
+	/* A failed disarm can leave the old timer running after the last
+	 * peer left. Reprogram it before accepting the first new peer. */
+	if (!timer_running || !mbh) {
+#else
 	if (!timer_running) {
+#endif
 #ifdef BT10
 		/* uptime() distinguishes only whole seconds. Avoid polling the
 		 * driver more often than we can use the counter deltas. */

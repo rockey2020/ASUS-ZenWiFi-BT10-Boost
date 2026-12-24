@@ -217,6 +217,10 @@ pc_s *get_all_pc_reward_list(pc_s **pc_list){
 }
 
 void config_pc_reward_string(pc_s *pc_list, FILE *fp, char *lan_if){
+	config_pc_reward_string_flags(pc_list, fp, lan_if, 0);
+}
+
+void config_pc_reward_string_flags(pc_s *pc_list, FILE *fp, char *lan_if, int flags){
 
 	pc_s *follow_pc;
 	pc_event_s *follow_e;
@@ -238,7 +242,7 @@ void config_pc_reward_string(pc_s *pc_list, FILE *fp, char *lan_if){
 			continue;
 
 #ifdef RTCONFIG_AMAS
-		if (strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
+		if (!(flags & PC_FILTER_IPV6) && strlen(follow_pc->mac) && amas_lib_device_ip_query(follow_pc->mac, lan_if, follow_addr)) {
 			chk_type = iptables_chk_ip;
 			if (illegal_ipv4_address(follow_addr))
 				continue;
@@ -246,7 +250,7 @@ void config_pc_reward_string(pc_s *pc_list, FILE *fp, char *lan_if){
 #endif
 		{
 #ifdef RTCONFIG_CAPTIVE_PORTAL
-			if(check_chilli_ip(lan_if)) { // check if get ip from chilli needed
+			if (!(flags & PC_FILTER_IPV6) && check_chilli_ip(lan_if)) { // check if get ip from chilli needed
 				if (get_ip_from_chilli(follow_pc->mac, follow_addr, sizeof(follow_addr)) > 0) {
 					chk_type = iptables_chk_ip;
 					if (illegal_ipv4_address(follow_addr))

@@ -33,24 +33,24 @@ function hideAll(_value){
 }
 
 function showPortItem(_value){
-	document.getElementById("webdav_http_port_tr").style.display = (_value == 0) ? "" : "none";
-	document.form.webdav_http_port.disabled = (_value == 0) ? false : true;
+	var http = _value == 0 || (bt10AdGuardHome && _value == 2);
+	document.getElementById("webdav_http_port_tr").style.display = http ? "" : "none";
+	document.form.webdav_http_port.disabled = !http;
 
 	document.getElementById("webdav_https_port_tr").style.display =  (_value == 0) ? "none" : "";
 	document.form.webdav_https_port.disabled = (_value == 0) ? true : false;
 }
 
 function applyRule(){
-	if(document.form.st_webdav_mode.value == 0){
-		if(!validator.numberRange(document.form.webdav_http_port, 1, 65535)){
-			return false;	
-		}
+	var mode = document.form.st_webdav_mode.value;
+	var enabled = document.form.enable_webdav.value == "1";
+	function validPort(field){
+		return validator.numberRange(field, 1, 65535) && (!enabled || bt10CheckTcpPort(field));
 	}
-	else{	
-		if(!validator.numberRange(document.form.webdav_https_port, 1, 65535)){
-			return false;	
-		}
-	}
+	if((mode == 0 || (enabled && bt10AdGuardHome && mode == 2)) && !validPort(document.form.webdav_http_port))
+		return false;
+	if(mode != 0 && !validPort(document.form.webdav_https_port))
+		return false;
 
 	showLoading();
 	document.form.next_page.value = "";                
