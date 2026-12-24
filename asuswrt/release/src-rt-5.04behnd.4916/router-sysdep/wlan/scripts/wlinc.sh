@@ -5,6 +5,7 @@
 MAX_WLAN_ADAPTER=4
 NUM_PROCESSOR=`cat /proc/cpuinfo | grep -c "processor"`
 NUM_WL_INTF=`nvram get wl_ifnames | wc -w`
+WL_AFFINITY_MODEL=$(nvram get productid)
 
 WL_INTF_LIST=""
 unit=0
@@ -283,6 +284,26 @@ getIntrNum()
   local int_name=$1
   local hndler
 
+  # BusyBox [[ does not implement Bash prefix matching. The brackets
+  # in a Crossbow socket name are literal. Never guess at shared IRQs.
+  case "$WL_AFFINITY_MODEL:$int_name" in
+    BT10:crossbow_socket\[[0-3]\])
+      awk -v name="$int_name" '
+        $1 ~ /^[0-9]+:$/ {
+          shared = gsub(/,/, " ")
+          for (i = 2; i <= NF; i++) if ($i == name) {
+            count++
+            irq = $1
+            sub(/:$/, "", irq)
+            if (shared || index($0, "msi_pcie:")) ambiguous = 1
+          }
+        }
+        END { if (count == 1 && !ambiguous && irq > 0) print irq; else exit 1 }
+      ' /proc/interrupts
+      return $?
+      ;;
+  esac
+
   if [ -z "$2" ]; then
     hndler="wl"
   else
@@ -319,11 +340,11 @@ getIntrNum()
 #
 getIntrAffinity()
 {
-    local interrupt=$(getIntrNum $1 $2);
+    local interrupt=$(getIntrNum "$1" "$2");
 
     if [ ! -z $interrupt ]; then
         local affinity="/proc/irq/$interrupt/smp_affinity";
-        echo `cat $affinity 2>/dev/NULL`
+        echo `cat $affinity 2>/dev/null`
     fi
 }
 
@@ -336,7 +357,26 @@ setIntrAffinity()
 {
     local int_name=$1;
     local affinity=$2;
-    local irq=$(getIntrNum $int_name);
+    local irq=$(getIntrNum "$int_name");
+    local mask readback
+
+    if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
+        case "$irq" in ''|*[!0-9]*) return 1 ;; esac
+        case "$affinity" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+        mask=/proc/irq/$irq/smp_affinity
+        # The kernel prints zero-padded hexadecimal masks on this 4-core SoC.
+        if ! printf '%s\n' "$affinity" >"$mask" ||
+           ! readback=$(cat "$mask") ||
+           ! awk -v a="$readback" -v b="$affinity" 'BEGIN {
+             sub(/^0+/, "", a); sub(/^0+/, "", b)
+             exit (a == "" || tolower(a) != tolower(b))
+           }'; then
+            echo "wlaffinity: failed to verify IRQ $irq ($int_name)" >&2
+            return 2
+        fi
+        echo "set $int_name irq:$irq aff:$affinity"
+        return 0
+    fi
 
     if [ ! -z $affinity ] && [ ! -z $irq ]; then
         echo $affinity >/proc/irq/$irq/smp_affinity 2>/dev/NULL
@@ -382,7 +422,10 @@ setProcAffinity() {
     local proc_name=$2
     local pid=$3
     local affinity=$4
-    [[ $4 =~ ^[0-9]+$ ]] && affinity=`printf \%x $4`
+    # BT10 BusyBox taskset accepts decimal masks (including 10) directly.
+    if [ "$WL_AFFINITY_MODEL" != BT10 ]; then
+        [[ $4 =~ ^[0-9]+$ ]] && affinity=`printf \%x $4`
+    fi
     echo "set $proc_name $pid to aff:$affinity"
     echo ""
     if [ ! -f "/bin/rtpolicy" ]; then
@@ -1189,6 +1232,34 @@ set_default_affinity_Archer_NRCPUS4()
 set_xBow_socket_affinity()
 {
     echo "wlaffinity: delayed affinity operation"
+    if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
+        # Each socket registers independently. Keep the original CPU map,
+        # leave configured masks alone and retry only missing IRQs.
+        local pending="$WL_INTF_LIST" retry radio cpu name mask rc elapsed=0
+        while [ -n "$pending" ]; do
+            retry=""
+            for radio in $pending; do
+                cpu=$((radio + 1))
+                [ "$cpu" -lt "$NUM_PROCESSOR" ] || continue
+                name=$(get_interrupt_nv_name xbow_socket "$radio")
+                mask=$(nvram kget "$name")
+                [ -z "$mask" ] || continue
+                name=$(get_interrupt_name xbow_socket "$radio")
+                setIntrAffinity "$name" "$((1 << cpu))"
+                rc=$?
+                [ "$rc" -ne 1 ] || retry="$retry $radio"
+            done
+            [ -n "$retry" ] || return 0
+            if [ "$elapsed" -ge 60 ]; then
+                echo "wlaffinity: unresolved Crossbow radios:$retry" >&2
+                return 1
+            fi
+            pending=$retry
+            sleep 1 || return 1
+            elapsed=$((elapsed + 1))
+        done
+        return 0
+    fi
     # wait 60 seconds for bcm_enet to load and run a worklet that makes
     # archer register the crossbow_socket irq with the kernel
     intr_name=$(get_interrupt_name xbow_socket 0)

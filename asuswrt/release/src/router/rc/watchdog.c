@@ -9957,6 +9957,14 @@ void cfgsync_check()
 	unsigned int cfg_pause = nvram_get_int("cfg_pause");
 	char value[sizeof("9999999")];
 	int pid_by_file = 0, pid_by_name = 0;
+#ifdef RTCONFIG_SW_HW_AUTH
+	const int next_failure_count = cfgsync_restart_count + 1;
+#ifdef BT10
+	/* Require consecutive PID failures. A healthy or skipped check
+	 * breaks the streak, including a pause during reconfiguration. */
+	cfgsync_restart_count = 0;
+#endif
+#endif
 
 	memset(reboot, 0, sizeof("255"));
 	memset(upgrade, 0, sizeof("255"));
@@ -9995,7 +10003,7 @@ void cfgsync_check()
 	{
 		if (pids("cfg_client")) {
 			if (!f_exists("/var/run/cfg_client.pid")) {
-				cfgsync_restart_count++;
+				cfgsync_restart_count = next_failure_count;
 				_dprintf("no pid file for cfg_client (%d)\n", cfgsync_restart_count);
 			}
 			else if (f_read_string("/var/run/cfg_client.pid", value, sizeof(value)) > 0)
@@ -10004,7 +10012,7 @@ void cfgsync_check()
 				extern pid_t get_pid_by_process_name(char *name);
 				pid_by_name = get_pid_by_process_name("cfg_client");
 				if (pid_by_file > 0 && pid_by_name > 0 && pid_by_file != pid_by_name) {
-					cfgsync_restart_count++;
+					cfgsync_restart_count = next_failure_count;
 					_dprintf("cfg_client's pid mismatch (%d)\n", cfgsync_restart_count);
 				}
 			}

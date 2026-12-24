@@ -6352,7 +6352,7 @@ int
 start_acsd()
 {
 	int ret = 0;
-#if defined(RTCONFIG_BCM_7114) || defined(RTCONFIG_HND_ROUTER_AX)
+#if defined(RTCONFIG_BCM_7114)
 #if defined(RTCONFIG_HND_ROUTER_AX)
 	char *acsd_argv[] = { "/usr/sbin/acsd2", NULL };
 #else
@@ -6372,6 +6372,12 @@ start_acsd()
 #endif
 #if defined(RTCONFIG_BCM_7114)
 		ret = _eval(acsd_argv, NULL, 0, &pid);
+#elif defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
+		/* Only acsd2 ships on BT10. Older configurations may still
+		 * select acsd, which the HND watchdog cannot supervise. */
+		ret = eval("/usr/sbin/acsd2");
+		if (ret)
+			logmessage("acsd2", "Failed to start (status %d)", ret);
 #else
 #if defined(RTCONFIG_HND_ROUTER_AX)
 		/* depending on NVRAM start the respective version */

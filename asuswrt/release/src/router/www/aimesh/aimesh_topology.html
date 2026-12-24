@@ -206,6 +206,7 @@ var aimesh_node_client_upload_icon = new Array();
 var cloudRouterIconCheckCache = new Array();
 function control_category_block(_category){
 	current_click_tab = _category;
+	if(window.bt10Backhaul) window.bt10Backhaul.select(_category);
 	$(".category_bg").removeClass("clicked");
 	$(".category_bg").find("." + _category + "").parent().addClass("clicked");
 	$(".category_block").hide();
@@ -1272,6 +1273,243 @@ function client_get_reconnect_control(_node_capability, _isReNode){
 
 	return result;
 }
+// BT10_BACKHAUL_BEGIN
+// This page can be loaded more than once into the same window.
+if(window.bt10Backhaul) window.bt10Backhaul.close();
+window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === "BT10" ? (function(){
+	"use strict";
+	const lang = typeof ui_lang !== "undefined" ? ui_lang : httpApi.nvramGet(["preferred_lang"]).preferred_lang;
+	const text = (cn, en) => /^(CN|TW|ZH)/i.test(lang) ? cn : en;
+	const unknown = text("未知", "Unknown");
+	const number = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
+	const flag = value => value === 0 || value === 1;
+	const state = value => flag(value) ? (value ? text("开", "On") : text("关", "Off")) : unknown;
+	const fmt = (v, suffix = "") => number(v) ? String(v) + suffix : "—";
+	const percent = v => v <= 100 ? fmt(v, "%") : "—";
+	const mask = v => Number.isInteger(v) && v >= 0 && v <= 255 ? "0x" + v.toString(16).padStart(2,"0") : "—";
+	const mac = value => typeof value === "string" && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(value) ? value.toUpperCase() : "";
+	let active = null;
+
+	function signal(value){
+		if(typeof value === "string" && /^-[0-9]{1,3}$/.test(value)) value = Number(value);
+		return Number.isFinite(value) && value > -127 && value < 0 ? value : null;
+	}
+	function quality(info, result){
+		result.type = "mlo";
+		result.type_text = "Wi-Fi - MLO";
+		result.css = "disconnected";
+		if(info.online != "1") return result;
+		const levels = info.mlo_status || {};
+		const bands = {rssi2g:"2.4", rssi5g:"5", rssi5gl:"5-1", rssi5gh:"5-2", rssi6g:"6", rssi6gl:"6-1", rssi6gh:"6-2"};
+		let weakest = null;
+		Object.keys(bands).forEach(key => {
+			if(!Object.prototype.hasOwnProperty.call(levels, key)) return;
+			const value = signal(levels[key]);
+			result.rssi_info.push({title:bands[key] + " GHz", rssi:value === null ? "—" : value});
+			if(value !== null && (weakest === null || value < weakest)) weakest = value;
+		});
+		// Report the weakest measured link. No valid reading is distinct from offline.
+		result.rssi = weakest;
+		result.quality = weakest === null ? -1 : weakest < -80 ? 1 : weakest <= -70 ? 2 : 3;
+		result.css = "mlo " + ({1:"weak", 2:"ok", 3:"great"}[result.quality] || "unknown");
+		result.quality_text = ({1:text("弱", "Weak"), 2:text("良好", "OK"), 3:text("优秀", "Great")})[result.quality] || unknown;
+		return result;
+	}
+	function add(parent, label, style, tag = "div"){
+		const el = document.createElement(tag);
+		el.textContent = label;
+		if(style) el.style.cssText = style;
+		parent.appendChild(el);
+		return el;
+	}
+	const hint = "font-size:12px;opacity:.8;line-height:1.55";
+	const title = "font-weight:600;font-size:14px";
+	const divider = "margin-top:10px;padding-top:8px;border-top:1px solid rgba(128,144,153,.4)";
+	function row(parent, label, value){
+		const line = add(parent, "", "display:flex;justify-content:space-between;flex-wrap:wrap;gap:2px 8px");
+		add(line, label, hint);
+		add(line, value, "font-variant-numeric:tabular-nums;font-weight:500");
+	}
+	function trend(parent, history){
+		if(!Array.isArray(history) || !history.length) return;
+		const points = history.slice(-120);
+		const peak = Math.max(0, ...points.filter(number));
+		const bars = add(parent, "", "height:48px;display:flex;align-items:flex-end;gap:1px;margin:6px 0 3px");
+		bars.setAttribute("aria-hidden", "true");
+		points.forEach(v => {
+			const height = number(v) ? Math.max(2, 48 * v / (peak || 1)) : 2;
+			add(bars, "", "flex:1;height:" + height + "px;background:" + (number(v) ? "#299ab7" : "#e39339"));
+		});
+		add(parent, text("往返时延，左旧右新 · 橙色为缺测 · 峰值 ", "RTT, oldest first · orange = missing · peak ") +
+			(points.some(number) ? fmt(peak," ms") : "—"), hint);
+	}
+	function age(now, sample){
+		return sample && number(now) && number(sample.uptime) && now >= sample.uptime ? now - sample.uptime : null;
+	}
+	function links(panel, data, current){
+		const sample = data.smart;
+		const elapsed = age(data.uptime, sample);
+		const fresh = elapsed !== null && elapsed <= 20;
+		row(panel, text("回程样本", "Backhaul sample"), fresh ? elapsed + text(" 秒前", " s ago") :
+			(sample ? text("已过期", "Stale") : unknown));
+		if(!fresh) return;
+		const node = Array.isArray(sample.nodes) && sample.nodes.find(n => n && mac(n.mac) === current);
+		if(!node){
+			add(panel, text("暂无此节点的链路数据", "No link data for this node"), hint);
+			return;
+		}
+		row(panel, text("调度运行 / 节点控制 / 等待确认", "Steering / node control / pending"),
+			[state(sample.enabled), state(node.control), state(node.pending)].join(" / "));
+		if(!Array.isArray(node.links) || !node.links.length) return;
+		node.links.slice(0,3).forEach(link => {
+			if(!link) return;
+			const band = link.band === 2 ? "2.4" : [5,6].includes(link.band) ? link.band : "—";
+			const signalDbm = signal(link.rssi);
+			const entry = add(panel, "", divider);
+			add(entry, band + " GHz · " + text("链路 ", "Link ") + fmt(link.id) + " · wl" + fmt(link.unit), title);
+			row(entry, "RSSI / TXOP / " + text("发送重试", "TX retry"),
+				[signalDbm === null ? "—" : signalDbm + " dBm", percent(link.txop), percent(link.retry)].join(" / "));
+			row(entry, text("TID 双向读回 / 请求", "TID readback (both) / request"), mask(link.tid) + " / " + mask(link.requested));
+		});
+		add(panel, text("主路由发送重试率按重试次数占成功、耗尽与重试总次数计算。", "CAP TX retry rate = retries / (successes + exhausted + retries)."), hint);
+	}
+	function diagnostics(view, data){
+		const pane = view.measure;
+		pane.textContent = "";
+		const p = data.probe;
+		const elapsed = age(data.uptime, p);
+		const busy = p && p.running === 1 && elapsed !== null && elapsed <= 10;
+		if(busy) view.waitUntil = 0;
+		view.run.disabled = !view.online || !!busy || Date.now() < view.waitUntil;
+		view.run.textContent = busy ? text("短测进行中", "Test running") : text("开始 120 秒短测", "Run 120 s test");
+		if(!p || mac(p.mac) !== view.mac) return;
+		if(!flag(p.running) || elapsed === null || elapsed > (p.running ? 10 : 900)){
+			add(pane, text("短测数据已过期", "Test data stale"), hint);
+			return;
+		}
+		const counts = number(p.sent) && number(p.received) && p.sent > 0 && p.received <= p.sent;
+		row(pane, p.running ? text("正在采样", "Sampling") : text("上次短测", "Last test"), elapsed + text(" 秒前", " s ago"));
+		row(pane, text("接收 / 发送 · 丢包", "Received / sent · loss"), fmt(p.received) + " / " + fmt(p.sent) +
+			" · " + (counts ? (100 * (p.sent - p.received) / p.sent).toFixed(1) + "%" : "—"));
+		trend(pane, p.history);
+		row(pane, "P95 / P99 / " + text("相邻时延差均值", "Mean RTT variation"), [p.p95,p.p99,p.jitter].map(v => fmt(v," ms")).join(" / "));
+		row(pane, "CPU / softnet drops Δ / squeeze Δ", [percent(p.cpu),fmt(p.softdrops),fmt(p.squeeze)].join(" / "));
+		row(pane, text("加速模块（非命中率）", "Acceleration module (presence only)"),
+			flag(p.accel) ? (p.accel ? text("存在", "Present") : text("未检测到", "Absent")) : unknown);
+	}
+	function render(view, data){
+		const ok = data && number(data.uptime);
+		if(!ok) data = {};
+		view.body.textContent = "";
+		if(!ok) add(view.body, text("读取失败，正在重试", "Unavailable, retrying"), hint);
+		links(view.body, data, view.mac);
+		const channels = Array.isArray(data.channels) ? data.channels : [];
+		const channel = v => v === 0 || v === "0" ? text("自动", "Auto") : typeof v === "string" && v ? v.slice(0,24) : "—";
+		row(view.body, text("配置信道 6 / 5 / 2.4 GHz", "Configured 6 / 5 / 2.4 GHz"), [0,1,2].map(i => channel(channels[i])).join(" · "));
+		diagnostics(view, data);
+		view.run.disabled = view.run.disabled || !ok;
+		view.configured = data.configured;
+		if(view.wanted !== undefined){
+			if(view.configured === view.wanted){
+				view.notice.textContent = text("配置已确认", "Setting confirmed");
+				view.wanted = undefined;
+			}
+			else if(Date.now() > view.deadline){
+				view.notice.textContent = text("未确认更改，请复查当前设置", "Change unconfirmed. Check the setting.");
+				view.wanted = undefined;
+			}
+		}
+		view.switcher.disabled = !flag(view.configured) || view.wanted !== undefined;
+		view.switcher.textContent = view.configured === 1 ? text("全局切换为只读", "Make all nodes read-only") :
+			text("全局启用调度", "Enable steering for all nodes");
+		view.mode.textContent = text("全局 Smart Haul · ", "Global Smart Haul · ") +
+			(!flag(view.configured) ? unknown : view.configured ? text("已启用调度", "Steering enabled") : text("只读", "Read-only"));
+	}
+	function current(v){
+		return active === v && v.card.isConnected && current_click_tab === "network" && mac(current_click_mac) === v.mac;
+	}
+	function close(){
+		const v = active;
+		active = null;
+		if(!v) return;
+		clearTimeout(v.timer);
+		if(v.request) v.request.abort();
+		v.card.remove();
+	}
+	function poll(v){
+		if(!current(v)){
+			if(active === v) close();
+			return;
+		}
+		if(v.request) return;
+		clearTimeout(v.timer);
+		function finish(data){
+			v.request = null;
+			if(!current(v)) return;
+			render(v, data);
+			v.timer = setTimeout(() => poll(v), 4000);
+		}
+		v.request = $.ajax({url:"/bt10_backhaul.cgi", type:"GET", dataType:"json", cache:false, timeout:4000,
+			success:finish, error:() => finish(null)});
+	}
+	function select(category){
+		const selected = mac(current_click_mac);
+		const node = category === "network" && selected && selected !== mac(cap_mac) &&
+			aimesh_data.cfg_clientlist.find(n => n && mac(n.mac) === selected);
+		const host = node && document.querySelector("#network_block .backhaul_info");
+		if(!host){ close(); return; }
+		if(active && current(active)){
+			active.online = node.online == "1";
+			return;
+		}
+		close();
+		const card = document.createElement("div");
+		card.className = "card_block_bg";
+		card.style.cssText = "box-sizing:border-box;padding:12px;margin-bottom:8px;line-height:1.75;font-size:13px;overflow-wrap:anywhere;text-align:left";
+		host.insertBefore(card,host.querySelector(".backhaul_content"));
+		const v = active = {mac:selected, card, online:node.online == "1", waitUntil:0};
+		const button = "border-radius:5px;border:1px solid #6397a6;padding:6px 10px;cursor:pointer;font:inherit;background:transparent;color:inherit;margin-top:5px";
+		add(card, text("无线回程监控", "Wireless backhaul"), title);
+		v.body = add(card, text("正在读取…", "Loading…"));
+		const test = add(card, "", divider);
+		v.measure = add(test, "");
+		v.run = add(test, text("开始 120 秒短测", "Run 120 s test"), button, "button");
+		v.testMsg = add(test, "", hint);
+		v.mode = add(card, "Smart Haul", divider + ";" + title);
+		v.switcher = add(card, text("读取设置", "Reading setting"), button, "button");
+		v.notice = add(card, "", hint);
+		v.run.type = v.switcher.type = "button";
+		v.run.disabled = v.switcher.disabled = true;
+		v.run.onclick = function(){
+			if(!current(v) || !v.online || this.disabled) return;
+			v.waitUntil = Date.now() + 12000;
+			this.disabled = true;
+			v.testMsg.textContent = text("正在请求短测…", "Requesting test…");
+			function done(result){
+				if(!current(v)) return;
+				const ok = result && result.ok === true;
+				v.testMsg.textContent = ok ? text("已提交短测", "Test submitted") : text("短测未确认，请稍后重试", "Test unconfirmed. Try again later.");
+				if(!ok) v.waitUntil = 0;
+				poll(v);
+			}
+			$.ajax({url:"/bt10_probe.cgi",type:"POST",dataType:"json",data:{node:v.mac},timeout:5000,
+				success:done,error:() => done(null)});
+		};
+		v.switcher.onclick = function(){
+			if(!current(v) || this.disabled || !flag(v.configured)) return;
+			this.disabled = true;
+			v.wanted = 1 - v.configured;
+			v.deadline = Date.now() + 10000;
+			v.notice.textContent = text("正在核对全局设置…", "Verifying global setting…");
+			httpApi.nvramSet({action_mode:"apply", smarthaul_enable:String(v.wanted)}, function(){
+				if(current(v)) poll(v);
+			});
+		};
+		poll(v);
+	}
+	return {quality,select,close};
+})() : null;
+// BT10_BACKHAUL_END
 function display_network_block(){
 	var specific_node_data = aimesh_data.cfg_clientlist.filter(function(item, index, _array){
 		return (item.mac == current_click_mac);
@@ -1828,6 +2066,7 @@ function get_connect_quality(_node_info){
 			}
 		}
 		else if(_re_path == "512"){
+			if(window.bt10Backhaul) return window.bt10Backhaul.quality(_node_info, result);
 			_quality_info = get_mlo_quality(_node_info);
 			result.type = "mlo";
 			result.type_text = `<#menu5_1#> - MLO`;
@@ -4028,7 +4267,7 @@ function set_primary_info(_node_info){
 					signal_quality_hint = "<#AiMesh_Node_WiFi_Connect_Disconnected#>";
 					break;
 				case 1 :
-					if(_signal_quality.type == "wireless")
+					if(_signal_quality.type == "wireless" || _signal_quality.type == "mlo")
 						signal_quality_hint = "<#AiMesh_Node_WiFi_Connect_Weak#><br><#AiMesh_Node_Wired_Connect_Normal#>";
 					else
 						signal_quality_hint = "<#AiMesh_Node_Wired_Connect_Normal#>";
@@ -4572,6 +4811,7 @@ function initial_AiMesh(){
 					var quality_css = "great";
 					if(_signal_quality.quality > 1)
 						quality_css = "great";
+					else if(_signal_quality.quality == -1) quality_css = "unknown";
 					else if(_signal_quality.quality == 1)
 						quality_css = "weak";
 					else

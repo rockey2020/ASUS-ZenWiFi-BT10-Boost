@@ -23923,6 +23923,14 @@ int init_nvram2(void)
 	unsigned int wifi_gen_val = 0;
 #endif /* AMAS */
 
+#if defined(BT10) && defined(RTCONFIG_AMAS_ADTBW)
+	/* The ADTBW daemon otherwise guesses wl2 on tri-band routers.
+	 * Fill a missing unit after restoring NVRAM, preserving overrides. */
+	if (!*nvram_safe_get("amas_adtbw_unit") &&
+	    nvram_set_int("amas_adtbw_unit", WL_5G_BAND) != 0)
+		logmessage("init", "Failed to set the BT10 ADTBW radio");
+#endif
+
 	if (nvram_match("x_Setting", "0")) {
 		snprintf(ver, sizeof(ver), "%s.%s_%s", nvram_safe_get("firmver"), nvram_safe_get("buildno"), nvram_safe_get("extendno"));
 		nvram_set("innerver", ver);

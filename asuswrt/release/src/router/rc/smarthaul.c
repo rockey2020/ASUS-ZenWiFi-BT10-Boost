@@ -1,1708 +1,865 @@
-/*
-	nvram list:
-	nvram name				default value	comment
-	sh_algo_type			2				1: static anchor link, 2: dynamic anchor link, 0: disable smarthaul
-	sh_algo_txop_hi			60
-	sh_algo_txop_lo			40
-	sh_algo_anchor_band		0				link index(0~2), not band(2/5/6)
-	sh_algo_cycle_ms		3000
-	sh_algo_min_cnt			0				minimum cycle in a row to change tidmap
-	sh_algo_disable_band	N/A				valuse: 2/5/6, froced to set tidmap of specific band as 0x00
-	sh_algo_stop			N/A				1: pause algorithm in next cycle and reset tidmap
-	sh_algo_tx_sum			20				only allow high retry link be added back when sum of all link's tx and inbss above this value
-	sh_algo_obss			N/A				the function of this nvram is replaced by the two nvram below
-	sh_algo_obss_6G			3				the obss multiplier of 6G band (on BQ16 pro, this default value is 6)
-	sh_algo_obss_5G			3				the obss multiplier of 5G and 2G band
-	sh_algo_retry			0				if the retry of 2G link above this threshold, remove it and mark as high retry link
-	smarthaul_msglevel		0x01			set to 0xff to enable all smarthaul debug log
+/* BT10 SmartHaul. All IPC, sampling and control run on one event loop.
+ * Only smarthaul_enable=1 opts into steering. Never clear driver counters.
+ * sh_algo_type 1 protects a fixed link ID, 2 selects a healthy active link.
+ * The legacy force-disable request (00) cannot be encoded by cfg_client.
  */
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
-#include <ethernet.h>
-#include <sys/time.h>
-#include "smarthaul.h"
-#include <rc.h>
-#include <json.h>
+#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#include <time.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
-#include <pthread.h>
+#include <syslog.h>
+#include <json.h>
+#ifndef OFFSETOF
+#define OFFSETOF(T,M) offsetof(T,M)
+#endif
+#include <wlioctl.h>
+#include "smarthaul.h"
 
+extern char *nvram_get(const char *);
+extern int wl_iovar_getbuf(char *, char *, void *, int, void *, int);
+extern int sh_set_cap_tidmap(int, int, uint8 *, struct ether_addr *);
 
-#define SH_ROUNDUP(x, y)		((((x) + ((y) - 1)) / (y)) * (y))
-#define MAP_MAX_AGENT_COUNT 6u
-#define ETHER_ADDR_STR_LEN	18
-#define NBBY    8
-#define SH_IDX_MASK_LEN	(SH_ROUNDUP(MAP_MAX_AGENT_COUNT, NBBY) / NBBY)
-#define SETBIT(a, i)    (((uint8 *)a)[(i) / NBBY] |= 1 << ((i) % NBBY))
-#define CLRBIT(a, i)    (((uint8 *)a)[(i) / NBBY] &= ~(1 << ((i) % NBBY)))
-#define ISSET(a, i)     (((const uint8 *)a)[(i) / NBBY] & (1 << ((i) % NBBY)))
-#define ISCLR(a, i)     ((((const uint8 *)a)[(i) / NBBY] & (1 << ((i) % NBBY))) == 0)
+#ifndef SH_STATUS
+#define SH_STATUS "/tmp/bt10-smarthaul.json"
+#define SH_SOCKET "/var/run/smarthaul_ipc_socket"
+#define SH_CFG_SOCKET "/var/run/cfgmnt_ipc_socket"
+#endif
 
-#define SH_STATS_FLAG_SCB (1 << 1)
+static struct sh_node nodes[SH_NODES];
+static volatile sig_atomic_t stopping;
 
-uint8 sh_idx_bitvec[SH_IDX_MASK_LEN];
-
-sh_repeater_node_t	*active_bh;
-smarthaul_t			g_smarthaul;
-
-static int thread_term = 0;
-
-static bool timer_running = FALSE;
-static bool sh_stopped = FALSE;
-sh_algo_info_t *algo_info;
-
-static struct sh_algo g_algo;
-
-/* forward function declaration for algo type 1 */
-static int sh_ls_prep_1(struct sh_mbh *mbh);
-static int sh_ls_expand_score_1(struct sh_mbh *mbh, uint8 link_id);
-static int sh_ls_reduce_score_1(struct sh_mbh *mbh, uint8 link_id);
-
-/* forward function declaration for algo type 2 */
-static int sh_ls_prep_2(struct sh_mbh *mbh);
-static int sh_ls_expand_score_2(struct sh_mbh *mbh, uint8 link_id);
-static int sh_ls_reduce_score_2(struct sh_mbh *mbh, uint8 link_id);
-
-const static struct sh_ls_algo g_sh_ls_algo[] = {
-	{1, sh_ls_prep_1, sh_ls_expand_score_1, sh_ls_reduce_score_1},
-	{2, sh_ls_prep_2, sh_ls_expand_score_2, sh_ls_reduce_score_2},
-	{0, NULL, },
-};
-
-struct eventHandler
+static long long sh_time(void)
 {
-    int event_id;
-    int (*func)(void *arg, char *data);
-};
-
-struct eventHandler SH_CFG_EVENTS[] = {
-	{ EID_SH_STA_ADD, sh_sta_add },
-    { EID_SH_STA_UPD, sh_sta_upd },
-    { EID_SH_STA_DEL, sh_sta_del }
-};
-
-void sh_ipc_socket_thread(smarthaul_t *smarthaul)
-{
-    pthread_t thread;
-    pthread_attr_t attr;
-
-    SMARTHAUL_TRACE("Start ipc socket thread.\n");
-
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_create(&thread, NULL, (void *)&sh_start_ipc_socket, (void*)smarthaul);
-    pthread_attr_destroy(&attr);
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-int sh_start_ipc_socket(void* arg)
+static void sh_stop(int sig)
 {
+	(void)sig;
+	stopping = 1;
+}
 
-    smarthaul_t *smarthaul = (smarthaul_t *)arg;
+static int sh_number(const char *s, int lo, int hi, int fallback)
+{
+	char *end;
+	long n;
+	if (!s || *s < '0' || *s > '9')
+		return fallback;
+	errno = 0;
+	n = strtol(s, &end, 10);
+	return errno || *end || n < lo || n > hi ? fallback : (int)n;
+}
 
-    struct sockaddr_un addr;
-    int sockfd, newsockfd;
+static int sh_option(const char *key, int lo, int hi, int fallback)
+{
+	return sh_number(nvram_get(key), lo, hi, fallback);
+}
 
-    if ( (sockfd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1) {
-	SMARTHAUL_ERROR("ipc create socket error!\n");
-        exit(-1);
-    }
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, SH_IPC_SOCKET_PATH, sizeof(addr.sun_path)-1);
-
-    unlink(SH_IPC_SOCKET_PATH);
-
-    if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
-        SMARTHAUL_ERROR("ipc bind socket error!\n");
-		exit(-1);
-    }
-
-    if (listen(sockfd, SH_IPC_MAX_CONNECTION) == -1) {
-        SMARTHAUL_ERROR("ipc listen socket error!\n");
-		exit(-1);
-    }
-
-    while (!thread_term) {
-	    SMARTHAUL_TRACE("smarthaul ipc accept socket...\n");
-        if ( (newsockfd = accept(sockfd, NULL, NULL)) == -1) {
-		    SMARTHAUL_ERROR("ipc accept socket error!\n");
-            continue;
-        }
-
-        sh_ipc_receive(smarthaul, newsockfd);
-        close(newsockfd);
-
+static struct sh_config sh_configure(void)
+{
+	struct sh_config c;
+	const char *s = nvram_get("sh_algo_type");
+	c.mode = !s || !*s ? 2 : sh_number(s, 0, 2, 0);
+	s = nvram_get("smarthaul_enable");
+	c.enabled = s && !strcmp(s, "1") && c.mode &&
+		!sh_option("sh_algo_stop", 0, 1, 0) &&
+		!sh_option("sh_algo_disable_band", 0, 6, 0);
+	c.anchor = sh_option("sh_algo_anchor_band", 0, SH_LINKS - 1, 0);
+	c.cycle_ms = sh_option("sh_algo_cycle_ms", 1000, 30000, 3000);
+	c.hits = sh_option("sh_algo_min_cnt", 2, 20, 3);
+	c.cooldown = sh_option("sh_algo_min_cycle", 2, 60, 5);
+	c.low = sh_option("sh_algo_txop_lo", 1, 95, 40);
+	c.high = sh_option("sh_algo_txop_hi", 5, 100, 60);
+	if (c.high <= c.low) {
+		c.low = 40;
+		c.high = 60;
 	}
+	c.retry = sh_option("sh_algo_retry", 5, 95, 25);
+	return c;
+}
 
+static int sh_equal(const struct ether_addr *a, const struct ether_addr *b)
+{
+	return !memcmp(a->octet, b->octet, 6);
+}
+
+static int sh_unicast(const struct ether_addr *a)
+{
+	static const struct ether_addr zero;
+	return !(a->octet[0] & 1) && !sh_equal(a, &zero);
+}
+
+static int sh_hex(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	return -1;
+}
+
+static int sh_mac(json_object *o, struct ether_addr *a)
+{
+	const char *s;
+	int i;
+	if (!o || !json_object_is_type(o, json_type_string) ||
+	    json_object_get_string_len(o) != 17)
+		return 0;
+	s = json_object_get_string(o);
+	for (i = 0; i < 6; i++) {
+		int h = sh_hex(s[3*i]), l = sh_hex(s[3*i+1]);
+		if (h < 0 || l < 0 || (i < 5 && s[3*i+2] != ':'))
+			return 0;
+		a->octet[i] = (h << 4) | l;
+	}
+	return sh_unicast(a);
+}
+
+static void sh_format(const struct ether_addr *a, char *out)
+{
+	const uint8 *p = a->octet;
+	snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+		 p[0], p[1], p[2], p[3], p[4], p[5]);
+}
+
+static json_object *sh_get(json_object *o, const char *key)
+{
+	json_object *v = NULL;
+	if (o && json_object_is_type(o, json_type_object))
+		json_object_object_get_ex(o, key, &v);
+	return v;
+}
+
+static int sh_int(json_object *o, const char *key)
+{
+	json_object *v = sh_get(o, key);
+	return v ? sh_number(json_object_get_string(v), 0, 9, -1) : -1;
+}
+
+/* Keep the RE's order until the local driver proves this is the same
+ * sequence. The closed RE client uses the first key as interface and
+ * implicitly numbers each following entry in JSON iteration order. */
+static int sh_parse(json_object *dev, struct sh_report *r)
+{
+	json_object *links = sh_get(dev, "mlo_link_info");
+	struct json_object_iterator it, end;
+	r->map_unit = sh_int(dev, "map_unit");
+	if (!sh_mac(sh_get(dev, "mld_mac"), &r->mld) ||
+	    !links || !json_object_is_type(links, json_type_object))
+		return 0;
+	it = json_object_iter_begin(links);
+	end = json_object_iter_end(links);
+	while (!json_object_iter_equal(&it, &end)) {
+		json_object *v = json_object_iter_peek_value(&it);
+		int i, k = r->count;
+		int u = sh_number(json_object_iter_peek_name(&it), 0, SH_LINKS - 1, -1);
+		if (k >= SH_LINKS || u < 0 || !sh_mac(sh_get(v, "pap_bssid"), &r->bssid[k]))
+			return 0;
+		for (i = 0; i < k; i++)
+			if (u == r->unit[i] || sh_equal(&r->bssid[k], &r->bssid[i]))
+				return 0;
+		r->unit[k] = u;
+		r->count++;
+		json_object_iter_next(&it);
+	}
+	return r->count > 0;
+}
+
+/* impl103 little-endian, 32-bit aligned XTLV. INFO has a zero argument,
+ * SCB_STATS has only the peer MLD address (no reset/clear flag). */
+static int sh_mlo(char *iface, struct ether_addr *peer, void *out, int size)
+{
+	struct { uint16 cmd, len; uint8 data[8]; } req = {0};
+	req.cmd = peer ? WL_MLO_CMD_SCB_STATS : WL_MLO_CMD_INFO;
+	req.len = peer ? 6 : 4;
+	if (peer)
+		memcpy(req.data, peer->octet, 6);
+	memset(out, 0, size);
+	return wl_iovar_getbuf(iface, "mlo", &req, peer ? 12 : 8, out, size) == 0;
+}
+
+struct sh_radio {
+	char iface[16];
+	int band, txop, obss;
+	uint32 timestamp;
+};
+
+struct sh_snapshot {
+	char iface[16];
+	int physical;
+	struct sh_radio radio[SH_LINKS];
+	union { uint64 align; char bytes[16384]; } buf;
+};
+
+static int sh_percent(uint32 value, uint32 ms)
+{
+	unsigned long long pct = value / (10ULL * ms);
+	return pct > 100 ? 100 : (int)pct;
+}
+
+static void sh_cca(struct sh_radio *radio, uint16 channel)
+{
+	union { wl_chanim_stats_t stats; char bytes[1536]; } result = {0};
+	wl_chanim_stats_t req = {0}, *p = &result.stats;
+	chanim_stats_t *cs = p->stats;
+	radio->txop = radio->obss = -1;
+	req.buflen = sizeof(result);
+	req.version = WL_CHANIM_STATS_VERSION_4;
+	req.count = 1;
+	if (wl_iovar_getbuf(radio->iface, "chanim_stats", &req,
+			    offsetof(wl_chanim_stats_t, stats), p, sizeof(result)) ||
+	    p->version != req.version || p->count != 1 ||
+	    p->buflen < sizeof(*p) || p->buflen > sizeof(result) ||
+	    cs->chanspec != channel || !cs->acc_ms || !cs->timestamp)
+		return;
+	/* Same v4 units as wl chanim_stats -d 2, not the raw byte fields. */
+	radio->timestamp = cs->timestamp;
+	radio->txop = sh_percent(cs->acc_ccastats[CCASTATS_TXOP], cs->acc_ms);
+	radio->obss = sh_percent(cs->acc_ccastats[CCASTATS_OBSS], cs->acc_ms);
+}
+
+static wl_mlo_info_v1_t *sh_read(struct sh_snapshot *snap)
+{
+	wl_mlo_info_v1_t *m = (void *)snap->buf.bytes;
+	const char *name = nvram_get("mlo_map");
+	int i, j;
+	if (!name || !*name || strlen(name) >= sizeof(snap->iface))
+		return NULL;
+	strcpy(snap->iface, name);
+	if (!sh_option("mld_enable", 0, 1, 0) ||
+	    !sh_mlo(snap->iface, NULL, m, sizeof(snap->buf)) ||
+	    m->ver != WL_MLO_INFO_VER_1 || m->len < offsetof(wl_mlo_info_v1_t, msi) ||
+	    m->len > sizeof(snap->buf) || m->num_links < 1 || m->num_links > SH_LINKS ||
+	    m->no_of_mlo_scb > WL_MAX_MLO_SCB ||
+	    m->len < offsetof(wl_mlo_info_v1_t, msi) + m->no_of_mlo_scb * sizeof(*m->msi))
+		return NULL;
+	snap->physical = m->enab && m->mlo_active && m->mld_unit == 0 &&
+		m->num_links >= 2 && m->num_links == sh_option("mld0_numlinks", 2, SH_LINKS, 0);
+	for (i = 0; i < m->num_links; i++) {
+		wl_mlo_link_info_v1_t *l = &m->mli[i];
+		struct sh_radio *radio = &snap->radio[i];
+		if (!sh_unicast(&l->link_addr) || l->wlc_unit >= SH_LINKS ||
+		    l->mode != WL_MLO_LINK_MODE_AP || !l->chspec)
+			return NULL;
+		for (j = 0; j < i; j++)
+			if (m->mli[j].link_id == l->link_id || m->mli[j].wlc_unit == l->wlc_unit ||
+			    sh_equal(&m->mli[j].link_addr, &l->link_addr))
+				return NULL;
+		switch (CHSPEC_BAND(l->chspec)) {
+		case WL_CHANSPEC_BAND_2G: radio->band = 2; break;
+		case WL_CHANSPEC_BAND_5G: radio->band = 5; break;
+		case WL_CHANSPEC_BAND_6G: radio->band = 6; break;
+		default: return NULL;
+		}
+		snprintf(radio->iface, sizeof(radio->iface), "wl%u", l->wlc_unit);
+		if (l->link_id != i || l->bsscfg_unit || (!i && strcmp(snap->iface, radio->iface)))
+			snap->physical = 0;
+		sh_cca(radio, l->chspec);
+	}
+	return m;
+}
+
+static int sh_rssi(const wl_scb_mlo_rssi_sample_t *s)
+{
+	int n = s->rssi_window_sz, sum = 0, i, count = 0;
+	if (n <= 0 || n > MLO_MA_WINDOW_SZ)
+		return 0;
+	for (i = 0; i < n; i++) {
+		int v = s->rssi_window[i];
+		if (v < 0 && v > -127) {
+			sum += v;
+			count++;
+		}
+	}
+	return count ? sum / count : 0;
+}
+
+static int sh_station(char *iface, struct ether_addr *ea, struct sh_counts *c)
+{
+	union { sta_info_t sta; char bytes[2048]; } result = {0};
+	sta_info_t *s = &result.sta;
+	int flags = WL_STA_ASSOC | WL_STA_SCBSTATS;
+	if (wl_iovar_getbuf(iface, "sta_info", ea, 6, s, sizeof(result)) ||
+	    s->ver != WL_STA_VER_8 || s->len < offsetof(sta_info_t, tx_pkts_fw_total) ||
+	    s->len > sizeof(result) || !sh_equal(&s->ea, ea) || (s->flags & flags) != (uint32)flags)
+		return 0;
+	c->station = *ea;
+	c->age = s->in;
+	c->success = s->tx_pkts_total;
+	c->exhausted = s->tx_pkts_retry_exhausted;
+	c->retries = s->tx_pkts_retries;
+	return 1;
+}
+
+/* Rebaseline on first sample, association/channel change, stale CCA,
+ * counter reset or wrap. The retry index is a CAP TX attempt proxy,
+ * not a frame loss rate. No traffic / too few frames means unknown. */
+static int sh_delta(struct sh_link *l, struct sh_counts now)
+{
+	struct sh_counts p = l->prev;
+	unsigned long long frames, retries;
+	l->prev = now;
+	l->retry = -1;
+	l->traffic = 0;
+	if (!now.valid || !p.valid || !sh_equal(&now.station, &p.station) ||
+	    now.channel != p.channel || now.timestamp <= p.timestamp ||
+	    now.age < p.age || now.tx < p.tx || now.rx < p.rx ||
+	    now.success < p.success || now.exhausted < p.exhausted || now.retries < p.retries)
+		return 0;
+	l->traffic = (unsigned long long)(now.tx - p.tx) + (now.rx - p.rx);
+	frames = (unsigned long long)(now.success - p.success) + (now.exhausted - p.exhausted);
+	retries = now.retries - p.retries;
+	if (frames >= SH_MIN_FRAMES)
+		l->retry = (int)(100 * retries / (frames + retries));
+	return 1;
+}
+
+static wl_mlo_scb_info_v1_t *sh_peer(wl_mlo_info_v1_t *m, struct ether_addr *mld, int id)
+{
+	wl_mlo_scb_info_v1_t *found = NULL;
+	int i;
+	for (i = 0; i < m->no_of_mlo_scb; i++) {
+		wl_mlo_scb_info_v1_t *s = &m->msi[i];
+		if (!sh_equal(&s->peer_mld_addr, mld) || s->scb_link_id != id)
+			continue;
+		if (found || !sh_unicast(&s->ea))
+			return NULL;
+		found = s;
+	}
+	return found;
+}
+
+/* Match by BSSID for observation even on a subset. For control both
+ * writers implicitly use consecutive IDs 0..n-1. Reject any discrepancy
+ * in order, association, primary interface, unit or membership. */
+static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1_t *m)
+{
+	struct sh_report *r = &n->report;
+	union { wl_scb_mlo_stats_v2_t stats; char bytes[1536]; } result;
+	wl_scb_mlo_stats_v2_t *scb = &result.stats;
+	int i, j, ok, fresh = 1, all, active = 0;
+	n->count = n->control = 0;
+	if (!m) {
+		memset(n->link, 0, sizeof(n->link));
+		return 0;
+	}
+	all = SH_ALL(m->num_links);
+	n->control = snap->physical && r->count == m->num_links &&
+		r->map_unit == r->unit[0];
+	ok = sh_mlo(snap->iface, &r->mld, scb, sizeof(result)) &&
+		scb->ver == WL_SCB_MLO_STATS_VER_2 && scb->len >= sizeof(*scb) &&
+		scb->len <= sizeof(result) && sh_equal(&r->mld, &scb->mld_addr);
+	if (ok)
+		active = scb->active_link_bmp;
+	for (i = 0; i < m->num_links; i++) {
+		wl_mlo_link_info_v1_t *local = &m->mli[i];
+		struct sh_radio *radio = &snap->radio[i];
+		wl_mlo_scb_info_v1_t *peer;
+		struct sh_counts now = {0};
+		struct sh_link *l;
+		int id = local->link_id;
+		for (j = 0; j < r->count; j++)
+			if (sh_equal(&r->bssid[j], &local->link_addr))
+				break;
+		if (j == r->count) {
+			n->control = 0;
+			continue;
+		}
+		l = &n->link[n->count++];
+		if (id != l->id || local->wlc_unit != l->unit)
+			l->prev.valid = 0;
+		l->id = id;
+		l->unit = local->wlc_unit;
+		l->band = radio->band;
+		l->txop = radio->txop;
+		l->obss = radio->obss;
+		l->tid = -1;
+		l->rssi = 0;
+		peer = sh_peer(m, &r->mld, id);
+		if (i != j || id != i || r->unit[j] != l->unit || !peer ||
+		    peer->active_link_map != all || peer->assoc_linkid_bmp != all)
+			n->control = 0;
+		if (peer && peer->ttlm[0] == peer->ttlm[1])
+			l->tid = peer->ttlm[0];
+		if (id < SH_LINKS && (active & (1 << id))) {
+			l->rssi = sh_rssi(&scb->rssi_perlink[id]);
+			now.tx = scb->tx_pkts[id];
+			now.rx = scb->rx_pkts[id];
+		}
+		now.channel = local->chspec;
+		now.timestamp = radio->timestamp;
+		now.valid = peer && l->rssi && l->txop >= 0 &&
+			sh_station(radio->iface, &peer->ea, &now);
+		for (j = 0; peer && j < n->count - 1; j++)
+			if (sh_equal(&n->link[j].prev.station, &peer->ea))
+				n->control = 0;
+		if (!sh_delta(l, now))
+			fresh = 0;
+	}
+	for (j = n->count; j < SH_LINKS; j++)
+		n->link[j].prev.valid = 0;
+	return fresh && n->control && active == all;
+}
+
+static int sh_wait(int fd, short events, long long deadline)
+{
+	struct pollfd p = {fd, events, 0};
+	long long left;
+	while ((left = deadline - sh_time()) > 0) {
+		int ret = poll(&p, 1, (int)left);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		return ret > 0 && (p.revents & events);
+	}
 	return 0;
 }
 
-void sh_ipc_receive(void* arg, int sockfd)
+static int sh_send(const char *data)
 {
-    smarthaul_t *smarthaul = (smarthaul_t *)arg;
+	struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = SH_CFG_SOCKET };
+	long long end = sh_time() + 150;
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	size_t left = strlen(data);
+	if (fd < 0)
+		return 0;
+	if (connect(fd, (void *)&addr, sizeof(addr)) < 0) {
+		int err = 0;
+		socklen_t len = sizeof(err);
+		if (errno != EINPROGRESS || !sh_wait(fd, POLLOUT, end) ||
+		    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) || err)
+			goto done;
+	}
+	while (left && sh_wait(fd, POLLOUT, end)) {
+		ssize_t sent = send(fd, data, left, MSG_NOSIGNAL);
+		if (sent < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (sent <= 0)
+			break;
+		data += sent;
+		left -= sent;
+	}
+done:
+	close(fd);
+	return left == 0;
+}
 
-	int length = 0;
-	char buf[2048];
-	memset(buf, 0, sizeof(buf));
-	if ((length = read(sockfd, buf, sizeof(buf))) <= 0)
-	{
-		SMARTHAUL_ERROR("ipc read socket error!\n");
+static int sh_masks(struct sh_node *n, int set, uint8 *tids)
+{
+	int i, ul = 0, dl = 0;
+	if (!n->control || n->count < 2 || n->count > SH_LINKS ||
+	    n->count != n->report.count || (set & ~SH_ALL(n->count)))
+		return 0;
+	for (i = 0; i < n->count; i++) {
+		if (n->link[i].id != i || n->link[i].unit != n->report.unit[i])
+			return 0;
+		/* sh_set_cap_tidmap mirrors this byte to both directions.
+		 * cfg_client likewise uses -d 2, with 256=FF and 192=F0. */
+		tids[i] = (set & (1 << i)) ? SH_FULL : SH_LIMIT;
+		ul |= tids[i];
+		dl |= tids[i];
+	}
+	return ul == SH_FULL && dl == SH_FULL;
+}
+
+/* No ACK exists in this IPC. Only publish requested after both local
+ * calls succeeded. On a partial write immediately try to reopen CAP and
+ * keep retrying the two-sided full map with bounded backoff. */
+static int sh_request(struct sh_node *n, int set, const struct sh_config *c)
+{
+	uint8 tids[SH_LINKS];
+	char mac[18], msg[192];
+	int i, len, all = SH_ALL(n->count);
+	if (!sh_masks(n, set, tids) || (set != all && (!c->enabled || stopping)) ||
+	    (set == all && !n->owned))
+		return 0;
+	sh_format(&n->report.mac, mac);
+	len = snprintf(msg, sizeof(msg), "{\"SMARTHAUL\":{\"eid\":4,\"re_mac\":\"%s\",\"tidmap_info\":{", mac);
+	for (i = 0; i < n->count; i++)
+		len += snprintf(msg + len, sizeof(msg) - len, "%s\"%d\":%d",
+				i ? "," : "", n->report.unit[i], tids[i] == SH_FULL ? 256 : 192);
+	strcpy(msg + len, "}}}");
+	n->candidate = n->hits = n->idle = 0;
+	if (sh_set_cap_tidmap(n->count, n->link[0].unit, tids, &n->report.mld))
+		goto failed;
+	n->owned = 1;
+	if (!sh_send(msg)) {
+		if (set != all) {
+			memset(tids, SH_FULL, sizeof(tids));
+			sh_set_cap_tidmap(n->count, n->link[0].unit, tids, &n->report.mld);
+		}
+		n->requested = 0;
+		goto failed;
+	}
+	n->requested = set;
+	n->pending = set == all; /* wait for CAP readback */
+	n->wait = set == all ? 0 : c->cooldown;
+	n->failures = 0;
+	return 1;
+failed:
+	n->pending = n->owned;
+	if (!n->failures)
+		syslog(LOG_WARNING, "smarthaul: CAP or cfgmnt request failed, backing off");
+	if (n->failures < 5)
+		n->failures++;
+	n->wait = 1 << n->failures;
+	return 0;
+}
+
+static int sh_matches(const struct sh_node *n, int set)
+{
+	int i;
+	if (!n->control)
+		return 0;
+	for (i = 0; i < n->count; i++)
+		if (n->link[i].tid != ((set & (1 << i)) ? SH_FULL : SH_LIMIT))
+			return 0;
+	return 1;
+}
+
+static int sh_quality(const struct sh_link *l)
+{
+	/* TXOP, RSSI, competing BSS airtime and measured retry pressure.
+	 * Use traffic only as a bounded tie breaker, never reward load alone. */
+	int q = l->txop + l->rssi + 90 - l->obss / 2;
+	if (l->retry >= 0)
+		q -= l->retry;
+	return q * 10 + (l->traffic > 900 ? 9 : (int)(l->traffic / 100));
+}
+
+static int sh_healthy(const struct sh_link *l, const struct sh_config *c)
+{
+	return l->rssi >= -75 && l->txop >= c->high &&
+		l->retry >= 0 && l->retry < c->retry && l->traffic >= SH_MIN_FRAMES;
+}
+
+/* Score the best safe single reduction. A restricted link can never be
+ * the anchor. Reopen before moving the restriction to another link. */
+static int sh_score(struct sh_node *n, const struct sh_config *c, int *next)
+{
+	int i, anchor = -1, best = 0, all = SH_ALL(n->count);
+	int current = n->owned ? n->requested : all;
+	for (i = 0; i < n->count; i++) {
+		if (!(current & (1 << i)) || (c->mode == 1 && i != c->anchor))
+			continue;
+		if (sh_healthy(&n->link[i], c) &&
+		    (anchor < 0 || sh_quality(&n->link[i]) > sh_quality(&n->link[anchor])))
+			anchor = i;
+	}
+	if (anchor < 0)
+		return 0;
+	for (i = 0; i < n->count; i++) {
+		struct sh_link *l = &n->link[i];
+		int score, poor;
+		if (i == anchor)
+			continue;
+		if (!(current & (1 << i))) {
+			if (l->txop >= c->high && l->rssi >= -75 &&
+			    (l->retry < 0 || l->retry < c->retry)) {
+				*next = all;
+				return 2000 + l->txop;
+			}
+			continue;
+		}
+		if (current != all || l->traffic < SH_MIN_FRAMES || l->retry < 0)
+			continue;
+		poor = (l->txop <= c->low) + (l->rssi <= -78) +
+			(l->retry >= c->retry) + (l->obss >= 50);
+		score = sh_quality(&n->link[anchor]) - sh_quality(l);
+		if (poor >= 2 && score >= 150 && score > best) {
+			best = score;
+			*next = current & ~(1 << i);
+		}
+	}
+	return best;
+}
+
+static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
+{
+	int next = 0, score = 0, all = SH_ALL(n->count), i, healthy = 0;
+	if (n->owned && n->requested == all && sh_matches(n, all)) {
+		n->owned = n->pending = 0;
+		n->wait = c->cooldown;
+	}
+	if (n->owned && (!fresh || !c->enabled || !sh_matches(n, n->requested))) {
+		if (!n->pending)
+			n->wait = 0; /* recovery bypasses normal cooldown */
+		n->pending = 1;
+	}
+	if (n->owned && !n->pending) {
+		for (i = 0; i < n->count; i++) {
+			struct sh_link *l = &n->link[i];
+			if ((n->requested & (1 << i)) && (c->mode != 1 || c->anchor == i) &&
+			    l->rssi > -78 && l->txop > c->low &&
+			    l->retry >= 0 && l->retry < c->retry)
+				healthy = 1;
+		}
+		/* Abort on sustained idle, poor remaining path or a lost anchor. */
+		n->idle = healthy ? 0 : n->idle + 1;
+		if (n->idle >= c->hits) {
+			n->pending = 1;
+			n->wait = 0;
+		}
+	}
+	if (n->wait)
+		n->wait--;
+	else if (n->pending && n->control)
+		sh_request(n, all, c);
+	else if (fresh && c->enabled && !n->pending && (n->owned || sh_matches(n, all)))
+		score = sh_score(n, c, &next);
+	if (!score || n->candidate != next)
+		n->hits = 0;
+	n->candidate = next;
+	if (score && n->hits < c->hits)
+		n->hits++;
+	return n->hits >= c->hits ? score : 0;
+}
+
+static void sh_publish(const struct sh_config *c)
+{
+	char path[] = SH_STATUS ".XXXXXX";
+	int fd = mkstemp(path), i, j, comma = 0, failed;
+	FILE *out;
+	if (fd < 0)
+		return;
+	if (fchmod(fd, 0600) || !(out = fdopen(fd, "w"))) {
+		close(fd);
+		unlink(path);
 		return;
 	}
-
-	SMARTHAUL_TRACE("IPC Receive: %s <<< RCV EVENT >>>\n", buf);
-
-	json_object *rootObj = json_tokener_parse(buf);
-	json_object *cfgObj = NULL;
-	json_object *eidObj = NULL;
-	json_object_object_get_ex(rootObj, "CFG", &cfgObj);
-	json_object_object_get_ex(cfgObj, "eid", &eidObj);
-
-	int EID = 0;
-	struct eventHandler *handler = NULL;
-
-	if(eidObj) {
-		EID = safe_atoi(json_object_get_string(eidObj));
-		for(handler = &SH_CFG_EVENTS[0]; handler->event_id > 0; handler++)
-		{
-			if (handler->event_id == EID)
-			break;
+	fprintf(out, "{\"uptime\":%lld,\"enabled\":%d,\"nodes\":[", sh_time()/1000, c->enabled);
+	for (i = 0; i < SH_NODES; i++) {
+		struct sh_node *n = &nodes[i];
+		char mac[18];
+		if (!n->present)
+			continue;
+		sh_format(&n->report.mac, mac);
+		fprintf(out, "%s{\"mac\":\"%s\",\"control\":%d,\"pending\":%d,\"links\":[",
+			comma ? "," : "", mac, n->control, n->pending);
+		comma = 1;
+		for (j = 0; j < n->count; j++) {
+			struct sh_link *l = &n->link[j];
+			fprintf(out, "%s{\"id\":%d,\"unit\":%d,\"band\":%d",
+				j ? "," : "", l->id, l->unit, l->band);
+			if (l->rssi)
+				fprintf(out, ",\"rssi\":%d", l->rssi);
+			if (l->txop >= 0)
+				fprintf(out, ",\"txop\":%d,\"obss\":%d", l->txop, l->obss);
+			if (l->retry >= 0)
+				fprintf(out, ",\"retry\":%d", l->retry);
+			if (l->tid >= 0)
+				fprintf(out, ",\"tid\":%d", l->tid);
+			if (n->requested && n->control)
+				fprintf(out, ",\"requested\":%d", n->requested & (1 << j) ? SH_FULL : SH_LIMIT);
+			fputc('}', out);
 		}
-
-		if (handler == NULL || handler->event_id < 0)
-			SMARTHAUL_TRACE("no corresponding function pointer(%d)", EID);
-		else
-		{
-			SMARTHAUL_TRACE("process event (%d)\n", EID);
- 			if (!handler->func(smarthaul, buf)) {
-				SMARTHAUL_ERROR("fail to process event(%d)\n", EID);
-			}
-		}
+		fputs("]}", out);
 	}
-
-	json_object_put(rootObj);
+	fputs("]}\n", out);
+	failed = ferror(out);
+	if (fclose(out) || failed || rename(path, SH_STATUS))
+		unlink(path);
 }
 
-int sh_send_tidmap2re(sh_repeater_node_t *dev_info, sh_tidmap_t *tm)
-{
-    int i,j;
-    char re_mac[18], wlc_unitStr[2], json_data[256];
-
-    json_object *root = json_object_new_object();
-    json_object *shObj = json_object_new_object();
-    json_object *mapObj = json_object_new_object();
-
-    for(i = 0; i < dev_info->mlo_info.mlo_num_links; i++){
-        for(j = 0; j < dev_info->mlo_info.mlo_num_links; j++){
-            if(dev_info->mlo_info.mlo_link_info[j].link_id == i){
-                snprintf(wlc_unitStr, sizeof(wlc_unitStr), "%d", dev_info->mlo_info.mlo_link_info[j].wlc_unit);
-                if(tm->tids[j] == 0xff)
-                    json_object_object_add(mapObj, wlc_unitStr, json_object_new_int(256));
-                else   
-                    json_object_object_add(mapObj, wlc_unitStr, json_object_new_int(192));
-            }
-        }
-        
-        snprintf(wlc_unitStr, sizeof(wlc_unitStr), "%d", dev_info->mlo_info.mlo_link_info[i].wlc_unit);
-        if(tm->tids[i] == 0xff)
-            json_object_object_add(mapObj, wlc_unitStr, json_object_new_int(256));
-        else   
-            json_object_object_add(mapObj, wlc_unitStr, json_object_new_int(192));
-    }
-    ether_etoa(dev_info->self_mac.octet,re_mac);
-
-    json_object_object_add(shObj, "eid", json_object_new_int(4));
-    json_object_object_add(shObj, "re_mac", json_object_new_string(re_mac));
-    json_object_object_add(shObj, "tidmap_info", mapObj);
-    json_object_object_add(root, "SMARTHAUL", shObj);    
-
-    memset(json_data, 0, sizeof(json_data));
-	snprintf(json_data, sizeof(json_data), "%s", json_object_to_json_string(root));
-	json_object_put(root);
-
-    return sh_ipc_send_event(CFGMNT_IPC_SOCKET_PATH, &json_data[0]);
-}
-
-int sh_ipc_send_event(const char *ipc_path, char *data)
-{
-    int fd, length;
-	int ret = -1;
-	struct sockaddr_un addr_un;
-
-	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) < 0) {
-		SMARTHAUL_ERROR("ipc socket error!\n");
-		goto error;
-	}
-
-	memset(&addr_un, 0, sizeof(addr_un));
-	addr_un.sun_family = AF_UNIX;
-	snprintf(addr_un.sun_path, sizeof(addr_un.sun_path), ipc_path);
-	if (connect(fd, (struct sockaddr *)&addr_un, sizeof(addr_un)) < 0) {
-		SMARTHAUL_ERROR("ipc connect error\n");
-		goto error;
-	}
-
-	SMARTHAUL_TRACE("IPC Send: %s  <<< SEND EVENT >>>\n", data);
-
-	length = write(fd, data, strlen(data));
-
-        if(length < 0) {
-                SMARTHAUL_ERROR("[%s:(%d)] ERROR writing:%s.\n", __FUNCTION__, __LINE__, strerror(errno));
-                goto error;
-        }
-
-	ret = SH_OK;
-
-error:
-        close(fd);
-        return ret;
-}
-
-int sh_sta_add(void *arg, char *data)
-{
-    smarthaul_t *smarthaul = (smarthaul_t *)arg;
-    sh_dev_info_t *new_dev;
-    new_dev = calloc(1, sizeof(sh_dev_info_t));
-
-    if(!sh_process_ipc_data(new_dev, data)){
-        return 0;
-    }
-	sh_add_dev2list(smarthaul, new_dev);
-
-    free(new_dev);
-    return 1;
-}
-
-int sh_sta_upd(void *arg, char *data)
-{ 
-    smarthaul_t *smarthaul = (smarthaul_t *)arg;
-    sh_repeater_node_t *curr;
-    sh_root_info_t* root_info = (sh_root_info_t *)smarthaul->dev_info;
-    sh_dev_info_t *new_dev;
-    new_dev = calloc(1, sizeof(sh_dev_info_t));
-    char new_mac[18], list_mac[18];
-    sh_process_ipc_data(new_dev, data);
-
-    ether_etoa(new_dev->self_mac.octet, new_mac);
-    curr = root_info->rpt_list;
-    while(curr){
-        ether_etoa(curr->self_mac.octet, list_mac);
-        if(!strcmp(new_mac, list_mac)){
-            SMARTHAUL_TRACE("Update mlo info of %s\n", new_mac);
-            if(!memcmp(&curr->mlo_info, &new_dev->mlo_info, sizeof(sh_mlo_info_t))){
-                SMARTHAUL_TRACE("No info of %s need to update\n", new_mac);
-                return 1;
-            }
-            if (curr == active_bh){
-                sh_deactivate_bh(smarthaul, curr);
-                memcpy(&curr->mlo_info, &new_dev->mlo_info, sizeof(sh_mlo_info_t));
-                sh_activate_bh(smarthaul, curr, &root_info->local_dev);
-            }
-            else    
-                memcpy(&curr->mlo_info, &new_dev->mlo_info, sizeof(sh_mlo_info_t));
-
-            free(new_dev);
-            return 1;
-        }
-        else{
-            curr = curr->next;
-        }    
-    }
-
-    SMARTHAUL_TRACE("No match node in rpt list, adding dev to list instead of updating\n");
-    sh_add_dev2list(smarthaul, new_dev);
-
-    free(new_dev);
-    return 1;
-}
-
-int sh_sta_del(void *arg, char *data)
-{
-    smarthaul_t *smarthaul = (smarthaul_t *)arg;
-    sh_root_info_t* root_info = (sh_root_info_t *)smarthaul->dev_info;
-    sh_repeater_node_t *curr, *pre = NULL;
-    char del_mac[18], list_mac[18];
-
-    json_object *rootObj = json_tokener_parse(data);
-    json_object *cfgObj = NULL;
-    json_object *re_macObj = NULL;
-    
-    if(rootObj == NULL){
-        SMARTHAUL_ERROR("fail to parsing json");
-        return 0;
-    }
-
-    json_object_object_get_ex(rootObj, "CFG", &cfgObj);
-    json_object_object_get_ex(cfgObj, "re_mac", &re_macObj);
-    snprintf(del_mac, sizeof(del_mac), json_object_get_string(re_macObj));
-    json_object_put(rootObj);
-
-    curr = root_info->rpt_list;
-    while(curr){
-        ether_etoa(curr->self_mac.octet, list_mac);
-        if(!strcmp(del_mac, list_mac)){
-            SMARTHAUL_TRACE("Delete all info of %s\n", del_mac);
-            //Delete the node from list
-            if(curr == root_info->rpt_list)
-                root_info->rpt_list = curr -> next;
-            else 
-                pre -> next = curr->next;
-
-            root_info->num_repeaters--;
-            CLRBIT(sh_idx_bitvec, curr->sh_idx);
-            dump_sh(smarthaul);
-
-            //Stop the algo if the node is the active_bh
-            // if (curr == active_bh){
-                sh_deactivate_bh(smarthaul, curr);
-                //Activate the algo if there is node in list
-                // if (root_info->rpt_list) {
-			    //     sh_activate_bh(smarthaul, root_info->rpt_list,
-				//         &root_info->local_dev);
-		        // }
-            // }
-            free(curr);
-            return 1;
-        }
-        else{
-            pre = curr;
-            curr = curr->next;
-        }    
-    }
-    SMARTHAUL_TRACE("%s not found. No RE be deleted\n", del_mac);
-    return 0;
-}
-
-int sh_process_ipc_data(sh_dev_info_t *new_dev, char *data)
-{
-    int cnt = 0;
-    char cap_bssid[18], mld_mac[18], re_mac[18]/*, wlc_unitStr[2]*/;
-
-    json_object *rootObj = json_tokener_parse(data);
-	json_object *cfgObj = NULL;
-    json_object *re_macObj = NULL;
-    json_object *dev_infoObj = NULL;
-    json_object *mld_macObj = NULL;
-    json_object *map_unitObj = NULL;
-    json_object *mlo_link_infoObj = NULL;
-    //json_object *wlc_unitObj = NULL;
-    json_object *pap_bssidObj = NULL;
-
-    if(rootObj == NULL){
-        SMARTHAUL_ERROR("fail to parsing json");
-        return 0;
-    }
-
-    json_object_object_get_ex(rootObj, "CFG", &cfgObj);
-    json_object_object_get_ex(cfgObj, "re_mac", &re_macObj);
-    json_object_object_get_ex(cfgObj, "device_info", &dev_infoObj);
-    json_object_object_get_ex(dev_infoObj, "mld_mac", &mld_macObj);
-    json_object_object_get_ex(dev_infoObj, "map_unit", &map_unitObj);
-    json_object_object_get_ex(dev_infoObj, "mlo_link_info", &mlo_link_infoObj);
-
-    snprintf(re_mac, sizeof(re_mac), json_object_get_string(re_macObj));
-    ether_atoe(re_mac, new_dev->self_mac.octet);
-    snprintf(mld_mac, sizeof(mld_mac), json_object_get_string(mld_macObj));
-    ether_atoe(mld_mac, new_dev->mlo_info.self_mld_addr.octet);
-    //char *map_wlc_unit = json_object_get_string(json_object_object_get(root, "map_unit"));
-    //idk where it should be for now
-
-    json_object_object_foreach(mlo_link_infoObj, key, value){
-        json_object_object_get_ex(value, "pap_bssid", &pap_bssidObj);
-        SMARTHAUL_TRACE("pap :%s\n", json_object_to_json_string(pap_bssidObj));
-        snprintf(cap_bssid, sizeof(cap_bssid), json_object_get_string(pap_bssidObj));
-        ether_atoe(cap_bssid, new_dev->mlo_info.mlo_link_info[cnt].pap_bssid.octet);
-        new_dev->mlo_info.mlo_link_info[cnt].wlc_unit = safe_atoi(key);
-        new_dev->mlo_info.mlo_link_info[cnt].link_id = cnt; 
-        cnt++;    
-    }
-
-    new_dev->mlo_info.mlo_num_links = cnt;
-
-    return cnt;
-}
-
-void sh_add_dev2list(smarthaul_t *smarthaul, sh_dev_info_t *new_dev)
-{
-	sh_root_info_t* root_info = (sh_root_info_t *)smarthaul->dev_info;
-	sh_repeater_node_t *new_node;
-	int i,j;
-
-	SMARTHAUL_TRACE("New added device info\n");
-	dump_sh_dev_info(new_dev);
-
-    new_node = calloc(1, sizeof(sh_repeater_node_t));
-	memcpy(&new_node->mlo_info, &new_dev->mlo_info, sizeof(sh_mlo_info_t));
-	eacopy(new_dev->self_mac.octet, new_node->self_mac.octet);
-	for(i = 0; i < root_info->local_dev.mlo_info.mlo_num_links; i++){
-		for(j = 0; j < root_info->local_dev.mlo_info.mlo_num_links; j++){
-			if(!eacmp(&root_info->local_dev.mlo_info.mlo_link_info[i].pap_bssid, &new_dev->mlo_info.mlo_link_info[j].pap_bssid)){
-				memcpy(&new_node->mlo_info.mlo_link_info[i], &new_dev->mlo_info.mlo_link_info[j], sizeof(sh_mlo_link_info_t));
-				new_node->mlo_info.mlo_link_info[i].link_id = i;
-				continue;
-			}
-		}
-	}
-	for (i = 0; i < SH_IDX_MASK_LEN * NBBY; i++) {
-		if (ISCLR(sh_idx_bitvec, i)) {
-			new_node->sh_idx = i;
-			SETBIT(sh_idx_bitvec, i);
-			break;
-		}
-	}
-	//ASSERT(i != SH_IDX_MASK_LEN * NBBY);
-
-	if (root_info->rpt_list == NULL) {
-        root_info->rpt_list = new_node;
-    } else {
-        new_node->next = root_info->rpt_list;
-        root_info->rpt_list = new_node;
-    }
-    root_info->num_repeaters++;
-
-    SMARTHAUL_TRACE("Dumping smarthaul info\n");
-    dump_sh(smarthaul);
-
-	// if (active_bh == NULL) {
-		/* No active link. Record this one for optimization */
-		SMARTHAUL_TRACE("Activate SH bSta with MLD: " MACF "\n",
-            ETHER_TO_MACF(new_node->mlo_info.self_mld_addr));
-		sh_activate_bh(smarthaul, new_node, &root_info->local_dev);
-	// } else {
-		/* If new repeater is user preferred for SH link optimzation,
-		*  evict current active one and add new one.
-		*/
-		/*if (!eacmp(&new_node->mlo_info.self_mld_addr, &sh_usr_cfg_mld)) {
-			SMARTHAUL_TRACE("Deactive SH bSta with MLD: " MACF "\n",
-				ETHER_TO_MACF(active_bh->mlo_info.self_mld_addr));
-			sh_deactivate_bh(smarthaul, active_bh);
-
-			SMARTHAUL_TRACE("Activate SH bSta with MLD: " MACF "\n",
-				ETHER_TO_MACF(new_node->mlo_info.self_mld_addr));
-			sh_activate_bh(smarthaul, new_node, &root_info->local_dev);
-		}*/
-	// }
-}
-
-int sh_activate_bh(smarthaul_t *smarthaul, sh_repeater_node_t *new_dev,
-	sh_dev_info_t *local_dev)
-{
-	int ret = SH_OK;
-
-	if (!sh_stopped) {
-		//ASSERT(!timer_running);
-		SMARTHAUL_SYSLOG("Add bSta: " MACF ", smart haul index : %d\n",
-			ETHER_TO_MACF(new_dev->self_mac), new_dev->sh_idx);
-
-		ret = sh_add_bh(new_dev->sh_idx, &local_dev->mlo_info, &new_dev->mlo_info);
-		if (ret != SH_OK)
-			return ret;
-
-		ret = sh_add_timer((int)algo_info->cycle_ms);
-
-		if (ret != SH_OK) {
-			sh_del_bh(new_dev->sh_idx);
-			SMARTHAUL_ERROR("Can't set timer. SH feature is not working\n");
-			ret = SH_ERROR;
-		} else {
-			// active_bh = new_dev;
-			ret = SH_OK;
-		}
-	} else {  /* for stoping smarthual */
-		// active_bh = new_dev;
-		timer_running = FALSE;
-		ret = SH_OK;
-	}
-	return ret;
-}
-
-void sh_deactivate_bh(smarthaul_t *smarthaul, sh_repeater_node_t *rpt_node)
-{
-	/* IMPORTNANT: set active bh to NULL before remove timer */
-	int ret = SH_OK;
-	// ASSERT(rpt_node == active_bh);
-	if (!sh_stopped) {
-		SMARTHAUL_SYSLOG("Del bSta: " MACF " smart haul index : %d\n",
-			ETHER_TO_MACF(rpt_node->self_mac), rpt_node->sh_idx);
-		sh_del_bh(rpt_node->sh_idx);
-		active_bh = NULL; /* Reset active repeater */
-		ret = sh_remove_timer();
-		if (ret == SH_OK)
-			timer_running = FALSE;
-	}
-}
-
-static int sh_mbh_add_link(struct sh_mbh *mbh, int link_id, const sh_mlo_link_info_t *li)
-{
-	struct sh_link *sl = &mbh->link[link_id];
-
-	//ASSERT(link_id < MAX_MLO_LINKS);
-	if (sl->valid)
-		return SH_ERROR;
-
-	sl->link_id = link_id;
-	sl->wlc_unit = li->wlc_unit;
-	//sl->chspec = li->chspec;
-	sl->band_ix = li->bandidx;
-	sl->mbh = mbh;
-
-	mbh->cfg_linkset |= (1 << link_id);
-	mbh->link_cnt++;
-
-	sl->valid = TRUE;
-	SMARTHAUL_TRACE("mbh %d add link %u, wl %u, band_ix%u\n", mbh->ix, link_id,
-			sl->wlc_unit, sl->band_ix);
-	return SH_OK;
-}
-
-static int sh_bh_add_links(struct sh_mbh *mbh)
-{
-	const sh_mlo_info_t *mi = mbh->mlo_info;
-	const sh_mlo_link_info_t *li;
-	int i, err = SH_OK;
-
-	//ASSERT(mi->mlo_num_links < MAX_MLO_LINKS);
-	for (i = 0; i < mi->mlo_num_links; i++) {
-		li = &mi->mlo_link_info[i];
-		err = sh_mbh_add_link(mbh, i, li);
-		if (err) {
-			SMARTHAUL_ERROR("mbh %d failed to add link %u, err %d\n",
-					mbh->ix, i, err);
-			return err;
-		}
-
-	}
-
-	mbh->cur_linkset = mbh->cfg_linkset;
-	mbh->can_linkset = mbh->cfg_linkset;
-	SMARTHAUL_INFO("mbh %d added %d links, linkset %x\n", mbh->ix,
-			mbh->link_cnt, mbh->cfg_linkset);
-	return SH_OK;
-}
-
-int sh_add_bh(uint32 sh_idx, const sh_mlo_info_t *bap, const sh_mlo_info_t *bsta)
-{
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *ap_bh =  NULL, *sta_bh = NULL;
-	int err = SH_OK;
-
-	SMARTHAUL_TRACE("sh_idx %d, bap %p, bsta %p\n", sh_idx, bap, bsta);
-
-	/* sanity check, no duplicate sh bh is allowed */
-	if (sh_algo_find_mbh_by_ix(sh_idx)) {
-		SMARTHAUL_ERROR("duplicate sh_idx %d\n", sh_idx);
-		return SH_ERROR;
-	}
-
-	//ASSERT(bap);
-	ap_bh = calloc(1, sizeof(*ap_bh));
-	if (!ap_bh)
-		return SH_NOMEM;
-
-	if (bsta) {
-		sta_bh = calloc(1, sizeof(*sta_bh));
-		if (!sta_bh) {
-			free(ap_bh);
-			return SH_NOMEM;
-		}
-	}
-
-	ap_bh->algo = algo;
-	ap_bh->ix = sh_idx;
-	ap_bh->mlo_info = bap;
-	ap_bh->is_bap = TRUE;
-	ap_bh->exp_cnt = 0;
-	ap_bh->red_cnt = 0;
-	err = sh_bh_add_links(ap_bh);
-	if (err)
-		goto exit;
-
-	if (sta_bh) {
-		sta_bh->algo = algo;
-		sta_bh->ix = sh_idx;
-		sta_bh->mlo_info = bsta;
-		sta_bh->is_bap = FALSE;
-		err = sh_bh_add_links(sta_bh);
-		if (err)
-			goto exit;
-	}
-	ap_bh->bsta = sta_bh;
-
-	/* anchar initialization */
-	if (algo->info.anchor_band)
-		sh_mbh_fix_anchor_band(ap_bh, algo->info.anchor_band);
-
-	/* set up the bap lists */
-	ap_bh->next = algo->mbh;
-	algo->mbh = ap_bh;
-	algo->mbh_cnt++;
-	SMARTHAUL_TRACE("mbh_cnt %d\n", algo->mbh_cnt);
-	if (algo->mbh->link[2].band_ix == 2) { //if bh has 2G band, remove it as default
-		sh_tidmap_t tm;
-		algo->mbh->cur_linkset &= ~(1 << 2);
-		SMARTHAUL_TRACE("mbh %d has 2G link, set linkset to %x\n", algo->mbh->ix, algo->mbh->cur_linkset);
-		sh_mbh_get_tidmap(algo->mbh, algo->mbh->cur_linkset, &tm);
-		sh_tidmap_set(&tm);
-	}
-	return SH_OK;
-
-exit:
-	if (ap_bh) {
-		//ASSERT(!ap_bh->bsta);	/* no dbl free */
-		sh_mbh_free(ap_bh);
-	}
-
-	if (sta_bh)
-		sh_mbh_free(sta_bh);
-
-	SMARTHAUL_ERROR("failed to add bh %d, err %d\n", sh_idx, err);
-	return err;
-}
-
-static void sh_mbh_del_link(struct sh_mbh *mbh, int link_id)
-{
-	struct sh_link *sl = &mbh->link[link_id];
-	//ASSERT(link_id < MAX_MLO_LINKS);
-	mbh->cfg_linkset &= ~(1 << link_id);
-	mbh->link_cnt--;
-	sl->valid = FALSE;
-	SMARTHAUL_TRACE("mbh %d del link %d\n", mbh->ix, link_id);
-}
-
-int sh_del_bh(uint32 sh_idx)
-{
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh, *nlist;
-
-	mbh = sh_algo_find_mbh_by_ix(sh_idx);
-	if (!mbh) {
-		return SH_ERROR;
-	}
-
-	/* detach mbh from the list */
-	nlist = mbh->next;
-	mbh->next = NULL;
-	while (algo->mbh) {
-		struct sh_mbh *cur = algo->mbh;
-		algo->mbh = cur->next;
-
-		/* take the head of algo->mbh, insert into head of nlist */
-		if (cur != mbh) {
-			cur->next = nlist;
-			nlist = cur;
-		} else
-			break;
-	}
-	/* now algo->mbh list only has the mbh to be deleted */
-	algo->mbh = nlist;
-
-	for (int i = 0; i < MAX_MLO_LINKS; i++) {
-		if (mbh->link[i].valid)
-			sh_mbh_del_link(mbh, i);
-	}
-	sh_mbh_free(mbh);
-	algo->mbh_cnt--;
-	return SH_OK;
-}
-
-void sh_mbh_free(struct sh_mbh *mbh)
-{
-	char mld_str[ETHER_ADDR_STR_LEN];
-	ether_etoa((uint8 *)&mbh->mlo_info->self_mld_addr, mld_str);
-	SMARTHAUL_INFO("%p, ix=%d, mld=%s\n", mbh, mbh->ix, mld_str);
-
-	if (mbh->bsta) {
-		sh_mbh_free(mbh->bsta);
-		mbh->bsta = NULL;
-	}
-
-	free(mbh);
-}
-
-static void sh_mbh_fix_anchor_band(struct sh_mbh *mbh, uint8 band)
-{
-	mbh->anchor_link = band;
-}
-
-static struct sh_mbh *sh_algo_find_mbh_by_ix(int mbh_ix)
-{
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh = algo->mbh;
-
-	while (mbh) {
-		if (mbh->ix == mbh_ix)
-			return mbh;
-		mbh = mbh->next;
-	}
-
-	return NULL;
-}
-
-int sh_mbh_chanim_stats_upd(uint32 sh_idx)
-{
-	struct sh_mbh *mbh;
-	int i, ret = SH_OK;
-	uint8 txop, obss, inbss, tx;
-	uint8 nocat, nopkt;
-
-	mbh = sh_algo_find_mbh_by_ix(sh_idx);
-	if (!mbh) {
-		SMARTHAUL_ERROR("no bh for ix %d\n", sh_idx);
-		return SH_ERROR;
-	}
-
-	for (i = 0; i < mbh->link_cnt; i++){
-		/* sysdeps */
-#if defined (RTCONFIG_HND_ROUTER_BE_4916)
-		ret = sh_get_chanim_stats(&txop, &obss, &inbss, &tx, &nocat, &nopkt, mbh->link[i].wlc_unit);
-#else
-		ret = sh_get_chanim_stats(&txop, &obss, &inbss, &tx, mbh->link[i].wlc_unit);
-		nocat = 0;
-		nopkt = 0;
-#endif
-		if (ret == SH_OK){
-			mbh->link[i].stats.txop = txop;
-			mbh->link[i].stats.obss = obss;
-			mbh->link[i].stats.inbss = inbss;
-			mbh->link[i].stats.tx = tx;
-			mbh->link[i].stats.nocat = nocat;
-			mbh->link[i].stats.nopkt = nopkt;
-			SMARTHAUL_INFO("mbh %d link%d wl%d %dG, txop %d, obss %d, tx%d, inbss %d, nocat %d, nopkt %d\n",
-							sh_idx, i, mbh->link[i].wlc_unit, mbh->link[i].band_ix,
-							mbh->link[i].stats.txop, mbh->link[i].stats.obss, mbh->link[i].stats.tx,
-							mbh->link[i].stats.inbss, mbh->link[i].stats.nocat, mbh->link[i].stats.nopkt);
-		}
-	}
-	return ret;
-}
-
-static void sh_dbg_dump_chanim(struct sh_mbh *mbh)
-{
-	struct sh_link *sl;
-	int i;
-	for (i = 0; i < mbh->link_cnt; i++) {
-		sl = &mbh->link[i];
-		SMARTHAUL_DBGLOG("mbh %d link%d wl%d %dG, txop %d, obss %d, tx%d, inbss %d, nocat %d, nopkt %d, retries %.1f%%\n",
-			sl->mbh->ix, sl->link_id, sl->wlc_unit, sl->band_ix,
-			sl->stats.txop, sl->stats.obss, sl->stats.tx, sl->stats.inbss, sl->stats.nocat, sl->stats.nopkt, sl->stats.retries);
-	}
-}
-
-int sh_mbh_bs_data_upd(uint32 sh_idx)
-{
-	return 0;
-}
-
-int sh_mbh_scb_upd(uint32 sh_idx)
-{
-	struct sh_mbh *mbh;
-	struct sh_link *sl;
-	int i;
-	uint32 ntx[MAX_MLO_LINKS];
-	uint32 nrx[MAX_MLO_LINKS];
-	int rssi[MAX_MLO_LINKS];
-	mbh = sh_algo_find_mbh_by_ix(sh_idx);
-	if (!mbh) {
-		SMARTHAUL_ERROR("no bh for ix %d\n", sh_idx);
-		return SH_ERROR;
-	}
-#if defined (RTCONFIG_HND_ROUTER_BE_4916)
-	sh_get_mlo_scb_stats(ntx, nrx, rssi, &mbh->bsta->mlo_info->self_mld_addr, mbh->link[0].wlc_unit);
-	for (i = 0; i < mbh->mlo_info->mlo_num_links; i++) {
-		sl = &mbh->link[i];
-
-		sl->stats.last_ntx = sl->stats.ntx;
-		sl->stats.last_nrx = sl->stats.nrx;
-
-		sl->stats.ntx = ntx[i];
-		sl->stats.nrx = nrx[i];
-		sl->stats.rssi = rssi[i];
-
-		SMARTHAUL_INFO("mbh %d link%d wl%d %dG, ntx: %d, nrx: %d, rssi: %d\n",
-						sh_idx, i, mbh->link[i].wlc_unit, mbh->link[i].band_ix, sl->stats.ntx, sl->stats.nrx, sl->stats.rssi);
-		sl->stats.flags |= SH_STATS_FLAG_SCB;
-	}
-	return SH_OK;
-#else
-	/* collect throughput */
-	return SH_OK;
-#endif
-}
-
-static void sh_collect_stats(void)
-{
-	/* TBD: add a for loop to collect all mbh stats, such like mbh->next */
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh = algo->mbh;
-	while (mbh) {
-		/* chanim_stat collcting */
-		/* txop obss inbss tx nocat nopkt*/
-		sh_mbh_chanim_stats_upd(mbh->ix);
-
-		/* bs_data collecting */
-		/* retry */
-#if defined (RTCONFIG_HND_ROUTER_BE_4916)
-		sh_mbh_bs_data_upd(mbh->ix);
-#endif
-		/* mlo_scb data collecting */
-		/* ntx nrx last_ntx last_nrx*/
-		sh_mbh_scb_upd(mbh->ix);
-		mbh = mbh->next;
-	}
-	sh_algo_run();
-}
-
-int sh_add_timer(int cycle_ms)
-{
-	struct itimerval timer;
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh = algo->mbh;
-	if (!timer_running) {
-		SMARTHAUL_TRACE("Start stats collection timer at intevals (us): %d\n", cycle_ms);
-		timer.it_interval.tv_sec = cycle_ms / 1000;
-		timer.it_interval.tv_usec = 0;
-		timer.it_value.tv_sec = cycle_ms / 1000;
-		timer.it_value.tv_usec = 0;
-		setitimer(ITIMER_REAL, &timer, NULL);
-		timer_running = TRUE;
-		return SH_OK;
-	}
-	else if (mbh) {
-		SMARTHAUL_TRACE("Already have active backhaul and timer is running\n");
-		return SH_OK;
-	}
-	else {
-		SMARTHAUL_ERROR("No active backhaul but timer is running!\n");
-		return SH_ERROR;
-	}
-}
-
-int sh_remove_timer(void)
-{
-	struct itimerval timer;
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh = algo->mbh;
-	if (timer_running && !mbh) {
-		SMARTHAUL_TRACE("No one using timer, stop it\n");
-		timer.it_interval.tv_sec = 0;
-		timer.it_interval.tv_usec = 0;
-		timer.it_value.tv_sec = 0;
-		timer.it_value.tv_usec = 0;
-		setitimer(ITIMER_REAL, &timer, NULL);
-		timer_running = FALSE;
-		return SH_OK;
-	}
-	else if (timer_running) {
-		SMARTHAUL_TRACE("Still have active backahul using timer, keep it\n");
-		return SH_ERROR;
-	}	
-	else {
-		SMARTHAUL_ERROR("No timer is running\n");
-		return SH_ERROR;
-	}
-}
-
-/* Dump of remote device record in the root AP */
-void dump_sh_rpt_list(sh_root_info_t *root_info)
+static int sh_unique(struct sh_node *n)
 {
 	int i;
-	sh_repeater_node_t *curr = root_info->rpt_list;
-
-	SMARTHAUL_PRINT("Number of smart haul capable repeaters: %d\n", root_info->num_repeaters);
-
-	while (curr) {
-		SMARTHAUL_PRINT("Self  MLD address: " MACF " num links: %d\n",
-			ETHER_TO_MACF(curr->mlo_info.self_mld_addr), curr->mlo_info.mlo_num_links);
-		for (i = 0; i < curr->mlo_info.mlo_num_links; i++) {
-			SMARTHAUL_PRINT("wlc_unit: %d, link %d, pap bssid: " MACF "\n",
-				curr->mlo_info.mlo_link_info[i].wlc_unit, curr->mlo_info.mlo_link_info[i].link_id, ETHER_TO_MACF(curr->mlo_info.mlo_link_info[i].pap_bssid));
-		}
-		curr = curr->next;
-	}
+	for (i = 0; i < SH_NODES; i++)
+		if (&nodes[i] != n && nodes[i].present &&
+		    sh_equal(&n->report.mld, &nodes[i].report.mld))
+			return 0;
+	return 1;
 }
 
-/* Dump device info */
-void dump_sh_dev_info(sh_dev_info_t *dev)
+static void sh_tick(const struct sh_config *c, int reset)
 {
-	int i;
-
-	SMARTHAUL_PRINT("Self MAC assress" MACF ", Self MLD address: " MACF " num links: %d\n",
-		ETHER_TO_MACF(dev->self_mac),
-		ETHER_TO_MACF(dev->mlo_info.self_mld_addr),
-		dev->mlo_info.mlo_num_links);
-	for (i = 0; i < dev->mlo_info.mlo_num_links; i++) {
-		SMARTHAUL_PRINT("wlc_unit: %d, link %d, pap bssid: " MACF "\n",
-			dev->mlo_info.mlo_link_info[i].wlc_unit, dev->mlo_info.mlo_link_info[i].link_id, ETHER_TO_MACF(dev->mlo_info.mlo_link_info[i].pap_bssid));
+	static struct sh_snapshot snap;
+	wl_mlo_info_v1_t *m = NULL;
+	struct sh_node *best = NULL;
+	int i, score, high = 0, read = 0;
+	for (i = 0; i < SH_NODES; i++) {
+		struct sh_node *n = &nodes[i];
+		int fresh;
+		if (!n->present)
+			continue;
+		if (!read) {
+			m = sh_read(&snap);
+			read = 1;
+		}
+		if (reset)
+			memset(n->link, 0, sizeof(n->link));
+		fresh = sh_sample(n, &snap, m);
+		if (!sh_unique(n))
+			n->control = fresh = 0;
+		score = sh_prepare(n, c, fresh);
+		if (score > high) {
+			best = n;
+			high = score;
+		}
 	}
+	/* At most one discretionary change per cycle across the mesh.
+	 * Safety restores are independent and are never queued behind it. */
+	if (best && sh_configure().enabled)
+		sh_request(best, best->candidate, c);
+	sh_publish(c);
 }
 
-/* Dump whole info */
-void dump_sh(smarthaul_t *smarthaul)
+static void sh_release(struct sh_node *n)
 {
-	sh_dev_info_t *dev_info = NULL;
-	sh_root_info_t *root_info = NULL;
+	static struct sh_snapshot snap;
+	struct sh_config c = sh_configure();
+	if (!n->owned || !sh_unique(n))
+		return;
+	sh_sample(n, &snap, sh_read(&snap));
+	if (!n->control || !sh_request(n, SH_ALL(n->count), &c))
+		syslog(LOG_WARNING, "smarthaul: cannot confirm topology or request full map on removal");
+}
 
-	if (nvram_get_int("re_mode") != 1) {
-		root_info = (sh_root_info_t *)smarthaul->dev_info;
-		SMARTHAUL_PRINT("Root AP agent device dump: \n");
-		//ASSERT(root_info);
-		if (root_info) {
-			dev_info = &root_info->local_dev;
+static void sh_event(json_object *root)
+{
+	json_object *cfg = sh_get(root, "CFG");
+	struct sh_report report = {0};
+	struct sh_node *n = NULL, *empty = NULL;
+	int i, eid = sh_int(cfg, "eid");
+	if (eid < 1 || eid > 3 || !sh_mac(sh_get(cfg, "re_mac"), &report.mac))
+		return;
+	for (i = 0; i < SH_NODES; i++) {
+		if (!nodes[i].present)
+			empty = &nodes[i];
+		else if (sh_equal(&nodes[i].report.mac, &report.mac))
+			n = &nodes[i];
+	}
+	if (eid == 3) {
+		if (n) {
+			sh_release(n);
+			memset(n, 0, sizeof(*n));
 		}
+		return;
+	}
+	if (!sh_parse(sh_get(cfg, "device_info"), &report)) {
+		/* Do not steer from a stale report after a partial update. */
+		if (n) {
+			n->report.count = n->count = n->control = n->hits = 0;
+			n->pending = n->owned;
+			memset(n->link, 0, sizeof(n->link));
+		}
+		return;
+	}
+	if (!n)
+		n = empty;
+	if (!n || (n->present && !memcmp(&n->report, &report, sizeof(report))))
+		return;
+	/* A changed identity must never receive the old peer's pending
+	 * mapping. If only the report changed, revalidate before reopening. */
+	if (!n->present || !sh_equal(&n->report.mld, &report.mld)) {
+		if (n->owned)
+			syslog(LOG_WARNING, "smarthaul: MLD changed, retiring old request without replay");
+		memset(n, 0, sizeof(*n));
 	} else {
-		dev_info = (sh_dev_info_t *)smarthaul->dev_info;
-		SMARTHAUL_PRINT("Repeater AP agent device dump: \n");
+		n->pending = n->owned;
+		n->count = n->control = n->hits = n->requested = n->wait = 0;
+		memset(n->link, 0, sizeof(n->link));
 	}
-
-	if (dev_info == NULL) {
-		SMARTHAUL_PRINT("dev_info is NULL. Not a MLO device\n");
-		return;
-	}
-	dump_sh_dev_info(dev_info);
-	if (root_info) {
-		dump_sh_rpt_list(root_info);
-	}
+	n->present = 1;
+	n->report = report;
 }
 
-int sh_init(smarthaul_t *smarthaul)
+static void sh_receive(int fd)
 {
-	int ret = SH_OK;
-	sh_mlo_info_t* sh_mlo_info;
-	sh_root_info_t* root_info;
-	sh_dev_info_t* dev_info;
-	int i;
-
-	/* Allocate memory */
-	bzero(sh_idx_bitvec, sizeof(sh_idx_bitvec));
-	active_bh = NULL;
-	
-	smarthaul->dev_info = calloc(1, sizeof(sh_root_info_t));
-	if (smarthaul->dev_info == NULL) {
-		return SH_NOMEM;
-	}
-	root_info = (sh_root_info_t *) smarthaul->dev_info;
-	sh_mlo_info = &root_info->local_dev.mlo_info;
-	
-	/* MLO checking */
-	/* sysdeps */
-	ret = sh_mlo_support(); /* Return number of MLO link */
-	if (ret == 0) {	/* MLO not support */
-		SMARTHAUL_ERROR("Not a MLO device. Smart Haul is disabled\n");
-		smarthaul->enable_smart_haul = FALSE;
-		free(smarthaul->dev_info);
-		smarthaul->dev_info = NULL;
-		return SH_ERROR;
-	}
-	/* seem like smarthaul now support with only two link, remove this limitation temporary
-	else if (ret < 3) {
-		SMARTHAUL_ERROR("Smart Haul not support dual band MLO\n");
-		smarthaul->enable_smart_haul = FALSE;
-		free(smarthaul->dev_info);
-		smarthaul->dev_info = NULL;
-		return SH_ERROR;
-	}
-	*/
-	else
-		sh_mlo_info->mlo_num_links = ret;
-
-	/* Collection CAP's MLO info */ 
-	/* TBD: Add some sanity check */
-	SMARTHAUL_TRACE("Collecting mlo link info\n");
-	uint8 link_id, wlc_unit, bandidx;
-	for (i = 0; i < sh_mlo_info->mlo_num_links; i++){
-		/* sysdeps */
-		sh_mlo_link_info_collect(&link_id, &wlc_unit, &bandidx, &sh_mlo_info->mlo_link_info[i].pap_bssid, i);
-		sh_mlo_info->mlo_link_info[i].link_id = link_id;
-		sh_mlo_info->mlo_link_info[i].wlc_unit = wlc_unit;
-		sh_mlo_info->mlo_link_info[i].bandidx = bandidx;
-
-		SMARTHAUL_TRACE("MLO link%d info: wl%d, %dG band, mac_addr" MACF "\n", 
-			sh_mlo_info->mlo_link_info[i].link_id,
-			sh_mlo_info->mlo_link_info[i].wlc_unit,
-			sh_mlo_info->mlo_link_info[i].bandidx,
-			ETHER_TO_MACF(sh_mlo_info->mlo_link_info[i].pap_bssid));
-	}
-	
-	SMARTHAUL_TRACE("Calling Smart Haul algorithm initialization routine\n");
-	ret = sh_algo_init((void *)smarthaul);
-	if (ret != SH_OK) {
-		SMARTHAUL_ERROR("Smart Haul algo init failed. Disable Smart Haul");
-		smarthaul->enable_smart_haul = FALSE;
-		free(smarthaul->dev_info);
-		smarthaul->dev_info = NULL;
-		return ret;
-	}
-	/* If nvram includes a user configured repeater MLD, record it */
-	/*if ((nvram_val = nvram_get("sh_algo_mld"))) {
-		if (!ether_atoe(nvram_val, sh_usr_cfg_mld.octet)) {
-			SMARTHAUL_ERROR("Smart haul sh_algo_mld nvram format error\n");
-		}
-	}*/
-	SMARTHAUL_TRACE("Starting to create ipc socket\n");
-	sh_ipc_socket_thread(smarthaul);
-	algo_info = sh_algo_info_get();
-	
-	SMARTHAUL_SYSLOG("Smart Haul initial done, waiting for MLO connection\n");
-	return SH_OK;
-}
-
-int sh_algo_init(void *arg)/* no need callback I guess */
-{
-	struct sh_algo *algo = &g_algo;
-	const static struct sh_ls_algo *ls_algo = &g_sh_ls_algo[0];
-	char *nvram_str;
-	uint8 def_anchor = 0;	/* link 0 */
-
-	bzero(&g_algo, sizeof(g_algo));
-
-	algo->arg = arg;
-
-	/* read nvram into algo info */
-	/* 1: static anchor link, 2: dynamic anchor link, default: 1 */
-	nvram_str = nvram_get("sh_algo_type");
-	algo->info.type = nvram_str ? strtoul(nvram_str, NULL, 0) : 2;
-	if (!algo->info.type) {
-		SMARTHAUL_INFO("Smarthaul algo type 0, disabled\n");
-		return SH_ERROR;
-	} else for (; ls_algo->type; ls_algo++) {
-		if (ls_algo->type == algo->info.type) {
-			algo->ls_algo = ls_algo;
+	char buf[4096];
+	size_t used = 0;
+	long long end = sh_time() + 150;
+	while (!stopping && used < sizeof(buf)-1 && sh_wait(fd, POLLIN, end)) {
+		ssize_t got = recv(fd, buf + used, sizeof(buf)-1-used, MSG_DONTWAIT);
+		json_object *root;
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		used += got;
+		buf[used] = 0;
+		root = json_tokener_parse(buf);
+		if (root) {
+			sh_event(root);
+			json_object_put(root);
 			break;
 		}
 	}
-	if (!algo->ls_algo) {
-		SMARTHAUL_ERROR("bad algo type %u\n", algo->info.type);
-		return SH_ERROR;
-	}
-
-	if (algo->info.type == 2) /* dynamoc anchor link */
-		def_anchor = 0;
-
-	nvram_str = nvram_get("sh_algo_txop_hi");
-	algo->info.txop_hi = nvram_str ? strtoul(nvram_str, NULL, 0) : 60;
-
-	nvram_str = nvram_get("sh_algo_txop_lo");
-	algo->info.txop_lo = nvram_str ? strtoul(nvram_str, NULL, 0) : 40;
-
-	nvram_str = nvram_get("sh_algo_anchor_band");
-	algo->info.anchor_band = nvram_str ? strtoul(nvram_str, NULL, 0) : def_anchor;
-
-	nvram_str = nvram_get("sh_algo_cycle_ms");
-	algo->info.cycle_ms = nvram_str ? strtoul(nvram_str, NULL, 0) : 3000;
-
-	nvram_str = nvram_get("sh_algo_min_cnt");
-	algo->info.min_cnt = nvram_str ? strtoul(nvram_str, NULL, 0) : 0;
-
-	/* TBD: add sanity check, 0 <= txop <= 100, anchor = 0/1/2/3 */
-	/* Mayby we should rename "anchor band" to "anchor link" */
-
-	SMARTHAUL_INFO("algo type %u, txop: hi %u lo %u, band %u, cycle_ms %d\n",
-			algo->info.type, algo->info.txop_hi, algo->info.txop_lo,
-			algo->info.anchor_band, algo->info.cycle_ms);
-	return SH_OK;
 }
 
-int sh_algo_run(void)
+static int sh_listen(void)
 {
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh = algo->mbh;
-	struct sh_mbh *best_mbh = NULL;
-	sh_tidmap_t tm;
-	uint8 new_linkset UNUSED_VAR;
-	int score, best_score = 0, err = SH_OK;
-	bool cnt_reset_flg = TRUE;
-	static int stop_flg = 0;
-
-    if (nvram_get_int("sh_algo_stop") == 1) {
-        SMARTHAUL_TRACE("sh_algo_stop == 1, skip\n");
-        if (stop_flg == 0){
-            SMARTHAUL_TRACE("first time stop, reset tidmap\n");
-            sh_reset_tidmap();
-            stop_flg = 1;
-        }
-        goto exit;
-    }
-    else
-        stop_flg = 0;
-
-	/* check if there could be a linkset expansion */
-	while (mbh) {
-		err = sh_algo_prep(mbh);
-		if (err) {
-			SMARTHAUL_ERROR("mbh %d prep failed, err=%d\n", mbh->ix, err);
-			goto exit;
-		}
-
-		score = sh_algo_expand_score(mbh);
-
-		if (score > best_score) {
-			SMARTHAUL_TRACE("mbh %d expand score %d beats %d\n", mbh->ix, score, best_score);
-			best_mbh = mbh;
-		}
-
-		mbh = mbh->next;
+	struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = SH_SOCKET };
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd >= 0) {
+		unlink(SH_SOCKET);
+		if (!bind(fd, (void *)&addr, sizeof(addr)) &&
+		    !chmod(SH_SOCKET, 0600) && !listen(fd, 16))
+			return fd;
+		close(fd);
 	}
-
-	if (best_mbh) {
-		mbh = best_mbh;
-		if (++(mbh->exp_cnt) < algo->info.min_cnt){
-			//SMARTHAUL_TRACE("mbh%d expand conut: %d/%d\n", mbh->ix, mbh->exp_cnt, algo->info.min_cnt);
-			mbh->red_cnt = 0;
-			cnt_reset_flg = FALSE;
-			goto exit;
-		}
-		//SMARTHAUL_TRACE("mbh%d expand conut: %d/%d\n", mbh->ix, mbh->exp_cnt, algo->info.min_cnt);
-		new_linkset = sh_algo_expand_linkset(mbh);
-
-		sh_mbh_get_tidmap(mbh, new_linkset, &tm);
-		SMARTHAUL_SYSLOG("cycle %d: mbh %d linkset exp to %x, new tidmap %02x%02x%02x(L0L1L2)\n",
-				algo->cycle, mbh->ix, new_linkset, tm.tids[0],
-				tm.tids[1], tm.tids[2]);
-		sh_dbg_dump_chanim(mbh);
-		sh_tidmap_set(&tm);
-		err = SH_OK;
-		goto exit;
-	}
-
-	ASSERT(best_score == 0);
-	mbh = algo->mbh;
-
-	/* check if there could be a linkset reduction */
-	while (mbh) {
-		score = sh_algo_reduce_score(mbh);
-
-		if (score > best_score) {
-			SMARTHAUL_TRACE("mbh %d reduce score %d beats %d\n", mbh->ix, score, best_score);
-			best_mbh = mbh;
-		}
-
-		mbh = mbh->next;
-	}
-
-	if (best_mbh) {
-		mbh = best_mbh;
-		if (++(mbh->red_cnt) < algo->info.min_cnt){
-			//SMARTHAUL_TRACE("mbh%d reduce conut: %d/%d\n", mbh->ix, mbh->red_cnt, algo->info.min_cnt);
-			mbh->exp_cnt = 0;
-			cnt_reset_flg = FALSE;
-			goto exit;
-		}
-		//SMARTHAUL_TRACE("mbh%d reduce conut: %d/%d\n", mbh->ix, mbh->red_cnt, algo->info.min_cnt);
-		new_linkset = sh_algo_reduce_linkset(mbh);
-
-		sh_mbh_get_tidmap(mbh, new_linkset, &tm);
-		SMARTHAUL_SYSLOG("cycle %d: mbh %d linkset red to %x, new tidmap %02x%02x%02x(L0L1L2)\n",
-				algo->cycle, mbh->ix, new_linkset, tm.tids[0],
-				tm.tids[1], tm.tids[2]);
-		sh_dbg_dump_chanim(mbh);
-		sh_tidmap_set(&tm);
-		err = SH_OK;
-		goto exit;
-	}
-
-exit:
-	/* move the cycle counter */
-	algo->cycle++;
-	SMARTHAUL_TRACE("next cycle is %d\n\n", algo->cycle);
-
-	/*
-	if (cnt_reset_flg){
-		mbh->exp_cnt = 0;
-		mbh->red_cnt = 0;
-	}
-	*/
-	/* all stats have been used, mark it invalid for future cycles */
-	mbh = algo->mbh;
-	while (mbh) {
-		sh_mbh_invalidate_stats(mbh);
-		mbh = mbh->next;
-	}
-	return err;
-}
-
-static void sh_mbh_get_tidmap(struct sh_mbh *mbh, uint8 linkset, sh_tidmap_t *map)
-{
-	sh_link_t *sl;
-	int dis_band = 0;
-	dis_band = nvram_get_int("sh_algo_disable_band");
-	map->sh_idx = mbh->ix;
-	memset(map->tids, 0xF0, sizeof(map->tids));
-
-	for (int i = 0; i < MAX_MLO_LINKS; i++) {
-		sl = &mbh->link[i];
-		//ASSERT(sl->valid);
-		if (sl->band_ix == dis_band){
-			map->tids[i] = 0x00;
-			continue;
-		}
-		else if (sl->band_ix == 2 && !(linkset & (1 << i))) {
-			map->tids[i] = 0x00;
-			continue;
-		}
-		else if (!(linkset & (1 << i)))
-			continue;
-
-		map->tids[i] = 0xFF;
-	}
-}
-
-int sh_tidmap_set(sh_tidmap_t *tm)
-{
-	int ret = SH_OK;
-	int i;
-	smarthaul_t *smarthaul = &g_smarthaul;
-	sh_root_info_t *root_info = (sh_root_info_t *)smarthaul->dev_info;
-	sh_repeater_node_t *rpt_list = root_info->rpt_list;
-	while(rpt_list){
-		if(rpt_list->sh_idx == tm->sh_idx)
-			break;
-		rpt_list = rpt_list->next;
-	}
-	sh_mlo_info_t *mlo_info = &rpt_list->mlo_info;
-	SMARTHAUL_TRACE("MLD: " MACF "\n",
-            ETHER_TO_MACF(mlo_info->self_mld_addr));
-
-	int num = mlo_info->mlo_num_links;
-
-	/* sysdeps */
-	ret = sh_set_cap_tidmap(num, mlo_info->mlo_link_info[0].wlc_unit, tm->tids, &mlo_info->self_mld_addr);
-	if (ret != SH_OK){
-		SMARTHAUL_ERROR("Setting tidmap on CAP failed!\n");
-	}
-
-	ret = sh_send_tidmap2re(rpt_list, tm);
-	if (ret != SH_OK){
-		SMARTHAUL_ERROR("Setting tidmap on Re failed!\n");
-	}
-	return ret;
-}
-
-int sh_reset_tidmap()
-{
-	struct sh_algo *algo = &g_algo;
-	struct sh_mbh *mbh = algo->mbh;
-	sh_tidmap_t tm;
-	while (mbh) {
-		mbh->cur_linkset = mbh->cfg_linkset;
-		sh_mbh_get_tidmap(mbh, mbh->cfg_linkset, &tm);
-		sh_tidmap_set(&tm);
-		mbh = mbh->next;
-	}
-	return SH_OK;
-}
-
-static void sh_mbh_invalidate_stats(struct sh_mbh *mbh)
-{
-	int i;
-	sh_link_t *sl;
-
-	for (i = 0; i < MAX_MLO_LINKS; i++) {
-		sl = &mbh->link[i];
-		sl->stats.flags = 0;
-	}
-
-	if (mbh->bsta)
-		sh_mbh_invalidate_stats(mbh->bsta);
-}
-
-static int sh_algo_prep(struct sh_mbh *mbh)
-{
-	/* check stats, etc */
-	SMARTHAUL_TRACE("mbh %d current anchor link %d, linkset %x\n",
-			mbh->ix, mbh->anchor_link, mbh->cur_linkset);
-	return g_algo.ls_algo->prep(mbh);
-}
-
-static uint8 sh_algo_expand_linkset(struct sh_mbh *mbh)
-{
-	ASSERT(mbh->can_linkset > mbh->cur_linkset);
-	mbh->cur_linkset = mbh->can_linkset;
-	mbh->change_cycle = mbh->algo->cycle;
-	return mbh->can_linkset;
-}
-
-static int sh_algo_expand_score(struct sh_mbh *mbh)
-{
-	struct sh_algo *algo = &g_algo;
-	uint8 idle_linkset = mbh->cfg_linkset & (~mbh->cur_linkset);
-	int tot_score = 0;
-
-	/* do not expand if changed too soon */
-	if (algo->cycle - mbh->change_cycle < algo->info.min_cycle)
-		return 0;
-
-	mbh->can_linkset = mbh->cur_linkset;
-	for (int i = 0; i < MAX_MLO_LINKS; i++) {
-		int score;
-		uint8 b = 1 << i;
-
-		if ((b & idle_linkset) == 0)
-			continue;
-
-		score = algo->ls_algo->expand_score(mbh, i);
-		if (score > 0)
-			mbh->can_linkset |= b;
-
-		tot_score += score;
-
-	}
-
-	SMARTHAUL_TRACE("mbh %d expand score %d\n", mbh->ix, tot_score);
-	return tot_score;
-}
-
-static uint8 sh_algo_reduce_linkset(struct sh_mbh *mbh)
-{
-	ASSERT(mbh->can_linkset < mbh->cur_linkset);
-	mbh->cur_linkset = mbh->can_linkset;
-	mbh->change_cycle = mbh->algo->cycle;
-	return mbh->can_linkset;
-}
-
-static int sh_algo_reduce_score(struct sh_mbh *mbh)
-{
-	struct sh_algo *algo = &g_algo;
-	int tot_score = 0;
-	uint8 busy_linkset = mbh->cur_linkset;
-
-	/* debounce, mitigate ping pong */
-	if (algo->cycle - mbh->change_cycle < algo->info.min_cycle)
-		return 0;
-
-	/* never exclude the anchor link */
-	busy_linkset &= ~(1 << mbh->anchor_link);
-
-	mbh->can_linkset = mbh->cur_linkset;
-	for (int i = 0; i < MAX_MLO_LINKS; i++) {
-		uint8 b = 1 << i;
-		if ((b & busy_linkset) == 0)
-			continue;
-
-		SMARTHAUL_TRACE("check link %d\n", i);
-		int score = algo->ls_algo->reduce_score(mbh, i);
-		if (score > 0)
-			mbh->can_linkset &= ~b;
-
-		tot_score += score;
-
-	}
-
-	SMARTHAUL_TRACE("mbh %d reduce score %d\n", mbh->ix, tot_score);
-	return tot_score;
-}
-
-static int sh_ls_prep_1(struct sh_mbh *mbh)
-{
-	return SH_OK;
-}
-
-static int sh_ls_expand_score_1(struct sh_mbh *mbh, uint8 link_id)
-{
-	sh_algo_info_t *info = &mbh->algo->info;
-	struct sh_link *sl = &mbh->link[link_id];
-	int score = 0;
-
-	uint8 tx_sum, sum;
-	char *nvram_str;
-	int i;
-	/* expand if a link is idle enough */
-
-	int rssi_threshold;
-	rssi_threshold = nvram_get_int("sh_algo_rssi_lo") ? nvram_get_int("sh_algo_rssi_lo") : -82;
-
-	if (sl->band_ix == 2
-		&& mbh->link[0].stats.rssi > rssi_threshold
-		&& mbh->link[1].stats.rssi > rssi_threshold) {
-		SMARTHAUL_INFO("rssi of 6G(%d) & 5G(%d) are higher than %d, skip 2G expand score calculate\n",
-				mbh->link[0].stats.rssi, mbh->link[1].stats.rssi, rssi_threshold);
-		goto exit;
-	}
-	else if (nvram_get_int("sh_slgo_add_2g") == 1) {
-		score = 100;
-		goto exit;
-	}
-
-	if (sl->stats.txop > info->txop_hi)
-		score = sl->stats.txop - info->txop_hi;
-
-	if (sl->stats.retry_flag == TRUE){
-		sum = 0;
-		nvram_str = nvram_get("sh_algo_tx_sum");
-		tx_sum = nvram_str ? strtoul(nvram_str, NULL, 0) : 20;
-
-		for (i = 0; i < mbh->link_cnt ; i++){
-			sum += mbh->link[i].stats.tx;
-			sum += mbh->link[i].stats.inbss;
-		}
-
-		if (sum > tx_sum) {	/* still transfering data */
-			score = 0;
-			SMARTHAUL_TRACE("Transfring data, high retry link%d can't be added back\n", link_id);
-		}
-		else {
-			sl->stats.retry_flag = FALSE;
-			SMARTHAUL_TRACE("Stop transfring data, high retry link%d is added back\n", link_id);
-		}					
-	}
-
-exit:
-	SMARTHAUL_TRACE("mbh %d link %d, score %d\n", mbh->ix, link_id, score);
-	return score;
-}
-
-static int sh_ls_reduce_score_1(struct sh_mbh *mbh, uint8 link_id)
-{
-	sh_algo_info_t *info = &mbh->algo->info;
-	struct sh_link *sl = &mbh->link[link_id];
-	int score = 0;
-	uint32 obss_score;
-	uint32 algo_obss;
-	uint8 algo_retry;
-	char *nvram_str;
-	bool low_obss = FALSE;
-	bool low_retry = FALSE;
-
-#if defined(RTCONFIG_HND_ROUTER_BE_4916)
-	nvram_str = nvram_get("sh_algo_obss");
-	algo_obss = nvram_str ? strtoul(nvram_str, NULL, 0) : 0;
-	nvram_str = nvram_get("sh_algo_retry");
-	algo_retry = nvram_str ? strtoul(nvram_str, NULL, 0) : 0;
-#else
-	algo_obss = 0;
-	algo_retry = 0;
-#endif
-
-	int rssi_threshold;
-	rssi_threshold = nvram_get_int("sh_algo_rssi_hi") ? nvram_get_int("sh_algo_rssi_hi") : -77;
-
-	if (sl->band_ix == 2
-		&& mbh->link[0].stats.rssi > rssi_threshold
-		&& mbh->link[1].stats.rssi > rssi_threshold) {
-		SMARTHAUL_INFO("rssi of 6G(%d) & 5G(%d) are higher than %d, remove 2G instantly\n",
-				mbh->link[0].stats.rssi, mbh->link[1].stats.rssi, rssi_threshold);
-		score = 100;
-		goto exit;
-	}
-	else if (nvram_get_int("sh_slgo_add_2g") == 1){
-		goto exit;
-	}
-	/* obss checking */
-	if (algo_obss == 0){ /* default mode */
-		if (sl->band_ix == 6){
-			nvram_str = nvram_get("sh_algo_obss_6G");
-#if defined(BQ16_PRO) 
-			algo_obss = nvram_str ? strtoul(nvram_str, NULL, 0) : 6;
-#else
-			algo_obss = nvram_str ? strtoul(nvram_str, NULL, 0) : 3;
-#endif
-			if (sl->stats.obss * algo_obss < sl->stats.tx + sl->stats.inbss){
-				SMARTHAUL_TRACE("link %d obss is too low with multiplier %d\n", link_id, algo_obss);
-				low_obss = TRUE;
-			}
-		}
-		/* if obss is low, removing this link from BH will not help */
-		else {
-			nvram_str = nvram_get("sh_algo_obss_5G");
-			algo_obss = nvram_str ? strtoul(nvram_str, NULL, 0) : 3;
-			if (sl->stats.obss * algo_obss < sl->stats.tx + sl->stats.inbss){
-				SMARTHAUL_TRACE("link %d obss is too low with multiplier %d\n", link_id, algo_obss);
-				low_obss = TRUE;
-			}
-		}
-	}
-#if defined(RTCONFIG_HND_ROUTER_BE_4916)
-	/* Only BRCM models support nocat mode and retry check */
-	else { /* obss + nocat mode */
-		obss_score = (sl->stats.obss + sl->stats.nocat) * algo_obss / 100;
-		if (obss_score < sl->stats.tx + sl->stats.inbss){
-			SMARTHAUL_TRACE("link %d obss+nocat is too low with multiplier %d%%\n", link_id, algo_obss);
-			low_obss = TRUE;
-		}
-	}
-	/* retry checking */
-	if (algo_retry != 0 && link_id == 2){ /* Only check link 2 retry with non-zero algo_retry */
-		if(sl->stats.retries < algo_retry){
-			SMARTHAUL_TRACE("link %d have low retry\n", link_id);
-        	low_retry = TRUE;
-		}
-
-		if (low_obss == TRUE && low_retry == TRUE && link_id == 2){
-			SMARTHAUL_TRACE("link %d have low retry & low obss, skip txop checking\n", link_id);
-			goto exit;
-		}
-	}
-	else {
-		if (low_obss == TRUE){
-			SMARTHAUL_TRACE("link %d have low obss, skip txop checking\n", link_id);
-			goto exit;
-		}
-	}
-
-#endif
-	if (sl->stats.txop < info->txop_lo){
-		score = info->txop_lo - sl->stats.txop;
-		if (algo_retry != 0 && sl->stats.retries > algo_retry && link_id == 2){
-			SMARTHAUL_TRACE("link%d is marked as high retry link\n", link_id);
-			sl->stats.retry_flag = TRUE;
-		}
-		else 
-			sl->stats.retry_flag = FALSE;
-	}
-
-exit:
-	SMARTHAUL_TRACE("mbh %d link %d, score %d\n", mbh->ix, link_id, score);
-	return score;
-}
-
-static uint8 sh_ls_next_anchor_link(struct sh_mbh *mbh)
-{
-	struct sh_algo *algo = &g_algo;
-	uint i, best_score = 0;
-	uint8 best_link = 0;
-
-	ASSERT(mbh->is_bap);
-
-#if defined (RTCONFIG_HND_ROUTER_BE_4916)
-	/* if no stats update, keep the last anchor */
-	/*if (algo->cycle != mbh->stats_cycle) {
-		SMARTHAUL_TRACE("mbh %x stats not updated, %d vs %d\n", mbh->ix,
-				mbh->stats_cycle, algo->cycle);
-		return mbh->anchor_link;
-	}*/
-
-	/* get the link with the highest score, here just use total traffic */
-	for (i = 0; i < MAX_MLO_LINKS; i++) {
-		sh_link_t *sl = &mbh->link[i];
-		uint score;
-
-		if (!sl->valid)
-			continue;
-
-		if (!(sl->stats.flags & SH_STATS_FLAG_SCB)) {
-			SMARTHAUL_TRACE("mbh %x link %d scb stats not updated\n", mbh->ix, i);
-			goto exit;
-		}
-
-		if ((sl->stats.ntx < sl->stats.last_ntx) || (sl->stats.nrx < sl->stats.last_nrx)) {
-			SMARTHAUL_TRACE("mbh %x link %d scb stats overflow\n", mbh->ix, i);
-			goto exit;
-		}
-
-		/* find the highest utilized link */
-		score = sl->stats.ntx - sl->stats.last_ntx + sl->stats.nrx - sl->stats.last_nrx;
-		SMARTHAUL_TRACE("mbh %x link %d scb score is %d (%d - %d + %d - %d)\n", mbh->ix, i, score,
-						sl->stats.ntx, sl->stats.last_ntx, sl->stats.nrx, sl->stats.last_nrx);
-		if (score > best_score) {
-			best_score = score;
-			best_link = i;
-		}
-	}
-
-	SMARTHAUL_TRACE("mbh %x best_link=%d best_score=%d\n", mbh->ix, best_link, best_score);
-	if (best_score && (best_link != mbh->anchor_link)) {
-		SMARTHAUL_INFO("switch anchor_link from %d to %d\n", mbh->anchor_link, best_link);
-		mbh->anchor_link = best_link;
-	}
-#else
-	/* select the best link depends on models */
-	mbh->anchor_link = best_link;
-#endif
-exit:
-	return mbh->anchor_link;
-}
-
-static int sh_ls_prep_2(struct sh_mbh *mbh)
-{
-	struct sh_algo *algo = &g_algo;
-
-	/* if anchor_band is not fixed, find the best link to be the next anchor */
-	if (algo->info.anchor_band) {
-		SMARTHAUL_TRACE("nvram fixed anchor_band %d, skip dynamic selection\n",
-				algo->info.anchor_band);
-		return SH_OK;
-	}
-
-	(void)sh_ls_next_anchor_link(mbh);
-	return SH_OK;
-}
-
-static int sh_ls_expand_score_2(struct sh_mbh *mbh, uint8 link_id)
-{
-	return sh_ls_expand_score_1(mbh, link_id);
-}
-
-static int sh_ls_reduce_score_2(struct sh_mbh *mbh, uint8 link_id)
-{
-	int score = sh_ls_reduce_score_1(mbh, link_id);
-
-	if (score) {
-		/* TBD: add more filters */
-
-		/* if the rest of linkset cannot support the ntx+nrx of this link, set score to 0 */
-
-		/* maybe check obss of the bsta stats? */
-	}
-	//SMARTHAUL_TRACE("mbh %d link %d, score %d\n", mbh->ix, link_id, score);
-	return score;
-}
-
-void sigtermHandler(int sig)
-{
-	sh_reset_tidmap();
-	exit(0);
-}
-
-void timerHandler(int sig){
-	static int disabled = 0;
-	if (nvram_get_int("smarthaul_enable") == 1) {
-		sh_collect_stats();
-		disabled = 0;
-	}
-	else if (disabled == 0) {
-		SMARTHAUL_SYSLOG("Smarthaul algorithm not enable\n");
-		sh_reset_tidmap();
-		disabled = 1;
-	}
+	return -1;
 }
 
 int smarthaul_main(void)
 {
-	smarthaul_t *smarthaul = &g_smarthaul;
-	int ret;
-	char *nvram_val;
-
-	sleep(15); /* sleep for a while, wait for mlo init */
-
-	signal(SIGALRM, timerHandler);
-	signal(SIGTERM, sigtermHandler);
-
-	/* set debug log level */
-	if ((nvram_val = nvram_get("smarthaul_msglevel"))) {
-		smarthaul_debug_level = (uint)strtoul(nvram_val, NULL, 0);
-		smarthaul_debug_level |= SMARTHAUL_DEFAULT_LEVEL;
-		SMARTHAUL_INFO("smarthaul debug level %x\n", smarthaul_debug_level);
-	}
-
-	/* Check if this device is CAP or not */
-	if(nvram_get_int("re_mode") == 1){
-		SMARTHAUL_ERROR("Smart Haul only work on CAP!\n");
+	struct sigaction sa = {0};
+	struct sh_config prev = {0};
+	struct pollfd p = {-1, POLLIN, 0};
+	long long due = 0;
+	int i, ret = 0;
+	if (sh_option("re_mode", 0, 1, 0))
 		return 0;
+	sa.sa_handler = sh_stop;
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGTERM, &sa, NULL) || sigaction(SIGINT, &sa, NULL))
+		return 1;
+	p.fd = sh_listen();
+	if (p.fd < 0)
+		return 1;
+	while (!stopping) {
+		long long left = due - sh_time();
+		int ready;
+		if (left <= 0) {
+			struct sh_config c = sh_configure();
+			if (sh_option("re_mode", 0, 1, 0))
+				break;
+			sh_tick(&c, memcmp(&prev, &c, sizeof(c)) != 0);
+			prev = c;
+			due = sh_time() + c.cycle_ms;
+			continue;
+		}
+		ready = poll(&p, 1, left > 1000 ? 1000 : (int)left);
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+			ret = 1;
+			break;
+		}
+		if (ready > 0 && (p.revents & POLLIN)) {
+			int fd = accept(p.fd, NULL, NULL);
+			if (fd >= 0) {
+				sh_receive(fd);
+				close(fd);
+			} else if (errno != EAGAIN && errno != EINTR) {
+				ret = 1;
+				break;
+			}
+		}
 	}
-
-	SMARTHAUL_TRACE("Start initializing smarthaul\n");
-	ret = sh_init(smarthaul);
-	
-	if (ret != SH_OK)
-		exit(0);
-
-	while (1)
-	{
-		pause();
-	}
-	return 0;
-}
-
-sh_algo_info_t *sh_algo_info_get(void)
-{
-	return &g_algo.info;
+	close(p.fd);
+	unlink(SH_SOCKET);
+	for (i = 0; i < SH_NODES; i++)
+		sh_release(&nodes[i]);
+	unlink(SH_STATUS);
+	return ret;
 }

@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Offline IRQ and backhaul queue tests. All network and radio commands are mocks.
+
+Set BT10_ROOTFS and QEMU_ARM to additionally exercise the firmware's BusyBox.
+"""
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+AFF = ROOT / "asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh"
+QOS = ROOT / "tools/bt10-backhaul-qos.sh"
+FS = Path(os.getenv("BT10_ROOTFS", "/workspace/r3/final/root"))
+ARM = os.getenv("QEMU_ARM", shutil.which("qemu-arm") or "/workspace/deps/usr/bin/qemu-arm")
+BOX = FS / "bin/busybox"
+HAVE_ARM = Path(ARM).is_file() and BOX.is_file()
+TRIAL = ["trial", "wl1", "10000", "15", "--apply"]
+
+# Only these commands are visible to the script besides the listed host utilities.
+MOCK = r"""#!/bin/sh
+case "${0##*/}" in
+nvram)
+    case "$2" in
+        productid) echo BT10 ;;
+        re_mode) if [ "$CASE" = router ]; then echo 0; else echo 1; fi ;;
+        sta_ifnames) echo 'wl0 wl1 wl2' ;;
+        sta_phy_ifnames) if [ "$CASE" = dpsta ]; then echo dpsta; else echo 'wl0 wl1 wl2'; fi ;;
+        qos_enable) if [ "$CASE" = qos ]; then echo 1; else echo 0; fi ;;
+        wl1_vifnames) echo wl1.1 ;;
+        wl1.1_bw_enabled) if [ "$CASE" = guest ]; then echo 1; else echo 0; fi ;;
+    esac ;;
+wl)
+    case "$3" in
+        ap) if [ "$2" = wl1 ] || [ "$CASE" = multi ]; then echo 0; else echo 1; fi ;;
+        bssid) if [ "$CASE" = roam ] && [ -f active ]; then echo 02:11:22:33:44:56; else echo 02:11:22:33:44:55; fi ;;
+        *) exit 1 ;;
+    esac ;;
+ip)
+    if [ "$CASE" = wan ]; then echo 'default via 203.0.113.1 dev br0'
+    else echo 'default via 192.168.50.1 dev br0'; fi ;;
+ping)
+    echo probe >> calls
+    /bin/sleep 0.22
+    ms=2.0
+    step=1000000
+    if [ -f active ]; then
+        case "$CASE" in
+            loss) exit 1 ;;
+            delay) ms=50.0 ;;
+            slow) step=100000 ;;
+            foreign) touch foreign ;;
+            stall) /bin/sleep 2 ;;
+        esac
+    fi
+    [ "$CASE" != idle ] || step=0
+    echo $(( $(cat tx) + step )) > tx
+    echo '3 packets transmitted, 3 packets received, 0% packet loss'
+    echo "round-trip min/avg/max = 1.000/$ms/80.000 ms" ;;
+tc)
+    stats=0
+    if [ "$1" = -s ]; then stats=1; shift; fi
+    if [ "$1 $2" = 'qdisc show' ]; then
+        tx=$(cat tx)
+        if [ "$4" = br0 ]; then
+            if [ "$CASE" = bridge ]; then echo 'qdisc htb 1: root'
+            else echo 'qdisc noqueue 0: root refcnt 2'; fi
+        elif [ -f foreign ]; then echo 'qdisc htb 10: root'
+        elif [ -f active ]; then
+            echo 'qdisc htb b710: root refcnt 2'
+            echo 'qdisc fq_codel b711: parent b710:1 limit 10240p'
+            [ "$CASE" != bypass ] || tx=0
+        elif [ "$CASE" = conflict ]; then echo 'qdisc htb b710: root'
+        elif [ "$CASE" = ingress ]; then echo 'qdisc fq 0: root'; echo 'qdisc clsact ffff:'
+        elif [ "$CASE" = offload ]; then echo 'qdisc fq 0: root'; tx=0
+        else echo 'qdisc noqueue 0: root'; tx=0; fi
+        if [ "$stats" = 1 ]; then echo " Sent $tx bytes 100 pkt (dropped 0, overlimits 0 requeues 0)"; fi
+        exit 0
+    fi
+    echo "$*" >> calls
+    case "$*" in
+        "qdisc add dev wl1 root handle b710: htb default 1") [ "$CASE" != race ] || exit 1; touch active ;;
+        "class add dev wl1 parent b710: classid b710:1 htb rate 10000kbit ceil 10000kbit quantum 1514") [ "$CASE" != partial ] ;;
+        "qdisc add dev wl1 parent b710:1 handle b711: fq_codel") touch ready ;;
+        "qdisc del dev wl1 root handle b710:") rm -f active ;;
+        *) exit 1 ;;
+    esac ;;
+*) exit 1 ;;
+esac
+"""
+
+class Lab(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        for app in ("awk", "cat", "echo", "flock", "kill", "rm", "touch", "sleep", "printf", "["):
+            (self.d/app).symlink_to(shutil.which(app))
+        for app in ("nvram", "ip", "ping", "tc", "wl"):
+            (self.d/app).write_text(MOCK)
+            (self.d/app).chmod(0o755)
+        (self.d/"calls").touch()
+        self.env = dict(os.environ, PATH=str(self.d))
+        for name, val in (("net/br0/brif/wl1/state", "3"), ("net/wl1/ifindex", "7"),
+                          ("net/wl1/statistics/tx_bytes", "5000000000")):
+            p = self.d / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(val+"\n")
+        (self.d/"tx").symlink_to("net/wl1/statistics/tx_bytes")
+        # Speed up only the clock and sleeps. No device /sys or /var paths.
+        s = QOS.read_text().replace("/sys/class/net", "./net").replace("/var/run/", "./")
+        s = s.replace("int($1)", "int($1*10)").replace("sleep 1", "sleep 0.1")
+        (self.d/"trial.sh").write_text(s)
+
+    def calls(self):
+        return (self.d/"calls").read_text()
+
+    def invoke(self, case, *args, ok=False):
+        p = subprocess.run(["/bin/sh", "trial.sh", *args], cwd=self.d, timeout=9,
+                           env=dict(self.env, CASE=case), text=True, capture_output=True)
+        self.assertEqual(p.returncode == 0, ok, (case, args, p.stdout, p.stderr, self.calls()))
+        return p.stdout+p.stderr
+
+    def test_passive_and_invalid(self):
+        self.invoke("", ok=True)
+        self.invoke("", "monitor", "wl1", "1")
+        sleeper=self.d/"sleep"
+        sleeper.unlink()
+        sleeper.write_text("#!/bin/sh\n/bin/sleep 0.15\necho 5001000000 > tx\n")
+        sleeper.chmod(0o755)
+        self.assertIn("tx_bytes=1000000", self.invoke("", "monitor", "wl1", "1", ok=True))
+        self.invoke("", *TRIAL[:-1])
+        for bad in ("br0", "eth0", "wl1.1", "wl0;"):
+            self.invoke("", "trial", bad, *TRIAL[2:])
+        for bad in ("-1", "08", "3.1", "2500001", "1234567891234"):
+            self.invoke("", "trial", "wl1", bad, *TRIAL[3:])
+        self.assertEqual(self.calls(), "")
+
+    def test_conflicts(self):
+        for case in ("router", "dpsta", "qos", "guest", "bridge", "multi", "conflict", "ingress",
+                     "wan", "idle", "offload"):
+            self.invoke(case, *TRIAL)
+        self.assertNotIn("qdisc", self.calls())
+
+    def test_abort(self):
+        for case, reason in (("partial", "cannot install"), ("loss", "packet loss"),
+                             ("delay", "RTT regression"), ("bypass", "qdisc bypass"),
+                             ("slow", "throughput drop"), ("roam", "role, gateway")):
+            with self.subTest(case=case):
+                (self.d/"calls").write_text("")
+                self.assertIn(reason, self.invoke(case, *TRIAL))
+                self.assertEqual(self.calls().count("qdisc del dev wl1 root handle b710:"), 1)
+                self.assertFalse((self.d/"active").exists())
+
+    def test_no_foreign_delete(self):
+        self.invoke("race", *TRIAL)
+        self.invoke("foreign", *TRIAL)
+        self.assertNotIn("qdisc del", self.calls())
+
+    def test_timeout(self):
+        out = self.invoke("", *TRIAL, ok=True)
+        self.assertIn("Trial active", out)
+        self.assertIn("avg_ms=", out)
+        self.assertEqual(self.calls().count("qdisc del"), 1)
+        self.assertFalse((self.d/"active").exists())
+
+    def start_stalled(self):
+        p = subprocess.Popen(["/bin/sh", "trial.sh", *TRIAL], cwd=self.d,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             env=dict(self.env, CASE="stall"))
+        for _ in range(80):
+            if (self.d/"ready").exists():
+                return p
+            time.sleep(0.025)
+        p.kill()
+        p.wait()
+        self.fail("did not start")
+
+    def test_watchdog(self):
+        p = self.start_stalled()
+        p.kill()
+        p.wait()
+        for _ in range(80):
+            if not (self.d/"active").exists():
+                break
+            time.sleep(0.025)
+        self.assertFalse((self.d/"active").exists())
+
+    def test_stop(self):
+        p = self.start_stalled()
+        self.invoke("", *TRIAL)
+        self.assertEqual(self.calls().count("qdisc add dev wl1 root"), 1)
+        self.invoke("", "stop", ok=True)
+        p.wait(timeout=5)
+        self.invoke("", "stop", ok=True)
+        self.assertFalse((self.d/"active").exists())
+        self.assertEqual(self.calls().count("qdisc del"), 1)
+
+    def arm(self):
+        self.env["LD_LIBRARY_PATH"] = os.getenv("QEMU_LIBS", "/workspace/deps/usr/lib/x86_64-linux-gnu")
+        return [ARM, "-L", str(FS), "-E", f"LD_LIBRARY_PATH={FS}/lib:{FS}/usr/lib", str(BOX)]
+
+    def applets(self, *names):
+        for name in names:
+            shim=self.d/name
+            shim.unlink()
+            shim.write_text("#!/bin/sh\nexec "+shlex.join(self.arm()+[name])+' "$@"\n')
+            shim.chmod(0o755)
+
+    @unittest.skipUnless(HAVE_ARM, "set QEMU_ARM and BT10_ROOTFS")
+    def test_arm_trial(self):
+        self.applets("awk", "flock", "kill", "[", "echo", "printf")
+        trial = self.d/"trial.sh"
+        trial.write_text(trial.read_text().replace("int($1*10)", "int($1)"))
+        ping = self.d/"ping"
+        ping.write_text(ping.read_text().replace("sleep 0.22", "sleep 1"))
+        p = subprocess.run(self.arm()+["sh", "trial.sh", *TRIAL], cwd=self.d, timeout=25,
+                           env=dict(self.env, CASE="delay"), text=True, capture_output=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("RTT regression", p.stderr, (p.stdout, p.stderr, self.calls()))
+        self.assertEqual(self.calls().count("qdisc del"), 1)
+
+    @unittest.skipUnless(HAVE_ARM, "set QEMU_ARM and BT10_ROOTFS")
+    def test_arm_syntax(self):
+        for path in (AFF, QOS):
+            subprocess.run(self.arm()+["sh", "-n", str(path)], env=self.env, check=True)
+
+    def interrupts(self, arm=False):
+        aff = AFF.read_text()
+        names = ("get_interrupt_nv_name", "get_interrupt_name", "getIntrNum",
+                 "setIntrAffinity", "set_xBow_socket_affinity")
+        script = "\n".join(re.search(r"^"+fn+r"\(\)\s*\{.*?^\}", aff, re.M|re.S).group()
+                           for fn in names).replace("/proc/", "./")
+        script += r"""
+WL_AFFINITY_MODEL=BT10
+WL_INTF_LIST="0 1 2"
+NUM_PROCESSOR=4
+nvram() { if [ "$2" = xbow2_interrupt_affinity ]; then echo 1; fi; }
+sleep() { echo wait >> calls; echo '124: 1 2 crossbow_socket[1]' >> interrupts; }
+set_xBow_socket_affinity || exit 1
+echo '125: 1 2 crossbow_socket[1]' >> interrupts
+if getIntrNum 'crossbow_socket[1]'; then exit 2; fi
+if getIntrNum 'crossbow_socket[3]'; then exit 3; fi
+echo '128: 0 0 other, crossbow_socket[3]' >> interrupts
+if getIntrNum 'crossbow_socket[3]'; then exit 4; fi
+"""
+        for n in (123,124,125):
+            p=self.d/"irq"/str(n)/"smp_affinity"
+            p.parent.mkdir(parents=True)
+            p.write_text("f\n")
+        (self.d/"interrupts").write_text("123: 0 0 crossbow_socket[0]\n125: 0 0 crossbow_socket[2]\n"
+                                         "126: 0 0 crossbow_socket0\n127: 0 0 crossbow_socket[3]x\n")
+        cmd=["/bin/sh"]
+        if arm:
+            cmd=self.arm()+["bash"]
+            self.applets("awk", "[", "echo", "printf")
+        p=subprocess.run(cmd+["-c", script],cwd=self.d,env=self.env,text=True,capture_output=True,timeout=15)
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        self.assertEqual(self.calls(), "wait\n")
+        masks=[(self.d/"irq"/str(n)/"smp_affinity").read_text().strip() for n in (123,124,125)]
+        self.assertEqual(masks, ["2","4","f"])
+
+    def test_irq(self):
+        self.interrupts()
+
+    @unittest.skipUnless(HAVE_ARM, "set QEMU_ARM and BT10_ROOTFS")
+    def test_arm_irq(self):
+        self.interrupts(True)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
