@@ -60,6 +60,7 @@ function applyRule(){
 }
 
 function isPortConflict_webdav(obj){
+	if(!bt10CheckTcpPort(obj)) return false;
 	if(obj.value == '<% nvram_get("login_port"); %>'){
 		alert("<#portConflictHint#>: HTTP LAN port.");
 		obj.focus();
@@ -85,9 +86,20 @@ function isPortConflict_webdav(obj){
 }
 
 function unlockAcc(){
-	document.form.webdav_acc_lock.value = 0;
-	showLoading();	
-	document.form.submit();	
+	var form = document.form, drafts = [];
+	form.webdav_acc_lock.value = 0;
+	showLoading();
+	// Recover the account without applying unvalidated port or lock settings.
+	if(bt10AdGuardHome){
+		drafts = [form.webdav_http_port, form.webdav_https_port, form.enable_webdav_lock,
+			form.webdav_lock_times, form.webdav_lock_interval].filter(function(field){ return !field.disabled; });
+		drafts.forEach(function(field){ field.disabled = true; });
+	}
+	try {
+		form.submit();
+	} finally {
+		drafts.forEach(function(field){ field.disabled = false; });
+	}
 }
 </script>
 </head>

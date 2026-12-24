@@ -23895,6 +23895,44 @@ void bt10_disable_online_updates(void)
 }
 #endif
 
+#if defined(BT10) && defined(RTCONFIG_INSTANT_GUARD)
+/* Older guest records lack the sixth (LAN access) field. Parsing only the
+ * first five fields also matches current records and loses explicit choices.
+ * Keep the original bytes for every other record, including future fields. */
+static void bt10_migrate_ig_guests(const char *list)
+{
+	char updated[4096];
+	size_t used = 0;
+	unsigned separators = 0;
+	int changed = 0;
+
+	for (const char *p = list; ; ++p) {
+		if (*p == '<' || !*p) {
+			if (separators == 4) {
+				/* Never commit a partial guest list. */
+				if (used + 2 >= sizeof(updated))
+					return;
+				updated[used++] = '>';
+				updated[used++] = '0';
+				changed = 1;
+			}
+			separators = 0;
+			if (!*p)
+				break;
+		} else if (*p == '>') {
+			++separators;
+		}
+		if (used + 1 >= sizeof(updated))
+			return;
+		updated[used++] = *p;
+	}
+	if (changed) {
+		updated[used] = 0;
+		nvram_set("ig_guest_client_list", updated);
+	}
+}
+#endif
+
 int init_nvram2(void)
 {
 	unsigned char ea[ETHER_ADDR_LEN];
@@ -23909,7 +23947,7 @@ int init_nvram2(void)
 	int rand_hr, rand_min;
 	char tmp_time_str[35] = {0};
 #endif
-#ifdef RTCONFIG_INSTANT_GUARD
+#if defined(RTCONFIG_INSTANT_GUARD) && !defined(BT10)
 	char ig_guest_client_list[4096] = {0};
 	char new_ig_guest_cl[4096] = {0};
 	char keyword[1024] = {0}, *keyword_next = NULL;
@@ -24209,7 +24247,9 @@ int init_nvram2(void)
 	nvram_set_int("httpds_last_login_fail_ts", 0);
 	nvram_set_int("httpds_last_login_fail_ts_w", 0);
 
-#ifdef RTCONFIG_INSTANT_GUARD
+#if defined(RTCONFIG_INSTANT_GUARD) && defined(BT10)
+	bt10_migrate_ig_guests(nvram_safe_get("ig_guest_client_list"));
+#elif defined(RTCONFIG_INSTANT_GUARD)
 	strlcpy(ig_guest_client_list, nvram_safe_get("ig_guest_client_list"), sizeof(ig_guest_client_list));
 	foreach_60(keyword, ig_guest_client_list, keyword_next)
 	{

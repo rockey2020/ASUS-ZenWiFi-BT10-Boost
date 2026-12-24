@@ -16122,9 +16122,11 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 			nvram_set_int("ate_upgrade_state", _ATE_FW_FAILURE);
 		goto err;
 	}
+#ifndef BT10
 	upgrade_err = 0;
 	_dprintf("COMMIT the NEW_IMAGE\n");
 	nvram_set("upgrade_done", "1");
+#endif
 
 #if defined(CUSTOM_NAND_SINGLE_IMAGE)
 	_dprintf("SKIP select new image(BOOT_SET_NEW_IMAGE), I am boot from %d \n",getBootPartition());
@@ -16148,12 +16150,20 @@ do_upgrade_post(char *url, FILE *stream, int len, char *boundary)
 	_dprintf("setBootImageState as [%s]", boot_set==BOOT_SET_NEW_IMAGE?"NEW":boot_set==BOOT_SET_NEW_IMAGE_ONCE?"NEW_ONCE":"unknown");
 
 	if (setBootImageState(boot_set) != 0) {
+#ifdef BT10
+		upgrade_err = 1;
+#endif
 		_dprintf("setBootImageState [%s] failed !", boot_set==BOOT_SET_NEW_IMAGE?"NEW":boot_set==BOOT_SET_NEW_IMAGE_ONCE?"NEW_ONCE":"unknown");
 
 		if(nvram_match(ATE_FACTORY_MODE_STR(), "1") || nvram_match(ATE_UPGRADE_MODE_STR(), "1"))
 			nvram_set_int("ate_upgrade_state", _ATE_FW_FAILURE);
 
 	} else {
+#ifdef BT10
+		/* rc waits for this marker before rebooting into the selected slot. */
+		upgrade_err = 0;
+		nvram_set("upgrade_done", "1");
+#endif
 		if(nvram_match(ATE_FACTORY_MODE_STR(), "1") || nvram_match(ATE_UPGRADE_MODE_STR(), "1"))
 			nvram_set_int("ate_upgrade_state", _ATE_FW_COMPLETE);
 	}
@@ -16394,7 +16404,11 @@ err:
 		len = comfw_rem_len;
 	}
 #endif
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916) && !defined(RTCONFIG_SINGLEIMG_B)
+	nvram_set_int("upgrade_fw_status", upgrade_err ? FW_UPLOADING_ERROR : FW_WRITE_SUCCESS);
+#else
 	nvram_set_int("upgrade_fw_status", FW_UPLOADING_ERROR);
+#endif
 	if (fifo)
 		fclose(fifo);
 

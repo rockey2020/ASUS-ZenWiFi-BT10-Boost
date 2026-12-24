@@ -3208,6 +3208,14 @@ start_default_filter(int lanunit)
 	/* Keep local DNS enforcement during LAN bring-up and firewall rebuilds. */
 	bt10_dns_filter(fp, 0);
 #ifdef BT10
+#ifdef RTCONFIG_PARENTALCTRL
+	/* No schedule is loaded yet. Only a proxy with active parental
+	 * controls calls this chain during the early LAN-only filter. */
+	fputs(":PControls - [0:0]\n-A PControls -j DROP\n", fp);
+#endif
+#ifdef RTCONFIG_INTERNETCTRL
+	fputs(":IControls - [0:0]\n-A IControls -j DROP\n", fp);
+#endif
 	bt10_singbox_filter(fp, 0);
 #endif
 	fprintf(fp, "COMMIT\n\n");
@@ -3278,6 +3286,12 @@ start_default_filter(int lanunit)
 	if (ipv6_enabled())
 		bt10_dns_filter(fp, 1);
 #ifdef BT10
+#ifdef RTCONFIG_PARENTALCTRL
+	fputs(":PControls - [0:0]\n-A PControls -j DROP\n", fp);
+#endif
+#ifdef RTCONFIG_INTERNETCTRL
+	fputs(":IControls - [0:0]\n-A IControls -j DROP\n", fp);
+#endif
 	bt10_singbox_filter(fp, 1);
 #endif
 	fprintf(fp, "COMMIT\n\n");
@@ -4708,6 +4722,13 @@ filter_setting(int wan_unit, char *lan_if, char *lan_ip, char *logaccept, char *
 #endif
 
 #ifdef RTCONFIG_PARENTALCTRL
+#ifdef BT10
+	fputs(PC_FORWARD_INIT, fp);
+#ifdef RTCONFIG_IPV6
+	if (ipv6_enabled())
+		fputs(PC_FORWARD_INIT, fp_ipv6);
+#endif
+#endif
 #ifdef RTCONFIG_PC_SCHED_V3
 #ifdef RTCONFIG_MULTILAN_CFG
 	handle_sdn_block_all_string(fp);
@@ -4744,7 +4765,7 @@ TRACE_PT("writing Internet Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_config_ic_rule_string(ic_list, fp_ipv6, logaccept, logdrop, 1);
+			handle_sdn_config_ic_rule_string(ic_list, fp_ipv6, logaccept, logdrop, IC_FILTER_IPV6 | 1);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -4752,7 +4773,7 @@ TRACE_PT("writing Internet Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			config_ic_rule_string(ic_list, fp_ipv6, lan_if, logaccept, logdrop, 1);
+			config_ic_rule_string(ic_list, fp_ipv6, lan_if, logaccept, logdrop, IC_FILTER_IPV6 | 1);
 		}
 #endif
 #endif //#ifdef RTCONFIG_MULTILAN_CFG
@@ -4776,7 +4797,7 @@ TRACE_PT("writing Reward Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_REWARD, pc_reward_list, fp_ipv6, NULL, NULL, 0);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_REWARD, pc_reward_list, fp_ipv6, NULL, NULL, PC_FILTER_IPV6);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -4784,7 +4805,7 @@ TRACE_PT("writing Reward Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			config_pc_reward_string(pc_reward_list, fp_ipv6, lan_if);
+			config_pc_reward_string_flags(pc_reward_list, fp_ipv6, lan_if, PC_FILTER_IPV6);
 		}
 #endif
 #endif //#ifdef RTCONFIG_MULTILAN_CFG
@@ -4807,7 +4828,7 @@ TRACE_PT("writing Reward Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_OP_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, 0);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_OP_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -4816,7 +4837,7 @@ TRACE_PT("writing Reward Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 			if (ipv6_enabled()){
-				op_config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 0);
+				op_config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6);
 				//config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 0);
 			}
 #endif
@@ -4841,8 +4862,8 @@ TRACE_PT("writing temporary Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, 2);
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_TIME_SCHED, pc_list, fp_ipv6, logaccept, logdrop, 1);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6 | 2);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_TIME_SCHED, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6 | 1);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -4851,8 +4872,8 @@ TRACE_PT("writing temporary Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 2);
-			config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 1);
+			config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6 | 2);
+			config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6 | 1);
 		}
 #endif
 #endif //#ifdef RTCONFIG_MULTILAN_CFG
@@ -4874,8 +4895,8 @@ TRACE_PT("writing Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, 0);
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_TIME_SCHED, pc_list, fp_ipv6, logaccept, logdrop, 0);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_TIME_SCHED, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -4884,8 +4905,8 @@ TRACE_PT("writing Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 0);
-			config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 0);
+			config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6);
+			config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6);
 		}
 #endif
 #endif //#ifdef RTCONFIG_MULTILAN_CFG
@@ -5436,7 +5457,7 @@ TRACE_PT("writing Parental Control\n");
 			pc_reward_count > 0
 #endif
 		) {
-			fprintf(fp, "-I PControls -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n");
+			fprintf(fp, "-I " PC_FORWARD_CHAIN " -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n");
 		}
 #endif // RTCONFIG_PARENTALCTRL
 	}
@@ -5470,7 +5491,7 @@ TRACE_PT("writing Parental Control\n");
 			pc_reward_count > 0
 #endif
 		) {
-			fprintf(fp_ipv6, "-I PControls -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n");
+			fprintf(fp_ipv6, "-I " PC_FORWARD_CHAIN " -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n");
 		}
 #endif // RTCONFIG_PARENTALCTRL
 		break;
@@ -6462,6 +6483,13 @@ filter_setting2(char *lan_if, char *lan_ip, char *logaccept, char *logdrop)
 #endif
 
 #ifdef RTCONFIG_PARENTALCTRL
+#ifdef BT10
+	fputs(PC_FORWARD_INIT, fp);
+#ifdef RTCONFIG_IPV6
+	if (ipv6_enabled())
+		fputs(PC_FORWARD_INIT, fp_ipv6);
+#endif
+#endif
 #ifdef RTCONFIG_PC_SCHED_V3
 #ifdef RTCONFIG_MULTILAN_CFG
 	handle_sdn_block_all_string(fp);
@@ -6498,7 +6526,7 @@ TRACE_PT("writing Internet Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_config_ic_rule_string(ic_list, fp_ipv6, logaccept, logdrop, 1);
+			handle_sdn_config_ic_rule_string(ic_list, fp_ipv6, logaccept, logdrop, IC_FILTER_IPV6 | 1);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -6506,7 +6534,7 @@ TRACE_PT("writing Internet Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			config_ic_rule_string(ic_list, fp_ipv6, lan_if, logaccept, logdrop, 1);
+			config_ic_rule_string(ic_list, fp_ipv6, lan_if, logaccept, logdrop, IC_FILTER_IPV6 | 1);
 		}
 #endif
 #endif //#ifdef RTCONFIG_MULTILAN_CFG
@@ -6530,7 +6558,7 @@ TRACE_PT("writing Reward Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_REWARD, pc_reward_list, fp_ipv6, NULL, NULL, 0);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_REWARD, pc_reward_list, fp_ipv6, NULL, NULL, PC_FILTER_IPV6);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -6538,7 +6566,7 @@ TRACE_PT("writing Reward Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			config_pc_reward_string(pc_reward_list, fp_ipv6, lan_if);
+			config_pc_reward_string_flags(pc_reward_list, fp_ipv6, lan_if, PC_FILTER_IPV6);
 		}
 #endif
 #endif //#ifdef RTCONFIG_MULTILAN_CFG
@@ -6561,7 +6589,7 @@ TRACE_PT("writing Reward Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_OP_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, 0);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_OP_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -6570,7 +6598,7 @@ TRACE_PT("writing Reward Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 			if (ipv6_enabled()){
-				op_config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 0);
+				op_config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6);
 				//config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 0);
 			}
 #endif
@@ -6595,8 +6623,8 @@ TRACE_PT("writing temporary Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, 2);
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_TIME_SCHED, pc_list, fp_ipv6, logaccept, logdrop, 1);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6 | 2);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_TIME_SCHED, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6 | 1);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -6605,8 +6633,8 @@ TRACE_PT("writing temporary Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 2);
-			config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 1);
+			config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6 | 2);
+			config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6 | 1);
 		}
 #endif
 #endif //#ifdef RTCONFIG_MULTILAN_CFG
@@ -6628,8 +6656,8 @@ TRACE_PT("writing Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, 0);
-			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_TIME_SCHED, pc_list, fp_ipv6, logaccept, logdrop, 0);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_BLOCK_INTERNET, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6);
+			handle_sdn_parental_ctrl_related(SDN_PARENTAL_CTRL_TIME_SCHED, pc_list, fp_ipv6, logaccept, logdrop, PC_FILTER_IPV6);
 		}
 #endif
 #else //#ifdef RTCONFIG_MULTILAN_CFG
@@ -6638,8 +6666,8 @@ TRACE_PT("writing Parental Control\n");
 
 #ifdef RTCONFIG_IPV6
 		if (ipv6_enabled()){
-			config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 0);
-			config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, 0);
+			config_pause_block_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6);
+			config_daytime_string(pc_list, fp_ipv6, lan_if, logaccept, logdrop, PC_FILTER_IPV6);
 		}
 #endif
 #endif //#ifdef RTCONFIG_MULTILAN_CFG
@@ -7230,7 +7258,7 @@ TRACE_PT("writing Parental Control\n");
 				pc_reward_count > 0
 #endif
 			) {
-				fprintf(fp, "-I PControls -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n");
+				fprintf(fp, "-I " PC_FORWARD_CHAIN " -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n");
 			}
 #endif // RTCONFIG_PARENTALCTRL
 			break; // set one time
@@ -7267,7 +7295,7 @@ TRACE_PT("writing Parental Control\n");
 			pc_reward_count > 0
 #endif
 		) {
-			fprintf(fp_ipv6, "-I PControls -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n");
+			fprintf(fp_ipv6, "-I " PC_FORWARD_CHAIN " -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\n");
 		}
 #endif // RTCONFIG_PARENTALCTRL
 		break;

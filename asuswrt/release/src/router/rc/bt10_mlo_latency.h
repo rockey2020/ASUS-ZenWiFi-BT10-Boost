@@ -212,7 +212,9 @@ static void bt10_mlo_sample(sh_mbh_t *bh)
 		return;
 	h = &bt10_history[bh->ix];
 	h->protect = 0;
-	if (!bt10_mlo_pair(bh, links))
+	/* With SmartHaul off, observation does not request OEM SCB data. */
+	if ((bt10_tick.oem && bh->incomplete) || bh->restore_cap ||
+	    !bt10_mlo_pair(bh, links))
 		goto invalid;
 	for (i = 0; i < 2; ++i) {
 		const sh_link_stats_t *st = &bh->link[links[i]].stats;

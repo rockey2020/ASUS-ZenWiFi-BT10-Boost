@@ -52,7 +52,8 @@ struct sqm_state {
 struct sqm_view {
 	int root, owned_root, leaf, ingress, owned_ingress, external, cls, other_filter, valid;
 	unsigned filters, counted, check_ifb, referenced, found_ifb;
-	unsigned long long redirected;
+	unsigned target[2];
+	unsigned long long redirected, rate;
 	unsigned long long bytes, packets;
 };
 
@@ -96,19 +97,29 @@ static int sqm_actions(struct nlmsghdr *msg, struct sqm_view *v)
 	return -1;
 }
 
-static int sqm_cookie(struct rtattr *options, struct sqm_view *v)
+static int sqm_cookie(struct rtattr *options, struct sqm_view *v, int v6)
 {
 	struct rtattr *actions=sqm_attr(options,TCA_MATCHALL_ACT);
 	struct rtattr *action=sqm_attr(actions,1);
 	struct rtattr *cookie=sqm_attr(action,TCA_ACT_COOKIE);
+	struct rtattr *kind=sqm_attr(action,TCA_ACT_KIND);
+	struct rtattr *params=sqm_attr(sqm_attr(action,TCA_ACT_OPTIONS),TCA_MIRRED_PARMS);
 	struct rtattr *stats=sqm_attr(sqm_attr(action,TCA_ACT_STATS),TCA_STATS_BASIC);
+	struct tc_mirred redirect;
+	if (!cookie || RTA_PAYLOAD(cookie)!=8 || memcmp(RTA_DATA(cookie),"BT10SQM1",8) ||
+	    sqm_attr(actions,2) || !kind || RTA_PAYLOAD(kind)!=sizeof("mirred") ||
+	    memcmp(RTA_DATA(kind),"mirred",sizeof("mirred")) ||
+	    !params || RTA_PAYLOAD(params)<sizeof(redirect)) return 0;
+	memcpy(&redirect,RTA_DATA(params),sizeof(redirect));
+	if (redirect.eaction!=TCA_EGRESS_REDIR || redirect.action!=TC_ACT_STOLEN) return 0;
+	v->target[v6]=redirect.ifindex;
 	if (stats && RTA_PAYLOAD(stats)>=12) {
 		struct gnet_stats_basic basic={0};
 		memcpy(&basic,RTA_DATA(stats),12);
 		v->redirected+=basic.bytes;
 		v->counted++;
 	}
-	return cookie && RTA_PAYLOAD(cookie)==8 && !memcmp(RTA_DATA(cookie),"BT10SQM1",8);
+	return 1;
 }
 
 /* Dump via rtnetlink. Counters are native kernel values, independent of tc
@@ -143,7 +154,16 @@ static int sqm_entry(struct sqm_view *v, unsigned parent, struct nlmsghdr *msg)
 	}
 	if (!kind) return -1;
 	if (msg->nlmsg_type==RTM_NEWTCLASS) {
-		if (h==(SQM_ROOT|1) && !strcmp(kind,"htb")) v->cls=1;
+		if (h==(SQM_ROOT|1) && !strcmp(kind,"htb")) {
+			struct rtattr *params=sqm_attr(options,TCA_HTB_PARMS);
+			struct tc_htb_opt opt;
+			v->cls=1;
+			if (params && RTA_PAYLOAD(params)>=sizeof(opt)) {
+				memcpy(&opt,RTA_DATA(params),sizeof(opt));
+				/* Our maximum is 1.25 GB/s, below the 32-bit limit. */
+				if (opt.rate.rate==opt.ceil.rate) v->rate=opt.rate.rate;
+			}
+		}
 		/* Active FQ-CoDel flows are reported as synthetic classes. */
 		else if (TC_H_MAJ(h)==SQM_LEAF && !strcmp(kind,"fq_codel")) return 0;
 		else v->external=1;
@@ -152,8 +172,9 @@ static int sqm_entry(struct sqm_view *v, unsigned parent, struct nlmsghdr *msg)
 		unsigned pref=t->tcm_info>>16, proto=ntohs((unsigned short)t->tcm_info);
 		/* The dump includes every chain. Another chain can reference
 		 * the same action and cookie without owning our chain-0 slot. */
-		if (chain || parent!=SQM_ING || strcmp(kind,"matchall") || (h && (h!=pref || !sqm_cookie(options,v))) ||
-		    !((pref==46864 && proto==0x0800) || (pref==46865 && proto==0x86dd)))
+		if (chain || parent!=SQM_ING || strcmp(kind,"matchall") ||
+		    !((pref==46864 && proto==0x0800) || (pref==46865 && proto==0x86dd)) ||
+		    (h && (h!=pref || !sqm_cookie(options,v,pref==46865))))
 			v->other_filter=1;
 		else if (h) v->filters |= pref==46864 ? 1U : 2U;
 	} else if (t->tcm_parent==TC_H_INGRESS) {
@@ -177,6 +198,9 @@ static int sqm_entry(struct sqm_view *v, unsigned parent, struct nlmsghdr *msg)
 		if (!v->owned_root) v->external=1;
 	} else if (h==SQM_ROOT && t->tcm_parent==TC_H_ROOT && !strcmp(kind,"cake")) {
 		v->root=SQM_CAKE;
+		struct rtattr *rate=sqm_attr(options,TCA_CAKE_BASE_RATE64);
+		if (rate && RTA_PAYLOAD(rate)==sizeof(v->rate))
+			memcpy(&v->rate,RTA_DATA(rate),sizeof(v->rate));
 		struct rtattr *limit=sqm_attr(options,TCA_CAKE_MEMORY);
 		unsigned bytes=0;
 		if (limit && RTA_PAYLOAD(limit)==sizeof(bytes))
@@ -442,6 +466,23 @@ static int sqm_find_ifb(unsigned wan)
 	return sqm_request(&req.n,wan,0,&v) ? -1 : (int)v.found_ifb;
 }
 
+/* A copied action cookie does not authorize detaching a redirect to
+ * another target. Linux clears the target index on device removal. Those
+ * dead redirects must still be removed or they can drop all WAN traffic. */
+static unsigned sqm_detachable(const struct sqm_view *v, unsigned ifb)
+{
+	unsigned mask=v->filters;
+	for (int i=0; i<2; i++)
+		if (v->target[i] && v->target[i]!=ifb) mask &= ~(1U<<i);
+	return mask;
+}
+
+static int sqm_redirecting(const struct sqm_view *v, unsigned ifb)
+{
+	return ifb && v->owned_ingress && !v->other_filter && v->filters==3 &&
+	       v->target[0]==ifb && v->target[1]==ifb;
+}
+
 /* Never delete an unrelated qdisc or link, even after a WAN or QoS restart.
  * Detach the redirects first. If a third party has added filters, leave
  * their ingress qdisc in place. */
@@ -456,10 +497,11 @@ static int sqm_remove(struct sqm_state *s, int up, int down)
 	} else if (s->index) {
 		if (!sqm_device(dev) || sqm_view(s->index,&v,1)) return -1;
 		if (down && s->ingress && v.ingress==1 && v.filters) {
+			unsigned mask=sqm_detachable(&v,s->ifb);
 			for (int i=0; i<2; i++)
-				if ((v.filters & (1U<<i)) &&
+				if ((mask & (1U<<i)) &&
 				    (s->index!=if_nametoindex(dev) || sqm_filter(dev,i,0))) return -1;
-			if (sqm_view(s->index,&v,1) || v.filters) return -1;
+			if (sqm_view(s->index,&v,1) || sqm_detachable(&v,s->ifb)) return -1;
 		}
 		if (down && s->ingress && v.owned_ingress && !v.other_filter && !v.filters &&
 		    (s->index!=if_nametoindex(dev) ||
@@ -513,9 +555,9 @@ static int sqm_ifb_up(unsigned index)
 	return up;
 }
 
-static int sqm_ready(const struct sqm_view *v, unsigned mode)
+static int sqm_ready(const struct sqm_view *v, unsigned mode, unsigned kbit)
 {
-	return v->owned_root && (unsigned)v->root==mode && !v->external &&
+	return v->owned_root && (unsigned)v->root==mode && !v->external && v->rate==kbit*125ULL &&
 	       (mode==SQM_CAKE || (v->cls && v->leaf));
 }
 
@@ -533,10 +575,10 @@ static int sqm_update(struct sqm_state *s, const char *wan, unsigned up, unsigne
 		s->mode=mode;
 	}
 	if (sqm_view(index,&v,1)) return -1;
-	int keep_up=up && s->up && sqm_ready(&v,mode);
+	int keep_up=up && s->up && sqm_ready(&v,mode,s->up);
 	int keep_down=down && sqm_ifb_up(s->ifb) &&
-	              s->ingress && v.owned_ingress && v.filters==3 && !v.other_filter &&
-	              !sqm_view(s->ifb,&mirror,1) && sqm_ready(&mirror,mode);
+	              s->ingress && sqm_redirecting(&v,s->ifb) &&
+	              !sqm_view(s->ifb,&mirror,1) && !mirror.ingress && sqm_ready(&mirror,mode,s->down);
 	if ((!keep_up && s->up) || (!keep_down && (s->down || s->ifb || s->ingress))) {
 		if (sqm_remove(s,!keep_up,!keep_down) || sqm_save(s) || sqm_view(index,&v,1)) return -1;
 	}
@@ -588,9 +630,9 @@ static int sqm_update(struct sqm_state *s, const char *wan, unsigned up, unsigne
 	if (keep_up && up!=s->up && sqm_class(wan,up,1)) return -1;
 	if (keep_down && down!=s->down && sqm_class(SQM_IFB,down,1)) return -1;
 	if (index!=if_nametoindex(wan) || sqm_view(index,&v,1) ||
-	    (up && !sqm_ready(&v,mode)) ||
-	    (down && (!sqm_ifb_up(s->ifb) || !v.owned_ingress || v.filters!=3 ||
-	              v.other_filter || sqm_view(s->ifb,&mirror,1) || !sqm_ready(&mirror,mode)))) return -1;
+	    (up && !sqm_ready(&v,mode,up)) ||
+	    (down && (!sqm_ifb_up(s->ifb) || !sqm_redirecting(&v,s->ifb) ||
+	              sqm_view(s->ifb,&mirror,1) || mirror.ingress || !sqm_ready(&mirror,mode,down)))) return -1;
 	if (up==s->up && down==s->down) return 0;
 	s->up=up;
 	s->down=down;
@@ -629,19 +671,16 @@ static int sqm_counters(const char *wan, int download, unsigned long long *bytes
 	    s.index!=if_nametoindex(wan) || !(download ? s.down : s.up)) return -1;
 	/* A live IFB without both redirects (or an administratively down
 	 * IFB) cannot account for downloads. Tell the controller to unwind. */
-	if (sqm_view(s.index,&v,0) || v.external || v.ingress<0) return -1;
-	if (download && (!sqm_ifb_up(s.ifb) || !v.owned_ingress ||
-	    sqm_dump(s.index,RTM_GETTFILTER,SQM_ING,&v) || v.filters!=3 ||
-	    v.other_filter)) return -1;
+	if (sqm_view(s.index,&v,1) || v.external || (s.down ?
+	    !sqm_redirecting(&v,s.ifb) : v.ingress)) return -1;
 	/* Compare WAN RX against the redirect actions, before the IFB drops
 	 * packets to shape downloads. Congestion is not evidence of bypass. */
 	if (download && redirected) {
 		if (v.counted!=2) return -1;
 		*redirected=v.redirected;
 	}
-	if (download && sqm_view(s.ifb,&v,0)) return -1;
-	if (!v.owned_root || (unsigned)v.root!=s.mode || (s.mode==SQM_HTB && !v.leaf) ||
-	    !v.valid || v.external) return -1;
+	if (download && (!sqm_ifb_up(s.ifb) || sqm_view(s.ifb,&v,1) || v.ingress)) return -1;
+	if (!v.valid || !sqm_ready(&v,s.mode,download ? s.down : s.up)) return -1;
 	if (bytes) *bytes=v.bytes;
 	if (packets) *packets=v.packets;
 	return 0;

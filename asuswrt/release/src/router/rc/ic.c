@@ -485,7 +485,7 @@ void config_ic_rule_string(ic_s *ic_list, FILE *fp, char *lan_if, char *logaccep
 			continue;
 
 #ifdef RTCONFIG_AMAS
-		if (strlen(follow_ic->mac) && amas_lib_device_ip_query(follow_ic->mac, lan_if, follow_addr)) {
+		if (!(temp & IC_FILTER_IPV6) && strlen(follow_ic->mac) && amas_lib_device_ip_query(follow_ic->mac, lan_if, follow_addr)) {
 			chk_type = iptables_chk_ip;
 			if (illegal_ipv4_address(follow_addr))
 				continue;
@@ -493,7 +493,7 @@ void config_ic_rule_string(ic_s *ic_list, FILE *fp, char *lan_if, char *logaccep
 #endif
 		{
 #ifdef RTCONFIG_CAPTIVE_PORTAL
-			if(check_chilli_ip(lan_if)) { // check if get ip from chilli needed
+			if (!(temp & IC_FILTER_IPV6) && check_chilli_ip(lan_if)) { // check if get ip from chilli needed
 				if (get_ip_from_chilli(follow_ic->mac, follow_addr, sizeof(follow_addr)) > 0) {
 					chk_type = iptables_chk_ip;
 					if (illegal_ipv4_address(follow_addr))

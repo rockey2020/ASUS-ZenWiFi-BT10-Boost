@@ -129,6 +129,57 @@ static void sample(int download, int v6)
 	assert(!"Missing shaped packets");
 }
 
+/* Modify installed objects in place, retaining the original handles and
+ * ownership markers. The live monitor must not report the old rate or
+ * delete a replacement redirect to a different interface. */
+static void modified(void)
+{
+	struct sqm_view v;
+	assert(!bt10_sqm_apply("wan0",10000,12000,SQM_HTB));
+	assert(!sqm_class("wan0",64,1));
+	assert(bt10_sqm_stats("wan0",0,NULL,NULL));
+	assert(!bt10_sqm_stop());
+	assert(!bt10_sqm_apply("wan0",10000,12000,SQM_CAKE));
+	assert(!SQM_TC("qdisc","change","dev",SQM_IFB,"root","handle","b710:",
+	               "cake","bandwidth","64kbit"));
+	assert(bt10_sqm_stats("wan0",1,NULL,NULL));
+	assert(!bt10_sqm_stop());
+	clean();
+	puts("PASS in-place HTB class and CAKE bandwidth changes detected");
+
+	assert(!bt10_sqm_apply("wan0",10000,12000,SQM_HTB));
+	assert(!SQM_TC("filter","add","dev","wan0","parent","b710:","protocol","ip",
+	               "pref","9","handle","9","matchall","action","mirred",
+	               "egress","redirect","dev","peer0"));
+	assert(bt10_sqm_stats("wan0",0,NULL,NULL));
+	assert(bt10_sqm_stop() && !access(SQM_STATE,F_OK));
+	assert(!SQM_TC("filter","del","dev","wan0","parent","b710:","protocol","ip",
+	               "pref","9","matchall"));
+	assert(!bt10_sqm_stop());
+	assert(!bt10_sqm_apply("wan0",10000,12000,SQM_CAKE));
+	assert(!SQM_TC("qdisc","add","dev",SQM_IFB,"handle","ffff:","ingress"));
+	assert(bt10_sqm_stats("wan0",1,NULL,NULL));
+	assert(bt10_sqm_stop() && !access(SQM_STATE,F_OK));
+	assert(!SQM_TC("qdisc","del","dev",SQM_IFB,"handle","ffff:","ingress"));
+	assert(!bt10_sqm_stop());
+	clean();
+	puts("PASS live WAN classifier and IFB ingress changes detected and retained");
+
+	assert(!bt10_sqm_apply("wan0",10000,12000,SQM_HTB));
+	assert(!sqm_filter("wan0",1,0));
+	assert(!SQM_TC("filter","add","dev","wan0","parent","ffff:","protocol","ipv6",
+	               "pref","46865","handle","46865","matchall","action","mirred",
+	               "egress","redirect","dev","peer0","cookie","4254313053514d31"));
+	assert(bt10_sqm_stats("wan0",1,NULL,NULL));
+	assert(!bt10_sqm_stop());
+	assert(!sqm_view(if_nametoindex("wan0"),&v,1));
+	assert(v.filters==2 && v.target[1]==if_nametoindex("peer0"));
+	assert(!sqm_filter("wan0",1,0));
+	assert(!SQM_TC("qdisc","del","dev","wan0","handle","ffff:","ingress"));
+	clean();
+	puts("PASS replacement IPv6 redirect with copied cookie retained on another target");
+}
+
 int main(void)
 {
 	assert(!unshare(CLONE_NEWNET|CLONE_NEWNS));
@@ -418,5 +469,6 @@ int main(void)
 	assert(!SQM_IP("link","del","dev","other"));
 	clean();
 	puts("PASS IFB marker collision and same MAC on non-IFB link");
+	modified();
 	return 0;
 }

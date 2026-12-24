@@ -1,6 +1,13 @@
 #ifndef __IC_H__
 #define __IC_H__
 
+/* Preserve the low bits used by temporary rules. */
+#ifdef BT10
+#define IC_FILTER_IPV6 (1 << 8)
+#else
+#define IC_FILTER_IPV6 0
+#endif
+
 typedef struct ic_event ic_event_s;
 struct ic_event{
 	char e_name[32];

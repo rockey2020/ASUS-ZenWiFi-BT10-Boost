@@ -1336,11 +1336,12 @@ function updateVpnServerClientAccess() {
 	var vpn_server_rgw = getRadioValue(document.form.vpn_server_rgw);
 	var vpn_server_x_dns = getRadioValue(document.form.vpn_server_x_dns);
 	var vpn_server_pdns = getRadioValue(document.form.vpn_server_pdns);
-	if(vpn_server_plan == "1" && vpn_server_rgw == "0" && vpn_server_x_dns == "0" && vpn_server_pdns == "0") {
+	// On a BT10 gateway the hidden DNS controls do not select the client route.
+	if(vpn_server_plan == "1" && vpn_server_rgw == "0" && (bt10AdGuardHome || (vpn_server_x_dns == "0" && vpn_server_pdns == "0"))) {
 		setRadioValue(document.form.vpn_server_client_access, 0);
 		$(".client_access_custom").css("display", "none");
 	}
-	else if(vpn_server_plan == "1" && vpn_server_rgw == "1" && vpn_server_x_dns == "1" && vpn_server_pdns == "1") {
+	else if(vpn_server_plan == "1" && vpn_server_rgw == "1" && (bt10AdGuardHome || (vpn_server_x_dns == "1" && vpn_server_pdns == "1"))) {
 		setRadioValue(document.form.vpn_server_client_access, 1);
 		$(".client_access_custom").css("display", "none");
 	}

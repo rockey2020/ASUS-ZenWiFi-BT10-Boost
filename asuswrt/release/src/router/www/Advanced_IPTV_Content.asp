@@ -658,6 +658,8 @@ function validForm(){
 			document.form.udpxy_enable_x.select();
 			return false;
 		}
+		// udpxy accepts HTTP clients on this TCP port.
+		if(!bt10CheckTcpPort(document.form.udpxy_enable_x)) return false;
 	}
 
 	return true;

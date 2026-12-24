@@ -30,7 +30,8 @@ static int is_wan_connect(int u)
 }
 static const char *get_wan_ifname(int u) { return u==unit ? device : NULL; }
 static int f_exists(const char *path) { (void)path; return 0; }
-static long uptime(void) { return 42; }
+static long clock_seconds=42;
+static long uptime(void) { return clock_seconds; }
 static void notify_rc(const char *cmd) { (void)cmd; abort(); }
 static void _eval(char *const argv[], const char *path, int timeout, pid_t *pid)
 {
@@ -44,6 +45,7 @@ static const char *nvram_safe_get(const char *key)
 	const char *v=getenv(key);
 	return v ? v : "";
 }
+static int nvram_get_int(const char *key) { return atoi(nvram_safe_get(key)); }
 static int nvram_match(const char *key, const char *v)
 {
 	if (live && !strcmp(key,"qos_enable") && !access("mock-qos",F_OK)) return !strcmp(v,"1");
@@ -54,6 +56,11 @@ static int nvram_match(const char *key, const char *v)
 static void settings(void)
 {
 	struct sqm_monitor m={0};
+	/* R34 NVRAM has none of the three SQM variables. */
+	unsetenv("bt10_sqm");
+	unsetenv("bt10_sqm_up");
+	unsetenv("bt10_sqm_down");
+	assert(!sqm_requested() && sqm_settings(&m));
 	setenv("bt10_sqm","0",1);
 	assert(!sqm_requested());
 	setenv("bt10_sqm","1",1);
@@ -82,11 +89,18 @@ static void settings(void)
 	assert(!sqm_wan());
 	setenv("wans_mode","fo",1);
 	setenv("qos_enable","1",1);
-	assert(!strcmp(sqm_poll(&m),"qos"));
+	for (int i=0;i<=3;i++) {
+		char qos_type[]={(char)('0'+i),0};
+		setenv("qos_type",qos_type,1);
+		assert(!strcmp(sqm_poll(&m),"qos"));
+	}
 	setenv("qos_enable","0",1);
 	setenv("rb_enable","1",1);
 	assert(!strcmp(sqm_poll(&m),"qos"));
 	setenv("rb_enable","0",1);
+	setenv("rog_enable","1",1);
+	assert(!strcmp(sqm_poll(&m),"qos"));
+	setenv("rog_enable","0",1);
 	setenv("restart_qo","1",1);
 	assert(!strcmp(sqm_poll(&m),"qos"));
 	setenv("restart_qo","0",1);
@@ -101,7 +115,13 @@ static void settings(void)
 	link_up=1;
 	unit=WAN_UNIT_MAX;
 	assert(!sqm_wan());
+	unit=1;
+	setenv("wans_mode","fb",1);
+	assert(sqm_wan());
 	unit=0;
+	setenv("x_Setting","0",1);
+	assert(!sqm_wan());
+	setenv("x_Setting","1",1);
 	device="br0";
 	assert(!sqm_wan());
 	device="ppp0";
@@ -192,6 +212,53 @@ static void marker(const char *path)
 	assert(fd>=0 && !close(fd));
 }
 
+static pid_t launch(void)
+{
+	pid_t child=fork();
+	assert(child>=0);
+	if (!child) _exit(bt10_sqm_main());
+	return child;
+}
+
+static void check_trips(void)
+{
+	/* A delayed watchdog takes over a worker with a reported trip. Verify
+	 * a fresh report, not just the previous process's status file. */
+	struct sqm_monitor m={.wan="eth0",.mode=SQM_CAKE,.rate={7500,12000},.cpu=99,.coverage={-1,-1}};
+	sqm_report("cpu",&m);
+	clock_seconds=100;
+	pid_t child=launch();
+	wait_status("cpu eth0 2 7500 12000 99 -1 -1 100\n");
+	assert(!sqm_pending() && !kill(child,SIGKILL));
+	int status;
+	assert(waitpid(child,&status,0)==child && WIFSIGNALED(status));
+	clock_seconds=160;
+	child=launch();
+	wait_status("cpu eth0 2 7500 12000 99 -1 -1 160\n");
+	assert(!sqm_pending() && !kill(child,SIGTERM));
+	assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+	wait_status("off ");
+	child=launch();
+	wait_status("active eth0 2 7500 12000 ");
+	assert(sqm_pending() && !kill(child,SIGTERM));
+	assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+	m.cpu=10;
+	m.coverage[0]=30;
+	sqm_report("bypass",&m);
+	clock_seconds=200;
+	child=launch();
+	wait_status("bypass eth0 2 7500 12000 10 30 -1 200\n");
+	assert(!sqm_pending() && !unlink("mock-rate"));
+	wait_status("active eth0 2 10000 12000 ");
+	assert(sqm_pending() && !kill(child,SIGTERM));
+	assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+	assert(!sqm_pending() && !if_nametoindex(SQM_IFB));
+	sqm_report("bypass",&m);
+	stop_bt10_sqm();
+	assert(access(SQM_STATUS,F_OK));
+	puts("PASS CPU and bypass trips survive watchdog recovery, clear on reapply or changed settings");
+}
+
 static void worker(void)
 {
 	assert(!unshare(CLONE_NEWNET|CLONE_NEWNS));
@@ -241,6 +308,7 @@ static void worker(void)
 	assert(!sqm_view(if_nametoindex("eth0"),&v,1) && !v.root && !v.ingress && !v.external);
 	assert(!if_nametoindex(SQM_IFB) && !sqm_pending());
 	puts("PASS delayed takeover, live rate/mode changes, mid-sample WAN loss, QoS, reactivation and cleanup");
+	check_trips();
 }
 
 int main(int argc, char **argv)

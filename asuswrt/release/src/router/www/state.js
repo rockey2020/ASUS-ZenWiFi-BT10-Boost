@@ -4041,7 +4041,7 @@ function set_variable(_variable, _val){
 function isPortConflict(_val, service, protocol){
 	var str = "(" + _val + ") <#portConflictHint#>: ";
 
-	if(bt10AdGuardHome && Number(_val) === 17300 && !(service === "openvpn" && protocol === "udp"))
+	if(bt10AdGuardPort(_val) && !(service === "openvpn" && protocol === "udp"))
 		return str + "AdGuard Home.";
 
 	if(_val == '<% nvram_get("http_lanport"); %>'){
@@ -4070,6 +4070,20 @@ function isPortConflict(_val, service, protocol){
 	}
 	else
 		return false;
+}
+
+function bt10AdGuardPort(value){
+	return bt10AdGuardHome && Number(value) === 17300;
+}
+
+// AiCloud, AiDisk and udpxy have their own validators. Check only the
+// additional TCP reservation here so WebDAV never conflicts with itself.
+function bt10CheckTcpPort(field){
+	if(!bt10AdGuardPort(field.value)) return true;
+	alert(isPortConflict(field.value));
+	field.focus();
+	field.select();
+	return false;
 }
 
 //Jieming added at 2013.05.24, to switch type of password to text or password

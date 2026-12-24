@@ -8,7 +8,8 @@ function initBt10Latency() {
     var queue = el("bt10_sqm"), mlo = el("bt10_mlo_latency"), snapshot, busy = false;
     var fields = [queue, el("bt10_sqm_up"), el("bt10_sqm_down"), mlo];
     var pending = t("等待新样本，请稍后刷新。", "Waiting for a fresh sample. Refresh shortly.");
-    var conflict = t("请先关闭原厂 QoS 和路由器加速器并应用设置。", "Disable ASUS QoS and Router Boost and apply those settings first.");
+    var conflict = t("请先关闭正在运行的原厂 QoS、路由器加速器或设备加速器并应用设置。", "Disable any active ASUS QoS, Router Boost or Gear Accelerator and apply those settings first.");
+    var invalidMode = t("当前模式无效，请重新选择并应用。", "Invalid saved mode. Choose a mode and apply it.");
     var states = {
         off: t("已关闭", "Off"),
         active: t("队列已挂载", "Queue installed"),
@@ -44,10 +45,10 @@ function initBt10Latency() {
         el("bt10Rates").style.display = queue.value === "0" ? "none" : "";
         var blocked = queue.value !== "0" && snapshot && snapshot.qos;
         el("bt10Conflict").textContent = blocked ? conflict : "";
-        el("bt10SaveQueue").disabled = disabled || !!blocked;
-        el("bt10SaveMlo").disabled = disabled;
+        el("bt10SaveQueue").disabled = disabled || !queue.value || !!blocked;
+        el("bt10SaveMlo").disabled = disabled || !mlo.value;
     }
-    queue.onchange = function () { controls(busy); };
+    queue.onchange = mlo.onchange = function () { controls(busy); };
 
     function percent(v) { return v < 0 ? "—" : v + "%"; }
     function show(s) {
@@ -62,6 +63,8 @@ function initBt10Latency() {
                     label += t("（流量不足）", " (insufficient traffic)");
             }
         }
+        if (s.bt10_sqm && s.qos) label = conflict;
+        if (s.bt10_sqm < 0 || s.bt10_sqm > 2) label = invalidMode;
         if (q && q.state === "cleanup") label = states.cleanup;
         el("bt10QueueStatus").textContent = label;
         label = s.bt10_mlo_latency ? pending : "";
@@ -70,6 +73,7 @@ function initBt10Latency() {
                 t(" · 稳定 ", " · Stable ") + m.ready + t(" · 暂缓移除 ", " · Deferred ") + m.assisted;
             if (!m.oem) label += t(" · SmartHaul 未开启", " · SmartHaul off");
         }
+        if (s.bt10_mlo_latency < 0 || s.bt10_mlo_latency > 2) label = invalidMode;
         el("bt10MloStatus").textContent = label;
     }
 
@@ -84,12 +88,17 @@ function initBt10Latency() {
         $.ajax({
             url: "/bt10_latency.cgi", dataType: "json", timeout: 5000, error: failed,
             success: function (data) {
-                if (!data || !fields.every(function (f) {
-                    return typeof data[f.id] === "number" &&
+                if (!data || (data.qos !== 0 && data.qos !== 1) || !fields.every(function (f) {
+                    return Number.isInteger(data[f.id]) &&
                         (!changes || changes[f.id] === undefined || changes[f.id] === String(data[f.id]));
                 })) return failed();
+                // Keep edits in the other section, but reflect changes made in
+                // another session for any field still showing its old value.
                 fields.forEach(function (f) {
-                    if (!snapshot || !changes || changes[f.id] !== undefined) f.value = data[f.id];
+                    var section = f === mlo ? mlo : queue;
+                    if (!snapshot || !changes || changes[section.id] !== undefined ||
+                        f.value === String(snapshot[f.id]) || (f === section && !f.value))
+                        f.value = data[f.id];
                 });
                 snapshot = data;
                 show(data);
@@ -107,13 +116,13 @@ function initBt10Latency() {
             type: "POST", url: "/applyapp.cgi", dataType: "json", timeout: 10000,
             data: encodeURIComponent(JSON.stringify(changes)), error: failed,
             success: function (reply) {
-                if (!reply || reply.error) return failed();
+                if (!reply || reply.error || (reply.modify !== "0" && reply.modify !== "1")) return failed();
                 read(changes);
             }
         });
     }
     el("bt10SaveQueue").onclick = function () {
-        if (busy || !snapshot || (queue.value !== "0" && snapshot.qos)) return;
+        if (busy || !snapshot || !queue.value || (queue.value !== "0" && snapshot.qos)) return;
         var changes = {bt10_sqm: queue.value, rc_service: "restart_bt10sqm"};
         if (queue.value !== "0") {
             var total = 0;
@@ -134,7 +143,9 @@ function initBt10Latency() {
         }
         save(changes);
     };
-    el("bt10SaveMlo").onclick = function () { save({bt10_mlo_latency: mlo.value}); };
+    el("bt10SaveMlo").onclick = function () {
+        if (mlo.value) save({bt10_mlo_latency: mlo.value});
+    };
     el("bt10Refresh").onclick = function () { if (!busy) read(); };
     read();
 }
