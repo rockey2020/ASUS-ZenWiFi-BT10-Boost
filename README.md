@@ -2,9 +2,9 @@
 
 仅适用于 **ASUS ZenWiFi BT10**。本项目基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)，集成 AdGuard Home 和 Sing Box，内核默认使用 BBR 和 FQ。
 
-**[下载 asus-2026.3 固件（.pkgtb，57.64 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.3/BT10_3.0.0.6_102_39437-sb11410-asus-2026.3_nand_squashfs.pkgtb)** · [下载 SHA-256 校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.3/BT10_3.0.0.6_102_39437-sb11410-asus-2026.3_nand_squashfs.pkgtb.sha256) · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.3) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.3/BT10-asus-2026.3-validation.md)
+**[下载 asus-2026.4 固件（.pkgtb，57.65 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.4/BT10_3.0.0.6_102_39437-sb11410-asus-2026.4_nand_squashfs.pkgtb)** · [下载 SHA-256 校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.4/BT10_3.0.0.6_102_39437-sb11410-asus-2026.4_nand_squashfs.pkgtb.sha256) · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.4) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.4/BT10-asus-2026.4-validation.md)
 
-管理页完整版本为 `3.0.0.6.102_39437-sb11410-asus-2026.3`。[固件更新](docs/updates.md#华硕固件)需手动下载并上传，原厂在线检查、自动升级和安全升级已禁用。
+管理页完整版本为 `3.0.0.6.102_39437-sb11410-asus-2026.4`。[固件更新](docs/updates.md#华硕固件)需手动下载并上传，原厂在线检查、自动升级和安全升级已禁用。
 
 ## 刷机前必读
 
@@ -14,9 +14,11 @@
 - **无线兼容性尚未实机验证。** 本版只打包了 `6726b0` 无线固件，未包含原厂 39437 镜像另带的 `6717a0`。依赖无线回程且无法现场恢复的设备请暂缓升级。
 - **先准备恢复方案。** 备份配置，保存[原厂固件](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_bios/)，核对[固件空间](docs/updates.md#固件空间)。软件测试无法确认实机刷写、组网、硬件加速或紧急恢复结果。
 
-## 从 asus-2026.2 升级
+## 无线回程与升级
 
-**建议升级到 `asus-2026.3`。** 本版修复了 OpenSSL 在验证 PKCS#7 签名时的高危内存安全问题 [CVE-2026-45447](https://openssl-library.org/news/secadv/20260609.txt)，并回补同批四项 ASN.1 和 CMS 修复。版本标识仍为 `1.1.1t`。请通过管理页核对完整固件版本，或按[依赖核验](docs/testing.md#固件中的-openssl-修复)检查库文件。
+**从 `asus-2026.3` 升级**　进入 **AiMesh → 选择节点 → 网络** 查看[无线回程监控](docs/backhaul.md)。本版修正多链路调度和信号显示，新增按需 120 秒短测。新配置的 5/6 GHz 允许自动选信道，升级时保留原有设置。Smart Haul 主动调度与短时整形默认关闭。尚无 BT10 实机性能对照数据。
+
+**从 `asus-2026.2` 或更早版本升级**　本版沿用 `asus-2026.3` 的系统库，已修复 OpenSSL 在验证 PKCS#7 签名时的高危内存安全问题 [CVE-2026-45447](https://openssl-library.org/news/secadv/20260609.txt)，并回补同批四项 ASN.1 和 CMS 修复。版本标识仍为 `1.1.1t`。请通过管理页核对完整固件版本，或按[依赖核验](docs/testing.md#固件中的-openssl-修复)检查库文件。
 
 本次更新需要刷写固件。单独更新 Sing Box 主程序、地区库或补强规则无法替换系统库。内置补强规则仍为修订 3，DB-IP 地区库仍为 2026 年 12 月版。从 `asus-2026.1` 升级的用户可查看[保留配置时的规则选择](docs/updates.md#地区与补强规则)。
 
@@ -25,7 +27,7 @@
 1. 将本页的 `.pkgtb` 和 `.sha256` 下载到同一目录。在该目录下用 Linux 执行以下命令，只有结果为 `OK` 才继续。
 
    ```sh
-   sha256sum -c BT10_3.0.0.6_102_39437-sb11410-asus-2026.3_nand_squashfs.pkgtb.sha256
+   sha256sum -c BT10_3.0.0.6_102_39437-sb11410-asus-2026.4_nand_squashfs.pkgtb.sha256
    ```
 
 2. 通过有线连接登录华硕后台，在 **系统管理 → 固件升级** 中上传 `.pkgtb`。校验文件和 GitHub 源码压缩包均不能用于刷机。
