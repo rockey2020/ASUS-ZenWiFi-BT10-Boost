@@ -52,7 +52,7 @@ static void bt10_probe_input(char *url, FILE *stream, int len, char *boundary)
 	(void)url;
 	(void)boundary;
 	bt10_started = 0;
-	if (auth_result || nvram_match("re_mode", "1") || len <= 0 || len >= sizeof(buf) ||
+	if (auth_result || nvram_match("re_mode", "1") || len <= 0 || (size_t)len >= sizeof(buf) ||
 	    fread(buf, 1, len, stream) != (size_t)len || memchr(buf, 0, len))
 		return;
 	buf[len] = 0;

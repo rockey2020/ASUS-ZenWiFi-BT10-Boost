@@ -1337,7 +1337,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const bars = add(parent, "", "height:48px;display:flex;align-items:flex-end;gap:1px;margin:6px 0 3px");
 		bars.setAttribute("aria-hidden", "true");
 		points.forEach(v => {
-			const height = number(v) ? Math.max(2, 48 * v / (peak || 1)) : 2;
+			const height = number(v) ? Math.max(2, 48 * (v / (peak || 1))) : 2;
 			add(bars, "", "flex:1;height:" + height + "px;background:" + (number(v) ? "#299ab7" : "#e39339"));
 		});
 		add(parent, text("往返时延，左旧右新 · 橙色为缺测 · 峰值 ", "RTT, oldest first · orange = missing · peak ") +
@@ -1369,6 +1369,8 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			add(entry, band + " GHz · " + text("链路 ", "Link ") + fmt(link.id) + " · wl" + fmt(link.unit), title);
 			row(entry, "RSSI / TXOP / " + text("发送重试", "TX retry"),
 				[signalDbm === null ? "—" : signalDbm + " dBm", percent(link.txop), percent(link.retry)].join(" / "));
+			row(entry, text("邻网占用 / 发送耗尽", "OBSS / TX exhausted"),
+				percent(link.obss) + " / " + percent(link.exhausted));
 			row(entry, text("TID 双向读回 / 请求", "TID readback (both) / request"), mask(link.tid) + " / " + mask(link.requested));
 		});
 		add(panel, text("主路由发送重试率按重试次数占成功、耗尽与重试总次数计算。", "CAP TX retry rate = retries / (successes + exhausted + retries)."), hint);
@@ -1379,17 +1381,30 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const p = data.probe;
 		const elapsed = age(data.uptime, p);
 		const busy = p && p.running === 1 && elapsed !== null && elapsed <= 10;
-		if(busy) view.waitUntil = 0;
+		if(view.waitUntil && Date.now() >= view.waitUntil){
+			view.testMsg.textContent = text("短测未确认，请稍后重试", "Test unconfirmed. Try again later.");
+			view.waitUntil = 0;
+		}
+		if(busy && mac(p.mac) === view.mac){
+			view.waitUntil = 0;
+			view.testMsg.textContent = "";
+		}
 		view.run.disabled = !view.online || !!busy || Date.now() < view.waitUntil;
 		view.run.textContent = busy ? text("短测进行中", "Test running") : text("开始 120 秒短测", "Run 120 s test");
-		if(!p || mac(p.mac) !== view.mac) return;
+		if(view.waitUntil || !p || mac(p.mac) !== view.mac) return;
 		if(!flag(p.running) || elapsed === null || elapsed > (p.running ? 10 : 900)){
 			add(pane, text("短测数据已过期", "Test data stale"), hint);
 			return;
 		}
+		if(p.error === 1){
+			add(pane, text("短测未完整结束，结果不可用", "Incomplete test. Results unavailable."), hint);
+			return;
+		}
 		const counts = number(p.sent) && number(p.received) && p.sent > 0 && p.received <= p.sent;
 		row(pane, p.running ? text("正在采样", "Sampling") : text("上次短测", "Last test"), elapsed + text(" 秒前", " s ago"));
-		row(pane, text("接收 / 发送 · 丢包", "Received / sent · loss"), fmt(p.received) + " / " + fmt(p.sent) +
+		// BusyBox only reports the actual transmitted count in its final summary.
+		if(p.running) row(pane, text("已接收", "Replies so far"), fmt(p.received));
+		else row(pane, text("接收 / 发送 · 丢包", "Received / sent · loss"), fmt(p.received) + " / " + fmt(p.sent) +
 			" · " + (counts ? (100 * (p.sent - p.received) / p.sent).toFixed(1) + "%" : "—"));
 		trend(pane, p.history);
 		row(pane, "P95 / P99 / " + text("相邻时延差均值", "Mean RTT variation"), [p.p95,p.p99,p.jitter].map(v => fmt(v," ms")).join(" / "));
@@ -1408,7 +1423,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		row(view.body, text("配置信道 6 / 5 / 2.4 GHz", "Configured 6 / 5 / 2.4 GHz"), [0,1,2].map(i => channel(channels[i])).join(" · "));
 		diagnostics(view, data);
 		view.run.disabled = view.run.disabled || !ok;
-		view.configured = data.configured;
+		view.configured = typeof data.configured === "boolean" ? Number(data.configured) : data.configured;
 		if(view.wanted !== undefined){
 			if(view.configured === view.wanted){
 				view.notice.textContent = text("配置已确认", "Setting confirmed");
@@ -1443,9 +1458,18 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		}
 		if(v.request) return;
 		clearTimeout(v.timer);
+		const tab = document.getElementById("AiMesh_Topology");
+		if(document.hidden || (tab && tab.style.display === "none")){
+			render(v, null);
+			v.timer = setTimeout(() => poll(v), 4000);
+			return;
+		}
 		function finish(data){
 			v.request = null;
-			if(!current(v)) return;
+			if(!current(v)){
+				if(active === v) close();
+				return;
+			}
 			render(v, data);
 			v.timer = setTimeout(() => poll(v), 4000);
 		}
@@ -1488,7 +1512,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			function done(result){
 				if(!current(v)) return;
 				const ok = result && result.ok === true;
-				v.testMsg.textContent = ok ? text("已提交短测", "Test submitted") : text("短测未确认，请稍后重试", "Test unconfirmed. Try again later.");
+				v.testMsg.textContent = ok ? text("已提交，等待采样", "Submitted, awaiting samples") : text("短测未确认，请稍后重试", "Test unconfirmed. Try again later.");
 				if(!ok) v.waitUntil = 0;
 				poll(v);
 			}

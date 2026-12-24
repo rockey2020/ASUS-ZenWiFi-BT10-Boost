@@ -8,6 +8,9 @@
 #define SH_FULL 0xff
 #define SH_LIMIT 0xf0
 #define SH_MIN_FRAMES 32
+#define SH_EXHAUST_WARN 5  /* percent of completed unicast frames */
+#define SH_EXHAUST_HIGH 20
+#define SH_RECHECK 20 /* reopen to remeasure the limited path */
 #define SH_ALL(n) ((1 << (n)) - 1)
 
 struct sh_config {
@@ -27,7 +30,8 @@ struct sh_counts {
 };
 
 struct sh_link {
-	int id, unit, band, rssi, txop, obss, retry, tid;
+	int id, unit, band, rssi, txop, obss, retry, exhausted, tid;
+	uint32 successes;
 	unsigned long long traffic;
 	struct sh_counts prev;
 };
@@ -38,7 +42,7 @@ struct sh_node {
 	int present, control, count;
 	/* requested is a bitmap of unrestricted links. Zero means unknown.
 	 * A successful write is NOT a cfg_client acknowledgement. */
-	int requested, owned, pending, candidate, hits, wait, failures, idle;
+	int requested, owned, pending, candidate, hits, wait, failures, idle, held;
 };
 
 int smarthaul_main(void);

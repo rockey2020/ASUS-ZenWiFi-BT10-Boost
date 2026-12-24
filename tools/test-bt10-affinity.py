@@ -16,10 +16,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 AFF = ROOT / "asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh"
 QOS = ROOT / "tools/bt10-backhaul-qos.sh"
-FS = Path(os.getenv("BT10_ROOTFS", "/workspace/r3/final/root"))
-ARM = os.getenv("QEMU_ARM", shutil.which("qemu-arm") or "/workspace/deps/usr/bin/qemu-arm")
+FS = Path(os.getenv("BT10_ROOTFS", os.getenv("ROOTFS", "")))
+ARM = os.getenv("QEMU_ARM", shutil.which("qemu-arm") or "qemu-arm")
 BOX = FS / "bin/busybox"
-HAVE_ARM = Path(ARM).is_file() and BOX.is_file()
+HAVE_ARM = bool(os.getenv("BT10_ROOTFS") or os.getenv("ROOTFS")) and Path(ARM).is_file() and BOX.is_file()
 TRIAL = ["trial", "wl1", "10000", "15", "--apply"]
 
 # Only these commands are visible to the script besides the listed host utilities.
@@ -202,7 +202,7 @@ class Lab(unittest.TestCase):
         self.assertEqual(self.calls().count("qdisc del"), 1)
 
     def arm(self):
-        self.env["LD_LIBRARY_PATH"] = os.getenv("QEMU_LIBS", "/workspace/deps/usr/lib/x86_64-linux-gnu")
+        self.env["LD_LIBRARY_PATH"] = os.getenv("QEMU_LIBS", os.getenv("LD_LIBRARY_PATH", ""))
         return [ARM, "-L", str(FS), "-E", f"LD_LIBRARY_PATH={FS}/lib:{FS}/usr/lib", str(BOX)]
 
     def applets(self, *names):

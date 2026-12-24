@@ -1728,7 +1728,8 @@ handle_request(void)
 #ifdef BT10
 							/* Background status polling must not extend the login. */
 							&& (strcasecmp(method,"GET") || (strcmp(handler->pattern,"singbox.cgi") &&
-							    strcmp(handler->pattern, "adguardhome.cgi")))
+							    strcmp(handler->pattern, "adguardhome.cgi") &&
+							    strcmp(handler->pattern, "bt10_backhaul.cgi*")))
 #endif
 							&& !strstr(url, ".js")
 							&& !strstr(url, ".css")

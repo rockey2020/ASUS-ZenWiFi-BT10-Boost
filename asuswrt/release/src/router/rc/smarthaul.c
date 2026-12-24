@@ -66,6 +66,12 @@ static int sh_option(const char *key, int lo, int hi, int fallback)
 	return sh_number(nvram_get(key), lo, hi, fallback);
 }
 
+static int sh_paused(const char *key)
+{
+	const char *value = nvram_get(key);
+	return value && *value && strcmp(value, "0");
+}
+
 static struct sh_config sh_configure(void)
 {
 	struct sh_config c;
@@ -73,10 +79,9 @@ static struct sh_config sh_configure(void)
 	c.mode = !s || !*s ? 2 : sh_number(s, 0, 2, 0);
 	s = nvram_get("smarthaul_enable");
 	c.enabled = s && !strcmp(s, "1") && c.mode &&
-		!sh_option("sh_algo_stop", 0, 1, 0) &&
-		!sh_option("sh_algo_disable_band", 0, 6, 0);
+		!sh_paused("sh_algo_stop") && !sh_paused("sh_algo_disable_band");
 	c.anchor = sh_option("sh_algo_anchor_band", 0, SH_LINKS - 1, 0);
-	c.cycle_ms = sh_option("sh_algo_cycle_ms", 1000, 30000, 3000);
+	c.cycle_ms = sh_option("sh_algo_cycle_ms", 1000, 15000, 3000);
 	c.hits = sh_option("sh_algo_min_cnt", 2, 20, 3);
 	c.cooldown = sh_option("sh_algo_min_cycle", 2, 60, 5);
 	c.low = sh_option("sh_algo_txop_lo", 1, 95, 40);
@@ -245,7 +250,7 @@ static wl_mlo_info_v1_t *sh_read(struct sh_snapshot *snap)
 		return NULL;
 	snap->physical = m->enab && m->mlo_active && m->mld_unit == 0 &&
 		m->num_links >= 2 && m->num_links == sh_option("mld0_numlinks", 2, SH_LINKS, 0);
-	for (i = 0; i < m->num_links; i++) {
+	for (i = 0; i < m->num_links && i < SH_LINKS; i++) {
 		wl_mlo_link_info_v1_t *l = &m->mli[i];
 		struct sh_radio *radio = &snap->radio[i];
 		if (!sh_unicast(&l->link_addr) || l->wlc_unit >= SH_LINKS ||
@@ -307,20 +312,30 @@ static int sh_station(char *iface, struct ether_addr *ea, struct sh_counts *c)
 static int sh_delta(struct sh_link *l, struct sh_counts now)
 {
 	struct sh_counts p = l->prev;
-	unsigned long long frames, retries;
+	unsigned long long frames, retries, drops;
 	l->prev = now;
-	l->retry = -1;
+	l->retry = l->exhausted = -1;
+	l->successes = 0;
 	l->traffic = 0;
+	if (p.valid && p.channel == now.channel && now.timestamp <= p.timestamp)
+		l->txop = l->obss = -1;
 	if (!now.valid || !p.valid || !sh_equal(&now.station, &p.station) ||
 	    now.channel != p.channel || now.timestamp <= p.timestamp ||
 	    now.age < p.age || now.tx < p.tx || now.rx < p.rx ||
 	    now.success < p.success || now.exhausted < p.exhausted || now.retries < p.retries)
 		return 0;
 	l->traffic = (unsigned long long)(now.tx - p.tx) + (now.rx - p.rx);
-	frames = (unsigned long long)(now.success - p.success) + (now.exhausted - p.exhausted);
+	l->successes = now.success - p.success;
+	drops = now.exhausted - p.exhausted;
+	frames = l->successes + drops;
 	retries = now.retries - p.retries;
-	if (frames >= SH_MIN_FRAMES)
-		l->retry = (int)(100 * retries / (frames + retries));
+	if (frames >= SH_MIN_FRAMES) {
+		l->exhausted = (int)(100 * drops / frames);
+		/* A zero retry counter alongside exhausted frames is ambiguous.
+		 * Keep the measured exhaust fraction but never advertise 0% retry. */
+		if (retries || !drops)
+			l->retry = (int)(100 * retries / (frames + retries));
+	}
 	return 1;
 }
 
@@ -359,9 +374,12 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	ok = sh_mlo(snap->iface, &r->mld, scb, sizeof(result)) &&
 		scb->ver == WL_SCB_MLO_STATS_VER_2 && scb->len >= sizeof(*scb) &&
 		scb->len <= sizeof(result) && sh_equal(&r->mld, &scb->mld_addr);
-	if (ok)
+	if (ok) {
 		active = scb->active_link_bmp;
-	for (i = 0; i < m->num_links; i++) {
+		if (active != all)
+			n->control = 0;
+	}
+	for (i = 0; i < m->num_links && i < SH_LINKS; i++) {
 		wl_mlo_link_info_v1_t *local = &m->mli[i];
 		struct sh_radio *radio = &snap->radio[i];
 		wl_mlo_scb_info_v1_t *peer;
@@ -389,8 +407,11 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		if (i != j || id != i || r->unit[j] != l->unit || !peer ||
 		    peer->active_link_map != all || peer->assoc_linkid_bmp != all)
 			n->control = 0;
-		if (peer && peer->ttlm[0] == peer->ttlm[1])
-			l->tid = peer->ttlm[0];
+		if (peer) {
+			now.station = peer->ea;
+			if (peer->ttlm[0] == peer->ttlm[1])
+				l->tid = peer->ttlm[0];
+		}
 		if (id < SH_LINKS && (active & (1 << id))) {
 			l->rssi = sh_rssi(&scb->rssi_perlink[id]);
 			now.tx = scb->tx_pkts[id];
@@ -488,7 +509,7 @@ static int sh_request(struct sh_node *n, int set, const struct sh_config *c)
 		len += snprintf(msg + len, sizeof(msg) - len, "%s\"%d\":%d",
 				i ? "," : "", n->report.unit[i], tids[i] == SH_FULL ? 256 : 192);
 	strcpy(msg + len, "}}}");
-	n->candidate = n->hits = n->idle = 0;
+	n->candidate = n->hits = n->idle = n->held = 0;
 	if (sh_set_cap_tidmap(n->count, n->link[0].unit, tids, &n->report.mld))
 		goto failed;
 	n->owned = 1;
@@ -502,7 +523,7 @@ static int sh_request(struct sh_node *n, int set, const struct sh_config *c)
 	}
 	n->requested = set;
 	n->pending = set == all; /* wait for CAP readback */
-	n->wait = set == all ? 0 : c->cooldown;
+	n->wait = set == all ? 2 : c->cooldown;
 	n->failures = 0;
 	return 1;
 failed:
@@ -533,13 +554,22 @@ static int sh_quality(const struct sh_link *l)
 	int q = l->txop + l->rssi + 90 - l->obss / 2;
 	if (l->retry >= 0)
 		q -= l->retry;
+	if (l->exhausted >= 0)
+		q -= 2 * l->exhausted;
 	return q * 10 + (l->traffic > 900 ? 9 : (int)(l->traffic / 100));
+}
+
+static int sh_tx_healthy(const struct sh_link *l, const struct sh_config *c)
+{
+	/* Neither received traffic nor exhausted frames qualify an anchor. */
+	return l->successes >= SH_MIN_FRAMES && l->traffic >= SH_MIN_FRAMES &&
+		l->exhausted >= 0 && l->exhausted < SH_EXHAUST_WARN &&
+		l->retry >= 0 && l->retry < c->retry;
 }
 
 static int sh_healthy(const struct sh_link *l, const struct sh_config *c)
 {
-	return l->rssi >= -75 && l->txop >= c->high &&
-		l->retry >= 0 && l->retry < c->retry && l->traffic >= SH_MIN_FRAMES;
+	return l->rssi >= -75 && l->txop >= c->high && sh_tx_healthy(l, c);
 }
 
 /* Score the best safe single reduction. A restricted link can never be
@@ -564,16 +594,20 @@ static int sh_score(struct sh_node *n, const struct sh_config *c, int *next)
 			continue;
 		if (!(current & (1 << i))) {
 			if (l->txop >= c->high && l->rssi >= -75 &&
-			    (l->retry < 0 || l->retry < c->retry)) {
+			    l->exhausted < SH_EXHAUST_WARN && l->retry < c->retry) {
 				*next = all;
 				return 2000 + l->txop;
 			}
 			continue;
 		}
-		if (current != all || l->traffic < SH_MIN_FRAMES || l->retry < 0)
+		if (current != all || (l->exhausted < SH_EXHAUST_HIGH &&
+		    (l->traffic < SH_MIN_FRAMES || l->retry < 0)))
 			continue;
+		/* Severe exhaustion is sufficient evidence even when the retry
+		 * counter is missing or no successful traffic was observed. */
 		poor = (l->txop <= c->low) + (l->rssi <= -78) +
-			(l->retry >= c->retry) + (l->obss >= 50);
+			(l->retry >= c->retry) + (l->obss >= 50) +
+			(l->exhausted >= SH_EXHAUST_WARN) + (l->exhausted >= SH_EXHAUST_HIGH);
 		score = sh_quality(&n->link[anchor]) - sh_quality(l);
 		if (poor >= 2 && score >= 150 && score > best) {
 			best = score;
@@ -599,13 +633,12 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 		for (i = 0; i < n->count; i++) {
 			struct sh_link *l = &n->link[i];
 			if ((n->requested & (1 << i)) && (c->mode != 1 || c->anchor == i) &&
-			    l->rssi > -78 && l->txop > c->low &&
-			    l->retry >= 0 && l->retry < c->retry)
+			    l->rssi > -78 && l->txop > c->low && sh_tx_healthy(l, c))
 				healthy = 1;
 		}
 		/* Abort on sustained idle, poor remaining path or a lost anchor. */
 		n->idle = healthy ? 0 : n->idle + 1;
-		if (n->idle >= c->hits) {
+		if (n->idle >= c->hits || ++n->held >= SH_RECHECK) {
 			n->pending = 1;
 			n->wait = 0;
 		}
@@ -656,6 +689,8 @@ static void sh_publish(const struct sh_config *c)
 				fprintf(out, ",\"txop\":%d,\"obss\":%d", l->txop, l->obss);
 			if (l->retry >= 0)
 				fprintf(out, ",\"retry\":%d", l->retry);
+			if (l->exhausted >= 0)
+				fprintf(out, ",\"exhausted\":%d", l->exhausted);
 			if (l->tid >= 0)
 				fprintf(out, ",\"tid\":%d", l->tid);
 			if (n->requested && n->control)
@@ -680,9 +715,12 @@ static int sh_unique(struct sh_node *n)
 	return 1;
 }
 
+/* Only the event loop enters the sampling path. Reuse the driver's large
+ * INFO buffer for releases as well, off the rc stack. */
+static struct sh_snapshot snap;
+
 static void sh_tick(const struct sh_config *c, int reset)
 {
-	static struct sh_snapshot snap;
 	wl_mlo_info_v1_t *m = NULL;
 	struct sh_node *best = NULL;
 	int i, score, high = 0, read = 0;
@@ -715,7 +753,6 @@ static void sh_tick(const struct sh_config *c, int reset)
 
 static void sh_release(struct sh_node *n)
 {
-	static struct sh_snapshot snap;
 	struct sh_config c = sh_configure();
 	if (!n->owned || !sh_unique(n))
 		return;
@@ -845,6 +882,8 @@ int smarthaul_main(void)
 			ret = 1;
 			break;
 		}
+		if (!ready && sh_configure().enabled != prev.enabled)
+			due = 0;
 		if (ready > 0 && (p.revents & POLLIN)) {
 			int fd = accept(p.fd, NULL, NULL);
 			if (fd >= 0) {
