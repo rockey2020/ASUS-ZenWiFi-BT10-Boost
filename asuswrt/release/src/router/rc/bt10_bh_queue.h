@@ -3,7 +3,7 @@
 #define BT10_BH_QUEUE_H
 
 struct bh_qstat {
-	int owned;
+	int owned, counted; /* distinguish noqueue from a measured zero */
 	unsigned long long bytes;
 	unsigned backlog, drops, rate; /* bytes, packets, kbit/s */
 };

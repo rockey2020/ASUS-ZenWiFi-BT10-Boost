@@ -215,10 +215,10 @@ int main(void)
 	unsigned tag;
 	int i;
 	assert(!bh_qread(WL, 1, &q) && !q.owned && q.bytes == 65000000001ULL);
-	assert(q.backlog == 1776 && q.drops == 13 && !q.rate);
+	assert(q.backlog == 1776 && q.drops == 13 && !q.rate && q.counted);
 	assert(bh_qset(WL, 2, 100) && bh_qset(WL, 1, 0) && bh_qset(WL, 1, MAX_RATE + 1));
 	d->noqueue = 1;
-	assert(!bh_qread(WL, 1, &q) && !q.bytes);
+	assert(!bh_qread(WL, 1, &q) && !q.bytes && !q.counted);
 	d->noqueue = 0;
 	d->malformed = 1;
 	assert(bh_qread(WL, 1, &q));
@@ -228,7 +228,7 @@ int main(void)
 	d->filter = 0;
 	d->ingress = 1;
 	assert(!bh_qset(WL, 1, 100000) && d->adds == 3);
-	assert(!bh_qread(WL, 1, &q) && q.owned && q.rate == 100000 && q.bytes == 54000000001ULL);
+	assert(!bh_qread(WL, 1, &q) && q.owned && q.counted && q.rate == 100000 && q.bytes == 54000000001ULL);
 	assert(!bh_qset(WL, 1, 92000) && d->changes == 1 && d->c.rate.rate == 11500000);
 	assert(!bh_qset(WL, 1, 92000) && d->changes == 1 && d->adds == 3);
 	assert(MAX_RATE == 10000000U && !bh_qset(WDS, 2, MAX_RATE));

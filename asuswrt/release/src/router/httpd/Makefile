@@ -401,7 +401,7 @@ OBJS += bt10_singbox_config.o
 bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/outbound.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
 	$(CC) $(CFLAGS) -I$(TOP)/json-c -o $@ -c $<
 web.o httpd.o: ../singbox/config.h agh_auth.h
-web.o: bt10_wl_log.h bt10_backhaul.h ../shared/bt10_probe.h
+web.o: bt10_station.h bt10_bh_status.h bt10_wl_log.h bt10_backhaul.h ../shared/bt10_probe.h
 
 # Use the existing GNU Nettle bcrypt implementation (GPLv2+ or LGPLv3+).
 # Build only these portable C units, independently of dnsmasq's DNSSEC backend.

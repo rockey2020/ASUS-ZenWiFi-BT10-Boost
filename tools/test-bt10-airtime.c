@@ -33,6 +33,7 @@ int main(void)
 	struct survey s = {0};
 	struct candidate c = {0};
 	struct bh_port p;
+	int air_us;
 	struct bh_air_sample a,b,t;
 	iov_bs_data_counters_t x;
 	for (int i=0; i<2; i++) {
@@ -46,23 +47,28 @@ int main(void)
 	for (tick=1;tick<=2;tick++) {
 		s.now = tick*2;
 		assert(publish(&s,&c,1,&p,1)==1 && p.air_busy==(tick==1 ? -1 : 1));
+		assert(p.air_us==(tick==1 ? -1 : 1800000));
 		assert(air_fetch(0,s.wl[0].dev,peers,&x) && calls[0]==tick && calls[1]==tick);
 		if (tick==1) a=air_history[0];
 	}
 	b=air_history[0];
-	t=b; t.count[1].throughput+=800000; assert(air_delta(&a,&t)==0);
-	t=b; t.count[0].retry-=200; assert(air_delta(&a,&t)==0);
-	t.count[0].retry_drop=25; assert(air_delta(&a,&t)==1);
-	t=b; t.count[0].acked=3; assert(air_delta(&a,&t)==-1);
-	t=b; t.count[0].time_delta+=2000000; assert(air_delta(&a,&t)==-1);
-	t=b; t.count[0].airtime+=1000000; assert(air_delta(&a,&t)==-1);
+	t=b; t.count[1].throughput+=800000; assert(air_delta(&a,&t,&air_us)==0);
+	t=b; t.count[0].retry-=200; assert(air_delta(&a,&t,&air_us)==0);
+	t.count[0].retry_drop=25; assert(air_delta(&a,&t,&air_us)==1);
+	t=b; t.count[0].acked=3; assert(air_delta(&a,&t,&air_us)==-1);
+	t=b; t.count[0].time_delta+=2000000; assert(air_delta(&a,&t,&air_us)==-1);
+	t=b; t.count[0].airtime+=1000000; assert(air_delta(&a,&t,&air_us)==-1);
+	assert(air_us==-1);
 	t=b; t.count[0].throughput=1000456; t.count[1].throughput=200144;
-	assert(air_delta(&a,&t)==-1);
-	t=b; t.addr[1]=peers[0]; assert(air_delta(&a,&t)==-1);
-	t=b; t.index++; assert(air_delta(&a,&t)==-1);
-	t=b; t.mask=1; assert(air_delta(&a,&t)==-1);
-	t=b; t.group[0]='x'; assert(air_delta(&a,&t)==-1);
-	t=b; t.when+=7; assert(air_delta(&a,&t)==-1);
+	assert(air_delta(&a,&t,&air_us)==-1);
+	assert(air_us==1800000); /* low volume, still valid counter deltas */
+	t=b; t.addr[1]=peers[0]; assert(air_delta(&a,&t,&air_us)==-1);
+	t=b; t.index++; assert(air_delta(&a,&t,&air_us)==-1);
+	t=b; t.mask=1; assert(air_delta(&a,&t,&air_us)==-1);
+	t=b; t.group[0]='x'; assert(air_delta(&a,&t,&air_us)==-1);
+	t=b; t.when+=7; assert(air_delta(&a,&t,&air_us)==-1);
+	a.mask=b.mask=1;
+	assert(air_delta(&a,&b,&air_us)==1 && air_us==1500000);
 	for (bad=1;bad<=5;bad++) {
 		air_table[0].status=0;
 		assert(!air_fetch(0,s.wl[0].dev,peers,&x));

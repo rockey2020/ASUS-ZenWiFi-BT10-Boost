@@ -14,6 +14,8 @@ struct bh_sample {
 
 #define BH_HISTORY 8
 struct bh_ctrl {
+	const char *reason; /* one of the short status codes, never a user string */
+	int byte_gap; /* current raw byte coverage veto from the egress reader */
 	unsigned tx[BH_HISTORY], rx[BH_HISTORY], delay[BH_HISTORY], idle[BH_HISTORY];
 	unsigned pos, count, idle_pos, idle_count, idle_age;
 	unsigned smooth_tx, smooth_us, elapsed, wait_ms, evidence, weak;

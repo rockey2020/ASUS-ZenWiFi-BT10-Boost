@@ -34,7 +34,7 @@ struct sh_counts {
 
 struct sh_window {
 	int rssi, retry;
-	unsigned tx_kbps;
+	unsigned tx_kbps, rx_kbps;
 };
 
 struct sh_link {
@@ -44,21 +44,22 @@ struct sh_link {
 	struct sh_counts prev;
 	struct ether_addr bssid, sta;
 	int bss, active, assoc, tid_ul, tid_dl, channel, bw;
-	const char *reason, *rssi_src;
+	const char *reason, *rssi_src, *msi;
+	int verified;
 	uint32 tx_phy, rx_phy, tx_rspec, rx_rspec;
 	uint32 ms, tx_pkts, rx_pkts, retries, drops;
 	uint64 tx_bytes, rx_bytes;
 	unsigned tx_kbps, rx_kbps;
 	struct sh_window history[3];
 	int windows, stability, mean_retry;
-	unsigned mean_tx;
+	unsigned mean_tx, mean_rx;
 };
 
 /* Associations must still identify the original target before a restore.
  * A link can be inactive for traffic while still associated. */
 struct sh_association {
 	struct sh_report report;
-	struct ether_addr cap, peer[SH_LINKS];
+	struct ether_addr cap, mld, peer[SH_LINKS];
 	uint16 aid[SH_LINKS];
 };
 
@@ -66,7 +67,10 @@ struct sh_node {
 	struct sh_report report;
 	struct sh_link link[SH_LINKS];
 	int present, control, count;
-	int active, assoc, rtt_us, base_rtt, slow;
+	int active, assoc, effective_active, effective_assoc, expected;
+	const char *maps, *scb;
+	int rtt_us, base_rtt, slow, rtt_tail_us, rtt_n, base_tail, busy;
+	int fresh;
 	long long rtt_stamp, checked_stamp;
 	const char *reason;
 	struct sh_association observed, owner;

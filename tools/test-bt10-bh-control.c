@@ -251,6 +251,28 @@ static void elastic(void)
 	puts("PASS 1-10 Gbit/s demand ramp, rollback on RTT or throughput, shared spikes and slack");
 }
 
+static void pressure_gate(void)
+{
+	for (int mode = 0; mode < 5; mode++) {
+		struct bh_ctrl c = {0};
+		struct bh_sample s = load(90000, 2000, mode==3 ? 8999 : 9000, -1);
+		for (int i=0; i<5; i++) {
+			if (mode==1) s.retry=15;
+			if (mode==2 || mode==3) s.air_busy=1;
+			if (mode==4) s.air_busy=i==4;
+			run(&c,s);
+		}
+		assert(!!c.target == (mode==1 || mode==2));
+		if (c.target) assert(!strcmp(c.reason,"trial"));
+		else assert(!strcmp(c.reason,mode==3?"latency":"evidence"));
+	}
+	struct bh_ctrl c={0};
+	establish(&c, 1000000, 2000);
+	c.byte_gap=1;
+	assert(!run(&c,queued(&c,3000)) && !strcmp(c.reason,"coverage"));
+	puts("PASS cold-start pressure gate, isolated evidence rejection and coverage veto");
+}
+
 /* Synthetic plant. A saturated upload sees a latency step at capacity.
  * It models neither a radio nor a hardware accelerator. A 2 s step with
  * bounded deterministic jitter exercises both AIMD directions. */
@@ -363,6 +385,7 @@ int main(int argc, char **argv)
 	faults();
 	directions();
 	elastic();
+	pressure_gate();
 	duration(72 * 1800);
 	puts("PASS per-egress control, cold start, bidirectional evidence, invalid input and 72h simulation");
 	return 0;

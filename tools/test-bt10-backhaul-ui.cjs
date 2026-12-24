@@ -197,6 +197,46 @@ tick(); take().success({...expanded,smart:{...expanded.smart,nodes:[snapshot,sna
 assert.doesNotMatch(host.textContent,/6485.3/);
 assert.match(host.textContent,/No reliable/);
 
+// Complete and partial maps are distinct from actual unicast deltas.
+const smart7 = {...snapshot,expected:3,effective_active:3,effective_assoc:3,scb:'no_scb',maps:'local',
+    links:[{...full,verified:1,msi:'primary',tx_bytes:120},
+           {...full,id:0,unit:1,band:5,verified:1,msi:'secondary',tx_bytes:375}]};
+const port = {dev:'wds0.1',group:'d0211223344aa-0211223344bb-3',state:'regulating',reason:'hold',
+    dt_ms:2000,tx_bytes:200000,q_bytes:199000,coverage_pct:99,tx_kbit:800,q_kbit:796,
+    rate_kbit:84000,active_mask:3,rtt_us:2345,rtt_p95_us:6543,rtt_n:8,air_us:5678,
+    local_busy:1,air_busy:0,backlog:5432,drops:7};
+const history = lost => Array.from({length:120},(_,i) => lost.includes(i) ? null : 1);
+const access7 = {reason:'done',unit:1,ps:1,samples:12,ps_samples:5,apsd:3,rssi_dbm:-47,
+    sent:120,received:118,p95_us:2934,history:history([2,3])};
+const probe7 = {...data.probe,sent:120,received:117,history:history([1,2,55]),start_uptime:880,
+    squeeze_cpu:[0,17,2,51],squeeze:70,access:access7};
+function refresh7(n,queues,probe=probe7){
+    tick(); take().success({...expanded,smart:{...expanded.smart,nodes:[n]},queues,probe});
+}
+refresh7(smart7,[port,{...port,group:'d0211223344bc-0211223344bb-3',dev:'other'}]);
+for(const value of ['Two links','Verified per link','0.00032 / 0','0x03 / 0x03 / 0x03',
+    '2.5%','1–2, 55','1 / 2 / 1','CPU3 51','-47 dBm','2.934 ms','On / 5 / 12',
+    'Group peer probe','wds0.1','2.345 ms / 6.543 ms / 8','199000 / 200000','99%',
+    '5432 / 7','5678 μs','84 Mbps']) assert(host.textContent.includes(value),value);
+assert.doesNotMatch(host.textContent,/other|NaN|undefined/);
+refresh7({...smart7,maps:'partial',effective_active:1},
+    [{...port,q_bytes:250001,coverage_pct:125}],{...probe7,access:{...access7,reason:'changed'}});
+assert.match(host.textContent,/Single link/);
+assert.match(host.textContent,/outside 80–125%/);
+assert.doesNotMatch(host.textContent,/Two links|Missing on both|2.934 ms/);
+refresh7({...smart7,maps:'unknown',reason:'msi_conflict'},[{...port,q_bytes:undefined}],
+    {...probe7,access:{...access7,received:119}});
+assert.match(host.textContent,/Unproven/);
+assert.doesNotMatch(host.textContent,/Missing on both|5432|99%/);
+refresh7(smart7,[{...port,group:'d0211223344aa-0211223344cc-3'}]);
+assert.doesNotMatch(host.textContent,/wds0.1|6.543 ms/);
+refresh7(smart7,[{mac:'0211223344aa',reason:'fdb',rtt_us:2654,rtt_n:1,rtt_p95_us:9753}],
+    {...probe7,access:{...access7,received:0,history:Array(120).fill(null)}});
+assert.match(host.textContent,/Node only/);
+assert.match(host.textContent,/2.654 ms/);
+assert.match(host.textContent,/ignore ICMP/);
+assert.doesNotMatch(host.textContent,/Missing on both|9.753 ms/);
+
 // Replay the MLO diagnostic card. Its Tx/Rx are from the node's perspective.
 const legacy = part('function network_set_backhaul_info(', 'function network_set_fronthaul_info(');
 assert.match(legacy,/bt10Backhaul\.station\(_obj, _node_info, backhaul_parm\)/);
@@ -225,6 +265,13 @@ assert.equal(fields['#data_rate_cur_rx'],4.07);
 assert.equal(fields['#data_rate_cur_tx'],1.84);
 assert.equal(fields['#data_rate_avg_tx'],'—');
 assert.equal(fields['#data_rate_avg_rx'],0);
+station(msta).success({...values,rows:2,data:{tx:0.0002,rx:2.625,avg_tx:0.01,avg_rx:0.01}});
+assert.equal(fields['#data_rate_cur_rx'],'<0.001');
+assert.equal(fields['#data_rate_cur_tx'],2.625);
+assert.equal(fields['#data_rate_avg_tx'],'—');
+assert.equal(fields['#data_rate_avg_rx'],'—');
+station(msta).success({...values,rows:1});
+assert.equal(fields['#data_rate_cur_rx'],'—');
 old.success({...values,phy:{tx:1,rx:2}});
 assert.equal(fields['#phy_rate_tx'],3629.6);
 station(msta).success({...values,phy:{tx:'0',rx:'<img>'}});

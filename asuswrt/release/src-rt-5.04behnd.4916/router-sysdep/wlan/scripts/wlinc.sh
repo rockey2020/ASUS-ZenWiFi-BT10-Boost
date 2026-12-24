@@ -353,6 +353,14 @@ getIntrAffinity()
 #  $1 - WLAN Interrupt Name
 #  $2 - Interrupt Affinity
 #
+bt10_irq_equal()
+{
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        sub(/^0+/, "", a); sub(/^0+/, "", b)
+        exit (a == "" || tolower(a) != tolower(b))
+    }'
+}
+
 setIntrAffinity()
 {
     local int_name=$1;
@@ -364,14 +372,28 @@ setIntrAffinity()
         case "$irq" in ''|*[!0-9]*) return 1 ;; esac
         case "$affinity" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
         mask=/proc/irq/$irq/smp_affinity
-        # The kernel prints zero-padded hexadecimal masks on this 4-core SoC.
-        if ! printf '%s\n' "$affinity" >"$mask" ||
-           ! readback=$(cat "$mask") ||
-           ! awk -v a="$readback" -v b="$affinity" 'BEGIN {
-             sub(/^0+/, "", a); sub(/^0+/, "", b)
-             exit (a == "" || tolower(a) != tolower(b))
-           }'; then
+        # The requested mask can look correct while routing still lands on
+        # another CPU. Keep driver thread locality, check effective delivery
+        # when exported and undo only a change we can still identify as ours.
+        local original current effective
+        original=$(cat "$mask") || return 2
+        case "$original" in ''|*[!0-9a-fA-F]*) return 2 ;; esac
+        if ! bt10_irq_equal "$original" "$affinity"; then
+            printf '%s\n' "$affinity" >"$mask" || return 2
+        fi
+        readback=$(cat "$mask") || return 2
+        if ! bt10_irq_equal "$readback" "$affinity"; then
             echo "wlaffinity: failed to verify IRQ $irq ($int_name)" >&2
+            return 2
+        fi
+        effective=/proc/irq/$irq/effective_affinity
+        if [ -r "$effective" ] && ! bt10_irq_equal "$(cat "$effective")" "$affinity"; then
+            if ! bt10_irq_equal "$original" "$affinity" &&
+               [ "$(getIntrNum "$int_name")" = "$irq" ] &&
+               current=$(cat "$mask") && bt10_irq_equal "$current" "$affinity"; then
+                printf '%s\n' "$original" >"$mask" || return 2
+            fi
+            echo "wlaffinity: effective routing differs for IRQ $irq ($int_name)" >&2
             return 2
         fi
         echo "set $int_name irq:$irq aff:$affinity"
@@ -1235,7 +1257,7 @@ set_xBow_socket_affinity()
     if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
         # Each socket registers independently. Keep the original CPU map,
         # leave configured masks alone and retry only missing IRQs.
-        local pending="$WL_INTF_LIST" retry radio cpu name mask rc elapsed=0
+        local pending="$WL_INTF_LIST" retry radio cpu name mask rc elapsed=0 failed=0
         while [ -n "$pending" ]; do
             retry=""
             for radio in $pending; do
@@ -1247,9 +1269,13 @@ set_xBow_socket_affinity()
                 name=$(get_interrupt_name xbow_socket "$radio")
                 setIntrAffinity "$name" "$((1 << cpu))"
                 rc=$?
-                [ "$rc" -ne 1 ] || retry="$retry $radio"
+                case "$rc" in
+                    0) ;;
+                    1) retry="$retry $radio" ;;
+                    *) failed=1 ;;
+                esac
             done
-            [ -n "$retry" ] || return 0
+            [ -n "$retry" ] || return "$failed"
             if [ "$elapsed" -ge 60 ]; then
                 echo "wlaffinity: unresolved Crossbow radios:$retry" >&2
                 return 1

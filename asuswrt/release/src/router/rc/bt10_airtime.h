@@ -49,9 +49,10 @@ static int air_fetch(int unit_id, char *dev, const mac_t *peer, iov_bs_data_coun
 	return found;
 }
 
-static int air_delta(const struct bh_air_sample *a, const struct bh_air_sample *b)
+static int air_delta(const struct bh_air_sample *a, const struct bh_air_sample *b, int *air_us)
 {
-	uint64_t busy = 0, bytes = 0;
+	uint64_t busy = 0, bytes = 0, total = 0;
+	*air_us = -1;
 	if (!a->mask || a->index != b->index || a->mask != b->mask ||
 	    strcmp(a->group,b->group) || b->when <= a->when || b->when-a->when > 6) return -1;
 	for (int i = 0; i < RADIOS; i++) {
@@ -72,6 +73,7 @@ static int air_delta(const struct bh_air_sample *a, const struct bh_air_sample *
 		/* Reject stale timebases, resets and impossible counter changes. */
 		if (dt < 500000 || dt + 1000000 < wall || dt > wall + 1000000 ||
 		    air > dt || delivered > 3000 * dt || (delivered && !ack)) return -1;
+		total += air;
 		bytes += delivered;
 		/* Require high airtime together with retries or exhausted frames.
 		 * Weight by delivered bytes; a slow idle sibling must not throttle
@@ -80,15 +82,20 @@ static int air_delta(const struct bh_air_sample *a, const struct bh_air_sample *
 		    (100 * retry >= 10 * (ack+retry+drop) || 100 * drop >= 2 * (ack+drop)))
 			busy += delivered;
 	}
+	/* Report a validated window even below the pressure sample minimum.
+	 * At most 3 radios x 7 seconds. This is neither per-frame delay nor RTT. */
+	*air_us = (int)total;
 	if (bytes < 65536) return -1;
 	return 4 * busy >= 3 * bytes;
 }
 
 static int air_sample(struct survey *s, const struct candidate *c,
-		      struct bh_air_sample *now, int aggregate)
+		      struct bh_air_sample *now, int aggregate, int *air_us)
 {
-	unsigned mask = aggregate ? c->links.mask : (1u << c->unit);
-	if (!mask || (aggregate && __builtin_popcount(mask) != (int)c->port.links)) return -1;
+	unsigned active = c->links.active ?: c->links.mask;
+	unsigned mask = aggregate ? active : (1u << c->unit);
+	if (!mask || (mask & ~c->links.mask) ||
+	    (aggregate && __builtin_popcount(c->links.mask) != (int)c->port.links)) return -1;
 	for (int u = 0; u < RADIOS; u++) {
 		if (!(mask & (1u << u))) continue;
 		now->addr[u] = c->links.addr[u];
@@ -100,7 +107,7 @@ static int air_sample(struct survey *s, const struct candidate *c,
 	now->when = s->now;
 	strcpy(now->group, c->port.group);
 	for (int k = 0; k < BH_PORTS; k++)
-		if (air_history[k].index == now->index) return air_delta(&air_history[k], now);
+		if (air_history[k].index == now->index) return air_delta(&air_history[k], now, air_us);
 	return -1;
 }
 #endif

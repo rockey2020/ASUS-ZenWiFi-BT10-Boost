@@ -2626,12 +2626,13 @@ endif
 endif
 
 ifeq ($(BUILD_NAME),BT10)
-bt10-bhd: bt10_bhd.c bt10_airtime.h $(addprefix bt10_bh_,control.c queue.c topology.c control.h queue.h topology.h)
+smarthaul.o: smarthaul.h bt10_mlo.h
+bt10-bhd: bt10_bhd.c bt10_mlo.h bt10_airtime.h $(addprefix bt10_bh_,control.c queue.c topology.c control.h queue.h topology.h)
 	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -o $@ $(filter %.c,$^) \
 		-L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
 
 bt10-probe: bt10_probe.c ../shared/bt10_probe.h
-	$(CC) $(CFLAGS) -std=gnu99 -o $@ bt10_probe.c -lm
+	$(CC) $(CFLAGS) -std=gnu99 -o $@ bt10_probe.c -lm -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
 
 BT10_GEO := ../singbox/geo
 bt10-geo-update: $(addprefix $(BT10_GEO)/,update.c fetch.c feeds.c convert.c store.h cdn.h fetch.h feeds.h convert.h regions.h) ../singbox/config.h

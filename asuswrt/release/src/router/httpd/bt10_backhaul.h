@@ -40,13 +40,40 @@ static int bt10_peer(const char *mac, char ip[INET_ADDRSTRLEN])
 	return ok;
 }
 
+/* Neither a form field nor an HTTP header may select a second target.
+ * HTTPS uses a cookie stream. Use the original accepted socket there. */
+static int bt10_request_peer(FILE *stream, const char *node, char client[INET_ADDRSTRLEN])
+{
+	struct sockaddr_storage ss;
+	struct in_addr addr, lan, mask;
+	socklen_t len = sizeof(ss);
+	int fd = fileno(stream);
+#ifdef RTCONFIG_HTTPS
+	if (do_ssl) fd = ssl_stream_fd;
+#endif
+	if (fd < 0 || getpeername(fd, (struct sockaddr *)&ss, &len))
+		return 0;
+	if (ss.ss_family == AF_INET && len == sizeof(struct sockaddr_in))
+		addr = ((struct sockaddr_in *)&ss)->sin_addr;
+	else if (ss.ss_family == AF_INET6 && len == sizeof(struct sockaddr_in6) &&
+	         IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&ss)->sin6_addr))
+		memcpy(&addr, &((struct sockaddr_in6 *)&ss)->sin6_addr.s6_addr[12], sizeof(addr));
+	else
+		return 0;
+	return inet_pton(AF_INET, nvram_safe_get("lan_ipaddr"), &lan) == 1 &&
+		inet_pton(AF_INET, nvram_safe_get("lan_netmask"), &mask) == 1 &&
+		bt10_on_lan(ntohl(addr.s_addr), ntohl(lan.s_addr), ntohl(mask.s_addr)) &&
+		inet_ntop(AF_INET, &addr, client, INET_ADDRSTRLEN) && strcmp(client, node);
+}
+
 static int bt10_started;
 
 static void bt10_probe_input(char *url, FILE *stream, int len, char *boundary)
 {
 	extern int auth_result;
 	char buf[64], mac[18], ip[INET_ADDRSTRLEN];
-	char *args[] = {"/usr/sbin/bt10-probe", mac, ip, NULL};
+	char client[INET_ADDRSTRLEN];
+	char *args[] = {"/usr/sbin/bt10-probe", mac, ip, NULL, NULL};
 	pid_t pid = 0;
 	int fd;
 	(void)url;
@@ -67,6 +94,8 @@ static void bt10_probe_input(char *url, FILE *stream, int len, char *boundary)
 		return;
 	}
 	close(fd);
+	if (bt10_request_peer(stream, ip, client))
+		args[3] = client;
 	bt10_started = _eval(args, NULL, 0, &pid) == 0;
 }
 
@@ -79,30 +108,38 @@ static void bt10_probe_output(char *url, FILE *stream)
 
 /* Snapshots are atomically replaced by the workers. Never follow a link,
  * wait on a pipe or expose arbitrary tmp contents through httpd. */
-static json_object *bt10_snapshot(const char *path)
+static char *bt10_snapshot_text(const char *path)
 {
 	struct stat st;
 	int fd = open(path, O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
-	json_object *obj = NULL;
-	char *buf;
-	if (fd < 0)
-		return NULL;
+	char *buf = NULL;
+	if (fd < 0) return NULL;
 	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == 0 &&
 	    !(st.st_mode & 0077) && st.st_size > 0 && st.st_size <= 65536 &&
 	    (buf = malloc(st.st_size+1)) != NULL) {
-		if (read(fd, buf, st.st_size) == st.st_size) {
+		if (read(fd, buf, st.st_size) != st.st_size || memchr(buf, 0, st.st_size)) {
+			free(buf);
+			buf = NULL;
+		} else
 			buf[st.st_size] = 0;
-			obj = json_tokener_parse(buf);
-			if (obj && !json_object_is_type(obj, json_type_object)) {
-				json_object_put(obj);
-				obj = NULL;
-			}
-		}
-		free(buf);
 	}
 	close(fd);
+	return buf;
+}
+
+static json_object *bt10_snapshot(const char *path)
+{
+	char *buf = bt10_snapshot_text(path);
+	json_object *obj = buf ? json_tokener_parse(buf) : NULL;
+	free(buf);
+	if (obj && !json_object_is_type(obj, json_type_object)) {
+		json_object_put(obj);
+		return NULL;
+	}
 	return obj;
 }
+
+#include "bt10_bh_status.h"
 
 static void bt10_status(char *url, FILE *stream)
 {
@@ -125,6 +162,7 @@ static void bt10_status(char *url, FILE *stream)
 	json_object_object_add(root, "uptime", json_object_new_int(uptime()));
 	json_object_object_add(root, "configured", json_object_new_boolean(nvram_get_int("smarthaul_enable") == 1));
 	json_object_object_add(root, "smart", bt10_snapshot("/tmp/bt10-smarthaul.json"));
+	json_object_object_add(root, "queues", bt10_bhd_status());
 	json_object_object_add(root, "probe", bt10_snapshot(BT10_PROBE_FILE));
 	fputs(json_object_to_json_string(root), stream);
 	json_object_put(root);

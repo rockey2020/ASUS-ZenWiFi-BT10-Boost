@@ -268,7 +268,7 @@ class Lab(unittest.TestCase):
     def interrupts(self, arm=False):
         aff = AFF.read_text()
         names = ("get_interrupt_nv_name", "get_interrupt_name", "getIntrNum",
-                 "setIntrAffinity", "set_xBow_socket_affinity")
+                 "bt10_irq_equal", "setIntrAffinity", "set_xBow_socket_affinity")
         script = "\n".join(re.search(r"^"+fn+r"\(\)\s*\{.*?^\}", aff, re.M|re.S).group()
                            for fn in names).replace("/proc/", "./")
         script += r"""
@@ -277,7 +277,16 @@ WL_INTF_LIST="0 1 2"
 NUM_PROCESSOR=4
 nvram() { if [ "$2" = xbow2_interrupt_affinity ]; then echo 1; fi; }
 sleep() { echo wait >> calls; echo '124: 1 2 crossbow_socket[1]' >> interrupts; }
+echo 00000002 > irq/123/effective_affinity
 set_xBow_socket_affinity || exit 1
+echo 00000004 > irq/123/effective_affinity
+echo 0000000f > irq/123/smp_affinity
+if set_xBow_socket_affinity; then exit 5; fi
+[ "$(cat irq/123/smp_affinity)" = 0000000f ] || exit 6
+echo 00000002 > irq/123/effective_affinity
+set_xBow_socket_affinity || exit 7
+bt10_irq_equal 00000a A || exit 8
+if bt10_irq_equal 0 0; then exit 9; fi
 echo '125: 1 2 crossbow_socket[1]' >> interrupts
 if getIntrNum 'crossbow_socket[1]'; then exit 2; fi
 if getIntrNum 'crossbow_socket[3]'; then exit 3; fi

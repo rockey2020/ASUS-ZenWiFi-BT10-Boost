@@ -13,9 +13,14 @@
 #define BH_STATE "state"
 static unsigned fake_index(const char *dev);
 #define if_nametoindex fake_index
+#include <sys/socket.h>
+/* The serialization test must publish missing RTT without opening ICMP. */
+static int offline_socket(int a,int b,int c) { (void)a; (void)b; (void)c; return -1; }
+#define socket offline_socket
 #define main worker_main
 #include "../asuswrt/release/src/router/rc/bt10_bhd.c"
 #undef main
+#undef socket
 #undef if_nametoindex
 
 static struct bh_port ports[] = {
@@ -23,7 +28,7 @@ static struct bh_port ports[] = {
 	{.dev="wl1",.peer="192.168.8.1",.group="parent",.index=2,.links=2,.retry=18},
 	{.dev="wds0.1",.peer="192.168.8.4",.group="child",.index=3,.down=1,.links=3,.retry=-1,.air_busy=1}
 };
-static unsigned nports, step, conflict, drops, sets, changes, bypass;
+static unsigned reject, nports, step, conflict, drops, sets, changes, bypass;
 static uint64_t total[3];
 static struct bh_qstat stats[3];
 static unsigned fake_index(const char *dev)
@@ -57,6 +62,7 @@ int bh_qset(const char *dev,unsigned idx,unsigned rate)
 {
 	assert(idx && idx==fake_index(dev) && idx!=conflict);
 	struct bh_qstat *q=&stats[idx-1];
+	if (reject) return -1;
 	if (q->owned) changes++; else sets++;
 	q->owned=1;
 	q->rate=rate;
@@ -115,6 +121,64 @@ static void window(int idle,int missing)
 	}
 	step++;
 }
+static void telemetry(void)
+{
+	struct bh_port save=ports[0], sibling=ports[1];
+	struct link l={.port=ports[0]};
+	int n=0;
+	for (int i=1;i<=5;i++) {
+		int64_t now=(int64_t)i*2000000;
+		int tail=rtt_tail(&save,i*1000,now,&n);
+		assert(n==i && tail==(i==5?4800:-1));
+		assert(rtt_tail(&sibling,i*1000,now,&n)==tail && n==i);
+	}
+	assert(rtt_tail(&save,-1,12000000,&n)==-1 && n==5);
+	sibling.active_mask=1;
+	assert(!same_group(&save,&sibling));
+	assert(rtt_tail(&sibling,7000,14000000,&n)==-1 && n==1);
+	assert(rtt_tail(&save,1000,22000000,&n)==-1 && n==1);
+	sibling=save; sibling.aid[0]=55;
+	assert(!same(&save,&sibling));
+	sibling=save; sibling.station[0][5]=4;
+	assert(!same(&save,&sibling));
+	for (int i=0;i<3;i++) {
+		struct bh_sample sample={0};
+		stats[0].counted=1;
+		counter("wl0",'t',(uint64_t)i*2000001);
+		counter("wl0",'r',0);
+		if (i==2) stats[0].bytes=1600000;
+		update(&l,22000,&sample,(int64_t)(i+1)*2000000);
+		assert(l.coverage==(i==2?79:i==1?0:-1));
+		if (i) assert(!strcmp(l.ctrl.reason,"coverage") && !l.rate);
+	}
+	memset(&l,0,sizeof(l)); l.port=save;
+	memset(stats,0,sizeof(stats)); reject=1;
+	for (int i=0;i<=5;i++) {
+		struct bh_sample sample={0};
+		counter("wl0",'t',(uint64_t)i*10000000);
+		update(&l,22000,&sample,(int64_t)(i+1)*2000000);
+	}
+	assert(!l.rate && !strcmp(l.ctrl.reason,"queue") && l.ctrl.wait_ms==60000);
+	reject=0;
+	/* Exercise actual wire format, with a concurrent read-only node. */
+	ports[1]=(struct bh_port){.group="02010203041f",.peer="192.168.8.4",.observe="mlo",.down=1};
+	ports[0].active_mask=3;
+	ports[0].air_us=1800000;
+	nports=2;
+	char *buf=NULL;
+	size_t len=0;
+	FILE *f=open_memstream(&buf,&len);
+	assert(f && !tick(f) && !fclose(f));
+	assert(strstr(buf,"ports=1\nup dev=wl0") && strstr(buf,"coverage_pct=-1 reason=warming active_mask=3"));
+	assert(strstr(buf," air_us=1800000\n") && strcspn(strchr(buf, '\n')+1, "\n")<511);
+	assert(strstr(buf,"node mac=02010203041f reason=mlo rtt_us=-1 rtt_p95_us=-1 rtt_n=0"));
+	free(buf);
+	ports[0]=save;
+	ports[1]=(struct bh_port){.dev="wl1",.peer="192.168.8.1",.group="parent",.index=2,.links=2,.retry=18};
+	memset(links,0,sizeof(links));
+	memset(series,0,sizeof(series));
+	puts("PASS byte-accurate bypass, noqueue, local failure rollback, node-only RTT and P95 isolation");
+}
 int main(int argc,char **argv)
 {
 	if (argc>1) return worker_main(argc,argv);
@@ -123,6 +187,7 @@ int main(int argc,char **argv)
 	fprintf(f,"%u\n",getpid());
 	fclose(f);
 	assert(running());
+	telemetry();
 	assert(!speed(10,10,2000) && speed(0,25000000,2000)==100000);
 	assert(speed(100,0,2000)==UINT_MAX);
 	assert(speed(60000000000ULL,62500000000ULL,2000)==10000000U);

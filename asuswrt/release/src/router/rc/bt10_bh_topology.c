@@ -34,6 +34,8 @@ extern char *nvram_get(const char *);
 extern int wl_ioctl(char *, int, void *, int);
 extern int wl_iovar_getbuf(char *, char *, void *, int, void *, int);
 
+#include "bt10_mlo.h"
+
 /* Same cfg_server ABI as BT10 ARM httpd, including the per-model flags. */
 #ifdef __arm__
 typedef char check_bt10_cfg_size[sizeof(CM_CLIENT_TABLE) == 20348 ? 1 : -1];
@@ -58,7 +60,8 @@ struct survey {
 };
 struct partner {
 	mac_t addr[RADIOS], mld;
-	unsigned mask;
+	unsigned mask, active;
+	unsigned short aid[RADIOS];
 };
 
 static int same(const void *a, const void *b) { return !memcmp(a, b, 6); }
@@ -188,105 +191,72 @@ static int fdb_port(const unsigned char *mac)
 	struct __fdb_entry rows[64];
 	int port = 0, n, i, total = 0;
 	FILE *f = fopen(BRIDGE "brforward", "rb");
-	if (!f) return 0;
+	if (!f) return -1;
 	while ((n = fread(rows, sizeof(rows[0]), 64, f)) > 0) {
 		total += n;
-		if (total > 4096) { port = 0; break; }
+		if (total > 4096) { port = -1; break; }
 		for (i = 0; i < n; i++) {
 			int p = rows[i].port_no | (rows[i].port_hi << 8);
 			if (!same(rows[i].mac_addr, mac)) continue;
-			if (rows[i].is_local || (port && port != p)) {
+			if (!p || rows[i].is_local || (port && port != p)) {
 				fclose(f);
-				return 0;
+				return -1;
 			}
 			port = p;
 		}
 	}
-	if (ferror(f)) port = 0;
+	if (ferror(f)) port = -1;
 	fclose(f);
 	return port;
 }
 
-static int mlo(char *dev, mac_t *peer, void *data, int len)
-{
-	struct { uint16 cmd, len; uint8 payload[8]; } req = {0};
-	req.cmd = peer ? WL_MLO_CMD_SCB_STATS : WL_MLO_CMD_INFO;
-	req.len = peer ? 6 : 4;
-	if (peer) memcpy(req.payload, peer, 6);
-	return !wl_iovar_getbuf(dev, "mlo", &req, peer ? 12 : 8, data, len);
-}
-
-struct tx_sample;
-static int station(char *dev, mac_t *addr, mac_t *mld, struct tx_sample *tx);
-
-/* Resolve link IDs through MLI, not the driver's array positions. Only
- * accept an exact set of active, associated SCBs sharing a single MLD. */
+/* Resolve radio units through the driver MLI. Never infer link IDs from
+ * radio numbers. A subset is accepted only with a proven active bitmap. */
 static int aggregate(struct survey *s, struct partner *p, int down)
 {
-	union { uint64 align; unsigned char data[16384]; } buf = {0};
-	union { wl_scb_mlo_stats_v2_t v; unsigned char data[1536]; } stats = {0};
-	wl_mlo_info_v1_t *m = (void *)buf.data;
-	int i, j, map = unit(nvram_get("mlo_map"));
-	unsigned ids = 0, mask = 0;
-	if (map < 0 || !mlo(s->wl[map].dev, NULL, m, sizeof(buf)) ||
-	    m->ver != WL_MLO_INFO_VER_1 || !m->enab || !m->mlo_active ||
-	    !unicast(&m->self_mld_addr) || m->len > sizeof(buf) ||
-	    m->num_links < 2 || m->num_links > RADIOS ||
-	    m->no_of_mlo_scb > WL_MAX_MLO_SCB ||
-	    m->len < offsetof(wl_mlo_info_v1_t, msi) + m->no_of_mlo_scb * sizeof(*m->msi))
-		return 0;
-	for (i = 0; i < m->num_links; i++) {
+	static union bt10_mlo_buf buf;
+	struct bt10_mlo_group g;
+	wl_mlo_info_v1_t *m;
+	char *ifaces[RADIOS];
+	int map = unit(nvram_get("mlo_map"));
+	if (map < 0 || !(m = bt10_mlo_info(s->wl[map].dev, &buf)) ||
+	    !m->enab || !m->mlo_active || !unicast(&m->self_mld_addr) ||
+	    m->num_links > RADIOS) return 0;
+	for (int i = 0; i < RADIOS; i++) ifaces[i] = s->wl[i].dev;
+	if (m->num_links == 1) {
+		unsigned mask = p->mask;
+		if (down) {
+			unsigned n = setting("mld0_numlinks","2") ? 2 :
+				setting("mld0_numlinks","3") ? 3 : 0;
+			mask = bt10_mlo_units(nvram_get("mld0_ifnames"),n);
+			if (!mask) return 0;
+		}
+		if (m->mli[0].wlc_unit != map || !bt10_mlo_expand(m, ifaces, mask)) return 0;
+	}
+	for (int i = 0; i < m->num_links; i++) {
 		wl_mlo_link_info_v1_t *l = &m->mli[i];
 		int u = l->wlc_unit;
-		if (u >= RADIOS || l->link_id >= 8 || !unicast(&l->link_addr) ||
-		    l->mode != (down ? WL_MLO_LINK_MODE_AP : WL_MLO_LINK_MODE_STA))
-			return 0;
-		for (j = 0; j < i; j++)
+		if (u >= RADIOS || l->link_id >= 8 || l->bsscfg_unit ||
+		    !unicast(&l->link_addr) || !unicast(&p->addr[u]) ||
+		    s->ap[u] != down ||
+		    l->mode != (down ? WL_MLO_LINK_MODE_AP : WL_MLO_LINK_MODE_STA)) return 0;
+		for (int j = 0; j < i; j++)
 			if (m->mli[j].link_id == l->link_id || m->mli[j].wlc_unit == u ||
-			    same(&m->mli[j].link_addr, &l->link_addr))
-				return 0;
-		for (j = 0; j < m->no_of_mlo_scb; j++) {
-			wl_mlo_scb_info_v1_t *r = &m->msi[j];
-			if (r->scb_link_id != l->link_id || !same(&p->addr[u], &r->ea) ||
-			    !unicast(&r->ea)) continue;
-			if (!unicast(&r->peer_mld_addr) || (mask & (1u << u)) ||
-			    (mask && !same(&p->mld, &r->peer_mld_addr))) return 0;
-			p->mld = r->peer_mld_addr;
-			ids |= 1u << l->link_id;
-			mask |= 1u << u;
-		}
+			    same(&m->mli[j].link_addr, &l->link_addr) ||
+			    same(&p->addr[m->mli[j].wlc_unit], &p->addr[u])) return 0;
 	}
-	if (!mask || !(mask & (mask-1)) || (!down && mask != p->mask)) return 0;
-	j = 0;
-	for (i = 0; i < m->no_of_mlo_scb; i++) {
-		wl_mlo_scb_info_v1_t *r = &m->msi[i];
-		if (!same(&r->peer_mld_addr, &p->mld)) continue;
-		if (r->active_link_map != ids || r->assoc_linkid_bmp != ids ||
-		    r->scb_link_id >= 8 || !(ids & (1u << r->scb_link_id))) return 0;
-		j++;
+	if (!bt10_mlo_collect(&g, m, s->wl[map].dev, ifaces, NULL, p->addr) ||
+	    !(g.units & (1u << map)) || (!down && g.units != p->mask) ||
+	    !g.active_units || (g.active_units & ~g.units)) return 0;
+	for (int i = 0; i < m->num_links; i++) {
+		int u = m->mli[i].wlc_unit;
+		if (!same(&g.peer[i].ea, &p->addr[u]) ||
+		    (g.active_units != g.units && !g.verified[i])) return 0;
+		p->aid[u] = g.peer[i].aid;
 	}
-	if (j != __builtin_popcount(mask)) return 0;
-	for (i = 0; i < RADIOS; i++)
-		for (j = 0; j < i; j++)
-			if ((mask & (1u << i)) && (mask & (1u << j)) &&
-			    same(&p->addr[i], &p->addr[j])) return 0;
-	if (mlo(s->wl[map].dev, &p->mld, &stats, sizeof(stats))) {
-		if (stats.v.ver != WL_SCB_MLO_STATS_VER_2 ||
-		    stats.v.len < sizeof(stats.v) || stats.v.len > sizeof(stats) ||
-		    !same(&stats.v.mld_addr, &p->mld) ||
-		    (unsigned)stats.v.active_link_bmp != ids) return 0;
-	} else {
-		/* Some builds expose association data without SCB MLO counters.
-		 * Require independent, current STA confirmation on every radio.
-		 * A malformed or contradictory SCB reply above always vetoes. */
-		for (i = 0; i < RADIOS; i++) {
-			mac_t id = {{0}};
-			if (!(mask & (1u << i))) continue;
-			if (!station(s->wl[i].dev, &p->addr[i], &id, NULL) ||
-			    !same(&id, &p->mld)) return 0;
-		}
-	}
-	p->mask = mask;
+	p->mld = g.mld;
+	p->mask = g.units;
+	p->active = g.active_units;
 	return 1;
 }
 
@@ -374,6 +344,12 @@ static void record(struct candidate *c, struct outlet *o, uint32_t ip,
 		 m[0],m[1],m[2],m[3],m[4],m[5],p->mask & 7);
 	out->down = down;
 	out->links = __builtin_popcount(p->mask);
+	out->active_mask = p->active;
+	for (int u = 0; u < RADIOS; u++) {
+		if (!(p->mask & (1u << u))) continue;
+		memcpy(out->station[u], &p->addr[u], 6);
+		out->aid[u] = p->aid[u];
+	}
 	out->retry = -1;
 	out->index = o->idx;
 }
@@ -410,9 +386,19 @@ static int upstream(struct survey *s, struct candidate *out, int capacity)
 	if (!(p.mask & (1u << a))) return 0;
 	if (p.mask == (1u << a)) {
 		if (!station(s->wl[a].dev, &p.addr[a], &id, NULL) || unicast(&id)) return 0;
+		p.active = p.mask;
 	} else if (!aggregate(s, &p, 0)) return 0;
+	/* A sole forwarding primary STA may carry the whole MLD. With
+	 * separate egresses, never select an inactive member. */
+	unsigned forwarding = 0;
+	for (i = 0; i < RADIOS; i++)
+		if ((p.mask & (1u << i)) && s->wl[i].idx) forwarding |= 1u << i;
+	if (forwarding != (1u << a)) {
+		if (p.active & ~forwarding) return 0;
+		forwarding &= p.active;
+	}
 	for (i = 0; i < RADIOS; i++) {
-		if (!(p.mask & (1u << i)) || !s->wl[i].idx) continue;
+		if (!(forwarding & (1u << i))) continue;
 		if (n == capacity) return 0;
 		record(out + n++, &s->wl[i], s->gateway, 0, p.addr[a].octet, &p);
 	}
@@ -435,19 +421,20 @@ static int recent(const CM_CLIENT_TABLE *t, int i, time_t now)
 /* macAddr is the node's traffic identity; realMacAddr is its management
  * identity. For MLO, bind every selected SCB to the node's per-band STA. */
 static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
-		 int port, struct candidate *out, int cap)
+		 int port, struct candidate *out, int cap, const char **why)
 {
 	struct partner p = {0};
 	uint32_t ip = address(t->ipAddr[i]);
 	unsigned mask = 0, covered = 0;
 	int path = t->activePath[i], n = 0, j, match = 0;
-	if (port <= 0 || !recent(t, i, s->now) ||
+	if (!recent(t, i, s->now) ||
 	    t->level[i] != t->level[self] + 1 || !unicast(t->realMacAddr[i]) ||
 	    !bt10_on_lan(ip, s->lan, s->mask)) return 0;
 	for (j = 0; j < t->count; j++)
 		if (j != i && (j == 0 || recent(t, j, s->now)) &&
 		    (address(t->ipAddr[j]) == ip ||
-		     same(t->realMacAddr[i], t->realMacAddr[j]))) return 0;
+		     same(t->realMacAddr[i], t->realMacAddr[j]) ||
+		     (unicast(t->macAddr[i]) && same(t->macAddr[i], t->macAddr[j])))) return 0;
 	memcpy(&p.addr[0], t->sta6g[i], 6);
 	memcpy(&p.addr[1], t->sta5g[i], 6);
 	memcpy(&p.addr[2], t->sta2g[i], 6);
@@ -455,9 +442,16 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 	case 2: p.mask = 4; break;
 	case 4: case 8: p.mask = 2; break;
 	case 128: p.mask = 1; break;
-	case 512: if (!aggregate(s, &p, 1)) return 0; break;
+	case 512: break;
 	default: return 0; /* wired, mixed, unknown */
 	}
+	/* From this point a recent, unique, direct wireless child may supply
+	 * an observation-only RTT even if there is no controllable port. */
+	*why = "mlo";
+	if (path == 512) {
+		if (!aggregate(s, &p, 1)) return 0;
+	} else p.active = p.mask;
+	*why = "ambiguous";
 	for (j = 0; j < RADIOS; j++) {
 		if (!(p.mask & (1u << j))) continue;
 		if (!unicast(&p.addr[j])) return 0;
@@ -467,6 +461,12 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 			    same(&p.addr[j], t->sta2g[k])) return 0;
 		}
 	}
+	*why = "fdb";
+	if (port < 0) return 0;
+	int mgmt = !unicast(t->macAddr[i]) || same(t->macAddr[i], t->realMacAddr[i]) ?
+		port : fdb_port(t->realMacAddr[i]);
+	if (mgmt < 0 || (mgmt && port && mgmt != port)) return 0;
+	if (s->n < 0) { *why = "wds"; return 0; }
 	/* A single WDS endpoint may carry all MLO traffic. It is one kernel
 	 * queue, even when the driver confirms two or three active links. */
 	for (j = 0; j < s->n; j++) {
@@ -474,19 +474,43 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 		unsigned bit = 1u << o->unit;
 		if (!(p.mask & bit) || (!same(&o->remote, &p.addr[o->unit]) &&
 		    !same(&o->remote, &p.mld))) continue;
-		if (mask & bit || n == cap) return 0;
+		if (mask & bit || n == cap) { *why = "wds"; return 0; }
 		if ((int)o->brport == port) match++;
 		mask |= bit;
 		record(out+n++, o, ip, 1, t->realMacAddr[i], &p);
 	}
-	if (n) return match == 1 ? n : 0;
+	if (n) {
+		/* A management-only FDB hit can corroborate a single exact WDS
+		 * peer, never a shared AP or several ambiguous outlets. */
+		if (!port && n == 1 && mgmt > 0)
+			for (j = 0; j < s->n; j++)
+				if (s->wds[j].idx == out[0].port.index &&
+				    (int)s->wds[j].brport == mgmt) match++;
+		if (match != 1) return 0;
+		if (n == 1) return 1;
+		*why = "wds";
+		if (p.active & ~mask) return 0;
+		int selected = 0;
+		for (j = 0; j < n; j++) {
+			if (!(p.active & (1u << out[j].unit))) continue;
+			if (selected != j) out[selected] = out[j];
+			selected++;
+		}
+		/* The observed traffic path must itself be active. */
+		for (j = 0; j < s->n; j++)
+			if ((int)s->wds[j].brport == port && (p.active & (1u << s->wds[j].unit)))
+				return selected;
+		return 0;
+	}
+	if (!port) return 0;
+	*why = "shared";
 	/* AP fallback is limited to a sole associated peer on the actual FDB
 	 * port. A group must not mix a WDS queue with a radio-level queue. */
 	for (j = 0; j < RADIOS; j++) {
 		struct outlet *o = &s->wl[j];
 		mac_t id = {{0}};
 		struct { uint32 count; mac_t ea[2]; } list = {.count = 2};
-		if (!(p.mask & (1u << j)) || !o->idx) continue;
+		if (!(p.active & (1u << j)) || !o->idx) continue;
 		if (s->ap[j] != 1 || n == cap) return 0;
 		for (int k = 0; k < s->n; k++) if (s->wds[k].unit == j) return 0;
 		if (wl_ioctl(o->dev, WLC_GET_ASSOCLIST, &list, sizeof(list)) ||
@@ -497,7 +521,7 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 		covered |= 1u << j;
 		record(out+n++, o, ip, 1, t->realMacAddr[i], &p);
 	}
-	return match == 1 && (covered == p.mask || n == 1) ? n : 0;
+	return match == 1 && (covered == p.active || (n == 1 && p.active == p.mask)) ? n : 0;
 }
 
 static uint32_t gateway(void)
@@ -572,9 +596,12 @@ static int publish(struct survey *s, struct candidate *items, int n,
 		if (!conflict && used + j-i <= capacity) {
 			for (int k = i; k < j; k++) {
 				out[used] = items[k].port;
-				out[used].air_busy = j-i == 1 || j-i == (int)out[used].links ?
-					air_sample(s, &items[k], &air_next[used], j-i == 1) : -1;
-				if (j-i == (int)out[used].links)
+				unsigned active = out[used].active_mask ?: items[k].links.mask;
+				out[used].air_us = -1;
+				out[used].air_busy = j-i == 1 || j-i == __builtin_popcount(active) ?
+					air_sample(s, &items[k], &air_next[used], j-i == 1, &out[used].air_us) : -1;
+				if (j-i == __builtin_popcount(active) &&
+				    (active & (1u << items[k].unit)))
 					out[used].retry = retries(s, &items[k], &next[used]);
 				used++;
 			}
@@ -586,10 +613,27 @@ static int publish(struct survey *s, struct candidate *items, int n,
 	return used;
 }
 
+/* Kept apart from candidates so an observer can never claim an egress.
+ * Publish them last, and only when no eligible queue row already exists. */
+static struct bh_port observers[CFG_CLIENT_NUM];
+static int observer_count;
+
+static int append_observers(struct bh_port *out, int n, int capacity)
+{
+	for (int i = 0; i < observer_count && n < capacity; i++) {
+		int j;
+		for (j = 0; j < n; j++)
+			if (!strcmp(out[j].peer, observers[i].peer)) break;
+		if (j == n) out[n++] = observers[i];
+	}
+	return n;
+}
+
 static int resolve(struct survey s, CM_CLIENT_TABLE *t, struct bh_port *out, int capacity)
 {
 	struct candidate items[CFG_CLIENT_NUM * RADIOS];
 	int n, self = -1;
+	observer_count = 0;
 	n = upstream(&s, items, RADIOS);
 	if (!t || t->count < 2 || t->count > CFG_CLIENT_NUM) goto done;
 	for (int i = 0; i < t->count; i++) {
@@ -599,12 +643,24 @@ static int resolve(struct survey s, CM_CLIENT_TABLE *t, struct bh_port *out, int
 	}
 	if (self < 0) goto done;
 	find_wds(&s);
-	if (s.n < 0) goto done;
 	for (int i = 1; i < t->count; i++) {
 		int port;
+		const char *why = NULL;
 		if (i == self || !recent(t, i, s.now)) continue;
 		port = fdb_port(unicast(t->macAddr[i]) ? t->macAddr[i] : t->realMacAddr[i]);
-		n += child(&s, t, i, self, port, items+n, RADIOS);
+		int found = child(&s, t, i, self, port, items+n, RADIOS, &why);
+		n += found;
+		if (why) {
+			const unsigned char *mac = t->realMacAddr[i];
+			struct bh_port *o = &observers[observer_count++];
+			struct in_addr a = {.s_addr = htonl(address(t->ipAddr[i]))};
+			memset(o, 0, sizeof(*o));
+			inet_ntop(AF_INET, &a, o->peer, sizeof(o->peer));
+			snprintf(o->group, sizeof(o->group), "%02x%02x%02x%02x%02x%02x",
+				mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+			o->down = 1;
+			o->observe = found ? "ambiguous" : why;
+		}
 	}
 done:
 	return publish(&s, items, n, out, capacity);
@@ -621,5 +677,5 @@ int bh_discover(struct bh_port *out, int capacity)
 	t = clients();
 	n = resolve(s, t, out, capacity);
 	free(t);
-	return n;
+	return append_observers(out, n, capacity);
 }

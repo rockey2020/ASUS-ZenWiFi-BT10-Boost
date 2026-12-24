@@ -153,13 +153,62 @@ struct link {
 	int64_t last;
 	uint64_t tx, rx, sent;
 	unsigned drops, rate;
+	int coverage, local_busy;
+	long long tx_bytes, q_bytes;
 };
 static struct link links[BH_PORTS];
+static int same_group(const struct bh_port *a, const struct bh_port *b)
+{
+	return a->down == b->down && a->links == b->links && a->active_mask == b->active_mask &&
+		!memcmp(a->station, b->station, sizeof(a->station)) &&
+		!memcmp(a->aid, b->aid, sizeof(a->aid)) &&
+		!strcmp(a->peer, b->peer) && !strcmp(a->group, b->group);
+}
 static int same(const struct bh_port *a, const struct bh_port *b)
 {
-	return a->index && a->index == b->index && !strcmp(a->dev, b->dev) &&
-		a->down == b->down && a->links == b->links &&
-		!strcmp(a->peer, b->peer) && !strcmp(a->group, b->group);
+	return a->index && a->index == b->index && !strcmp(a->dev, b->dev) && same_group(a,b);
+}
+
+/* Each echo belongs to a peer, not each of its interfaces. Keep no more
+ * than 30 seconds, reset on reassociation or a gap, and never synthesize a
+ * current measurement from the tail of an old series. */
+#define RTT_DEPTH 15
+struct rtt_series {
+	struct bh_port key;
+	int64_t time[RTT_DEPTH], last;
+	int delay[RTT_DEPTH], pos;
+};
+static struct rtt_series series[BH_PORTS];
+
+static int rtt_tail(const struct bh_port *p, int delay, int64_t now, int *count)
+{
+	int i, j, slot = 0, v[RTT_DEPTH], n = 0;
+	struct rtt_series *r;
+	for (i = 0; i < BH_PORTS; i++) {
+		if (series[i].last && same_group(p, &series[i].key)) { slot = i; break; }
+		if (series[i].last < series[slot].last) slot = i;
+	}
+	r = &series[slot];
+	if (i == BH_PORTS || r->last > now || now - r->last > 6000000) {
+		memset(r, 0, sizeof(*r));
+		r->key = *p;
+	}
+	if (r->last != now && delay > 0 && delay <= 400000) {
+		r->time[r->pos] = now;
+		r->delay[r->pos] = delay;
+		r->pos = (r->pos+1) % RTT_DEPTH;
+	}
+	r->last = now;
+	for (i = 0; i < RTT_DEPTH; i++) {
+		if (!r->time[i] || now-r->time[i] > 30000000) continue;
+		for (j=n; j && v[j-1]>r->delay[i]; j--) v[j] = v[j-1];
+		v[j] = r->delay[i];
+		n++;
+	}
+	*count = n;
+	if (n < 5 || delay <= 0 || delay > 400000) return -1;
+	i = 95*(n-1);
+	return v[i/100] + (v[i/100+1]-v[i/100])*(i%100)/100;
 }
 static int counters(const struct bh_port *p, uint64_t *tx, uint64_t *rx)
 {
@@ -207,6 +256,9 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 	uint64_t tx = 0, rx = 0;
 	struct bh_qstat q = {0};
 	unsigned rate;
+	l->coverage = l->local_busy = -1;
+	l->tx_bytes = l->q_bytes = -1;
+	l->ctrl.byte_gap = 0;
 	if (bh_qread(p->dev, p->index, &q)) return "conflict";
 	if (q.owned != !!l->rate || q.rate != l->rate) return "owner-changed";
 	if (counters(p, &tx, &rx)) return "interface-changed";
@@ -219,6 +271,23 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 		s->backlog = q.backlog;
 		s->rate = q.rate;
 		s->rtt_us = delay;
+		if (s->dt_ms >= 500 && s->dt_ms <= 10000 && s->tx != UINT_MAX) {
+			l->tx_bytes = tx-l->tx;
+			if ((q.counted || q.owned) && s->qtx != UINT_MAX) {
+				l->q_bytes = q.bytes-l->sent;
+				if (l->tx_bytes > 0) {
+					long long pct = l->q_bytes*100/l->tx_bytes;
+					l->coverage = pct > 999 ? 999 : (int)pct;
+					/* Use exact byte deltas, not rounded kbit/s. A real
+					 * flat counter is distinct from noqueue. */
+					l->ctrl.byte_gap = l->q_bytes*100 < l->tx_bytes*80 ||
+						l->q_bytes*100 > l->tx_bytes*125;
+				}
+				if (s->tx && s->drops != UINT_MAX)
+					l->local_busy = (uint64_t)s->backlog*8 >= s->tx ||
+						(uint64_t)s->drops*1000 >= s->dt_ms;
+			}
+		}
 	}
 	s->retry = p->retry;
 	s->air_busy = p->air_busy;
@@ -234,7 +303,17 @@ static const char *update(struct link *l, int delay, struct bh_sample *s, int64_
 			if (bh_qdrop(p->dev, p->index)) return "withdraw-failed";
 			l->last = 0;
 		} else {
-			if (!running() || bh_qset(p->dev, p->index, rate)) return "apply-failed";
+			if (!running()) return "apply-failed";
+			if (bh_qset(p->dev, p->index, rate)) {
+				/* One rejected class must not disable unrelated radios.
+				 * Retain the global recovery path for uncertain cleanup. */
+				if (bh_qdrop(p->dev, p->index)) return "withdraw-failed";
+				memset(&l->ctrl, 0, sizeof(l->ctrl));
+				l->ctrl.reason = "queue";
+				l->ctrl.wait_ms = 60000;
+				l->last = l->rate = 0;
+				return "cooldown";
+			}
 			if (!l->rate) { l->sent = 0; l->drops = 0; }
 		}
 		l->rate = rate;
@@ -250,7 +329,10 @@ static int tick(FILE *out)
 	struct bh_port p[BH_PORTS] = {0};
 	int delay[BH_PORTS], i, j, k, n = bh_discover(p, BH_PORTS);
 	int64_t now;
+	int ports = 0;
 	if (n < 0 || n > BH_PORTS) n = 0;
+	/* Observation rows have no interface and cannot enter update(). */
+	for (i = 0; i < n; i++) if (p[i].observe) p[i].index = 0;
 	/* Duplicate ownership means neither candidate may control this port. */
 	for (i = 0; i < n; i++)
 		for (j = i+1; j < n; j++)
@@ -264,12 +346,20 @@ static int tick(FILE *out)
 	}
 	sample_peers(p, n, delay);
 	now = now_us();
-	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now/1000), n);
+	for (i = 0; i < n; i++) if (p[i].index) ports++;
+	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now/1000), ports);
 	for (i = 0; i < n && running(); i++) {
 		struct bh_sample s = { .retry = -1, .air_busy = -1 };
 		struct link *l;
-		const char *result;
-		if (!p[i].index) continue;
+		const char *result, *reason;
+		int samples, tail;
+		if (!p[i].index && !p[i].observe) continue;
+		tail = rtt_tail(&p[i], delay[i], now, &samples);
+		if (p[i].observe) {
+			fprintf(out, "node mac=%s reason=%s rtt_us=%d rtt_p95_us=%d rtt_n=%d\n",
+				p[i].group, p[i].observe, delay[i], tail, samples);
+			continue;
+		}
 		for (j = 0; j < BH_PORTS; j++) if (same(&links[j].port, &p[i])) break;
 		if (j == BH_PORTS)
 			for (j = 0; j < BH_PORTS && links[j].port.index; j++) {}
@@ -279,14 +369,25 @@ static int tick(FILE *out)
 		result = update(l, delay[i], &s, now);
 		if (!strcmp(result, "apply-failed") || !strcmp(result, "owner-changed") ||
 		    !strcmp(result, "withdraw-failed")) return -1;
-		if ((!strcmp(result, "conflict") || !strcmp(result, "interface-changed")) && drop(l))
-			return -1;
+		reason = l->ctrl.reason;
+		if (!strcmp(result, "warming")) reason = "warming";
+		if (!strcmp(result, "conflict") || !strcmp(result, "interface-changed")) {
+			reason = !strcmp(result, "conflict") ? "queue" : "interface";
+			if (drop(l)) return -1;
+			l->coverage = l->local_busy = -1;
+			l->tx_bytes = l->q_bytes = -1;
+		}
 		fprintf(out, "%s dev=%s links=%u group=%s state=%s tx_kbit=%u rx_kbit=%u "
-			"q_kbit=%u rtt_us=%d backlog=%u drops=%u dt_ms=%u retry=%d prev_kbit=%u rate_kbit=%u air_busy=%d saved_kbit=%u\n",
+			"q_kbit=%u rtt_us=%d backlog=%u drops=%u dt_ms=%u retry=%d prev_kbit=%u rate_kbit=%u air_busy=%d saved_kbit=%u "
+			"coverage_pct=%d reason=%s active_mask=%u rtt_p95_us=%d rtt_n=%d local_busy=%d "
+			"tx_bytes=%lld q_bytes=%lld air_us=%d\n",
 			p[i].down ? "down" : "up", p[i].dev, p[i].links, p[i].group,
 			result, s.tx, s.rx, s.qtx, delay[i], s.backlog, s.drops, s.dt_ms, s.retry, s.rate, l->rate,
-		s.air_busy, l->ctrl.safe);
+			s.air_busy, l->ctrl.safe, l->coverage, reason ?: "invalid", p[i].active_mask,
+			tail, samples, l->local_busy, l->tx_bytes, l->q_bytes, p[i].air_us);
 	}
+	for (i = 0; i < BH_PORTS; i++)
+		if (series[i].last != now) series[i].last = 0;
 	return 0;
 }
 static int lease(void)

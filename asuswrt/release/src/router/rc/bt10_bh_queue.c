@@ -113,6 +113,7 @@ static int counters(const struct rtattr *stats, struct bh_qstat *out)
 	if (field(stats, TCA_STATS_BASIC, &out->bytes, sizeof(out->bytes)) ||
 	    field(stats, TCA_STATS_QUEUE, &q, sizeof(q)))
 		return -1;
+	out->counted = 1;
 	out->backlog = q.backlog;
 	out->drops = q.drops;
 	return 0;

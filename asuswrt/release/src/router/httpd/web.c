@@ -26738,6 +26738,25 @@ FINISH:
 		json_object_put(root);
 }
 
+#ifdef BT10
+#include "bt10_station.h"
+static void
+do_get_diag_sta_traffic_cgi(char *url, FILE *stream)
+{
+	struct json_object *root = json_object_new_object();
+	char *node_mac, *sta_mac;
+	(void)url;
+	do_json_decode(root);
+	node_mac = safe_get_cgi_json("node_mac", root);
+	sta_mac = safe_get_cgi_json("sta_mac", root);
+	if (isValidMacAddress(node_mac) && isValidMacAddress(sta_mac))
+		bt10_station_json(stream, bt10_station_read(DIAG_TMP_DB_DIR "/stainfo.db",
+			node_mac, sta_mac, time(NULL), nvram_get_int("diag_interval")));
+	else
+		websWrite(stream, "{\"error_status\":\"%d\"}", HTTP_INVALID_MAC);
+	json_object_put(root);
+}
+#else
 static void
 do_get_diag_sta_traffic_cgi(char *url, FILE *stream) {
 
@@ -26778,6 +26797,7 @@ FINISH:
 	if(root)
 		json_object_put(root);
 }
+#endif
 #endif
 
 #if defined(RTCONFIG_LIB_CODB) && defined(RTCONFIG_CONNDIAG)

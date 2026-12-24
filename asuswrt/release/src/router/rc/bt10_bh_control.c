@@ -47,8 +47,9 @@ static unsigned ewma(unsigned old, unsigned value, unsigned dt)
 }
 
 /* Keep only recent quiet RTT samples when withdrawing a valid experiment. */
-static unsigned withdraw(struct bh_ctrl *c, unsigned pause)
+static unsigned withdraw(struct bh_ctrl *c, unsigned pause, const char *reason)
 {
+	c->reason = reason;
 	c->count = c->pos = c->elapsed = c->evidence = c->weak = 0;
 	c->smooth_tx = c->smooth_us = c->rx_ref = c->balanced_ms = 0;
 	c->target = c->reference = c->loaded_us = c->floor_us = 0;
@@ -88,8 +89,10 @@ static unsigned observe(struct bh_ctrl *c, const struct bh_sample *s)
 	weak = c->evidence < 2;
 	c->balanced_ms = s->rx * 4 <= s->tx * 5 ?
 		smaller(60000, c->balanced_ms + s->dt_ms) : 0;
+	c->reason = c->defer ? "sibling" : "learning";
 	if (c->defer || c->count < 3 || c->elapsed < 5000)
 		return 0;
+	c->reason = "unstable";
 	low = quantile(c->tx, c->count, 25);
 	high = quantile(c->tx, c->count, 75);
 	if (low < scale(high, 80, 100) || s->tx < scale(low, 90, 100) ||
@@ -101,11 +104,13 @@ static unsigned observe(struct bh_ctrl *c, const struct bh_sample *s)
 	if (weak) {
 		unsigned ratio = smaller(100, scale(s->rx, 100, s->tx));
 		unsigned ms = 16000 + (ratio > 25 ? scale(ratio - 25, 8000, 75) : 0);
+		c->reason = "evidence";
 		if (low < 10000 || c->balanced_ms < ms || c->count < BH_HISTORY ||
 		    low < scale(high, 90, 100) || (mixed &&
 		    quantile(c->rx, c->count, 25) < scale(quantile(c->rx, c->count, 75), 90, 100)))
 			return 0;
 	}
+	c->reason = "latency";
 	delay = quantile(c->delay, c->count, 25);
 	if (c->idle_count >= 2)
 		base = quantile(c->idle, c->idle_count, 25);
@@ -114,7 +119,13 @@ static unsigned observe(struct bh_ctrl *c, const struct bh_sample *s)
 			return 0;
 	} else {
 		/* Cold, already busy link. No fabricated idle measurement. */
-		if (delay < 12000 || c->count < 5 || c->elapsed < 9000)
+		if (c->count < 5 || c->elapsed < 9000) {
+			c->reason = "learning";
+			return 0;
+		}
+		/* Only fresh local pressure plus previous corroboration can
+		 * lower the cold-start floor. Isolated RTT spikes never qualify. */
+		if (delay < (!weak && local ? 9000U : 12000U))
 			return 0;
 	}
 	if ((unsigned)s->rtt_us < scale(delay, 85, 100))
@@ -122,7 +133,7 @@ static unsigned observe(struct bh_ctrl *c, const struct bh_sample *s)
 	seed = smaller(low, smaller(c->smooth_tx, s->tx));
 	if (scale(seed, 92, 100) < BH_MIN || seed > BH_MAX)
 		return 0;
-	withdraw(c, 0);
+	withdraw(c, 0, "trial");
 	c->weak = weak;
 	c->reference = seed;
 	c->loaded_us = delay;
@@ -138,6 +149,7 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 	int local = pressure(s);
 	int slack = s->tx < scale(s->rate, 80, 100);
 	int demand = s->tx >= scale(s->rate, 93, 100);
+	c->reason = !c->confirmed ? "trial" : c->safe ? "increase" : "hold";
 
 	/* A provisional cap has to retain actual demand. When initial
 	 * telemetry was inconclusive require local evidence under the cap:
@@ -146,16 +158,17 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 		if (s->tx < scale(s->rate, 85, 100) || us > c->loaded_us + 10000 ||
 		    (c->rx_ref && (s->rx < scale(c->rx_ref, 80, 100) ||
 		     s->rx > scale(c->rx_ref, 125, 100))))
-			return withdraw(c, 60000);
+			return withdraw(c, 60000, "no-gain");
 		c->good = gain && (!c->weak || demand) ? c->good + 1 : 0;
 		if (!c->good) c->evidence = 0;
 		else if (local) c->evidence++;
 		if (c->good >= 2 && c->elapsed >= 3000 && (!c->weak || c->evidence)) {
 			c->confirmed = 1;
+			c->reason = "hold";
 			c->good = 0;
 			c->hold = 4000;
 		} else if ((c->count >= 4 && c->elapsed >= 4000) || c->elapsed >= 12000)
-			return withdraw(c, 120000);
+			return withdraw(c, 120000, "no-gain");
 		else
 			return c->target;
 	}
@@ -169,7 +182,7 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 	c->bad = gain ? 0 : c->bad + 1;
 	c->slow_ms = demand ? 0 : c->slow_ms + s->dt_ms;
 	if (c->slack >= 2 || c->bad >= 3 || c->slow_ms >= 12000)
-		return withdraw(c, 20000);
+		return withdraw(c, 20000, c->bad >= 3 ? "no-gain" : "slack");
 
 	/* Each increase is a reversible experiment. Require two low-delay
 	 * samples actually delivering more traffic. Bound inconclusive trials
@@ -181,11 +194,13 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 		if (c->good >= 2 && c->probe_ms >= 3000) {
 			c->ramp = smaller(c->ramp + 1, 4);
 			c->backoff = 0;
+			c->reason = "hold";
 			if (s->tx > scale(c->reference, 150, 100))
 				c->reference = s->tx;
 			c->hold = 4000;
 		} else if (c->probe_ms >= 12000 || (!improved && c->delayed)) {
 			c->target = c->safe;
+			c->reason = "rollback";
 			c->ramp = 0;
 			/* A stable bottleneck should not see the same failed probe
 			 * every few seconds. A real gain clears this backoff. */
@@ -210,8 +225,9 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 	if (c->delayed >= 2 && !c->settle) {
 		unsigned next = scale(s->rate, 90, 100);
 		if (next < BH_MIN || next < scale(c->reference, 70, 100))
-			return withdraw(c, 20000);
+			return withdraw(c, 20000, "no-gain");
 		c->target = next;
+		c->reason = "decrease";
 		c->hold = c->settle = 8000;
 		c->delayed = c->ramp = 0;
 	} else if (!c->hold && !c->defer && us <= threshold && high <= threshold &&
@@ -221,6 +237,7 @@ static unsigned regulate(struct bh_ctrl *c, const struct bh_sample *s)
 		 * A failed probe resets the growth rate even on a multi-Gbit path. */
 		unsigned step = scale(s->rate, 2 + 2 * c->ramp, 100);
 		c->safe = s->rate;
+		c->reason = "increase";
 		c->target = smaller(BH_MAX, s->rate + step);
 	}
 	return c->target;
@@ -237,7 +254,7 @@ unsigned bh_step(struct bh_ctrl *c, const struct bh_sample *s)
 	    s->rate != c->target || (s->rate && s->rate < BH_MIN) ||
 	    s->rate > BH_MAX) {
 		memset(c, 0, sizeof(*c));
-		return withdraw(c, 30000);
+		return withdraw(c, 30000, s && s->rtt_us <= 0 ? "missing-rtt" : "invalid");
 	}
 	c->idle_age = smaller(BH_BASE_AGE, c->idle_age + s->dt_ms);
 	if (c->idle_age >= BH_BASE_AGE)
@@ -250,20 +267,22 @@ unsigned bh_step(struct bh_ctrl *c, const struct bh_sample *s)
 			c->idle_count = smaller(BH_HISTORY, c->idle_count + 1);
 			c->idle_age = 0;
 		}
-		return withdraw(c, c->wait_ms);
+		return withdraw(c, c->wait_ms, "idle");
 	}
-	if ((s->rate || s->qtx) && (s->qtx < scale(s->tx, 80, 100) ||
-	    s->qtx > scale(s->tx, 125, 100)))
-		return withdraw(c, 30000);
+	if (c->byte_gap || ((s->rate || s->qtx) &&
+	    (s->qtx < scale(s->tx, 80, 100) || s->qtx > scale(s->tx, 125, 100))))
+		return withdraw(c, 30000, "coverage");
 	/* ACK traffic under heavy download is not an uplink bottleneck. */
 	if (s->rx > 2 * s->tx)
-		return withdraw(c, c->wait_ms);
+		return withdraw(c, c->wait_ms, "reverse");
 	if (s->rate && (s->tx > scale(s->rate, 115, 100) ||
 	    (s->drops >= 8 && (uint64_t)s->drops * 12000 * 100 >
 	     (uint64_t)s->tx * s->dt_ms * 8)))
-		return withdraw(c, 30000);
-	if (c->wait_ms)
+		return withdraw(c, 30000, "excess");
+	if (c->wait_ms) {
+		c->reason = "cooldown";
 		return 0;
+	}
 	record(c, s);
 	return s->rate ? regulate(c, s) : observe(c, s);
 }
