@@ -12,6 +12,15 @@ python3 -B tools/test-bt10-defaults.py --lib "${ROOTFS:?}/usr/lib/libshared.so"
 
 [默认表检查](../tools/test-bt10-defaults.py)覆盖系统、防火墙、网络监控、NAT、QoS、无线和 WPS。实机还需分别检查恢复出厂后的[默认值](network.md#出厂设置)和保留设置升级后的自定义值。重点验证 PPPoE 向导、地区设置和 AiMesh 配对后的变化。
 
+## 版本编号与家长管理菜单
+
+在仓库根目录运行。编号测试使用离线数据，覆盖跨年归 1、同年递增、重复准备构建，以及排除草稿和预发布。菜单测试使用固件中经过机型选择和翻译的网页，在原厂 AdGuard 功能标志开、关两种情况下检查家长管理标签，同时检查升级时的菜单缓存、WAN 和 Sing Box 入口及 AiMesh 版本显示。
+
+```bash
+python3 -B tools/test-bt10-version.py
+node tools/test-bt10-menu.cjs "${ROOTFS:?}/www"
+```
+
 ## AiMesh 无线组网
 
 以下测试用本地 C 编译器编译固件的信道设置代码，模拟首次启动、完成向导、重启、保留配置升级、切换到节点模式和写入失败后的重试。

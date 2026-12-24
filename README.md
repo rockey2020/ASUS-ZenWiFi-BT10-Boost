@@ -1,12 +1,12 @@
 # ASUS ZenWiFi BT10 Boost
 
-**[下载正式版 r2026.1（.pkgtb · 57.61 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r2026.1/BT10_3.0.0.6_102_39437-sb11410r2026.1_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r2026.1) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r2026.1/BT10_3.0.0.6_102_39437-sb11410r2026.1_Boost_nand_squashfs.pkgtb.sha256) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r2026.1/BT10-r2026.1-validation.md)
+**[下载正式版 asus-2026.1（.pkgtb · 57.61 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.1) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb.sha256) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)
 
-适用于 **ASUS ZenWiFi BT10**，基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)。主路由使用 AdGuard Home 过滤 DNS 请求，由华硕 DHCP 分配地址。内核默认启用 BBR 和 FQ。Sing Box 提供代理上网和远程回家功能，默认关闭。
+适用于 **ASUS ZenWiFi BT10**，基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)。主路由仅使用集成的 AdGuard Home 提供 DNS 服务，默认由华硕 DHCP 分配地址。内核默认启用 BBR 和 FQ。Sing Box 提供代理上网和远程回家功能，默认关闭。
 
-**r2026.1 更新了 sing-box 首次安装流程。** 路由器先读取项目清单，下载最新稳定版并分别校验压缩包与程序的 SHA-256。已有安装仍需确认后才会升级。
+**本次更新**　移除了华硕后台「家长管理」中的原厂 AdGuard 选项卡。要管理 DNS 过滤，请在主路由打开 [外部网络 (WAN) → 互联网连接 → DNS → AdGuard Home](docs/network.md#adguard-home-管理入口)。已有的 AdGuard Home 设置和入口不受此次菜单调整影响。
 
-r2026.1 沿用 R32 的五项修复。AdGuard Home 可从备份恢复损坏的偏好设置。首次设置时，2.4 GHz 显式选择的自动信道会保留。sing-box 保存配置后若通知服务失败，可点 **重试应用**，无需重复保存。手动 IPTV 的 VLAN ID 和传统访客网络的限速输入也增加了校验。
+固件完整版本为 **`3.0.0.6.102_39437-sb11410-asus-2026.1`**。本次更名沿用 2026 年第 1 版的序号。后续版本按[年度编号规则](docs/updates.md#固件版本号)发布。
 
 ## 安装与升级
 
@@ -18,7 +18,7 @@ r2026.1 沿用 R32 的五项修复。AdGuard Home 可从备份恢复损坏的偏
 3. 在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。请勿上传 GitHub 自动生成的源码压缩包。
 4. 首次初始化或恢复出厂后，使用 `192.168.123.1` 登录主路由。新配置默认每天 **05:00** 重启，其他选项见[出厂设置](docs/network.md#出厂设置)。保留配置升级时沿用原地址和已有设置。
 
-R31 已有两台 BT10 无线组网成功的实机反馈。r2026.1 沿用相同的[首次组网流程](docs/network.md#aimesh-无线组网)，本版按项目源码仅打包 `6726b0` 无线固件，原厂包另带的 `6717a0` 未包含在内。尚未确认所有硬件批次的兼容性。依赖无线回程且无法现场恢复的设备请暂缓升级。本版尚未在实机上验证刷写、组网、重启回连或紧急恢复。
+R31 已有两台 BT10 无线组网成功的实机反馈。asus-2026.1 沿用相同的[首次组网流程](docs/network.md#aimesh-无线组网)，本版按项目源码仅打包 `6726b0` 无线固件，原厂包另带的 `6717a0` 未包含在内。尚未确认所有硬件批次的兼容性。依赖无线回程且无法现场恢复的设备请暂缓升级。本版尚未在实机上验证刷写、组网、重启回连或紧急恢复。
 
 ## 首次使用
 

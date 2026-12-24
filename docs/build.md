@@ -3,9 +3,9 @@
 [返回首页](../README.md) · [镜像空间与缓存](updates.md#固件空间) · [回归测试](testing.md)
 
 > [!IMPORTANT]
-> r2026.1 已从独立源码副本分阶段编译并打包，通过[镜像解包和软件验收](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r2026.1/BT10-r2026.1-validation.md)。构建时补齐主机依赖，使用 QEMU 运行网页工具，调整链接路径和文件权限，并从同版本原厂包补入下列三个文件。尚未验证单条命令从干净环境完成全量构建。
+> asus-2026.1 的镜像检查结果见[软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.1/BT10-asus-2026.1-validation.md)。本次沿用上一版的分阶段构建目录，重新编译版本相关组件、更新管理页面并重新打包。构建时补齐主机依赖，使用 QEMU 运行网页工具，调整链接路径和文件权限，并从同版本原厂包补入下列三个文件。尚未验证单条命令从干净环境完成全量构建。
 >
-> r2026.1 的实机刷写、组网、硬件加速和紧急恢复仍待验证。无线组网成功的实机反馈来自 R31。R32 使用已有的分阶段构建环境增量打包，并做过软件仿真，尚未验证从干净检出到可启动固件的完整流程。
+> asus-2026.1 的实机刷写、组网、硬件加速和紧急恢复仍待验证。无线组网成功的实机反馈来自 R31。R32 使用已有的分阶段构建环境增量打包，并做过软件仿真，尚未验证从干净检出到可启动固件的完整流程。
 >
 > 构建 R32 时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个补件未随本项目新增分发到源码树中。可从[华硕 39437 原厂 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/FW_ZenWiFi_BT10_300610239437.zip?model=ZenWiFi%20BT10) 提取，归档 SHA-256 为 `c180fe149007b0d9909e4002f5a27df81ad02616678949813ebd6d2617db5f02`。
 
@@ -33,9 +33,25 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 [准备脚本](../tools/prepare-bt10.sh) 复制本地 Git 的当前提交，恢复 Git 未保存的空目录，并在副本里替换固定工具链路径。未提交的修改不会被复制。主机 GCC 14 及以上版本会使用兼容旧源码的主机编译参数。构建入口为 `asuswrt/release/src-rt-5.04behnd.4916` 下的 `make SHELL=/bin/bash bt10`。华硕的构建过程会改写文件和 Git 标签，建议保留独立副本。
 
-准备脚本生成的 `bt10-make` 通过 `RCNO=` 清除原厂候选版本号，并将 BT10 版本固定为 `39437-sb11410r2026.1_Boost`。打包后请核对镜像内的版本信息和文件名，确认两处均包含 `r2026.1`。
+完整固件版本为 `3.0.0.6.102_39437-sb11410-asus-2026.1`。打包后请核对镜像内的版本信息和文件名。正式版文件名为 `BT10_3.0.0.6_102_39437-sb11410-asus-2026.1_nand_squashfs.pkgtb`，对应的校验文件在原文件名后追加 `.sha256`。
 
 华硕网页处理工具使用 32 位 x86 可执行文件，需要 i386 的 glibc、libgcc 和 libstdc++。主机无法直接执行时，可使用 QEMU i386 和对应的 32 位动态加载器。分阶段构建时，应先构建 zlib 和 curl，再构建 rc。BT10 的两个更新程序依赖这些库及 zlib 生成的 `zconf.h`。
+
+## 正式版编号
+
+仓库根目录的 [VERSION](../VERSION) 固定当前正式版标签。准备脚本从检出的提交读取该文件，设置 `RCNO=` 和 `EXTENDNO=39437-sb11410-<标签>`。重建已有版本无需查询网络或更改序号。
+
+发布新版本时，用已登录的 GitHub CLI 查询本仓库的 Releases。以下命令分别预览下一版、将该编号写入 `VERSION`，以及检查传给 Make 的扩展版本。
+
+```bash
+python3 tools/bt10-version.py next
+python3 tools/bt10-version.py prepare
+python3 tools/bt10-version.py extendno
+```
+
+[编号脚本](../tools/bt10-version.py) 以 UTC 年份为准，只统计已经公开发布且标签符合 `asus-YYYY.N` 的正式版。新年从 1 开始，同年取已发布的最大序号加 1。草稿和预发布不计入，正式发布前重复执行 `prepare` 会得到同一编号。查询失败或编号将倒退时，脚本停止并保留原文件。
+
+请先提交 `VERSION` 和源码，再运行构建准备脚本。发布前再次核对 `next` 与 `current` 一致。发布时使用 `VERSION` 中的标签，附上同一镜像的校验文件和验收报告。
 
 ## 打包与验证范围
 
