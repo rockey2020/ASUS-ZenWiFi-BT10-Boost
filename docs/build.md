@@ -2,6 +2,29 @@
 
 [返回首页](../README.md) · [固件空间](updates.md#固件空间) · [回归测试](testing.md)
 
+## asus-2026.8 的构建范围
+
+[最新 main 起点](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/58ced4a1695a0ea385bd92183da2c349dd04ada9b963c63ac6da715f11153c9a) 对应 [asus-2026.7](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.7)。[本版运行代码与测试](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/146d3d96aec849ff0757a10d70a3c7f519e335f7a328d48d39594ea8590b45c7)用于编译。发布标签仅追加说明文档。见[本版软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.8/BT10-asus-2026.8-validation.md)。
+
+| 项目 | 值 |
+| --- | --- |
+| 运行时版本 | `3.0.0.6.102_39437-sb11410-asus-2026.8`，`RT_RCNO` 为 `NULL` |
+| 手动升级文件 | `BT10_3.0.0.6_102_39437-sb11410-asus-2026.8_nand_squashfs.pkgtb` |
+| 大小和 SHA-256 | 60,492,728 字节，`585dc535ed8bf277717e167173e1eeb8f935eb48328265b50874ca27b95a6a88` |
+
+1. 核对上一版正式包的 SHA-256（见下一节），解包并与原构建结果逐项比对。使用已配置的 BT10 SDK 和 GCC 10.3.0 ARMv7 softfp 工具链，设 `BUILD_TIME="Thu Dec 24 22:19:06 UTC 2026"`，执行 `rt_ver` 并重新编译下表五个 ARM 文件。
+2. 按原安装权限替换编译产物，更新经过机型筛选的 AiMesh 页面，核对翻译标记。内核、启动镜像、闭源无线固件及其他文件沿用上一版。构建仍是增量方式。
+3. 按原顺序和权限打包 1 MiB 分块的 XZ/ARM SquashFS 与 NAND FIT。复验两层 FIT 共八个摘要、4,052 个条目的类型、路径、权限、链接和解包内容。对照底包，仅下表六个文件有内容变化。
+
+| 路径 | SHA-256 |
+| --- | --- |
+| `/sbin/rc` | `83b3016df418b72641cd1768c0462af077f97439a177fcf13ec57cc133dbef83` |
+| `/usr/lib/libshared.so` | `f7b7b5d0a16d28f3c16a1fa02c6d09a1747c2d2c5e1613c8a8cc0b29dd45a40d` |
+| `/usr/sbin/bt10-bhd` | `dc40df4d2e93254bcf8cd790e0dbbad6950a6e65459c7390cdce81fc0d968323` |
+| `/usr/sbin/bt10-probe` | `fce9700cb3fb712c43ff1bf500ca228b79cf169255f90ae662a1f26fddf43777` |
+| `/usr/sbin/httpd` | `0b64a8303a635dd1d69aabc2f4f4e1dff31161fa40713fc514ed838f4f1bfc9e` |
+| `/www/aimesh/aimesh_topology.html` | `7fe53a3ded15377041523bcb4fd3a5a49fe15ecc8ba76e9ae9085dce7a4a46d7` |
+
 ## asus-2026.7 的构建范围
 
 基于 [main 的起点](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/fe5a554fec35fe2288b61e86dc1138475b4cae525eb956fb0776210155e7ddbc) 合入[运行代码与回归测试](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/d05d9c4d5770c03f19d2e1437206a79a51046ce0afb1e26d2b9851f940af0453)。构建时校验 [asus-2026.6 正式包](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.6)，其摘要见下一节。发布标签在运行代码提交之上只增加文档。详见[本版验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.7/BT10-asus-2026.7-validation.md)。
