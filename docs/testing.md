@@ -89,10 +89,11 @@ python3 -B tools/test-bt10-reboot-schedule.py
 
 ## 固件更新限制与发布脚本
 
-在仓库根目录运行。以下测试使用离线数据，依赖 Linux、Python 3 和 C 编译器，无需连接路由器。第一项检查保留旧设置升级时的行为、强制升级标志、更新命令和下载类别，后两项检查主程序与规则发布。
+在仓库根目录运行。以下测试使用离线数据，依赖 Linux、Python 3 和 C 编译器，无需连接路由器。第一项检查保留旧设置升级时的行为、强制升级标志、更新命令和下载类别。第二项编译管理后台的 BT10 双镜像上传分支，模拟写入与启动槽位选择的成功和失败，检查完成标记、返回状态和原厂选槽规则。后两项检查主程序与规则发布。
 
 ```bash
 python3 -B tools/test-bt10-update-policy.py
+python3 -B tools/test-bt10-upgrade-result.py
 python3 -B tools/test-bt10-core-publisher.py
 python3 -B tools/test-bt10-rules-publisher.py
 ```
