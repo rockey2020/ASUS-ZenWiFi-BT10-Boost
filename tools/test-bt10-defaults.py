@@ -79,7 +79,7 @@ EXPECTED = {
 }
 
 
-def factory_defaults(elf):
+def factory_rows(elf):
     """Read router_defaults via .dynsym, including from a stripped firmware build."""
     if elf[:6] != b'\x7fELF\x01\x01' or struct.unpack_from('<HH', elf, 16) != (3, 40):
         raise ValueError('expected an ELF32 little-endian ARM shared library')
@@ -100,7 +100,7 @@ def factory_defaults(elf):
 
     # ARM REL stores the unrelocated string addresses in the first two
     # fields of each 20-byte struct nvram_tuple.
-    entry = struct.Struct('<II12x')
+    entry = struct.Struct('<II12s')
     for _, kind, _, _, start, size, link, _, _, step in sections:
         if kind != 11:  # SHT_DYNSYM
             continue
@@ -110,25 +110,43 @@ def factory_defaults(elf):
             if not elf.startswith(b'router_defaults\0', strings + name):
                 continue
             begin = offset(address, length)
-            result = {}
-            for key, value in entry.iter_unpack(elf[begin:begin + length]):
+            result = []
+            for key, value, metadata in entry.iter_unpack(elf[begin:begin + length]):
                 if not key:
                     return result
-                key = string(key)
-                if key in EXPECTED:
-                    if key in result:
-                        raise ValueError(f'duplicate router_defaults key {key}')
-                    result[key] = string(value)
+                result.append((string(key), string(value) if value else None, metadata))
             raise ValueError('unterminated router_defaults')
     raise ValueError('router_defaults symbol missing')
+
+
+def check_r34(rows, previous):
+    # Preserve duplicate names, order and the per-setting access/type fields.
+    additions = {'bt10_sqm', 'bt10_sqm_up', 'bt10_sqm_down', 'bt10_mlo_latency'}
+    if len(previous) != 1591 or any(row[0] in additions for row in previous):
+        raise ValueError('expected the R34 factory profile')
+    retained = [row for row in rows if row[0] not in additions]
+    if len(retained) != len(previous):
+        raise ValueError(f'expected {len(previous)} original rows, got {len(retained)}')
+    for i, (old, new) in enumerate(zip(previous, retained)):
+        if old != new:
+            raise ValueError(f'R34 row {i} ({old[0]}) changed name, order, value or metadata')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--lib', type=Path, required=True, help='path to the built libshared.so')
+    parser.add_argument('--r34', type=Path, help='also compare all settings with an extracted R34 libshared.so')
     args = parser.parse_args()
     try:
-        actual = factory_defaults(args.lib.read_bytes())
+        rows = factory_rows(args.lib.read_bytes())
+        actual = {}
+        for key, value, _ in rows:
+            if key in EXPECTED:
+                if key in actual:
+                    raise ValueError(f'duplicate router_defaults key {key}')
+                actual[key] = value
+        if args.r34:
+            check_r34(rows, factory_rows(args.r34.read_bytes()))
     except (OSError, ValueError, IndexError, struct.error) as error:
         parser.error(f'{args.lib}: {error}')
     failed = [key for key, value in EXPECTED.items() if actual.get(key) != value]
@@ -137,6 +155,8 @@ def main():
             print(f'{key}: expected {EXPECTED[key]!r}, got {actual.get(key)!r}', file=sys.stderr)
         print(f'FAIL: {len(failed)}/{len(EXPECTED)} BT10 factory defaults differ', file=sys.stderr)
         return 1
+    if args.r34:
+        print('PASS: all 1591 R34 settings retained, including order and metadata')
     print(f'PASS: {len(EXPECTED)} BT10 factory defaults in {args.lib}')
     return 0
 

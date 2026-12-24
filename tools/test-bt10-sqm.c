@@ -15,12 +15,14 @@ static int test_cmd(const char *const argv[]);
 #define SQM_RUN_DIR "/tmp"
 #include "../asuswrt/release/src/router/rc/bt10_sqm.h"
 
-static unsigned fail_at, calls;
+static unsigned fail_at, kill_after, calls;
 
 static int test_cmd(const char *const argv[])
 {
 	if (++calls==fail_at) return -1;
-	return sqm_exec(argv);
+	int ret=sqm_exec(argv);
+	if (!ret && calls==kill_after) raise(SIGKILL);
+	return ret;
 }
 
 static void create_wan(void)
@@ -36,6 +38,70 @@ static void clean(void)
 	assert(!sqm_view(if_nametoindex("wan0"),&v,1));
 	assert(!v.root && !v.leaf && !v.ingress && !v.external);
 	assert(!if_nametoindex(SQM_IFB) && access(SQM_STATE,F_OK));
+}
+
+/* Kill the worker after a successful kernel mutation, before the caller
+ * can persist the result. Recovery runs with no inherited in-memory state. */
+static void interrupted(unsigned mode, unsigned step, int stopping)
+{
+	pid_t pid=fork();
+	assert(pid>=0);
+	if (!pid) {
+		kill_after=step;
+		calls=fail_at=0;
+		if (stopping) bt10_sqm_stop();
+		else bt10_sqm_apply("wan0",10000,20000,mode);
+		_exit(1);
+	}
+	int status;
+	assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
+	assert(!access(SQM_STATE,F_OK));
+}
+
+static void recover(unsigned mode, unsigned install)
+{
+	for (unsigned step=1; step<=install; step++) {
+		interrupted(mode,step,0);
+		assert(!bt10_sqm_stop());
+		clean();
+	}
+	for (unsigned step=1; step<=5; step++) {
+		assert(!bt10_sqm_apply("wan0",10000,20000,mode));
+		interrupted(mode,step,1);
+		assert(!bt10_sqm_stop());
+		clean();
+	}
+	printf("PASS SIGKILL recovery after %u install and 5 removal steps, mode %u\n",install,mode);
+
+	/* Replace the empty ingress after a crash, first before attachment
+	 * and then after the last marked redirect was detached. */
+	for (int stopping=0; stopping<2; stopping++) {
+		if (stopping) assert(!bt10_sqm_apply("wan0",10000,20000,mode));
+		interrupted(mode,stopping ? 2 : install-2,stopping);
+		struct sqm_view v;
+		assert(!sqm_view(if_nametoindex("wan0"),&v,1) && v.owned_ingress && !v.filters);
+		assert(!SQM_TC("qdisc","del","dev","wan0","handle","ffff:","ingress"));
+		assert(!SQM_TC("qdisc","add","dev","wan0","handle","ffff:","ingress"));
+		assert(!bt10_sqm_stop());
+		assert(!SQM_TC("qdisc","del","dev","wan0","handle","ffff:","ingress"));
+		clean();
+	}
+
+	/* A stale ifindex must not authorize link deletion. */
+	struct sqm_state state;
+	assert(!SQM_IP("link","add","name","guest1","type","veth","peer","name","guest2"));
+	unsigned guest=if_nametoindex("guest1");
+	assert(guest && !bt10_sqm_apply("wan0",10000,0,mode));
+	assert(!sqm_read(&state) && !state.down && !state.ifb);
+	state.ifb=guest;
+	assert(!sqm_save(&state));
+	assert(bt10_sqm_stop() && guest==if_nametoindex("guest1"));
+	state.ifb=0;
+	assert(!sqm_save(&state) && !bt10_sqm_stop());
+	assert(!SQM_IP("link","del","dev","guest1"));
+	assert(!bt10_sqm_apply("wan0",10000,20000,mode) && !bt10_sqm_stop());
+	clean();
+	printf("PASS retained replacement ingress and rejected stale IFB index, mode %u\n",mode);
 }
 
 static void sample(int download, int v6)
@@ -128,6 +194,18 @@ int main(void)
 	assert(!SQM_IP("link","del","dev",SQM_IFB));
 	puts("PASS same-handle replacement retained, renamed IFB removed and reused name retained");
 
+	/* A different leaf using the same ID belongs to another administrator.
+	 * Do not delete its parent until they have detached the leaf. */
+	assert(!bt10_sqm_apply("wan0",10000,0,SQM_HTB));
+	assert(!SQM_TC("qdisc","del","dev","wan0","parent","b710:1","handle","b711:"));
+	assert(!SQM_TC("qdisc","add","dev","wan0","parent","b710:1","handle","b711:",
+	               "fq_codel","limit","768"));
+	assert(bt10_sqm_stop() && !access(SQM_STATE,F_OK));
+	assert(!SQM_TC("qdisc","del","dev","wan0","parent","b710:1","handle","b711:"));
+	assert(!bt10_sqm_stop());
+	clean();
+	puts("PASS external FQ-CoDel with matching handle retained until detached");
+
 
 	assert(!bt10_sqm_apply("wan0",10000,20000,SQM_HTB));
 	assert(!SQM_TC("qdisc","del","dev","wan0","root","handle","b710:"));
@@ -160,6 +238,40 @@ int main(void)
 	assert(!SQM_TC("qdisc","del","dev","wan0","handle","ffff:","ingress"));
 	clean();
 	puts("PASS shared IFB retained without shaping until external mirred is removed");
+
+	/* The same action cookie in chain 9 cannot authorize deletion of a
+	 * replacement in chain 0, even with identical priority and handle. */
+	assert(!bt10_sqm_apply("wan0",10000,20000,SQM_HTB));
+	assert(!SQM_TC("filter","add","dev","wan0","parent","ffff:","protocol","ip","chain","9",
+	               "pref","46864","handle","46864","matchall","action","mirred",
+	               "egress","redirect","dev",SQM_IFB,"cookie","4254313053514d31"));
+	assert(!sqm_filter("wan0",0,0));
+	assert(!SQM_TC("filter","add","dev","wan0","parent","ffff:","protocol","ip",
+	               "pref","46864","handle","46864","matchall","action","mirred",
+	               "egress","redirect","dev","peer0"));
+	assert(bt10_sqm_stop() && if_nametoindex(SQM_IFB));
+	assert(!sqm_filter("wan0",0,0));
+	assert(!SQM_TC("filter","del","dev","wan0","parent","ffff:","protocol","ip","chain","9",
+	               "pref","46864","matchall"));
+	assert(!bt10_sqm_stop());
+	assert(!SQM_TC("qdisc","del","dev","wan0","handle","ffff:","ingress"));
+	clean();
+	puts("PASS chain 0 replacement retained when a different chain shares its cookie");
+
+	assert(!bt10_sqm_apply("wan0",10000,20000,SQM_CAKE));
+	ifb=if_nametoindex(SQM_IFB);
+	assert(!SQM_TC("qdisc","add","dev","peer0","handle","ffff:","ingress"));
+	assert(!SQM_TC("filter","add","dev","peer0","parent","ffff:","protocol","ipv6",
+	               "pref","1","handle","1","matchall","action","mirred",
+	               "egress","redirect","dev",SQM_IFB));
+	assert(bt10_sqm_stop() && !access(SQM_STATE,F_OK) && sqm_ifb_up(ifb));
+	assert(!sqm_view(ifb,&replacement,1) && !replacement.root);
+	assert(!SQM_TC("qdisc","add","dev","wan0","handle","ffff:","ingress"));
+	assert(!SQM_TC("qdisc","del","dev","peer0","handle","ffff:","ingress"));
+	assert(!bt10_sqm_stop());
+	assert(!SQM_TC("qdisc","del","dev","wan0","handle","ffff:","ingress"));
+	clean();
+	puts("PASS external redirect on another interface retains IFB until released");
 
 	assert(!bt10_sqm_apply("wan0",10000,20000,SQM_HTB));
 	assert(!SQM_IP("link","del","dev","wan0"));
@@ -223,6 +335,8 @@ int main(void)
 	assert(bt10_sqm_apply("wan0",8500,18000,SQM_HTB));
 	clean();
 	printf("PASS rollback of %u install steps and second class rate update\n",install);
+	fail_at=0;
+	recover(SQM_HTB,install);
 	/* Fail each redirect removal, ingress deletion, root deletion and
 	 * IFB deletion once. A retry must leave the next install unblocked. */
 	for (unsigned i=1;i<=5;i++) {
@@ -266,5 +380,43 @@ int main(void)
 		clean();
 	}
 	printf("PASS rollback of %u CAKE install steps\n",install);
+	fail_at=0;
+	recover(SQM_CAKE,install);
+
+	/* The second CAKE command creates the IFB. At this point the creator
+	 * only knows the WAN identity and the IFB has no qdisc of its own. */
+	interrupted(SQM_CAKE,2,0);
+	assert(!SQM_IP("link","set","dev",SQM_IFB,"name","orphan"));
+	assert(!SQM_IP("link","add","name",SQM_IFB,"type","ifb"));
+	assert(!bt10_sqm_stop());
+	assert(!if_nametoindex("orphan") && if_nametoindex(SQM_IFB));
+	assert(!SQM_IP("link","del","dev",SQM_IFB));
+	clean();
+	assert(!bt10_sqm_apply("wan0",0,20000,SQM_CAKE));
+	char id[16];
+	snprintf(id,sizeof(id),"%u",if_nametoindex(SQM_IFB));
+	assert(!SQM_IP("link","del","dev",SQM_IFB));
+	assert(!SQM_IP("link","add","name",SQM_IFB,"index",id,"type","ifb"));
+	assert(!bt10_sqm_stop() && if_nametoindex(SQM_IFB));
+	assert(!SQM_IP("link","del","dev",SQM_IFB));
+	clean();
+	puts("PASS pending IFB rename, replacement with reused name and index");
+
+	/* Never claim a matching MAC on another type of interface. Reject
+	 * an IFB bearing that MAC if it predates the installation. */
+	unsigned char mac[6];
+	char addr[18];
+	sqm_ifb_mac(if_nametoindex("wan0"),mac);
+	snprintf(addr,sizeof(addr),"%02x:%02x:%02x:%02x:%02x:%02x",
+	         mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+	assert(!SQM_IP("link","add","name","taken","address",addr,"type","ifb"));
+	assert(bt10_sqm_apply("wan0",0,20000,SQM_HTB)==SQM_CONFLICT);
+	assert(!SQM_IP("link","del","dev","taken"));
+	assert(!SQM_IP("link","add","name","other","address",addr,"type","veth","peer","name","peer2"));
+	assert(!bt10_sqm_apply("wan0",0,20000,SQM_HTB));
+	assert(!bt10_sqm_stop());
+	assert(!SQM_IP("link","del","dev","other"));
+	clean();
+	puts("PASS IFB marker collision and same MAC on non-IFB link");
 	return 0;
 }

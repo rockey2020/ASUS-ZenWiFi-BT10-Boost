@@ -327,6 +327,12 @@ ifeq ($(RTCONFIG_AUTODICT), y)
 	$(ASUSWRTTOOLSDIR2)/genshfile.pl $(ASUSWRTTOOLSDIR2) $(INSTALLDIR) $(SRCBASE)/image/compress.sh $(SRCBASE)/image/dictenum.txt $(SRCBASE)/image/output2.txt $(BUILD_NAME) $(SRCBASE)/image/output3.txt
 	chmod 777 $(SRCBASE)/image/compress.sh
 	sh $(SRCBASE)/image/compress.sh
+ifeq ($(BUILD_NAME),BT10)
+	# Keep the generated language order, restoring UTF-8 names lost by LnxDictPrep.
+	awk -F= 'NR==FNR { names[$$1]=$$0; next } !($$1 in names) { exit 1 } { print names[$$1] }' \
+		Lang_Hdr $(INSTALLDIR)/www/Lang_Hdr.txt > $(INSTALLDIR)/www/Lang_Hdr.tmp
+	mv $(INSTALLDIR)/www/Lang_Hdr.tmp $(INSTALLDIR)/www/Lang_Hdr.txt
+endif
 else
 	for F in $(wildcard *.dict); do \
 		./gendict.pl $(BUILD_NAME) $$F $(INSTALLDIR)/www/$$F; \

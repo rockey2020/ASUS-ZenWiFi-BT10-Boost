@@ -224,6 +224,11 @@ typedef struct sh_mbh {
 	uint32 exp_cnt;
 	uint32 red_cnt;
 
+#ifdef BT10
+	bool incomplete;	/* missing driver statistics for this cycle */
+	bool restore_cap, have_map;
+	uint8 applied[MAX_MLO_LINKS];	/* last CAP map also sent to cfgmnt */
+#endif
 	uint32 stats_cycle;	/* cycle # of last stats update */
 	struct sh_link link[MAX_MLO_LINKS];
 } sh_mbh_t;

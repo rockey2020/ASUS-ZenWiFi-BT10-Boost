@@ -11,7 +11,7 @@
 ## 安装与升级
 
 > [!WARNING]
-> **刷机前请断开 WAN 网线并隔离访客网络。** AdGuard Home 的 HTTP 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请在可信局域网内先[修改账号和密码](docs/network.md#adguard-home-管理入口)，限制外部访问后再联网。HTTP 会明文传输凭据。
+> **刷机前请断开 WAN 网线并隔离访客网络。** R34 中 AdGuard Home 的 HTTP 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请在可信局域网内先[修改账号和密码](docs/network.md#adguard-home-管理入口)，限制外部访问后再联网。HTTP 会明文传输凭据。
 
 1. 备份配置，核对[固件空间](docs/updates.md#固件空间)，准备[华硕恢复工具](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。
 2. 下载固件并核对 SHA-256。在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。若校验失败，请停止安装。

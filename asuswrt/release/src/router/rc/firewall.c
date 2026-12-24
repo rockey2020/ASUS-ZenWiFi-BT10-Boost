@@ -1340,8 +1340,17 @@ static void bt10_dns_filter(FILE *fp, int ipv6)
 		return;
 	n = bt10_dns_interfaces(names);
 	count = bt10_vpn_dns_match(vpn);
-	/* Public native WebUI on the gateway only. Do not open WAN DNS. */
-	fprintf(fp, "-I INPUT -p tcp --dport 17300 -j ACCEPT\n");
+	/* The native HTTP panel has its own factory login. DNS clients on
+	 * guest, VPN and WAN interfaces must not inherit management access.
+	 * -I inserts at the head, so emit the deny rule before exceptions. */
+	{
+		const char *lan = nvram_safe_get("lan_ifname");
+		fprintf(fp, "-I INPUT -p tcp --dport 17300 -j DROP\n");
+		fprintf(fp, "-I INPUT -i lo -p tcp --dport 17300 -j ACCEPT\n");
+		if (!strncmp(lan, "br", 2) && lan[2] && strlen(lan) < IFNAMSIZ &&
+		    !lan[2 + strspn(lan + 2, "0123456789")])
+			fprintf(fp, "-I INPUT -i %s -p tcp --dport 17300 -j ACCEPT\n", lan);
+	}
 	for (i = 0; i < 2; i++) {
 		const char *proto = bt10_dns_proto[i];
 		/* After OUTPUT REDIRECT the hook may retain the original egress

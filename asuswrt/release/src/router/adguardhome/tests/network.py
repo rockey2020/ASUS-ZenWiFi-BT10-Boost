@@ -56,7 +56,7 @@ static int nvram_get_int(const char *key) {
     return 1;
 }
 static const char *nvram_safe_get(const char *k) {
-    if (!strcmp(k, "lan_ifname")) return "br0";
+    if (!strcmp(k, "lan_ifname")) return getenv("TEST_LAN") ?: "br0";
     if (!strcmp(k, "lan_ipaddr")) return "192.168.10.1";
     if (!strcmp(k, "ipv6_rtr_addr")) return "fd00:10::1";
     return "";
@@ -207,7 +207,15 @@ def main(binary, original_netns, share):
         assert "br101" not in output and "br+" not in output, output
         rules6 = sp.check_output([work / "rules", "--filter6"], text=True)
         for lines in (rules, rules6):
-            assert "-I INPUT -p tcp --dport 17300 -j ACCEPT" in lines
+            assert [line for line in lines.splitlines() if "--dport 17300 " in line] == [
+                "-I INPUT -p tcp --dport 17300 -j DROP",
+                "-I INPUT -i lo -p tcp --dport 17300 -j ACCEPT",
+                "-I INPUT -i br0 -p tcp --dport 17300 -j ACCEPT",
+            ]
+        for name in ("", "br", "br+", "br0 -j ACCEPT", "eth0", "br" + "1"*14, "br7"):
+            extra = sp.check_output([work / "rules", "--filter6"], text=True, env=dict(os.environ, TEST_LAN=name))
+            accepts = [s for s in extra.splitlines() if "--dport 17300 -j ACCEPT" in s and "-i lo " not in s]
+            assert accepts == (["-I INPUT -i br7 -p tcp --dport 17300 -j ACCEPT"] if name == "br7" else []), name
         run("iptables-nft-restore", input="*filter\n" + rules + "COMMIT\n")
         run("ip6tables-nft-restore", input="*filter\n" + rules6 + "COMMIT\n")
         run("iptables-nft-restore", input="*nat\n" + nat + "COMMIT\n")
@@ -228,6 +236,9 @@ def main(binary, original_netns, share):
         else:
             raise RuntimeError("DNS service failed to start")
 
+        for addr in ("127.0.0.1", "::1"):
+            with socket.create_connection((addr,17300), timeout=2):
+                pass
         for ns, subnet in [(lan, 10), (guest, 20)]:
             run(*ns, sys.executable, "-B", __file__, "probe", str(subnet))
         for ns, role in [(wg, "wg"), (pptp, "pptp"), (ovpn, "ovpn")]:
@@ -244,8 +255,19 @@ def main(binary, original_netns, share):
 def probe(group):
     if group == "forward":
         return forward_probe()
-    if group in ("wan", "10", "20"):
-        subnet = "30" if group == "wan" else group
+    if group in ("wan", "20", "wg", "pptp", "ovpn"):
+        subnet = dict(wan=30, wg=40, pptp=50, ovpn=60).get(group, 20)
+        # Include another local interface's address. Destination-only checks
+        # must not let a guest reach the panel by addressing the main LAN IP.
+        for addr in (f"192.168.{subnet}.1", f"fd00:{subnet}::1", "192.168.10.1", "fd00:10::1"):
+            try:
+                with socket.create_connection((addr,17300), timeout=.6):
+                    raise AssertionError(f"panel reachable on {group} at {addr}")
+            except TimeoutError:
+                pass
+        print("PASS native panel blocked on ingress, IPv4 and IPv6", group)
+    if group == "10":
+        subnet = group
         for addr in (f"192.168.{subnet}.1", f"fd00:{subnet}::1"):
             for path, expected in (("/login.html",200), ("/control/status",401)):
                 conn = http.client.HTTPConnection(addr,17300,timeout=5)

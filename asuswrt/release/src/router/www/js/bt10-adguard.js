@@ -3,7 +3,7 @@
     const el = id => document.getElementById("agh-" + id);
     const zh = ui_lang === "CN" || ui_lang === "TW";
     const label = (cn, en) => zh ? cn : en;
-    const risk = label("管理端口 17300 已向公网开放，HTTP 不加密。", "Port 17300 is open to the internet over unencrypted HTTP.");
+    const risk = label("请从主局域网访问管理端口 17300，HTTP 不加密。", "Use the main LAN to access port 17300. HTTP is unencrypted.");
     const edit = label("修改账号和密码", "Change login");
     const validName = /^[A-Za-z0-9._-]{1,32}$/;
     // null means an authenticated read is still needed. An empty string allows manual recovery.

@@ -4038,8 +4038,11 @@ function set_variable(_variable, _val){
 	document.form.appendChild(NewInput);
 }
 
-function isPortConflict(_val, service){
+function isPortConflict(_val, service, protocol){
 	var str = "(" + _val + ") <#portConflictHint#>: ";
+
+	if(bt10AdGuardHome && Number(_val) === 17300 && !(service === "openvpn" && protocol === "udp"))
+		return str + "AdGuard Home.";
 
 	if(_val == '<% nvram_get("http_lanport"); %>'){
 		str = str + "HTTP LAN port.";

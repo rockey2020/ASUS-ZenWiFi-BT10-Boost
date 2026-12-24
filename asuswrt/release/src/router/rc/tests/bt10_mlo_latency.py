@@ -30,7 +30,8 @@ struct sh_mbh;
 #define asusdebuglog(...) ((void)0)
 #define logmessage(...) ((void)0)
 #define safe_atoi atoi
-static int timer_fail;
+static int timer_fail, cap_fail_at, scb_fail, cap_unit, cap_links;
+static uint8 cap_map[MAX_MLO_LINKS];
 static struct itimerval programmed;
 static int program_timer(int which, const struct itimerval *value, struct itimerval *old) {
     assert(which==ITIMER_REAL && !old);
@@ -46,7 +47,7 @@ static int ether_atoe(const char *s, uint8 *a) {
     return sscanf(s,"%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",a,a+1,a+2,a+3,a+4,a+5)==6;
 }
 static void ether_etoa(uint8 *a, char *s) {
-    snprintf(s,18,"%02x:%02x:%02x:%02x:%02x:%02x",a[0],a[1],a[2],a[3],a[4],a[5]);
+    snprintf(s,18,"%02X:%02X:%02X:%02X:%02X:%02X",a[0],a[1],a[2],a[3],a[4],a[5]);
 }
 
 static long now = 100;
@@ -66,12 +67,16 @@ static int sh_get_chanim_stats(uint8 *txop, uint8 *obss, uint8 *own, uint8 *tx,
     return 0;
 }
 static int sh_get_mlo_scb_stats(uint32 *tx, uint32 *rx, int *rssi, const struct ether_addr *peer, uint8 u) {
-    tx[0]=now; tx[1]=now*10; rx[0]=rx[1]=now; rssi[0]=rssi[1]=-50;
+    if (scb_fail) return -1;
+    tx[0]=now; tx[1]=10*now; tx[2]=now;
+    rx[0]=rx[1]=rx[2]=now; rssi[0]=rssi[1]=rssi[2]=-50;
     return 0;
 }
 static int sh_set_cap_tidmap(int n, int unit, uint8 *map, struct ether_addr *peer) {
-    assert(n==2 && (map[0]==255 || map[1]==255));
-    ++writes; picked=peer->octet[5]; return 0;
+    assert((n==2 || n==3) && (map[0]==255 || map[1]==255));
+    if (++writes==cap_fail_at) return -1;
+    memcpy(cap_map,map,n); cap_unit=unit; cap_links=n;
+    picked=peer->octet[5]; return 0;
 }
 static int sh_mlo_support(void) { return 2; }
 static int sh_mlo_link_info_collect(uint8 *a,uint8 *b,uint8 *c,struct ether_addr *d,int i) {return -1;}
@@ -191,14 +196,180 @@ static void ranking(void) {
     puts("PASS expansion and reduction choose highest score, first on ties, no zero-score writes");
 }
 
-int main(void) {
+
+#define LINK6 "\"0\":{\"pap_bssid\":\"02:00:00:00:00:0a\"}"
+#define LINK5 "\"1\":{\"pap_bssid\":\"02:00:00:00:00:0b\"}"
+#define LINK2 "\"2\":{\"pap_bssid\":\"02:00:00:00:00:0c\"}"
+#define DUAL LINK5 "," LINK6
+#define SWAP "\"1\":{\"pap_bssid\":\"02:00:00:00:00:0a\"},\"0\":{\"pap_bssid\":\"02:00:00:00:00:0b\"}"
+
+static void *receive_event(void *arg) {
+    sh_ipc_receive(&g_smarthaul,*(int *)arg);
+    return NULL;
+}
+static void event(int eid, unsigned id, const char *links, int split) {
+    int fds[2];
+    char msg[512];
+    int n=snprintf(msg,sizeof(msg),
+        "{\"CFG\":{\"eid\":%d,\"re_mac\":\"02:00:00:00:00:%02x\","
+        "\"device_info\":{\"mld_mac\":\"02:00:00:00:00:%02x\","
+        "\"map_unit\":0,\"mlo_link_info\":{%s}}}}",eid,id,id,links);
+    assert(n>8 && n<sizeof(msg) && !socketpair(AF_UNIX,SOCK_STREAM,0,fds));
+    if (split) {
+        pthread_t reader;
+        assert(write(fds[0],msg,8)==8);
+        assert(!pthread_create(&reader,NULL,receive_event,&fds[1]));
+        usleep(20000);
+        assert(write(fds[0],msg+8,n-8)==n-8);
+        assert(!pthread_join(reader,NULL));
+    } else {
+        assert(write(fds[0],msg,n)==n);
+        receive_event(&fds[1]);
+    }
+    close(fds[0]); close(fds[1]);
+}
+static void no_message(void) {
+    assert(accept(listener,NULL,NULL)<0 && (errno==EAGAIN || errno==EWOULDBLOCK));
+}
+static void expect_peer_map(int zero, int one) {
+    char data[256]={0};
+    int fd=accept(listener,NULL,NULL);
+    assert(fd>=0 && read(fd,data,sizeof(data)-1)>0);
+    close(fd);
+    json_object *response=json_tokener_parse(data), *body, *map, *a, *b;
+    assert(response && json_object_object_get_ex(response,"SMARTHAUL",&body));
+    assert(json_object_object_get_ex(body,"tidmap_info",&map));
+    assert(json_object_object_get_ex(map,"0",&a) && json_object_get_int(a)==zero);
+    assert(json_object_object_get_ex(map,"1",&b) && json_object_get_int(b)==one);
+    json_object_put(response);
+}
+static void *churn(void *arg) {
+    for (int i=0;i<200;i++) {
+        event(1,2,DUAL,0);
+        event(2,2,i%2 ? DUAL : LINK6 "," LINK5,0);
+        event(3,2,"",0);
+    }
+    return NULL;
+}
+static void ipc_tests(sh_mlo_info_t *ap) {
+    unsigned links[2];
+    setenv("x_Setting","1",1); setenv("sw_mode","1",1); setenv("mld_enable","1",1);
+    timer_fail=1;
+    event(1,1,DUAL,0);
+    assert(!root.num_repeaters && !g_algo.mbh && !timer_running && !sh_idx_bitvec[0]);
+    timer_fail=0;
+    event(2,1,DUAL,1);
+    assert(root.num_repeaters==1 && timer_running && bt10_mlo_pair(g_algo.mbh,links));
+    event(1,1,DUAL,0); event(2,1,DUAL,0);
+    assert(root.num_repeaters==1 && g_algo.mbh_cnt==1 && bt10_mlo_pair(g_algo.mbh,links));
+    event(3,1,"",0);
+    assert(!root.num_repeaters && !g_algo.mbh && !timer_running);
+    event(1,10,DUAL,0); event(3,10,"",0); /* lower-case event vs OEM upper-case formatter */
+    assert(!root.num_repeaters);
+    for (unsigned id=1;id<=MAP_MAX_AGENT_COUNT+1;id++) event(1,id,DUAL,0);
+    assert(root.num_repeaters==MAP_MAX_AGENT_COUNT && g_algo.mbh_cnt==MAP_MAX_AGENT_COUNT);
+    for (unsigned id=1;id<=MAP_MAX_AGENT_COUNT;id++) event(3,id,"",0);
+    assert(!root.num_repeaters && !g_algo.mbh && !sh_idx_bitvec[0]);
+    event(1,1,"\"0\":{}",0); event(1,1,"",0);
+    assert(!g_algo.mbh && !writes);
+    puts("PASS fragmented cfgmnt IPC, replay, MAC case, capacity, incomplete records and failed timer recovery");
+
+    event(1,1,DUAL,0);
+    setenv("bt10_mlo_latency","1",1);
+    tick(1); /* One-time OEM reset before a second peer can join. */
+    assert(writes==1); drain();
+    pthread_t writer;
+    assert(!pthread_create(&writer,NULL,churn,NULL));
+    for(int i=0;i<200;i++) {
+        pthread_mutex_lock(&sh_lock); tick(1); pthread_mutex_unlock(&sh_lock);
+    }
+    assert(!pthread_join(writer,NULL)); tick(4);
+    assert(g_algo.mbh_cnt==1 && timer_running && root.num_repeaters==1 && writes==1);
+    no_message();
+    puts("PASS 200 timer cycles overlapping 600 add/update/delete events with one persistent peer");
+
+    setenv("smarthaul_enable","1",1);
+    event(2,1,SWAP,0); /* same radios, opposite RE units */
+    assert(bt10_mlo_pair(g_algo.mbh,links));
+    congested=1;
+    int before=writes;
+    missing=1; tick(1); missing=0; scb_fail=1; tick(1); scb_fail=0;
+    assert(writes==before);
+    cap_fail_at=writes+1; tick(1); no_message();
+    assert(writes==before+1 && g_algo.mbh->cur_linkset==3);
+    cap_fail_at=0; tick(1); expect_peer_map(256,192);
+    assert(cap_unit==0 && cap_map[0]!=255 && cap_map[1]==255 && g_algo.mbh->cur_linkset==2);
+    assert(sh_reset_tidmap()==SH_OK); drain();
+    g_algo.info.min_cnt=2;
+    tick(1); congested=0; tick(1); congested=1; tick(1); no_message();
+    assert(g_algo.mbh->cur_linkset==3);
+    tick(1); expect_peer_map(256,192); assert(g_algo.mbh->cur_linkset==2);
+    assert(sh_reset_tidmap()==SH_OK); drain();
+    g_algo.info.min_cnt=0;
+    puts("PASS CAP/RE unit independence, stale stats, failed CAP write, retry and consecutive cycles");
+
+    close(listener); before=writes; tick(1);
+    assert(writes==before+2 && cap_map[0]==255 && cap_map[1]==255);
+    assert(g_algo.mbh->cur_linkset==3 && !g_algo.mbh->restore_cap);
+    cap_fail_at=writes+2; tick(1);
+    assert(g_algo.mbh->restore_cap && g_algo.mbh->cur_linkset==3 && cap_map[0]!=255);
+    cap_fail_at=0; congested=0; tick(1);
+    assert(!g_algo.mbh->restore_cap && cap_map[0]==255 && cap_map[1]==255);
+    puts("PASS cfgmnt outage, CAP rollback and deferred recovery after failed rollback");
+
+    struct sockaddr_un addr={.sun_family=AF_UNIX,.sun_path=CFGMNT_IPC_SOCKET_PATH};
+    assert(!unlink(CFGMNT_IPC_SOCKET_PATH));
+    listener=socket(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0);
+    assert(listener>=0 && !bind(listener,(void *)&addr,sizeof(addr)) && !listen(listener,10));
+    event(3,1,"",0);
+    ap->mlo_num_links=3;
+    ap->mlo_link_info[2].link_id=ap->mlo_link_info[2].wlc_unit=ap->mlo_link_info[2].bandidx=2;
+    ap->mlo_link_info[2].pap_bssid=mac(12);
+    event(1,1,LINK2 "," DUAL,0); drain();
+    assert(cap_links==3 && !cap_map[2] && g_algo.mbh->cur_linkset==3);
+    event(2,1,DUAL,0); no_message();
+    assert(g_algo.mbh->link_cnt==2 && g_algo.mbh->bsta->link_cnt==2 && bt10_mlo_pair(g_algo.mbh,links));
+    congested=1; tick(1); expect_peer_map(192,256); assert(cap_links==2);
+    event(2,1,LINK2 "," LINK5,0);
+    assert(!g_algo.mbh && !timer_running);
+    no_message();
+    puts("PASS 3-band OEM policy, 3-to-2 link update and unsupported non-contiguous link IDs");
+
+    congested=0;
+    for (int guard=0;guard<3;guard++) {
+        setenv("smarthaul_enable",guard ? "1" : "0",1);
+        setenv("sh_algo_stop",guard==1 ? "1" : "0",1);
+        event(1,1,DUAL,0);
+        tick(2);
+        if (guard!=2) drain(); /* one-time OEM disable/stop reset */
+        event(3,1,"",0);
+        for (int mode=0;mode<3;mode++) {
+            char setting[2]={'0'+mode,0}; setenv("bt10_mlo_latency",setting,1);
+            before=writes;
+            event(1,2,LINK2 "," DUAL,0);
+            tick(3);
+            assert(g_algo.mbh->cfg_linkset==7);
+            if (guard==2) {
+                assert(writes==before+1 && g_algo.mbh->cur_linkset==3);
+                drain();
+            } else {
+                assert(writes==before && g_algo.mbh->cur_linkset==7);
+            }
+            no_message();
+            event(3,2,"",0);
+        }
+    }
+    puts("PASS late 3-band joins across disabled, stopped and enabled OEM states in all three modes");
+}
+
+int main(int argc, char **argv) {
     struct sockaddr_un addr={.sun_family=AF_UNIX,.sun_path=CFGMNT_IPC_SOCKET_PATH};
     listener=socket(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0);
     assert(listener>=0 && bind(listener,(void *)&addr,sizeof(addr))==0 && !listen(listener,10));
     g_smarthaul.dev_info=&root;
     assert(sh_algo_init(&g_smarthaul)==SH_OK);
     algo_info=sh_algo_info_get();
-    timers();
+    if (argc==1) timers();
     sh_mlo_info_t *ap=&root.local_dev.mlo_info;
     ap->mlo_num_links=2;
     for (int i=0; i<2; ++i) {
@@ -206,6 +377,7 @@ int main(void) {
         ap->mlo_link_info[i].bandidx=i ? 5 : 6;
         ap->mlo_link_info[i].pap_bssid=mac(10+i);
     }
+    if (argc==2) { ipc_tests(ap); close(listener); return 0; }
     sh_repeater_node_t node={0};
     add(&node,1);
     setenv("x_Setting","1",1); setenv("sw_mode","1",1); setenv("mld_enable","1",1);
@@ -273,4 +445,6 @@ with tempfile.TemporaryDirectory() as directory:
                     *["-I" + str(SDK / p) for p in paths], "-x", "c", "-", "-x", "none",
                     *shlex.split(flags), "-o", work/"test"], input=TEST, text=True, check=True)
     runner = shlex.split(os.getenv("MLO_TEST_RUNNER", ""))
-    subprocess.run([*runner, work/"test"], cwd=work, check=True)
+    subprocess.run([*runner, work/"test"], cwd=work, check=True, timeout=60)
+    (work/"ipc").mkdir()
+    subprocess.run([*runner, work/"test", "ipc"], cwd=work/"ipc", check=True, timeout=60)
