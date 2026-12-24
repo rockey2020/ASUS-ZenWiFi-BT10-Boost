@@ -11523,6 +11523,7 @@ void watchdog(int sig)
 #ifdef BT10
 	if ((watchdog_period % 5) == 0) {
 		check_bt10_adguard();
+		check_bt10_bh_qos();
 		check_bt10_singbox();
 	}
 #endif

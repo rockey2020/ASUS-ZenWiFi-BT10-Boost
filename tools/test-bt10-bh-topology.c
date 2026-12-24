@@ -1,0 +1,223 @@
+/* Offline impl103, bridge and cfg_server fixtures. No network calls. */
+#include <assert.h>
+#include <sys/stat.h>
+#include <net/if.h>
+static unsigned fake_index(const char *name) { return 30u + (unsigned)(name[3]-'0'); }
+#define if_nametoindex fake_index
+#define BRIDGE "bridge/"
+#include "../asuswrt/release/src/router/rc/bt10_bh_topology.c"
+
+static struct survey s;
+static CM_CLIENT_TABLE table;
+static struct bh_port ports[BH_PORTS];
+static mac_t peers[3], mld;
+static int count, clients_on_ap, bad_wds, bad_scb, bad_peer, bad_mask, bad_len, bad_info;
+static int fail_bssid=-1, sta_list, frames, retry_count;
+static mac_t mac(int n) { mac_t a={{2,1,2,3,4,(unsigned char)n}}; return a; }
+
+char *nvram_get(const char *key)
+{
+	if (!strcmp(key,"sta_ifnames") || !strcmp(key,"sta_phy_ifnames")) return "wl2 wl1 wl0";
+	if (!strcmp(key,"mlo_map")) return "wl0";
+	return NULL;
+}
+
+int wl_ioctl(char *dev, int op, void *out, int size)
+{
+	int u = is_wds(dev) ? dev[3]-'0' : unit(dev);
+	assert(u >= 0 && u < 3);
+	switch (op) {
+	case WLC_GET_BSSID: if (u == fail_bssid) return -1; assert(size == 6); memcpy(out,&peers[u],6); break;
+	case WLC_GET_INSTANCE: *(int *)out=u; break;
+	case WLC_WDS_GET_REMOTE_HWADDR:
+		assert(is_wds(dev));
+		memcpy(out, &peers[u], 6);
+		if (bad_wds) ((uint8 *)out)[5]++;
+		break;
+	case WLC_GET_ASSOCLIST:
+		if (u == fail_bssid) {
+			if (sta_list < 0) return -1;
+			*(uint32 *)out=sta_list;
+			break;
+		}
+		assert(*(uint32 *)out==2 && size>=16);
+		*(uint32 *)out=clients_on_ap;
+		memcpy((char *)out+4,&peers[u],6);
+		break;
+	default: assert(0);
+	}
+	return 0;
+}
+
+int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int len)
+{
+	uint16 hdr[2];
+	int bits = (1<<count)-1;
+	if (!strcmp(name,"sta_info")) {
+		sta_info_t *v=out;
+		assert(size == 6 && len >= (int)sizeof(*v));
+		v->ver=WL_STA_VER_8; v->len=sizeof(*v); v->ea=peers[unit(dev)];
+		v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
+		v->aid=43; v->in=(uint32)s.now;
+		v->tx_pkts_total=frames; v->tx_pkts_retries=retry_count;
+		if (count>1) v->peer_mld=mld;
+		return 0;
+	}
+	assert(!strcmp(name,"mlo") && !strcmp(dev,"wl0"));
+	memcpy(hdr,in,4);
+	if (hdr[0]==WL_MLO_CMD_INFO) {
+		wl_mlo_info_v1_t *m=out;
+		assert(size==8 && hdr[1]==4);
+		m->ver=WL_MLO_INFO_VER_1;
+		m->enab=m->mlo_active=1;
+		m->num_links=m->no_of_mlo_scb=count;
+		m->self_mld_addr=mac(44);
+		m->len=offsetof(wl_mlo_info_v1_t,msi)+count*sizeof(*m->msi)-bad_len;
+		assert(m->len < len);
+		for (int i=0;i<count;i++) {
+			wl_mlo_link_info_v1_t *l=&m->mli[i];
+			wl_mlo_scb_info_v1_t *r=&m->msi[count-i-1];
+			l->wlc_unit=i;
+			l->link_id=bad_info ? 0 : count-i-1;
+			l->link_addr=mac(100+i);
+			l->mode=s.re ? WL_MLO_LINK_MODE_STA : WL_MLO_LINK_MODE_AP;
+			r->scb_link_id=l->link_id;
+			r->ea=peers[i];
+			r->peer_mld_addr=bad_peer && i==1 ? mac(99) : mld;
+			r->assoc_linkid_bmp=bits;
+			r->active_link_map=bits-bad_mask;
+		}
+	} else {
+		wl_scb_mlo_stats_v2_t *v=out;
+		assert(hdr[0]==WL_MLO_CMD_SCB_STATS && size==12 && hdr[1]==6);
+		assert(same((char *)in+4,&mld));
+		v->ver=WL_SCB_MLO_STATS_VER_2; v->len=sizeof(*v);
+		v->mld_addr=mld; v->active_link_bmp=bits-bad_scb;
+	}
+	return 0;
+}
+
+static void init(int re, int links)
+{
+	memset(&s,0,sizeof(s));
+	memset(&table,0,sizeof(table));
+	s.re=re; s.now=1000; s.primary=0;
+	s.lan=0xc0a80101+re; s.mask=0xffffff00; s.gateway=0xc0a80101;
+	count=links; mld=mac(4); clients_on_ap=1;
+	table.count=2;
+	for (int i=0;i<3;i++) {
+		mac_t id=mac(30+i);
+		peers[i]=mac(i+10);
+		s.ap[i]=!re || i>=links;
+		snprintf(s.wl[i].dev,sizeof(s.wl[i].dev),"wl%d",i);
+		s.wl[i].unit=i; s.wl[i].idx=20+i; s.wl[i].brport=10+i;
+		table.ipAddr[i][0]=192;table.ipAddr[i][1]=168;
+		table.ipAddr[i][2]=1;table.ipAddr[i][3]=1+i;
+		table.level[i]=i; table.reportStartTime[i]=990;
+		table.activePath[i]=links>1 ? 512 : 128;
+		memcpy(table.realMacAddr[i],&id,6);
+		memcpy(table.macAddr[i],&id,6);
+	}
+	memcpy(table.sta6g[1],&peers[0],6);
+	memcpy(table.sta5g[1],&peers[1],6);
+	memcpy(table.sta2g[1],&peers[2],6);
+}
+
+static void fdb(int i, int port)
+{
+	struct __fdb_entry row = {.port_no=port,.port_hi=port>>8};
+	FILE *fp=fopen(BRIDGE "brforward","wb");
+	memcpy(row.mac_addr,table.macAddr[i],6);
+	assert(fp && fwrite(&row,sizeof(row),1,fp)==1);
+	fclose(fp);
+}
+static void write_num(const char *name, int num)
+{
+	FILE *fp=fopen(name,"w");
+	assert(fp && fprintf(fp,"0x%x\n",num)>0); fclose(fp);
+}
+static int discover(void) { return resolve(s,&table,ports,BH_PORTS); }
+
+int main(void)
+{
+	assert(!mkdir("bridge",0700) && !mkdir("bridge/brif",0700));
+	assert(!is_wds("br0") && !is_wds("eth0") && !is_wds("wds0.") && !is_wds("wds1/2"));
+	for(int i=1;i<=3;i++) {
+		init(1,i);
+		assert(discover()==i);
+		for (int j=0;j<i;j++)
+			assert(ports[j].index==20u+j && !ports[j].down &&
+			    ports[j].links==(unsigned)i && !strcmp(ports[j].peer,"192.168.1.1") &&
+			    !strcmp(ports[j].group,ports[0].group));
+		if (i>1) assert(!resolve(s,NULL,ports,i-1));
+		s.wl[1].idx=s.wl[2].idx=0;
+		assert(discover()==1 && ports[0].links==(unsigned)i);
+	}
+	bad_peer=1; assert(!discover()); bad_peer=0;
+	bad_mask=1; assert(!discover()); bad_mask=0;
+	bad_scb=1; assert(!discover()); bad_scb=0;
+	bad_info=1; assert(!discover()); bad_info=0;
+	bad_len=1; assert(!discover()); bad_len=0;
+	s.primary=-1; assert(!discover()); s.primary=0;
+	s.gateway=0x08080808; assert(!discover());
+	init(1,1); s.wl[0].idx=0; assert(!discover());
+	assert(unit("br0")==-1 && unit("eth0")==-1 && unit("wl0.1")==-1);
+	puts("PASS RE single, two/three-link MLO, one aggregate egress, mismatch and route rejection");
+
+	init(1,1);
+	s.ap[1]=0; s.wl[1].idx=0; fail_bssid=1; sta_list=0;
+	assert(discover()==1 && ports[0].retry==-1);
+	frames=80; retry_count=20; s.now+=2;
+	assert(discover()==1 && ports[0].retry==20);
+	frames=2; retry_count=0; s.now+=2;
+	assert(discover()==1 && ports[0].retry==-1);
+	sta_list=1; assert(!discover());
+	sta_list=-1; assert(!discover());
+	sta_list=0; s.wl[1].idx=21; assert(!discover());
+	fail_bssid=0; assert(!discover()); fail_bssid=-1;
+	init(1,2);
+	s.wl[1].idx=0;
+	assert(discover()==1);
+	frames+=80; retry_count+=20; s.now+=2;
+	assert(discover()==1 && ports[0].retry==-1);
+	{
+		struct candidate items[3]={0};
+		items[0].port=ports[0];
+		items[1].port=items[0].port;
+		items[2].port=items[0].port;
+		strcpy(items[1].port.group,"node2");
+		strcpy(items[2].port.group,"node2");
+		items[2].port.index++;
+		strcpy(items[2].port.dev,"wl1");
+		assert(!publish(&s,items,3,ports,1));
+		assert(!publish(&s,items,3,ports,BH_PORTS));
+	}
+	puts("PASS idle STA requires proof, per-peer retry deltas, counter reset, aggregate unknown and ambiguous groups");
+
+	init(0,1); fdb(1,10);
+	assert(discover()==1 && ports[0].down && !strcmp(ports[0].peer,"192.168.1.2"));
+	clients_on_ap=2; assert(!discover()); clients_on_ap=1;
+	table.reportStartTime[1]=910; assert(!discover()); table.reportStartTime[1]=990;
+	table.activePath[1]=1; assert(!discover()); table.activePath[1]=128;
+	table.level[1]=2; assert(!discover()); table.level[1]=1;
+	table.ipAddr[1][0]=8; assert(!discover()); table.ipAddr[1][0]=192;
+	fdb(1,12); assert(!discover());
+	init(0,3); fdb(1,10);
+	assert(discover()==3 && ports[1].down && ports[1].links==3);
+	assert(!resolve(s,&table,ports,2));
+	clients_on_ap=2; assert(!discover());
+	assert(!mkdir("bridge/brif/wds0.1",0700));
+	write_num("bridge/brif/wds0.1/state",3);
+	write_num("bridge/brif/wds0.1/port_no",261);
+	fdb(1,261);
+	assert(discover()==1 && !strcmp(ports[0].dev,"wds0.1") && ports[0].links==3);
+	bad_wds=1; assert(!discover()); bad_wds=0;
+	write_num("bridge/brif/wds0.1/state",2); assert(!discover());
+	write_num("bridge/brif/wds0.1/state",3);
+	init(1,1); table.count=3; s.primary=-1;
+	memcpy(table.sta6g[2],table.sta6g[1],6); memset(table.sta6g[1],0,6);
+	fdb(2,261);
+	assert(discover()==1 && ports[0].down && !strcmp(ports[0].peer,"192.168.1.3"));
+	puts("PASS CAP/relay direct nodes, unique AP and WDS, offline, shared AP, FDB and capacity guards");
+	return 0;
+}

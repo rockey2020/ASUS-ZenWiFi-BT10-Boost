@@ -1284,7 +1284,7 @@ OBJS += bcm_afc.o afc_coldreboot_monitor.o afc_heartbeat.o afc_data_collector.o
 BCMAFC_OBJS += bcm_afc.o
 endif
 
-all: $(if $(filter BT10,$(BUILD_NAME)),bt10-geo-update bt10-core bt10-probe) PB rc $(if $(RTCONFIG_BRCM_HOSTAPD), $(WPS_PBCD)) init.prep
+all: $(if $(filter BT10,$(BUILD_NAME)),bt10-geo-update bt10-core bt10-probe bt10-bhd) PB rc $(if $(RTCONFIG_BRCM_HOSTAPD), $(WPS_PBCD)) init.prep
 
 PB:
 	[ ! -d prebuild ] || cp prebuild/* ./
@@ -1321,6 +1321,8 @@ ifeq ($(BUILD_NAME),BT10)
 	@install -D bt10-core $(INSTALLDIR)/usr/sbin/bt10-core
 	@$(STRIP) $(INSTALLDIR)/usr/sbin/bt10-core
 	@chmod 0500 $(INSTALLDIR)/usr/sbin/bt10-core
+	@install -D -m 0500 bt10-bhd $(INSTALLDIR)/usr/sbin/bt10-bhd
+	@$(STRIP) $(INSTALLDIR)/usr/sbin/bt10-bhd
 	@install -D -m 0500 bt10-probe $(INSTALLDIR)/usr/sbin/bt10-probe
 	@$(STRIP) $(INSTALLDIR)/usr/sbin/bt10-probe
 	@install -D -m 0755 $(TOP)/../../../../tools/bt10-backhaul-qos.sh $(INSTALLDIR)/usr/sbin/bt10-backhaul-qos
@@ -2024,7 +2026,7 @@ ifeq ($(RTCONFIG_AFC_POSITIONING),y)
 endif
 
 clean:
-	rm -f rc bt10-geo-update bt10-core bt10-probe *.o .*.depend *.prep libconn_diag.so
+	rm -f rc bt10-geo-update bt10-core bt10-probe bt10-bhd *.o .*.depend *.prep libconn_diag.so
 ifeq ($(RTCONFIG_BRCM_HOSTAPD),y)
 	rm -f $(WPS_PBCD)
 endif
@@ -2624,6 +2626,10 @@ endif
 endif
 
 ifeq ($(BUILD_NAME),BT10)
+bt10-bhd: bt10_bhd.c $(addprefix bt10_bh_,control.c queue.c topology.c control.h queue.h topology.h)
+	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -o $@ $(filter %.c,$^) \
+		-L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
+
 bt10-probe: bt10_probe.c ../shared/bt10_probe.h
 	$(CC) $(CFLAGS) -std=gnu99 -o $@ bt10_probe.c -lm
 

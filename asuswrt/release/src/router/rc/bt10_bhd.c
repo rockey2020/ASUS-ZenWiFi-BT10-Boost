@@ -1,0 +1,345 @@
+/* One controller per proven wireless TX queue. The radio and WAN schedulers
+ * keep ownership of TID selection, packet marks, acceleration and WAN QoS. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <net/if.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <syslog.h>
+#include <time.h>
+#include <unistd.h>
+#include "bt10_bh_control.h"
+#include "bt10_bh_topology.h"
+#include "bt10_bh_queue.h"
+
+#ifndef BH_STATE
+#define BH_STATE "/var/run/bt10-backhaul-qos"
+#define BH_SYS "/sys/class/net"
+#endif
+#define PERIOD 2000
+#define PID_PATH BH_STATE ".auto.pid"
+#define REPORT BH_STATE ".status"
+#define RECOVERY BH_STATE ".recover"
+extern char *nvram_get(const char *);
+
+static volatile sig_atomic_t done;
+static void halt(int sig) { (void)sig; done = 1; }
+static int64_t now_us(void)
+{
+	struct timespec t;
+	if (clock_gettime(CLOCK_MONOTONIC, &t)) _exit(2);
+	return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+static int one(const char *name)
+{
+	char *s = nvram_get(name);
+	return s && !strcmp(s, "1");
+}
+
+static int running(void)
+{
+	unsigned pid = 0;
+	FILE *f;
+	if (done || !one("bt10_bh_qos") || one("no_service") ||
+	    !access(BH_STATE ".paused", F_OK) || !access(BH_STATE ".suspend", F_OK))
+		return 0;
+	f = fopen(PID_PATH, "r");
+	if (!f) return 0;
+	if (fscanf(f, "%u", &pid) != 1) pid = 0;
+	fclose(f);
+	return pid == (unsigned)getpid();
+}
+
+/* Collect a bounded, simultaneous echo sample for each distinct LAN peer.
+ * Require source, echo nonce and monotonic time to match. No external DNS
+ * or packet-mark changes. A probe failure is never a low-latency sample. */
+struct echo {
+	uint8_t type, code;
+	uint16_t sum, id, seq;
+	uint32_t cookie[2];
+};
+static uint16_t checksum(const void *data, size_t len)
+{
+	const uint8_t *p = data;
+	uint32_t sum = 0;
+	for (; len >= 2; len -= 2, p += 2)
+		sum += ((unsigned)p[0] << 8) + p[1];
+	while (sum >> 16) sum = (sum & 65535) + (sum >> 16);
+	return htons((uint16_t)~sum);
+}
+static int local_peer(const char *s, struct in_addr *a)
+{
+	uint32_t v;
+	if (inet_pton(AF_INET, s, a) != 1) return 0;
+	v = ntohl(a->s_addr);
+	return v >> 24 == 10 || v >> 20 == 0xac1 || v >> 16 == 0xc0a8;
+}
+static void sample_peers(const struct bh_port *p, int n, int *delay)
+{
+	int i, j, waiting = 0, fd, packets = 0;
+	struct pollfd poller;
+	struct in_addr ip[BH_PORTS] = {{0}};
+	int64_t start[BH_PORTS] = {0}, end, now;
+	struct echo req = { .type = 8, .id = htons(getpid()) };
+	uint8_t buf[256];
+
+	for (i = 0; i < n; ++i) delay[i] = -1;
+	if (!n) return;
+	fd = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_ICMP);
+	if (fd < 0) return;
+	if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "br0", 4)) goto out;
+	end = now_us() + 400000;
+	req.cookie[0] = (uint32_t)end;
+	req.cookie[1] = (uint32_t)(end >> 32);
+	for (i = 0; i < n; ++i) {
+		struct sockaddr_in to = { .sin_family = AF_INET };
+		if (!local_peer(p[i].peer, &ip[i])) continue;
+		for (j = 0; j < i; ++j)
+			if (ip[i].s_addr == ip[j].s_addr) break;
+		if (j < i) continue;
+		to.sin_addr = ip[i];
+		req.seq = htons(i);
+		req.sum = 0;
+		req.sum = checksum(&req, sizeof(req));
+		now = now_us();
+		if (sendto(fd, &req, sizeof(req), 0, (void *)&to, sizeof(to)) == sizeof(req)) {
+			start[i] = now;
+			waiting++;
+		}
+	}
+	poller.fd = fd;
+	poller.events = POLLIN;
+	while (waiting && !done && (now = now_us()) < end && packets++ < 256) {
+		struct echo rep;
+		unsigned off;
+		int got;
+		if (poll(&poller, 1, (int)((end-now+999)/1000)) <= 0) break;
+		got = recv(fd, buf, sizeof(buf), 0);
+		if (got < 20 || buf[0] >> 4 != 4) continue;
+		off = (buf[0] & 15) * 4;
+		if (off < 20 || (size_t)got != off + sizeof(rep)) continue;
+		memcpy(&rep, buf + off, sizeof(rep));
+		i = ntohs(rep.seq);
+		if (i >= n || !start[i] || rep.type || rep.code || rep.id != req.id ||
+		    memcmp(&ip[i], buf + 12, 4) || memcmp(req.cookie, rep.cookie, sizeof(rep.cookie)) ||
+		    checksum(&rep, sizeof(rep))) continue;
+		delay[i] = (int)(now_us() - start[i]);
+		start[i] = 0;
+		waiting--;
+	}
+	for (i = 1; i < n; ++i)
+		for (j = 0; j < i; ++j)
+			if (ip[j].s_addr == ip[i].s_addr) { delay[i] = delay[j]; break; }
+out:
+	close(fd);
+}
+
+struct link {
+	struct bh_port port;
+	struct bh_ctrl ctrl;
+	int64_t last;
+	uint64_t tx, rx, sent;
+	unsigned drops, rate;
+};
+static struct link links[BH_PORTS];
+static int same(const struct bh_port *a, const struct bh_port *b)
+{
+	return a->index && a->index == b->index && !strcmp(a->dev, b->dev) &&
+		a->down == b->down && a->links == b->links &&
+		!strcmp(a->peer, b->peer) && !strcmp(a->group, b->group);
+}
+static int counters(const struct bh_port *p, uint64_t *tx, uint64_t *rx)
+{
+	int i;
+	if (if_nametoindex(p->dev) != p->index) return -1;
+	for (i = 0; i <= 1; ++i) {
+		unsigned long long v;
+		char path[160];
+		FILE *f;
+		snprintf(path, sizeof(path), BH_SYS "/%s/statistics/%cx_bytes", p->dev, i ? 'r' : 't');
+		f = fopen(path, "r");
+		if (!f) return -1;
+		if (fscanf(f, "%llu", &v) != 1) { fclose(f); return -1; }
+		fclose(f);
+		if (i) *rx = v; else *tx = v;
+	}
+	return 0;
+}
+static unsigned speed(uint64_t a, uint64_t b, unsigned ms)
+{
+	if (b < a || !ms || (b-a) > 2500000ULL*ms) return UINT_MAX;
+	return (unsigned)((b-a)*8/ms);
+}
+static int drop(struct link *l)
+{
+	if (l->rate && bh_qdrop(l->port.dev, l->port.index)) return -1;
+	memset(l, 0, sizeof(*l));
+	return 0;
+}
+/* Do not admit two unconfirmed trials on the same RTT observation.
+ * A confirmed sibling may keep regulating its independent radio. */
+static int probing(const struct link *l)
+{
+	int i;
+	for (i = 0; i < BH_PORTS; i++) {
+		const struct link *b = &links[i];
+		if (b != l && b->rate && !b->ctrl.confirmed &&
+		    !strcmp(l->port.peer, b->port.peer)) return 1;
+	}
+	return 0;
+}
+static const char *update(struct link *l, int delay, struct bh_sample *s, int64_t now)
+{
+	struct bh_port *p = &l->port;
+	uint64_t tx = 0, rx = 0;
+	struct bh_qstat q = {0};
+	unsigned rate;
+	if (bh_qread(p->dev, p->index, &q)) return "conflict";
+	if (q.owned != !!l->rate || q.rate != l->rate) return "owner-changed";
+	if (counters(p, &tx, &rx)) return "interface-changed";
+	if (l->last) {
+		s->dt_ms = (unsigned)((now-l->last)/1000);
+		s->tx = speed(l->tx, tx, s->dt_ms);
+		s->rx = speed(l->rx, rx, s->dt_ms);
+		s->qtx = speed(l->sent, q.bytes, s->dt_ms);
+		s->drops = q.drops < l->drops ? UINT_MAX : q.drops-l->drops;
+		s->backlog = q.backlog;
+		s->rate = q.rate;
+		s->rtt_us = delay;
+		s->retry = p->retry;
+	}
+	l->tx = tx; l->rx = rx; l->sent = q.bytes; l->drops = q.drops;
+	l->last = now;
+	if (!s->dt_ms) return "warming";
+	if (!l->rate && probing(l)) return "sibling-probe";
+	rate = bh_step(&l->ctrl, s);
+	if (rate != l->rate) {
+		/* The actual queue counters restart only on install/withdraw.
+		 * The live class change must preserve queue history. */
+		if (!rate) {
+			if (bh_qdrop(p->dev, p->index)) return "withdraw-failed";
+			l->last = 0;
+		} else {
+			if (!running() || bh_qset(p->dev, p->index, rate)) return "apply-failed";
+			if (!l->rate) { l->sent = 0; l->drops = 0; }
+		}
+		l->rate = rate;
+	}
+	if (rate) return l->ctrl.confirmed ? "regulating" : "probing";
+	if (delay <= 0) return "missing-rtt";
+	return l->ctrl.wait_ms ? "cooldown" : "observing";
+}
+
+static int tick(FILE *out)
+{
+	struct bh_port p[BH_PORTS] = {0};
+	int delay[BH_PORTS], i, j, k, n = bh_discover(p, BH_PORTS);
+	int64_t now;
+	if (n < 0 || n > BH_PORTS) n = 0;
+	/* Duplicate ownership means neither candidate may control this port. */
+	for (i = 0; i < n; i++)
+		for (j = i+1; j < n; j++)
+			if (p[i].index == p[j].index || !strcmp(p[i].dev, p[j].dev))
+				p[i].index = p[j].index = 0;
+	for (k = 0; k < BH_PORTS; k++) {
+		struct link *l = &links[k];
+		if (!l->port.index) continue;
+		for (i = 0; i < n; i++) if (same(&l->port, &p[i])) break;
+		if (i == n && drop(l)) return -1;
+	}
+	sample_peers(p, n, delay);
+	now = now_us();
+	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now/1000), n);
+	for (i = 0; i < n && running(); i++) {
+		struct bh_sample s = {0};
+		struct link *l;
+		const char *result;
+		if (!p[i].index) continue;
+		for (j = 0; j < BH_PORTS; j++) if (same(&links[j].port, &p[i])) break;
+		if (j == BH_PORTS)
+			for (j = 0; j < BH_PORTS && links[j].port.index; j++) {}
+		if (j == BH_PORTS) return -1;
+		l = &links[j];
+		l->port = p[i];
+		result = update(l, delay[i], &s, now);
+		if (!strcmp(result, "apply-failed") || !strcmp(result, "owner-changed") ||
+		    !strcmp(result, "withdraw-failed")) return -1;
+		if ((!strcmp(result, "conflict") || !strcmp(result, "interface-changed")) && drop(l))
+			return -1;
+		fprintf(out, "%s dev=%s links=%u group=%s state=%s tx_kbit=%u rx_kbit=%u "
+			"q_kbit=%u rtt_us=%d backlog=%u drops=%u dt_ms=%u retry=%d prev_kbit=%u rate_kbit=%u\n",
+			p[i].down ? "down" : "up", p[i].dev, p[i].links, p[i].group,
+			result, s.tx, s.rx, s.qtx, delay[i], s.backlog, s.drops, s.dt_ms, s.retry, s.rate, l->rate);
+	}
+	return 0;
+}
+static int lease(void)
+{
+	struct stat held, path;
+	return !fstat(8, &held) && !stat(BH_STATE ".lease", &path) &&
+		S_ISREG(held.st_mode) && held.st_ino == path.st_ino &&
+		held.st_dev == path.st_dev && !flock(8, LOCK_EX|LOCK_NB);
+}
+int main(int argc, char **argv)
+{
+	int rc = 0;
+	sigset_t unblocked;
+	if (argc != 2 || !lease()) return 1;
+	umask(077);
+	sigemptyset(&unblocked);
+	sigprocmask(SIG_SETMASK, &unblocked, NULL);
+	signal(SIGALRM, SIG_DFL);
+	alarm(12);
+	if (!strcmp(argv[1],"cleanup")) {
+		if (bh_qcleanup()) return 1;
+		unlink(RECOVERY);
+		unlink(PID_PATH);
+		unlink(REPORT);
+		return 0;
+	}
+	if (strcmp(argv[1], "run")) return 1;
+	/* A stalled worker may die after the shutdown deadline. Retain a
+	 * cleanup-only request even if auto was paused during shutdown. */
+	int marker = open(RECOVERY, O_CREAT|O_WRONLY|O_NOFOLLOW|O_CLOEXEC, 0600);
+	if (marker < 0) return 1;
+	close(marker);
+	signal(SIGTERM, halt);
+	signal(SIGINT, halt);
+	signal(SIGHUP, halt);
+	if (bh_qcleanup()) rc = 1;
+	while (!rc && running()) {
+		int64_t next = now_us() + PERIOD*1000;
+		FILE *out;
+		alarm(12);
+		out = fopen(REPORT ".new", "w");
+		if (!out) { rc = 1; break; }
+		rc = tick(out);
+		if (fclose(out) || rc || rename(REPORT ".new", REPORT)) { rc = 1; break; }
+		while (running()) {
+			int64_t left = next - now_us();
+			if (left <= 0) break;
+			poll(NULL, 0, left > 400000 ? 400 : (int)(left/1000+1));
+		}
+	}
+	alarm(6);
+	if (bh_qcleanup()) rc = 1;
+	else unlink(RECOVERY);
+	if (rc) syslog(LOG_WARNING,"bt10-bhd: queue or state error, check wireless egress");
+	unlink(REPORT);
+	unlink(REPORT ".new");
+	unlink(PID_PATH);
+	return rc;
+}

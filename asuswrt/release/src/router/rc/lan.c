@@ -2806,6 +2806,9 @@ _dprintf("nat_rule: stop_nat_rules 1.\n");
 		start_sw_btn();
 #endif
 	post_start_lan();
+#ifdef BT10
+	start_bt10_bh_qos();
+#endif
 
 #if defined(RPBE58) || defined(RTBE58_GO)
 #if defined(RPBE58)
@@ -2828,6 +2831,9 @@ void stop_lan(void)
 	char *lan_ifnames, *p, *ifname;
 #ifdef RTCONFIG_DPSTA
 	int dpsta = 0;
+#endif
+#ifdef BT10
+	stop_bt10_bh_qos();
 #endif
 
 	snprintf(lan_ifname, sizeof(lan_ifname), "%s", nvram_safe_get("lan_ifname"));

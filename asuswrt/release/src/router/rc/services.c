@@ -12876,31 +12876,39 @@ start_aura_rgb_sw(void)
 #endif
 
 #ifdef BT10
-/* Only the node can see its wireless uplink queue. The worker serializes
- * service and radio starts, waits for association and checks live QoS. */
-void start_bt10_bh_qos(void)
+/* The service owns only verified wireless egress queues on CAP and RE.
+ * Keep the shutdown interlock across the watchdog's asynchronous checks. */
+void check_bt10_bh_qos(void)
 {
 	char *argv[] = { "/usr/sbin/bt10-backhaul-qos", "auto", NULL };
 	pid_t pid;
 
-	if (!nvram_match("re_mode", "1") || !nvram_match("bt10_bh_qos", "1") ||
-	    nvram_match("no_service", "1"))
+	if (pids("bt10-bhd"))
 		return;
+	if (!nvram_match("bt10_bh_qos", "1") || nvram_match("no_service", "1") ||
+	    f_exists("/var/run/bt10-backhaul-qos.suspend") ||
+	    f_exists("/var/run/bt10-backhaul-qos.paused")) {
+		if (!f_exists("/var/run/bt10-backhaul-qos.recover"))
+			return;
+		argv[1] = "recover";
+	}
 	if (_eval(argv, NULL, 0, &pid))
-		logmessage("bt10-backhaul-qos", "Failed to start node uplink monitoring");
+		logmessage("bt10-backhaul-qos", "Failed to start wireless queue controller");
+}
+
+void start_bt10_bh_qos(void)
+{
+	unlink("/var/run/bt10-backhaul-qos.suspend");
+	check_bt10_bh_qos();
 }
 
 void stop_bt10_bh_qos(void)
 {
 	char *argv[] = { "/usr/sbin/bt10-backhaul-qos", "shutdown", NULL };
 
-	/* A role change can clear re_mode before the old queue is removed.
-	 * Wait for cleanup before tearing down the bridge. */
-	if ((f_exists("/var/run/bt10-backhaul-qos.auto.pid") ||
-	     f_exists("/var/run/bt10-backhaul-qos.trial.pid") ||
-	     f_exists("/var/run/bt10-backhaul-qos")) &&
-	    _eval(argv, NULL, 8, NULL))
-		logmessage("bt10-backhaul-qos", "Check node uplink queue cleanup");
+	f_write_string("/var/run/bt10-backhaul-qos.suspend", "1", 0, 0600);
+	if (_eval(argv, NULL, 8, NULL))
+		logmessage("bt10-backhaul-qos", "Check wireless queue cleanup");
 }
 #endif
 
