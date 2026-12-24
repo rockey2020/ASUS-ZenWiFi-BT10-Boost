@@ -3,9 +3,9 @@
 [返回首页](../README.md) · [镜像空间与缓存](updates.md#固件空间) · [回归测试](testing.md)
 
 > [!IMPORTANT]
-> R32 正式版使用已有的分阶段构建环境增量打包，尚未验证从干净检出到可启动固件的完整流程。无线组网成功的实机反馈来自 R31。R32 已进行软件仿真，实机刷写、组网、硬件加速和紧急恢复仍待验证。
+> r2026.1 的实机刷写、组网、硬件加速和紧急恢复仍待验证。无线组网成功的实机反馈来自 R31。R32 使用已有的分阶段构建环境增量打包，并做过软件仿真，尚未验证从干净检出到可启动固件的完整流程。
 >
-> 构建时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个补件未随本项目新增分发到源码树中。
+> 构建 R32 时调整了主机工具、链接依赖、网页处理和文件权限，还从同版本华硕升级包补入了 `/usr/sbin/dhd`、`/bin/FcStats.sh` 和 `/usr/sbin/public.pem`。这三个补件未随本项目新增分发到源码树中。可从[华硕 39437 原厂 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/FW_ZenWiFi_BT10_300610239437.zip?model=ZenWiFi%20BT10) 提取，归档 SHA-256 为 `c180fe149007b0d9909e4002f5a27df81ad02616678949813ebd6d2617db5f02`。
 
 ## 构建准备
 
@@ -31,13 +31,15 @@ tools/prepare-bt10.sh "$HOME/bt10-build" "$HOME/am-toolchains/brcm-arm-hnd"
 
 [准备脚本](../tools/prepare-bt10.sh) 复制本地 Git 的当前提交，恢复 Git 未保存的空目录，并在副本里替换固定工具链路径。未提交的修改不会被复制。主机 GCC 14 及以上版本会使用兼容旧源码的主机编译参数。构建入口为 `asuswrt/release/src-rt-5.04behnd.4916` 下的 `make SHELL=/bin/bash bt10`。华硕的构建过程会改写文件和 Git 标签，建议保留独立副本。
 
+准备脚本生成的 `bt10-make` 通过 `RCNO=` 清除原厂候选版本号，并将 BT10 版本固定为 `39437-sb11410r2026.1_Boost`。打包后请核对镜像内的版本信息和文件名，确认两处均包含 `r2026.1`。
+
 ## 打包与验证范围
 
 构建阶段由 [dnsmasq-install](../asuswrt/release/src/router/Makefile) 调用 [install.sh](../asuswrt/release/src/router/adguardhome/install.sh)，编译并安装 BT10 版 AdGuard Home 和订阅配置。可通过 `BT10_AGH_BINARY` 指定上述脚本预编译的 ARMv7 程序。原版归档保留用于核验来源，不能替代受管版本。
 
 [sing-box 安装脚本](../asuswrt/release/src/router/singbox/install.sh) 在构建机验证上游归档和许可证，安装规则与许可文件，并清理旧构建残留的可执行文件。固件内置下载器 `bt10-core`，运行时将校验通过的 sing-box 安装到 `/var/run/bt10-singbox/core/sing-box`。
 
-已分阶段验证 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核提供双栈 REDIRECT、owner 和 IPsec policy 匹配。iptables 1.4.12.2 额外安装 `libip6t_REDIRECT.so`。QEMU ARM 动态加载器可解析 `rc` 所需的共享库，安装后的 ARMv7 AdGuard Home 已在 QEMU 下运行。
+此前已分阶段验证 `kernelbuild`、`mk-rc` 和 `dnsmasq-install` 等目标。内核提供双栈 REDIRECT、owner 和 IPsec policy 匹配。iptables 1.4.12.2 额外安装 `libip6t_REDIRECT.so`。QEMU ARM 动态加载器可解析 `rc` 所需的共享库，安装后的 ARMv7 AdGuard Home 已在 QEMU 下运行。
 
 镜像使用以下无损压缩方案。
 

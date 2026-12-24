@@ -1,10 +1,12 @@
 # ASUS ZenWiFi BT10 Boost
 
-**[下载最新正式版 R32（.pkgtb · 57.62 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r32/BT10_3.0.0.6_102_39437-sb11410r32_Boost_nand_squashfs.pkgtb)** · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/r32) · [SHA-256](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r32/BT10_3.0.0.6_102_39437-sb11410r32_Boost_nand_squashfs.pkgtb.sha256) · [发布前验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/r32/BT10-R32-validation.md)
+**源码版本 r2026.1**（正式固件待构建验证） · [GitHub Releases](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases)
 
 适用于 **ASUS ZenWiFi BT10**，基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)。主路由使用 AdGuard Home 过滤 DNS 请求，由华硕 DHCP 分配地址。内核默认启用 BBR 和 FQ。Sing Box 提供代理上网和远程回家功能，默认关闭。
 
-**R32 修复了五项问题。** AdGuard Home 可从备份恢复损坏的偏好设置。首次设置时，2.4 GHz 显式选择的自动信道会保留。sing-box 保存配置后若通知服务失败，可点 **重试应用**，无需重复保存。手动 IPTV 的 VLAN ID 和传统访客网络的限速输入也增加了校验。
+**r2026.1 更新了 sing-box 首次安装流程。** 路由器先读取项目清单，下载最新稳定版并分别校验压缩包与程序的 SHA-256。已有安装仍需确认后才会升级。
+
+r2026.1 沿用 R32 的五项修复。AdGuard Home 可从备份恢复损坏的偏好设置。首次设置时，2.4 GHz 显式选择的自动信道会保留。sing-box 保存配置后若通知服务失败，可点 **重试应用**，无需重复保存。手动 IPTV 的 VLAN ID 和传统访客网络的限速输入也增加了校验。
 
 ## 安装与升级
 
@@ -12,10 +14,11 @@
 > **刷机前请断开 WAN 网线并隔离访客网络。** AdGuard Home 的 HTTP 管理端口 `17300` 默认对公网和访客网开放，初始账号和密码均为 `admin`。请在可信局域网内先[修改账号和密码](docs/network.md#adguard-home-管理入口)，限制外部访问后再联网。HTTP 会明文传输凭据。
 
 1. 备份配置，核对[固件空间](docs/updates.md#固件空间)，准备[华硕恢复工具](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/)。
-2. 下载固件并核对 SHA-256。在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。若校验失败，请停止安装。
-3. 首次初始化或恢复出厂后，使用 `192.168.123.1` 登录主路由。新配置默认每天 **05:00** 重启，其他选项见[出厂设置](docs/network.md#出厂设置)。保留配置升级时沿用原地址和已有设置。
+2. 从同一正式版的附件下载 BT10 固件和对应的 `.sha256` 文件。将两者放在同一目录，在 Linux 下运行 `sha256sum -c BT10_*.pkgtb.sha256`，若结果不是 `OK`，请停止安装。
+3. 在 **系统管理 → 固件升级** 中仅上传 `.pkgtb` 文件。请勿上传 GitHub 自动生成的源码压缩包。
+4. 首次初始化或恢复出厂后，使用 `192.168.123.1` 登录主路由。新配置默认每天 **05:00** 重启，其他选项见[出厂设置](docs/network.md#出厂设置)。保留配置升级时沿用原地址和已有设置。
 
-R31 已有两台 BT10 无线组网成功的实机反馈。R32 沿用相同的[首次组网流程](docs/network.md#aimesh-无线组网)，本版尚未在实机上验证刷写、组网、重启回连或紧急恢复。
+R31 已有两台 BT10 无线组网成功的实机反馈。r2026.1 沿用相同的[首次组网流程](docs/network.md#aimesh-无线组网)，本版尚未在实机上验证刷写、组网、重启回连或紧急恢复。
 
 ## 首次使用
 
@@ -28,7 +31,7 @@ R31 已有两台 BT10 无线组网成功的实机反馈。R32 沿用相同的[�
 
 | 项目 | 更新方式 |
 | --- | --- |
-| 固件 | 通过 [GitHub Releases](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/latest) 下载并手动上传。原厂在线检查、自动升级、强制升级和安全升级已禁用，请定期查看[华硕安全公告](https://www.asus.com/content/asus-product-security-advisory/)。 |
+| 固件 | 通过 [GitHub Releases](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases) 下载并手动上传。原厂在线检查、自动升级、强制升级和安全升级已禁用，请定期查看[华硕安全公告](https://www.asus.com/content/asus-product-security-advisory/)。 |
 | Sing Box 主程序 | 首次联网校时后自动安装[项目清单中的最新稳定版](docs/updates.md#sing-box-主程序)，即使代理关闭也会下载。此后每天检查版本，发现新版后点 **升级**，核对目标版本后点 **确认升级**。 |
 | 地区与补强规则 | 内置 DB-IP、DustinWin 和 Loyalsoldier 规则。地区分流运行且已校时时，每 24 小时检查一次。 |
 | 广告过滤列表 | 默认每 24 小时更新，下载失败会自动重试。 |
