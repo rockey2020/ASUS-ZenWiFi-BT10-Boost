@@ -1289,6 +1289,44 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	const mask = v => Number.isInteger(v) && v >= 0 && v <= 255 ? "0x" + v.toString(16).padStart(2,"0") : "—";
 	const mac = value => typeof value === "string" && value !== "00:00:00:00:00:00" && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(value) ? value.toUpperCase() : "";
 	let active = null;
+	let bodyOverflowSaved = false;
+	let bodyOverflowPrev = "";
+	const styleCss = [
+		'[data-bt10-card="1"] .bt10-btn,[data-bt10-modal="1"] .bt10-btn{box-sizing:border-box;transition:background-color .15s ease,border-color .15s ease,filter .15s ease,box-shadow .15s ease;}',
+		'[data-bt10-card="1"] .bt10-btn-primary:not(:disabled):hover,[data-bt10-modal="1"] .bt10-btn-primary:not(:disabled):hover{background:#0a96cc !important;border-color:#54c6f0 !important;filter:brightness(1.06);}',
+		'[data-bt10-card="1"] .bt10-btn-secondary:not(:disabled):hover,[data-bt10-modal="1"] .bt10-btn-secondary:not(:disabled):hover{background:rgba(41,154,183,.28) !important;border-color:#6bc2dd !important;color:#ffffff !important;}',
+		'[data-bt10-card="1"] a.bt10-btn-secondary:link,[data-bt10-card="1"] a.bt10-btn-secondary:visited,[data-bt10-modal="1"] a.bt10-btn-secondary:link,[data-bt10-modal="1"] a.bt10-btn-secondary:visited{color:#e6f3f8 !important;text-decoration:none !important;}',
+		'[data-bt10-modal="1"] .bt10-close-btn:hover{background:rgba(148,163,184,.2) !important;border-color:rgba(186,204,218,.65) !important;color:#ffffff !important;}',
+		'[data-bt10-card="1"] .bt10-btn:focus-visible,[data-bt10-modal="1"] .bt10-btn:focus-visible,[data-bt10-modal="1"] .bt10-close-btn:focus-visible,[data-bt10-modal="1"] summary:focus-visible{outline:2px solid #7cdbff !important;outline-offset:2px !important;}',
+		'[data-bt10-card="1"] .bt10-btn:disabled,[data-bt10-modal="1"] .bt10-btn:disabled,[data-bt10-card="1"] button:disabled,[data-bt10-modal="1"] button:disabled{opacity:0.45 !important;cursor:not-allowed !important;filter:saturate(0.35) !important;box-shadow:none !important;}',
+		'[data-bt10-modal="1"] .bt10-kv:last-child{border-bottom:none !important;}',
+		'@media (max-width:560px){[data-bt10-card="1"] .bt10-btn,[data-bt10-modal="1"] .bt10-btn{min-height:40px !important;}[data-bt10-modal="1"] .bt10-close-btn{min-width:40px !important;min-height:40px !important;width:40px !important;height:40px !important;}}'
+	].join("\n");
+	function ensureStyle(){
+		const head = document.head || document.documentElement;
+		if(!head || !document.createElement) return;
+		let style = document.getElementById ? document.getElementById("bt10-backhaul-style") : null;
+		if(!style){
+			style = document.createElement("style");
+			style.id = "bt10-backhaul-style";
+			style.setAttribute("data-bt10-style", "1");
+			head.appendChild(style);
+		}
+		style.textContent = styleCss;
+	}
+	function lockBodyScroll(){
+		if(bodyOverflowSaved || !document.body || !document.body.style) return;
+		bodyOverflowPrev = document.body.style.overflow || "";
+		bodyOverflowSaved = true;
+		document.body.style.overflow = "hidden";
+	}
+	function unlockBodyScroll(){
+		if(!bodyOverflowSaved) return;
+		if(document.body && document.body.style) document.body.style.overflow = bodyOverflowPrev;
+		bodyOverflowPrev = "";
+		bodyOverflowSaved = false;
+	}
+	ensureStyle();
 
 	function signal(value){
 		if(typeof value === "string" && /^-[0-9]{1,3}$/.test(value)) value = Number(value);
@@ -1334,12 +1372,16 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		muted:"background:rgba(148,163,184,.14);color:#b8c7d1;border:1px solid rgba(148,163,184,.3)"
 	};
 	function pill(parent, label, tone = "muted"){
-		return add(parent, label, "display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap;" + (pillStyles[tone] || pillStyles.muted), "span");
+		const el = add(parent, label, "display:inline-flex;align-items:center;flex:0 0 auto;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap;" + (pillStyles[tone] || pillStyles.muted), "span");
+		el.setAttribute("data-bt10-tone", tone);
+		return el;
 	}
 	function row(parent, label, value){
-		const line = add(parent, "", "display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:2px 8px;padding:1px 0");
-		add(line, label, hint);
-		add(line, value, "font-variant-numeric:tabular-nums;font-weight:500;color:#e8f0f4");
+		const line = add(parent, "", "display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:2px 10px;padding:3px 0;border-bottom:1px solid rgba(128,144,153,.1)");
+		line.className = "bt10-kv";
+		add(line, label, hint + ";flex:0 1 auto;min-width:0");
+		const val = add(line, value, "margin-left:auto;text-align:right;overflow-wrap:anywhere;word-break:break-word;max-width:100%;font-variant-numeric:tabular-nums;font-weight:500;color:#e8f0f4");
+		val.setAttribute("data-bt10-kv-val", "1");
 	}
 	function trend(parent, history){
 		if(!Array.isArray(history) || !history.length) return;
@@ -1639,13 +1681,19 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			const signalDbm = signal(link.rssi);
 			const stats = ["scb","sta"].includes(link.stats_src) ? link.stats_src.toUpperCase() : "—";
 			const source = ["scb","sta","last"].includes(link.rssi_src) ? link.rssi_src.toUpperCase() : "—";
-			const card = add(grid, "", cardBox + ";display:flex;flex-direction:column;gap:8px");
-			const head = add(card, "", "display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap");
-			add(head, band + " GHz · " + text("链路 ", "Link ") + count(link.id) + " · wl" + count(link.unit) + " · BSS " + count(link.bss), "font-weight:600;font-size:13px;color:#f1f6f9");
-			pill(head, link.verified === 1 ? text("已核实","Verified") : link.verified === 0 ? text("未证实","Unverified") : "—",
-				link.verified === 1 ? "ok" : "warn");
+			const card = add(grid, "", cardBox + ";display:flex;flex-direction:column;gap:8px;min-width:0");
+			card.setAttribute("data-bt10-link-card", "1");
+			const head = add(card, "", "display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0");
+			head.setAttribute("data-bt10-link-head", "1");
+			const headLabel = band + " GHz · " + text("链路 ", "Link ") + count(link.id) + " · wl" + count(link.unit) + " · BSS " + count(link.bss);
+			const headTitle = add(head, headLabel, "min-width:0;flex:1 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:12.5px;color:#f1f6f9");
+			headTitle.setAttribute("title", headLabel);
+			const vTone = link.verified === 1 ? "ok" : link.verified === 0 ? "warn" : "muted";
+			const vPill = pill(head, link.verified === 1 ? text("已核实","Verified") : link.verified === 0 ? text("未证实","Unverified") : "—", vTone);
+			vPill.setAttribute("data-bt10-verified-pill", "1");
 
 			const airBox = add(card, "", "background:rgba(15,23,29,.35);border-radius:6px;padding:8px 10px");
+			airBox.setAttribute("data-bt10-link-box", "1");
 			add(airBox, text("信号与空口", "Signal & Air"), subhead);
 			row(airBox, text("信道 / 工作频宽", "Channel / operating width"), pair(integer(link.channel,233) && link.channel ? link.channel : "—",
 				[20,40,80,160,320].includes(link.bw) ? link.bw + " MHz" : "—"));
@@ -1717,6 +1765,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			const numeric = n => typeof n === "string" && /^[0-9]+(\.[0-9]+)?(e[+-]?[0-9]+)?$/i.test(n) ? Number(n) : n;
 			v.stationNote.textContent = ok && integer(result.rows,10) && result.rows < 10 ?
 				text("站点连续记录不足，已取得 ", "Not enough consecutive station records, available ") + result.rows + " / 10" : "";
+			v.stationNote.style.display = v.stationNote.textContent ? "block" : "none";
 			["tx","rx"].forEach(dir => {
 				const field = dir === "tx" ? "rx" : "tx";
 				const phy = numeric(ok && result.phy && result.phy[field]);
@@ -1904,31 +1953,45 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		if(ctx.node && typeof ctx.node.reason === "string" && ctx.node.reason !== "ready")
 			pill(strip, reason(ctx.node.reason), ctx.node.reason === "disabled" ? "muted" : "warn");
 
-		const qStrip = add(v.body, "", "margin-top:8px;padding:7px 9px;background:rgba(15,23,29,.42);border:1px solid rgba(128,144,153,.24);border-radius:6px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 10px;font-size:12px");
-		const qLeft = add(qStrip, "", "display:flex;gap:5px;align-items:baseline");
-		add(qLeft, text("回程整形", "Shaping"), "color:#9fb2be");
-		add(qLeft, ctx.qInfo.shaping, "font-weight:600;color:#e8f0f4;font-variant-numeric:tabular-nums");
-		const qRight = add(qStrip, "", "display:flex;gap:5px;align-items:baseline");
-		add(qRight, "RTT / P95", "color:#9fb2be");
-		add(qRight, pair(ctx.bestRtt, ctx.bestP95), "font-weight:600;color:#e8f0f4;font-variant-numeric:tabular-nums");
+		const qStrip = add(v.body, "", "margin-top:6px;padding:6px 8px;background:rgba(15,23,29,.42);border:1px solid rgba(128,144,153,.24);border-radius:6px;display:flex;flex-direction:column;gap:3px;font-size:12px");
+		const qRow1 = add(qStrip, "", "display:flex;justify-content:space-between;align-items:baseline;gap:8px");
+		add(qRow1, text("回程整形", "Shaping"), "color:#9fb2be;flex:0 0 auto");
+		add(qRow1, ctx.qInfo.shaping, "font-weight:600;color:#e8f0f4;font-variant-numeric:tabular-nums;text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap");
+		const qRow2 = add(qStrip, "", "display:flex;justify-content:space-between;align-items:baseline;gap:8px");
+		add(qRow2, "RTT / P95", "color:#9fb2be;flex:0 0 auto");
+		add(qRow2, pair(ctx.bestRtt, ctx.bestP95), "font-weight:600;color:#e8f0f4;font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap");
 
 		if(ctx.node && Array.isArray(ctx.node.links) && ctx.node.links.length){
-			const list = add(v.body, "", "margin-top:8px;display:flex;flex-direction:column;gap:5px");
+			const list = add(v.body, "", "margin-top:6px;display:flex;flex-direction:column;gap:4px");
+			list.setAttribute("data-bt10-band-list", "1");
 			ctx.node.links.slice(0,3).forEach(link => {
 				if(!link || typeof link !== "object") return;
-				const item = add(list, "", "padding:5px 8px;background:rgba(15,23,29,.35);border:1px solid rgba(128,144,153,.2);border-radius:5px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px");
-				const left = add(item, "", "display:flex;align-items:center;gap:6px");
-				add(left, bandName(link.band) + " GHz", "font-weight:700;color:#7bd4ee;min-width:46px");
+				const item = add(list, "", "padding:5px 8px;background:rgba(15,23,29,.35);border:1px solid rgba(128,144,153,.2);border-radius:5px;display:flex;flex-direction:column;gap:2px;font-size:12px");
+				item.setAttribute("data-bt10-band-row", "1");
+				const topRow = add(item, "", "display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:nowrap;line-height:1.35");
+				topRow.setAttribute("data-bt10-band-top", "1");
+				const left = add(topRow, "", "display:flex;align-items:baseline;gap:6px;min-width:0;flex:1 1 auto");
+				add(left, bandName(link.band) + " GHz", "font-weight:700;color:#7bd4ee;flex:0 0 auto;min-width:44px;white-space:nowrap");
 				const ch = integer(link.channel,233) && link.channel ? "CH " + link.channel : "";
 				const bw = [20,40,80,160,320].includes(link.bw) ? link.bw + "M" : "";
-				add(left, ch && bw ? ch + " · " + bw : (ch || bw || "—"), "color:#9fb2be;font-variant-numeric:tabular-nums");
-				const right = add(item, "", "display:flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums");
+				add(left, ch && bw ? ch + " · " + bw : (ch || bw || "—"), "color:#9fb2be;font-size:11.5px;font-variant-numeric:tabular-nums;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap");
 				const dbm = signal(link.rssi);
-				add(right, dbm === null ? "—" : dbm + " dBm", "font-weight:600;color:" + rssiColor(dbm));
+				add(topRow, dbm === null ? "—" : dbm + " dBm", "font-weight:600;flex:0 0 auto;white-space:nowrap;font-variant-numeric:tabular-nums;color:" + rssiColor(dbm));
+
+				const botRow = add(item, "", "display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:nowrap;min-height:18px;line-height:1.35;font-size:11.5px");
+				botRow.setAttribute("data-bt10-band-bot", "1");
+				add(botRow, text("PHY 速率", "PHY rate"), "color:#8fa4b0;flex:0 0 auto;white-space:nowrap");
 				const hasPhy = (integer(link.tx_phy) && link.tx_phy > 0) || (integer(link.rx_phy) && link.rx_phy > 0);
-				if(hasPhy) add(right, rates(link.tx_phy,link.rx_phy,true) + "M", "color:#dce7ee");
-				else if(link.verified === 0) pill(right, text("未证实","Unverified"), "warn");
-				else add(right, "—", "color:#9fb2be");
+				if(hasPhy){
+					add(botRow, rates(link.tx_phy,link.rx_phy,true) + " Mbps", "color:#dce7ee;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right;min-width:0");
+				} else if(link.verified === 0){
+					const unv = pill(botRow, text("未证实","Unverified"), "warn");
+					unv.style.padding = "0 7px";
+					unv.style.fontSize = "10.5px";
+					unv.style.lineHeight = "1.45";
+				} else {
+					add(botRow, "—", "color:#9fb2be;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right");
+				}
 			});
 		} else if(ctx.fresh){
 			add(v.body, text("暂无此节点的可靠链路数据", "No reliable link data for this node"), hint + ";margin-top:6px");
@@ -2021,10 +2084,12 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		if(v.online){
 			if(!v.diagLink.parentNode) v.actions.appendChild(v.diagLink);
 			v.diagLink.href = href;
+			v.actions.style.gridTemplateColumns = "repeat(2,minmax(0,1fr))";
 			if(!v.modalDiagLink.parentNode) v.modalProbeActions.appendChild(v.modalDiagLink);
 			v.modalDiagLink.href = href;
 		} else {
 			if(v.diagLink.parentNode) v.diagLink.remove();
+			v.actions.style.gridTemplateColumns = "minmax(0,1fr)";
 			if(v.modalDiagLink.parentNode) v.modalDiagLink.remove();
 		}
 	}
@@ -2035,6 +2100,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			document.removeEventListener("keydown", v.modalKeyHandler);
 		v.modalKeyHandler = null;
 		if(v.modalOverlay.parentNode) v.modalOverlay.remove();
+		unlockBodyScroll();
 		if(v.openDetails && v.openDetails.isConnected && typeof v.openDetails.focus === "function")
 			v.openDetails.focus();
 	}
@@ -2042,6 +2108,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		if(!current(v)) return;
 		if(v.modalOpen) return;
 		v.modalOpen = true;
+		lockBodyScroll();
 		const root = document.body || document.documentElement || v.card.parentNode;
 		if(root) root.appendChild(v.modalOverlay);
 		v.modalKeyHandler = function(ev){
@@ -2056,11 +2123,12 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	function close(){
 		const v = active;
 		active = null;
-		if(!v) return;
+		if(!v){ unlockBodyScroll(); return; }
 		clearTimeout(v.timer);
 		if(v.request) v.request.abort();
 		if(v.station) v.station.abort();
 		closeModal(v);
+		unlockBodyScroll();
 		v.card.remove();
 	}
 	function poll(v){
@@ -2108,34 +2176,39 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			return;
 		}
 		close();
+		ensureStyle();
 		const card = document.createElement("div");
 		card.className = "card_block_bg";
-		card.style.cssText = "box-sizing:border-box;padding:12px;margin-bottom:8px;line-height:1.55;font-size:13px;overflow-wrap:anywhere;text-align:left;border-radius:6px";
+		card.setAttribute("data-bt10-card", "1");
+		card.style.cssText = "box-sizing:border-box;padding:10px 11px;margin-bottom:8px;line-height:1.5;font-size:13px;overflow-wrap:anywhere;text-align:left;border-radius:6px";
 		host.insertBefore(card,host.querySelector(".backhaul_content"));
 		const v = active = {mac:selected, card, mlo, expanded:new Set(), online:isOnline, waitUntil:0, modalOpen:false, modalKeyHandler:null};
-		const btnBase = "border-radius:6px;border:1px solid #4e879c;padding:6px 12px;cursor:pointer;font:inherit;font-size:12px;font-weight:600;background:rgba(41,154,183,.14);color:#e6f3f8;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;line-height:1.3";
-		const btnPrimary = "border-radius:6px;border:1px solid #29a3d0;padding:6px 12px;cursor:pointer;font:inherit;font-size:12px;font-weight:600;background:#0082b4;color:#ffffff;display:inline-flex;align-items:center;justify-content:center;line-height:1.3";
+		const btnBase = "border-radius:6px;border:1px solid #4e879c;padding:6px 12px;cursor:pointer;font:inherit;font-size:12px;font-weight:600;background:rgba(41,154,183,.14);color:#e6f3f8;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;line-height:1.3;white-space:nowrap;box-sizing:border-box";
+		const btnPrimary = "border-radius:6px;border:1px solid #29a3d0;padding:6px 12px;cursor:pointer;font:inherit;font-size:12px;font-weight:600;background:#0082b4;color:#ffffff;display:inline-flex;align-items:center;justify-content:center;line-height:1.3;white-space:nowrap;box-sizing:border-box";
+		const sideBtnExtra = ";padding:6px 6px;width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;font-size:11.5px";
 
 		const head = add(card, "", "display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px");
 		add(head, text("无线回程监控", "Wireless backhaul"), title);
 		v.freshBadge = add(head, text("读取中…", "Loading…"), "font-size:11px;color:#9fb2be;font-variant-numeric:tabular-nums", "span");
 		v.body = add(card, text("正在读取…", "Loading…"));
-		v.stationNote = add(card, "", hint + ";margin-top:4px");
-		v.actions = add(card, "", "margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center");
-		v.openDetails = add(v.actions, text("查看回程详情", "Backhaul Details"), btnPrimary, "button");
+		v.stationNote = add(card, "", hint + ";margin-top:6px;display:none");
+		v.actions = add(card, "", "margin-top:8px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%;align-items:stretch");
+		v.openDetails = add(v.actions, text("查看回程详情", "Backhaul Details"), btnPrimary + sideBtnExtra, "button");
+		v.openDetails.className = "bt10-btn bt10-btn-primary";
 		v.openDetails.type = "button";
 		v.openDetails.onclick = () => openModal(v);
 		v.diagLink = document.createElement("a");
-		v.diagLink.textContent = text("无线诊断导出", "Wireless Diagnostics");
-		v.diagLink.style.cssText = btnBase;
+		v.diagLink.className = "bt10-btn bt10-btn-secondary";
+		v.diagLink.textContent = text("无线诊断导出", "Diagnostics");
+		v.diagLink.style.cssText = btnBase + sideBtnExtra;
 
 		// Build persistent centered dark modal (mounted to body only when opened).
 		v.modalOverlay = document.createElement("div");
 		v.modalOverlay.setAttribute("data-bt10-modal", "1");
-		v.modalOverlay.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(9,14,18,.78);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box";
+		v.modalOverlay.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(9,14,18,.78);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;overscroll-behavior:contain";
 		v.modalOverlay.onclick = ev => { if(!ev || ev.target === v.modalOverlay) closeModal(v); };
 
-		v.modalDialog = add(v.modalOverlay, "", "width:min(960px,94vw);max-height:88vh;background:#1c252c;color:#e6eef2;border:1px solid #3c505b;border-radius:10px;box-shadow:0 18px 48px rgba(0,0,0,.55);display:flex;flex-direction:column;overflow:hidden;font-size:13px;line-height:1.55;text-align:left;box-sizing:border-box");
+		v.modalDialog = add(v.modalOverlay, "", "width:min(1020px,94vw);max-height:88vh;background:#1c252c;color:#e6eef2;border:1px solid #3c505b;border-radius:10px;box-shadow:0 18px 48px rgba(0,0,0,.55);display:flex;flex-direction:column;overflow:hidden;font-size:13px;line-height:1.55;text-align:left;box-sizing:border-box");
 		v.modalDialog.setAttribute("role", "dialog");
 		v.modalDialog.setAttribute("aria-modal", "true");
 		v.modalDialog.setAttribute("aria-labelledby", "bt10-bh-modal-title");
@@ -2147,12 +2220,13 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		mTitle.id = "bt10-bh-modal-title";
 		pill(mTitleWrap, v.mac, "info");
 		v.modalFresh = pill(mTitleWrap, text("读取中…", "Loading…"), "muted");
-		v.modalClose = add(mHead, "×", "border:1px solid rgba(148,163,184,.35);background:transparent;color:#d6e3ea;border-radius:6px;width:30px;height:30px;font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto", "button");
+		v.modalClose = add(mHead, "×", "border:1px solid rgba(148,163,184,.35);background:transparent;color:#d6e3ea;border-radius:6px;width:30px;height:30px;font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;box-sizing:border-box", "button");
+		v.modalClose.className = "bt10-close-btn";
 		v.modalClose.type = "button";
 		v.modalClose.setAttribute("aria-label", text("关闭", "Close"));
 		v.modalClose.onclick = () => closeModal(v);
 
-		v.modalBody = add(v.modalDialog, "", "flex:1 1 auto;overflow-y:auto;padding:14px 16px;box-sizing:border-box");
+		v.modalBody = add(v.modalDialog, "", "flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;padding:14px 16px;box-sizing:border-box");
 		v.modalAlert = add(v.modalBody, "");
 
 		const topGrid = add(v.modalBody, "", "display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px");
@@ -2162,6 +2236,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		v.mode = add(controlCard, "Smart Haul", subhead);
 		v.modalControlInfo = add(controlCard, "");
 		v.switcher = add(controlCard, text("读取设置", "Reading setting"), btnBase + ";margin-top:8px", "button");
+		v.switcher.className = "bt10-btn bt10-btn-secondary";
 		v.switcher.type = "button";
 		v.switcher.disabled = true;
 		v.notice = add(controlCard, "", hint + ";margin-top:4px");
@@ -2174,9 +2249,11 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		add(probeHead, text("120 秒回程与接入短测", "120 s Backhaul & Access Test"), title);
 		v.modalProbeActions = add(probeHead, "", "display:flex;flex-wrap:wrap;gap:8px;align-items:center");
 		v.run = add(v.modalProbeActions, text("开始 120 秒短测", "Run 120 s test"), btnPrimary, "button");
+		v.run.className = "bt10-btn bt10-btn-primary";
 		v.run.type = "button";
 		v.run.disabled = true;
 		v.modalDiagLink = document.createElement("a");
+		v.modalDiagLink.className = "bt10-btn bt10-btn-secondary";
 		v.modalDiagLink.textContent = text("无线诊断导出", "Wireless Diagnostics");
 		v.modalDiagLink.style.cssText = btnBase;
 		v.testMsg = add(probeCard, "", hint + ";margin-bottom:4px");

@@ -16,7 +16,7 @@ const quality = part('function get_connect_quality(', 'function gen_real_port_ty
 const select = part('function control_category_block(', 'function gen_custom_select(');
 assert.match(select, /window\.bt10Backhaul\.select\(_category\)/);
 assert.match(src, /_signal_quality\.quality == -1\) quality_css = "unknown"/);
-assert.doesNotMatch(panel, /innerHTML|\.html\(|\.insertAdjacentHTML|document\.write/);
+assert.doesNotMatch(panel, /innerHTML|\.html\(|\.insertAdjacentHTML|document\.write|<[^>]*\bonclick\s*=/i);
 
 class Element {
     constructor(tag) {
@@ -51,6 +51,8 @@ class Element {
 const cap = '00:01:02:03:04:05', first = '02:11:22:33:44:AA', second = '02:11:22:33:44:BB';
 const host = new Element('host');
 host.root = true;
+const head = new Element('head');
+head.root = true;
 const body = new Element('body');
 body.root = true;
 const docListeners = new Map();
@@ -61,8 +63,9 @@ const ctx = vm.createContext({
     based_modelid:'BT10', ui_lang:'EN', cap_mac:cap, current_click_mac:cap, current_click_tab:'client',
     aimesh_data:{cfg_clientlist:[cap,first,second].map(mac => ({mac,online:1}))},
     document:{
+        head,
         body,
-        getElementById:() => null,
+        getElementById:id => head.children.find(c => c.id === id) || null,
         createElement:tag => new Element(tag),
         querySelector:key => {
             assert.equal(key, '#network_block .backhaul_info');
@@ -128,6 +131,14 @@ function mlo(data, online=1) {
     return ctx.get_connect_quality({product_id:'BT10',re_path:'512',online,mlo_status:data});
 }
 load();
+// Idempotent scoped style injection into document.head.
+assert.equal(head.children.filter(c => c['data-bt10-style'] === '1').length, 1);
+const styleNode = head.children.find(c => c['data-bt10-style'] === '1');
+assert.match(styleNode.textContent, /not-allowed/);
+assert.match(styleNode.textContent, /max-width:560px/);
+assert.match(styleNode.textContent, /min-height:40px/);
+load();
+assert.equal(head.children.filter(c => c['data-bt10-style'] === '1').length, 1, 'reloading must not duplicate style tag');
 for (const [value,expected] of [[-69,3],[-70,2],[-80,2],[-81,1],[0,-1],[-127,-1],['',-1],['-12px',-1],['<img>',-1]])
     assert.equal(mlo({rssi6g:value}).quality,expected);
 assert.equal(mlo().quality,-1);
@@ -153,32 +164,47 @@ const data = {
 };
 take().success(data);
 // Sidebar stays compact: shows summary badges, band RSSI, and buttons, without the verbose modal dump.
-for (const value of ['Wireless backhaul','-65 dBm','-81 dBm','Read-only','Backhaul Details','Wireless Diagnostics'])
+for (const value of ['Wireless backhaul','-65 dBm','-81 dBm','Read-only','Backhaul Details','Diagnostics'])
     assert(host.textContent.includes(value), 'sidebar missing: ' + value);
 assert.doesNotMatch(host.textContent, /-33 dBm|-1%|NaN|SCB reads|Driver verification/);
 assert.equal(modal(), null);
 assert.equal(writes.length,0);
 const shortcut = host.links()[0];
-assert.equal(shortcut.textContent, 'Wireless Diagnostics');
+assert.equal(shortcut.textContent, 'Diagnostics');
 assert.equal(shortcut.href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
 
-// Open modal and verify complete telemetry, controls, Esc/backdrop/X close, and in-place refresh.
+// Open modal and verify complete telemetry, controls, body overflow lock/restore, Esc/backdrop/X close, and in-place refresh.
+body.style.overflow = 'auto';
 openDetails();
+assert.equal(body.style.overflow, 'hidden');
+// Calling openDetails click again while already open must not clobber saved overflow.
+host.buttons().find(b => /Backhaul Details/.test(b.textContent)).onclick();
+assert.equal(body.style.overflow, 'hidden');
+// Missing verified (undefined) pill uses neutral muted tone, not orange warn.
+const findAll = (el, pred) => [...(pred(el) ? [el] : []), ...el.children.flatMap(c => findAll(c, pred))];
+const vPills = findAll(modal(), el => el['data-bt10-verified-pill'] === '1');
+assert.equal(vPills.length, 2);
+assert(vPills.every(p => p['data-bt10-tone'] === 'muted'), 'undefined verified must use muted pill tone');
 for (const value of ['-65 dBm','-81 dBm','50% / 39%','2% / 5%','0xff / 0xf0','Auto','48/160','10.0%','8 ms','31%','Absent','Read-only'])
     assert(modal().textContent.includes(value), 'modal missing: ' + value);
 assert.doesNotMatch(modal().textContent, /-33 dBm|-1%|NaN/);
-// Verify Esc closes modal and cleans up keydown listener.
+// Verify Esc closes modal and cleans up keydown listener & body overflow.
 assert.equal(docListeners.get('keydown').size, 1);
 fireKey('Escape');
 assert.equal(modal(), null);
 assert.equal(docListeners.get('keydown').size, 0);
+assert.equal(body.style.overflow, 'auto');
 // Re-open, click backdrop to close, re-open, click X to close, then keep open for full suite.
 openDetails().onclick({target: modal()});
 assert.equal(modal(), null);
+assert.equal(body.style.overflow, 'auto');
 openDetails();
+assert.equal(body.style.overflow, 'hidden');
 modalButtons().closeBtn.onclick();
 assert.equal(modal(), null);
+assert.equal(body.style.overflow, 'auto');
 const persistentOverlay = openDetails();
+assert.equal(body.style.overflow, 'hidden');
 const persistentBody = persistentOverlay.children[0].children[1];
 persistentBody.scrollTop = 185;
 
@@ -229,11 +255,12 @@ assert.match(modal().textContent,/retrying/);
 assert(run.disabled && toggle.disabled);
 tick();
 const slow = take();
-// Switching nodes cleanly closes the previous node's modal and keydown listener.
+// Switching nodes cleanly closes the previous node's modal, keydown listener, and restores body overflow.
 node(second);
 assert(slow.aborted);
 assert.equal(modal(), null);
 assert.equal(docListeners.get('keydown').size, 0);
+assert.equal(body.style.overflow, 'auto');
 take().success(data);
 slow.success(data);
 assert.doesNotMatch(host.textContent,/-65 dBm|8 ms/);
@@ -246,6 +273,7 @@ assert.match(modal().textContent,/Test unconfirmed/);
 assert.doesNotMatch(modal().textContent,/dBm|8 ms/);
 ctx.control_category_block('client');
 assert(!timers.size && !host.children.length && !modal() && !docListeners.get('keydown')?.size);
+assert.equal(body.style.overflow, 'auto');
 
 // Distinguish link activity from MLD membership. Include a genuine zero
 // and a missing field in the same window, and an asymmetric TID map.
@@ -445,11 +473,12 @@ assert.equal(fields['#phy_rate_tx'],'—');
 assert.equal(station('00:00:00:00:00:00'),undefined);
 assert.equal(fields['#data_rate_cur_tx'],'—');
 
-// Same-node offline transition updates sidebar and open modal in-place, removing diag links.
+// Same-node offline transition updates sidebar and open modal in-place, removing diag links and collapsing sidebar grid to 1 col.
 info.online=0;
 node(first); take().success(expanded);
 assert.match(host.textContent,/Node offline/);
 assert.equal(host.links().length,0);
+assert.equal(host.buttons()[0].parent.style.gridTemplateColumns, 'minmax(0,1fr)');
 assert(modal(), 'open modal stays mounted and updates to offline banner');
 assert.match(modal().textContent,/Node offline/);
 assert.equal(modal().links().length,0);
