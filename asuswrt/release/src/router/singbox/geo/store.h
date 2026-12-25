@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define GEO_BUILTIN 202612
-#define FEEDS_BUILTIN 3
+#define FEEDS_BUILTIN 4
 /* Keep digest order stable across firmware updates, independently of routing. */
 #define SB_CN_FEEDS "dw-cn dw-cnip ls-cn"
 #define SB_PROXY_FEED "dw-proxy"
