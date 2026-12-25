@@ -1,16 +1,16 @@
-"""Offline Chromium check of the AiMesh panel and bundled jQuery. Optional argument: staged www."""
+"""Offline Chromium check of the wireless diagnostics tab and bundled jQuery. Optional argument: staged www."""
 import re
 import shutil
 import sys
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 
 WWW = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "asuswrt/release/src/router/www"
-SOURCE = (WWW / "aimesh/aimesh_topology.html").read_text()
-PANEL = SOURCE.split("// BT10_BACKHAUL_BEGIN", 1)[1].split("// BT10_BACKHAUL_END", 1)[0]
+PAGE = "/Main_WirelessDiag_Content.asp"
+OTHER = "02:11:22:33:44:BB"
 ORIGIN = "https://bt10.invalid:8443"
 NODE = "02:11:22:33:44:AA"
 JOB = "0123456789abcdef" * 2
@@ -18,16 +18,41 @@ REPORT = f"诊断记录\nMAC={NODE} AID=42\n<em>plain text</em>\n"
 
 
 def scenario(browser, lang, quick):
-    context = browser.new_context(accept_downloads=True)
+    context = browser.new_context(accept_downloads=True, viewport=dict(width=360 if quick else 1280, height=800))
+    endpoint = ORIGIN + PAGE + ("?noWrapper" if quick else "")
+    initial = endpoint + ("#node=" + quote(NODE) if quick else "")
     page = context.new_page()
     errors, calls, probes = [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     def route(req):
         r = req.request
-        if r.url == ORIGIN + "/":
-            return req.fulfill(content_type="text/html", body=(
-                '<meta charset="utf-8"><div id="network_block"><div class="backhaul_info"></div></div>'))
+        path = urlsplit(r.url).path
+        assert r.url.startswith(ORIGIN + "/")
+        if r.url == endpoint:
+            return req.fulfill(content_type="text/html", body=(WWW / PAGE[1:]).read_text())
+        if path in ("/js/jquery.js", "/js/bt10-wireless-diag.js"):
+            return req.fulfill(content_type="text/javascript", body=(WWW / path[1:]).read_bytes())
+        if path in ("/index_style.css", "/form_style.css"):
+            return req.fulfill(content_type="text/css", body=(WWW / path[1:]).read_bytes())
+        if path == "/state.js":
+            return req.fulfill(content_type="text/javascript", body=f"""
+                var based_modelid="BT10", ui_lang="{lang}", re_mode="0";
+                function isSwMode(m){{return m==="RT";}}
+                function show_menu(){{ $("#tabMenu").parent().children().wrapAll("<div></div>"); }}
+                function unload_body(){{}}
+            """)
+        if path in ("/popup.js", "/validator.js", "/general.js", "/help.js", "/js/httpApi.js"):
+            return req.fulfill(content_type="text/javascript", body="")
+        if path.startswith(("/images/", "/fonts/")):
+            return req.fulfill(status=204)
+        if r.url.startswith(ORIGIN + "/appGet.cgi?hook=get_cfg_clientlist()"):
+            rows = [dict(mac=NODE.lower(), online="1", ui_model_name="BT10"),
+                    dict(mac=OTHER, online=1, model_name="<img>")]
+            return req.fulfill(json=dict(get_cfg_clientlist=[
+                dict(mac="02:11:22:33:44:00", online="1"),
+                dict(mac="02:11:22:33:44:01", online="0"),
+                *(rows[::-1] if quick else rows)]))
         if r.url.startswith(ORIGIN + "/bt10_backhaul.cgi?"):
             sample = dict(uptime=1000, configured=True, probe=None)
             if probes:
@@ -51,7 +76,7 @@ def scenario(browser, lang, quick):
             return req.abort()
         status = r.url.endswith("_status.cgi")
         assert r.method == "POST"
-        assert r.headers["origin"] == ORIGIN and r.headers["referer"] == ORIGIN + "/"
+        assert r.headers["origin"] == ORIGIN and r.headers["referer"] == endpoint
         assert r.headers["content-type"].startswith("application/x-www-form-urlencoded")
         assert r.post_data == urlencode(dict(node=NODE, job=JOB) if status else dict(node=NODE))
         calls.append(status)
@@ -62,20 +87,18 @@ def scenario(browser, lang, quick):
             return req.fulfill(json=dict(ok=False, error="unavailable"))
         result = dict(ok=True, job=JOB, node=NODE, state="running", rounds=1)
         if len(calls) > 3:
-            result.update(state="partial" if quick else "done", rounds=2 if quick else 3, report=REPORT)
+            result.update(state="partial" if quick else "done", rounds=2 if quick else 3, report=REPORT,
+                          peer_state="unavailable" if quick else "done")
         return req.fulfill(json=result)
 
     context.route("**/*", route)
-    page.goto(ORIGIN + "/")
-    page.add_script_tag(path=str(WWW / "js/jquery.js"))
-    page.add_script_tag(content=f"""
-        var based_modelid="BT10", ui_lang="{lang}", current_click_tab="network",
-            cap_mac="02:11:22:33:44:00", current_click_mac="{NODE}";
-        var aimesh_data={{cfg_clientlist:[{{mac:current_click_mac,online:1,re_path:512}}]}};
-        function handle_re_path(v){{ return v; }}
-        {PANEL}
-        bt10Backhaul.select("network");
-    """)
+    page.goto(initial)
+    picker = page.locator("#wd-node")
+    expect(picker).to_have_value(NODE)
+    expect(picker.locator("option")).to_have_count(2)
+    assert not page.locator("#wd img").count()
+    assert page.url == endpoint
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     cn = lang == "CN"
     start = page.get_by_role("button", name="一键采集并导出诊断" if cn else "Collect and export diagnostics")
     again = page.get_by_role("link", name="重新下载报告" if cn else "Download again")
@@ -86,8 +109,8 @@ def scenario(browser, lang, quick):
         fresh.uncheck()
     expect(page.locator("body")).to_contain_text("原始 MAC 和 AID" if cn else "raw MAC addresses and AIDs")
     for trigger in (start, again):
-        with page.expect_download(timeout=12000) as result:
-            trigger.click(timeout=3000)
+        with page.expect_download(timeout=20000) as result:
+            trigger.click(timeout=6000)
         download = result.value
         suffix = "-partial" if quick else ""
         assert re.fullmatch(r"BT10-diagnostics-\d+" + suffix + r"\.txt", download.suggested_filename)
@@ -96,10 +119,11 @@ def scenario(browser, lang, quick):
     if not quick:
         expect(page.locator("body")).to_contain_text(
             "本次接入与回程短测已完成" if cn else "New access and backhaul test complete")
+    expect(page.locator("#wd-status")).to_contain_text("No node data" if quick else "主路由和节点均已完成采集")
     expect(page.locator("body")).not_to_contain_text("AID=42")
     url = again.get_attribute("href")
     assert url.startswith("blob:")
-    page.evaluate("bt10Backhaul.close()")
+    picker.select_option(value=OTHER)
     expect(again).to_have_count(0)
     assert not page.evaluate("url => fetch(url).then(() => true, () => false)", url)
     context.close()
@@ -111,4 +135,4 @@ if __name__ == "__main__":
         scenario(browser, "CN", False)
         scenario(browser, "EN", True)
         browser.close()
-    print("PASS Chromium default test, quick mode, exact POST forms, status retry, UTF-8 downloads and revocation:", WWW)
+    print("PASS Chromium desktop default, mobile preselection, quick mode, peer states, exact POST forms, status retry, UTF-8 downloads and revocation:", WWW)

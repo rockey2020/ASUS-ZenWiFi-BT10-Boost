@@ -2633,9 +2633,9 @@ bt10-bhd: bt10_bhd.c bt10_mlo.h bt10_airtime.h $(addprefix bt10_bh_,control.c qu
 	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -o $@ $(filter %.c,$^) \
 		-L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
 
-bt10-diag: bt10_diag.c bt10_diag_radio.h ../shared/bt10_diag.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h
-	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -o $@ bt10_diag.c \
-		-L$(TOP)/json-c/.libs -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -ljson-c -lshared -lnvram
+bt10-diag: bt10_diag.c bt10_diag_peer.c bt10_diag_peer.h bt10_diag_re.h bt10_diag_radio.h ../shared/bt10_diag.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h
+	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/openssl/include -o $@ bt10_diag.c bt10_diag_peer.c \
+		-L$(TOP)/json-c/.libs -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -L$(TOP)/openssl -ljson-c -lshared -lnvram -lssl -lcrypto
 
 bt10-probe: bt10_probe.c ../shared/bt10_probe.h
 	$(CC) $(CFLAGS) -std=gnu99 -o $@ bt10_probe.c -lm -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram

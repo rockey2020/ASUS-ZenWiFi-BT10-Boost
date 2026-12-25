@@ -141,6 +141,14 @@ static void bt10_diag_input(char *url, FILE *stream, int len, char *boundary)
 			return;
 		}
 		json_object_object_del(o, "uptime");
+		const char *report = bt10_diag_str(o, "report");
+		if (report) {
+			/* This line is stamped by the CAP, before any RE-provided text. */
+			const char *peer = strstr(report, "\nPEER state=");
+			const char *state = peer && !strncmp(peer, "\nPEER state=done ", sizeof("\nPEER state=done ")-1) ? "done" :
+			                    peer && !strncmp(peer, "\nPEER state=partial ", sizeof("\nPEER state=partial ")-1) ? "partial" : "unavailable";
+			json_object_object_add(o, "peer_state", json_object_new_string(state));
+		}
 	} else {
 		bt10_diag_error = bt10_diag_launch(stream, mac, job, ip);
 		if (bt10_diag_error) return;

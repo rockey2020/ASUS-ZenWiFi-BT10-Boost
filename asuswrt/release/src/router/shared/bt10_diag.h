@@ -16,8 +16,8 @@
 #ifndef BT10_DIAG_FILE
 #define BT10_DIAG_FILE "/tmp/bt10-diag.json"
 #endif
-#define BT10_DIAG_REPORT_MAX (144 * 1024)
-#define BT10_DIAG_JSON_MAX (256 * 1024)
+#define BT10_DIAG_REPORT_MAX (256 * 1024)
+#define BT10_DIAG_JSON_MAX (384 * 1024)
 #define BT10_DIAG_TTL 120
 #define BT10_DIAG_RUNNING_TTL 40
 #define BT10_DIAG_ROUNDS 3

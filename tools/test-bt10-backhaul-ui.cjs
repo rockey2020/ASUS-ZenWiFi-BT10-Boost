@@ -24,7 +24,6 @@ class Element {
         this.style = {};
         this.children = [];
         this.label = '';
-        if(tag === 'a') this.download = '';
     }
     get isConnected() { return this.root || !!this.parent?.isConnected; }
     get textContent() { return this.label + this.children.map(c => c.textContent).join(' '); }
@@ -33,15 +32,8 @@ class Element {
     insertBefore(el) { this.appendChild(el); }
     querySelector() { return null; }
     setAttribute(name, val) { this[name] = val; }
-    removeAttribute(name) { delete this[name]; }
-    click() {
-        if(this.disabled || !this.isConnected || this.onclick?.() === false) return;
-        if(this.tag === 'a') {
-            assert(files.has(this.href));
-            downloads.push({name:this.download, file:files.get(this.href)});
-        }
-    }
     remove() { this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; }
+    links() { return this.children.flatMap(c => c.tag === 'a' ? [c] : c.links()); }
     buttons() { return this.children.flatMap(c => c.tag === 'button' ? [c] : c.buttons()); }
 }
 
@@ -49,7 +41,6 @@ const cap = '00:01:02:03:04:05', first = '02:11:22:33:44:AA', second = '02:11:22
 const host = new Element('host');
 host.root = true;
 const requests = [], writes = [], timers = new Map();
-const files = new Map(), downloads = [];
 let clock = 1000, next = 0;
 const group = {removeClass(){return this;}, addClass(){}, find(){return this;}, parent(){return this;}, hide(){}, show(){}};
 const ctx = vm.createContext({
@@ -61,18 +52,7 @@ const ctx = vm.createContext({
     }},
     display_network_block(){}, display_client_block(){},
     handle_re_path:v => v, Date:{now:() => clock},
-    Blob:class {
-        constructor(parts,options){
-            this.text = parts.join('');
-            this.type = options.type;
-            this.size = Buffer.byteLength(this.text);
-        }
-    },
-    URL:{
-        createObjectURL(file) { const url = 'blob:mock-' + ++next; files.set(url,file); return url; },
-        revokeObjectURL(url) { assert(files.delete(url)); }
-    },
-    setTimeout:(fn,delay) => { timers.set(++next,{fn,delay}); return next; },
+    setTimeout:fn => { timers.set(++next,fn); return next; },
     clearTimeout:id => timers.delete(id),
     $:Object.assign(() => group, {ajax:options => {
         requests.push(options);
@@ -90,12 +70,11 @@ function take(method='GET') {
     assert(req.timeout > 0 && req.dataType === 'json');
     return req;
 }
-function tick(delay=4000) {
-    const pending = [...timers].filter(([,timer]) => timer.delay === delay);
-    assert.equal(pending.length,1,'timer for ' + delay);
-    const [id,{fn}] = pending[0];
+function tick() {
+    assert.equal(timers.size,1);
+    const [id,fn] = timers.entries().next().value;
     timers.delete(id);
-    clock += delay;
+    clock += 4000;
     fn();
 }
 function mlo(data, online=1) {
@@ -130,9 +109,10 @@ for (const value of ['-65 dBm','-81 dBm','39% / 5%','0xff / 0xf0','Auto','48/160
     assert(host.textContent.includes(value),value);
 assert.doesNotMatch(host.textContent, /-33 dBm|-1%|NaN/);
 assert.equal(writes.length,0);
-let [run,collect,toggle] = host.buttons();
-assert.match(collect.textContent,/Collect and export diagnostics/);
-assert.match(host.textContent,/raw MAC addresses and AIDs/);
+const shortcut = host.links()[0];
+assert.equal(shortcut.textContent, 'Wireless Diagnostics');
+assert.equal(shortcut.href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+let [run,toggle] = host.buttons();
 run.onclick(); run.onclick();
 const req = take('POST');
 assert.equal(req.data.node,first);
@@ -328,223 +308,6 @@ assert.match(host.textContent,/Coverage failed/);
 assert.match(host.textContent,/HTB direct packets Δ 509/);
 assert.doesNotMatch(host.textContent,/58 \/ 59 \/ 2|Verified queue coverage/);
 
-// One-click diagnostics, using the same node selection and independent panel timer.
-const job = '0123456789abcdef'.repeat(2);
-const report = '节点 MAC=' + first + ' AID=216\n<em>text only</em>\n';
-const completed = {ok:true,job,node:first,state:'done',rounds:3,report};
-const exportButton = () => host.buttons()[1];
-const checkbox = el => el.type === 'checkbox' ? el : el.children.map(checkbox).find(Boolean);
-assert.equal(checkbox(host).checked,true);
-assert.match(host.textContent,/2 min 10 s.*Uncheck for three quick rounds/);
-function diagnosticPost(checking=false){
-    const req = requests.shift();
-    assert.equal(req.type,'POST');
-    assert.equal(req.url,checking ? '/bt10_diag_status.cgi' : '/bt10_diag.cgi');
-    assert.equal(req.dataType,'json');
-    assert.equal(req.timeout,5000);
-    assert.deepEqual({...req.data},checking ? {node:first,job} : {node:first});
-    assert(!requests.length);
-    return req;
-}
-function collectJob(){
-    const button = exportButton();
-    assert(!button.disabled);
-    checkbox(host).checked = false; // Explicit quick mode, no probe.
-    button.click();
-    assert(button.disabled);
-    button.onclick(); // rapid repeated press, even with the DOM guard bypassed
-    return diagnosticPost();
-}
-function statusJob(){
-    tick(1000);
-    return diagnosticPost(true);
-}
-function started(){
-    collectJob().success({ok:true,job});
-    assert(exportButton().disabled);
-    return statusJob();
-}
-const retryLink = el => el.tag === 'a' ? el : el.children.map(retryLink).find(Boolean);
-const checkIdle = () => {
-    assert(!requests.length && !files.size && !exportButton().disabled);
-    assert.equal(timers.size,1);
-    assert.equal(retryLink(host).style.display,'none');
-};
-for(const [error,expected] of [['busy',/Another collection/],['invalid',/Collection failed/],['unavailable',/Diagnostics unavailable/]]){
-    collectJob().success({ok:false,error});
-    assert.match(host.textContent,expected);
-    checkIdle();
-}
-collectJob().error(null,'timeout');
-assert.match(host.textContent,/timed out/);
-checkIdle();
-for(const invalid of [null,job.toUpperCase(),job+'0',job.slice(1),[],job.slice(1)+'!']){
-    collectJob().success({ok:true,job:invalid});
-    checkIdle();
-}
-for(const invalid of [{node:second},{job:'a'.repeat(32)},{node:undefined},{ok:1},
-    {rounds:4},{rounds:-1},{rounds:'3'},{rounds:1.2},{state:'error'},{state:'bad'},
-    {report:null},{report:'  '},{report:42},{report:'诊'.repeat(49153)}]){
-    started().success({...completed,...invalid});
-    checkIdle();
-}
-started().success({ok:false,error:'expired'});
-assert.match(host.textContent,/Job expired/);
-checkIdle();
-const overdue = started();
-tick(40000);
-assert(overdue.aborted);
-overdue.success(completed);
-assert.match(host.textContent,/timed out/);
-checkIdle();
-const suspended = started();
-clock += 41000;
-suspended.success(completed);
-checkIdle();
-started().error();
-statusJob().error();
-statusJob().error();
-checkIdle();
-const unavailable = {ok:false,error:'unavailable'};
-started().success(unavailable);
-assert.match(host.textContent,/Retrying status/);
-statusJob().error();
-statusJob().success(unavailable);
-assert.match(host.textContent,/Diagnostics unavailable/);
-checkIdle(); // Network errors and transient lock contention share one retry budget.
-started().success(unavailable);
-statusJob().success(unavailable);
-statusJob().success(unavailable);
-checkIdle();
-const stale = started();
-node(second);
-assert(stale.aborted);
-take().success(data);
-node(first); take().success(expanded);
-assert(checkbox(host).checked);
-const oldStart = collectJob();
-ctx.control_category_block('client');
-assert(oldStart.aborted && !timers.size);
-node(first); take().success(expanded);
-started().success(unavailable);
-statusJob().success(unavailable);
-statusJob().success({...completed,state:'running',rounds:1});
-assert.match(host.textContent,/Collecting 1 \/ 3/);
-assert(!downloads.length);
-statusJob().error();
-statusJob().success(unavailable);
-assert.match(host.textContent,/Retrying status/);
-tick(); take().success(expanded); // other panel fields keep updating
-assert(exportButton().disabled);
-const last = statusJob();
-oldStart.success({ok:true,job});
-stale.success(completed);
-assert(!downloads.length);
-last.success(completed);
-last.success(completed);
-assert.equal(downloads.length,1);
-assert.equal(downloads[0].file.text,report);
-assert.equal(downloads[0].file.type,'text/plain;charset=utf-8');
-assert.match(downloads[0].name,/^BT10-diagnostics-\d+\.txt$/);
-assert.doesNotMatch(host.textContent,/text only|AID=216/);
-assert.match(host.textContent,/Report ready/);
-tick(); take().success(expanded);
-const link = retryLink(host);
-assert.equal(link.style.display,'inline-block');
-ctx.current_click_mac = second;
-link.click();
-assert.equal(downloads.length,1);
-ctx.current_click_mac = first;
-link.click();
-assert.equal(downloads.length,2);
-assert.equal(downloads[1].file,downloads[0].file);
-assert(!requests.length && files.size===1);
-const partial = started();
-assert(!files.size);
-partial.success({...completed,state:'partial',rounds:2,report:'Partial text'});
-assert.equal(downloads[2].file.text,'Partial text');
-assert.match(downloads[2].name,/-partial\.txt$/);
-assert.match(host.textContent,/Partial report/);
-assert.equal(timers.size,1);
-assert.equal(writes.length,2);
-
-// Default test first. A global probe is never treated as this export's work
-// unless the same fresh start is seen running and then complete for this MAC.
-const oldProbe = {...probe7,mac:first,running:0,uptime:999,start_uptime:879};
-const newProbe = {...oldProbe,start_uptime:1000,uptime:1120,access:{...access7,reason:'done'}};
-const running = {...newProbe,uptime:1002,sent:0,received:2,running:1};
-const form = checkbox(host);
-assert.equal(form.checked,false);
-assert.match(host.textContent,/Include a new 120 s access and backhaul test/);
-form.checked = true;
-function beginPair(){
-    exportButton().click();
-    assert(exportButton().disabled && form.disabled && host.buttons()[0].disabled);
-    host.buttons()[0].onclick();
-    return take();
-}
-function pairRequest(){
-    beginPair().success({...data,probe:oldProbe});
-    const probe = take('POST');
-    assert.deepEqual({...probe.data},{node:first});
-    assert(!requests.length);
-    return probe;
-}
-function firstUpdate(){
-    pairRequest().success({ok:true});
-    return take();
-}
-function resumeQuick(expected){
-    diagnosticPost().success({ok:true,job});
-    statusJob().success(completed);
-    assert.match(host.textContent,expected);
-    assert(!exportButton().disabled && !form.disabled);
-    assert.equal(timers.size,1);
-    assert(!requests.length);
-}
-firstUpdate().success({...data,probe:oldProbe}); // old completed snapshot remains while launching
-assert(!requests.length && host.buttons()[0].disabled);
-tick(); take().success({...data,uptime:1002,probe:running});
-assert.match(host.textContent,/Test running for 2 s/);
-ctx.document.hidden = true;
-clock += 114000;
-tick(); take().success({...data,uptime:1121,probe:newProbe});
-ctx.document.hidden = false;
-resumeQuick(/New access and backhaul test complete/);
-assert(!host.buttons()[0].disabled);
-beginPair().success({...data,uptime:1002,probe:{...running,mac:second}});
-resumeQuick(/Another test is running/);
-assert(host.buttons()[0].disabled);
-tick(); take().success({...data,probe:oldProbe});
-beginPair().error();
-resumeQuick(/New test unconfirmed/);
-pairRequest().success({ok:false});
-resumeQuick(/New test unconfirmed/);
-pairRequest().error(null,'timeout');
-resumeQuick(/Test timed out/);
-firstUpdate().success({...data,probe:oldProbe});
-tick(15000);
-resumeQuick(/Test timed out/);
-firstUpdate().success({...data,uptime:1002,probe:running});
-tick(135000);
-resumeQuick(/Test timed out/);
-tick(); take().success({...data,probe:oldProbe});
-for(const variant of [{error:1},{start_uptime:1001},{mac:second},{sent:110},
-    {access:{reason:'unavailable'}}]){
-    firstUpdate().success({...data,uptime:1002,probe:running});
-    tick(); take().success({...data,uptime:1120,probe:{...newProbe,...variant}});
-    resumeQuick(variant.access ? /Access data incomplete/ : /New test unconfirmed/);
-}
-const abandoned = pairRequest();
-node(second);
-assert(abandoned.aborted && !files.size);
-abandoned.success({ok:true});
-take().success(data);
-assert(!requests.length && timers.size===1);
-node(first); take().success(expanded);
-assert(checkbox(host).checked);
-const beforeCN = downloads.length;
-
 // Replay the MLO diagnostic card. Its Tx/Rx are from the node's perspective.
 const legacy = part('function network_set_backhaul_info(', 'function network_set_fronthaul_info(');
 assert.match(legacy,/bt10Backhaul\.station\(_obj, _node_info, backhaul_parm\)/);
@@ -589,35 +352,26 @@ assert.equal(station('00:00:00:00:00:00'),undefined);
 assert.equal(fields['#data_rate_cur_tx'],'—');
 info.online=0;
 node(first); take().success(expanded);
-assert(!files.size && exportButton().disabled);
-exportButton().onclick();
-assert(!requests.length);
 assert.match(host.textContent,/Node offline/);
+assert.equal(host.links().length,0);
 assert.doesNotMatch(host.textContent,/6485.3|dBm/);
 assert.equal(station(msta),undefined);
 info.online=1;
 ctx.ui_lang = 'CN'; load();
 node(first); take().success(expanded);
 assert.match(host.textContent,/无线回程监控/);
+assert.equal(host.links()[0].textContent,"无线诊断");
 assert.match(host.textContent,/未取得 SCB 统计/);
 assert.match(host.textContent,/页面不累加多链/);
 assert.match(host.textContent,/TID 下行/);
 assert.match(host.textContent,/全局启用调度/);
-assert.match(host.textContent,/一键采集并导出诊断/);
-assert.match(host.textContent,/含原始 MAC 和 AID/);
-assert.match(host.textContent,/同时采集新的 120 秒接入与回程短测/);
-assert.match(host.textContent,/2 分 10 秒.*取消勾选可快速采集三轮/);
-assert(checkbox(host).checked);
-started().success(completed);
-assert.match(host.textContent,/采集完成/);
-assert.equal(downloads.length,beforeCN+1);
 assert.equal(mlo({rssi5g:'-81'}).quality_text,'弱');
 host.root = false; tick();
-assert(!timers.size && !host.children.length && !files.size);
+assert(!timers.size && !host.children.length);
 host.root = true; node(first);
 const pending = take();
 ctx.based_modelid = 'OTHER'; load();
 assert(pending.aborted && !host.children.length && !timers.size);
 node(first);
 assert(!ctx.bt10Backhaul && !requests.length);
-console.log('PASS BT10 backhaul UI, MLO quality, per-link telemetry, diagnostic direction, isolation, freshness, probe, export, global switch and teardown:',root);
+console.log('PASS BT10 backhaul UI, MLO quality, per-link telemetry, diagnostic direction, isolation, freshness, probe, global switch and teardown:',root);

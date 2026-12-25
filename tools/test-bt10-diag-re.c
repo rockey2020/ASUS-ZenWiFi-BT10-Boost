@@ -1,0 +1,258 @@
+/* Compile the real node snapshot and delta implementation. Only the private
+ * queue snapshot, fake sysfs and a synthetic impl103 driver are visible. */
+#include <assert.h>
+#include <stdio.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <string.h>
+static long seconds=1000;
+static int test_clock(clockid_t id,struct timespec *ts)
+{
+    assert(id==CLOCK_MONOTONIC);
+    ts->tv_sec=seconds;ts->tv_nsec=0;
+    return 0;
+}
+static int test_open(const char *path,int flags,...)
+{
+    assert(!strcmp(path,"/var/run/bt10-backhaul-qos.status") && !(flags&(O_CREAT|O_WRONLY|O_RDWR)));
+    return open("queue",flags);
+}
+static int test_fstat(int fd,struct stat *st)
+{
+    int rc=fstat(fd,st);
+    if(!rc) st->st_uid=0;
+    return rc;
+}
+enum test {
+    NORMAL,SPLIT,SINGLE,IDLE,UNSTABLE,INVALID_BSSID,STA_WRONG,WRONG_MLD,
+    MISSING,STALE,DIFFERENT,NO_STATS,CAP,NO_AMAS,NO_MAP,RESTART,DUP_ID,
+    BAD_STA_LEN,NO_BRIDGE,UNKNOWN_MODE,NO_LIST,WRONG_MODE,ACTIVE_SUBSET,
+    WRONG_MASK,WRONG_INSTANCE,OLD_QUEUE,SEPARATE,PARTIAL_INFO,CHANGED_AID
+};
+static enum test scenario;
+static FILE *test_fopen(const char *path,const char *mode)
+{
+    assert(!strncmp(path,"/sys/class/net/",15) && !strcmp(mode,"r"));
+    if(strstr(path,"brif/") && (scenario==NO_BRIDGE ||
+       (!strstr(path,"brif/wl0/") && scenario!=SEPARATE))) return NULL;
+    static char normal[]="3\n";
+    return fmemopen(normal,sizeof(normal),"r");
+}
+#define open test_open
+#define fstat test_fstat
+#define fopen test_fopen
+#define clock_gettime test_clock
+#define main re_worker
+#include "rc/bt10_diag.c"
+#include "rc/bt10_diag_re.h"
+#undef main
+#undef clock_gettime
+#undef open
+#undef fopen
+#undef fstat
+
+static unsigned queries,bssid_count[3],sta_gets,maps;
+static bdr_mac addr(int id)
+{
+    bdr_mac a={{2,3,4,5,6,(uint8_t)id}};
+    return a;
+}
+static int unit_of(const char *dev)
+{
+    assert(!strncmp(dev,"wl",2) && dev[2]>='0' && dev[2]<='2' && !dev[3]);
+    assert(++queries<=36);
+    return dev[2]-'0';
+}
+char *nvram_get(const char *name)
+{
+    if(!strcmp(name,"re_mode")) return scenario==CAP?"0":"1";
+    if(!strcmp(name,"amas_ifname")) return scenario==NO_AMAS?"wan0":"wl0";
+    if(!strcmp(name,"mlo_map")) return scenario==NO_MAP?"wl9":"wl1";
+    assert(!strcmp(name,"sta_ifnames") || !strcmp(name,"sta_phy_ifnames"));
+    return scenario==NO_LIST?"wl0":"wl0 wl1 wl2";
+}
+int wl_ioctl(char *dev,int cmd,void *buf,int len)
+{
+    int u=unit_of(dev);
+    switch(cmd){
+    case WLC_GET_INSTANCE:
+        *(int *)buf=(u==1 && scenario==WRONG_INSTANCE)?0:u;
+        return 0;
+    case WLC_GET_AP:
+        if(u==1 && scenario==UNKNOWN_MODE) return -1;
+        *(int *)buf=scenario==SINGLE && u!=0;
+        return 0;
+    case WLC_GET_BSSID:
+        assert(len==6 && !(scenario==SINGLE && u));
+        bssid_count[u]++;
+        if(scenario==IDLE && u==2) return -1;
+        if(scenario==INVALID_BSSID && u==1){ memset(buf,0xff,6);return 0; }
+        *(bdr_mac *)buf=addr(scenario==UNSTABLE && u==1 && bssid_count[u]>1?88:16+u);
+        return 0;
+    case WLC_GET_ASSOCLIST:
+        assert(u==2 && scenario==IDLE);
+        ((maclist_t *)buf)->count=0;
+        return 0;
+    case WLC_GET_RATE:
+        *(int *)buf=2400;
+        return 0;
+    case WLC_GET_RSSI:
+        assert(((scb_val_t *)buf)->ea.octet[5]==16+u);
+        ((scb_val_t *)buf)->val=-47;
+        return 0;
+    default: assert(0);return -1;
+    }
+}
+int wl_iovar_getint(char *dev,char *key,int *value)
+{
+    (void)dev;(void)key;(void)value;
+    assert(0);
+    return -1;
+}
+int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
+{
+    int u=unit_of(dev);
+    memset(out,0,len);
+    if(!strcmp(name,"sta_info")){
+        sta_info_t *v=out;
+        assert(size==6 && ((unsigned char *)req)[5]==16+u);
+        sta_gets++;
+        v->ver=8;v->len=sizeof(*v);v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
+        v->aid=0xc02a;v->in=seconds;
+        v->ea=addr(16+u);
+        if(scenario!=SINGLE) v->peer_mld=addr(32);
+        v->tx_ucast_bytes=125000*seconds;
+        v->rx_ucast_bytes=250000*seconds;
+        v->tx_pkts_total=20*seconds;
+        v->tx_pkts_retries=5*seconds;
+        if(!u && scenario==RESTART) v->tx_pkts_total=0;
+        if(!u && scenario==CHANGED_AID) v->aid++;
+        if(u==1 && scenario==STA_WRONG) v->ea=addr(91);
+        if(u==1 && scenario==WRONG_MLD) v->peer_mld=addr(33);
+        if(u==1 && scenario==NO_STATS) v->flags&=~WL_STA_SCBSTATS;
+        if(u==1 && scenario==BAD_STA_LEN) v->len=offsetof(sta_info_t,peer_mld);
+        return 0;
+    }
+    assert(!strcmp(name,"mlo"));
+    uint16_t cmd;
+    memcpy(&cmd,req,2);
+    if(cmd==WL_MLO_CMD_INFO){
+        bdr_info *m=out;
+        assert(size==8 && len==16384);
+        if(scenario==PARTIAL_INFO && u==2) return -1;
+        m->ver=1;m->num_links=scenario==SPLIT?1:3;m->enab=m->mlo_active=1;
+        m->self_mld_addr=addr(64);
+        m->no_of_mlo_scb=m->num_links+1;
+        m->len=offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row);
+        for(int i=0;i<m->num_links;i++){
+            int unit=scenario==SPLIT?u:i;
+            int id=scenario==DUP_ID?1:(unit+2)%3;
+            m->mli[i].wlc_unit=unit;m->mli[i].link_id=id;
+            m->mli[i].mode=scenario==WRONG_MODE?WL_MLO_LINK_MODE_AP:WL_MLO_LINK_MODE_STA;
+            m->mli[i].link_addr=addr(65+unit);
+            bdr_row *s=&m->msi[i];
+            s->ea=addr(16+unit);s->peer_mld_addr=addr(32);
+            s->aid=42;s->scb_link_id=id;
+            s->assoc_linkid_bmp=7;s->active_link_map=scenario==ACTIVE_SUBSET?5:7;
+            s->ttlm[0]=s->ttlm[1]=255;
+        }
+        m->msi[m->num_links].ea=addr(99);
+        m->msi[m->num_links].peer_mld_addr=addr(100);
+        return 0;
+    }
+    if(cmd==WL_MLO_CMD_SCB_STATS){
+        bdr_scb *s=out;
+        assert(size==12 && len==1536);
+        unsigned x=((unsigned char *)req)[9];
+        assert(x==32 || x==16u+u || (u==1 && (x==16 || x==18)));
+        s->ver=2;s->len=sizeof(*s);s->mld_addr=addr(32);s->active_link_bmp=7;
+        return 0;
+    }
+    assert(cmd==WL_MLO_CMD_TID_MAP && u==1 && !maps++);
+    static const unsigned char q[44]={1,0,38,0,1,0,14,0,0,8,0,0,2,3,4,5,6,32};
+    assert(size==44 && !memcmp(req,q,44));
+    wl_mlo_t2l_map_iov_t *v=out;
+    v->version=1;v->control=0x81c;v->length=WL_MLO_TID_MAP_SIZE(v);
+    bdr_mac mld=addr(32);
+    memcpy((char *)out+WL_MLO_TID_MAP_PEER_OFFSET(v),&mld,6);
+    wl_mlo_t2l_map_t *t=(void *)((char *)out+WL_MLO_LINK_TID_MAP_OFFSET(v));
+    for(int i=0;i<3;i++){ t[i].link_id=i;t[i].tid_map[0]=t[i].tid_map[1]=255; }
+    return 0;
+}
+static void queue(void)
+{
+    if(scenario==MISSING){ unlink("queue");return; }
+    FILE *f=fopen("queue","w");
+    assert(f);
+    fprintf(f,"uptime_ms=%ld ports=%d\n",(seconds-(scenario==STALE?10:1))*1000,
+        scenario==SEPARATE?4:2);
+    fputs("node mac=SECRET\ndown dev=wds1.2 links=2 group=SECRET\n",f);
+    for(int i=0;i<(scenario==SEPARATE?3:1);i++)
+        fprintf(f,"up dev=wl%d links=%d group=u0203040506%s-%s-%d state=regulating "
+            "coverage_pct=85 reason=hold dt_ms=2000 q_bytes=123 tx_bytes=144 rtt_us=2000 "
+            "active_mask=%d cov30=84 cov_n=8 share_pct=25 filled=0 direct=0 token=SECRET\n",i,
+            scenario==SINGLE?1:scenario==IDLE?2:3,scenario==OLD_QUEUE?"98":"10",
+            scenario==SINGLE?"000000000000":scenario==DIFFERENT?"020304050699":"020304050620",
+            scenario==SINGLE?1:scenario==IDLE?3:7,scenario==SINGLE?1:scenario==IDLE?3:
+            scenario==WRONG_MASK?8:scenario==ACTIVE_SUBSET?5:7);
+    assert(!fclose(f) && !chmod("queue",0600));
+}
+static char report[49152];
+static void sample(enum test which_test,int round,int partial,const char *must)
+{
+    scenario=which_test;queries=sta_gets=maps=0;
+    memset(bssid_count,0,sizeof(bssid_count));
+    seconds+=3;queue();
+    FILE *out=fmemopen(report,sizeof(report),"w");
+    assert(out);
+    int result=diag_re_snapshot(out,round);
+    assert(!fclose(out));
+    if(result!=partial || !strstr(report,must))
+        fprintf(stderr,"scenario %d expected %d and '%s'\n%s\n",scenario,partial,must,report);
+    assert(result==partial && strstr(report,must));
+    assert(!strstr(report,"SECRET") && !strstr(report,"02:03:04:05:06:63"));
+    assert(!strstr(report,"02:03:04:05:06:64") && !strstr(report,"02:03:04:05:06:5B"));
+    if(getenv("BT10_RE_EXAMPLE") && scenario==NORMAL && round==2) puts(report);
+}
+int main(void)
+{
+    sample(NORMAL,1,0,"RE_PATH connected_units=0x7 verified_STA_units=0x7 forwarding_units=0x1");
+    assert(sta_gets==3 && maps==1 && strstr(report,"RE_LINK unit=0 id=2") &&
+        strstr(report,"rssi_dbm=-47") && strstr(report,"authorized=0") && strstr(report,"coverage_pct=85"));
+    sample(NORMAL,2,0,"DELTA path=parent unit=0 dt_ms=3000 tx_bytes=375000 rx_bytes=750000");
+    assert(strstr(report,"tx_mbps=1.000000 rx_mbps=2.000000") && strstr(report,"retry_pct=20.000"));
+    sample(RESTART,3,0,"DELTA path=parent unit=0 baseline=new_or_reset");
+    sample(NORMAL,1,0,"DELTA path=parent unit=1 baseline=new_or_reset");
+    sample(CHANGED_AID,2,0,"DELTA path=parent unit=0 baseline=new_or_reset");
+    sample(UNSTABLE,3,1,"BSSID_changed_or_unverified");
+    assert(!strstr(report,"retry_pct="));
+    sample(SPLIT,1,0,"RE_LINK unit=2 id=1");
+    sample(SINGLE,1,0,"associated-single");
+    assert(sta_gets==1 && !maps && !strstr(report,"TID_GET"));
+    sample(IDLE,1,0,"status=not_associated");
+    sample(SEPARATE,1,0,"selected_units=0x7");
+    sample(ACTIVE_SUBSET,1,0,"active_mask=5");
+    sample(CAP,1,1,"not_a_node");assert(!queries);
+    sample(OLD_QUEUE,1,1,"rejected_up=1");
+    sample(DIFFERENT,1,1,"rejected_up=1");assert(!strstr(report,"coverage_pct"));
+    sample(WRONG_MASK,1,1,"rejected_up=1");
+    sample(MISSING,1,1,"missing_or_invalid_snapshot");
+    sample(STALE,1,1,"fresh=0");
+    sample(INVALID_BSSID,1,1,"status=unknown");
+    sample(STA_WRONG,1,1,"EA-mismatch");
+    sample(WRONG_MLD,1,1,"no_unambiguous_parent_MLD");assert(!maps);
+    sample(NO_STATS,1,1,"unavailable=identity_or_counters");
+    sample(NO_AMAS,1,1,"identity=unverified");
+    sample(NO_MAP,1,1,"identity=unverified");
+    sample(DUP_ID,1,1,"identity=unverified");
+    sample(BAD_STA_LEN,1,1,"status=short-peer");
+    sample(NO_BRIDGE,1,1,"forwarding=0");
+    sample(UNKNOWN_MODE,1,1,"unavailable=interface_or_mode");
+    sample(NO_LIST,1,1,"sta_phy_ifnames=0");
+    sample(WRONG_MODE,1,1,"identity=unverified");
+    sample(WRONG_INSTANCE,1,1,"unavailable=interface_or_mode");
+    sample(PARTIAL_INFO,1,1,"unavailable");
+    puts("PASS RE: primary and per-STA queues, strict parent identities, split MLI, raw GETs, retry/throughput resets, stale and missing data");
+    return 0;
+}

@@ -99,6 +99,7 @@ static json_object *read_json(const char *path)
 struct target {
     unsigned char sta[3][6], traffic[6];
     int path, direct;
+    uint32_t ip;
 };
 static int cfg_node(FILE *out,const char *mac,struct target *t)
 {
@@ -123,6 +124,9 @@ static int cfg_node(FILE *out,const char *mac,struct target *t)
     }
     if(found){
         i=found;
+        memcpy(&t->ip,c->ipAddr[i],4);
+        for(int j=0;j<c->count;j++)
+            if(j!=i && !memcmp(c->ipAddr[i],c->ipAddr[j],4)) t->ip=0;
         t->path=c->activePath[i];
         t->direct=(c->level[i]>0 && c->level[i]-1==c->level[0]);
         memcpy(t->sta[0],c->sta6g[i],6);
@@ -319,7 +323,7 @@ static void ap_info(FILE *out,char *dev)
 }
 static void air(FILE *out,int u)
 {
-    char dev[16],path[96];
+    char dev[24],path[96];
     snprintf(dev,sizeof(dev),"wl%d",u);
     ap_info(out,dev);
     union {wl_chanim_stats_t s; char buf[1536];} data={0};
@@ -426,7 +430,8 @@ struct delta {
 };
 static void delta(FILE *out,const char *path,int unit,int id,struct delta *old,const sta_info_t *v)
 {
-    unsigned req=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_SCBSTATS;
+    unsigned req=WL_STA_ASSOC|WL_STA_SCBSTATS;
+    if(strcmp(path,"parent")) req|=WL_STA_AUTHO;
     fprintf(out,"DELTA path=%s unit=%d ",path,unit);
     if(v->len<offsetof(sta_info_t,peer_mld)+sizeof(v->peer_mld) ||
        (v->flags&req)!=req || !(v->aid&0x3fff) || !bdr_valid(&v->ea) || id<0 ||
@@ -506,6 +511,82 @@ unavailable:
     memset(last,0,sizeof(*last));
 }
 
+#include "bt10_diag_peer.h"
+#include "bt10_diag_re.h"
+
+/* Some repeaters publish the controller in the shared AiMesh view before
+ * cfg_masterip appears. Do not use the default gateway in AP/bridge mode. */
+uint32_t diag_peer_table_cap(const char *mac)
+{
+    struct flock lock={.l_type=F_RDLCK,.l_whence=SEEK_SET};
+    struct shmid_ds st;
+    unsigned char key[6];
+    uint32_t cap=0;
+    long long now=diag_uptime();
+    if(!decode_mac(mac,key)) return 0;
+    int fd=open("/var/lock/" CFG_FILE_LOCK ".lock",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0) return 0;
+    int id=shmget(KEY_SHM_CFG,sizeof(CM_CLIENT_TABLE),0);
+    if(id>=0 && !fcntl(fd,F_SETLK,&lock) && !shmctl(id,IPC_STAT,&st) &&
+       st.shm_segsz==sizeof(CM_CLIENT_TABLE)){
+        CM_CLIENT_TABLE *c=shmat(id,NULL,SHM_RDONLY);
+        if(c!=(void*)-1){
+            if(c->count>=2 && c->count<=CFG_CLIENT_NUM && memcmp(key,c->realMacAddr[0],6)){
+                int self=0;
+                for(int i=1;i<c->count;i++){
+                    if(!memcmp(c->ipAddr[i],c->ipAddr[0],4)){self=0;break;}
+                    if(memcmp(c->realMacAddr[i],key,6)) continue;
+                    if(self || c->reportStartTime[i]<=0 || c->reportStartTime[i]>now ||
+                       now-c->reportStartTime[i]>=OFFLINE_THRESHOLD){self=0;break;}
+                    self=i;
+                }
+                if(self) memcpy(&cap,c->ipAddr[0],4);
+            }
+            shmdt(c);
+        }
+    }
+    close(fd);
+    return cap;
+}
+
+static int seal_report(FILE *out,char *report,size_t limit)
+{
+    int bad=fflush(out)!=0 || ferror(out);
+    if(fclose(out)) bad=1;
+    report[limit]=0;
+    if(bad){
+        static const char note[]="REPORT truncated=1\n";
+        report[limit-sizeof(note)]=0;
+        char *nl=strrchr(report,'\n');
+        strcpy(nl?nl+1:report,note);
+    }
+    return bad;
+}
+
+/* Run on the authenticated RE, in parallel with the controller rounds. */
+int diag_peer_sample(const char *mac,char *buf)
+{
+    FILE *out=fmemopen(buf,DIAG_RE_LIMIT+1,"w");
+    struct cpu_sample prev={0};
+    if(!out) return -1;
+    int partial=0;
+    fprintf(out,"source=RE node=%s epoch_s=%lld rounds=%d spacing_s=%d tx=upstream\n",
+            mac,(long long)time(NULL),BT10_DIAG_ROUNDS,ROUND_SECONDS);
+    configuration(out);
+    for(int i=1;i<=BT10_DIAG_ROUNDS;i++){
+        if(i!=1) sleep(ROUND_SECONDS);
+        long long start=mono_ms();
+        fprintf(out,"\n=== RE sample %d/%d monotonic_ms=%lld ===\n",i,BT10_DIAG_ROUNDS,start);
+        machine(out,&prev);
+        for(int u=0;u<3;u++) air(out,u);
+        int missing=diag_re_snapshot(out,i);
+        fprintf(out,"END RE sample=%d duration_ms=%lld incomplete=%d\n",i,mono_ms()-start,missing);
+        partial|=!!missing;
+        if(ferror(out)) break;
+    }
+    return seal_report(out,buf,DIAG_RE_LIMIT) || partial;
+}
+
 static int collect(const char *mac,const char *job,const char *client)
 {
     struct cpu_sample last={0};
@@ -513,16 +594,20 @@ static int collect(const char *mac,const char *job,const char *client)
     bdr_mac bound={{0}};
     int partial=0,round=0;
     char *report=calloc(BT10_DIAG_REPORT_MAX+1,1);
-    FILE *out=report?fmemopen(report,BT10_DIAG_REPORT_MAX+1,"w"):NULL;
+    FILE *out=report?fmemopen(report,DIAG_CAP_LIMIT+1,"w"):NULL;
     if(!out){free(report);return 0;}
-    fprintf(out,"BT10 AiMesh wireless diagnostics v1\nnode=%s epoch_s=%lld source=CAP rounds=%d spacing_s=%d\n"
-            "Scope: selected node, controller and verified direct HTTP peer. Raw addresses and association IDs included.\n"
+    fprintf(out,"BT10 AiMesh wireless diagnostics v2\nnode=%s epoch_s=%lld source=CAP rounds=%d spacing_s=%d\n"
+            "Scope: controller, paired node and verified direct HTTP peer. CAP and RE clocks are independent. Raw addresses and association IDs included.\n"
             "Dashes are missing settings. NETDEV -1 is unavailable. A missing counter is not zero.\n"
             "u0=6GHz u1=5GHz u2=2.4GHz. Link IDs are read from MLI. No write or steering request.\n"
             "SMART and BHD are independent daemon snapshots; BHD -1/4294967295 can denote unavailable values.\n",
             mac,(long long)time(NULL),BT10_DIAG_ROUNDS,ROUND_SECONDS);
     configuration(out);
     prior_probe(out,mac);
+    struct diag_peer *peer=NULL;
+    const char *reason="no_verified_target";
+    uint32_t endpoint=0;
+    int changed=0;
     for(int i=1;i<=BT10_DIAG_ROUNDS;i++){
         if(i!=1) sleep(ROUND_SECONDS);
         struct target t={0};
@@ -536,6 +621,11 @@ static int collect(const char *mac,const char *job,const char *client)
             memset(hist,0,sizeof(hist));
             continue;
         }
+        if(i==1){
+            endpoint=t.ip;
+            peer=diag_peer_start(mac,endpoint,&reason);
+            fprintf(out,"CAP peer_start_ms=%lld connected=%d\n",mono_ms()-start,!!peer);
+        }else if(t.ip!=endpoint) changed=1;
         missing|=!read_smart(out,mac,mld);
         missing|=!queues(out,mac);
         machine(out,&last);
@@ -556,16 +646,17 @@ static int collect(const char *mac,const char *job,const char *client)
         round++;
         if(ferror(out) || !bt10_diag_write(mac,job,"running",i,NULL,diag_uptime())) break;
     }
-    int truncated=fflush(out)!=0 || ferror(out);
-    if(fclose(out)) truncated=1;
-    if(truncated){
-        /* Keep the complete preceding lines, including partial driver replies. */
-        static const char note[]="REPORT truncated=1\n";
-        report[BT10_DIAG_REPORT_MAX-sizeof(note)]=0;
-        char *nl=strrchr(report,'\n');
-        strcpy(nl?nl+1:report,note);
-        partial=1;
-    }
+    partial|=seal_report(out,report,DIAG_CAP_LIMIT);
+    char *remote=peer && !changed?calloc(1,DIAG_RE_LIMIT+1):NULL;
+    if(peer && !remote) reason=changed?"node_address_changed":"allocation_failed";
+    int status=peer?diag_peer_finish(peer,remote,&reason):-1;
+    size_t offset=strlen(report);
+    int n=snprintf(report+offset,BT10_DIAG_REPORT_MAX+1-offset,
+        "\nPEER state=%s reason=%s transport=TLS1.3 authenticated_report=%d\n%s",
+        status<0?"unavailable":status?"partial":"done",reason,status>=0,status>=0?remote:"");
+    free(remote);
+    if(n<0 || (size_t)n>BT10_DIAG_REPORT_MAX-offset){ free(report);return 0; }
+    partial|=status!=0;
     int ok=bt10_diag_write(mac,job,partial || round!=BT10_DIAG_ROUNDS?"partial":"done",
                           round,report,diag_uptime());
     free(report);
@@ -600,6 +691,16 @@ int main(int argc,char **argv)
     char mac[18];
     struct stat st;
     sigset_t empty;
+    signal(SIGPIPE,SIG_IGN);
+    if(argc==2 && !strcmp(argv[1],"--node")){
+        umask(077);
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK,&empty,NULL);
+        signal(SIGALRM,SIG_DFL);
+        signal(SIGTERM,SIG_DFL);
+        alarm(0);
+        return diag_peer_daemon();
+    }
     if((argc!=3 && argc!=4) || !bt10_probe_mac(argv[1],mac) || strcmp(mac,argv[1]) ||
        !bt10_diag_job(argv[2])) return 2;
     umask(077);

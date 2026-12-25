@@ -130,6 +130,27 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
 #undef fopen
 #undef open
 #undef access
+/* Transport has independent socket and TLS tests. Only stub the handoff. */
+static int peer_failure;
+struct diag_peer {int running;};
+static struct diag_peer peer_stub;
+struct diag_peer *diag_peer_start(const char *node,uint32_t addr,const char **reason)
+{
+    assert(!strcmp(node,"02:AA:BB:CC:DD:00") && addr && !peer_stub.running);
+    if(peer_failure){*reason="peer_authentication_failed";return NULL;}
+    peer_stub.running=1;
+    return &peer_stub;
+}
+int diag_peer_finish(struct diag_peer *p,char *buf,const char **reason)
+{
+    assert(p==&peer_stub && p->running);
+    p->running=0;
+    if(!buf) return -1;
+    *reason="ok";
+    strcpy(buf,"source=RE node=02:AA:BB:CC:DD:00\n");
+    return 0;
+}
+int diag_peer_daemon(void){ abort(); }
 static void write_sample(const char *p,const char *body){
     FILE *f=fopen(p,"w");assert(f);fputs(body,f);assert(!fclose(f));assert(!chmod(p,0600));
 }
@@ -139,6 +160,7 @@ static void reset_case(void)
     sec=1000;which=ZERO;calls=map_gets=0;offline=remote_replaced=sleep_count=0;
     memset(queries,0,sizeof(queries));memset(sta_reads,0,sizeof(sta_reads));
     memset(&table,0,sizeof(table));
+    memcpy(table.ipAddr[1],(unsigned char[]){192,168,8,5},4);
     table.count=2;table.reportStartTime[1]=990;table.level[1]=1;table.activePath[1]=512;
     memcpy(table.sta6g[1],candidate(0).octet,6);
     memcpy(table.realMacAddr[1],candidate(2).octet,6);
@@ -261,7 +283,19 @@ int main(void)
 {
     umask(077);
     check_deltas();
+    reset_case();
+    memcpy(table.ipAddr[0],(unsigned char[]){192,168,8,1},4);
+    uint32_t addr=diag_peer_table_cap(mac);
+    assert(!memcmp(&addr,table.ipAddr[0],4));
+    table.reportStartTime[1]=1;
+    assert(!diag_peer_table_cap(mac));
+    table.reportStartTime[1]=990;
+    memcpy(table.ipAddr[1],table.ipAddr[0],4);
+    assert(!diag_peer_table_cap(mac));
     reset_case(); check_case("done","ps_history","unavailable=identity");
+    reset_case(); peer_failure=1;
+    check_case("partial","PEER state=unavailable reason=peer_authentication_failed","source=RE node=");
+    peer_failure=0;
     reset_case(); which=SCB_ZERO; check_case("partial","address=zero","SECRET");
     reset_case(); offline=1; check_case("partial","CFG unavailable","=== sample 4");
     reset_case(); table.activePath[1]=2; check_case("partial","skipped=no_direct","TID_GET");

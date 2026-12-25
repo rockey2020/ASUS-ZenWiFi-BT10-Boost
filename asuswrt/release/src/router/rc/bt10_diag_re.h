@@ -1,0 +1,343 @@
+#ifndef BT10_DIAG_RE_H
+#define BT10_DIAG_RE_H
+
+/* Node-side observation only. wlN in STA mode is the uplink, wlN.X
+ * can be a local AP. Never enumerate its clients. The AP BSSID, not
+ * the default gateway's MAC, identifies the upstream association. */
+struct dre_path {
+    int primary, map;
+    unsigned connected, forwarding, valid;
+    bdr_mac bssid[3];
+};
+
+static int dre_unit(const char *key)
+{
+    const char *s=nvram_get(key);
+    return s && !strncmp(s,"wl",2) && s[2]>='0' && s[2]<='2' && !s[3] ? s[2]-'0':-1;
+}
+
+static int dre_listed(const char *key,const char *dev)
+{
+    const char *s=nvram_get(key);
+    while(s && *s){
+        s+=strspn(s," ");
+        size_t n=strcspn(s," ");
+        if(n==strlen(dev) && !memcmp(s,dev,n)) return 1;
+        s+=n;
+    }
+    return 0;
+}
+
+static void dre_radio(FILE *out,struct dre_path *p,int u)
+{
+    struct bdr_table *t=&bdr.tab[u];
+    char *dev=t->dev,leaf[64];
+    int id=-1,ap=-1;
+    t->id=-1;
+    snprintf(dev,sizeof(t->dev),"wl%d",u);
+    int listed=dre_listed("sta_ifnames",dev),phy=dre_listed("sta_phy_ifnames",dev);
+    int unit_rc=wl_ioctl(dev,WLC_GET_INSTANCE,&id,sizeof(id));
+    int mode_rc=wl_ioctl(dev,WLC_GET_AP,&ap,sizeof(ap));
+    snprintf(leaf,sizeof(leaf),"brif/%s/port_no",dev);
+    long long port=counter("br0",leaf);
+    snprintf(leaf,sizeof(leaf),"brif/%s/state",dev);
+    long long state=counter("br0",leaf);
+    int forward=port>0 && state==BR_STATE_FORWARDING && counter(dev,"ifindex")>0;
+    fprintf(out,"RE_PORT unit=%d band=%s dev=%s instance=%d instance_rc=%d ap=%d mode_rc=%d "
+        "sta_ifnames=%d sta_phy_ifnames=%d br0_port=%lld state=%lld forwarding=%d\n",u,
+        u==0?"6":u==1?"5":"2.4",dev,id,unit_rc,ap,mode_rc,listed,phy,port,state,forward);
+    netdev(out,dev);
+    if(unit_rc || mode_rc || id!=u || (ap!=1 && ap!=0)){
+        fprintf(out,"PARENT unit=%d unavailable=interface_or_mode\n",u);
+        bdr.partial=1;
+        return;
+    }
+    if(ap){
+        fprintf(out,"PARENT unit=%d skipped=AP_mode\n",u);
+        if(u==p->primary) bdr.partial=1;
+        return;
+    }
+    if(!listed || !phy) bdr.partial=1;
+    if(!listed && !phy && u!=p->primary){
+        fprintf(out,"PARENT unit=%d skipped=unlisted_STA\n",u);
+        return;
+    }
+    if(forward) p->forwarding|=1u<<u;
+    bdr_mac ea={{0}};
+    int rc=wl_ioctl(dev,WLC_GET_BSSID,&ea,sizeof(ea));
+    if(rc || !bdr_valid(&ea)){
+        struct { uint32 count; bdr_mac ea; } list={.count=1};
+        int empty=rc ? !wl_ioctl(dev,WLC_GET_ASSOCLIST,&list,sizeof(list)) && !list.count:bdr_zero(&ea);
+        fprintf(out,"PARENT unit=%d bssid_rc=%d status=%s\n",u,rc,empty?"not_associated":"unknown");
+        if(!empty || forward || u==p->primary) bdr.partial=1;
+        return;
+    }
+    p->connected|=1u<<u;
+    p->bssid[u]=bdr.cfg[u]=ea;
+    struct bdr_station *s=&t->sta;
+    bdr_station_read(u,&ea,"BSSID",s);
+    sta_info_t *v=&s->v;
+    scb_val_t rssi={0};
+    rssi.ea=ea;
+    int rrc=wl_ioctl(dev,WLC_GET_RSSI,&rssi,sizeof(rssi));
+    int rate=0,rate_rc=wl_ioctl(dev,WLC_GET_RATE,&rate,sizeof(rate));
+    fprintf(out,"PARENT unit=%d BSSID=" MAC_FMT " rssi_rc=%d",u,MAC_ARG(ea.octet),rrc);
+    int signal=(int32_t)rssi.val;
+    if(!rrc && signal<0 && signal>-127) fprintf(out," rssi_dbm=%d",signal);
+    else fputs(" rssi_dbm=unavailable",out);
+    if(!rate_rc && rate>0) fprintf(out," rate_500kbps=%d\n",rate);
+    else fprintf(out," rate_500kbps=unavailable rate_rc=%d\n",rate_rc);
+    if(v->len>=offsetof(sta_info_t,peer_mld)+sizeof(v->peer_mld) &&
+       bdr_eq(&v->ea,&ea) && (v->flags&WL_STA_ASSOC) && (v->aid&0x3fff))
+        p->valid|=1u<<u;
+    else bdr.partial=1;
+}
+
+/* A BSS-scoped INFO reply may contain only that interface. Verify
+ * same self-MLD, unit and STA mode. Do not substitute a unit for an ID. */
+static int dre_mapping(int u,bdr_info *root)
+{
+    bdr_info *local=bdr.tab[u].m;
+    int id=-1;
+    bdr_mac link={{0}};
+    if(!root || !bdr_valid(&root->self_mld_addr) || !root->enab || !root->mlo_active) return -1;
+    for(int k=0;k<2;k++){
+        bdr_info *m=k?local:root;
+        if(!m || (k && m==root)) continue;
+        if(!m->enab || !m->mlo_active || m->mld_unit!=root->mld_unit ||
+           !bdr_eq(&root->self_mld_addr,&m->self_mld_addr)) return -1;
+        int seen=0;
+        for(int i=0;i<m->num_links;i++){
+            wl_mlo_link_info_v1_t *l=&m->mli[i];
+            if(l->wlc_unit!=u) continue;
+            if(seen++ || l->bsscfg_unit || l->link_id>=8 ||
+               l->mode!=WL_MLO_LINK_MODE_STA || !bdr_valid(&l->link_addr) ||
+               (id>=0 && (id!=l->link_id || !bdr_eq(&link,&l->link_addr)))) return -1;
+            id=l->link_id;
+            link=l->link_addr;
+        }
+        if(!seen && (k || root->num_links!=1)) return -1;
+    }
+    return id;
+}
+
+/* Count disagreements without normalizing the driver rows. A good STA
+ * counter sample cannot by itself establish a valid TID/link mapping. */
+static void dre_evidence(FILE *out,int u)
+{
+    struct bdr_table *t=&bdr.tab[u];
+    int hits=0,wrong_id=0,wrong_peer=0,wrong_aid=0,other_ea=0,duplicates=0;
+    for(int k=0;k<3;k++){
+        bdr_info *m=bdr.tab[k].m;
+        int seen=0;
+        if(!m) continue;
+        for(int i=0;i<m->no_of_mlo_scb;i++){
+            bdr_row *r=&m->msi[i];
+            int same_group=bdr_valid(&bdr.mld) && bdr_eq(&r->peer_mld_addr,&bdr.mld);
+            if(!bdr_eq(&r->ea,&t->sta.ea)){
+                if(same_group && r->scb_link_id==t->id) other_ea++;
+                continue;
+            }
+            hits++;
+            if(seen++) duplicates++;
+            if(t->id>=0 && r->scb_link_id!=t->id) wrong_id++;
+            if(bdr_valid(&bdr.mld) && !same_group) wrong_peer++;
+            if((t->sta.v.aid&0x3fff) && ((r->aid^t->sta.v.aid)&0x3fff)) wrong_aid++;
+        }
+    }
+    fprintf(out,"RE_MSI unit=%d EA_rows=%d duplicate_in_table=%d other_id=%d "
+        "peer_not_parent_MLD=%d aid14_mismatch=%d same_group_and_id_other_EA=%d\n",
+        u,hits,duplicates,wrong_id,wrong_peer,wrong_aid,other_ea);
+}
+
+/* Select known counters from a private BHD snapshot. Never reproduce an
+ * arbitrary suffix, a downstream observer or unrelated configuration. */
+static int dre_fields(FILE *out,char *row,unsigned mask)
+{
+    static const char *const keys[]={
+        "tx_kbit","rx_kbit","q_kbit","rtt_us","backlog","drops","dt_ms","retry",
+        "prev_kbit","rate_kbit","air_busy","saved_kbit","coverage_pct","active_mask",
+        "rtt_p95_us","rtt_n","local_busy","tx_bytes","q_bytes","air_us","qos","coexist",
+        "cov30","cov_n","share_pct","filled","direct",NULL};
+    char *save=NULL,*s;
+    int state=0,reason=0,coverage=0,active=0;
+    for(s=strtok_r(row," ",&save);s;s=strtok_r(NULL," ",&save)){
+        char *v=strchr(s,'=');
+        if(!v || !v[1]) continue;
+        *v++=0;
+        if(!strcmp(s,"state") || !strcmp(s,"reason")){
+            if(strlen(v)>24 || v[strspn(v,"abcdefghijklmnopqrstuvwxyz-")]) continue;
+            if(!strcmp(s,"state")) state++;
+            else reason++;
+            fprintf(out," %s=%s",s,v);
+            continue;
+        }
+        const char *digits=v+(*v=='-');
+        if(!*digits || strlen(digits)>20 || digits[strspn(digits,"0123456789")]) continue;
+        for(int i=0;keys[i];i++) if(!strcmp(keys[i],s)){
+            if(!strcmp(s,"coverage_pct")) coverage++;
+            if(!strcmp(s,"active_mask") && strlen(v)==1 && *v>'0' && *v<='7' &&
+               !((unsigned)(*v-'0') & ~mask)) active++;
+            fprintf(out," %s=%s",s,v);
+            break;
+        }
+    }
+    fputc('\n',out);
+    return state==1 && reason==1 && coverage==1 && active==1;
+}
+
+/* Check the complete upstream group key emitted by bt10_bh_topology.
+ * Only the current primary's uplink may report the aggregate. A stale
+ * snapshot is labelled and never treated as evidence of current coverage. */
+static int dre_queue(FILE *out,const struct dre_path *p,int identity)
+{
+    char *text=read_snapshot(QUEUE_FILE),*save=NULL,*line=text?strtok_r(text,"\n",&save):NULL;
+    int ports=0,n=0,observations=0;
+    long long stamp=0;
+    char tail;
+    if(!line || sscanf(line,"uptime_ms=%lld ports=%d%c",&stamp,&ports,&tail)!=2 ||
+       stamp<=0 || ports<0 || ports>24){
+        fputs("RE_BHD unavailable=missing_or_invalid_snapshot\n",out);
+        free(text);
+        return 1;
+    }
+    long long age=mono_ms()-stamp;
+    int fresh=age>=0 && age<=6000;
+    unsigned found=0,rejected=0;
+    fprintf(out,"RE_BHD age_ms=%lld fresh=%d total_ports=%d direction=up\n",age,fresh,ports);
+    if(!identity || p->primary<0){
+        fputs("RE_BHD omitted=unverified_parent\n",out);
+        free(text);
+        return 1;
+    }
+    char group[32];
+    const char *fmt="u%02x%02x%02x%02x%02x%02x-%02x%02x%02x%02x%02x%02x-%x";
+    snprintf(group,sizeof(group),fmt,MAC_ARG(p->bssid[p->primary].octet),MAC_ARG(bdr.mld.octet),p->connected&7u);
+    while((line=strtok_r(NULL,"\n",&save)) && n++<24){
+        char dev[16],id[32];
+        unsigned links;
+        if(!strncmp(line,"node ",5)){ observations++; continue; }
+        if(strncmp(line,"up ",3)) continue;
+        if(strlen(line)>1024 || line[strspn(line,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ =.-")] ||
+           sscanf(line,"up dev=%15s links=%u group=%31s",dev,&links,id)!=3 ||
+           strcmp(id,group) || links!=(unsigned)__builtin_popcount(p->connected) ||
+           strncmp(dev,"wl",2) || dev[2]<'0' || dev[2]>'2' || dev[3]){
+            rejected++;
+            continue;
+        }
+        unsigned bit=1u<<(dev[2]-'0');
+        if(!(bit&p->connected&p->forwarding) || (found&bit)){
+            rejected++;
+            continue;
+        }
+        found|=bit;
+        fprintf(out,"RE_BHD fresh=%d up dev=%s links=%u group=%s",fresh,dev,links,id);
+        if(!dre_fields(out,line,p->connected)) rejected++;
+    }
+    fprintf(out,"RE_BHD selected_units=0x%x rejected_up=%u\n",found,rejected);
+    if(!found) fputs("RE_BHD unavailable=no_matching_uplink\n",out);
+    free(text);
+    return !fresh || !found || rejected || n>24 || n!=ports+observations;
+}
+
+static int diag_re_snapshot(FILE *out,int round)
+{
+    static struct delta previous[3];
+    static int last_round;
+    struct dre_path p={0};
+    memset(&bdr,0,sizeof(bdr));
+    bdr.out=out;
+    const char *role=nvram_get("re_mode");
+    if(round<=1 || last_round!=round-1 || !role || strcmp(role,"1"))
+        memset(previous,0,sizeof(previous));
+    last_round=round;
+    if(!role || strcmp(role,"1")){
+        fputs("RE unavailable=not_a_node\n",out);
+        return 1;
+    }
+    p.primary=dre_unit("amas_ifname");
+    p.map=dre_unit("mlo_map");
+    fprintf(out,"RE round=%d amas_unit=%d mlo_map_unit=%d source=STA tx_direction=up\n",round,p.primary,p.map);
+    netdev(out,"br0");
+    for(int u=0;u<3;u++) dre_radio(out,&p,u);
+    int multi=__builtin_popcount(p.connected)>1;
+    int anchor=p.primary>=0 && (p.connected&(1u<<p.primary));
+    int mapped=p.map>=0 && (p.connected&(1u<<p.map));
+    int conflict=0;
+    bdr_mac mld={{0}};
+    for(int u=0;u<3;u++) if(p.valid&(1u<<u)){
+        bdr_mac *peer=&bdr.tab[u].sta.v.peer_mld;
+        if(!bdr_valid(peer)){
+            if(multi || !bdr_zero(peer)) conflict=1;
+            continue;
+        }
+        if(bdr_valid(&mld) && !bdr_eq(&mld,peer)) conflict=1;
+        mld=*peer;
+    }
+    int mlo=multi || bdr_valid(&mld);
+    if(mlo){
+        fputs("RE_INFO MLI.BSSID=local_STA_address PARENT.BSSID=upstream_AP\n",out);
+        for(int u=0;u<3;u++) if(p.connected&(1u<<u)) bdr_table_read(u);
+        if(!mapped || bdr_local(&mld)) conflict=1;
+    }
+    bdr.primary=mapped?p.map:anchor?p.primary:0;
+    if(!conflict) bdr.mld=mld;
+    unsigned ids=0;
+    for(int u=0;u<3;u++){
+        struct bdr_table *t=&bdr.tab[u];
+        if(!(p.connected&(1u<<u))) continue;
+        t->id=mlo && mapped ? dre_mapping(u,bdr.tab[p.map].m):-1;
+        if(mlo && t->id<0) conflict=1;
+        if(t->id>=0){
+            if(ids&(1u<<t->id)) conflict=1;
+            ids|=1u<<t->id;
+        }
+        for(int v=0;v<u;v++)
+            if(bdr_eq(&p.bssid[u],&p.bssid[v])) conflict=1;
+        if(!mlo && (p.valid&(1u<<u))) t->sta.status="associated-single";
+        fprintf(out,"RE_LINK unit=%d id=%d kind=%s\n",u,t->id,mlo?"MLI":"single_BSS0");
+        bdr_sta_report(u,&t->sta);
+        if(mlo) dre_evidence(out,u);
+    }
+    if(mlo){
+        for(int u=0;u<3;u++) if(bdr.tab[u].m) bdr_rows(u);
+        if(mapped && bdr_valid(&bdr.mld)){
+            for(int u=0;u<3;u++) if(p.connected&(1u<<u)){
+                bdr_stats(u,&bdr.mld);
+                bdr_mac *ea=&p.bssid[u];
+                if(bdr_eq(&bdr.mld,ea) || !bdr_confirmed(ea)) continue;
+                bdr_stats(p.map,ea);
+                if(p.map!=u) bdr_stats(u,ea);
+            }
+            bdr_tid();
+        } else fputs("RE SCB TID_GET skipped=no_unambiguous_parent_MLD\n",out);
+    }
+    for(int u=0;u<3;u++) if(p.connected&(1u<<u)){
+        bdr_mac check={{0}};
+        if(wl_ioctl(bdr.tab[u].dev,WLC_GET_BSSID,&check,sizeof(check)) ||
+           !bdr_eq(&check,&p.bssid[u]) || bdr_local(&check)){
+            fprintf(out,"RE_LINK unit=%d unavailable=BSSID_changed_or_unverified\n",u);
+            conflict=1;
+        }
+    }
+    int identity=anchor && !conflict && p.valid==p.connected && (!mlo || bdr_valid(&bdr.mld));
+    fprintf(out,"RE_PATH connected_units=0x%x verified_STA_units=0x%x forwarding_units=0x%x "
+        "link_ids=0x%x parent_MLD=" MAC_FMT " station_identity=%s\n",p.connected,p.valid,p.forwarding,
+        ids,MAC_ARG(bdr.mld.octet),identity?"consistent":"unverified");
+    if(!identity || !(p.forwarding&(1u<<p.primary))) bdr.partial=1;
+    for(int u=0;u<3;u++){
+        if(!identity || !(p.valid&(1u<<u))){
+            memset(&previous[u],0,sizeof(previous[u]));
+            if(p.connected&(1u<<u)) fprintf(out,"DELTA path=parent unit=%d unavailable=parent_identity\n",u);
+            continue;
+        }
+        struct bdr_table *t=&bdr.tab[u];
+        if(!(t->sta.v.flags&WL_STA_SCBSTATS)) bdr.partial=1;
+        delta(out,"parent",u,mlo?t->id:0,&previous[u],&t->sta.v);
+    }
+    bdr.partial|=dre_queue(out,&p,identity);
+    fprintf(out,"RE_END partial=%d\n",bdr.partial);
+    return bdr.partial || ferror(out);
+}
+
+#endif

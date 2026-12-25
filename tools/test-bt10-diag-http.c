@@ -216,6 +216,14 @@ int main(void)
 	o = post(STATUS, query, NULL);
 	assert(json_object_object_length(o) == 5 && !strcmp(bt10_diag_str(o,"state"), "running"));
 	json_object_put(o);
+	for(int i=0;i<3;i++){
+		const char *states[]={"done","partial","unavailable"};
+		snprintf(other,sizeof(other),"CAP\nPEER state=%s reason=test\n",states[i]);
+		assert(bt10_diag_write(NODE,token,i?"partial":"done",3,other,tick));
+		o=post(STATUS,query,NULL);
+		assert(!strcmp(bt10_diag_str(o,"peer_state"),states[i]));
+		json_object_put(o);
+	}
 	assert(bt10_diag_write(NODE,token,"partial",2,"one\n\"two\"\t/",tick));
 	snprintf(other, sizeof(other), "%s&job=%s", ALT, token);
 	post(STATUS, other, "expired");

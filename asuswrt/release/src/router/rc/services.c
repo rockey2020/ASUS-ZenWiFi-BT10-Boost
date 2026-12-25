@@ -12876,6 +12876,16 @@ start_aura_rgb_sw(void)
 #endif
 
 #ifdef BT10
+/* Independent of shaping, including when the user disables QoS. */
+void check_bt10_diag(void)
+{
+	char *argv[] = { "/usr/sbin/bt10-diag", "--node", NULL };
+	pid_t pid;
+	if (nvram_match("re_mode", "1") && !nvram_match("no_service", "1") &&
+	    !f_exists("/var/run/bt10-diag.stop") && !pids("bt10-diag"))
+		_eval(argv, NULL, 0, &pid);
+}
+
 /* The service owns only verified wireless egress queues on CAP and RE.
  * Keep the shutdown interlock across the watchdog's asynchronous checks. */
 void check_bt10_bh_qos(void)
@@ -13380,6 +13390,10 @@ start_services(void)
 	start_tempsense();
 #endif
 #ifdef BT10
+	unlink("/var/run/bt10-diag.stop");
+	check_bt10_diag();
+#endif
+#ifdef BT10
 	start_bt10_bh_qos();
 #endif
 
@@ -13389,6 +13403,10 @@ start_services(void)
 void
 stop_services(void)
 {
+#ifdef BT10
+	f_write_string("/var/run/bt10-diag.stop", "1", 0, 0600);
+	killall("bt10-diag", SIGTERM);
+#endif
 #ifdef BT10
 	stop_bt10_bh_qos();
 #endif

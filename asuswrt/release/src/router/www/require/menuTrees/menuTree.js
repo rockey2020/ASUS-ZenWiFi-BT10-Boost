@@ -986,5 +986,18 @@ define(function(){
 		});
 	}
 
+	// BT10_WIRELESS_DIAG_BEGIN
+	if (based_modelid === "BT10" && re_mode !== "1" && (isSwMode("RT") || isSwMode("ap"))) {
+		menuTree.list.forEach(function (item) {
+			if (item.index !== "menu_NekworkTool") return;
+			var smart = item.tab.findIndex(function (tab) { return tab.url === "Advanced_Smart_Connect.asp"; });
+			if (smart >= 0) item.tab.splice(smart + 1, 0, {
+				url: "Main_WirelessDiag_Content.asp",
+				tabName: /^(CN|TW|ZH)/i.test(ui_lang) ? "无线诊断" : "Wireless Diagnostics"
+			});
+		});
+	}
+	// BT10_WIRELESS_DIAG_END
+
 	return menuTree;
 });
