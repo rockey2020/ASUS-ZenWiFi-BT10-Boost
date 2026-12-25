@@ -1,0 +1,11 @@
+.git/
+
+.AppleDouble
+.DS_Store
+.LSOverride
+Desktop.ini
+Thumbs.db
+ehthumbs.db
+
+.idea/
+.vscode/*
