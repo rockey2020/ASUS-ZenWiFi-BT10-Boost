@@ -612,6 +612,7 @@ static void bdr_stats(int u,const bdr_mac *addr)
 			int aux_ea_fault = u == bdr.primary &&
 				bdr_valid(&bdr.tab[bdr.primary].sta.ea) &&
 				!bdr_eq(addr, &bdr.tab[bdr.primary].sta.ea) &&
+				!bdr_eq(addr, &bdr.mld) &&
 				(rc == -EFAULT || err == EFAULT);
 			if (aux_unsup) bdr_put("unavailable expected=aux-unsupported\n");
 			else if (sta_unsup) bdr_put("unavailable expected=sta-unsupported\n");

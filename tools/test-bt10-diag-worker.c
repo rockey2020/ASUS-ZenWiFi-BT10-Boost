@@ -291,10 +291,60 @@ static void check_deltas(void)
         "tx_success=22 tx_retries=8 tx_exhausted=2 rx_packets=50 retry_pct=25.000");
     puts("PASS worker DELTA: six counter rollbacks, reassociation, identity loss, fresh baselines, timing and retry threshold");
 }
+
+static unsigned count_prefix(const char *text,const char *prefix)
+{
+    unsigned n=0;
+    size_t plen=strlen(prefix);
+    for(const char *p=text;*p;){
+        if(!strncmp(p,prefix,plen)) n++;
+        const char *nl=strchr(p,'\n');
+        if(!nl) break;
+        p=nl+1;
+    }
+    return n;
+}
+
+static void check_overlong_interrupts(void)
+{
+    char pad[620], split_pad[495], buf[8192];
+    memset(pad,'x',sizeof(pad)-1);
+    pad[sizeof(pad)-1]=0;
+    /* Make "crossbow_socket" straddle byte 511 of row[512]. */
+    memset(split_pad,'z',sizeof(split_pad)-1);
+    split_pad[sizeof(split_pad)-1]=0;
+
+    FILE *f=fopen("interrupts","w");
+    assert(f);
+    fprintf(f,"           CPU0       CPU1 %s CPU_TAIL\n",pad);
+    fprintf(f," 99:          1          2     GICv2  %s_bowl_timer\n",pad);
+    fprintf(f," 41:         11         22     GICv2  %s, wl1\n",pad);
+    fprintf(f," 42:  1  2  %s crossbow_socket\n",split_pad);
+    fprintf(f," 43:         33         44     GICv2  wl0, %s, archer_cpu\n",pad);
+    fprintf(f," 44:         55         66     GICv2  dhd0\n");
+    assert(!fclose(f) && !chmod("interrupts",0600));
+
+    memset(buf,0,sizeof(buf));
+    FILE *out=fmemopen(buf,sizeof(buf),"w");
+    assert(out);
+    irq_snapshot(out,0);
+    assert(!fclose(out));
+
+    /* Exactly 1 IRQ_CPUS and 4 IRQ rows (41, 42, 43, 44); 99 dropped, zero split/duplicate rows. */
+    assert(count_prefix(buf,"IRQ_CPUS ")==1);
+    assert(count_prefix(buf,"IRQ ")==4);
+    assert(!strstr(buf,"99:") && !strstr(buf,"bowl_timer") && !strstr(buf,"CPU_TAIL"));
+    assert(strstr(buf,"IRQ 41: 11 22 GICv2 ") && strstr(buf," ... ") && strstr(buf,"wl1\n"));
+    assert(strstr(buf,"IRQ 42: 1 2 ") && strstr(buf,"crossbow_socket\n"));
+    assert(strstr(buf,"IRQ 43: 33 44 GICv2 wl0,") && strstr(buf,"archer_cpu\n"));
+    assert(strstr(buf,"IRQ 44: 55 66 GICv2 dhd0\n"));
+    puts("PASS overlong /proc/interrupts: header/row draining, boundary split match, head+tail preservation and zero split rows");
+}
 int main(void)
 {
     umask(077);
     check_deltas();
+    check_overlong_interrupts();
     reset_case();
     memcpy(table.ipAddr[0],(unsigned char[]){192,168,8,1},4);
     uint32_t addr=diag_peer_table_cap(mac);

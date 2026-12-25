@@ -8,7 +8,7 @@ enum scenario {
 	DUP_TID,UNKNOWN,NO_PRIMARY,RE_MODE,LIMIT,MANY,TRUNCATED,DUP_LIST,CFG_CONFLICT,
 	SCB_BAD,SCB_ZERO,GET_FAIL,STA_WRONG_EA,SHORT_INFO,TID_FLAGS,TID_BAD_MASK,
 	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS,REAL_IMPL103,
-	TID_DEFAULT
+	TID_DEFAULT,MLD_FAULT_DIFF_EA
 };
 static enum scenario which;
 static unsigned calls,queries[3],sta_reads[3],map_gets;
@@ -71,7 +71,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 {
 	int u=radio_id(dev);
 	uint16_t hdr[2];
-	bdr_mac mld=key(9);
+	bdr_mac mld=which==MLD_FAULT_DIFF_EA ? key(8) : key(9);
 	memset(out,0,len);
 	if (!strcmp(name,"sta_info")) {
 		sta_info_t *v=out;
@@ -175,8 +175,17 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		bdr_scb *s=out;
 		assert(size==12 && hdr[1]==6 && len==1536);
 		unsigned char *q=input;
-		assert(!q[10] && !q[11] && (q[9]==9 || (q[9]==4 && u!=2) || (q[9]==0 && u!=1)));
+		assert(!q[10] && !q[11] && (q[9]==mld.octet[5] || (q[9]==9 && u==0) || (q[9]==4 && u!=2) || (q[9]==0 && u!=1)));
 		queries[u]++;
+		if (which==MLD_FAULT_DIFF_EA) {
+			if (u != 0) { errno=EOPNOTSUPP; return -EOPNOTSUPP; }
+			if (q[9] != 9) { errno=EFAULT; return -EFAULT; }
+			s->ver=2; s->len=sizeof(*s); s->active_link_bmp=7;
+			s->mld_addr=mld;
+			s->rssi_perlink[0].rssi_window_sz=1;
+			s->rssi_perlink[0].rssi_window[0]=-55;
+			return 0;
+		}
 		if (which==REAL_IMPL103) {
 			if (u != 0) { errno=EOPNOTSUPP; return -EOPNOTSUPP; }
 			if (q[9] != 9) { errno=EFAULT; return -EFAULT; }
@@ -204,7 +213,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		if (which==STATS) s->mld_addr=key(236);
 		return 0;
 	}
-	static const unsigned char expected[44]={1,0,38,0,1,0,14,0,0,8,0,0,2,0xaa,0xbb,0xcc,0xdd,9};
+	unsigned char expected[44]={1,0,38,0,1,0,14,0,0,8,0,0,2,0xaa,0xbb,0xcc,0xdd,9};
+	expected[17]=mld.octet[5];
 	assert(!u && size==44 && len==256 && !memcmp(input,expected,44) && !map_gets++);
 	wl_mlo_t2l_map_iov_t *v=out;
 	v->version=1;
@@ -294,7 +304,8 @@ int main(void)
 		{ETH_ALIAS,0,"dev=eth5"},{ETH_DUP,1,"unavailable=role"},{NO_PEER,0,"scope=bss"},
 		{STA_FAIL,1,"io_errors=1"},{MAX_CALLS,1,"RADIO done GETs=77"},
 		{REAL_IMPL103,0,"RADIO done GETs=32 partial=0"},
-		{TID_DEFAULT,0,"TID_DEFAULT all_tids=0xff scope=bss"}
+		{TID_DEFAULT,0,"TID_DEFAULT all_tids=0xff scope=bss"},
+		{MLD_FAULT_DIFF_EA,1,"SCB u=0 query=02:AA:BB:CC:DD:08 rc=-"}
 	};
 	for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++) {
 		s=report_round(cases[i].id,cases[i].partial);
@@ -305,6 +316,14 @@ int main(void)
 		if (cases[i].id==STA_WRONG_EA) assert(strstr(s,"wrong_EA=1"));
 		if (cases[i].id==STATS) assert(!strstr(s," SCB_LINK"));
 		if (cases[i].id==SCB_ZERO) assert(strstr(s,"omitted=unverified-peer"));
+		if (cases[i].id==MLD_FAULT_DIFF_EA) {
+			const char *line = strstr(s, "SCB u=0 query=02:AA:BB:CC:DD:08 ");
+			assert(line && strstr(line, "unavailable\n") &&
+			       (!strstr(line, "expected=aux-ea-on-primary") ||
+			        strstr(line, "unavailable\n") < strstr(line, "expected=aux-ea-on-primary")));
+			assert(strstr(s, "SCB u=0 query=02:AA:BB:CC:DD:04 ") &&
+			       strstr(s, "expected=aux-ea-on-primary"));
+		}
 		if (cases[i].id==REAL_IMPL103) {
 			assert(strstr(s,"source=assoc16 status=ok rc=0"));
 			assert(strstr(s,"expected=1 id=0 id_match=no primary_id_match=yes"));

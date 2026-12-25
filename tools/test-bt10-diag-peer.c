@@ -7,7 +7,8 @@ static char group[34]="unit-test";
 static char testkey[68]="fixture-not-a-router-credential";
 static char node[18]="02:AA:BB:CC:DD:00";
 static int kind;
-enum { OK, PARTIAL, BAD_SECRET, BAD_MAC, ROTATED, BAD_SOURCE, EMPTY_REPLY, LONG_REPLY, NUL_REPLY, BAD_ID, STALL, WRONG_ROLE, LIMIT, CHANGED_IP };
+enum { OK, PARTIAL, BAD_SECRET, BAD_MAC, ROTATED, BAD_SOURCE, EMPTY_REPLY, LONG_REPLY, NUL_REPLY, BAD_ID, STALL, WRONG_ROLE, LIMIT, CHANGED_IP, SLOW_SEND };
+_Static_assert(D_REPLY_MS == 9000, "CAP/RE reply timeout alignment");
 uint32_t diag_peer_table_cap(const char *m){ (void)m;return 0; }
 char *get_lan_hwaddr(void){ return node; }
 char *nvram_get(const char *name)
@@ -24,7 +25,7 @@ int diag_peer_sample(const char *mac,char *buf)
     assert(!strcmp(mac,node));
     assert(kind!=BAD_SECRET && kind!=BAD_MAC);
     if(kind==ROTATED) testkey[0]='!';
-    if(kind==LIMIT){memset(buf,'x',DIAG_RE_LIMIT);return 0;}
+    if(kind==LIMIT || kind==SLOW_SEND){memset(buf,'x',DIAG_RE_LIMIT);return 0;}
     strcpy(buf,"source=RE\nRE_BHD up\n");
     return kind==PARTIAL;
 }
@@ -44,6 +45,11 @@ static void check(int mode)
     kind=mode;
     int f[2],status;
     assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0,f));
+    if(mode==SLOW_SEND){
+        int small=4096;
+        setsockopt(f[0],SOL_SOCKET,SO_RCVBUF,&small,sizeof(small));
+        setsockopt(f[1],SOL_SOCKET,SO_SNDBUF,&small,sizeof(small));
+    }
     struct diag_peer p={.addr=inet_addr("192.168.8.1")};
     strcpy(p.mac,node);
     assert(d_key(node,p.secret));
@@ -57,7 +63,7 @@ static void check(int mode)
         else {
             if(mode==BAD_SOURCE) p.addr=inet_addr("192.168.8.10");
             int sent=d_serve(&p);
-            assert(sent==(mode==OK || mode==PARTIAL || mode==LIMIT));
+            assert(sent==(mode==OK || mode==PARTIAL || mode==LIMIT || mode==SLOW_SEND));
         }
         d_close(&p);
         _exit(0);
@@ -73,9 +79,10 @@ static void check(int mode)
         strcpy(mac,node);
         if(mode==BAD_MAC) mac[16]='1';
         assert(d_io(&p,1,mac,D_REQ,until));
+        if(mode==SLOW_SEND) usleep(3200000);
         int rc=d_recv(&p,reply,&why);
         if(mode==OK || mode==PARTIAL) assert(rc==mode && !strcmp(reply,"source=RE\nRE_BHD up\n"));
-        else if(mode==LIMIT) assert(!rc && strlen(reply)==DIAG_RE_LIMIT);
+        else if(mode==LIMIT || mode==SLOW_SEND) assert(!rc && strlen(reply)==DIAG_RE_LIMIT);
         else assert(rc<0 && why);
         free(reply);
     }
@@ -89,7 +96,7 @@ int main(void)
     unsigned char a[D_SIZE],b[D_SIZE];
     assert(d_key(node,a));
     assert(d_key("02:AA:BB:CC:DD:02",b) && memcmp(a,b,sizeof(a)));
-    for(int i=0;i<=CHANGED_IP;i++) check(i);
+    for(int i=0;i<=SLOW_SEND;i++) check(i);
     group[0]=0;
     assert(!d_key(node,a));
     strcpy(group,"test");

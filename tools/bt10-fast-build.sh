@@ -77,11 +77,41 @@ exec docker run -i --rm --platform "$DOCKER_PLATFORM" \
     -e "SOURCE_MODE=$SOURCE_MODE" \
     -e "BOOTSTRAP_ONLY=$BOOTSTRAP_ONLY" \
     -e "SKIP_VERIFY=$SKIP_VERIFY" \
+    -e "HOST_SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-}" \
     "$IMAGE_NAME" bash -s <<'CONTAINER_EOF'
 set -euo pipefail
 
 T_TOTAL_START=$(date +%s)
 NPROC=$(nproc)
+
+# Serialize concurrent fast builds sharing /cache (sdk, sysroot-libs, ccache).
+mkdir -p /cache
+exec 9>/cache/.build.lock
+if ! flock -n 9; then
+    echo "==> [lock] Waiting for exclusive lock on /cache/.build.lock..."
+    flock -x 9
+fi
+
+BUILD_TMP=$(mktemp -d /tmp/bt10-build.XXXXXX)
+OUT_TMP_PKGTB=""
+OUT_TMP_SHA=""
+cleanup() {
+    local rc=$?
+    rm -rf "${BUILD_TMP:-}" || true
+    if [[ -n "${OUT_TMP_PKGTB:-}" ]]; then rm -f "$OUT_TMP_PKGTB" || true; fi
+    if [[ -n "${OUT_TMP_SHA:-}" ]]; then rm -f "$OUT_TMP_SHA" || true; fi
+    return "$rc"
+}
+trap cleanup EXIT
+
+SRC_SNAP="$BUILD_TMP/src"
+STAGE_ROOTFS="$BUILD_TMP/rootfs"
+VERIFY_DIR="$BUILD_TMP/verify"
+SORT_FILE="$BUILD_TMP/bt10.sort"
+ROOTFS_IMG="$BUILD_TMP/rootfs.img"
+OUTER_ITS="$BUILD_TMP/outer.its"
+MAKE_LOG="$BUILD_TMP/make.log"
+mkdir -p "$SRC_SNAP" "$STAGE_ROOTFS" "$VERIFY_DIR"
 
 BASELINE_VER="asus-2026.10"
 BASELINE_NAME="BT10_3.0.0.6_102_39437-sb11410-${BASELINE_VER}_nand_squashfs.pkgtb"
@@ -89,6 +119,7 @@ BASELINE_URL="https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/dow
 BASELINE_SHA="6d9326ffe833867de98da936f80c590845f1861fffe5b75c0d202c54d9b72611"
 BASELINE_DIR="/cache/baseline/${BASELINE_VER}"
 BASELINE_PKGTB="${BASELINE_DIR}/${BASELINE_NAME}"
+MAX_PKGTB_BYTES=67108864
 
 TC_DIR="/cache/am-toolchains"
 TC_SHA="534d20bd56e90838e4aeeacfcd9cb80199545ac1"
@@ -103,6 +134,13 @@ CCACHE_BIN="/cache/ccache-bin"
 export CCACHE_DIR="/cache/ccache"
 export LC_ALL=C LANG=C CONFIG_SHELL=/bin/bash
 
+if [[ "$SOURCE_MODE" == "head" ]]; then
+    SOURCE_DATE_EPOCH=$(git -C /work log -1 --format=%ct HEAD)
+else
+    SOURCE_DATE_EPOCH="${HOST_SOURCE_DATE_EPOCH:-$(git -C /work log -1 --format=%ct HEAD)}"
+fi
+export SOURCE_DATE_EPOCH
+
 mkdir -p "$BASELINE_DIR" /cache/bin "$CCACHE_DIR" "$CCACHE_BIN"
 
 # ---------------------------------------------------------------------------
@@ -110,7 +148,7 @@ mkdir -p "$BASELINE_DIR" /cache/bin "$CCACHE_DIR" "$CCACHE_BIN"
 # ---------------------------------------------------------------------------
 T_BOOT_START=$(date +%s)
 
-# 0a. Baseline .pkgtb, boot.itb, rootfs-template, and non-glibc sysroot libs
+# 0a. Baseline .pkgtb, boot.itb, rootfs-template, and baseline-pinned sysroot libs
 if [[ ! -f "$BASELINE_PKGTB" ]] || ! echo "$BASELINE_SHA  $BASELINE_PKGTB" | sha256sum -c --status -; then
     echo "==> [bootstrap] Downloading baseline ${BASELINE_NAME}..."
     curl -fL --retry 3 -o "${BASELINE_PKGTB}.part" "$BASELINE_URL"
@@ -127,8 +165,8 @@ if [[ ! -f "$BASELINE_DIR/boot.itb" || ! -d "$BASELINE_DIR/rootfs-template/www" 
     unsquashfs -d "$BASELINE_DIR/rootfs-template" "$BASELINE_DIR/rootfs.img" >/dev/null
 fi
 
-if [[ ! -f "$SYSROOT_LIBS/.ready" ]]; then
-    echo "==> [bootstrap] Indexing non-glibc vendor shared libraries..."
+if [[ "$(cat "$SYSROOT_LIBS/.ready" 2>/dev/null || true)" != "$BASELINE_SHA" ]]; then
+    echo "==> [bootstrap] Indexing non-glibc vendor shared libraries (${BASELINE_SHA:0:12})..."
     rm -rf "$SYSROOT_LIBS" && mkdir -p "$SYSROOT_LIBS"
     for d in "$BASELINE_DIR/rootfs-template/lib" "$BASELINE_DIR/rootfs-template/usr/lib"; do
         for f in "$d"/*.so "$d"/*.so.*; do
@@ -147,7 +185,7 @@ if [[ ! -f "$SYSROOT_LIBS/.ready" ]]; then
         unver="${base%%.so.*}.so"
         [[ -e "$SYSROOT_LIBS/$unver" ]] || ln -sf "$base" "$SYSROOT_LIBS/$unver"
     done
-    touch "$SYSROOT_LIBS/.ready"
+    printf '%s\n' "$BASELINE_SHA" > "$SYSROOT_LIBS/.ready"
 fi
 
 # 0b. Native bt10-mksquashfs (rebuilt only if source hash changes)
@@ -236,9 +274,18 @@ bt10-fast-hdrs:
 bt10-fast-shared:
 	+$(MAKE) -C shared -j$(NPROC) CC="$(FAST_CC)" LD="$(FAST_CC)"
 bt10-fast-rc:
-	+$(MAKE) -C rc -j$(NPROC) CC="$(FAST_CC)" LD="$(FAST_CC)" bt10-geo-update bt10-core bt10-probe bt10-diag bt10-bhd PB rc
+	@if [ -d rc/prebuild ]; then rsync -rlc rc/prebuild/ rc/; fi
+	+$(MAKE) -C rc -j$(NPROC) CC="$(FAST_CC)" LD="$(FAST_CC)" bt10-geo-update bt10-core bt10-probe bt10-diag bt10-bhd rc
 bt10-fast-httpd:
-	@cd httpd && rm -f wlioctl.h && ln -sf $(SRCBASE_DHD)/../components/wlioctl/include/wlioctl.h wlioctl.h && rm -f bcmwifi_rates.h && ln -sf $(SRCBASE_DHD)/shared/bcmwifi/include/bcmwifi_rates.h bcmwifi_rates.h && rm -f wlioctl_defs.h && ln -sf $(SRCBASE_DHD)/../components/wlioctl/include/wlioctl_defs.h wlioctl_defs.h
+	@cd httpd && for pair in \
+		"wlioctl.h:$(SRCBASE_DHD)/../components/wlioctl/include/wlioctl.h" \
+		"bcmwifi_rates.h:$(SRCBASE_DHD)/shared/bcmwifi/include/bcmwifi_rates.h" \
+		"wlioctl_defs.h:$(SRCBASE_DHD)/../components/wlioctl/include/wlioctl_defs.h"; do \
+		name=$${pair%%:*}; target=$${pair#*:}; \
+		if [ ! -L "$$name" ] || [ "$$(readlink "$$name")" != "$$target" ]; then \
+			ln -sfn "$$target" "$$name"; \
+		fi; \
+	done
 	+$(MAKE) -C httpd -j$(NPROC) CC="$(FAST_CC)" LD="$(FAST_CC)"
 EOF
 
@@ -262,22 +309,228 @@ if [[ ! -f "$SDK_ROUTER/openssl-1.1/include/openssl/opensslconf.h" || ! -f "$SDK
     make -C "$SDK_ROUTER/openssl-1.1" include/openssl/opensslconf.h >/dev/null
 fi
 
-ln -sfn openssl-1.1 "$SDK_ROUTER/openssl"
-ln -sfn curl "$SDK_ROUTER/curl-7.21.7"
-cp -f "$SDK_ROUTER/bwdpi_source/include/tdts/sysdeps/bcm6766-tmcfg.h" "$SDK_ROUTER/bwdpi_source/include/tdts/tmcfg.h"
-cp -f "$SDK_ROUTER/bwdpi_source/include/udb/sysdeps/bcm6766-tmcfg_udb.h" "$SDK_ROUTER/bwdpi_source/include/udb/tmcfg_udb.h"
+[[ -L "$SDK_ROUTER/openssl" && "$(readlink "$SDK_ROUTER/openssl")" == "openssl-1.1" ]] || ln -sfn openssl-1.1 "$SDK_ROUTER/openssl"
+[[ -L "$SDK_ROUTER/curl-7.21.7" && "$(readlink "$SDK_ROUTER/curl-7.21.7")" == "curl" ]] || ln -sfn curl "$SDK_ROUTER/curl-7.21.7"
+rsync -rlc "$SDK_ROUTER/bwdpi_source/include/tdts/sysdeps/bcm6766-tmcfg.h" "$SDK_ROUTER/bwdpi_source/include/tdts/tmcfg.h"
+rsync -rlc "$SDK_ROUTER/bwdpi_source/include/udb/sysdeps/bcm6766-tmcfg_udb.h" "$SDK_ROUTER/bwdpi_source/include/udb/tmcfg_udb.h"
+
+# One-time migration on warm /cache/sdk: rebuild compiled (non-prebuilt) rc/*.o
+# and BT10 binaries once so every object has a live .d header dependency file.
+if [[ ! -f "$SDK_DIR/.rc-mmd-v1" ]]; then
+    echo "==> [bootstrap] Seeding automatic .d header dependency tracking for rc/..."
+    for obj in "$SDK_ROUTER/rc"/*.o; do
+        [[ -e "$obj" ]] || continue
+        base=$(basename "$obj")
+        [[ -e "$SDK_ROUTER/rc/prebuild/$base" ]] && continue
+        rm -f "$obj"
+    done
+    rm -f "$SDK_ROUTER/rc/bt10-probe" "$SDK_ROUTER/rc/bt10-diag" "$SDK_ROUTER/rc/bt10-bhd"
+    touch "$SDK_DIR/.rc-mmd-v1"
+fi
 
 T_BOOT_END=$(date +%s)
 echo "==> [phase] bootstrap check: $((T_BOOT_END - T_BOOT_START))s"
 
 # ---------------------------------------------------------------------------
-# Phase 1: Sync BT10 sources into persistent /cache/sdk (preserving .o mtimes)
+# Phase 1: Diff coverage gate + sync BT10 sources (preserving symlinks & .o mtimes)
 # ---------------------------------------------------------------------------
 T_SYNC_START=$(date +%s)
-SRC_SNAP=$(mktemp -d /tmp/bt10-src.XXXXXX)
-STAGE_ROOTFS=$(mktemp -d /tmp/bt10-rootfs.XXXXXX)
-VERIFY_DIR=$(mktemp -d /tmp/bt10-verify.XXXXXX)
-trap 'rm -rf "$SRC_SNAP" "$STAGE_ROOTFS" "$VERIFY_DIR" /tmp/bt10.sort /tmp/rootfs.img /tmp/outer.its' EXIT
+
+# Anti-silent-drop gate: inspect every change under asuswrt/release/src/router/
+# relative to BASELINE_VER (works for both --source head and --source worktree).
+python3 - "$BASELINE_VER" "$SOURCE_MODE" <<'PYEOF'
+import fnmatch
+import hashlib
+import os
+import subprocess
+import sys
+
+baseline_ver, source_mode = sys.argv[1], sys.argv[2]
+prefix = "asuswrt/release/src/router/"
+
+
+def git_blob_oid(data: bytes, use_sha256: bool) -> str:
+    hdr = f"blob {len(data)}\0".encode("ascii")
+    h = hashlib.sha256() if use_sha256 else hashlib.sha1()
+    h.update(hdr)
+    h.update(data)
+    return h.hexdigest()
+
+
+def parse_name_status(args):
+    out = subprocess.check_output(["git", "-C", "/work"] + args)
+    items = []
+    parts = out.split(b"\0")
+    i = 0
+    while i < len(parts):
+        if not parts[i]:
+            i += 1
+            continue
+        status = parts[i].decode("ascii", "replace")
+        if status.startswith(("R", "C")):
+            if i + 2 >= len(parts):
+                break
+            old_p = parts[i + 1].decode("utf-8", "surrogateescape")
+            new_p = parts[i + 2].decode("utf-8", "surrogateescape")
+            items.append(("D", old_p))
+            items.append(("A", new_p))
+            i += 3
+        else:
+            if i + 1 >= len(parts):
+                break
+            p = parts[i + 1].decode("utf-8", "surrogateescape")
+            items.append((status[0], p))
+            i += 2
+    return items
+
+
+changed = {}
+for st, p in parse_name_status(["diff", "-z", "--name-status", f"{baseline_ver}..HEAD", "--", prefix]):
+    changed[p] = st
+
+if source_mode == "worktree":
+    # Identify macOS/Windows case-collision sibling blobs in HEAD so checkout
+    # overwrite artifacts under iptables-* do not false-fail --source worktree,
+    # while genuine edits or committed changes to iptables-* are still caught.
+    tree_out = subprocess.check_output(["git", "-C", "/work", "ls-tree", "-r", "-z", "HEAD", "--", prefix])
+    by_lower = {}
+    blob_of = {}
+    for entry in tree_out.split(b"\0"):
+        if not entry:
+            continue
+        meta, path_b = entry.split(b"\t", 1)
+        sha = meta.decode("ascii").split()[2]
+        path = path_b.decode("utf-8", "surrogateescape")
+        blob_of[path] = sha
+        by_lower.setdefault(path.lower(), []).append(path)
+
+    case_siblings = {
+        p: [s for s in group if s != p]
+        for group in by_lower.values()
+        if len(group) > 1
+        for p in group
+    }
+
+    use_sha256 = any(len(sha) == 64 for sha in blob_of.values())
+    for st, p in parse_name_status(["diff", "-z", "--name-status", "HEAD", "--", prefix]):
+        if st == "M" and p in case_siblings:
+            disk = os.path.join("/work", p)
+            if os.path.isfile(disk) and not os.path.islink(disk):
+                with open(disk, "rb") as f:
+                    disk_oid = git_blob_oid(f.read(), use_sha256)
+                if any(disk_oid == blob_of.get(sib) for sib in case_siblings[p]):
+                    continue
+        changed[p] = st
+
+    untracked = subprocess.check_output(
+        ["git", "-C", "/work", "ls-files", "-z", "--others", "--exclude-standard", "--", prefix]
+    )
+    for p_b in untracked.split(b"\0"):
+        if not p_b:
+            continue
+        p = p_b.decode("utf-8", "surrogateescape")
+        if p in blob_of:
+            continue
+        changed[p] = "A"
+
+# Explicit coverage rules matching Phase 1-4 of bt10-fast-build.sh.
+COVERED_EXACT = {
+    "shared/Makefile",
+    "rc/Makefile",
+    "httpd/Makefile",
+    "adguardhome/credentials.h",
+    "singbox/feeds/install.sh",
+    "singbox/feeds/NOTICE.txt",
+    "singbox/feeds/SHA256SUMS",
+    "singbox/feeds/feeds.json",
+    "singbox/qr/sbqr.js",
+    "singbox/qr/SHA256SUMS",
+    "singbox/squash-order.py",
+    "www/Advanced_SingBox.asp",
+    "www/Main_WirelessDiag_Content.asp",
+    "www/css/singbox.css",
+    "www/js/singbox.js",
+    "www/js/bt10-adguard.js",
+    "www/js/bt10-wireless-diag.js",
+    "www/require/menuTrees/menuTree.js",
+    "www/aimesh/aimesh_topology.html",
+}
+
+COVERED_GLOBS = (
+    "shared/*.c",
+    "shared/*.h",
+    "shared/sysdeps/broadcom/*.c",
+    "shared/sysdeps/broadcom/*.h",
+    "rc/*.c",
+    "rc/*.h",
+    "rc/sysdeps/broadcom/*.c",
+    "rc/sysdeps/broadcom/*.h",
+    "rc/prebuild/*.o",
+    "httpd/*.c",
+    "httpd/*.h",
+    "httpd/sysdeps/broadcom/*.c",
+    "httpd/sysdeps/broadcom/*.h",
+    "singbox/*.c",
+    "singbox/*.h",
+    "singbox/geo/*.c",
+    "singbox/geo/*.h",
+    "singbox/core/*.c",
+    "singbox/core/*.h",
+    "singbox/core/xz/*.h",
+    "singbox/feeds/*.srs",
+)
+
+NON_RUNTIME_EXACT = {
+    "www/Makefile",
+    "singbox/feeds/sync.py",
+    "singbox/feeds/test_sync.py",
+    "singbox/feeds/verify.py",
+    "singbox/feeds/SOURCES.md",
+    "singbox/feeds/.gitattributes",
+    "singbox/feeds/CC-BY-SA-4.0.txt",
+    "singbox/feeds/GPL-3.0.txt",
+}
+
+NON_RUNTIME_GLOBS = (
+    "singbox/feeds/source/*",
+    "singbox/tests/*",
+    "adguardhome/tests/*",
+)
+
+
+def is_covered(rel: str, st: str) -> bool:
+    if rel in NON_RUNTIME_EXACT or any(fnmatch.fnmatch(rel, g) for g in NON_RUNTIME_GLOBS):
+        return True
+    if st == "D":
+        return False
+    if rel in COVERED_EXACT:
+        return True
+    for g in COVERED_GLOBS:
+        # Restrict top-level single-* globs to not cross subdirectories
+        if rel.count("/") == g.count("/") and fnmatch.fnmatch(rel, g):
+            return True
+    return False
+
+
+uncovered = []
+for p in sorted(changed):
+    if not p.startswith(prefix):
+        continue
+    rel = p[len(prefix):]
+    st = changed[p]
+    if not is_covered(rel, st):
+        uncovered.append(f"  [{st}] {p}")
+
+if uncovered:
+    sys.stderr.write(
+        f"ERROR: Fast build does not cover {len(uncovered)} router path(s) changed relative to {baseline_ver}.\n"
+        f"Refusing to silently drop changes. Update tools/bt10-fast-build.sh or run a full SDK build:\n"
+        + "\n".join(uncovered) + "\n"
+    )
+    sys.exit(1)
+
+print(f"==> [gate] router diff coverage check PASS ({len(changed)} changed paths vs {baseline_ver}, 0 uncovered)")
+PYEOF
 
 SYNC_PATHS=(
     VERSION
@@ -296,19 +549,43 @@ if [[ "$SOURCE_MODE" == "head" ]]; then
     git -C /work archive HEAD "${SYNC_PATHS[@]}" | tar -xf - -C "$SRC_SNAP"
 else
     SRC_REV="worktree-$(git -C /work rev-parse --short HEAD)"
-    echo "==> [sync] Exporting BT10 sources from working tree ($SRC_REV)..."
-    for rel in "${SYNC_PATHS[@]}"; do
-        mkdir -p "$SRC_SNAP/$(dirname "$rel")"
-        cp -a "/work/$rel" "$SRC_SNAP/$rel"
-    done
+    echo "==> [sync] Exporting git-tracked & non-ignored BT10 sources from working tree ($SRC_REV)..."
+    python3 - "$SRC_SNAP" "${SYNC_PATHS[@]}" <<'PYEOF'
+import os
+import shutil
+import subprocess
+import sys
+
+dst_root = sys.argv[1]
+paths = sys.argv[2:]
+out = subprocess.check_output(
+    ["git", "-C", "/work", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"] + paths
+)
+for rel_b in out.split(b"\0"):
+    if not rel_b:
+        continue
+    rel = rel_b.decode("utf-8", "surrogateescape")
+    src = os.path.join("/work", rel)
+    if not os.path.lexists(src):
+        continue
+    dst = os.path.join(dst_root, rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.islink(src):
+        if os.path.lexists(dst):
+            os.unlink(dst)
+        os.symlink(os.readlink(src), dst)
+    elif os.path.isfile(src):
+        shutil.copy2(src, dst)
+PYEOF
 fi
 
-# Checksum sync preserves mtimes of unchanged files so make only compiles edits!
-rsync -rc "$SRC_SNAP/VERSION" "$SDK_DIR/VERSION"
-rsync -rc --quiet "$SRC_SNAP/tools/" "$SDK_DIR/tools/"
+# Checksum + symlink sync preserves mtimes of unchanged files and in-tree symlinks (e.g. rc/tc_ver.h).
+rsync -rlc "$SRC_SNAP/VERSION" "$SDK_DIR/VERSION"
+rsync -rlc --quiet "$SRC_SNAP/tools/" "$SDK_DIR/tools/"
 for sub in shared rc httpd www singbox adguardhome; do
-    rsync -rc --quiet \
-        --exclude='*.o' --exclude='*.a' --exclude='*.so' --exclude='.*.depend' --exclude='*.prep' \
+    rsync -rlc --quiet \
+        --exclude='*.o' --exclude='*.d' --exclude='.*.d' --exclude='*.a' --exclude='*.so' \
+        --exclude='.*.depend' --exclude='*.prep' \
         --exclude='version.h' --exclude='version' --exclude='rtconfig.h' --exclude='bbid.h' \
         --exclude='wlioctl.h' --exclude='bcmwifi_rates.h' --exclude='wlioctl_defs.h' \
         "$SRC_SNAP/asuswrt/release/src/router/$sub/" \
@@ -316,7 +593,7 @@ for sub in shared rc httpd www singbox adguardhome; do
 done
 
 EXTENDNO=$(python3 "$SRC_SNAP/tools/bt10-version.py" extendno)
-FW_VER=$(cat "$SRC_SNAP/VERSION" | tr -d '\r\n ')
+FW_VER=$(tr -d '\r\n ' < "$SRC_SNAP/VERSION")
 PKGTB_NAME="BT10_3.0.0.6_102_${EXTENDNO}_nand_squashfs.pkgtb"
 
 # Update version.h ONLY when EXTENDNO changes so version.o/libshared.so aren't needlessly dirtied.
@@ -328,7 +605,7 @@ if [[ "$(cat "$SDK_DIR/.last-extendno" 2>/dev/null || true)" != "$EXTENDNO" ]]; 
 fi
 
 T_SYNC_END=$(date +%s)
-echo "==> [phase] source sync ($SOURCE_MODE $SRC_REV -> $FW_VER): $((T_SYNC_END - T_SYNC_START))s"
+echo "==> [phase] source sync ($SOURCE_MODE $SRC_REV -> $FW_VER, epoch=$SOURCE_DATE_EPOCH): $((T_SYNC_END - T_SYNC_START))s"
 
 # ---------------------------------------------------------------------------
 # Phase 2: Incremental parallel cross-compilation with ccache
@@ -338,15 +615,15 @@ cd "$SDK_RT"
 ccache -z >/dev/null
 run_make() {
     local target="$1"
-    if ! make -f "$SDK_DIR/bt10-top-fast.mak" SHELL=/bin/bash NPROC="$NPROC" FAST_TARGET="$target" bt10-fast-run >/tmp/bt10-make.log 2>&1; then
-        tail -n 80 /tmp/bt10-make.log >&2
+    if ! make -f "$SDK_DIR/bt10-top-fast.mak" SHELL=/bin/bash NPROC="$NPROC" FAST_TARGET="$target" bt10-fast-run >"$MAKE_LOG" 2>&1; then
+        tail -n 80 "$MAKE_LOG" >&2
         return 1
     fi
 }
 run_make bt10-fast-shared
 run_make bt10-fast-rc
 run_make bt10-fast-httpd
-rm -f /tmp/bt10-make.log
+rm -f "$MAKE_LOG"
 T_COMP_END=$(date +%s)
 echo "==> [phase] incremental cross-compile (shared + rc + bt10-* + httpd): $((T_COMP_END - T_COMP_START))s"
 ccache -s | grep -E 'Hits:|Misses:|Cacheable calls:|Cache size' || true
@@ -383,47 +660,188 @@ install -m 0755 "$SRC_SNAP/tools/bt10-backhaul-qos.sh" "$STAGE_ROOTFS/usr/sbin/b
 # Sync bundled sing-box feeds (matches FEEDS_BUILTIN in singbox/geo/store.h)
 sh "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/install.sh" "$STAGE_ROOTFS" >/dev/null
 
-# Merge BT10_BACKHAUL_BEGIN..END onto baseline's model-filtered aimesh_topology.html
-# (preserves all ASUS <#...#> dictionary tags and UTF-8 Chinese strings intact).
-python3 - "$SRC_SNAP/asuswrt/release/src/router/www/aimesh/aimesh_topology.html" \
-           "$STAGE_ROOTFS/www/aimesh/aimesh_topology.html" <<'PYEOF'
+# Verify & sync pinned QR bundle (matches www/Makefile)
+(cd "$SRC_SNAP/asuswrt/release/src/router/singbox/qr" && sha256sum -c SHA256SUMS >/dev/null)
+install -d "$STAGE_ROOTFS/www/js/sbqr"
+install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/singbox/qr/sbqr.js" "$STAGE_ROOTFS/www/js/sbqr/sbqr.js"
+
+# Sync all direct-copy BT10 custom Web files (0 dictionary tags)
+install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/www/Main_WirelessDiag_Content.asp" \
+    "$STAGE_ROOTFS/www/Main_WirelessDiag_Content.asp"
+install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/www/css/singbox.css" \
+    "$STAGE_ROOTFS/www/css/singbox.css"
+install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/www/js/singbox.js" \
+    "$STAGE_ROOTFS/www/js/singbox.js"
+install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/www/js/bt10-adguard.js" \
+    "$STAGE_ROOTFS/www/js/bt10-adguard.js"
+install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/www/js/bt10-wireless-diag.js" \
+    "$STAGE_ROOTFS/www/js/bt10-wireless-diag.js"
+
+# Sync dict-numbered BT10 custom Web files while preserving ASUS AUTODICT numeric IDs:
+#   1) Advanced_SingBox.asp
+#   2) require/menuTrees/menuTree.js -> require/modules/menuTree.js (with BT10 adGuard strip)
+#   3) aimesh/aimesh_topology.html (BT10_BACKHAUL_BEGIN..END merge + outside-block drift guard)
+python3 - "$BASELINE_VER" \
+           "$SRC_SNAP/asuswrt/release/src/router/www" \
+           "$BASELINE_DIR/rootfs-template/www" \
+           "$STAGE_ROOTFS/www" <<'PYEOF'
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 
-src = Path(sys.argv[1]).read_text("utf-8")
-dst_path = Path(sys.argv[2])
-dst = dst_path.read_text("utf-8")
+baseline_ver = sys.argv[1]
+src_www = Path(sys.argv[2])
+base_www = Path(sys.argv[3])
+stage_www = Path(sys.argv[4])
 
+
+def git_show_text(rel: str) -> str:
+    return subprocess.check_output(
+        ["git", "-C", "/work", "show", f"{baseline_ver}:asuswrt/release/src/router/www/{rel}"]
+    ).decode("utf-8-sig")
+
+
+def build_dict_map(base_src_text: str, base_dst_text: str, label: str) -> dict:
+    s_tags = re.findall(r"<#([^#]+)#>", base_src_text)
+    d_tags = re.findall(r"<#([^#]+)#>", base_dst_text)
+    if len(s_tags) != len(d_tags):
+        raise RuntimeError(f"{label}: dict tag count mismatch ({len(s_tags)} vs {len(d_tags)})")
+    mapping = {}
+    for sym, num in zip(s_tags, d_tags):
+        if not num.isdigit():
+            raise RuntimeError(f"{label}: expected numeric dict tag in baseline, got <#{num}#>")
+        if sym in mapping and mapping[sym] != num:
+            raise RuntimeError(f"{label}: conflicting mapping for <#{sym}#>: {mapping[sym]} vs {num}")
+        mapping[sym] = num
+    return mapping
+
+
+def substitute_tags(text: str, mapping: dict, label: str) -> str:
+    def repl(m):
+        tok = m.group(1)
+        if tok.isdigit():
+            return m.group(0)
+        if tok not in mapping:
+            raise RuntimeError(f"{label}: unknown dictionary tag <#{tok}#>; run full SDK build")
+        return f"<#{mapping[tok]}#>"
+    out = re.sub(r"<#([^#]+)#>", repl, text)
+    leftover = [t for t in re.findall(r"<#([^#]+)#>", out) if not t.isdigit()]
+    if leftover:
+        raise RuntimeError(f"{label}: unresolved dictionary tags remain: {leftover[:5]}")
+    return out
+
+
+# 1) Advanced_SingBox.asp
+sb_map = build_dict_map(
+    git_show_text("Advanced_SingBox.asp"),
+    (base_www / "Advanced_SingBox.asp").read_text("utf-8-sig"),
+    "Advanced_SingBox.asp",
+)
+sb_out = substitute_tags((src_www / "Advanced_SingBox.asp").read_text("utf-8-sig"), sb_map, "Advanced_SingBox.asp")
+sb_dst = stage_www / "Advanced_SingBox.asp"
+sb_dst.write_text(sb_out, "utf-8")
+os.chmod(sb_dst, 0o644)
+
+
+# 2) require/menuTrees/menuTree.js -> require/modules/menuTree.js
+def preprocess_menu_tree(raw: str) -> str:
+    # Mirror www/Makefile BT10 adGuard_DNS.asp removal + comment cleanup for AUTODICT mapping
+    out_lines = []
+    skip_adguard = False
+    for line in raw.splitlines(True):
+        if '{url: "adGuard_DNS.asp",' in line:
+            continue
+        if 'if(!isSupport("adguard_dns")){' in line:
+            skip_adguard = True
+            continue
+        if skip_adguard:
+            if line.strip() == "}":
+                skip_adguard = False
+            continue
+        out_lines.append(line)
+    text = "".join(out_lines)
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"(?m)^\s*//.*$", "", text)
+    return text
+
+
+mt_map = build_dict_map(
+    preprocess_menu_tree(git_show_text("require/menuTrees/menuTree.js")),
+    (base_www / "require/modules/menuTree.js").read_text("utf-8-sig"),
+    "require/modules/menuTree.js",
+)
+mt_out = substitute_tags(
+    preprocess_menu_tree((src_www / "require/menuTrees/menuTree.js").read_text("utf-8-sig")),
+    mt_map,
+    "require/modules/menuTree.js",
+)
+mt_dst = stage_www / "require/modules/menuTree.js"
+mt_dst.write_text(mt_out, "utf-8")
+os.chmod(mt_dst, 0o644)
+
+
+# 3) aimesh/aimesh_topology.html
 begin, end = "// BT10_BACKHAUL_BEGIN", "// BT10_BACKHAUL_END"
-s0 = src.index(begin)
-s1 = src.index(end, s0) + len(end)
-d0 = dst.index(begin)
-d1 = dst.index(end, d0) + len(end)
-merged = dst[:d0] + src[s0:s1] + dst[d1:]
-dst_path.write_text(merged, "utf-8")
+
+
+def split_bh(text: str, label: str):
+    if begin not in text or end not in text:
+        raise RuntimeError(f"{label}: missing BT10_BACKHAUL_BEGIN/END markers")
+    i0 = text.index(begin)
+    i1 = text.index(end, i0) + len(end)
+    return text[:i0], text[i0:i1], text[i1:]
+
+
+base_src_pre, _, base_src_post = split_bh(git_show_text("aimesh/aimesh_topology.html"), "baseline aimesh_topology.html")
+cur_src_pre, cur_bh, cur_src_post = split_bh((src_www / "aimesh/aimesh_topology.html").read_text("utf-8-sig"), "source aimesh_topology.html")
+if cur_src_pre != base_src_pre or cur_src_post != base_src_post:
+    raise RuntimeError(
+        "aimesh/aimesh_topology.html changed outside BT10_BACKHAUL_BEGIN..END relative to "
+        f"{baseline_ver}; update merge logic or run full SDK build"
+    )
+dst_path = stage_www / "aimesh/aimesh_topology.html"
+dst_pre, _, dst_post = split_bh(dst_path.read_text("utf-8-sig"), "staged aimesh_topology.html")
+dst_path.write_text(dst_pre + cur_bh + dst_post, "utf-8")
+os.chmod(dst_path, 0o644)
 PYEOF
 
-install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/www/js/bt10-wireless-diag.js" \
-    "$STAGE_ROOTFS/www/js/bt10-wireless-diag.js"
+# Mirror asuswrt/release/src/router/www/Makefile:314-315 BOM strip & non-ASCII pre-escaping.
+perl -CSD -pi -e 's/^\x{feff}//; s/([^\x00-\x7f])/sprintf("&#%d;",ord($1))/ge' \
+    "$STAGE_ROOTFS/www/Advanced_SingBox.asp" \
+    "$STAGE_ROOTFS/www/Main_WirelessDiag_Content.asp"
+perl -CSD -pi -e 's/^\x{feff}//; s/([^\x00-\x7f])/sprintf("\\u%04x",ord($1))/ge' \
+    "$STAGE_ROOTFS/www/js/singbox.js" \
+    "$STAGE_ROOTFS/www/js/bt10-adguard.js" \
+    "$STAGE_ROOTFS/www/js/bt10-wireless-diag.js" \
+    "$STAGE_ROOTFS/www/require/modules/menuTree.js" \
+    "$STAGE_ROOTFS/www/aimesh/aimesh_topology.html"
+
 chmod 4755 "$STAGE_ROOTFS/bin/busybox"
+
+# Clamp all staged timestamps deterministically to SOURCE_DATE_EPOCH.
+find "$STAGE_ROOTFS" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
 T_STAGE_END=$(date +%s)
 echo "==> [phase] rootfs staging: $((T_STAGE_END - T_STAGE_START))s"
 
 # ---------------------------------------------------------------------------
-# Phase 4: Native multi-core SquashFS 1 MiB XZ/ARM + outer FIT .pkgtb packing
+# Phase 4: Native multi-core deterministic SquashFS 1 MiB XZ/ARM + local FIT .pkgtb
 # ---------------------------------------------------------------------------
 T_SQ_START=$(date +%s)
-python3 "$SRC_SNAP/asuswrt/release/src/router/singbox/squash-order.py" "$STAGE_ROOTFS" > /tmp/bt10.sort
-/cache/bin/bt10-mksquashfs "$STAGE_ROOTFS" /tmp/rootfs.img \
-    -noappend -all-root -comp xz -b 1M -Xbcj arm -always-use-fragments \
-    -sort /tmp/bt10.sort -processors "$NPROC" \
+python3 "$SRC_SNAP/asuswrt/release/src/router/singbox/squash-order.py" "$STAGE_ROOTFS" > "$SORT_FILE"
+env -u SOURCE_DATE_EPOCH /cache/bin/bt10-mksquashfs "$STAGE_ROOTFS" "$ROOTFS_IMG" \
+    -noappend -all-root -reproducible \
+    -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH" -root-time "$SOURCE_DATE_EPOCH" \
+    -comp xz -b 1M -Xbcj arm -always-use-fragments \
+    -sort "$SORT_FILE" -processors "$NPROC" \
     -p 'bin/busybox m 4755 0 0' -quiet >/dev/null
 T_SQ_END=$(date +%s)
-echo "==> [phase] native $(uname -m) bt10-mksquashfs (${NPROC} cores): $((T_SQ_END - T_SQ_START))s ($(stat -c%s /tmp/rootfs.img) bytes)"
+echo "==> [phase] native $(uname -m) bt10-mksquashfs (${NPROC} cores): $((T_SQ_END - T_SQ_START))s ($(stat -c%s "$ROOTFS_IMG") bytes)"
 
 T_FIT_START=$(date +%s)
-cat > /tmp/outer.its <<EOF
+cat > "$OUTER_ITS" <<EOF
 /dts-v1/;
 
 / {
@@ -444,7 +862,7 @@ cat > /tmp/outer.its <<EOF
 
         nand_squashfs {
             description = "rootfs";
-            data = /incbin/("/tmp/rootfs.img");
+            data = /incbin/("${ROOTFS_IMG}");
             type = "filesystem";
             compression = "none";
             hash-1 {
@@ -466,90 +884,187 @@ cat > /tmp/outer.its <<EOF
 };
 EOF
 
-OUT_PKGTB="/out/${PKGTB_NAME}"
-mkimage -E -f /tmp/outer.its "${OUT_PKGTB}.tmp" >/dev/null
-mv "${OUT_PKGTB}.tmp" "$OUT_PKGTB"
-(cd /out && sha256sum "$PKGTB_NAME" > "${PKGTB_NAME}.sha256")
+STAGED_PKGTB="${BUILD_TMP}/${PKGTB_NAME}.verified"
+mkimage -E -f "$OUTER_ITS" "$STAGED_PKGTB" >/dev/null
+PKGTB_BYTES=$(stat -c%s "$STAGED_PKGTB")
 T_FIT_END=$(date +%s)
-echo "==> [phase] outer FIT mkimage: $((T_FIT_END - T_FIT_START))s ($(stat -c%s "$OUT_PKGTB") bytes)"
+echo "==> [phase] outer FIT mkimage (local /tmp): $((T_FIT_END - T_FIT_START))s (${PKGTB_BYTES} bytes)"
 
 # ---------------------------------------------------------------------------
-# Phase 5: Secondary two-layer FIT + SquashFS + QEMU unpack verification
+# Phase 5: Secondary two-layer FIT + SquashFS + QEMU + Web verification (pre-publish)
 # ---------------------------------------------------------------------------
 if [[ $SKIP_VERIFY -eq 0 ]]; then
     T_VER_START=$(date +%s)
-    echo "==> [verify] Unpacking and verifying ${PKGTB_NAME}..."
-    (cd /out && sha256sum -c "${PKGTB_NAME}.sha256")
+    echo "==> [verify] Unpacking and verifying ${PKGTB_NAME} before publish..."
 
-    # Verify outer FIT metadata & extract images
-    OUTER_DTS=$(dtc -I dtb -O dts "$OUT_PKGTB" 2>/dev/null)
+    # 1. Enforce Broadcom CMS_IMAGE_MAX_ALLOC_LEN (< 64 MiB)
+    if [[ "$PKGTB_BYTES" -ge "$MAX_PKGTB_BYTES" ]]; then
+        echo "ERROR: .pkgtb size ${PKGTB_BYTES} >= ${MAX_PKGTB_BYTES} (64 MiB CMS_IMAGE_MAX_ALLOC_LEN)" >&2
+        exit 1
+    fi
+
+    # 2. Verify outer FIT metadata, extract images, and directly check FIT DTB hash-1 values
+    OUTER_DTS=$(dtc -I dtb -O dts "$STAGED_PKGTB" 2>/dev/null)
     grep -q 'asus = "ASUSFLAG#1";' <<<"$OUTER_DTS"
     grep -q 'default = "conf_6766_a0+_nand_squashfs";' <<<"$OUTER_DTS"
     grep -q 'compatible = "flash=nand;chip=6766;rev=a0+;ip=ipv6,ipv4;ddr=ddr3,ddr4,lpddr4;fstype=squashfs";' <<<"$OUTER_DTS"
-    dumpimage -l "$OUT_PKGTB" >/dev/null
-    dumpimage -T flat_dt -p 0 -o "$VERIFY_DIR/boot.itb" "$OUT_PKGTB" >/dev/null
-    dumpimage -T flat_dt -p 1 -o "$VERIFY_DIR/rootfs.img" "$OUT_PKGTB" >/dev/null
+    dumpimage -l "$STAGED_PKGTB" >/dev/null
+    dumpimage -T flat_dt -p 0 -o "$VERIFY_DIR/boot.itb" "$STAGED_PKGTB" >/dev/null
+    dumpimage -T flat_dt -p 1 -o "$VERIFY_DIR/rootfs.img" "$STAGED_PKGTB" >/dev/null
     cmp -s "$VERIFY_DIR/boot.itb" "$BASELINE_DIR/boot.itb"
-    cmp -s "$VERIFY_DIR/rootfs.img" /tmp/rootfs.img
+    cmp -s "$VERIFY_DIR/rootfs.img" "$ROOTFS_IMG"
 
-    # Verify inner boot.itb FIT integrity (6 images + SHA-256)
+    python3 - "$STAGED_PKGTB" "$VERIFY_DIR/boot.itb" "$VERIFY_DIR/rootfs.img" <<'PYEOF'
+import hashlib
+import subprocess
+import sys
+
+pkgtb, boot_path, rootfs_path = sys.argv[1], sys.argv[2], sys.argv[3]
+checks = [
+    ("/images/bootfs_6766_a0+/hash-1", boot_path, "bootfs"),
+    ("/images/nand_squashfs/hash-1", rootfs_path, "rootfs"),
+]
+for node, img_path, label in checks:
+    algo = subprocess.check_output(["fdtget", pkgtb, node, "algo"], text=True).strip()
+    if algo != "sha256":
+        raise SystemExit(f"ERROR: FIT {label} hash-1 algo is '{algo}', expected 'sha256'")
+    raw_hex = subprocess.check_output(["fdtget", "-t", "bx", pkgtb, node, "value"], text=True).split()
+    if len(raw_hex) != 32:
+        raise SystemExit(f"ERROR: FIT {label} hash-1 value length is {len(raw_hex)} bytes, expected 32")
+    dtb_sha = bytes(int(tok, 16) for tok in raw_hex).hex()
+    h = hashlib.sha256()
+    with open(img_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    actual_sha = h.hexdigest()
+    if dtb_sha != actual_sha:
+        raise SystemExit(f"ERROR: FIT {label} hash-1 mismatch: DTB={dtb_sha} vs actual={actual_sha}")
+PYEOF
+
+    # 3. Verify inner boot.itb FIT integrity (6 images + SHA-256)
     INNER_LIST=$(dumpimage -l "$VERIFY_DIR/boot.itb")
     [[ $(grep -c "Hash algo:    sha256" <<<"$INNER_LIST") -eq 6 ]]
 
-    # Verify SquashFS superblock and exact entry count
+    # 4. Verify SquashFS superblock, 0/0 ownership across ALL entries, and exact entry count
     SQ_SUPER=$(unsquashfs -s "$VERIFY_DIR/rootfs.img")
     grep -q "Compression xz" <<<"$SQ_SUPER"
     grep -q "Block size 1048576" <<<"$SQ_SUPER"
     grep -q "Filters selected: arm" <<<"$SQ_SUPER"
     grep -q "Always-use-fragments option is specified" <<<"$SQ_SUPER"
-    BASE_ENTRIES=$(unsquashfs -lln "$BASELINE_DIR/rootfs.img" | wc -l)
-    NEW_ENTRIES=$(unsquashfs -lln "$VERIFY_DIR/rootfs.img" | wc -l)
-    [[ "$NEW_ENTRIES" -eq "$BASE_ENTRIES" ]] || {
-        echo "Entry count mismatch: got $NEW_ENTRIES, baseline $BASE_ENTRIES" >&2
-        exit 1
-    }
 
+    BASE_ENTRIES=$(unsquashfs -lln "$BASELINE_DIR/rootfs.img" | wc -l)
+    SQ_LIST="$VERIFY_DIR/rootfs.lln"
+    unsquashfs -lln "$VERIFY_DIR/rootfs.img" > "$SQ_LIST"
+    NEW_ENTRIES=$(wc -l < "$SQ_LIST")
+    NON_ROOT_ENTRIES=$(awk '$2 != "0/0" {c++} END {print c+0}' "$SQ_LIST")
+    if [[ "$NON_ROOT_ENTRIES" -ne 0 ]]; then
+        echo "ERROR: Found ${NON_ROOT_ENTRIES} non-0/0 owned entries in SquashFS:" >&2
+        awk '$2 != "0/0"' "$SQ_LIST" | head -n 20 >&2
+        exit 1
+    fi
+    if [[ "$NEW_ENTRIES" -ne "$BASE_ENTRIES" ]]; then
+        echo "ERROR: Entry count mismatch: got ${NEW_ENTRIES}, expected ${BASE_ENTRIES}" >&2
+        exit 1
+    fi
+
+    # 5. Unpack rootfs and verify permissions, version, defaults, feeds, QEMU ld
     unsquashfs -d "$VERIFY_DIR/rootfs" "$VERIFY_DIR/rootfs.img" >/dev/null
     R="$VERIFY_DIR/rootfs"
     [[ "$(stat -c '%a' "$R/bin/busybox")" == "4755" ]]
     [[ "$(stat -c '%a' "$R/sbin/rc")" == "500" ]]
     [[ "$(stat -c '%a' "$R/usr/sbin/httpd")" == "500" ]]
     [[ "$(stat -c '%a' "$R/usr/lib/libshared.so")" == "755" ]]
+    [[ "$(stat -c '%a' "$R/usr/sbin/bt10-backhaul-qos")" == "755" ]]
     for b in bt10-bhd bt10-diag bt10-probe bt10-core bt10-geo-update; do
         [[ "$(stat -c '%a' "$R/usr/sbin/$b")" == "500" ]]
     done
 
-    # Verify version string, 1,601 defaults, FEEDS_BUILTIN, and installed feed SHA-256
     grep -qa "$EXTENDNO" "$R/usr/lib/libshared.so"
     python3 "$SRC_SNAP/tools/test-bt10-defaults.py" --lib "$R/usr/lib/libshared.so" >/dev/null
     (cd "$R/usr/share/sing-box/feeds" && grep -v '  feeds\.json$' "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/SHA256SUMS" | sha256sum -c - >/dev/null)
     FEEDS_BUILTIN=$(sed -n 's/^#define FEEDS_BUILTIN \([0-9][0-9]*\)$/\1/p' "$SRC_SNAP/asuswrt/release/src/router/singbox/geo/store.h")
     [[ "$FEEDS_BUILTIN" == "4" ]]
 
-    # Verify ARM dynamic linker resolution via native qemu-arm
     for bin in sbin/rc usr/sbin/httpd usr/sbin/bt10-bhd usr/sbin/bt10-diag usr/sbin/bt10-probe usr/sbin/bt10-core usr/sbin/bt10-geo-update; do
         LD_OUT=$(qemu-arm -L "$R" "$R/lib/ld-linux.so.3" --list "$R/$bin")
         if grep -q "not found" <<<"$LD_OUT"; then
-            echo "Missing shared library in $bin:" >&2
+            echo "ERROR: Missing shared library in $bin:" >&2
             echo "$LD_OUT" >&2
             exit 1
         fi
     done
 
-    # Verify unpacked www root passes UI + menu checks
+    # 6. Verify ALL custom Web files have 0 non-ASCII bytes, 0 UTF-8 BOM, and 0 unresolved dict tags
+    python3 - "$R/www" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+www = Path(sys.argv[1])
+targets = [
+    "Advanced_SingBox.asp",
+    "Main_WirelessDiag_Content.asp",
+    "js/singbox.js",
+    "js/bt10-adguard.js",
+    "js/bt10-wireless-diag.js",
+    "require/modules/menuTree.js",
+    "aimesh/aimesh_topology.html",
+]
+errors = []
+for rel in targets:
+    p = www / rel
+    if not p.is_file() or p.stat().st_size == 0:
+        errors.append(f"{rel}: missing or empty")
+        continue
+    data = p.read_bytes()
+    if data.startswith(b"\xef\xbb\xbf"):
+        errors.append(f"{rel}: has UTF-8 BOM")
+    non_ascii = sum(1 for b in data if b >= 0x80)
+    if non_ascii != 0:
+        errors.append(f"{rel}: {non_ascii} non-ASCII byte(s) remain")
+    if rel in ("Advanced_SingBox.asp", "require/modules/menuTree.js", "aimesh/aimesh_topology.html"):
+        txt = data.decode("ascii", "ignore")
+        sym_tags = [t for t in re.findall(r"<#([^#]+)#>", txt) if not t.isdigit()]
+        if sym_tags:
+            errors.append(f"{rel}: unresolved symbolic dict tags {sym_tags[:5]}")
+if errors:
+    sys.stderr.write("ERROR: Unpacked www integrity check failed:\n  " + "\n  ".join(errors) + "\n")
+    sys.exit(1)
+PYEOF
+
+    # 7. Verify unpacked www root passes UI + menu + wireless-diag checks
     node "$SRC_SNAP/tools/test-bt10-backhaul-ui.cjs" "$R/www" >/dev/null
     node "$SRC_SNAP/tools/test-bt10-menu.cjs" "$R/www" >/dev/null
     node "$SRC_SNAP/tools/test-bt10-wireless-diag.cjs" "$R/www" >/dev/null
 
     T_VER_END=$(date +%s)
-    echo "==> [phase] unpack & verification (${NEW_ENTRIES} entries, 8 FIT hashes, QEMU ld, defaults, UI): $((T_VER_END - T_VER_START))s"
+    echo "==> [phase] unpack & verification (${NEW_ENTRIES} entries, 0 non-0/0, <64MiB, FIT hash-1 DTB match, 0 non-ASCII/BOM, QEMU ld, defaults, UI): $((T_VER_END - T_VER_START))s"
 fi
+
+# ---------------------------------------------------------------------------
+# Phase 6: Atomic publish to /out (only reached after all verifications pass)
+# ---------------------------------------------------------------------------
+PKGTB_SHA=$(sha256sum "$STAGED_PKGTB" | awk '{print $1}')
+OUT_PKGTB="/out/${PKGTB_NAME}"
+OUT_SHA="/out/${PKGTB_NAME}.sha256"
+OUT_TMP_PKGTB="/out/.${PKGTB_NAME}.tmp.$$"
+OUT_TMP_SHA="/out/.${PKGTB_NAME}.sha256.tmp.$$"
+
+cp -f "$STAGED_PKGTB" "$OUT_TMP_PKGTB"
+printf '%s  %s\n' "$PKGTB_SHA" "$PKGTB_NAME" > "$OUT_TMP_SHA"
+mv -f "$OUT_TMP_PKGTB" "$OUT_PKGTB"
+OUT_TMP_PKGTB=""
+mv -f "$OUT_TMP_SHA" "$OUT_SHA"
+OUT_TMP_SHA=""
+
+(cd /out && sha256sum -c "${PKGTB_NAME}.sha256")
 
 T_TOTAL_END=$(date +%s)
 echo "==================================================================="
 echo "FAST BUILD COMPLETE: ${PKGTB_NAME}"
-echo "  Size:   $(stat -c%s "$OUT_PKGTB") bytes"
-echo "  SHA256: $(awk '{print $1}' "${OUT_PKGTB}.sha256")"
+echo "  Size:   ${PKGTB_BYTES} bytes (< ${MAX_PKGTB_BYTES})"
+echo "  SHA256: ${PKGTB_SHA}"
+echo "  Epoch:  ${SOURCE_DATE_EPOCH}"
 echo "  Total:  $((T_TOTAL_END - T_TOTAL_START))s (bootstrap $((T_BOOT_END - T_BOOT_START))s, sync $((T_SYNC_END - T_SYNC_START))s, compile $((T_COMP_END - T_COMP_START))s, stage $((T_STAGE_END - T_STAGE_START))s, squashfs $((T_SQ_END - T_SQ_START))s, mkimage $((T_FIT_END - T_FIT_START))s)"
 echo "==================================================================="
 CONTAINER_EOF

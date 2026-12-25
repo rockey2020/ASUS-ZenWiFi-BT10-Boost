@@ -29,7 +29,8 @@ enum test {
     MISSING,STALE,DIFFERENT,NO_STATS,CAP,NO_AMAS,NO_MAP,RESTART,DUP_ID,
     BAD_STA_LEN,NO_BRIDGE,UNKNOWN_MODE,NO_LIST,WRONG_MODE,ACTIVE_SUBSET,
     WRONG_MASK,WRONG_INSTANCE,OLD_QUEUE,SEPARATE,PARTIAL_INFO,CHANGED_AID,
-    REAL_APSTA,AP_FALLBACK,FOREIGN_SCB,STA_UNSUP,TID_DEFAULT,MSI_FALLBACK
+    REAL_APSTA,AP_FALLBACK,FOREIGN_SCB,STA_UNSUP,TID_DEFAULT,MSI_FALLBACK,
+    MSI_FALLBACK_LOCAL
 };
 static enum test scenario;
 static FILE *test_fopen(const char *path,const char *mode)
@@ -68,7 +69,8 @@ static int unit_of(const char *dev)
 static int is_real_apsta(void)
 {
     return scenario==REAL_APSTA || scenario==STA_UNSUP ||
-           scenario==TID_DEFAULT || scenario==MSI_FALLBACK;
+           scenario==TID_DEFAULT || scenario==MSI_FALLBACK ||
+           scenario==MSI_FALLBACK_LOCAL;
 }
 char *nvram_get(const char *name)
 {
@@ -93,13 +95,14 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
         assert(len==6 && !(scenario==SINGLE && u));
         bssid_count[u]++;
         if(scenario==IDLE && u==2) return -1;
-        if(scenario==MSI_FALLBACK && u==1) return -1;
+        if((scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL) && u==1) return -1;
         if(scenario==INVALID_BSSID && u==1){ memset(buf,0xff,6);return 0; }
         *(bdr_mac *)buf=addr(scenario==UNSTABLE && u==1 && bssid_count[u]>1?88:16+u);
         return 0;
     case WLC_GET_ASSOCLIST:
-        assert((u==2 && scenario==IDLE) || (u==1 && scenario==MSI_FALLBACK));
-        if(scenario==MSI_FALLBACK){ errno=EOPNOTSUPP; return -1; }
+        assert((u==2 && scenario==IDLE) ||
+               (u==1 && (scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL)));
+        if(scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL){ errno=EOPNOTSUPP; return -1; }
         if(len < 3076) { errno=E2BIG; return -E2BIG; }
         assert(((maclist_t *)buf)->count >= 512);
         ((maclist_t *)buf)->count=0;
@@ -108,7 +111,7 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
         *(int *)buf=2400;
         return 0;
     case WLC_GET_RSSI:
-        assert(((scb_val_t *)buf)->ea.octet[5]==16+u);
+        assert(((scb_val_t *)buf)->ea.octet[5]==(scenario==MSI_FALLBACK_LOCAL && u==1 ? 66 : 16+u));
         ((scb_val_t *)buf)->val=-47;
         return 0;
     default: assert(0);return -1;
@@ -130,11 +133,12 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
     memset(out,0,len);
     if(!strcmp(name,"sta_info")){
         sta_info_t *v=out;
-        assert(size==6 && ((unsigned char *)req)[5]==16+u);
+        int want=(scenario==MSI_FALLBACK_LOCAL && u==1) ? 66 : 16+u;
+        assert(size==6 && ((unsigned char *)req)[5]==want);
         sta_gets++;
         v->ver=8;v->len=sizeof(*v);v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
         v->aid=0xc02a;v->in=seconds;
-        v->ea=addr(16+u);
+        v->ea=addr(want);
         if(is_real_apsta()){
             v->peer_mld=addr(16);
             if(!u) v->rspec_map_aap[0]=EHT_RSPEC(11,2)|WL_RSPEC_BW_160MHZ|
@@ -183,7 +187,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
                 m->mli[i].link_addr=addr(65+i);
             }
             bdr_row *s=&m->msi[0];
-            s->ea=addr(16+u);s->peer_mld_addr=addr(16);
+            s->ea=addr(scenario==MSI_FALLBACK_LOCAL && u==1 ? 66 : 16+u);
+            s->peer_mld_addr=addr(16);
             s->aid=42;s->scb_link_id=0;
             s->assoc_linkid_bmp=7;s->active_link_map=7;
             s->ttlm[0]=s->ttlm[1]=255;
@@ -341,6 +346,12 @@ int main(void)
     sample(TID_DEFAULT,1,0,"TID_DEFAULT all_tids=0xff scope=bss");
     sample(MSI_FALLBACK,1,0,"PARENT unit=1 source=MSI_fallback BSSID=02:03:04:05:06:11");
     assert(strstr(report,"RE_PATH connected_units=0x7 verified_STA_units=0x7") && strstr(report,"RE_END partial=0"));
+    sample(MSI_FALLBACK_LOCAL,1,1,"RE_LINK unit=1 unavailable=BSSID_is_local");
+    assert(strstr(report,"RE_PATH connected_units=0x5 verified_STA_units=0x5") &&
+           strstr(report,"station_identity=unverified") &&
+           strstr(report,"RE_BHD omitted=unverified_parent") &&
+           !strstr(report,"BS_DATA u=1") &&
+           strstr(report,"RE_END partial=1"));
     sample(AP_FALLBACK,1,0,"RE_END partial=0");
     sample(FOREIGN_SCB,1,1,"omitted=unverified-peer");
     puts("PASS RE: primary and per-STA queues, strict parent identities, split MLI, raw GETs, bs_data, MSI fallback, default TID, APSTA ap iovar and impl103 semantics");

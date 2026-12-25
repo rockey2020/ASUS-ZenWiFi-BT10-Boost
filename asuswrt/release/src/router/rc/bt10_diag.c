@@ -263,24 +263,107 @@ static int irq_wanted(const char *line)
     }
     return 0;
 }
-static void irq_line(FILE *out,const char *tag,const char *src)
+static size_t irq_compact(char *dst,size_t cap,const char *src)
 {
-    char clean[180];
     size_t n=0;
     int space=1;
-    for(const unsigned char *p=(const unsigned char *)src;*p && *p!='\n' && n<sizeof(clean)-1;p++){
+    for(const unsigned char *p=(const unsigned char *)src;*p && *p!='\n' && n<cap-1;p++){
         unsigned char c=*p;
         if(c==' ' || c=='\t' || c=='\r'){
-            if(!space && n<sizeof(clean)-1) clean[n++]=' ';
+            if(!space && n<cap-1) dst[n++]=' ';
             space=1;
         } else if(c>=0x20 && c<=0x7e){
-            clean[n++]=(char)c;
+            dst[n++]=(char)c;
             space=0;
         }
     }
-    while(n && clean[n-1]==' ') n--;
-    clean[n]=0;
+    while(n && dst[n-1]==' ') n--;
+    dst[n]=0;
+    return n;
+}
+static void irq_line(FILE *out,const char *tag,const char *src,const char *tail)
+{
+    char clean[180];
+    size_t n=0;
+    if(tail && *tail){
+        char head[104], end[64];
+        size_t hn=irq_compact(head,sizeof(head),src);
+        size_t en=irq_compact(end,sizeof(end),tail);
+        if(hn && en){
+            snprintf(clean,sizeof(clean),"%s ... %s",head,end);
+            n=strlen(clean);
+        } else {
+            n=irq_compact(clean,sizeof(clean),hn?head:end);
+        }
+    } else {
+        n=irq_compact(clean,sizeof(clean),src);
+    }
     if(n) fprintf(out,"%s %s\n",tag,clean);
+}
+static int irq_read_row(FILE *in,char *row,size_t row_cap,char *tail,size_t tail_cap,int *tail_match)
+{
+    if(tail && tail_cap) tail[0]=0;
+    if(tail_match) *tail_match=0;
+    if(!fgets(row,(int)row_cap,in)) return 0;
+    size_t len=strlen(row);
+    if(len && row[len-1]=='\n') return 1;
+    /* Overlong line (or final line without trailing '\n'): drain remainder to
+     * '\n'/EOF so a truncated suffix is never re-parsed as a separate IRQ row. */
+    char buf[256], ring[64];
+    size_t seed=len<32?len:32, keep=seed, pos=0, count=0;
+    size_t ring_cap=(tail && tail_cap>1) ? (tail_cap-1<sizeof(ring)?tail_cap-1:sizeof(ring)) : 0;
+    int ring_space=0, ring_seeded=0;
+    memcpy(buf,row+len-seed,seed);
+    for(;;){
+        int ch=fgetc(in);
+        if(ch==EOF || ch=='\n'){
+            buf[keep]=0;
+            if(tail_match && keep>seed && irq_wanted(buf)) *tail_match=1;
+            break;
+        }
+        if(ring_cap && !ring_seeded){
+            ring_seeded=1;
+            size_t rseed=len<ring_cap?len:ring_cap;
+            for(size_t i=len-rseed;i<len;i++){
+                unsigned char c=(unsigned char)row[i];
+                if(c==' ' || c=='\t' || c=='\r'){
+                    if(!ring_space){ ring[pos]=' '; pos=(pos+1)%ring_cap; if(count<ring_cap) count++; ring_space=1; }
+                } else if(c>=0x20 && c<=0x7e){
+                    ring[pos]=(char)c; pos=(pos+1)%ring_cap; if(count<ring_cap) count++; ring_space=0;
+                }
+            }
+        }
+        if(ring_cap){
+            unsigned char c=(unsigned char)ch;
+            if(c==' ' || c=='\t' || c=='\r'){
+                if(!ring_space){
+                    ring[pos]=' ';
+                    pos=(pos+1)%ring_cap;
+                    if(count<ring_cap) count++;
+                    ring_space=1;
+                }
+            } else if(c>=0x20 && c<=0x7e){
+                ring[pos]=(char)c;
+                pos=(pos+1)%ring_cap;
+                if(count<ring_cap) count++;
+                ring_space=0;
+            }
+        }
+        buf[keep++]=(char)ch;
+        if(keep==sizeof(buf)-1){
+            buf[keep]=0;
+            if(tail_match && irq_wanted(buf)) *tail_match=1;
+            memmove(buf,buf+keep-32,32);
+            keep=32;
+            seed=0;
+        }
+    }
+    if(ring_cap && count){
+        size_t start=count<ring_cap?0:pos;
+        for(size_t i=0;i<count;i++) tail[i]=ring[(start+i)%ring_cap];
+        tail[count]=0;
+    }
+    return 1;
 }
 static void irq_snapshot(FILE *out,int include_budget)
 {
@@ -290,12 +373,12 @@ static void irq_snapshot(FILE *out,int include_budget)
                 proc_int("/proc/sys/net/core/netdev_budget_usecs"));
     FILE *in=fopen("/proc/interrupts","r");
     if(!in){ fputs("IRQ unavailable\n",out); return; }
-    char row[512];
-    int shown=0;
-    if(fgets(row,sizeof(row),in)) irq_line(out,"IRQ_CPUS",row);
-    while(shown<32 && fgets(row,sizeof(row),in)){
-        if(!irq_wanted(row)) continue;
-        irq_line(out,"IRQ",row);
+    char row[512], tail[64];
+    int shown=0, tail_match=0;
+    if(irq_read_row(in,row,sizeof(row),NULL,0,NULL)) irq_line(out,"IRQ_CPUS",row,NULL);
+    while(shown<32 && irq_read_row(in,row,sizeof(row),tail,sizeof(tail),&tail_match)){
+        if(!irq_wanted(row) && !tail_match) continue;
+        irq_line(out,"IRQ",row,tail[0]?tail:NULL);
         shown++;
     }
     if(!shown) fputs("IRQ none_matched\n",out);

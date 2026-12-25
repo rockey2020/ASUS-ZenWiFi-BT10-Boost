@@ -31,6 +31,7 @@ extern char *get_lan_hwaddr(void);
 #define D_ID "bt10-report-v1"
 #define D_SIZE 32
 #define D_REQ 18
+#define D_REPLY_MS 9000
 struct diag_peer {
     int fd;
     SSL *ssl;
@@ -209,7 +210,7 @@ static int d_recv(struct diag_peer *p,char *buf,const char **reason)
 {
     /* Header contains the serving device identity, status and payload size.
      * One fresh TLS connection per job, with no shared response spool. */
-    long long until=d_now()+9000;
+    long long until=d_now()+D_REPLY_MS;
     unsigned char h[D_REQ+5];
     uint32_t len;
     *reason="node_timeout_or_disconnect";
@@ -252,7 +253,7 @@ static int d_serve(struct diag_peer *p)
         memcpy(h,mac,D_REQ);
         h[D_REQ]=state;
         memcpy(h+D_REQ+1,&len,sizeof(len));
-        until=d_now()+3000;
+        until=d_now()+D_REPLY_MS;
         ok=d_io(p,1,h,sizeof(h),until) && d_io(p,1,data,strlen(data),until);
     }
     OPENSSL_cleanse(secret,sizeof(secret));

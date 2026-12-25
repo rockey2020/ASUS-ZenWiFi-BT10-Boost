@@ -338,6 +338,19 @@ static int diag_re_snapshot(FILE *out,int round)
     if(mlo){
         fputs("RE_INFO MLI.BSSID=local_STA_address PARENT.BSSID=upstream_AP\n",out);
         for(int u=0;u<3;u++) if(p.connected&(1u<<u)) bdr_table_read(u);
+        for(int u=0;u<3;u++) if((p.connected&(1u<<u)) && bdr_local(&p.bssid[u])){
+            fprintf(out,"RE_LINK unit=%d unavailable=BSSID_is_local\n",u);
+            p.connected&=~(1u<<u);
+            p.valid&=~(1u<<u);
+            p.msi_fallback&=~(1u<<u);
+            memset(&p.bssid[u],0,sizeof(p.bssid[u]));
+            memset(&bdr.cfg[u],0,sizeof(bdr.cfg[u]));
+            memset(&bdr.tab[u].sta,0,sizeof(bdr.tab[u].sta));
+            bdr.partial=1;
+            conflict=1;
+        }
+        anchor=p.primary>=0 && (p.connected&(1u<<p.primary));
+        mapped=p.map>=0 && (p.connected&(1u<<p.map));
         if(!mapped || bdr_local(&mld)) conflict=1;
     }
     bdr.primary=mapped?p.map:anchor?p.primary:0;
