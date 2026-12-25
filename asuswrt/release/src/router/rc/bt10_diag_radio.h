@@ -56,7 +56,7 @@ struct bdr_list {
 };
 static struct {
 	FILE *out;
-	int primary, partial, clipped;
+	int primary, partial, clipped, sta_mode;
 	unsigned written, requests;
 	bdr_mac mld, cfg[3], reported;
 	struct bdr_table tab[3];
@@ -468,11 +468,77 @@ static void bdr_sta_report(int u,struct bdr_station *s)
 		bdr_put("\n");
 	}
 	if (BDR_HAS(v,rx_rspec_map_aap)) {
+		int any=0;
 		bdr_put(" MAP_AAP tx/rx_rspec=");
-		for (int i=0;i<MAX_MLO_LINKS;i++)
+		for (int i=0;i<MAX_MLO_LINKS;i++) {
 			bdr_put("%s0x%x/0x%x",i?",":"",v->rspec_map_aap[i],v->rx_rspec_map_aap[i]);
+			if (v->rspec_map_aap[i] || v->rx_rspec_map_aap[i]) any=1;
+		}
 		bdr_put("\n");
+		if (any) {
+			static const int he[]={800,800,1600,3200}, eht[]={800,1600,800,3200};
+			bdr_put(" MAP_AAP_PHY");
+			for (int i=0;i<MAX_MLO_LINKS;i++) {
+				uint32_t pair[2]={v->rspec_map_aap[i],v->rx_rspec_map_aap[i]};
+				if (!pair[0] && !pair[1]) continue;
+				bdr_put(" slot%d=",i);
+				for (int d=0;d<2;d++) {
+					uint32_t r=pair[d];
+					if (d) bdr_put("/");
+					if (!r) { bdr_put("-"); continue; }
+					if (RSPEC_ISHT(r) && RSPEC_HT_MCS(r)<=31)
+						bdr_put("%d:%d:%d",RSPEC_HT_MCS(r),RSPEC_HT_NSS(r)+1,RSPEC_ISSGI(r)?400:800);
+					else if (RSPEC_GE_VHT(r)) {
+						int mcs=RSPEC_GE_VHT_MCS(r),nss=RSPEC_GE_VHT_NSS(r);
+						int gi=RSPEC_ISEHT(r)?eht[RSPEC_EHT_LTF_GI(r)]:
+							RSPEC_ISHE(r)?he[RSPEC_HE_LTF_GI(r)]:RSPEC_ISSGI(r)?400:800;
+						if (mcs<=(RSPEC_ISEHT(r)?13:11) && nss>=1 && nss<=4)
+							bdr_put("%d:%d:%d",mcs,nss,gi);
+						else bdr_put("inv");
+					} else bdr_put("leg");
+				}
+			}
+			bdr_put("\n");
+		}
 	}
+}
+
+/* Read-only Broadcom bs_data v2 snapshot for one confirmed peer link.
+ * Never clears shared counters and never marks the report partial on
+ * unsupported radios or absent idle entries. */
+static void bdr_bs_data(int u,const bdr_mac *ea)
+{
+	uint32_t flags=SCB_BS_DATA_FLAG_NO_RESET;
+	size_t off=offsetof(iov_bs_data_struct_t,structure_record);
+	size_t rec_sz=sizeof(iov_bs_data_record_t);
+	unsigned char *raw=(unsigned char *)&bdr.scratch;
+	iov_bs_data_struct_t *h=(void *)raw;
+	if (!ea || !bdr_valid(ea) || u<0 || u>=3 || !bdr.tab[u].dev[0]) return;
+	memset(raw,0,8192);
+	bdr.requests++;
+	errno=0;
+	int rc=wl_iovar_getbuf(bdr.tab[u].dev,"bs_data",&flags,sizeof(flags),raw,8192), err=errno;
+	if (rc || h->structure_version!=SCB_BS_DATA_STRUCT_VERSION ||
+	    h->structure_count>(8192-off)/rec_sz) {
+		bdr_put("BS_DATA u=%d EA=%s unavailable rc=%d errno=%d\n",u,BDR_STR(ea),rc,err);
+		return;
+	}
+	int found=0;
+	iov_bs_data_counters_t c={0};
+	for (unsigned i=0;i<h->structure_count;i++) {
+		unsigned char *r=raw+off+rec_sz*i;
+		if (memcmp(r+offsetof(iov_bs_data_record_t,station_address),ea,6)) continue;
+		memcpy(&c,r+offsetof(iov_bs_data_record_t,station_counters),sizeof(c));
+		found++;
+	}
+	if (found!=1) {
+		bdr_put("BS_DATA u=%d EA=%s status=%s\n",u,BDR_STR(ea),found?"duplicate":"not_found");
+		return;
+	}
+	bdr_put("BS_DATA u=%d EA=%s throughput=%llu acked=%u retry=%u retry_drop=%u rtsfail=%u"
+		" ru_acked=%u mu_acked=%u time_delta=%u airtime=%u txbw=%u txmcs=%u txnss=%u\n",
+		u,BDR_STR(ea),(unsigned long long)c.throughput,c.acked,c.retry,c.retry_drop,
+		c.rtsfail,c.ru_acked,c.mu_acked,c.time_delta,c.airtime,c.txbw,c.txmcs,c.txnss);
 }
 
 static int bdr_primary_scb_id(void)
@@ -542,11 +608,13 @@ static void bdr_stats(int u,const bdr_mac *addr)
 			/* impl103 rejects SCB_STATS on aux radios (-EOPNOTSUPP) and
 			 * non-primary link EAs queried on the primary radio (-EFAULT). */
 			int aux_unsup = u != bdr.primary && (rc == -EOPNOTSUPP || err == EOPNOTSUPP);
+			int sta_unsup = bdr.sta_mode && u == bdr.primary && (rc == -EOPNOTSUPP || err == EOPNOTSUPP);
 			int aux_ea_fault = u == bdr.primary &&
 				bdr_valid(&bdr.tab[bdr.primary].sta.ea) &&
 				!bdr_eq(addr, &bdr.tab[bdr.primary].sta.ea) &&
 				(rc == -EFAULT || err == EFAULT);
 			if (aux_unsup) bdr_put("unavailable expected=aux-unsupported\n");
+			else if (sta_unsup) bdr_put("unavailable expected=sta-unsupported\n");
 			else if (aux_ea_fault) bdr_put("unavailable expected=aux-ea-on-primary\n");
 			else { bdr_put("unavailable\n"); bdr.partial=1; }
 		} else {
@@ -657,11 +725,14 @@ static void bdr_tid(void)
 			row.tid_map[EHT_TID_MAP_DIR_UPLINK],row.tid_map[EHT_TID_MAP_DIR_DNLINK],matches,different,
 			has_peer?"":" scope=bss");
 	}
+	int def_map=WL_MLO_TID_MAP_DEF_GET(v);
+	if (def_map && !n)
+		bdr_put(" TID_DEFAULT all_tids=0xff scope=%s\n",has_peer?"read-only":"bss");
 	unsigned exact=WL_MLO_TID_MAP_PEER_MASK |
 		(EHT_TID_MAP_DIR_BOTH<<WL_MLO_TID_MAP_DIR_SHIFT) | (n<<WL_MLO_TID_MAP_NUM_LINKS_SHIFT);
 	bdr_put("TID_CHECK link_ids=0x%x invalid_ids=%u conflicting_masks=%u peer_both_only=%d scope=%s\n",
 		ids,invalid,conflicts,v->control==exact,has_peer?"read-only":"bss");
-	if (invalid || !n) bdr.partial=1;
+	if (invalid || (!n && !def_map)) bdr.partial=1;
 }
 
 /* Maximum per round: 3 INFO + 15 lists + 3*16 STA + 8 SCB + 1 TID GET.
@@ -682,6 +753,7 @@ static int bt10_diag_radio(FILE *out, const unsigned char mld[6], const unsigned
 		bdr_read_lists(u);
 		bdr_discover(u);
 		bdr_sta_report(u,&bdr.tab[u].sta);
+		if (bdr_confirmed(&bdr.tab[u].sta.ea)) bdr_bs_data(u,&bdr.tab[u].sta.ea);
 	}
 	for (int u=0;u<3;u++) bdr_rows(u);
 	if (bdr_valid(&bdr.mld)) {

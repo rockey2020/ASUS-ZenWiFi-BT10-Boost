@@ -232,6 +232,76 @@ static void setting(FILE *out,const char *name)
         v="invalid";
     fprintf(out," %s=%s",name,v);
 }
+/* Compact filtered IRQ distribution & netdev_budget snapshot to diagnose
+ * per-CPU softirq squeeze and wireless/archer IRQ affinity on CAP and RE. */
+static int proc_int(const char *path)
+{
+    FILE *in=fopen(path,"r");
+    int v=-1;
+    if(in){
+        if(fscanf(in,"%d",&v)!=1) v=-1;
+        fclose(in);
+    }
+    return v;
+}
+static int irq_wanted(const char *line)
+{
+    static const char *const keys[]={"wl","dhd","crossbow_socket","archer",NULL};
+    for(int k=0;keys[k];k++){
+        size_t kl=strlen(keys[k]);
+        for(const char *p=line;*p;p++){
+            if(strncasecmp(p,keys[k],kl)) continue;
+            if(kl<=3){
+                /* Match token boundary for short tags like "wl" or "dhd". */
+                int prev=p==line || (!((p[-1]>='a'&&p[-1]<='z')||(p[-1]>='A'&&p[-1]<='Z')));
+                unsigned char nxt=(unsigned char)p[kl];
+                int next=!nxt || (!(nxt>='a'&&nxt<='z') && !(nxt>='A'&&nxt<='Z'));
+                if(!prev || !next) continue;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+static void irq_line(FILE *out,const char *tag,const char *src)
+{
+    char clean[180];
+    size_t n=0;
+    int space=1;
+    for(const unsigned char *p=(const unsigned char *)src;*p && *p!='\n' && n<sizeof(clean)-1;p++){
+        unsigned char c=*p;
+        if(c==' ' || c=='\t' || c=='\r'){
+            if(!space && n<sizeof(clean)-1) clean[n++]=' ';
+            space=1;
+        } else if(c>=0x20 && c<=0x7e){
+            clean[n++]=(char)c;
+            space=0;
+        }
+    }
+    while(n && clean[n-1]==' ') n--;
+    clean[n]=0;
+    if(n) fprintf(out,"%s %s\n",tag,clean);
+}
+static void irq_snapshot(FILE *out,int include_budget)
+{
+    if(include_budget)
+        fprintf(out,"NETDEV_BUDGET budget=%d usecs=%d\n",
+                proc_int("/proc/sys/net/core/netdev_budget"),
+                proc_int("/proc/sys/net/core/netdev_budget_usecs"));
+    FILE *in=fopen("/proc/interrupts","r");
+    if(!in){ fputs("IRQ unavailable\n",out); return; }
+    char row[512];
+    int shown=0;
+    if(fgets(row,sizeof(row),in)) irq_line(out,"IRQ_CPUS",row);
+    while(shown<32 && fgets(row,sizeof(row),in)){
+        if(!irq_wanted(row)) continue;
+        irq_line(out,"IRQ",row);
+        shown++;
+    }
+    if(!shown) fputs("IRQ none_matched\n",out);
+    fclose(in);
+}
+
 static void configuration(FILE *out)
 {
     static const char *const keys[]={
@@ -249,6 +319,7 @@ static void configuration(FILE *out)
     if(!uname(&u)) fprintf(out,"SYSTEM kernel=%s arch=%s\n",u.release,u.machine);
     fprintf(out,"ACCEL archer_module=%d pktflow_module=%d module_presence_only=1\n",
             !access("/sys/module/archer",F_OK),!access("/sys/module/pktflow",F_OK));
+    irq_snapshot(out,1);
     fputs("CONFIG",out);
     for(int i=0;keys[i];i++) setting(out,keys[i]);
     for(int u=0;u<3;u++){
@@ -302,6 +373,7 @@ static void machine(FILE *out,struct cpu_sample *prev)
         fprintf(out,"CPU_DELTA busy_pct=%.2f\n",100.0*(1.0-(double)(now.idle-prev->idle)/(now.ticks-prev->ticks)));
     if(prev->cpus && prev->cpus==now.cpus && now.drops>=prev->drops && now.squeeze>=prev->squeeze)
         fprintf(out,"SOFTNET_DELTA drops=%llu squeeze=%llu\n",now.drops-prev->drops,now.squeeze-prev->squeeze);
+    irq_snapshot(out,0);
     *prev=now;
 }
 

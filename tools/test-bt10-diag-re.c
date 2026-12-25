@@ -29,7 +29,7 @@ enum test {
     MISSING,STALE,DIFFERENT,NO_STATS,CAP,NO_AMAS,NO_MAP,RESTART,DUP_ID,
     BAD_STA_LEN,NO_BRIDGE,UNKNOWN_MODE,NO_LIST,WRONG_MODE,ACTIVE_SUBSET,
     WRONG_MASK,WRONG_INSTANCE,OLD_QUEUE,SEPARATE,PARTIAL_INFO,CHANGED_AID,
-    REAL_APSTA,AP_FALLBACK,FOREIGN_SCB
+    REAL_APSTA,AP_FALLBACK,FOREIGN_SCB,STA_UNSUP,TID_DEFAULT,MSI_FALLBACK
 };
 static enum test scenario;
 static FILE *test_fopen(const char *path,const char *mode)
@@ -62,14 +62,19 @@ static bdr_mac addr(int id)
 static int unit_of(const char *dev)
 {
     assert(!strncmp(dev,"wl",2) && dev[2]>='0' && dev[2]<='2' && !dev[3]);
-    assert(++queries<=36);
+    assert(++queries<=60);
     return dev[2]-'0';
+}
+static int is_real_apsta(void)
+{
+    return scenario==REAL_APSTA || scenario==STA_UNSUP ||
+           scenario==TID_DEFAULT || scenario==MSI_FALLBACK;
 }
 char *nvram_get(const char *name)
 {
     if(!strcmp(name,"re_mode")) return scenario==CAP?"0":"1";
     if(!strcmp(name,"amas_ifname")) return scenario==NO_AMAS?"wan0":"wl0";
-    if(!strcmp(name,"mlo_map")) return scenario==NO_MAP?"wl9":scenario==REAL_APSTA?"wl0":"wl1";
+    if(!strcmp(name,"mlo_map")) return scenario==NO_MAP?"wl9":is_real_apsta()?"wl0":"wl1";
     assert(!strcmp(name,"sta_ifnames") || !strcmp(name,"sta_phy_ifnames"));
     return scenario==NO_LIST?"wl0":"wl0 wl1 wl2";
 }
@@ -82,17 +87,19 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
         return 0;
     case WLC_GET_AP:
         if(u==1 && scenario==UNKNOWN_MODE) return -1;
-        *(int *)buf=(scenario==REAL_APSTA) ? 1 : (scenario==SINGLE && u!=0);
+        *(int *)buf=is_real_apsta() ? 1 : (scenario==SINGLE && u!=0);
         return 0;
     case WLC_GET_BSSID:
         assert(len==6 && !(scenario==SINGLE && u));
         bssid_count[u]++;
         if(scenario==IDLE && u==2) return -1;
+        if(scenario==MSI_FALLBACK && u==1) return -1;
         if(scenario==INVALID_BSSID && u==1){ memset(buf,0xff,6);return 0; }
         *(bdr_mac *)buf=addr(scenario==UNSTABLE && u==1 && bssid_count[u]>1?88:16+u);
         return 0;
     case WLC_GET_ASSOCLIST:
-        assert(u==2 && scenario==IDLE);
+        assert((u==2 && scenario==IDLE) || (u==1 && scenario==MSI_FALLBACK));
+        if(scenario==MSI_FALLBACK){ errno=EOPNOTSUPP; return -1; }
         if(len < 3076) { errno=E2BIG; return -E2BIG; }
         assert(((maclist_t *)buf)->count >= 512);
         ((maclist_t *)buf)->count=0;
@@ -110,6 +117,8 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
 int wl_iovar_getint(char *dev,char *key,int *value)
 {
     int u=unit_of(dev);
+    if(!strcmp(key,"apsta")){ *value=is_real_apsta()?1:0; return 0; }
+    if(!strcmp(key,"wet")){ *value=0; return 0; }
     assert(!strcmp(key,"ap"));
     if(scenario==AP_FALLBACK || (u==1 && scenario==UNKNOWN_MODE)) return -1;
     *value=scenario==SINGLE && u!=0;
@@ -126,7 +135,11 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         v->ver=8;v->len=sizeof(*v);v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
         v->aid=0xc02a;v->in=seconds;
         v->ea=addr(16+u);
-        if(scenario==REAL_APSTA) v->peer_mld=addr(16);
+        if(is_real_apsta()){
+            v->peer_mld=addr(16);
+            if(!u) v->rspec_map_aap[0]=EHT_RSPEC(11,2)|WL_RSPEC_BW_160MHZ|
+                EHT_GI_TO_RSPEC(WL_RSPEC_EHT_2x_LTF_GI_0_8us);
+        }
         else if(scenario!=SINGLE) v->peer_mld=addr(32);
         v->tx_ucast_bytes=125000*seconds;
         v->rx_ucast_bytes=250000*seconds;
@@ -140,6 +153,18 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         if(u==1 && scenario==BAD_STA_LEN) v->len=offsetof(sta_info_t,peer_mld);
         return 0;
     }
+    if(!strcmp(name,"bs_data")){
+        iov_bs_data_struct_t *h=out;
+        iov_bs_data_counters_t c={0};
+        assert(size==4 && len==8192 && *(uint32_t *)req==SCB_BS_DATA_FLAG_NO_RESET);
+        h->structure_version=SCB_BS_DATA_STRUCT_VERSION;
+        h->structure_count=1;
+        h->structure_record[0].station_address=addr(16+u);
+        c.throughput=4567890;c.acked=300;c.retry=12;c.airtime=80000;
+        c.time_delta=1000000;c.txbw=3;c.txmcs=11;c.txnss=2;
+        memcpy(&h->structure_record[0].station_counters,&c,sizeof(c));
+        return 0;
+    }
     assert(!strcmp(name,"mlo"));
     uint16_t cmd;
     memcpy(&cmd,req,2);
@@ -147,7 +172,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         bdr_info *m=out;
         assert(size==8 && len==16384);
         if(scenario==PARTIAL_INFO && u==2) return -1;
-        if(scenario==REAL_APSTA){
+        if(is_real_apsta()){
             m->ver=1;m->num_links=3;m->enab=m->mlo_active=1;
             m->self_mld_addr=addr(64);
             m->no_of_mlo_scb=1;
@@ -188,7 +213,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         bdr_scb *s=out;
         assert(size==12 && len==1536);
         unsigned x=((unsigned char *)req)[9];
-        if(scenario==REAL_APSTA){
+        if(is_real_apsta()){
+            if(scenario==STA_UNSUP){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
             if(u!=0){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
             if(x!=16){ errno=EFAULT; return -EFAULT; }
             s->ver=2;s->len=sizeof(*s);
@@ -203,10 +229,16 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         s->active_link_bmp=7;
         return 0;
     }
-    if(scenario==REAL_APSTA){
+    if(is_real_apsta()){
         assert(cmd==WL_MLO_CMD_TID_MAP && u==0 && !maps++);
         wl_mlo_t2l_map_iov_t *v=out;
-        v->version=1;v->control=0x0018;v->length=WL_MLO_TID_MAP_SIZE(v);
+        v->version=1;
+        if(scenario==TID_DEFAULT){
+            v->control=WL_MLO_TID_MAP_DEF_MASK;
+            v->length=WL_MLO_TID_MAP_SIZE(v);
+            return 0;
+        }
+        v->control=0x0018;v->length=WL_MLO_TID_MAP_SIZE(v);
         wl_mlo_t2l_map_t *t=(void *)((char *)out+WL_MLO_LINK_TID_MAP_OFFSET(v));
         for(int i=0;i<3;i++){ t[i].link_id=i;t[i].tid_map[0]=t[i].tid_map[1]=255; }
         return 0;
@@ -236,7 +268,7 @@ static void queue(void)
             "active_mask=%d cov30=84 cov_n=8 share_pct=25 filled=0 direct=0 token=SECRET\n",i,
             scenario==SINGLE?1:scenario==IDLE?2:3,scenario==OLD_QUEUE?"98":"10",
             scenario==SINGLE?"000000000000":scenario==DIFFERENT?"020304050699":
-            scenario==REAL_APSTA?"020304050610":"020304050620",
+            is_real_apsta()?"020304050610":"020304050620",
             scenario==SINGLE?1:scenario==IDLE?3:7,scenario==SINGLE?1:scenario==IDLE?3:
             scenario==WRONG_MASK?8:scenario==ACTIVE_SUBSET?5:7);
     assert(!fclose(f) && !chmod("queue",0600));
@@ -297,13 +329,20 @@ int main(void)
     sample(WRONG_INSTANCE,1,1,"unavailable=interface_or_mode");
     sample(PARTIAL_INFO,1,1,"unavailable");
     sample(REAL_APSTA,1,0,"RE_END partial=0");
-    assert(strstr(report,"RE_PORT unit=0 band=6 dev=wl0 instance=0 instance_rc=0 ap=0") &&
+    assert(strstr(report,"RE_PORT unit=0 band=6 dev=wl0 instance=0 instance_rc=0 ap=0 mode_rc=0 bss_ap=0 radio_ap=1 apsta=1 wet=0") &&
         strstr(report,"station_identity=consistent") && strstr(report,"mld_echo=absent") &&
         strstr(report,"SCB_LINK slot=0 tx=777") && strstr(report,"expected=aux-unsupported") &&
         strstr(report,"expected=aux-ea-on-primary") && strstr(report,"peer_echo=absent") &&
-        strstr(report,"scope=bss") && strstr(report,"selected_units=0x1"));
+        strstr(report,"scope=bss") && strstr(report,"selected_units=0x1") &&
+        strstr(report,"MAP_AAP_PHY slot0=11:2:800/-") &&
+        strstr(report,"BS_DATA u=0 EA=02:03:04:05:06:10 throughput=4567890 acked=300") &&
+        strstr(report,"RE_MSI unit=1 EA_rows=1 duplicate_in_table=0 other_id=1 primary_id_hits=1"));
+    sample(STA_UNSUP,1,0,"expected=sta-unsupported");
+    sample(TID_DEFAULT,1,0,"TID_DEFAULT all_tids=0xff scope=bss");
+    sample(MSI_FALLBACK,1,0,"PARENT unit=1 source=MSI_fallback BSSID=02:03:04:05:06:11");
+    assert(strstr(report,"RE_PATH connected_units=0x7 verified_STA_units=0x7") && strstr(report,"RE_END partial=0"));
     sample(AP_FALLBACK,1,0,"RE_END partial=0");
     sample(FOREIGN_SCB,1,1,"omitted=unverified-peer");
-    puts("PASS RE: primary and per-STA queues, strict parent identities, split MLI, raw GETs, retry/throughput resets, stale, missing, APSTA ap iovar and impl103 semantics");
+    puts("PASS RE: primary and per-STA queues, strict parent identities, split MLI, raw GETs, bs_data, MSI fallback, default TID, APSTA ap iovar and impl103 semantics");
     return 0;
 }

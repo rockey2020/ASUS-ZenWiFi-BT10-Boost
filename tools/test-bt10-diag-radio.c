@@ -7,7 +7,8 @@ enum scenario {
 	GOOD,ZERO,FOREIGN,BAD_ID,AUX,ASSOC,AMBIG,SHORT,OTHER,STATS,WRONG_TID,SHORT_TID,
 	DUP_TID,UNKNOWN,NO_PRIMARY,RE_MODE,LIMIT,MANY,TRUNCATED,DUP_LIST,CFG_CONFLICT,
 	SCB_BAD,SCB_ZERO,GET_FAIL,STA_WRONG_EA,SHORT_INFO,TID_FLAGS,TID_BAD_MASK,
-	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS,REAL_IMPL103
+	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS,REAL_IMPL103,
+	TID_DEFAULT
 };
 static enum scenario which;
 static unsigned calls,queries[3],sta_reads[3],map_gets;
@@ -34,7 +35,7 @@ static int radio_id(char *dev)
 {
 	if (which==ETH_ALIAS && !strcmp(dev,"eth5")) dev="wl0";
 	assert(!strcmp(dev,"wl0") || !strcmp(dev,"wl1") || !strcmp(dev,"wl2"));
-	assert(++calls<=75);
+	assert(++calls<=80);
 	return dev[2]-'0';
 }
 
@@ -95,6 +96,28 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		v->nf[0]=-84;
 		if (u && which==STA_FAIL) { errno=EIO;return -1; }
 		if (which==OLD_STA) v->ver=7;
+		return 0;
+	}
+	if (!strcmp(name,"bs_data")) {
+		iov_bs_data_struct_t *h=out;
+		iov_bs_data_counters_t c={0};
+		assert(size==4 && len==8192 && *(uint32_t *)input==SCB_BS_DATA_FLAG_NO_RESET);
+		h->structure_version=SCB_BS_DATA_STRUCT_VERSION;
+		h->structure_count=1;
+		h->structure_record[0].station_address=candidate(u);
+		c.throughput=9876543;
+		c.acked=420;
+		c.retry=15;
+		c.retry_drop=1;
+		c.rtsfail=2;
+		c.ru_acked=100;
+		c.mu_acked=50;
+		c.time_delta=1000000;
+		c.airtime=120000;
+		c.txbw=4;
+		c.txmcs=10;
+		c.txnss=3;
+		memcpy(&h->structure_record[0].station_counters,&c,sizeof(c));
 		return 0;
 	}
 	assert(!strcmp(name,"mlo") && size>=8);
@@ -185,6 +208,11 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 	assert(!u && size==44 && len==256 && !memcmp(input,expected,44) && !map_gets++);
 	wl_mlo_t2l_map_iov_t *v=out;
 	v->version=1;
+	if (which==TID_DEFAULT) {
+		v->control=WL_MLO_TID_MAP_DEF_MASK;
+		v->length=WL_MLO_TID_MAP_SIZE(v);
+		return 0;
+	}
 	v->control=which==REAL_IMPL103 ? 0x0018 : 0x81c;
 	if (which==TID_FLAGS) v->control|=0x380;
 	if (which==NO_PEER) v->control&=~WL_MLO_TID_MAP_PEER_MASK;
@@ -217,7 +245,7 @@ static char *report_round(enum scenario test,int expected)
 	int actual=bt10_diag_radio(fp,m,cfg);
 	if (actual!=expected) fprintf(stderr,"Scenario %d returned %d, expected %d\n",test,actual,expected);
 	assert(actual==expected);
-	assert(!fclose(fp) && n && n<40960 && calls<=75);
+	assert(!fclose(fp) && n && n<40960 && calls<=80);
 	assert(!strstr(buf,"02:AA:BB:CC:DD:EA") && !strstr(buf,"02:AA:BB:CC:DD:EB"));
 	assert(!strstr(buf,"02:AA:BB:CC:DD:EC") && !strstr(buf,"02:AA:BB:CC:DD:ED"));
 	assert(!strstr(buf,"02:AA:BB:CC:DD:EF") && !strstr(buf,"02:AA:BB:CC:DD:F0"));
@@ -229,7 +257,7 @@ static char *report_round(enum scenario test,int expected)
 int main(void)
 {
 	char *first=report_round(ZERO,0);
-	assert(calls==29 && queries[0]==3 && queries[1]==2 && queries[2]==2 && map_gets==1);
+	assert(calls==32 && queries[0]==3 && queries[1]==2 && queries[2]==2 && map_gets==1);
 	assert(strstr(first,"CANDIDATE u=1 via=auth EA=02:AA:BB:CC:DD:04"));
 	assert(strstr(first,"CANDIDATE u=2 via=auth EA=02:AA:BB:CC:DD:00"));
 	assert(strstr(first,"id=1 EA=02:AA:BB:CC:DD:04 peer=00:00:00:00:00:00 peer_class=zero"));
@@ -240,13 +268,15 @@ int main(void)
 	assert(strstr(first,"window=1 rssi=-55") && strstr(first,"link_ids=0x7"));
 	assert(strstr(first,"RATE_LOG tx/rx_raw=5764700/0") && strstr(first,"peer_both_only=1"));
 	assert(strstr(first,"qsize/update=64/127") && strstr(first,"tx/rx_rspec=0x405003a/0x0"));
+	assert(strstr(first,"MAP_AAP_PHY slot0=10:3:800/-"));
+	assert(strstr(first,"BS_DATA u=0 EA=02:AA:BB:CC:DD:09 throughput=9876543 acked=420 retry=15 retry_drop=1 rtsfail=2 ru_acked=100 mu_acked=50 time_delta=1000000 airtime=120000 txbw=4 txmcs=10 txnss=3"));
 	char *s=report_round(UNKNOWN,1);
 	assert(!map_gets && calls==18 && !strstr(s,"CANDIDATE") && !strstr(s," MSI table=0 row="));
 	free(s);
 	s=report_round(ZERO,0);
 	assert(!strcmp(first,s));
 	free(s); free(first);
-	puts("PASS BT10 radio diagnostics: single cfg anchor, 3 rounds, 29 GET-only calls, raw peer rows and STA/SCB counters");
+	puts("PASS BT10 radio diagnostics: single cfg anchor, 3 rounds, 32 GET-only calls, raw peer rows, bs_data and STA/SCB counters");
 	static const struct { enum scenario id; int partial; const char *find; } cases[]={
 		{GOOD,0,"peer_class=MLD"},{FOREIGN,0,"peer=02:AA:BB:CC:DD:4D peer_class=other"},
 		{BAD_ID,0,"expected=1 id=255 id_match=no"},{AUX,0,"source=own expected=2 id=0 id_match=no"},
@@ -262,8 +292,9 @@ int main(void)
 		{TID_FLAGS,0,"TID_ADV bcn_cnt=0"},{TID_BAD_MASK,0,"conflicting_masks=3"},
 		{OLD_STA,1,"reported_version=7"},{BAD_WINDOW,1,"window=5 invalid-window"},
 		{ETH_ALIAS,0,"dev=eth5"},{ETH_DUP,1,"unavailable=role"},{NO_PEER,0,"scope=bss"},
-		{STA_FAIL,1,"io_errors=1"},{MAX_CALLS,1,"RADIO done GETs=74"},
-		{REAL_IMPL103,0,"RADIO done GETs=29 partial=0"}
+		{STA_FAIL,1,"io_errors=1"},{MAX_CALLS,1,"RADIO done GETs=77"},
+		{REAL_IMPL103,0,"RADIO done GETs=32 partial=0"},
+		{TID_DEFAULT,0,"TID_DEFAULT all_tids=0xff scope=bss"}
 	};
 	for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++) {
 		s=report_round(cases[i].id,cases[i].partial);

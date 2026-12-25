@@ -2172,12 +2172,16 @@ int main(int argc, char **argv)
 		tick();
 		assert(n->control && !strcmp(n->maps, "full") && n->effective_assoc == 7 &&
 		       n->effective_active == 7 && !peer_calls && real_aux_scb_calls == 2);
+		assert(n->scb_io == 0 && n->scb_zero == 1 && !n->reason);
 		for (int i = 0; i < 3; i++)
 			assert(n->link[i].verified && !strcmp(n->link[i].tid_src, "msi") &&
-			       n->link[i].tid == SH_FULL && n->link[i].txop >= 0);
+			       n->link[i].tid == SH_FULL && n->link[i].txop >= 0 &&
+			       (!n->link[i].reason || strcmp(n->link[i].reason, "scb_zero") != 0));
 		repeat(3);
-		/* Aux radios cached as -EOPNOTSUPP: no further wasted SCB_STATS calls. */
-		assert(real_aux_scb_calls == 2);
+		/* Aux radios cached as -EOPNOTSUPP and aux EAs as -EFAULT: only 1 SCB_STATS call/tick, 0 scb_io. */
+		assert(real_aux_scb_calls == 2 && n->scb_tries == 1 && n->scb_io == 0 && !n->reason);
+		for (int i = 0; i < 3; i++)
+			assert(!n->link[i].reason || strcmp(n->link[i].reason, "scb_zero") != 0);
 		assert(n->control && n->owned && calls == 1 && last == 3);
 		check_message("\"0\":256,\"1\":256,\"2\":192");
 		/* Next tick reads back updated MSI ttlm without needing TID_GET. */

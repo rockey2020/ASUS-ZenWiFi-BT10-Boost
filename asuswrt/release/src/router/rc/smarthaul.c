@@ -745,7 +745,7 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			if (!sta && !n->owned) n->control = 0;
 		}
 		now.valid = sta && l->txop >= 0;
-		if (!l->reason && g.scb) l->reason = g.scb;
+		if (!l->reason && g.scb && !(valid && !strcmp(g.scb, "scb_zero"))) l->reason = g.scb;
 		if (!l->reason && !usable) l->reason = valid && g.active != g.assoc ? "partial_active" : "bitmap";
 		if (!l->reason && !sta) l->reason = "no_sta";
 		if (!l->reason && !l->rssi) l->reason = "no_rssi";
@@ -803,7 +803,7 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		n->control = 0;
 		if (!n->reason) n->reason = "partial_active";
 	}
-	if (!n->reason && g.scb) n->reason = g.scb;
+	if (!n->reason && g.scb && !(valid && !strcmp(g.scb, "scb_zero"))) n->reason = g.scb;
 	return fresh && n->control && active == all;
 }
 

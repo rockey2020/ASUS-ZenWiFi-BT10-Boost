@@ -389,6 +389,7 @@ static inline const char *bt10_mlo_scb(struct bt10_mlo_group *g, wl_mlo_info_v1_
 {
 	static const struct ether_addr zero;
 	static unsigned unsup_units;
+	static int aux_ea_fault;
 	static char unsup_primary[16];
 	union { wl_scb_mlo_stats_v2_t v; char data[1536]; } b;
 	const char *bad = NULL;
@@ -396,6 +397,7 @@ static inline const char *bt10_mlo_scb(struct bt10_mlo_group *g, wl_mlo_info_v1_
 	if (strcmp(unsup_primary, primary)) {
 		snprintf(unsup_primary, sizeof(unsup_primary), "%s", primary);
 		unsup_units = 0;
+		aux_ea_fault = 0;
 	}
 	for (i=-1; i<m->num_links; i++) {
 		char *own = i < 0 ? primary : dev[m->mli[i].wlc_unit];
@@ -407,16 +409,25 @@ static inline const char *bt10_mlo_scb(struct bt10_mlo_group *g, wl_mlo_info_v1_
 		for (j=-1; j<(i < 0 ? m->num_links : 1); j++) {
 			int aux_unit = j < 0 ? -1 : i < 0 ? m->mli[j].wlc_unit : m->mli[i].wlc_unit;
 			char *iface = j < 0 ? primary : i < 0 ? dev[aux_unit] : own;
+			int is_aux_ea_on_primary = i >= 0 && j < 0 && strcmp(own, primary);
 			int exact, rc;
 			if (j >= 0 && !strcmp(iface,primary)) continue;
 			if (aux_unit >= 0 && aux_unit < BT10_MLO_MAX &&
 			    (unsup_units & (1u << aux_unit))) continue;
+			if (is_aux_ea_on_primary && aux_ea_fault && g->scb_zero && !accepted)
+				continue;
 			g->scb_tries++;
 			rc = bt10_mlo_get_rc(iface,target,&b,sizeof(b));
 			if (rc) {
 				if (aux_unit >= 0 && aux_unit < BT10_MLO_MAX &&
-				    (rc == -EOPNOTSUPP || errno == EOPNOTSUPP))
+				    (rc == -EOPNOTSUPP || errno == EOPNOTSUPP)) {
 					unsup_units |= 1u << aux_unit;
+					continue;
+				}
+				if (is_aux_ea_on_primary && (rc == -EFAULT || errno == EFAULT)) {
+					aux_ea_fault = 1;
+					continue;
+				}
 				g->scb_io++;
 				continue;
 			}

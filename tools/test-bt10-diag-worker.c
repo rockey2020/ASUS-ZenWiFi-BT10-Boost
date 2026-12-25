@@ -39,6 +39,9 @@ static const char *file_path(const char *path)
     if(!strcmp(path,"/proc/net/arp")) return "arp";
     if(!strcmp(path,"/proc/stat")) return "cpu";
     if(!strcmp(path,"/proc/net/softnet_stat")) return "softnet";
+    if(!strcmp(path,"/proc/interrupts")) return "interrupts";
+    if(!strcmp(path,"/proc/sys/net/core/netdev_budget")) return "netdev_budget";
+    if(!strcmp(path,"/proc/sys/net/core/netdev_budget_usecs")) return "netdev_budget_usecs";
     if(!strcmp(path,"/dev/null")) return path;
     return "missing";
 }
@@ -169,6 +172,15 @@ static void reset_case(void)
     write_sample("probe","{\"mac\":\"02:AA:BB:CC:DD:00\",\"uptime\":998,\"history\":[5.5,null],\"access\":{\"ps_history\":[0,1]}}");
     write_sample("cpu","cpu 1 2 3 4 5 6 7 8\n");
     write_sample("softnet","00000100 00000001 00000002\n");
+    write_sample("netdev_budget","300\n");
+    write_sample("netdev_budget_usecs","2000\n");
+    write_sample("interrupts",
+        "           CPU0       CPU1       CPU2       CPU3\n"
+        " 32:          1          2          3          4     GICv2  wl0\n"
+        " 33:         10         20         30         40     GICv2  dhd0\n"
+        " 34:         50         60         70         80     GICv2  crossbow_socket\n"
+        " 35:         90        100        110        120     GICv2  archer_cpu\n"
+        " 36:        999          0          0          0     GICv2  bowl_timer\n");
     write_sample("smart","{\"uptime\":999,\"enabled\":1,\"nodes\":[{\"mac\":\"02:AA:BB:CC:DD:EE\",\"secret\":\"SECRET\"},{\"mac\":\"02:AA:BB:CC:DD:00\",\"mld\":\"02:AA:BB:CC:DD:09\",\"reason\":\"msi_conflict\"}]}");
     write_sample("qos","uptime_ms=1000000 ports=1\nnode mac=02aabbccddee reason=SECRET\nnode mac=02aabbccdd00 reason=mlo detail=msi_conflict\ndown dev=wds0.1 links=3 group=d02aabbccdd00-02aabbccdd09-7 state=warming\n");
 }
@@ -299,8 +311,16 @@ int main(void)
         json_object *o=bt10_diag_read();
         assert(o && !strcmp(value(o,"state"),"done"));
         const char *s=value(o,"report");
-        assert(strstr(s,"RADIO done GETs=29 partial=0") && strstr(s,"PEER state=done") &&
+        assert(strstr(s,"RADIO done GETs=32 partial=0") && strstr(s,"PEER state=done") &&
                strstr(s,"mld_echo=absent") && strstr(s,"scope=bss") &&
+               strstr(s,"NETDEV_BUDGET budget=300 usecs=2000") &&
+               strstr(s,"IRQ_CPUS CPU0 CPU1 CPU2 CPU3") &&
+               strstr(s,"IRQ 32: 1 2 3 4 GICv2 wl0") &&
+               strstr(s,"IRQ 34: 50 60 70 80 GICv2 crossbow_socket") &&
+               strstr(s,"IRQ 35: 90 100 110 120 GICv2 archer_cpu") &&
+               !strstr(s,"bowl_timer") &&
+               strstr(s,"BS_DATA u=0 EA=02:AA:BB:CC:DD:09") &&
+               strstr(s,"MAP_AAP_PHY slot0=10:3:800/-") &&
                strstr(s,"CCA unit=0 ctrl_chanspec=0x0000 stamp=0 acc_ms=100") &&
                !strstr(s,"CCA unit=0 unavailable"));
         json_object_put(o);
