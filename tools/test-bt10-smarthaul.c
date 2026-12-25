@@ -31,6 +31,8 @@ static unsigned extra_reads, address_reads;
 
 static int triage, peer_read, peer_calls, scb_case;
 static int pair_rows, last_count, auth_rows, auth_third, auth_calls[SH_LINKS], aux_pair;
+static int real_impl103, real_scb_id[SH_LINKS], real_aux_dup;
+static unsigned real_aux_scb_calls;
 
 /* Independent impl103 v1 response, out of order. Missing MSI on links 1
  * and 2 must never become an implicit FF. The wl binary uses a 38-byte
@@ -97,9 +99,10 @@ static int scb_reply(int id, const uint8 *key, wl_scb_mlo_stats_v2_t *v)
 static int scan;
 int wl_ioctl(char *dev, int cmd, void *list, int len)
 {
-	assert(cmd == WLC_GET_ASSOCLIST && len >= 16);
+	assert(cmd == WLC_GET_ASSOCLIST);
+	if (len < 3076) { errno = E2BIG; return -1; }
 	int u=dev[2]-'0';
-	assert(*(uint32 *)list==16);
+	assert(*(uint32 *)list >= 512);
 	if ((u!=1 && !(triage && u==2)) || !scan) return -1;
 	*(uint32 *)list = scan < 0 ? 0 : scan;
 	memcpy((char *)list+4, &stations[u].ea, 6);
@@ -136,6 +139,20 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 		if (hdr[0] == WL_MLO_CMD_INFO) {
 			wl_mlo_info_v1_t *response = out;
 			assert(size == 8 && hdr[1] == 4 && space >= info->len);
+			if (real_impl103) {
+				memcpy(out, info, info->len);
+				response->no_of_mlo_scb = 1;
+				response->msi[0] = info->msi[info->num_links - 1 - id];
+				response->msi[0].scb_link_id = real_scb_id[id];
+				if (real_aux_dup && id == 1) {
+					response->no_of_mlo_scb = 2;
+					response->msi[1] = response->msi[0];
+					response->msi[1].ea.octet[5] ^= 0x55;
+				}
+				response->len = offsetof(wl_mlo_info_v1_t, msi) +
+					response->no_of_mlo_scb * sizeof(*response->msi);
+				return 0;
+			}
 			if (strcmp(iface, primary)) {
 				extra_reads++;
 				if ((!secondary_info || id != 1) && (!aux_pair || id != 2)) return -1;
@@ -176,6 +193,22 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 			}
 		} else {
 			assert(hdr[0] == WL_MLO_CMD_SCB_STATS && size == 12 && hdr[1] == 6);
+			if (real_impl103) {
+				if (id != 0) {
+					real_aux_scb_calls++;
+					errno = EOPNOTSUPP;
+					return -EOPNOTSUPP;
+				}
+				if (memcmp((char *)in + 4, &stats.mld_addr, 6)) {
+					errno = EFAULT;
+					return -EFAULT;
+				}
+				wl_scb_mlo_stats_v2_t *v = out;
+				*v = stats;
+				memset(&v->mld_addr, 0, 6);
+				v->active_link_bmp = 0;
+				return 0;
+			}
 			if (scb_case) {
 				assert(!((uint8 *)in)[10] && !((uint8 *)in)[11]);
 				return scb_reply(id,(uint8 *)in+4,out);
@@ -211,8 +244,7 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 		memcpy(out, &cca[id], sizeof(cca[id]));
 	} else {
 		assert(!strcmp(op,"sta_info") && size == 6);
-		if (fail_sta) return -1;
-		assert(!memcmp(in, &stations[id].ea, 6));
+		if (fail_sta || memcmp(in, &stations[id].ea, 6)) return -1;
 		assert(space >= (int)sizeof(stations[id]));
 		memcpy(out, &stations[id], sizeof(stations[id]));
 	}
@@ -268,6 +300,9 @@ static struct sh_node *setup(int count)
 	cycle_ms = "1000";
 	triage = peer_read = peer_calls = scb_case = 0;
 	pair_rows = last_count = auth_rows = auth_third = aux_pair = 0;
+	real_impl103 = real_aux_dup = 0;
+	real_aux_scb_calls = 0;
+	memset(real_scb_id, 0, sizeof(real_scb_id));
 	memset(auth_calls,0,sizeof(auth_calls));
 	scan = balanced = secondary_info = by_link = wrong_scb = 0;
 	extra_reads = address_reads = 0;
@@ -2119,6 +2154,94 @@ int main(int argc, char **argv)
 	changes();
 	exhaustion();
 	lifecycle();
+	/* Real impl103 BT10 driver semantics: each radio's INFO returns only its
+	 * own BSS SCB with scb_link_id = peer's primary assoc link ID (0),
+	 * SCB_STATS returns mld_addr=0 on wl0 and -EOPNOTSUPP on wl1/wl2,
+	 * -EFAULT for aux EAs on wl0, and CCA timestamps wrap UINT32_MAX. */
+	{
+		struct sh_node *n = setup(3);
+		real_impl103 = 1;
+		info->msi[2].ea = stations[0].ea = stats.mld_addr;
+		info->mli[0].chspec = 0x7041;
+		for (int i = 0; i < 3; i++) {
+			stations[i].flags |= WL_STA_MLO_CAP;
+			stations[i].srssi = i == 2 ? -82 : -53;
+			cca[i].stats[0].timestamp = 0xfffff800u;
+		}
+		/* Tick 1..4 cross UINT32_MAX (4294965248 -> 4294966248 -> 4294967248 -> 952). */
+		tick();
+		assert(n->control && !strcmp(n->maps, "full") && n->effective_assoc == 7 &&
+		       n->effective_active == 7 && !peer_calls && real_aux_scb_calls == 2);
+		for (int i = 0; i < 3; i++)
+			assert(n->link[i].verified && !strcmp(n->link[i].tid_src, "msi") &&
+			       n->link[i].tid == SH_FULL && n->link[i].txop >= 0);
+		repeat(3);
+		/* Aux radios cached as -EOPNOTSUPP: no further wasted SCB_STATS calls. */
+		assert(real_aux_scb_calls == 2);
+		assert(n->control && n->owned && calls == 1 && last == 3);
+		check_message("\"0\":256,\"1\":256,\"2\":192");
+		/* Next tick reads back updated MSI ttlm without needing TID_GET. */
+		tick();
+		assert(!n->pending && n->link[2].tid == SH_LIMIT && !peer_calls);
+		/* Disable cleanly restores full map via MSI readback. */
+		enable = "0";
+		tick();
+		assert(calls == 2 && last == 7 && n->pending);
+		check_message("\"0\":256,\"1\":256,\"2\":256");
+		tick();
+		assert(!n->owned && !n->pending);
+
+		/* Timestamp wrapping directly onto 0 must remain valid, and backwards
+		 * timestamp jump must still be rejected as stale. */
+		n = setup(3);
+		real_impl103 = 1;
+		info->msi[2].ea = stations[0].ea = stats.mld_addr;
+		for (int i = 0; i < 3; i++) {
+			stations[i].srssi = -53;
+			cca[i].stats[0].timestamp = 0xfffff830u;
+		}
+		tick(); /* baseline at 0xfffffc18u */
+		tick(); /* 0xfffffc18u + 1000 = 0x00000000u */
+		for (int i = 0; i < 3; i++) assert(cca[i].stats[0].timestamp == 0 && n->link[i].txop >= 0 && n->link[i].ms == 1000);
+		tick(); /* 0 -> 1000 */
+		for (int i = 0; i < 3; i++) assert(n->link[i].txop >= 0 && n->link[i].ms == 1000);
+		for (int i = 0; i < 3; i++) cca[i].stats[0].timestamp -= 1500;
+		tick();
+		assert(n->link[0].txop < 0 && !n->link[0].ms);
+
+		/* Consistent primary assoc link ID = 1 (associated on 5GHz) also works. */
+		n = setup(3);
+		real_impl103 = 1;
+		real_scb_id[0] = real_scb_id[1] = real_scb_id[2] = 1;
+		info->msi[2].ea = stations[0].ea = stats.mld_addr;
+		for (int i = 0; i < 3; i++) stations[i].srssi = -53;
+		tick();
+		assert(n->control && !strcmp(n->maps, "full"));
+
+		/* Negative guards: mixed scb_link_id (0,0,1), invalid id (255),
+		 * duplicate distinct EAs in aux, mismatched aid14, mismatched peer_mld. */
+		real_scb_id[0] = 0; real_scb_id[1] = 0; real_scb_id[2] = 1;
+		tick();
+		assert(!n->control && !strcmp(n->reason, "msi_conflict"));
+		real_scb_id[2] = 255;
+		tick();
+		assert(!n->control && !strcmp(n->reason, "msi_conflict"));
+		real_scb_id[2] = 0;
+		real_aux_dup = 1;
+		tick();
+		assert(!n->control && !strcmp(n->reason, "msi_conflict"));
+		real_aux_dup = 0;
+		stations[1].aid++;
+		tick();
+		assert(!n->control);
+		stations[1].aid--;
+		stations[1].peer_mld.octet[5]++;
+		tick();
+		assert(!n->control);
+		stations[1].peer_mld.octet[5]--;
+		real_impl103 = 0;
+		puts("PASS impl103 real-device tri-band scb_link_id=0/1, aux -EOPNOTSUPP skip, MSI readback, uint32 wrap and guards");
+	}
 	close(cfgfd);
 	unlink(SH_CFG_SOCKET);
 	puts("PASS SmartHaul: observation, scoring, masks, topology, recovery, IPC, SIGTERM");

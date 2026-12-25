@@ -32,6 +32,7 @@
 
 extern char *nvram_get(const char *);
 extern int wl_ioctl(char *, int, void *, int);
+extern int wl_iovar_getint(char *, char *, int *);
 extern int wl_iovar_getbuf(char *, char *, void *, int, void *, int);
 
 #include "bt10_mlo.h"
@@ -468,7 +469,7 @@ static int upstream(struct survey *s, struct candidate *out, int capacity)
 			/* The Linux wrapper collapses BCME_NOTASSOCIATED to -1.
 			 * Require a second successful query proving no associated
 			 * station, only on an unused, non-forwarding radio. */
-			struct { uint32 count; mac_t ea; } list = {.count=1};
+			struct { uint32 count; mac_t ea[512]; } list = {.count=512};
 			if (i == a || s->wl[i].idx ||
 			    wl_ioctl(dev, WLC_GET_ASSOCLIST, &list, sizeof(list)) || list.count)
 				return 0;
@@ -638,7 +639,7 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 	for (j = 0; j < RADIOS; j++) {
 		struct outlet *o = &s->wl[j];
 		mac_t id = {{0}};
-		struct { uint32 count; mac_t ea[2]; } list = {.count = 2};
+		struct { uint32 count; mac_t ea[512]; } list = {.count = 512};
 		if (!(p.active & (1u << j)) || !o->idx) continue;
 		if (s->ap[j] != 1 || n == cap) return 0;
 		for (int k = 0; k < s->n; k++) if (s->wds[k].unit == j) return 0;
@@ -696,7 +697,8 @@ static int survey_lan(struct survey *s)
 		snprintf(o->dev, sizeof(o->dev), "wl%d", i);
 		o->unit = i;
 		if (wl_ioctl(o->dev, WLC_GET_INSTANCE, &id, sizeof(id)) || id != i ||
-		    wl_ioctl(o->dev, WLC_GET_AP, &s->ap[i], sizeof(int)))
+		    (wl_iovar_getint(o->dev, "ap", &s->ap[i]) &&
+		     wl_ioctl(o->dev, WLC_GET_AP, &s->ap[i], sizeof(int))))
 			s->ap[i] = -1;
 		forwarding(o);
 	}

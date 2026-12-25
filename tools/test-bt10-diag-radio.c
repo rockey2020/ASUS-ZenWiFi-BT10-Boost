@@ -7,7 +7,7 @@ enum scenario {
 	GOOD,ZERO,FOREIGN,BAD_ID,AUX,ASSOC,AMBIG,SHORT,OTHER,STATS,WRONG_TID,SHORT_TID,
 	DUP_TID,UNKNOWN,NO_PRIMARY,RE_MODE,LIMIT,MANY,TRUNCATED,DUP_LIST,CFG_CONFLICT,
 	SCB_BAD,SCB_ZERO,GET_FAIL,STA_WRONG_EA,SHORT_INFO,TID_FLAGS,TID_BAD_MASK,
-	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS
+	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS,REAL_IMPL103
 };
 static enum scenario which;
 static unsigned calls,queries[3],sta_reads[3],map_gets;
@@ -44,9 +44,10 @@ int wl_ioctl(char *dev,int cmd,void *buf,int size)
 	maclist_t *p=buf;
 	int cap=(size-4)/6;
 	if (cmd==WLC_GET_ASSOCLIST) {
-		assert((cap==16 || cap==2730) && (p->count==(unsigned)cap ||
+		if (size < 3076) { errno = E2BIG; return -E2BIG; }
+		assert((cap==512 || cap==2730) && (p->count==(unsigned)cap ||
 			(cap==2730 && p->count==0x10000u+2730)));
-		p->count=!u || which==ASSOC;
+		p->count=!u || which==ASSOC || which==REAL_IMPL103;
 		if (which==MAX_CALLS) p->count=16;
 	} else {
 		assert(cmd==WLC_GET_VAR);
@@ -103,6 +104,23 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		assert(len==16384 && size==8 && hdr[1]==4 && !memcmp((char *)input+4,"\0\0\0\0",4));
 		m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
 		m->self_mld_addr=key(50);
+		if (which==REAL_IMPL103) {
+			m->no_of_mlo_scb=1;
+			m->len=offsetof(bdr_info,msi)+sizeof(bdr_row);
+			for (int i=0;i<3;i++) {
+				m->mli[i].link_addr=key(60+i);
+				m->mli[i].link_id=m->mli[i].wlc_unit=i;
+				m->mli[i].chspec=i==0?0x7041:i==1?0xeb32:0x100b;
+			}
+			bdr_row *p=&m->msi[0];
+			p->ea=candidate(u);
+			p->peer_mld_addr=mld;
+			p->scb_link_id=0;
+			p->aid=0x022b;
+			p->ttlm[0]=p->ttlm[1]=255;
+			p->assoc_linkid_bmp=p->active_link_map=7;
+			return 0;
+		}
 		m->no_of_mlo_scb=which==MANY?WL_MAX_MLO_SCB:4;
 		m->len=offsetof(bdr_info,msi)+sizeof(bdr_row)*m->no_of_mlo_scb;
 		if (which==SHORT_INFO) m->len--;
@@ -136,6 +154,16 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		unsigned char *q=input;
 		assert(!q[10] && !q[11] && (q[9]==9 || (q[9]==4 && u!=2) || (q[9]==0 && u!=1)));
 		queries[u]++;
+		if (which==REAL_IMPL103) {
+			if (u != 0) { errno=EOPNOTSUPP; return -EOPNOTSUPP; }
+			if (q[9] != 9) { errno=EFAULT; return -EFAULT; }
+			s->ver=2; s->len=sizeof(*s); s->active_link_bmp=0;
+			memset(&s->mld_addr,0,6);
+			s->tx_pkts[0]=1234;
+			s->rssi_perlink[0].rssi_window_sz=1;
+			s->rssi_perlink[0].rssi_window[0]=-55;
+			return 0;
+		}
 		s->ver=2;s->len=sizeof(*s);s->active_link_bmp=7;
 		s->mld_addr=mld;
 		s->rssi_perlink[0].rssi_window_sz=1;
@@ -157,13 +185,13 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 	assert(!u && size==44 && len==256 && !memcmp(input,expected,44) && !map_gets++);
 	wl_mlo_t2l_map_iov_t *v=out;
 	v->version=1;
-	v->control=0x81c;
+	v->control=which==REAL_IMPL103 ? 0x0018 : 0x81c;
 	if (which==TID_FLAGS) v->control|=0x380;
 	if (which==NO_PEER) v->control&=~WL_MLO_TID_MAP_PEER_MASK;
 	v->length=WL_MLO_TID_MAP_SIZE(v);
 	if (which==SHORT_TID) v->length--;
 	if (which==WRONG_TID) mld=key(240);
-	if (which!=NO_PEER) memcpy((char *)out+WL_MLO_TID_MAP_PEER_OFFSET(v),&mld,6);
+	if (which!=NO_PEER && which!=REAL_IMPL103) memcpy((char *)out+WL_MLO_TID_MAP_PEER_OFFSET(v),&mld,6);
 	wl_mlo_t2l_map_t *row=(void *)((char *)out+WL_MLO_LINK_TID_MAP_OFFSET(v));
 	for (int i=0;i<3;i++) {
 		row[i].link_id=which==DUP_TID?0:2-i;
@@ -229,20 +257,30 @@ int main(void)
 		{LIMIT,1,"status=incomplete"},{MANY,1,"truncated=1"},{TRUNCATED,1,"source=authe status=invalid-layout"},
 		{DUP_LIST,1,"status=incomplete"},{CFG_CONFLICT,1,"source=conflicting-cfg"},
 		{SCB_BAD,1,"SCB u=0 query=02:AA:BB:CC:DD:09 rc=0 errno=0 invalid-layout"},
-		{SCB_ZERO,1,"address=zero"},{GET_FAIL,1,"source=authe status=unavailable"},
+		{SCB_ZERO,1,"mld_echo=absent"},{GET_FAIL,1,"source=authe status=unavailable"},
 		{STA_WRONG_EA,1,"status=incomplete"},{SHORT_INFO,1,"expected_id=-1"},
 		{TID_FLAGS,0,"TID_ADV bcn_cnt=0"},{TID_BAD_MASK,0,"conflicting_masks=3"},
 		{OLD_STA,1,"reported_version=7"},{BAD_WINDOW,1,"window=5 invalid-window"},
-		{ETH_ALIAS,0,"dev=eth5"},{ETH_DUP,1,"unavailable=role"},{NO_PEER,1,"peer_echo=absent"},
-		{STA_FAIL,1,"io_errors=1"},{MAX_CALLS,1,"RADIO done GETs=74"}
+		{ETH_ALIAS,0,"dev=eth5"},{ETH_DUP,1,"unavailable=role"},{NO_PEER,0,"scope=bss"},
+		{STA_FAIL,1,"io_errors=1"},{MAX_CALLS,1,"RADIO done GETs=74"},
+		{REAL_IMPL103,0,"RADIO done GETs=29 partial=0"}
 	};
 	for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++) {
 		s=report_round(cases[i].id,cases[i].partial);
 		assert(strstr(s,cases[i].find));
-		if (cases[i].id==WRONG_TID || cases[i].id==NO_PEER) assert(!strstr(s," TID id="));
+		if (cases[i].id==WRONG_TID) assert(!strstr(s," TID id="));
+		if (cases[i].id==NO_PEER) assert(strstr(s,"peer_echo=absent") && strstr(s," TID id="));
 		if (cases[i].id==TID_FLAGS) assert(strstr(s,"peer_both_only=0"));
 		if (cases[i].id==STA_WRONG_EA) assert(strstr(s,"wrong_EA=1"));
-		if (cases[i].id==STATS || cases[i].id==SCB_ZERO) assert(!strstr(s," SCB_LINK"));
+		if (cases[i].id==STATS) assert(!strstr(s," SCB_LINK"));
+		if (cases[i].id==SCB_ZERO) assert(strstr(s,"omitted=unverified-peer"));
+		if (cases[i].id==REAL_IMPL103) {
+			assert(strstr(s,"source=assoc16 status=ok rc=0"));
+			assert(strstr(s,"expected=1 id=0 id_match=no primary_id_match=yes"));
+			assert(strstr(s,"mld_echo=absent") && strstr(s,"SCB_LINK slot=0 tx=1234"));
+			assert(strstr(s,"expected=aux-unsupported") && strstr(s,"expected=aux-ea-on-primary"));
+			assert(strstr(s,"peer_echo=absent") && strstr(s,"TID id=1 tid_ul=0xff tid_dl=0xff MSI_rows=1 differing_masks=0 scope=bss"));
+		}
 		free(s);
 	}
 	puts("PASS BT10 radio diagnostics: ID/EA/MLD conflicts, ambiguity, ABI lengths, redaction, peer-only TID, list and output bounds");

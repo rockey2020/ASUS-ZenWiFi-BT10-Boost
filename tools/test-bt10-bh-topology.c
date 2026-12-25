@@ -20,7 +20,18 @@ static enum { AUX_NONE, AUX_EXTRA, AUX_SAME, AUX_EA, AUX_AID, AUX_ACTIVE, AUX_AS
 	      AUX_TID, AUX_FOREIGN, AUX_OTHER, AUX_LIMIT } extra_aux;
 static int count, clients_on_ap, bad_wds, bad_scb, bad_peer, bad_mask, bad_len, bad_info;
 static int fail_bssid=-1, sta_list, frames, retry_count;
+static int shared_scb_id=-1, scb_id_override[3]={-1,-1,-1}, aux_dup_ea;
+static int ap_iovar_fail, ap_ioctl_val=1, real_scb_err;
 static mac_t mac(int n) { mac_t a={{2,1,2,3,4,(unsigned char)n}}; return a; }
+
+int wl_iovar_getint(char *dev, char *key, int *value)
+{
+	int u = unit(dev);
+	assert(u >= 0 && u < 3 && !strcmp(key, "ap"));
+	if (ap_iovar_fail) return -1;
+	*value = s.ap[u];
+	return 0;
+}
 
 char *nvram_get(const char *key)
 {
@@ -38,6 +49,7 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 	switch (op) {
 	case WLC_GET_BSSID: if (u == fail_bssid) return -1; assert(size == 6); memcpy(out,&peers[u],6); break;
 	case WLC_GET_INSTANCE: *(int *)out=u; break;
+	case WLC_GET_AP: *(int *)out=ap_ioctl_val; break;
 	case WLC_WDS_GET_REMOTE_HWADDR:
 		assert(is_wds(dev));
 		memcpy(out, &peers[u], 6);
@@ -45,6 +57,8 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 		if (bad_wds) ((uint8 *)out)[5]++;
 		break;
 	case WLC_GET_ASSOCLIST:
+		if (size < 3076) { errno = E2BIG; return -1; }
+		assert(*(uint32 *)out >= 512);
 		if (absent & (1 << u)) { *(uint32 *)out=0; break; }
 		if (u==1 && skip_assoc) { *(uint32 *)out=0; return skip_assoc<0 ? -1 : 0; }
 		if (u == fail_bssid) {
@@ -52,14 +66,12 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 			*(uint32 *)out=sta_list;
 			break;
 		}
-		if (*(uint32 *)out==16) {
-			assert(size>=100);
+		if (omit) {
 			*(uint32 *)out=sta_ambig ? 2 : 1;
 			memcpy((char *)out+4,&peers[u],6);
 			memcpy((char *)out+10,&peers[u],6);
 			break;
 		}
-		assert(*(uint32 *)out==2 && size>=16);
 		*(uint32 *)out=clients_on_ap;
 		memcpy((char *)out+4,&peers[u],6);
 		break;
@@ -117,7 +129,8 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 			if (id_order==2 && i) l->link_id=3-i;
 			l->link_addr=mac(duplicate_local ? 100 : 100+i);
 			l->mode=s.re ? WL_MLO_LINK_MODE_STA : WL_MLO_LINK_MODE_AP;
-			r->scb_link_id=l->link_id;
+			r->scb_link_id=scb_id_override[i]>=0 ? scb_id_override[i] :
+				shared_scb_id>=0 ? shared_scb_id : l->link_id;
 			r->ea=peers[i];
 			r->peer_mld_addr=bad_peer && i==1 ? mac(99) : mld;
 			r->aid=43;
@@ -135,6 +148,12 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 				if (extra_aux==AUX_FOREIGN || extra_aux==AUX_OTHER) r->peer_mld_addr=mac(92);
 			} else if ((omit & (1 << i)) || (split_bss && i!=unit(dev))) memset(r,0,sizeof(*r));
 		}
+		if (aux_dup_ea && unit(dev)==1) {
+			wl_mlo_scb_info_v1_t dup = m->msi[count-1-1];
+			dup.ea = mac(88);
+			m->msi[m->no_of_mlo_scb++] = dup;
+			m->len = offsetof(wl_mlo_info_v1_t,msi)+m->no_of_mlo_scb*sizeof(*m->msi);
+		}
 		if (split_mli) {
 			m->mli[0]=m->mli[unit(dev)];
 			m->msi[0]=m->msi[count-unit(dev)-1];
@@ -144,6 +163,10 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 	} else {
 		wl_scb_mlo_stats_v2_t *v=out;
 		assert(hdr[0]==WL_MLO_CMD_SCB_STATS && size==12 && hdr[1]==6);
+		if (real_scb_err) {
+			if (unit(dev) != 0) { errno = EOPNOTSUPP; return -EOPNOTSUPP; }
+			if (!same((char *)in+4, &mld)) { errno = EFAULT; return -EFAULT; }
+		}
 		if (no_stats) return -1;
 		scb_calls++;
 		assert(same((char *)in+4,&mld) || same((char *)in+4,&peers[0]) ||
@@ -548,5 +571,48 @@ int main(void)
 	fdb(2,261);
 	assert(discover()==1 && ports[0].down && !strcmp(ports[0].peer,"192.168.1.3"));
 	puts("PASS CAP/relay direct nodes, unique AP and WDS, offline, shared AP, FDB and capacity guards");
+
+	/* Real impl103 BT10 CAP + RE APSTA scenarios: per-BSS MSI with
+	 * scb_link_id=0 across all 3 radios, SCB_STATS mld_addr=0 on wl0 &
+	 * -EOPNOTSUPP on wl1/wl2, -EFAULT on aux EAs, and RE "ap"=0 vs WLC_GET_AP=1. */
+	init(0,3); fdb(1,261);
+	id_order=1; split_bss=1; shared_scb_id=0; zero_scb=1; real_scb_err=1;
+	mld=peers[0];
+	assert(discover()==1 && ports[0].down && !strcmp(ports[0].dev,"wds0.1") &&
+	       ports[0].links==3 && ports[0].active_mask==7 && !ports[0].filled);
+	/* Mixed scb_link_id (0,0,1) and duplicate EA in aux must be rejected. */
+	scb_id_override[2]=1;
+	assert(!discover() && !strcmp(observers[0].detail,"msi_conflict"));
+	scb_id_override[2]=-1;
+	aux_dup_ea=1;
+	assert(!discover() && !strcmp(observers[0].detail,"msi_conflict"));
+	aux_dup_ea=0;
+	aux_aid=1;
+	assert(!discover());
+	aux_aid=0;
+
+	/* RE APSTA: WLC_GET_AP returns 1, per-BSS "ap" iovar returns 0. */
+	init(1,3);
+	id_order=1; split_bss=1; shared_scb_id=0; zero_scb=1; real_scb_err=1;
+	mld=peers[0];
+	s.wl[1].idx=s.wl[2].idx=0;
+	for (int i=0;i<3;i++) {
+		int ap=-1;
+		assert(!wl_iovar_getint(s.wl[i].dev,"ap",&ap) && ap==0);
+		int ioctl_ap=-1;
+		assert(!wl_ioctl(s.wl[i].dev,WLC_GET_AP,&ioctl_ap,sizeof(ioctl_ap)) && ioctl_ap==1);
+	}
+	assert(discover()==1 && !ports[0].down && !strcmp(ports[0].dev,"wl0") &&
+	       ports[0].links==3 && ports[0].active_mask==7);
+	/* Fallback to WLC_GET_AP when "ap" iovar returns unsupported. */
+	ap_iovar_fail=1; ap_ioctl_val=0;
+	{
+		int ap=-1;
+		assert(wl_iovar_getint("wl0","ap",&ap)!=0);
+		assert(!wl_ioctl("wl0",WLC_GET_AP,&ap,sizeof(ap)) && ap==0);
+	}
+	ap_iovar_fail=0; ap_ioctl_val=1;
+	id_order=split_bss=zero_scb=real_scb_err=0; shared_scb_id=-1;
+	puts("PASS impl103 CAP/RE tri-band scb_link_id=0, RE APSTA ap iovar, WLC_GET_ASSOCLIST>=3076 and guards");
 	return 0;
 }

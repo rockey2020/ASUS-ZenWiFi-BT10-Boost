@@ -37,7 +37,9 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
     snprintf(dev,sizeof(t->dev),"wl%d",u);
     int listed=dre_listed("sta_ifnames",dev),phy=dre_listed("sta_phy_ifnames",dev);
     int unit_rc=wl_ioctl(dev,WLC_GET_INSTANCE,&id,sizeof(id));
-    int mode_rc=wl_ioctl(dev,WLC_GET_AP,&ap,sizeof(ap));
+    /* Use per-BSS "ap" iovar; WLC_GET_AP returns radio-wide APSTA flag. */
+    int mode_rc=wl_iovar_getint(dev,"ap",&ap);
+    if(mode_rc) mode_rc=wl_ioctl(dev,WLC_GET_AP,&ap,sizeof(ap));
     snprintf(leaf,sizeof(leaf),"brif/%s/port_no",dev);
     long long port=counter("br0",leaf);
     snprintf(leaf,sizeof(leaf),"brif/%s/state",dev);
@@ -66,7 +68,7 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
     bdr_mac ea={{0}};
     int rc=wl_ioctl(dev,WLC_GET_BSSID,&ea,sizeof(ea));
     if(rc || !bdr_valid(&ea)){
-        struct { uint32 count; bdr_mac ea; } list={.count=1};
+        struct { uint32 count; bdr_mac ea[512]; } list={.count=512};
         int empty=rc ? !wl_ioctl(dev,WLC_GET_ASSOCLIST,&list,sizeof(list)) && !list.count:bdr_zero(&ea);
         fprintf(out,"PARENT unit=%d bssid_rc=%d status=%s\n",u,rc,empty?"not_associated":"unknown");
         if(!empty || forward || u==p->primary) bdr.partial=1;

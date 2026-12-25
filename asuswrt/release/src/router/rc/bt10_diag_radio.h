@@ -278,7 +278,8 @@ static void bdr_anchor(void)
 static void bdr_read_lists(int u)
 {
 	static const char *const names[]={"assoc16","assoc","mlo","authe","autho"};
-	static const unsigned caps[]={16,2730,2730,128,2730};
+	/* impl103 WLC_GET_ASSOCLIST requires >= 3076 bytes (512 MACs). */
+	static const unsigned caps[]={512,2730,2730,128,2730};
 	memset(bdr.lists,0,sizeof(bdr.lists));
 	for (int j=0;j<5;j++) {
 		struct bdr_list *p=&bdr.lists[j];
@@ -307,8 +308,9 @@ static void bdr_read_lists(int u)
 			if (k<BDR_SCAN) p->ea[k]=*ea;
 		}
 		p->status=!p->valid ? "invalid-address" : p->count==p->cap ? "at-limit" :
-			p->count>BDR_SCAN ? "scan-limit":"ok";
-		if (!p->valid || p->count>=p->cap || p->count>BDR_SCAN) bdr.partial=1;
+			p->count>BDR_SCAN || (!j && p->count>=BDR_SCAN) ? "scan-limit":"ok";
+		if (!p->valid || p->count>=p->cap || p->count>BDR_SCAN || (!j && p->count>=BDR_SCAN))
+			bdr.partial=1;
 	}
 }
 
@@ -473,10 +475,30 @@ static void bdr_sta_report(int u,struct bdr_station *s)
 	}
 }
 
+static int bdr_primary_scb_id(void)
+{
+	bdr_info *root = bdr.primary >= 0 ? bdr.tab[bdr.primary].m : NULL;
+	int found = -1;
+	if (!root || !bdr_valid(&bdr.mld)) return -1;
+	for (int j=0; j<root->no_of_mlo_scb; j++) {
+		bdr_row *p = &root->msi[j];
+		if (!bdr_eq(&p->peer_mld_addr, &bdr.mld) &&
+		    (!bdr_valid(&bdr.tab[bdr.primary].sta.ea) ||
+		     !bdr_eq(&p->ea, &bdr.tab[bdr.primary].sta.ea)))
+			continue;
+		if (p->scb_link_id >= MAX_MLO_LINKS ||
+		    !(p->assoc_linkid_bmp & (1u << p->scb_link_id)))
+			return -1;
+		if (found >= 0 && found != (int)p->scb_link_id) return -1;
+		found = p->scb_link_id;
+	}
+	return found;
+}
+
 static void bdr_rows(int table)
 {
 	bdr_info *m=bdr.tab[table].m,*root=bdr.tab[bdr.primary].m;
-	int hits[3]={0},rows=0;
+	int hits[3]={0},rows=0,primary_id=bdr_primary_scb_id();
 	if (!m) return;
 	bdr_put("TABLE u=%d primary_self=%s\n",table,!root ||
 		!bdr_valid(&root->self_mld_addr) || !bdr_valid(&m->self_mld_addr)?"unknown":
@@ -495,10 +517,13 @@ static void bdr_rows(int table)
 			if (!bdr_valid(&t->sta.ea) || !bdr_eq(&t->sta.ea,&p->ea)) continue;
 			unsigned a=t->sta.v.aid, b=p->aid;
 			int known=(a&0x3fff) && (b&0x3fff);
+			int pid_ok = primary_id >= 0 && p->scb_link_id == (unsigned)primary_id &&
+				(p->assoc_linkid_bmp & (1u << p->scb_link_id));
 			bdr_put(" MATCH target=u%d table=%d row=%d source=%s expected=%d id=%u id_match=%s"
-				" peer=%s aid14=%s aid_high=%s hit=%d\n",u,table,j,
+				" primary_id_match=%s peer=%s aid14=%s aid_high=%s hit=%d\n",u,table,j,
 				table==bdr.primary?"primary":u==table?"own":"other",t->id,p->scb_link_id,
-				t->id<0?"unknown":t->id==p->scb_link_id?"yes":"no",bdr_kind(&p->peer_mld_addr),
+				t->id<0?"unknown":t->id==p->scb_link_id?"yes":"no",
+				primary_id<0?"unknown":pid_ok?"yes":"no",bdr_kind(&p->peer_mld_addr),
 				!known?"unknown":((a^b)&0x3fff)?"different":"same",
 				!known?"unknown":((a^b)&0xc000)?"different":"same",++hits[u]);
 		}
@@ -513,15 +538,31 @@ static void bdr_stats(int u,const bdr_mac *addr)
 	int rc=bdr_mlo(u,addr,&buf,sizeof(buf)),err=errno;
 	bdr_put("SCB u=%d query=%s rc=%d errno=%d ",u,BDR_STR(addr),rc,err);
 	if (rc || s->ver!=WL_SCB_MLO_STATS_VER_2 || s->len<sizeof(*s) || s->len>sizeof(buf)) {
-		if (rc) bdr_put("unavailable\n");
-		else bdr_put("invalid-layout version=%u len=%u\n",s->ver,s->len);
-		bdr.partial=1;
+		if (rc) {
+			/* impl103 rejects SCB_STATS on aux radios (-EOPNOTSUPP) and
+			 * non-primary link EAs queried on the primary radio (-EFAULT). */
+			int aux_unsup = u != bdr.primary && (rc == -EOPNOTSUPP || err == EOPNOTSUPP);
+			int aux_ea_fault = u == bdr.primary &&
+				bdr_valid(&bdr.tab[bdr.primary].sta.ea) &&
+				!bdr_eq(addr, &bdr.tab[bdr.primary].sta.ea) &&
+				(rc == -EFAULT || err == EFAULT);
+			if (aux_unsup) bdr_put("unavailable expected=aux-unsupported\n");
+			else if (aux_ea_fault) bdr_put("unavailable expected=aux-ea-on-primary\n");
+			else { bdr_put("unavailable\n"); bdr.partial=1; }
+		} else {
+			bdr_put("invalid-layout version=%u len=%u\n",s->ver,s->len);
+			bdr.partial=1;
+		}
 		return;
 	}
-	bdr_put("version=%u len=%u address=%s query_match=%d mld_match=%d active=0x%x\n",
+	int mld_absent = u == bdr.primary && bdr_zero(&s->mld_addr) &&
+		bdr_confirmed(addr) &&
+		(bdr_eq(addr, &bdr.mld) || bdr_eq(addr, &bdr.tab[bdr.primary].sta.ea));
+	bdr_put("version=%u len=%u address=%s query_match=%d mld_match=%d active=0x%x%s\n",
 		s->ver,s->len,bdr_kind(&s->mld_addr),bdr_eq(&s->mld_addr,addr),
-		bdr_eq(&s->mld_addr,&bdr.mld),s->active_link_bmp);
-	if (!bdr_confirmed(&s->mld_addr)) {
+		bdr_eq(&s->mld_addr,&bdr.mld),s->active_link_bmp,
+		mld_absent?" mld_echo=absent":"");
+	if (!bdr_confirmed(&s->mld_addr) && !mld_absent) {
 		bdr_put(" SCB_COUNTERS omitted=unverified-peer\n");
 		bdr.partial=1;
 		return;
@@ -571,14 +612,17 @@ static void bdr_tid(void)
 		bdr.partial=1;
 		return;
 	}
-	int echo=WL_MLO_TID_MAP_PEER_GET(v) &&
+	int has_peer=WL_MLO_TID_MAP_PEER_GET(v);
+	int echo=has_peer &&
 		!memcmp(response.buf+WL_MLO_TID_MAP_PEER_OFFSET(v),&bdr.mld,6);
 	bdr_put("version=%u len=%u control=0x%04x peer_echo=%s links=%u direction=%u default=%u"
 		" neg=%u adv=%u pref=%u cfg=%u force=%u\n",v->version,v->length,v->control,
-		!WL_MLO_TID_MAP_PEER_GET(v)?"absent":echo?"yes":"no",n,WL_MLO_TID_MAP_DIR_GET(v),
+		!has_peer?"absent":echo?"yes":"no",n,WL_MLO_TID_MAP_DIR_GET(v),
 		WL_MLO_TID_MAP_DEF_GET(v),WL_MLO_TID_MAP_NEG_GET(v),WL_MLO_TID_MAP_ADV_GET(v),
 		WL_MLO_TID_MAP_PREF_GET(v),WL_MLO_TID_MAP_CFG_GET(v),WL_MLO_TID_MAP_FORCE_GET(v));
-	if (!echo) { bdr.partial=1; return; }
+	/* Reject a peer echo that names a different peer. When impl103 omits
+	 * PEER_MASK and returns BSS-level entries, record them as scope=bss. */
+	if (has_peer && !echo) { bdr.partial=1; return; }
 	if (WL_MLO_TID_MAP_ADV_GET(v)) {
 		wl_mlo_tid_map_adv_t a;
 		memcpy(&a,response.buf+WL_MLO_TID_MAP_ADV_OFFSET(v),sizeof(a));
@@ -600,20 +644,23 @@ static void bdr_tid(void)
 			bdr_info *m=bdr.tab[tab].m;
 			for (int j=0;m && j<m->no_of_mlo_scb;j++) {
 				bdr_row *p=&m->msi[j];
-				if (p->scb_link_id!=id || (!bdr_target(&p->ea) &&
-				    !bdr_eq(&p->peer_mld_addr,&bdr.mld))) continue;
+				if (!bdr_target(&p->ea) && !bdr_eq(&p->peer_mld_addr,&bdr.mld)) continue;
+				int own = bdr.tab[tab].id >= 0 && bdr_valid(&bdr.tab[tab].sta.ea) &&
+					bdr_eq(&p->ea, &bdr.tab[tab].sta.ea);
+				if (own ? (unsigned)bdr.tab[tab].id != id : p->scb_link_id != id) continue;
 				matches++;
 				different+=!!memcmp(p->ttlm,row.tid_map,2);
 			}
 		}
 		conflicts+=different;
-		bdr_put(" TID id=%u tid_ul=0x%02x tid_dl=0x%02x MSI_rows=%u differing_masks=%u\n",id,
-			row.tid_map[EHT_TID_MAP_DIR_UPLINK],row.tid_map[EHT_TID_MAP_DIR_DNLINK],matches,different);
+		bdr_put(" TID id=%u tid_ul=0x%02x tid_dl=0x%02x MSI_rows=%u differing_masks=%u%s\n",id,
+			row.tid_map[EHT_TID_MAP_DIR_UPLINK],row.tid_map[EHT_TID_MAP_DIR_DNLINK],matches,different,
+			has_peer?"":" scope=bss");
 	}
 	unsigned exact=WL_MLO_TID_MAP_PEER_MASK |
 		(EHT_TID_MAP_DIR_BOTH<<WL_MLO_TID_MAP_DIR_SHIFT) | (n<<WL_MLO_TID_MAP_NUM_LINKS_SHIFT);
-	bdr_put("TID_CHECK link_ids=0x%x invalid_ids=%u conflicting_masks=%u peer_both_only=%d scope=read-only\n",
-		ids,invalid,conflicts,v->control==exact);
+	bdr_put("TID_CHECK link_ids=0x%x invalid_ids=%u conflicting_masks=%u peer_both_only=%d scope=%s\n",
+		ids,invalid,conflicts,v->control==exact,has_peer?"read-only":"bss");
 	if (invalid || !n) bdr.partial=1;
 }
 

@@ -224,7 +224,7 @@ static void sh_cca(struct sh_radio *radio, uint16 channel)
 			    offsetof(wl_chanim_stats_t, stats), p, sizeof(result)) ||
 	    p->version != req.version || p->count != 1 ||
 	    p->buflen < sizeof(*p) || p->buflen > sizeof(result) ||
-	    !cs->acc_ms || !cs->timestamp)
+	    !cs->acc_ms)
 		return;
 	/* impl103 chanim_stats uses the control chanspec. Accept the exact
 	 * link or its band-qualified primary 20, never another wide block. */
@@ -444,18 +444,20 @@ static int sh_delta(struct sh_link *l, struct sh_counts now)
 	struct sh_sample_counts *a = &l->sample;
 	unsigned long long frames, retries, drops;
 	long long dt = now.sampled - p.sampled;
+	uint32 dt_ts = (uint32)(now.timestamp - p.timestamp);
+	int stale_ts = !dt_ts || dt_ts > 0x80000000u;
 	l->prev = now;
 	l->retry = l->exhausted = -1;
 	l->successes = l->ms = l->tx_kbps = l->rx_kbps = 0;
 	l->traffic = 0;
-	if (p.valid && p.channel == now.channel && now.timestamp <= p.timestamp)
+	if (p.valid && p.channel == now.channel && stale_ts)
 		l->txop = l->obss = -1;
 	if (!now.valid || !p.valid || !sh_equal(&now.station, &p.station) ||
 	    !sh_equal(&now.mld,&p.mld) || !sh_equal(&now.cap,&p.cap) ||
 	    now.aid != p.aid || now.authorized != p.authorized || now.scb != p.scb ||
 	    now.members != p.members ||
 	    dt > SH_SAMPLE_MAX_MS || dt < 250 ||
-	    now.channel != p.channel || now.timestamp <= p.timestamp ||
+	    now.channel != p.channel || stale_ts ||
 	    now.age < p.age || now.tx < p.tx || now.rx < p.rx ||
 	    now.success < p.success || now.exhausted < p.exhausted || now.retries < p.retries ||
 	    now.tx_bytes < p.tx_bytes || now.rx_bytes < p.rx_bytes)

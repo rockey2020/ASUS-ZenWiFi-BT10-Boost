@@ -26,7 +26,7 @@
 #undef wl_iovar_getbuf
 
 static long sec=1000;
-static int offline, remote_replaced, sleep_count;
+static int offline, remote_replaced, sleep_count, zero_cca_ts;
 static CM_CLIENT_TABLE table;
 static const char *file_path(const char *path)
 {
@@ -89,7 +89,7 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
     if(!strcmp(k,"chanim_stats")){
         wl_chanim_stats_t *r=out;
         r->buflen=sizeof(*r);r->count=1;r->version=4;
-        r->stats[0].timestamp=1;r->stats[0].acc_ms=100;r->stats[0].bgnoise=-89;
+        r->stats[0].timestamp=zero_cca_ts?0:1;r->stats[0].acc_ms=100;r->stats[0].bgnoise=-89;
         return 0;
     }
     int rc=0;
@@ -293,6 +293,19 @@ int main(void)
     memcpy(table.ipAddr[1],table.ipAddr[0],4);
     assert(!diag_peer_table_cap(mac));
     reset_case(); check_case("done","ps_history","unavailable=identity");
+    reset_case(); which=REAL_IMPL103; zero_cca_ts=1;
+    assert(collect(mac,job,"192.168.8.10"));
+    {
+        json_object *o=bt10_diag_read();
+        assert(o && !strcmp(value(o,"state"),"done"));
+        const char *s=value(o,"report");
+        assert(strstr(s,"RADIO done GETs=29 partial=0") && strstr(s,"PEER state=done") &&
+               strstr(s,"mld_echo=absent") && strstr(s,"scope=bss") &&
+               strstr(s,"CCA unit=0 ctrl_chanspec=0x0000 stamp=0 acc_ms=100") &&
+               !strstr(s,"CCA unit=0 unavailable"));
+        json_object_put(o);
+    }
+    zero_cca_ts=0;
     reset_case(); peer_failure=1;
     check_case("partial","PEER state=unavailable reason=peer_authentication_failed","source=RE node=");
     peer_failure=0;

@@ -333,7 +333,7 @@ static void air(FILE *out,int u)
     int rc=wl_iovar_getbuf(dev,"chanim_stats",&req,offsetof(wl_chanim_stats_t,stats),r,sizeof(data));
     chanim_stats_t *cs=r->stats;
     if(rc || r->version!=req.version || r->count!=1 || r->buflen<sizeof(*r) ||
-       r->buflen>sizeof(data) || !cs->acc_ms || !cs->timestamp)
+       r->buflen>sizeof(data) || !cs->acc_ms)
         fprintf(out,"CCA unit=%d unavailable rc=%d version=%u count=%u\n",u,rc,r->version,r->count);
     else {
         fprintf(out,"CCA unit=%d ctrl_chanspec=0x%04x stamp=%u acc_ms=%u bgnoise=%d glitch=%u badplcp=%u "
