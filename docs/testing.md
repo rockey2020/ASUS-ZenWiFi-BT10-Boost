@@ -4,15 +4,12 @@
 
 ## 本版已验证的内容
 
-[asus-2026.9 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.9/BT10-asus-2026.9-validation.md)对应[本版增量构建](build.md)。复核其他版本时，使用该版本标签中的脚本、文件名和校验值。
+[asus-2026.10 软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.10/BT10-asus-2026.10-validation.md)对应[本版运行代码](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/commit/0b9c4907787bf27ff3a9178c1fea09ad008d5a5ffef4ef632096df8241b836b8)。以下结果来自软件测试，实机验收项目见[双端现场验收](#双端现场验收)。
 
-- **发布包**　核验两层 FIT 共 8 项 SHA-256、启动镜像、解包后的文件和权限、运行版本及 ARM 依赖。两版 `libshared.so` 中的 1,601 个出厂配置键及对应值一致。与上版相比，只有 [4 个文件](build.md)内容有变化。
-- **回程识别**　在 `asus-2026.8` 源码和页面上重放 12 组脱敏合成场景。用 18 组相同输入对比两版，在宿主机与 ARM 模拟环境核对状态输出，并检查管理页的显示。覆盖本机三链但节点关联双链、仅核实一个站点、辅助名单缺失或冲突、三链部分活动。
-- **调度和整形**　在 ARM 模拟环境中用本版 `libshared.so` 和模拟驱动检查 7 组只读查询，覆盖缺站点、完整读回、读取失败、对端未回显或不匹配、Link ID 重复和映射冲突。调度下发、恢复、关联切换与队列归属另用模拟场景检查。整形控制器的 129,600 个合成窗口在宿主机与 ARM 上输出一致，按每窗口 2 秒折算为 72 小时。
-- **内核队列**　在隔离的 Linux 6.12 虚拟机中通过 `veth` 发包，使用实际的 HTB 和 FQ-CoDel 队列，读取接口字节、队列字节、积压和丢弃计数。验证挂载、原地调速和撤销，确认退出后恢复原状态，并保留已有的出站与入站队列。采样间隔由虚拟机单调时钟计量，节点与转发信息、空口压力、RTT 及 Adaptive QoS 配置来自模拟输入。
-- **其他回归**　检查无线接入与双路短测、管理页、出厂值、AdGuard Home、地区及补强规则。下方为可复跑的测试和现场验收步骤，具体执行范围以本版报告为准。
-
-本次没有成对的 BT10 可供实测。尚未验证实际驱动能否提供完整站点和 TID 读回，也没有实机连续 72 小时运行、双链同时传输、两端队列命中或接入时延改善的结论。
+- **双端导出**　模拟 AiMesh 配置、无线驱动与短测数据，使用 Chromium、C 管理接口与两个 QEMU ARM 采集器，经真实 TLS 1.3 回环连接。默认流程等待新短测完成，配置表短时忙后重试，下载和重新下载的 TXT 均保留 120 组探测、终端省电历史和两端三轮记录。另测手机视口、AiMesh 预选、快速模式和错误提示。
+- **身份和数据边界**　检查会话、来源、任务与节点绑定、超时、密钥不匹配、节点地址变化、错误帧、长度上限和过期。节点认证失败时保留主路由数据，明确标为部分报告。检查上行接口归属、站点与位图冲突、重新关联、计数回退和缺测。
+- **已有功能**　复测 Smart Haul、队列与整形、自动 QoS、短测、APSD、无线回程监控、管理菜单、默认设置、规则与地区库。对照 `asus-2026.9` 的 1,601 项默认值无变化。129,600 个两秒控制周期的合成输入在宿主机、ARM 与回放路径上输出一致。
+- **成品**　核对 FIT、SquashFS、ARM 动态依赖和包内页面。解包后使用两个成品采集器复测节点上行、主路由下行、认证成功与失败。没有实机刷写、组网、长稳或无线性能结论。
 
 ### asus-2026.1 历史验收与补测
 
@@ -41,17 +38,17 @@ curl HTTP 测试、jq 文档及 WireGuard 外部 Rust 测试使用独立的开�
 
 ## 校验并解包固件
 
-请检出 `asus-2026.9` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.9)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
+请检出 `asus-2026.10` 标签，从仓库根目录用 Bash 执行。准备 Linux、Python 3、Node.js、GNU Coreutils、U-Boot 工具和 SquashFS 工具。将[正式版固件及同名校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.10)放入 `$HOME/Downloads`。下列文件名和 FIT 序号适用于本版。
 
 ```bash
 set -eo pipefail
 repo="$PWD"
 downloads="$HOME/Downloads"
-name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.9_nand_squashfs.pkgtb
+name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.10_nand_squashfs.pkgtb
 (cd "$downloads" && sha256sum -c "$name.sha256")
 image="$downloads/$name"
-test "$(stat -Lc %s "$image")" = 60496824
-echo "29ed35786e338faeaf10f79fe84a72000c1314d5623c316f19121a24ea56532d  $image" | sha256sum -c -
+test "$(stat -Lc %s "$image")" = 60529592
+echo "6d9326ffe833867de98da936f80c590845f1861fffe5b75c0d202c54d9b72611  $image" | sha256sum -c -
 qa=$(mktemp -d)
 LC_ALL=C dumpimage -l "$image" | tee "$qa/outer.txt"
 grep -Fq "Default Configuration: 'conf_6766_a0+_nand_squashfs'" "$qa/outer.txt"
@@ -69,12 +66,16 @@ unsquashfs -d "$ROOTFS" "$qa/rootfs.img"
 echo "fce9700cb3fb712c43ff1bf500ca228b79cf169255f90ae662a1f26fddf43777  $ROOTFS/usr/sbin/bt10-probe" | sha256sum -c -
 echo "11c8e2640ed38f5955f0afce4d4b8286a2ffe35c43c753e426c59c5e6ca18693  $ROOTFS/bin/wlinc.sh" | sha256sum -c -
 echo "e71b2f0d0d0f191d780bf0543acb631ed8591fb2493589d953eb2c17ac242900  $ROOTFS/usr/lib/libcrypto.so.1.1" | sha256sum -c -
-echo "25464070a0a1cc7f0bd33030293766b1ee53cc81b49071c7d32ba7a6d96e0caa  $ROOTFS/sbin/rc" | sha256sum -c -
-echo "39b4815a430ae9355b4d1d19e22b721137c38ac1c5bb960fd4e22012ba14fd47  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
+echo "de58f8eb268ccee71696b57ad5819aa29d7194889b91e5e9b77645b6e6700ee0  $ROOTFS/sbin/rc" | sha256sum -c -
+echo "c76439376ef58c5618cdff86274e4dc100ab1766917539281a5d682fba99dc1c  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
 echo "fe9fc6c6efa62e5b014d42164c47fbbfa96995f9424c209b56841914f0aae389  $ROOTFS/usr/sbin/bt10-backhaul-qos" | sha256sum -c -
 echo "f7168ea747104eac919ce86c964eb16a283f63fe76020e6e80435be58bf9408e  $ROOTFS/usr/sbin/bt10-bhd" | sha256sum -c -
-echo "0b64a8303a635dd1d69aabc2f4f4e1dff31161fa40713fc514ed838f4f1bfc9e  $ROOTFS/usr/sbin/httpd" | sha256sum -c -
-echo "14dbddc9dd17199bcca5b7f18614f1a7ff1abdf359e849ee5dde498e9606851e  $ROOTFS/www/aimesh/aimesh_topology.html" | sha256sum -c -
+echo "ec6279c9d69b3846033de88f524619fe0f803006745894c981d501c1dc0d265b  $ROOTFS/usr/sbin/httpd" | sha256sum -c -
+echo "7bc9b9712c40d77a12afbe7847d2e39ae9d5da8b2ebab46aae58c6a121b391b6  $ROOTFS/www/aimesh/aimesh_topology.html" | sha256sum -c -
+echo "04c4e0804e581f17edecfd075ca30e05092bd91d7226a9d3e128f1b0e5d6e4ab  $ROOTFS/usr/sbin/bt10-diag" | sha256sum -c -
+echo "ac5624fa0c29e110c0c8657c378b0efb83f2960083d1ca4a7bc3f4c1e2d34b3e  $ROOTFS/www/Main_WirelessDiag_Content.asp" | sha256sum -c -
+echo "36f91b7f07d6190348c97ea48d660dee02c217f9150fefa2bd878f200d51a0c5  $ROOTFS/www/js/bt10-wireless-diag.js" | sha256sum -c -
+echo "7bdb6f0e3df1fb93c1c4774666cfaa647014d17a9f64b05ab9db2d580e958c23  $ROOTFS/www/require/modules/menuTree.js" | sha256sum -c -
 ```
 
 上述命令先检查整包和外层默认配置，再将提取文件的 SHA-256 与两层 FIT 中的 8 个 `Hash value` 逐一比对。内层顺序为 ATF、U-Boot、U-Boot 设备树、LZMA 内核、96766 和 BT10 设备树。任何一项不符都应停止安装。
@@ -154,6 +155,18 @@ sh tools/test-bt10-bh-control.sh --replay "$qa/bh.csv" > "$qa/replay.csv"
 cmp "$qa/bh.csv" "$qa/replay.csv"
 ```
 
+## 无线诊断回归
+
+在仓库根目录准备 C 编译器、pkg-config、json-c 和支持 TLS 1.3 的 OpenSSL 开发包、Node.js、Python Playwright 及 Chromium。以下命令离线模拟驱动、配对和管理服务，网页检查使用上面解出的根文件系统。
+
+```bash
+for suite in worker http radio peer re; do
+  sh "tools/test-bt10-diag-$suite.sh" || exit 1
+done
+node tools/test-bt10-wireless-diag.cjs "${ROOTFS:?}/www"
+python3 -B tools/test-bt10-diagnostic-download.py "$ROOTFS/www"
+```
+
 ## 解包后的配置与管理页面
 
 继续使用上面的 `ROOTFS`。菜单测试需要经过机型选择和翻译的页面。WAN 网页测试另需 Python Playwright 和 Chromium。
@@ -173,7 +186,7 @@ python3 -B asuswrt/release/src/router/adguardhome/tests/wan_ui.py "$ROOTFS/www"
 
 ```bash
 qemu-arm "${ROOTFS:?}/usr/sbin/AdGuardHome" --version
-for f in sbin/rc usr/sbin/{httpd,bt10-bhd,bt10-probe,bt10-core,bt10-geo-update,dnsmasq}; do
+for f in sbin/rc usr/sbin/{httpd,bt10-bhd,bt10-probe,bt10-diag,bt10-core,bt10-geo-update,dnsmasq}; do
   qemu-arm -L "$ROOTFS" "$ROOTFS/lib/ld-linux.so.3" \
     --library-path "$ROOTFS/lib:$ROOTFS/usr/lib:$ROOTFS/lib/public:$ROOTFS/lib/private" \
     --list "$ROOTFS/$f"
@@ -299,6 +312,12 @@ git -C "$DIST" status --short
 刷机前备份配置、断开 WAN 并隔离访客网络。在可信局域网中修改 [AdGuard Home 初始凭据](network.md#adguard-home-管理入口)，限制 17300 端口的外部访问后再联网。
 
 分别核对[出厂设置](network.md#出厂设置)和保留配置升级后的自定义值。检查首次向导、PPPoE、地区设置、重启回连和升级后首屏菜单。按 [AiMesh 无线组网](network.md#aimesh-无线组网)步骤记录节点发现、加入、无线回程和断电重连。另行验证实际转发、[内核队列](build.md#内核与队列)与恢复流程。
+
+### 双端现场验收
+
+主路由和目标节点都运行 `asus-2026.10`，确认固件版本与在线状态后，在直连主路由 Wi-Fi 的电脑上按[一键采集并导出诊断](backhaul.md#一键采集并导出诊断)操作。依次检查默认短测与快速模式，核对目标、`PAIRED_TEST`、`PEER state=done`、`authenticated_report=1`、两端各三轮以及文件结尾。遇到 `-partial` 时记录原因与缺测轮次。只在本地查看原始报告。
+
+在可控负载下对照 `BHD` 下行和 `RE_BHD` 上行，查看新鲜度、出口归属、字节增量、重试与积压。对照两端无线身份及直连上级，检查节点重连、主路由重启、节点离线和旧固件混用时能否正确提示。真实配对材料、射频读数和实际队列命中须分别核验。
 
 ### 复核无线接入和回程
 

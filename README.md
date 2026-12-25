@@ -2,9 +2,9 @@
 
 仅适用于 **ASUS ZenWiFi BT10**。本项目基于 [ASUSWRT 3.0.0.6.102_39437](asuswrt/)，集成 AdGuard Home 和 Sing Box，内核默认使用 BBR 和 FQ。
 
-**[下载 asus-2026.9 固件（.pkgtb，57.69 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.9/BT10_3.0.0.6_102_39437-sb11410-asus-2026.9_nand_squashfs.pkgtb)** · [下载 SHA-256 校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.9/BT10_3.0.0.6_102_39437-sb11410-asus-2026.9_nand_squashfs.pkgtb.sha256) · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.9) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.9/BT10-asus-2026.9-validation.md)
+**[下载 asus-2026.10 固件（.pkgtb，57.73 MiB）](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.10/BT10_3.0.0.6_102_39437-sb11410-asus-2026.10_nand_squashfs.pkgtb)** · [下载 SHA-256 校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.10/BT10_3.0.0.6_102_39437-sb11410-asus-2026.10_nand_squashfs.pkgtb.sha256) · [发布说明](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.10) · [软件验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.10/BT10-asus-2026.10-validation.md)
 
-管理页完整版本为 `3.0.0.6.102_39437-sb11410-asus-2026.9`。[固件更新](docs/updates.md#华硕固件)需手动下载并上传，原厂在线检查、自动升级和安全升级已禁用。
+管理页完整版本为 `3.0.0.6.102_39437-sb11410-asus-2026.10`。[固件更新](docs/updates.md#华硕固件)需手动下载并上传，原厂在线检查、自动升级和安全升级已禁用。
 
 ## 刷机前必读
 
@@ -18,9 +18,9 @@
 
 **默认启用 Smart Haul 与双向自适应整形。** 请分别升级主路由和节点。节点调节发往上级的无线流量，主路由或中继节点调节发往直连子节点的流量。主路由可以继续使用 Adaptive QoS。回程控制器只接管能确认归属、没有其他出口策略的无线队列，支持经驱动确认的双链和三链 MLO。共享 AP、加速旁路或链路身份不明时可能不会整形。
 
-**本版变化**　修复三频主路由因第三条链路未参与关联而误拒双链节点的问题。[无线回程监控](docs/backhaul.md#在管理页定位问题)分开显示本机链路、主接口报告、已核实的关联和活动链路。报告双链却只核实一个站点时仍不下发调度。若三条已关联、仅两条活动，则暂停新调度。
+**本版变化**　主路由和节点分别升级后，打开 [网络工具 → 无线诊断](docs/backhaul.md#一键采集并导出诊断)，选中节点，点 **一键采集并导出诊断**。默认先做 120 秒短测，再由两端各采三轮，将主路由下行、节点上行队列和无线逐链数据合并到一个 TXT 文件。无需 SSH。文件名含 `-partial` 时，请查看 `PEER` 和各轮缺测原因。**报告保留原始设备地址，请勿公开上传。**
 
-**保留配置升级**　缺失的调度和整形开关补为开启，已有开关、固定信道和全局 QoS 继续保留。5/6 GHz 默认启用 APSD，DTIM 为 1。与旧默认完全相同的组合会[一次性迁移](docs/backhaul.md#接入侧变化)，即使当初是手动设置。从 `asus-2026.4` 升级时，若 Smart Haul 仍为只读，可在 **AiMesh → 选择节点 → 网络 → 无线回程监控** 中选择 **全局启用调度**。两项功能可分别关闭。见[生效条件和检查方法](docs/backhaul.md#默认配置与升级)。主路由和节点均可从 `asus-2026.8` 保留配置升级。尚无本版 BT10 实机吞吐、重传或时延对照数据。
+**保留配置升级**　缺失的调度和整形开关补为开启，已有开关、固定信道和全局 QoS 继续保留。5/6 GHz 默认启用 APSD，DTIM 为 1。与旧默认完全相同的组合会[一次性迁移](docs/backhaul.md#接入侧变化)，即使当初是手动设置。从 `asus-2026.4` 升级时，若 Smart Haul 仍为只读，可在 **AiMesh → 选择节点 → 网络 → 无线回程监控** 中选择 **全局启用调度**。两项功能可分别关闭。见[生效条件和检查方法](docs/backhaul.md#默认配置与升级)。主路由和节点均可从 `asus-2026.9` 保留配置升级。尚无本版 BT10 实机吞吐、重传或时延对照数据。
 
 **从 `asus-2026.2` 或更早版本升级**　本版沿用 `asus-2026.3` 的系统库，已修复 OpenSSL 在验证 PKCS#7 签名时的高危内存安全问题 [CVE-2026-45447](https://openssl-library.org/news/secadv/20260609.txt)，并回补同批四项 ASN.1 和 CMS 修复。版本标识仍为 `1.1.1t`。请通过管理页核对完整固件版本，或按[依赖核验](docs/testing.md#固件中的-openssl-修复)检查库文件。
 
@@ -31,7 +31,7 @@
 1. 将本页的 `.pkgtb` 和 `.sha256` 下载到同一目录。在该目录下用 Linux 执行以下命令，只有结果为 `OK` 才继续。
 
    ```sh
-   sha256sum -c BT10_3.0.0.6_102_39437-sb11410-asus-2026.9_nand_squashfs.pkgtb.sha256
+   sha256sum -c BT10_3.0.0.6_102_39437-sb11410-asus-2026.10_nand_squashfs.pkgtb.sha256
    ```
 
 2. 通过有线连接登录华硕后台，在 **系统管理 → 固件升级** 中上传 `.pkgtb`。校验文件和 GitHub 源码压缩包均不能用于刷机。
