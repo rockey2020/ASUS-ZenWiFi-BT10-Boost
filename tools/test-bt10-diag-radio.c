@@ -1,0 +1,250 @@
+/* Only a synthetic, read-only impl103 boundary is provided. */
+#include <assert.h>
+#include <stdlib.h>
+#include "../asuswrt/release/src/router/rc/bt10_diag_radio.h"
+
+enum scenario {
+	GOOD,ZERO,FOREIGN,BAD_ID,AUX,ASSOC,AMBIG,SHORT,OTHER,STATS,WRONG_TID,SHORT_TID,
+	DUP_TID,UNKNOWN,NO_PRIMARY,RE_MODE,LIMIT,MANY,TRUNCATED,DUP_LIST,CFG_CONFLICT,
+	SCB_BAD,SCB_ZERO,GET_FAIL,STA_WRONG_EA,SHORT_INFO,TID_FLAGS,TID_BAD_MASK,
+	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS
+};
+static enum scenario which;
+static unsigned calls,queries[3],sta_reads[3],map_gets;
+static bdr_mac key(int id)
+{
+	bdr_mac addr={{2,0xaa,0xbb,0xcc,0xdd,(uint8_t)id}};
+	return addr;
+}
+static bdr_mac candidate(int u) { return key(u==0?9:u==1?4:0); }
+
+char *nvram_get(const char *name)
+{
+	if (!strcmp(name,"re_mode")) return which==RE_MODE ? "1":"0";
+	if (which==ETH_ALIAS || which==ETH_DUP) {
+		if (!strcmp(name,"mlo_map") || !strcmp(name,"wl0_ifname")) return "eth5";
+		if (!strcmp(name,"wl1_ifname")) return which==ETH_DUP ? "eth5":"eth6";
+		if (!strcmp(name,"wl2_ifname")) return "eth7";
+	}
+	if (!strcmp(name,"mlo_map")) return which==NO_PRIMARY ? "wl9":"wl0";
+	assert(0);
+	return NULL;
+}
+static int radio_id(char *dev)
+{
+	if (which==ETH_ALIAS && !strcmp(dev,"eth5")) dev="wl0";
+	assert(!strcmp(dev,"wl0") || !strcmp(dev,"wl1") || !strcmp(dev,"wl2"));
+	assert(++calls<=75);
+	return dev[2]-'0';
+}
+
+int wl_ioctl(char *dev,int cmd,void *buf,int size)
+{
+	int u=radio_id(dev);
+	maclist_t *p=buf;
+	int cap=(size-4)/6;
+	if (cmd==WLC_GET_ASSOCLIST) {
+		assert((cap==16 || cap==2730) && (p->count==(unsigned)cap ||
+			(cap==2730 && p->count==0x10000u+2730)));
+		p->count=!u || which==ASSOC;
+		if (which==MAX_CALLS) p->count=16;
+	} else {
+		assert(cmd==WLC_GET_VAR);
+		assert((cap==128 && !strcmp(buf,"authe_sta_list")) ||
+		       (cap==2730 && !strcmp(buf,"autho_sta_list")));
+		if (which==GET_FAIL) { errno=EIO;return -1; }
+		p->count=1;
+		if (cap==128 && u) {
+			if (which==TRUNCATED) { p->count=129;return 0; }
+			if (which==LIMIT) p->count=32;
+			if (which==AMBIG || which==DUP_LIST || which==OTHER) p->count=2;
+		}
+	}
+	for (unsigned i=0;i<p->count;i++)
+		p->ea[i]=(i && which!=DUP_LIST) ? key(90+i) : candidate(u);
+	return 0;
+}
+
+int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
+{
+	int u=radio_id(dev);
+	uint16_t hdr[2];
+	bdr_mac mld=key(9);
+	memset(out,0,len);
+	if (!strcmp(name,"sta_info")) {
+		sta_info_t *v=out;
+		assert(size==6 && len==2048 && ++sta_reads[u]<=16);
+		v->ver=8; v->len=sizeof(*v);
+		memcpy(&v->ea,input,6);
+		v->flags=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_PS|WL_STA_MLO_CAP|WL_STA_SCBSTATS;
+		v->aid=0xc02b;
+		v->peer_mld=v->ea.octet[5]>=90 && which!=AMBIG ? key(239):mld;
+		if (u && which==CFG_CONFLICT) v->peer_mld=key(238);
+		if (u && which==STA_WRONG_EA) v->ea=key(237);
+		if (u && which==SHORT) v->len=offsetof(sta_info_t,peer_mld);
+		v->tx_rate=6485290;
+		v->tx_rspec=EHT_RSPEC(10,3)|WL_RSPEC_BW_320MHZ|EHT_GI_TO_RSPEC(WL_RSPEC_EHT_2x_LTF_GI_0_8us);
+		v->tx_pkts_retries=1234;
+		v->tx_ucast_bytes=0x100000005ULL;
+		v->tx_rate_log[0]=5764700;
+		v->queue_size.qsize[0]=64;
+		v->queue_size.update_time[0]=127;
+		v->rspec_map_aap[0]=0x0405003a;
+		v->srssi=-52;
+		v->nf[0]=-84;
+		if (u && which==STA_FAIL) { errno=EIO;return -1; }
+		if (which==OLD_STA) v->ver=7;
+		return 0;
+	}
+	assert(!strcmp(name,"mlo") && size>=8);
+	memcpy(hdr,input,4);
+	if (hdr[0]==7) {
+		bdr_info *m=out;
+		assert(len==16384 && size==8 && hdr[1]==4 && !memcmp((char *)input+4,"\0\0\0\0",4));
+		m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
+		m->self_mld_addr=key(50);
+		m->no_of_mlo_scb=which==MANY?WL_MAX_MLO_SCB:4;
+		m->len=offsetof(bdr_info,msi)+sizeof(bdr_row)*m->no_of_mlo_scb;
+		if (which==SHORT_INFO) m->len--;
+		for (int i=0;i<3;i++) {
+			m->mli[i].link_addr=key(60+i);
+			m->mli[i].link_id=m->mli[i].wlc_unit=i;
+			m->mli[i].chspec=i==0?0x7041:i==1?0xeb32:0x100b;
+		}
+		for (int j=0;j<m->no_of_mlo_scb;j++) {
+			bdr_row *p=&m->msi[j];
+			int i=j%3;
+			p->ea=candidate(i);
+			p->peer_mld_addr=mld;
+			p->scb_link_id=i;p->aid=43;
+			p->ttlm[0]=p->ttlm[1]=255;
+			p->assoc_linkid_bmp=p->active_link_map=7;
+			if (i && which==ZERO) memset(&p->peer_mld_addr,0,6);
+			if (i && which==FOREIGN) p->peer_mld_addr=key(77);
+			if (i && which==BAD_ID) p->scb_link_id=255;
+			if (i && which==AUX) {
+				if (u==i) p->scb_link_id=0;
+				else memset(p,0,sizeof(*p));
+			}
+			if (j==3) { p->ea=key(234); p->peer_mld_addr=key(235); }
+		}
+		return 0;
+	}
+	if (hdr[0]==8) {
+		bdr_scb *s=out;
+		assert(size==12 && hdr[1]==6 && len==1536);
+		unsigned char *q=input;
+		assert(!q[10] && !q[11] && (q[9]==9 || (q[9]==4 && u!=2) || (q[9]==0 && u!=1)));
+		queries[u]++;
+		s->ver=2;s->len=sizeof(*s);s->active_link_bmp=7;
+		s->mld_addr=mld;
+		s->rssi_perlink[0].rssi_window_sz=1;
+		s->rssi_perlink[0].rssi_window[0]=-55;
+		if (which==MANY) {
+			memset(s->tx_pkts,0xff,sizeof(s->tx_pkts));
+			for (int i=0;i<3;i++) {
+				memset(&s->rssi_perlink[i],-110,sizeof(s->rssi_perlink[i]));
+				s->rssi_perlink[i].rssi_window_sz=4;
+			}
+		}
+		if (which==SCB_BAD) s->len--;
+		if (which==BAD_WINDOW) s->rssi_perlink[0].rssi_window_sz=5;
+		if (which==SCB_ZERO) memset(&s->mld_addr,0,6);
+		if (which==STATS) s->mld_addr=key(236);
+		return 0;
+	}
+	static const unsigned char expected[44]={1,0,38,0,1,0,14,0,0,8,0,0,2,0xaa,0xbb,0xcc,0xdd,9};
+	assert(!u && size==44 && len==256 && !memcmp(input,expected,44) && !map_gets++);
+	wl_mlo_t2l_map_iov_t *v=out;
+	v->version=1;
+	v->control=0x81c;
+	if (which==TID_FLAGS) v->control|=0x380;
+	if (which==NO_PEER) v->control&=~WL_MLO_TID_MAP_PEER_MASK;
+	v->length=WL_MLO_TID_MAP_SIZE(v);
+	if (which==SHORT_TID) v->length--;
+	if (which==WRONG_TID) mld=key(240);
+	if (which!=NO_PEER) memcpy((char *)out+WL_MLO_TID_MAP_PEER_OFFSET(v),&mld,6);
+	wl_mlo_t2l_map_t *row=(void *)((char *)out+WL_MLO_LINK_TID_MAP_OFFSET(v));
+	for (int i=0;i<3;i++) {
+		row[i].link_id=which==DUP_TID?0:2-i;
+		row[i].tid_map[0]=row[i].tid_map[1]=255;
+	}
+	if (which==TID_BAD_MASK) row[0].tid_map[0]=0xf0;
+	return 0;
+}
+
+static char *report_round(enum scenario test,int expected)
+{
+	size_t n=0;
+	char *buf=NULL;
+	FILE *fp=open_memstream(&buf,&n);
+	unsigned char cfg[3][6]={{0}},m[6]={0};
+	which=test; calls=map_gets=0;
+	memset(queries,0,sizeof(queries));
+	memset(sta_reads,0,sizeof(sta_reads));
+	if (test!=UNKNOWN && test!=ASSOC && test!=MAX_CALLS) memcpy(cfg[0],candidate(0).octet,6);
+	if (test==CFG_CONFLICT) memcpy(cfg[1],candidate(1).octet,6);
+	if (test==ASSOC || test==MAX_CALLS) memcpy(m,candidate(0).octet,6);
+	assert(fp);
+	int actual=bt10_diag_radio(fp,m,cfg);
+	if (actual!=expected) fprintf(stderr,"Scenario %d returned %d, expected %d\n",test,actual,expected);
+	assert(actual==expected);
+	assert(!fclose(fp) && n && n<40960 && calls<=75);
+	assert(!strstr(buf,"02:AA:BB:CC:DD:EA") && !strstr(buf,"02:AA:BB:CC:DD:EB"));
+	assert(!strstr(buf,"02:AA:BB:CC:DD:EC") && !strstr(buf,"02:AA:BB:CC:DD:ED"));
+	assert(!strstr(buf,"02:AA:BB:CC:DD:EF") && !strstr(buf,"02:AA:BB:CC:DD:F0"));
+	if (which!=AMBIG) assert(!strstr(buf,"02:AA:BB:CC:DD:5B"));
+	if (getenv("BT10_SHOW_DIAG_RADIO") && test==ZERO) puts(buf);
+	return buf;
+}
+
+int main(void)
+{
+	char *first=report_round(ZERO,0);
+	assert(calls==29 && queries[0]==3 && queries[1]==2 && queries[2]==2 && map_gets==1);
+	assert(strstr(first,"CANDIDATE u=1 via=auth EA=02:AA:BB:CC:DD:04"));
+	assert(strstr(first,"CANDIDATE u=2 via=auth EA=02:AA:BB:CC:DD:00"));
+	assert(strstr(first,"id=1 EA=02:AA:BB:CC:DD:04 peer=00:00:00:00:00:00 peer_class=zero"));
+	assert(strstr(first,"peer=zero aid14=same aid_high=different"));
+	assert(strstr(first,"aid=0xc02b aid14=43") && strstr(first,"ps=1"));
+	assert(strstr(first,"mcs=10 nss=3 gi_ns=800") && strstr(first,"noise=-84"));
+	assert(strstr(first,"tx_ucast_bytes=4294967301") && strstr(first,"tx_pkts_retries=1234"));
+	assert(strstr(first,"window=1 rssi=-55") && strstr(first,"link_ids=0x7"));
+	assert(strstr(first,"RATE_LOG tx/rx_raw=5764700/0") && strstr(first,"peer_both_only=1"));
+	assert(strstr(first,"qsize/update=64/127") && strstr(first,"tx/rx_rspec=0x405003a/0x0"));
+	char *s=report_round(UNKNOWN,1);
+	assert(!map_gets && calls==18 && !strstr(s,"CANDIDATE") && !strstr(s," MSI table=0 row="));
+	free(s);
+	s=report_round(ZERO,0);
+	assert(!strcmp(first,s));
+	free(s); free(first);
+	puts("PASS BT10 radio diagnostics: single cfg anchor, 3 rounds, 29 GET-only calls, raw peer rows and STA/SCB counters");
+	static const struct { enum scenario id; int partial; const char *find; } cases[]={
+		{GOOD,0,"peer_class=MLD"},{FOREIGN,0,"peer=02:AA:BB:CC:DD:4D peer_class=other"},
+		{BAD_ID,0,"expected=1 id=255 id_match=no"},{AUX,0,"source=own expected=2 id=0 id_match=no"},
+		{ASSOC,0,"via=assoc"},{AMBIG,1,"status=ambiguous"},{SHORT,1,"status=incomplete"},
+		{OTHER,0,"same_group=1"},{STATS,1,"omitted=unverified-peer"},
+		{WRONG_TID,1,"peer_echo=no"},{SHORT_TID,1,"TID_GET u=0 rc=0 errno=0 invalid-layout"},
+		{DUP_TID,1,"invalid_ids=2"},{NO_PRIMARY,1,"unavailable=role"},{RE_MODE,1,"unavailable=role"},
+		{LIMIT,1,"status=incomplete"},{MANY,1,"truncated=1"},{TRUNCATED,1,"source=authe status=invalid-layout"},
+		{DUP_LIST,1,"status=incomplete"},{CFG_CONFLICT,1,"source=conflicting-cfg"},
+		{SCB_BAD,1,"SCB u=0 query=02:AA:BB:CC:DD:09 rc=0 errno=0 invalid-layout"},
+		{SCB_ZERO,1,"address=zero"},{GET_FAIL,1,"source=authe status=unavailable"},
+		{STA_WRONG_EA,1,"status=incomplete"},{SHORT_INFO,1,"expected_id=-1"},
+		{TID_FLAGS,0,"TID_ADV bcn_cnt=0"},{TID_BAD_MASK,0,"conflicting_masks=3"},
+		{OLD_STA,1,"reported_version=7"},{BAD_WINDOW,1,"window=5 invalid-window"},
+		{ETH_ALIAS,0,"dev=eth5"},{ETH_DUP,1,"unavailable=role"},{NO_PEER,1,"peer_echo=absent"},
+		{STA_FAIL,1,"io_errors=1"},{MAX_CALLS,1,"RADIO done GETs=74"}
+	};
+	for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+		s=report_round(cases[i].id,cases[i].partial);
+		assert(strstr(s,cases[i].find));
+		if (cases[i].id==WRONG_TID || cases[i].id==NO_PEER) assert(!strstr(s," TID id="));
+		if (cases[i].id==TID_FLAGS) assert(strstr(s,"peer_both_only=0"));
+		if (cases[i].id==STA_WRONG_EA) assert(strstr(s,"wrong_EA=1"));
+		if (cases[i].id==STATS || cases[i].id==SCB_ZERO) assert(!strstr(s," SCB_LINK"));
+		free(s);
+	}
+	puts("PASS BT10 radio diagnostics: ID/EA/MLD conflicts, ambiguity, ABI lengths, redaction, peer-only TID, list and output bounds");
+	return 0;
+}

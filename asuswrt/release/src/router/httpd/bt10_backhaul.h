@@ -6,9 +6,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static int bt10_peer(const char *mac, char ip[INET_ADDRSTRLEN])
+/* Caller holds the cfg_server lock while reading this table. */
+static int bt10_peer_locked(int id, const char *mac, char ip[INET_ADDRSTRLEN], int unique)
 {
-	int id, lock, i, ok = 0;
+	int i, ok = 0;
 	struct in_addr lan, mask, addr;
 	P_CM_CLIENT_TABLE c;
 	time_t now = uptime();
@@ -16,10 +17,6 @@ static int bt10_peer(const char *mac, char ip[INET_ADDRSTRLEN])
 	if (inet_pton(AF_INET, nvram_safe_get("lan_ipaddr"), &lan) != 1 ||
 	    inet_pton(AF_INET, nvram_safe_get("lan_netmask"), &mask) != 1)
 		return 0;
-	lock = file_lock(CFG_FILE_LOCK);
-	if (lock < 0)
-		return 0;
-	id = shmget((key_t)KEY_SHM_CFG, sizeof(CM_CLIENT_TABLE), 0);
 	if (id >= 0 && (c = shmat(id, NULL, SHM_RDONLY)) != (void *)-1) {
 		for (i = 1; i < c->count && i < CFG_CLIENT_NUM; ++i) {
 			char node[18];
@@ -30,12 +27,37 @@ static int bt10_peer(const char *mac, char ip[INET_ADDRSTRLEN])
 			    c->reportStartTime[i] > now || now - c->reportStartTime[i] >= OFFLINE_THRESHOLD)
 				continue;
 			memcpy(&addr, c->ipAddr[i], sizeof(addr));
+			/* A diagnostic selects a single CAP client by management MAC.
+			 * Reject incomplete tables, ambiguous peers and the CAP itself. */
+			if (unique) {
+				int j;
+				if (c->count > CFG_CLIENT_NUM || !memcmp(m, c->realMacAddr[0], 6))
+					break;
+				for (j = 1; j < c->count; ++j) {
+					if (j == i) continue;
+					if (!memcmp(m, c->realMacAddr[j], 6) ||
+					    (!memcmp(&addr, c->ipAddr[j], sizeof(addr)) &&
+					     c->reportStartTime[j] > 0 && c->reportStartTime[j] <= now &&
+					     now - c->reportStartTime[j] < OFFLINE_THRESHOLD))
+						break;
+				}
+				if (j < c->count) break;
+			}
 			ok = bt10_on_lan(ntohl(addr.s_addr), ntohl(lan.s_addr), ntohl(mask.s_addr)) &&
 				inet_ntop(AF_INET, &addr, ip, INET_ADDRSTRLEN) != NULL;
 			break;
 		}
 		shmdt(c);
 	}
+	return ok;
+}
+
+static int bt10_peer(const char *mac, char ip[INET_ADDRSTRLEN])
+{
+	int id, ok, lock = file_lock(CFG_FILE_LOCK);
+	if (lock < 0) return 0;
+	id = shmget((key_t)KEY_SHM_CFG, sizeof(CM_CLIENT_TABLE), 0);
+	ok = bt10_peer_locked(id, mac, ip, 0);
 	file_unlock(lock);
 	return ok;
 }

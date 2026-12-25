@@ -1772,7 +1772,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			view.waitUntil = 0;
 			view.testMsg.textContent = "";
 		}
-		view.run.disabled = !view.online || !!busy || Date.now() < view.waitUntil;
+		view.probeBusy = !!busy || Date.now() < view.waitUntil;
 		view.run.textContent = busy ? text("短测进行中", "Test running") : text("开始 120 秒短测", "Run 120 s test");
 		if(view.waitUntil || !p || mac(p.mac) !== view.mac) return;
 		if(!flag(p.running) || elapsed === null || elapsed > (p.running ? 10 : 900)){
@@ -1813,7 +1813,9 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const channel = v => v === 0 || v === "0" ? text("自动", "Auto") : typeof v === "string" && v ? v.slice(0,24) : "—";
 		row(view.body, text("配置信道 6 / 5 / 2.4 GHz", "Configured 6 / 5 / 2.4 GHz"), [0,1,2].map(i => channel(channels[i])).join(" · "));
 		diagnostics(view, data);
-		view.run.disabled = view.run.disabled || !ok;
+		view.runBlocked = !ok || !view.online || view.probeBusy;
+		view.run.disabled = view.runBlocked || !!view.withProbe;
+		if(view.watchProbe) view.watchProbe(data);
 		view.configured = typeof data.configured === "boolean" ? Number(data.configured) : data.configured;
 		if(view.wanted !== undefined){
 			if(view.configured === view.wanted){
@@ -1834,10 +1836,209 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	function current(v){
 		return active === v && v.card.isConnected && current_click_tab === "network" && mac(current_click_mac) === v.mac;
 	}
+	// Keep the job and its local download separate from the four-second panel refresh.
+	function diagnosticExport(v, test, button){
+		const box = add(test,"","margin-top:8px");
+		const label = add(box,"","display:block;cursor:pointer","label");
+		const fresh = add(label,"","vertical-align:middle;margin:0 5px 0 0","input");
+		fresh.type = "checkbox";
+		fresh.checked = true;
+		fresh.disabled = !v.online;
+		add(label,text("同时采集新的 120 秒接入与回程短测","Include a new 120 s access and backhaul test"),hint,"span");
+		const start = add(box,text("一键采集并导出诊断","Collect and export diagnostics"),button,"button");
+		const again = add(box,text("重新下载报告","Download again"),button+";margin-left:8px;display:none","a");
+		const testStatus = add(box,"",hint);
+		const message = add(box,"",hint);
+		testStatus.setAttribute("role","status");
+		message.setAttribute("role","status");
+		add(box,text("默认先做新短测，全程约 2 分 10 秒。取消勾选可快速采集三轮，附上本节点最近的可用短测。测接入时，请用直连主路由的无线终端发起。报告仅下载到本机，含原始 MAC 和 AID，请勿公开分享。",
+			"The default includes a new test and takes about 2 min 10 s. Uncheck for three quick rounds with this node’s latest available test. To measure access, start from a Wi-Fi client on the main router. The local report includes raw MAC addresses and AIDs. Keep it private."),hint);
+		start.type = "button";
+		start.disabled = !v.online;
+		let activeJob = null, url = "";
+		const failed = text("采集失败，请重试。","Collection failed. Please retry.");
+		const timeout = text("采集超时，请稍后重试。","Collection timed out. Try again later.");
+		const unsupported = text("请使用支持文件下载的浏览器重试。","Retry in a browser that supports file downloads.");
+		function forget(){
+			again.style.display = "none";
+			again.removeAttribute("href");
+			if(url) URL.revokeObjectURL(url);
+			url = "";
+		}
+		function stop(label){
+			const job = activeJob;
+			activeJob = null;
+			if(job){
+				clearTimeout(job.timer);
+				clearTimeout(job.limit);
+				if(job.xhr) job.xhr.abort();
+			}
+			if(v.withProbe) v.run.disabled = v.runBlocked !== false;
+			v.withProbe = false;
+			v.watchProbe = null;
+			start.disabled = fresh.disabled = !v.online;
+			message.textContent = label;
+		}
+		v.stopExport = () => { stop(""); forget(); };
+		again.onclick = () => !!url && current(v);
+		function download(report, partial){
+			if(typeof report !== "string" || report.length > 144*1024 || !report.trim()) return stop(failed);
+			try {
+				const file = new Blob([report],{type:"text/plain;charset=utf-8"});
+				if(file.size > 144*1024) return stop(failed);
+				url = URL.createObjectURL(file);
+			} catch(e){ return stop(unsupported); }
+			again.download = "BT10-diagnostics-" + Date.now() + (partial ? "-partial" : "") + ".txt";
+			again.href = url;
+			again.style.display = "inline-block";
+			stop(partial ? text("仅采集到部分数据。未自动下载时，请点“重新下载报告”。","Partial report. If no download starts, select Download again.") :
+				text("采集完成。未自动下载时，请点“重新下载报告”。","Report ready. If no download starts, select Download again."));
+			again.click();
+		}
+		function selected(job){
+			if(activeJob !== job) return false;
+			if(!current(v)){ v.stopExport(); return false; }
+			return true;
+		}
+		function live(job){
+			if(!selected(job)) return false;
+			if(Date.now() >= job.until){ stop(timeout); return false; }
+			return true;
+		}
+		function request(job){
+			if(!live(job)) return;
+			const checking = !!job.id;
+			function next(label){
+				message.textContent = label;
+				job.timer = setTimeout(() => request(job),1000);
+			}
+			function retryStatus(reason){
+				// A busy node table can temporarily block status reads. Never replay the start POST.
+				if(checking && ++job.failures <= 2) next(text("正在重试读取进度…","Retrying status…"));
+				else stop(reason);
+			}
+			job.xhr = $.ajax({
+				url:checking ? "/bt10_diag_status.cgi" : "/bt10_diag.cgi",
+				type:"POST", dataType:"json", timeout:5000,
+				data:checking ? {node:v.mac,job:job.id} : {node:v.mac},
+				error:(_,status) => {
+					if(!live(job)) return;
+					job.xhr = null;
+					retryStatus(status === "timeout" ? timeout : failed);
+				},
+				success:data => {
+					if(!live(job)) return;
+					job.xhr = null;
+					if(!data || data.ok !== true){
+						const reason = data && data.error;
+						if(reason === "busy") return stop(text("其他采集正在进行，请稍后重试。","Another collection is running. Try again later."));
+						if(reason === "expired") return stop(text("任务已过期，请重新采集。","Job expired. Collect again."));
+						if(reason === "unavailable") return retryStatus(text("诊断暂不可用，请稍后重试。","Diagnostics unavailable. Try again later."));
+						return stop(failed);
+					}
+					if(!checking){
+						if(typeof data.job !== "string" || !/^[0-9a-f]{32}$/.test(data.job)) return stop(failed);
+						job.id = data.job;
+					} else {
+						if(data.job !== job.id || data.node !== v.mac || !integer(data.rounds,3))
+							return stop(text("无法核对任务或节点，已停止下载。","Could not verify job or node. Download stopped."));
+						if(data.state === "done" || data.state === "partial") return download(data.report,data.state === "partial");
+						if(data.state !== "running") return stop(failed);
+						job.failures = 0;
+					}
+					next(text("采集中 ","Collecting ") + (checking ? data.rounds : 0) + text(" / 3，请停留在本节点。"," / 3. Stay on this node."));
+				}
+			});
+		}
+		function collect(job, note){
+			if(!selected(job) || job.until) return;
+			clearTimeout(job.limit);
+			v.watchProbe = null;
+			testStatus.textContent = note;
+			message.textContent = text("正在启动采集…","Starting collection…");
+			job.until = Date.now()+40000;
+			job.limit = setTimeout(() => { if(activeJob === job) stop(timeout); },40000);
+			request(job);
+		}
+		const skipped = text("新短测未完成或无法核实，继续导出其余数据。","New test unconfirmed or incomplete. Exporting available data.");
+		const testTimeout = text("短测超时，继续导出其余数据。","Test timed out. Exporting available data.");
+		function waitForProbe(job,baseline,previous){
+			testStatus.textContent = text("等待新短测开始，请停留在本节点。","Waiting for a new test. Stay on this node.");
+			let started, until = Date.now()+15000;
+			const expire = () => collect(job,testTimeout);
+			job.limit = setTimeout(expire,15000);
+			v.watchProbe = data => {
+				if(!selected(job)) return;
+				if(Date.now() >= until) return expire();
+				const p = data.probe, elapsed = age(data.uptime,p);
+				if(!p || !integer(p.uptime) || elapsed === null || elapsed > 10 || !flag(p.running)) return;
+				// Router uptime may round up relative to the probe's monotonic seconds.
+				if(mac(p.mac) !== v.mac || !integer(p.start_uptime) || p.start_uptime > p.uptime ||
+					p.start_uptime < baseline-1 || (integer(previous) && p.start_uptime <= previous)){
+					if(p.running || started !== undefined) collect(job,skipped);
+					return;
+				}
+				if(started === undefined){
+					if(!p.running) return;
+					started = p.start_uptime;
+					clearTimeout(job.limit);
+					until = Date.now()+135000;
+					job.limit = setTimeout(expire,135000);
+				}
+				if(p.start_uptime !== started || p.error) return collect(job,skipped);
+				const seconds = p.uptime - started;
+				if(p.running){
+					testStatus.textContent = text("短测进行中，已用 ","Test running for ") + seconds + text(" 秒，请停留在本节点。"," s. Stay on this node.");
+				} else if(p.sent !== 120 || !losses(p) || seconds < 118 || seconds > 131) collect(job,skipped);
+				else collect(job,p.access && p.access.reason === "done" && p.access.sent === 120 && losses(p.access) ?
+					text("本次接入与回程短测已完成。","New access and backhaul test complete.") :
+					text("回程短测已完成，接入数据不完整。","Backhaul test complete. Access data incomplete."));
+			};
+			poll(v);
+		}
+		function withProbe(job){
+			const busy = text("已有短测在运行，跳过新短测，继续导出。","Another test is running. Skipping the new test and exporting.");
+			v.withProbe = true;
+			v.run.disabled = true;
+			if(v.probeBusy || Date.now() < v.waitUntil) return collect(job,busy);
+			testStatus.textContent = text("正在核对短测状态…","Checking test status…");
+			// The probe has one global slot and no job ID. Take a fresh baseline,
+			// then require a new running snapshot and its matching final snapshot.
+			v.watchProbe = before => {
+				v.watchProbe = null;
+				if(!selected(job)) return;
+				if(!integer(before.uptime)) return collect(job,skipped);
+				if(v.probeBusy) return collect(job,busy);
+				const previous = before.probe && before.probe.start_uptime;
+				job.xhr = $.ajax({url:"/bt10_probe.cgi",type:"POST",dataType:"json",data:{node:v.mac},timeout:5000,
+					error:(_,status) => collect(job,status === "timeout" ? testTimeout : skipped),
+					success:reply => {
+						if(!selected(job) || job.until) return;
+						job.xhr = null;
+						if(!reply || reply.ok !== true) return collect(job,skipped);
+						waitForProbe(job,before.uptime,previous);
+					}
+				});
+			};
+			poll(v);
+		}
+		start.onclick = function(){
+			if(activeJob || !v.online || !current(v)) return;
+			if(!("download" in again) || typeof Blob !== "function" || typeof URL === "undefined" ||
+				!URL.createObjectURL || !URL.revokeObjectURL) return stop(unsupported);
+			forget();
+			start.disabled = fresh.disabled = true;
+			message.textContent = "";
+			const job = activeJob = {id:"", failures:0};
+			if(fresh.checked) withProbe(job);
+			else collect(job,"");
+		};
+	}
 	function close(){
 		const v = active;
 		active = null;
 		if(!v) return;
+		v.stopExport();
 		clearTimeout(v.timer);
 		if(v.request) v.request.abort();
 		if(v.station) v.station.abort();
@@ -1851,7 +2052,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		if(v.request) return;
 		clearTimeout(v.timer);
 		const tab = document.getElementById("AiMesh_Topology");
-		if(document.hidden || (tab && tab.style.display === "none")){
+		if(!v.watchProbe && (document.hidden || (tab && tab.style.display === "none"))){
 			render(v, null);
 			v.timer = setTimeout(() => poll(v), 4000);
 			return;
@@ -1892,6 +2093,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		v.measure = add(test, "");
 		v.run = add(test, text("开始 120 秒短测", "Run 120 s test"), button, "button");
 		v.testMsg = add(test, "", hint);
+		diagnosticExport(v, test, button);
 		v.mode = add(card, "Smart Haul", divider + ";" + title);
 		v.switcher = add(card, text("读取设置", "Reading setting"), button, "button");
 		v.notice = add(card, "", hint);

@@ -28644,6 +28644,7 @@ do_esr_get_history_cgi(char *url, FILE *stream)
 #include "../singbox/config.h"
 #include "agh_auth.h"
 #include "bt10_backhaul.h"
+#include "bt10_diag_http.h"
 
 /* No generic CGI body logging, no NVRAM setters. Keep this endpoint in
  * the authenticated ASUS admin session, separate from AdGuard's login. */
@@ -28726,6 +28727,8 @@ struct mime_handler mime_handlers[] =
 #ifdef BT10
 	{ "bt10_backhaul.cgi*", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", NULL, bt10_status, do_auth },
 	{ "bt10_probe.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", bt10_probe_input, bt10_probe_output, do_auth },
+	{ "bt10_diag.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", bt10_diag_input, bt10_diag_output, do_auth },
+	{ "bt10_diag_status.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", bt10_diag_input, bt10_diag_output, do_auth },
 	{ "adguardhome.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", agh_input, agh_output, do_auth },
 	{ "singbox.cgi", "application/json", "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff", sb_input, sb_output, do_auth },
 #endif
