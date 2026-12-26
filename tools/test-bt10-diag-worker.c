@@ -35,11 +35,13 @@ static char *test_wl0_ifname;
 static char *test_wl_pktfwd, *test_dhd_pktfwd;
 static char *test_taf_nv[3];
 static char *test_nv_wl_ifnames, *test_nv_wl_vifs[3], *test_nv_sta_phy;
-static const char *test_nv_mode_dev, *test_nv_mode_val;
-static const char *test_nv_bss_en_dev, *test_nv_bss_en_val;
+static const char *test_nv_re_mode;
+static struct { const char *dev; const char *val; } test_nv_modes[6];
+static struct { const char *dev; const char *val; } test_nv_bss_en[6];
 static const char *test_bss_down_dev, *test_drvinfo_reject_dev;
-static int test_strict_gate;
-static unsigned test_gate_assoc_hits;
+static int test_strict_gate, test_scn5a, test_short_sta_len;
+static unsigned test_gate_assoc_hits, test_scn5a_blocked_hits;
+static const char *const *test_scn5a_blocked_list;
 static CM_CLIENT_TABLE table;
 static const char *file_path(const char *path)
 {
@@ -82,6 +84,14 @@ static int fake_access(const char *p,int mode){
     assert(mode==F_OK);
     if(!strcmp(p,"/proc/pktfwd_wl/enable") || !strcmp(p,"/proc/pktfwd_dhd/enable"))
         return access(file_path(p),mode);
+    if(test_scn5a && !strncmp(p,"/sys/class/net/br0/brif/",24)){
+        const char *dev = p + 24;
+        if(!strcmp(dev,"wl0.1") || !strcmp(dev,"wl0.2") || !strcmp(dev,"wl2.1") ||
+           !strcmp(dev,"wl0.5") || !strcmp(dev,"wl1.1") || !strcmp(dev,"wl1.2"))
+            return 0;
+        if(test_scn5a >= 2 && (!strcmp(dev,"wl0") || !strcmp(dev,"wl1") || !strcmp(dev,"wl2")))
+            return 0;
+    }
     return strcmp(p,"/sys/class/net/br0/brif/wl0.1")?-1:0;
 }
 static int test_drvinfo_ok(const char *dev)
@@ -111,7 +121,8 @@ static unsigned fake_sleep(unsigned s)
 }
 char *nvram_get(const char *name)
 {
-    if(!strcmp(name,"mlo_map") || !strcmp(name,"re_mode")) return mock_nvram(name);
+    if(!strcmp(name,"re_mode")) return test_nv_re_mode ? (char *)test_nv_re_mode : mock_nvram(name);
+    if(!strcmp(name,"mlo_map")) return mock_nvram(name);
     if(!strcmp(name,"extendno")) return "diag-test";
     if(!strcmp(name,"wl0_ifname")) return test_wl0_ifname;
     if(!strcmp(name,"wl_ifnames")) return test_nv_wl_ifnames;
@@ -124,15 +135,17 @@ char *nvram_get(const char *name)
     if(!strcmp(name,"wl0_taf_enable")) return test_taf_nv[0];
     if(!strcmp(name,"wl1_taf_enable")) return test_taf_nv[1];
     if(!strcmp(name,"wl2_taf_enable")) return test_taf_nv[2];
-    if(test_nv_mode_dev){
+    for(size_t i=0;i<sizeof(test_nv_modes)/sizeof(test_nv_modes[0]);i++){
+        if(!test_nv_modes[i].dev) continue;
         char k[32];
-        snprintf(k,sizeof(k),"%s_mode",test_nv_mode_dev);
-        if(!strcmp(name,k)) return (char *)test_nv_mode_val;
+        snprintf(k,sizeof(k),"%s_mode",test_nv_modes[i].dev);
+        if(!strcmp(name,k)) return (char *)test_nv_modes[i].val;
     }
-    if(test_nv_bss_en_dev){
+    for(size_t i=0;i<sizeof(test_nv_bss_en)/sizeof(test_nv_bss_en[0]);i++){
+        if(!test_nv_bss_en[i].dev) continue;
         char k[32];
-        snprintf(k,sizeof(k),"%s_bss_enabled",test_nv_bss_en_dev);
-        if(!strcmp(name,k)) return (char *)test_nv_bss_en_val;
+        snprintf(k,sizeof(k),"%s_bss_enabled",test_nv_bss_en[i].dev);
+        if(!strcmp(name,k)) return (char *)test_nv_bss_en[i].val;
     }
     if(!strcmp(name,"bt10_bh_qos")) return test_bhd_disabled ? "0" : "1";
     if(!strcmp(name,"smarthaul_enable")) return test_smart_disabled ? "0" : "1";
@@ -141,6 +154,15 @@ char *nvram_get(const char *name)
 }
 static void assert_not_pregate_blocked(const char *d)
 {
+    if(test_scn5a_blocked_list){
+        for(size_t i=0;test_scn5a_blocked_list[i];i++){
+            if(!strcmp(d,test_scn5a_blocked_list[i])){
+                test_scn5a_blocked_hits++;
+                fprintf(stderr,"FATAL: Scenario 5a blocked interface %s received ioctl/iovar!\n",d);
+                abort();
+            }
+        }
+    }
     if(!test_strict_gate) return;
     /* Layer 1/2/3 rejected devices must NEVER receive ANY ioctl/iovar. */
     if(!strcmp(d,"wl0.3") || !strcmp(d,"wl0.4") || !strcmp(d,"wl2") ||
@@ -157,9 +179,13 @@ int wl_iovar_getint(char *d,char *name,int *v)
         fprintf(stderr,"FATAL: forbidden iovar '%s' queried on %s\n",name,d);
         abort();
     }
+    /* [3A-P1-1] Never query "bss" via wl_iovar_getint (idx=0 reads primary bsscfg[0]). */
+    if(!strcmp(name,"bss")){
+        fprintf(stderr,"FATAL: wl_iovar_getint(\"bss\") called on %s; must use wl_iovar_getbuf with idx=-1\n",d);
+        abort();
+    }
     assert_not_pregate_blocked(d);
-    if(!strcmp(name,"ap")){ *v=(!strcmp(d,"wl2"))?0:1; return 0; }
-    if(!strcmp(name,"bss")){ *v=(test_bss_down_dev && !strcmp(d,test_bss_down_dev))?0:1; return 0; }
+    if(!strcmp(name,"ap")){ *v=(!strcmp(d,"wl2") && !test_scn5a && (!test_nv_re_mode || strcmp(test_nv_re_mode,"0")))?0:1; return 0; }
     if(!strcmp(name,"mu_features")){ *v=0x8000; return 0; }
     if(!strcmp(name,"txbf_bfe_cap")){ *v=0x6f; return 0; }
     if(!strcmp(name,"txbf_bfr_cap")){ *v=0xff; return 0; }
@@ -177,7 +203,38 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
         *(int *)v=cmd==WLC_GET_PHY_NOISE?-90:cmd==WLC_GET_BCNPRD?100:cmd==WLC_GET_FAKEFRAG?0:1;
         return 0;
     }
-    if(test_clients_mode && cmd==WLC_GET_ASSOCLIST && (!strcmp(d,"wl1.1") || !strcmp(d,"wl0"))){
+    if(cmd==WLC_GET_INSTANCE && !strncmp(d,"wl",2) && d[2]>='0' && d[2]<='2' && !d[3]){
+        *(int *)v=d[2]-'0';
+        return 0;
+    }
+    if(cmd==WLC_GET_AP){
+        *(int *)v=(test_nv_re_mode && !strcmp(test_nv_re_mode,"1") && !strchr(d,'.')) ? 0 : 1;
+        return 0;
+    }
+    if(cmd==WLC_GET_BSSID){
+        memset(v,0,6);
+        return 0;
+    }
+    if(cmd==WLC_GET_RSSI){
+        ((scb_val_t *)v)->val=-47;
+        return 0;
+    }
+    if(cmd==WLC_GET_RATE){
+        *(int *)v=2400;
+        return 0;
+    }
+    if(cmd==WLC_GET_ASSOCLIST && !strcmp(d,"wl0.1")){
+        maclist_t *ml=v;
+        if(test_clients_mode && test_nv_re_mode && !strcmp(test_nv_re_mode,"1")){
+            ml->count=1;
+            ml->ea[0]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x21}};
+            return 0;
+        }
+        ml->count=0;
+        return 0;
+    }
+    if(test_clients_mode && cmd==WLC_GET_ASSOCLIST &&
+       (!strcmp(d,"wl1.1") || !strcmp(d,"wl0") || !strcmp(d,"wl1") || !strcmp(d,"wl2"))){
         if(test_strict_gate) test_gate_assoc_hits++;
         maclist_t *ml=v;
         if(test_clients_overflow && !strcmp(d,"wl1.1")){
@@ -191,6 +248,11 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
             ml->ea[0]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x01}}; /* active guest client */
             ml->ea[1]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x02}}; /* idle guest client */
             ml->ea[2]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x03}}; /* WDS/DWDS backhaul -> excluded */
+            return 0;
+        }
+        if((!strcmp(d,"wl1") || !strcmp(d,"wl2")) && ml->count==512){
+            ml->count=1;
+            ml->ea[0]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,(uint8_t)(!strcmp(d,"wl1") ? 0x11 : 0x12)}};
             return 0;
         }
         if(!strcmp(d,"wl0") && ml->count==512){
@@ -212,6 +274,17 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
         abort();
     }
     assert_not_pregate_blocked(d);
+    if(!strcmp(k,"bss")){
+        /* [3A-P1-1] Require explicit idx == -1 (4B) and buffer >= 8B so wl.ko
+         * and 6726b0/rtecdc.bin query the current VIF (wlcif) rather than bsscfg[0]. */
+        int32_t idx=0, bss_up=1;
+        assert(in != NULL && size == (int)sizeof(int32_t) && len >= 8);
+        memcpy(&idx, in, sizeof(idx));
+        assert(idx == -1);
+        bss_up = (test_bss_down_dev && !strcmp(d, test_bss_down_dev)) ? 0 : 1;
+        memcpy(out, &bss_up, sizeof(bss_up));
+        return 0;
+    }
     if(!strcmp(k,"twt") || !strcmp(k,"he") || !strcmp(k,"eht")){
         /* [P1-6] Enforce impl103 6-byte XTLV GET (len==0) and simulate shared/wl.c
          * leaving iovar name bytes ("twt\0"/"he\0"/"eht\0") in resp[1..3] when
@@ -241,6 +314,10 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
         if(!is_http && ((unsigned char *)in)[4]==0x55 && id==0x03) v->flags|=WL_STA_DWDS;
         if(is_http) v->peer_mld=(bdr_mac){{0x02,0x12,0x34,0x56,0x78,0x99}};
         v->aid=0xc010+id;v->in=sec;v->srssi=-48;v->nf[0]=-91;
+        if(test_short_sta_len){
+            v->len=(uint16_t)(offsetof(sta_info_t,ea)+sizeof(v->ea));
+            v->in=0xdeadbeefu;
+        }
         v->tx_rate=1200000;v->rx_rate=960000;
         if(!is_http && ((unsigned char *)in)[4]==0x55 && id==0x02){
             v->tx_ucast_bytes=50000;v->rx_ucast_bytes=20000;
@@ -266,6 +343,8 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
         v->aid=7;memcpy(&v->ea,in,6);
         if(test_http_mlo_client)
             v->peer_mld=(bdr_mac){{0x02,0x12,0x34,0x56,0x78,0x99}};
+    }else if(strchr(d,'.') && !strcmp(k,"sta_info")){
+        errno=EFAULT; return -EFAULT;
     }else rc=mock_iovar(d,k,in,size,out,len);
     if(!rc && !strcmp(k,"sta_info")){
         sta_info_t *v=out;
@@ -338,9 +417,15 @@ static void reset_case(void)
     test_wl_pktfwd=test_dhd_pktfwd=NULL;
     test_taf_nv[0]=test_taf_nv[1]=test_taf_nv[2]=NULL;
     test_nv_wl_ifnames=test_nv_wl_vifs[0]=test_nv_wl_vifs[1]=test_nv_wl_vifs[2]=test_nv_sta_phy=NULL;
-    test_nv_mode_dev=test_nv_mode_val=test_nv_bss_en_dev=test_nv_bss_en_val=NULL;
+    test_nv_re_mode=NULL;
+    memset(test_nv_modes,0,sizeof(test_nv_modes));
+    memset(test_nv_bss_en,0,sizeof(test_nv_bss_en));
     test_bss_down_dev=test_drvinfo_reject_dev=NULL;
-    test_strict_gate=0; test_gate_assoc_hits=0;
+    test_strict_gate=0; test_scn5a=0; test_short_sta_len=0;
+    test_gate_assoc_hits=0; test_scn5a_blocked_hits=0; test_scn5a_blocked_list=NULL;
+    mkdir("sysnet",0700);
+    mkdir("sysnet/wl0.1",0700);
+    write_sample("sysnet/wl0.1/flags","0x1003\n");
     remove("accel");
     memset(queries,0,sizeof(queries));memset(sta_reads,0,sizeof(sta_reads));
     memset(&table,0,sizeof(table));
@@ -683,11 +768,11 @@ int main(void)
                strstr(s,"RADIO_RT unit=0 dev=wl0 frameburst=0") &&
                strstr(s,"twt=0 he=1 eht=1") &&
                strstr(s,"ACS_RT acs_mode=2 slot0=eth5:0x7041 slot1=wl1:0xe06a req=info&ifname=eth5") &&
-               strstr(s,"CLIENTS round=1 ifaces=2 total=3 shown=3 excluded_bh=2 truncated=0") &&
+               strstr(s,"CLIENTS round=1 ifaces=3 total=3 shown=3 excluded_bh=2 truncated=0") &&
                strstr(s,"CLIENT dev=wl0 br=br0 band=6 ea=02:22:33:44:55:10") &&
                strstr(s,"CLIENT dev=wl1.1 br=br52 band=5 ea=02:22:33:44:55:01") &&
                !strstr(s,"ea=02:22:33:44:55:03") &&
-               strstr(s,"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=2 matched=3 active=2 shown=2 excluded_bh=2 truncated=0") &&
+               strstr(s,"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=3 matched=3 active=2 shown=2 excluded_bh=2 truncated=0") &&
                strstr(s,"CLIENT_DELTA dev=wl0 br=br0 ea=02:22:33:44:55:10") &&
                strstr(s,"CLIENT_DELTA dev=wl1.1 br=br52 ea=02:22:33:44:55:01") &&
                !strstr(s,"CLIENT_DELTA dev=wl1.1 br=br52 ea=02:22:33:44:55:02"));
@@ -789,8 +874,8 @@ int main(void)
         test_clients_mode=1; test_clients_overflow=1;
         assert(collect(mac,job,"192.168.8.10"));
         o=bt10_diag_read();
-        assert(o && strstr(value(o,"report"),"CLIENTS round=1 ifaces=2 total=131 shown=64 excluded_bh=1 truncated=1") &&
-               strstr(value(o,"report"),"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=2 matched=128 active=128") &&
+        assert(o && strstr(value(o,"report"),"CLIENTS round=1 ifaces=3 total=131 shown=64 excluded_bh=1 truncated=1") &&
+               strstr(value(o,"report"),"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=3 matched=128 active=128") &&
                strstr(value(o,"report"),"excluded_bh=1 truncated=1"));
         json_object_put(o);
         /* Also test when Round 3 has <= 32 active clients while Round 1 was capped at >128 -> still truncated=1! */
@@ -884,12 +969,13 @@ int main(void)
             reset_case();
             test_clients_mode=1;
             test_strict_gate=1;
+            test_nv_re_mode="0";
             test_nv_wl_ifnames="wl0 wl1 wl2";
             test_nv_wl_vifs[0]="wl0.2 wl0.3 wl0.4";
             test_nv_wl_vifs[1]="wl1.1 wl1.2 wl1.3";
-            test_nv_sta_phy="wl2";
-            test_nv_bss_en_dev="wl0.4"; test_nv_bss_en_val="0";
-            test_nv_mode_dev="wl1.2"; test_nv_mode_val="sta";
+            test_nv_modes[0].dev="wl2"; test_nv_modes[0].val="wds";
+            test_nv_modes[1].dev="wl1.2"; test_nv_modes[1].val="sta";
+            test_nv_bss_en[0].dev="wl0.4"; test_nv_bss_en[0].val="0";
             test_drvinfo_reject_dev="wl1.3";
             test_bss_down_dev="wl0.2";
 
@@ -900,6 +986,15 @@ int main(void)
             mkdir("sysnet/wl1.3",0700); write_sample("sysnet/wl1.3/flags","0x1003\n"); /* drvinfo fail */
             mkdir("sysnet/wl2.9",0700); write_sample("sysnet/wl2.9/flags","0x1003\n"); /* rogue not in NVRAM */
             /* wl1 has no sysnet/wl1/flags -> blocked at Layer 2 */
+
+            /* [3A-P1-1] Primary wl0 UP (bss=1) vs virtual wl0.2 DOWN (bss=0) via idx=-1 */
+            assert(bdc_ap_iface_ready("wl0") == 1);
+            assert(bdc_ap_iface_ready("wl0.2") == 0);
+            /* [3A-P2-2] Invalid iface names & mode="wds" fail closed */
+            assert(bdc_nvram_ap_allowed("eth6") == 0);
+            assert(bdc_nvram_ap_allowed("br0") == 0);
+            assert(bdc_nvram_ap_allowed(NULL) == 0);
+            assert(bdc_nvram_ap_allowed("wl2") == 0);
 
             char gbuf1[24576]={0}, gbuf3[8192]={0};
             struct bdc_state *gst=calloc(1,sizeof(*gst));
@@ -927,25 +1022,201 @@ int main(void)
             test_clients_mode=0;
         }
 
-        /* Verify RE side diag_peer_sample() runs cleanly with 0200 pktfwd + heap cli_state */
+        /* [3A-P0-1] Real BT10 sta_phy_ifnames="wl2 wl1 wl0" matrix (CAP / wireless RE / wired RE) */
         {
+            mkdir("sysnet/wl1",0700); write_sample("sysnet/wl1/flags","0x1003\n");
+            mkdir("sysnet/wl2",0700); write_sample("sysnet/wl2/flags","0x1003\n");
+
+            /* Case 1: CAP re_mode=0 + sta_phy_ifnames="wl2 wl1 wl0" -> wl0/wl1/wl2 100% collected */
             reset_case();
             test_clients_mode=1;
+            test_nv_re_mode="0";
             test_nv_wl_ifnames="wl0 wl1 wl2";
-            test_nv_sta_phy="wl0 wl1 wl2";
-            test_nv_wl_vifs[1]="wl1.1";
+            test_nv_sta_phy="wl2 wl1 wl0";
+            assert(bdc_nvram_ap_allowed("wl0") == 1);
+            assert(bdc_nvram_ap_allowed("wl1") == 1);
+            assert(bdc_nvram_ap_allowed("wl2") == 1);
+            {
+                char mbuf[16384]={0};
+                struct bdc_state *mst=calloc(1,sizeof(*mst));
+                assert(mst);
+                unsigned char ex[1][6];
+                memcpy(ex[0],candidate(0).octet,6);
+                FILE *mf=fmemopen(mbuf,sizeof(mbuf),"w");
+                assert(mf);
+                bt10_diag_clients_round1(mf,mst,ex,1);
+                fclose(mf);
+                assert(strstr(mbuf,"CLIENTS round=1 ifaces=3 total=3 shown=3 excluded_bh=1 truncated=0"));
+                assert(strstr(mbuf,"CLIENT dev=wl0 ") && strstr(mbuf,"CLIENT dev=wl1 ") && strstr(mbuf,"CLIENT dev=wl2 "));
+                free(mst);
+            }
+
+            /* Case 2: Wireless-backhaul RE re_mode=1 + sta_phy_ifnames="wl2 wl1 wl0"
+             * (wl0_mode="wet", wl1_mode=NULL, wl2_mode="", wl0.1_mode="ap") -> wl0/wl1/wl2 blocked, wl0.1 allowed */
+            reset_case();
+            test_clients_mode=1;
+            test_nv_re_mode="1";
+            test_nv_wl_ifnames="wl0 wl1 wl2";
+            test_nv_wl_vifs[0]="wl0.1";
+            test_nv_sta_phy="wl2 wl1 wl0";
+            test_nv_modes[0].dev="wl0"; test_nv_modes[0].val="wet";
+            test_nv_modes[1].dev="wl2"; test_nv_modes[1].val="";
+            test_nv_modes[2].dev="wl0.1"; test_nv_modes[2].val="ap";
+            assert(bdc_nvram_ap_allowed("wl0") == 0);
+            assert(bdc_nvram_ap_allowed("wl1") == 0);
+            assert(bdc_nvram_ap_allowed("wl2") == 0);
+            assert(bdc_nvram_ap_allowed("wl0.1") == 1);
+            {
+                static const char *const blk[] = {"wl0", "wl1", "wl2", NULL};
+                test_scn5a_blocked_list = blk;
+                char mbuf[16384]={0};
+                struct bdc_state *mst=calloc(1,sizeof(*mst));
+                assert(mst);
+                FILE *mf=fmemopen(mbuf,sizeof(mbuf),"w");
+                assert(mf);
+                bt10_diag_clients_round1(mf,mst,NULL,0);
+                fclose(mf);
+                assert(test_scn5a_blocked_hits == 0);
+                assert(strstr(mbuf,"CLIENTS round=1 ifaces=1 total=1 shown=1 "));
+                assert(strstr(mbuf,"CLIENT dev=wl0.1 ") && !strstr(mbuf,"dev=wl0 "));
+                free(mst);
+                test_scn5a_blocked_list = NULL;
+            }
+
+            /* Case 3: Wired-backhaul RE re_mode=1 + sta_phy_ifnames="wl2 wl1 wl0" + wl0_mode="ap" -> wl0 allowed */
+            reset_case();
+            test_clients_mode=1;
+            test_nv_re_mode="1";
+            test_nv_wl_ifnames="wl0 wl1 wl2";
+            test_nv_sta_phy="wl2 wl1 wl0";
+            test_nv_modes[0].dev="wl0"; test_nv_modes[0].val="ap";
+            assert(bdc_nvram_ap_allowed("wl0") == 1);
+            assert(bdc_nvram_ap_allowed("wl1") == 0);
+            assert(bdc_nvram_ap_allowed("wl2") == 0);
+            {
+                static const char *const blk[] = {"wl1", "wl2", NULL};
+                test_scn5a_blocked_list = blk;
+                char mbuf[16384]={0};
+                struct bdc_state *mst=calloc(1,sizeof(*mst));
+                assert(mst);
+                unsigned char ex[1][6];
+                memcpy(ex[0],candidate(0).octet,6);
+                FILE *mf=fmemopen(mbuf,sizeof(mbuf),"w");
+                assert(mf);
+                bt10_diag_clients_round1(mf,mst,ex,1);
+                fclose(mf);
+                assert(test_scn5a_blocked_hits == 0);
+                assert(strstr(mbuf,"CLIENTS round=1 ifaces=1 total=1 shown=1 "));
+                assert(strstr(mbuf,"CLIENT dev=wl0 "));
+                free(mst);
+                test_scn5a_blocked_list = NULL;
+            }
+
+            /* [3A-P2-1] Short sta_info_t.len (< offsetof(in) + sizeof(in)) must not read v->in */
+            reset_case();
+            test_clients_mode=1;
+            test_short_sta_len=1;
+            test_nv_re_mode="0";
+            test_nv_wl_ifnames="wl0";
+            {
+                char mbuf[16384]={0};
+                struct bdc_state *mst=calloc(1,sizeof(*mst));
+                assert(mst);
+                FILE *mf=fmemopen(mbuf,sizeof(mbuf),"w");
+                assert(mf);
+                bt10_diag_clients_round1(mf,mst,NULL,0);
+                fclose(mf);
+                assert(strstr(mbuf,"CLIENT dev=wl0 ") && strstr(mbuf," in_s=0 "));
+                free(mst);
+            }
+            test_short_sta_len=0;
+            test_clients_mode=0;
+            remove("sysnet/wl1/flags");
+            rmdir("sysnet/wl1");
+        }
+
+        /* [3B-DEFECT-02] Scenario 5a full pipeline (air + direct_client + bdc_scan) across collect() & diag_peer_sample() */
+        {
+            mkdir("sysnet/wl0.2",0700); write_sample("sysnet/wl0.2/flags","0x1002\n"); /* DOWN */
+            mkdir("sysnet/wl2.1",0700); write_sample("sysnet/wl2.1/flags","0x1003\n"); /* bss_enabled=0 */
+            mkdir("sysnet/wl0.5",0700); write_sample("sysnet/wl0.5/flags","0x1003\n"); /* RE sta_phy_ifnames */
+            mkdir("sysnet/wl1.2",0700); write_sample("sysnet/wl1.2/flags","0x1003\n"); /* mode=wds */
+
+            /* 5a-CAP: collect() with br0/brif containing DOWN wl0.2, bss_enabled=0 wl2.1, wds wl1.2 */
+            reset_case();
+            which=REAL_IMPL103;
+            test_clients_mode=1;
+            test_scn5a=1;
+            test_nv_re_mode="0";
+            test_nv_wl_ifnames="wl0 wl1 wl2";
+            test_nv_wl_vifs[0]="wl0.1 wl0.2";
+            test_nv_wl_vifs[1]="wl1.1 wl1.2";
+            test_nv_wl_vifs[2]="wl2.1";
+            test_nv_bss_en[0].dev="wl2.1"; test_nv_bss_en[0].val="0";
+            test_nv_modes[0].dev="wl1.2"; test_nv_modes[0].val="wds";
+            static const char *const cap_blk[] = {"wl0.2", "wl2.1", "wl1.2", NULL};
+            test_scn5a_blocked_list = cap_blk;
+            assert(collect(mac,job,"192.168.8.10"));
+            assert(test_scn5a_blocked_hits == 0);
+            o=bt10_diag_read();
+            assert(o && !strcmp(value(o,"state"),"done") &&
+                   strstr(value(o,"report"),"AP dev=wl0.1 ") &&
+                   strstr(value(o,"report"),"ACCESS source=http_peer unit=0 bss=1") &&
+                   !strstr(value(o,"report"),"AP dev=wl0.2") &&
+                   !strstr(value(o,"report"),"AP dev=wl2.1") &&
+                   !strstr(value(o,"report"),"AP dev=wl1.2"));
+            json_object_put(o);
+
+            /* 5a-RE: diag_peer_sample() with re_mode=1 + sta_phy_ifnames="wl2 wl1 wl0 wl0.5" + DOWN wl0.2 + bss_enabled=0 wl2.1 */
+            reset_case();
+            test_clients_mode=1;
+            test_scn5a=1;
+            test_nv_re_mode="1";
+            test_nv_wl_ifnames="wl0 wl1 wl2";
+            test_nv_wl_vifs[0]="wl0.2 wl0.5";
+            test_nv_wl_vifs[1]="wl1.1 wl1.2";
+            test_nv_wl_vifs[2]="wl2.1";
+            test_nv_sta_phy="wl2 wl1 wl0 wl0.5";
+            test_nv_bss_en[0].dev="wl2.1"; test_nv_bss_en[0].val="0";
+            test_nv_modes[0].dev="wl1.2"; test_nv_modes[0].val="wds";
+            static const char *const re_blk[] = {"wl0.2", "wl2.1", "wl0.5", "wl1.2", NULL};
+            test_scn5a_blocked_list = re_blk;
             char *re_buf=calloc(1,DIAG_RE_LIMIT+1);
             assert(re_buf);
             (void)diag_peer_sample(mac,re_buf);
+            assert(test_scn5a_blocked_hits == 0);
             assert(strstr(re_buf,"source=RE node=02:AA:BB:CC:DD:00") &&
                    strstr(re_buf,"PKTFWD wl=1 dhd=1\n") &&
                    strstr(re_buf,"RADIO_RT unit=0 dev=wl0 ") &&
+                   strstr(re_buf,"AP dev=wl1.1 ") &&
                    strstr(re_buf,"CLIENTS round=1 ifaces=1 ") &&
-                   strstr(re_buf,"CLIENT dev=wl1.1 br=br52 "));
+                   strstr(re_buf,"CLIENT dev=wl1.1 br=br52 ") &&
+                   !strstr(re_buf,"AP dev=wl0.2") &&
+                   !strstr(re_buf,"AP dev=wl2.1") &&
+                   !strstr(re_buf,"AP dev=wl0.5"));
             free(re_buf);
-            test_clients_mode=0;
+
+            /* 5a-direct_client under re_mode=1: wl0/wl1/wl2 in sta_phy_ifnames + wl0.2 DOWN + wl2.1 bss_enabled=0 -> 0 ioctls */
+            static const char *const dc_blk[] = {"wl0", "wl1", "wl2", "wl0.2", "wl2.1", "wl0.5", NULL};
+            test_scn5a = 2;
+            test_scn5a_blocked_list = dc_blk;
+            test_scn5a_blocked_hits = 0;
+            {
+                char dcbuf[2048]={0};
+                bdr_mac dc_bound={{0}};
+                struct delta dc_last={0};
+                FILE *dcf=fmemopen(dcbuf,sizeof(dcbuf),"w");
+                assert(dcf);
+                direct_client(dcf,"192.168.8.10",&dc_bound,&dc_last);
+                fclose(dcf);
+                assert(test_scn5a_blocked_hits == 0);
+                assert(strstr(dcbuf,"ACCESS source=http_peer unit=0 bss=1"));
+            }
+            test_scn5a_blocked_list = NULL;
+            test_scn5a = 0;
+            test_clients_mode = 0;
         }
-        puts("PASS asus-2026.13 Stage 2 worker: PAN 0200 pktfwd trap, PKTFWD derivation, NVRAM-only taf, 4-layer AP gating & RE heap path");
+        puts("PASS asus-2026.13 Stage 2 + R1-BE worker: PAN 0200 pktfwd, bss idx=-1, sta_phy_ifnames RE-guard, Scenario 5a 0-ioctl, sta_info.in guard");
     }
     puts("PASS full worker: filtered snapshots, paired access, three rounds, raw identities, counter deltas, partial reads, topology changes, expiry and job replacement");
     return 0;

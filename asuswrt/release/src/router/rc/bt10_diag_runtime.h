@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -254,6 +255,8 @@ static int bdrt_poll(int fd, short events, long long deadline, short *revents_ou
 }
 
 static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, size_t cap,
+                              const char **err_out) __attribute__((noinline));
+static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, size_t cap,
                               const char **err_out)
 {
 	struct sockaddr_in addr;
@@ -328,15 +331,22 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 		close(fd);
 		return -1;
 	}
-	char raw[1024];
+	char *raw = calloc(1, 1024);
+	if (!raw) {
+		*err_out = "oom";
+		close(fd);
+		return -1;
+	}
+	size_t raw_cap = 1024;
 	size_t got = 0;
 	int eof = 0;
-	for (int iter = 0; iter < 64 && got < sizeof(raw) - 1 && !eof; iter++) {
+	for (int iter = 0; iter < 64 && got < raw_cap - 1 && !eof; iter++) {
 		short revents = 0;
 		int pr = bdrt_poll(fd, POLLIN, deadline, &revents);
 		if (pr == 0) {
 			if (!got) {
 				*err_out = "timeout";
+				free(raw);
 				close(fd);
 				return -1;
 			}
@@ -344,13 +354,14 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 		}
 		if (pr < 0) {
 			*err_out = "poll";
+			free(raw);
 			close(fd);
 			return -1;
 		}
 		/* Drain until recv()==0 (EOF) or EAGAIN even when POLLIN|POLLHUP
 		 * are set together after acsd2 writes and immediately closes. */
-		while (got < sizeof(raw) - 1) {
-			ssize_t r = recv(fd, raw + got, sizeof(raw) - 1 - got, 0);
+		while (got < raw_cap - 1) {
+			ssize_t r = recv(fd, raw + got, raw_cap - 1 - got, 0);
 			if (r > 0) {
 				got += (size_t)r;
 				continue;
@@ -372,6 +383,7 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 	}
 	close(fd);
 	if (!got) {
+		free(raw);
 		*err_out = "empty";
 		return -1;
 	}
@@ -391,6 +403,7 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 			space = 0;
 		}
 	}
+	free(raw);
 	while (n && out[n - 1] == ' ')
 		n--;
 	out[n] = 0;
@@ -401,6 +414,7 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 	return 0;
 }
 
+static void bdrt_acs(struct bdrt_buf *b) __attribute__((noinline));
 static void bdrt_acs(struct bdrt_buf *b)
 {
 	if (DIAG_ACS_PORT <= 0) {
@@ -411,7 +425,13 @@ static void bdrt_acs(struct bdrt_buf *b)
 	 * Perform one connection with first-radio ifname + SHUT_WR to avoid
 	 * 3x duplicate TCP handshakes and ~430 B of redundant output. */
 	long long deadline = bdrt_real_mono_ms() + DIAG_ACS_TIMEOUT_MS;
-	char dev[16], text[1024];
+	char dev[16];
+	size_t text_cap = 1024;
+	char *text = calloc(1, text_cap);
+	if (!text) {
+		bdrt_append(b, "ACS_RT unavailable=oom\n");
+		return;
+	}
 	const char *err = "unavailable";
 	const char *ifn = nvram_get("wl0_ifname");
 	if (ifn && *ifn && strlen(ifn) < sizeof(dev) &&
@@ -419,28 +439,33 @@ static void bdrt_acs(struct bdrt_buf *b)
 		snprintf(dev, sizeof(dev), "%s", ifn);
 	else
 		snprintf(dev, sizeof(dev), "wl0");
-	if (bdrt_acs_query_one(dev, deadline, text, sizeof(text), &err)) {
+	if (bdrt_acs_query_one(dev, deadline, text, text_cap, &err)) {
 		bdrt_append(b, "ACS_RT unavailable=%s\n", err);
+		free(text);
 		return;
 	}
 	if (!bdrt_append(b, "ACS_RT %s\n", text)) {
 		/* Trim text to fit remaining strict 3 KiB runtime budget. */
 		size_t avail = sizeof(b->data) > b->used + 16 ? sizeof(b->data) - b->used - 16 : 0;
 		if (avail > 8) {
-			if (avail < sizeof(text))
+			if (avail < text_cap)
 				text[avail] = 0;
 			bdrt_append(b, "ACS_RT %s\n", text);
 		}
 	}
+	free(text);
 }
 
+static void bt10_diag_runtime(FILE *out) __attribute__((noinline));
 static void bt10_diag_runtime(FILE *out)
 {
-	struct bdrt_buf buf;
 	if (!out)
 		return;
-	buf.used = 0;
-	buf.data[0] = 0;
+	struct bdrt_buf *buf = calloc(1, sizeof(*buf));
+	if (!buf) {
+		fputs("PKTFWD wl=na dhd=na\n", out);
+		return;
+	}
 	int acc_dhd = -1, acc_wl = -1;
 	int acc_active = bdrt_read_accel_state(&acc_dhd, &acc_wl);
 	int pkt_wl = bdrt_infer_pktfwd(DIAG_PKTFWD_WL, "wl_pktfwd", acc_active, acc_wl);
@@ -448,12 +473,13 @@ static void bt10_diag_runtime(FILE *out)
 	char s_wl[16], s_dhd[16];
 	bdrt_fmt_int(s_wl, sizeof(s_wl), pkt_wl >= 0, pkt_wl, 0);
 	bdrt_fmt_int(s_dhd, sizeof(s_dhd), pkt_dhd >= 0, pkt_dhd, 0);
-	bdrt_append(&buf, "PKTFWD wl=%s dhd=%s\n", s_wl, s_dhd);
+	bdrt_append(buf, "PKTFWD wl=%s dhd=%s\n", s_wl, s_dhd);
 	for (unsigned u = 0; u < 3; u++)
-		bdrt_radio(&buf, u);
-	bdrt_acs(&buf);
-	if (buf.used)
-		fwrite(buf.data, 1, buf.used, out);
+		bdrt_radio(buf, u);
+	bdrt_acs(buf);
+	if (buf->used)
+		fwrite(buf->data, 1, buf->used, out);
+	free(buf);
 }
 
 #endif

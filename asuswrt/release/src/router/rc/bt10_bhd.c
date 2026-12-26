@@ -993,13 +993,16 @@ static int coexist(const struct observation *r, const char *reason)
 	return r->l->cov.streak >= 2 ? 2 : 3;
 }
 
+static int tick(FILE *out) __attribute__((noinline));
 static int tick(FILE *out)
 {
-	struct bh_port p[BH_PORTS] = {0};
-	struct observation rows[BH_PORTS] = {0};
-	int delay[BH_PORTS], i, j, k, n = bh_discover(p, BH_PORTS);
+	struct bh_port *p = calloc(BH_PORTS, sizeof(*p));
+	struct observation *rows = calloc(BH_PORTS, sizeof(*rows));
+	int delay[BH_PORTS], i, j, k, n;
 	int64_t now;
-	int ports = 0, qos = qos_mode();
+	int ports = 0, qos = qos_mode(), rc = -1;
+	if (!p || !rows) goto done;
+	n = bh_discover(p, BH_PORTS);
 	if (n < 0 || n > BH_PORTS) n = 0;
 	for (i = 0; i < n; i++) if (p[i].observe) p[i].index = 0;
 	for (i = 0; i < n; i++)
@@ -1010,11 +1013,11 @@ static int tick(FILE *out)
 		struct link *l = &links[k];
 		if (!l->port.index) continue;
 		for (i = 0; i < n; i++) if (same(&l->port, &p[i])) break;
-		if (i == n && drop(l)) return -1;
+		if (i == n && drop(l)) goto done;
 	}
 	if (bh_accel_heal()) {
 		syslog(LOG_WARNING, "bt10-bhd: acceleration bypass heal failed, withdrawing shaped queues");
-		if (withdraw_all_shaped("accel")) return -1;
+		if (withdraw_all_shaped("accel")) goto done;
 	}
 	sample_peers(p, n, delay);
 	now = now_us();
@@ -1026,13 +1029,13 @@ static int tick(FILE *out)
 		for (j = 0; j < BH_PORTS; j++) if (same(&links[j].port, &p[i])) break;
 		if (j == BH_PORTS)
 			for (j = 0; j < BH_PORTS && links[j].port.index; j++) {}
-		if (j == BH_PORTS) return -1;
+		if (j == BH_PORTS) goto done;
 		ports++;
 		r->l = &links[j];
 		r->l->port = p[i];
 		r->share = r->s.air_busy = r->s.retry = -1;
 		r->result = measure(r->l, delay[i], &r->s, now);
-		if (r->result && !strcmp(r->result,"owner-changed")) return -1;
+		if (r->result && !strcmp(r->result,"owner-changed")) goto done;
 	}
 	/* Freeze the whole group before any mutation. Keep output order
 	 * stable even if priority or rates change on a later window. */
@@ -1048,7 +1051,7 @@ static int tick(FILE *out)
 			continue;
 		}
 		best->result = apply(best->l, &best->s);
-		if (!strcmp(best->result,"apply-failed") || !strcmp(best->result,"withdraw-failed")) return -1;
+		if (!strcmp(best->result,"apply-failed") || !strcmp(best->result,"withdraw-failed")) goto done;
 	}
 	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now/1000), ports);
 	for (i = 0; i < n; i++) {
@@ -1078,7 +1081,7 @@ static int tick(FILE *out)
 		if (!strcmp(result, "warming")) reason = "warming";
 		if (!strcmp(result, "conflict") || !strcmp(result, "interface-changed")) {
 			reason = !strcmp(result, "conflict") ? "queue" : "interface";
-			if (drop(l)) return -1;
+			if (drop(l)) goto done;
 			l->coverage = l->local_busy = l->cov.percent = -1;
 			l->tx_bytes = l->q_bytes = l->bypass = -1;
 		}
@@ -1095,7 +1098,11 @@ static int tick(FILE *out)
 	}
 	for (i = 0; i < BH_PORTS; i++)
 		if (series[i].last != now) series[i].last = 0;
-	return 0;
+	rc = 0;
+done:
+	free(rows);
+	free(p);
+	return rc;
 }
 static int lease(void)
 {

@@ -70,6 +70,7 @@ static ssize_t send_fake(int fd,const void *buf,size_t size,int flags);
 #define poll(f,n,m) poll_fake(f,n,m)
 #define recv recv_fake
 #define send send_fake
+#define BT10_WL_TEST_STUBS 1
 #define main worker
 #include "rc/bt10_probe.c"
 #undef main

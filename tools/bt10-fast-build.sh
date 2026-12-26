@@ -1035,8 +1035,9 @@ PYEOF
     done
     grep -Fqa "ps_transition" "$R/usr/sbin/bt10-probe" || { echo "ERROR: Missing 'ps_transition' in unpacked /usr/sbin/bt10-probe" >&2; exit 1; }
 
-    # Stage 2 (asus-2026.13) PAN & ABI static regression gates:
+    # Stage 2 + R1-BE (asus-2026.13) PAN, ABI & stack-frame static regression gates:
     READELF="$TC_BIN/arm-buildroot-linux-gnueabi-readelf"
+    OBJDUMP="$TC_BIN/arm-buildroot-linux-gnueabi-objdump"
     STRINGS="$TC_BIN/arm-buildroot-linux-gnueabi-strings"
     NM="$TC_BIN/arm-buildroot-linux-gnueabi-nm"
     for bin_pair in "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag"; do
@@ -1062,18 +1063,171 @@ PYEOF
         echo "ERROR: Forbidden substring 'ampdu_atf_us' found in $R/usr/sbin/bt10-diag" >&2
         exit 1
     fi
-    DIAG_UND=$("$READELF" --dyn-syms -W "$R/usr/sbin/bt10-diag" | awk '$7 == "UND" {print $8}' | sed 's/@.*//')
-    if grep -Exq '(wl_ioctl|wl_iovar_get|wl_iovar_getint|wl_iovar_getbuf)' <<<"$DIAG_UND"; then
-        echo "ERROR: Unzeroed external libshared.so wl_ioctl/wl_iovar_* import found in $R/usr/sbin/bt10-diag" >&2
-        exit 1
-    fi
-    DIAG_NM=$("$NM" "$SDK_ROUTER/rc/bt10-diag" 2>/dev/null)
-    for sym in bt10_wl_ioctl bt10_wl_drvinfo_ok; do
-        grep -Fq "$sym" <<<"$DIAG_NM" || {
-            echo "ERROR: Missing local zeroed ioctl helper '$sym' in $SDK_ROUTER/rc/bt10-diag" >&2
+    for wl_bin in bt10-diag bt10-bhd bt10-probe; do
+        BIN_UND=$("$READELF" --dyn-syms -W "$R/usr/sbin/$wl_bin" | awk '$7 == "UND" {print $8}' | sed 's/@.*//')
+        if grep -Exq '(wl_ioctl|wl_iovar_get|wl_iovar_getint|wl_iovar_getbuf)' <<<"$BIN_UND"; then
+            echo "ERROR: Unzeroed external libshared.so wl_ioctl/wl_iovar_* import found in $R/usr/sbin/$wl_bin" >&2
+            exit 1
+        fi
+        BIN_NM=$("$NM" "$SDK_ROUTER/rc/$wl_bin" 2>/dev/null)
+        grep -Fq "bt10_wl_ioctl" <<<"$BIN_NM" || {
+            echo "ERROR: Missing local zeroed ioctl helper 'bt10_wl_ioctl' in $SDK_ROUTER/rc/$wl_bin" >&2
             exit 1
         }
     done
+    DIAG_NM=$("$NM" "$SDK_ROUTER/rc/bt10-diag" 2>/dev/null)
+    grep -Fq "bt10_wl_drvinfo_ok" <<<"$DIAG_NM" || {
+        echo "ERROR: Missing local drvinfo helper 'bt10_wl_drvinfo_ok' in $SDK_ROUTER/rc/bt10-diag" >&2
+        exit 1
+    }
+
+    # Automated ARMv7 stack-frame hard gate (< 4096 bytes per function) on bt10-diag, bt10-bhd & bt10-probe
+    python3 - "$OBJDUMP" "$READELF" \
+        "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag" \
+        "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" \
+        "$SDK_ROUTER/rc/bt10-probe:$R/usr/sbin/bt10-probe" <<'PYEOF'
+import re
+import subprocess
+import sys
+
+objdump, readelf = sys.argv[1], sys.argv[2]
+MAX_STACK_BYTES = 4096
+
+
+def section_bytes(elf_path: str, sec_name: str) -> bytes:
+    out = subprocess.check_output([readelf, "-S", "-W", elf_path], text=True)
+    for line in out.splitlines():
+        if "]" not in line:
+            continue
+        cols = line.split("]", 1)[1].split()
+        if len(cols) >= 6 and cols[0] == sec_name:
+            off = int(cols[3], 16)
+            size = int(cols[4], 16)
+            with open(elf_path, "rb") as f:
+                f.seek(off)
+                return f.read(size)
+    raise RuntimeError(f"Section {sec_name} not found in {elf_path}")
+
+
+def count_reg_bytes(ins: str, ops: str) -> int:
+    m = re.search(r"\{([^}]+)\}", ops)
+    if not m:
+        return 0
+    total = 0
+    is_vfp = ins.startswith("v")
+    for tok in m.group(1).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = [x.strip() for x in tok.split("-", 1)]
+            if is_vfp:
+                sz = 8 if a.startswith("d") else 4
+                total += (int(b[1:]) - int(a[1:]) + 1) * sz
+            else:
+                total += (int(b[1:]) - int(a[1:]) + 1) * 4
+        else:
+            if is_vfp:
+                total += 8 if tok.startswith("d") else 4
+            else:
+                total += 4
+    return total
+
+
+def scan_binary(unstripped: str, stripped: str) -> None:
+    if section_bytes(unstripped, ".text") != section_bytes(stripped, ".text"):
+        raise SystemExit(f"ERROR: .text mismatch between {unstripped} and unpacked {stripped}")
+
+    out = subprocess.check_output([objdump, "-d", unstripped], text=True)
+    fn = None
+    frames = {}
+    in_prologue = False
+    prologue_push = 0
+    prologue_sub = 0
+    total_sub = 0
+    reg_vals = {}
+    literal_words = {}
+
+    # Pass 1: collect .word literal pool entries for indirect ldr+sub sp
+    for line in out.splitlines():
+        mw = re.match(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+\.word\s+0x([0-9a-f]+)", line)
+        if mw:
+            literal_words[int(mw.group(1), 16)] = int(mw.group(3), 16)
+
+    def finish_fn():
+        if not fn:
+            return
+        frames[fn] = prologue_push + max(prologue_sub, total_sub)
+
+    for line in out.splitlines():
+        m = re.match(r"^[0-9a-f]+ <([^>]+)>:$", line)
+        if m:
+            finish_fn()
+            fn = m.group(1)
+            in_prologue = True
+            prologue_push = 0
+            prologue_sub = 0
+            total_sub = 0
+            reg_vals = {}
+            continue
+        if not fn:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        ins = parts[2].strip()
+        ops = parts[3].strip() if len(parts) > 3 else ""
+        if ins in ("push", "push.w") or (ins in ("stmdb", "stmfd") and ops.startswith("sp!")):
+            if in_prologue:
+                prologue_push += count_reg_bytes(ins, ops)
+        elif ins in ("vpush", "vstmdb") and ("sp!" in ops or ins == "vpush"):
+            if in_prologue:
+                prologue_push += count_reg_bytes(ins, ops)
+        elif ins.startswith("sub") and ops.startswith("sp, sp, "):
+            m_imm = re.search(r"#(\d+)", ops)
+            if m_imm:
+                amt = int(m_imm.group(1))
+            else:
+                m_reg = re.match(r"sp, sp, (r\d+|ip|lr|fp|sl)", ops)
+                if m_reg and m_reg.group(1) in reg_vals:
+                    amt = reg_vals[m_reg.group(1)]
+                else:
+                    raise SystemExit(f"ERROR: Unresolved dynamic stack allocation in {stripped}:{fn}: {ins} {ops}")
+            if in_prologue:
+                prologue_sub += amt
+            total_sub += amt
+        elif ins in ("mov", "movw") and re.match(r"(r\d+|ip), #(\d+)", ops):
+            rm = re.match(r"(r\d+|ip), #(\d+)", ops)
+            reg_vals[rm.group(1)] = int(rm.group(2))
+        elif ins == "movt" and re.match(r"(r\d+|ip), #(\d+)", ops):
+            rm = re.match(r"(r\d+|ip), #(\d+)", ops)
+            reg_vals[rm.group(1)] = reg_vals.get(rm.group(1), 0) + (int(rm.group(2)) << 16)
+        elif ins == "ldr" and "[pc," in ops:
+            rm = re.match(r"(r\d+|ip), \[pc,.*\];\s*([0-9a-f]+)", ops)
+            if rm:
+                addr = int(rm.group(2), 16)
+                if addr in literal_words:
+                    reg_vals[rm.group(1)] = literal_words[addr]
+        elif ins in ("bl", "blx", "b", "bx") or (ins.startswith("add") and ops.startswith("sp, sp,")):
+            in_prologue = False
+    finish_fn()
+
+    top5 = sorted(frames.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    summary = ", ".join(f"{name}={sz}B" for name, sz in top5)
+    print(f"==> [gate] stack frames {stripped} (limit < {MAX_STACK_BYTES}B): {summary}")
+    offenders = [(k, v) for k, v in frames.items() if v >= MAX_STACK_BYTES]
+    if offenders:
+        offenders.sort(key=lambda kv: -kv[1])
+        detail = ", ".join(f"{k}={v}B" for k, v in offenders[:10])
+        raise SystemExit(
+            f"ERROR: Stack frame gate FAILED for {stripped} (limit < {MAX_STACK_BYTES}B): {detail}"
+        )
+
+
+for pair in sys.argv[3:]:
+    u, s = pair.split(":", 1)
+    scan_binary(u, s)
+PYEOF
 
     grep -qa "$EXTENDNO" "$R/usr/lib/libshared.so"
     python3 "$SRC_SNAP/tools/test-bt10-defaults.py" --lib "$R/usr/lib/libshared.so" >/dev/null

@@ -1,5 +1,6 @@
 /* No radio access. Verify sampling without resetting the driver's counters. */
 #include <assert.h>
+#define BT10_BHD_TEST 1
 #include "../asuswrt/release/src/router/rc/bt10_bh_topology.c"
 static mac_t peers[2] = {{{2,1,2,3,4,5}},{{2,1,2,3,4,6}}};
 static int calls[2], bad, tick;

@@ -5,10 +5,13 @@
  * The two callers each run a single sampling loop in their own process. */
 #include <errno.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wlioctl.h>
+#ifndef BT10_WL_LOCAL_WRAPPERS
 extern int wl_ioctl(char *, int, void *, int);
 extern int wl_iovar_getbuf(char *, char *, void *, int, void *, int);
+#endif
 
 #define BT10_MLO_MAX 3
 union bt10_mlo_buf { uint64 align; char bytes[16384]; };
@@ -339,41 +342,48 @@ static inline int bt10_mlo_unique_sta(char *dev, struct bt10_mlo_group *g,
 				      const char **lookup)
 {
 	/* impl103 WLC_GET_ASSOCLIST requires >= 3076 bytes (512 MACs). */
-	struct { uint32 count; struct ether_addr ea[512]; } list;
+	struct { uint32 count; struct ether_addr ea[512]; } *list;
 	sta_info_t picked = {0};
 	unsigned pass, i, found = 0;
+	int ret = 0;
 	*lookup = "no_list";
+	list = calloc(1, sizeof(*list));
+	if (!list) return -1;
 	for (pass=0; pass<2; pass++) {
-		memset(&list,0,sizeof(list));
+		memset(list,0,sizeof(*list));
 		if (!pass) {
-			list.count = 512;
-			if (wl_ioctl(dev,WLC_GET_ASSOCLIST,&list,sizeof(list))) continue;
-		} else if (wl_iovar_getbuf(dev,"authe_sta_list",NULL,0,&list,sizeof(list)))
+			list->count = 512;
+			if (wl_ioctl(dev,WLC_GET_ASSOCLIST,list,(int)sizeof(*list))) continue;
+		} else if (wl_iovar_getbuf(dev,"authe_sta_list",NULL,0,list,(int)sizeof(*list)))
 			continue;
 		/* Keep the same bounded work limit for both lists. A full
 		 * buffer or unknown count flags might conceal duplicates. */
 		*lookup = "incomplete";
-		if (list.count >= 16) return -1;
-		for (i=0; i<list.count; i++) {
+		if (list->count >= 16) { ret = -1; goto done; }
+		for (i=0; i<list->count; i++) {
 			sta_info_t v = {0};
-			if (bt10_mlo_sta(dev,&list.ea[i],&v) <= 0 ||
+			if (bt10_mlo_sta(dev,&list->ea[i],&v) <= 0 ||
 			    v.len < offsetof(sta_info_t,peer_mld) + sizeof(v.peer_mld))
-				return -1;
+				{ ret = -1; goto done; }
 			if (!bt10_eq(&v.peer_mld,&g->mld)) continue;
 			if (found++ || !(v.aid & 0x3fff) || (known && !bt10_eq(&v.ea,known))) {
 				*lookup = "ambiguous";
-				return -1;
+				ret = -1;
+				goto done;
 			}
 			picked = v;
 		}
 		if (found) {
 			*out = picked;
 			*lookup = pass ? "auth" : "assoc";
-			return 1;
+			ret = 1;
+			goto done;
 		}
 		*lookup = "no_match";
 	}
-	return 0;
+done:
+	free(list);
+	return ret;
 }
 
 static inline int bt10_mlo_self(wl_mlo_info_v1_t *m, const struct ether_addr *ea)

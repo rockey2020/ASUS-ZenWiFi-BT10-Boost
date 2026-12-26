@@ -32,9 +32,13 @@
 #include "bt10_bh_topology.h"
 
 extern char *nvram_get(const char *);
+#if !defined(BT10_BHD_TEST) && !defined(BT10_WL_TEST_STUBS)
+#include "bt10_wl_abi.h"
+#else
 extern int wl_ioctl(char *, int, void *, int);
 extern int wl_iovar_getint(char *, char *, int *);
 extern int wl_iovar_getbuf(char *, char *, void *, int, void *, int);
+#endif
 
 #include "bt10_mlo.h"
 
@@ -691,9 +695,19 @@ static int upstream(struct survey *s, const CM_CLIENT_TABLE *t, int self,
 			/* The Linux wrapper collapses BCME_NOTASSOCIATED to -1.
 			 * Require a second successful query proving no associated
 			 * station, only on an unused, non-forwarding radio. */
-			struct { uint32 count; mac_t ea[512]; } list = {.count=512};
-			if ((a >= 0 && i == a && !s->auto_primary) || s->wl[i].idx ||
-			    wl_ioctl(dev, WLC_GET_ASSOCLIST, &list, sizeof(list)) || list.count) {
+			struct { uint32 count; mac_t ea[512]; } *list;
+			int idle_ok = 0;
+			if (!((a >= 0 && i == a && !s->auto_primary) || s->wl[i].idx)) {
+				list = calloc(1, sizeof(*list));
+				if (list) {
+					list->count = 512;
+					if (!wl_ioctl(dev, WLC_GET_ASSOCLIST, list, (int)sizeof(*list)) &&
+					    !list->count)
+						idle_ok = 1;
+					free(list);
+				}
+			}
+			if (!idle_ok) {
 				add_uplink_observer(dev, "bssid", "unverified_idle");
 				return 0;
 			}
@@ -931,12 +945,18 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 	for (j = 0; j < RADIOS; j++) {
 		struct outlet *o = &s->wl[j];
 		mac_t id = {{0}};
-		struct { uint32 count; mac_t ea[512]; } list = {.count = 512};
+		struct { uint32 count; mac_t ea[512]; } *list;
+		int sole_ok = 0;
 		if (!(p.active & (1u << j)) || !o->idx) continue;
 		if (s->ap[j] != 1 || n == cap) return 0;
 		for (int k = 0; k < s->n; k++) if (s->wds[k].unit == j) return 0;
-		if (wl_ioctl(o->dev, WLC_GET_ASSOCLIST, &list, sizeof(list)) ||
-		    list.count != 1 || !same(&list.ea[0], &p.addr[j]) ||
+		list = calloc(1, sizeof(*list));
+		if (!list) return 0;
+		list->count = 512;
+		sole_ok = !wl_ioctl(o->dev, WLC_GET_ASSOCLIST, list, (int)sizeof(*list)) &&
+			list->count == 1 && same(&list->ea[0], &p.addr[j]);
+		free(list);
+		if (!sole_ok ||
 		    !station(o->dev, &p.addr[j], &id, NULL) ||
 		    (path == 512 ? !same(&id, &p.mld) : unicast(&id))) return 0;
 		if ((int)o->brport == port) match++;
@@ -986,6 +1006,8 @@ static int survey_lan(struct survey *s)
 
 /* Never retain the first claimant on an ambiguous outlet. Resolve all
  * candidates, even those past the requested output capacity. */
+static int publish(struct survey *s, struct candidate *items, int n,
+		   struct bh_port *out, int capacity) __attribute__((noinline));
 static int publish(struct survey *s, struct candidate *items, int n,
 		   struct bh_port *out, int capacity)
 {
@@ -1041,16 +1063,19 @@ static int append_observers(struct bh_port *out, int n, int capacity)
 	return n;
 }
 
+static int resolve(struct survey s, CM_CLIENT_TABLE *t, struct bh_port *out, int capacity) __attribute__((noinline));
 static int resolve(struct survey s, CM_CLIENT_TABLE *t, struct bh_port *out, int capacity)
 {
-	struct candidate items[CFG_CLIENT_NUM * RADIOS];
-	int n = 0, self = -1, valid_table = 0;
+	struct candidate *items = NULL;
+	int n = 0, self = -1, valid_table = 0, ret = 0;
 	observer_count = 0;
 	if (!s.re && is_onboarding(0)) return 0;
 	if (s.re && is_onboarding(1)) {
 		add_uplink_observer("none", "onboarding", "cfg_group_or_setup");
 		return 0;
 	}
+	items = calloc(CFG_CLIENT_NUM * RADIOS, sizeof(*items));
+	if (!items) return 0;
 	if (t && t->count >= 2 && t->count <= CFG_CLIENT_NUM) {
 		valid_table = 1;
 		for (int i = 0; i < t->count; i++) {
@@ -1088,7 +1113,9 @@ static int resolve(struct survey s, CM_CLIENT_TABLE *t, struct bh_port *out, int
 		}
 	}
 done:
-	return publish(&s, items, n, out, capacity);
+	ret = publish(&s, items, n, out, capacity);
+	free(items);
+	return ret;
 }
 
 int bh_discover(struct bh_port *out, int capacity)

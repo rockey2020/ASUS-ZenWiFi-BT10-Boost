@@ -6,6 +6,7 @@ static unsigned fake_index(const char *name) { return 30u + (unsigned)(name[3]-'
 #define if_nametoindex fake_index
 #define BRIDGE "bridge/"
 #define ROUTE_PATH "route"
+#define BT10_BHD_TEST 1
 #include "../asuswrt/release/src/router/rc/bt10_bh_topology.c"
 
 static struct survey s;

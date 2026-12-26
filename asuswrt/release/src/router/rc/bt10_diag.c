@@ -37,129 +37,8 @@
 #include "../cfg_mnt/cfg_slavelist.h"
 #include "../shared/bt10_diag.h"
 extern char *nvram_get(const char *);
-#ifndef BT10_DIAG_TEST
-/* Zero-initialized 32-byte ioctl wrapper for Broadcom wl.ko / dhd.ko.
- * libshared.so:wl_ioctl() leaves 3 bytes of stack padding after wl_ioctl_t.set
- * and omits the trailing dhd_ioctl_t.driver word read via 32-bit ldr in
- * dhd_ioctl_entry(). libshared.so:wl_iovar_get() also leaves its 256B smbuf
- * uninitialized. Keep all bt10-diag ioctls local, read-only and zeroed. */
-struct bt10_wl_ioc_req {
-    wl_ioctl_t ioc;
-    uint32_t driver_pad[2];
-};
-_Static_assert(offsetof(struct bt10_wl_ioc_req, ioc) == 0, "wl_ioctl_t offset");
-_Static_assert(sizeof(struct bt10_wl_ioc_req) >= 32, "32B zero-padded ioctl descriptor");
-
-static int bt10_wl_drvinfo_ok(const char *name) __attribute__((noinline));
-static int bt10_wl_drvinfo_ok(const char *name)
-{
-    if (!name || !*name || strlen(name) >= IFNAMSIZ)
-        return 0;
-    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (s < 0)
-        return 0;
-    struct ifreq ifr;
-    struct ethtool_drvinfo info;
-    memset(&ifr, 0, sizeof(ifr));
-    memset(&info, 0, sizeof(info));
-    info.cmd = ETHTOOL_GDRVINFO;
-    memcpy(ifr.ifr_name, name, strlen(name) + 1);
-    ifr.ifr_data = (caddr_t)&info;
-    int rc = ioctl(s, SIOCETHTOOL, &ifr);
-    close(s);
-    if (rc < 0)
-        return 0;
-    info.driver[sizeof(info.driver) - 1] = 0;
-    return !strncmp(info.driver, "wl", 2) || !strncmp(info.driver, "dhd", 3);
-}
-
-static int bt10_wl_ioctl(const char *name, int cmd, void *buf, int len) __attribute__((noinline));
-static int bt10_wl_ioctl(const char *name, int cmd, void *buf, int len)
-{
-    if (!name || !*name || strlen(name) >= IFNAMSIZ || len < 0 || (!buf && len > 0)) {
-        errno = EINVAL;
-        return -EINVAL;
-    }
-    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (s < 0)
-        return errno ? -errno : -1;
-    struct ifreq ifr;
-    struct bt10_wl_ioc_req req;
-    memset(&ifr, 0, sizeof(ifr));
-    memset(&req, 0, sizeof(req));
-    req.ioc.cmd = (uint)cmd;
-    req.ioc.buf = buf;
-    req.ioc.len = (uint)len;
-    req.ioc.set = 0;
-    memcpy(ifr.ifr_name, name, strlen(name) + 1);
-    ifr.ifr_data = (caddr_t)&req;
-    int ret = ioctl(s, SIOCDEVPRIVATE, &ifr);
-    int saved_errno = ret < 0 ? errno : 0;
-    close(s);
-    if (ret < 0) {
-        errno = saved_errno;
-        return saved_errno ? -saved_errno : -1;
-    }
-    return 0;
-}
-
-static int bt10_wl_iovar_getbuf(const char *ifname, const char *iovar,
-                                const void *param, int paramlen,
-                                void *bufptr, int buflen)
-{
-    if (!ifname || !iovar || !bufptr || paramlen < 0 || buflen <= 0) {
-        errno = EINVAL;
-        return -EINVAL;
-    }
-    size_t namelen = strlen(iovar) + 1;
-    if (namelen > (size_t)buflen || (size_t)paramlen > (size_t)buflen - namelen) {
-        errno = EINVAL;
-        return -EINVAL;
-    }
-    size_t iolen = namelen + (size_t)paramlen;
-    if (paramlen > 0) {
-        if (!param) {
-            errno = EINVAL;
-            return -EINVAL;
-        }
-        memmove((char *)bufptr + namelen, param, (size_t)paramlen);
-    }
-    memcpy(bufptr, iovar, namelen);
-    if ((size_t)buflen > iolen)
-        memset((char *)bufptr + iolen, 0, (size_t)buflen - iolen);
-    return bt10_wl_ioctl(ifname, WLC_GET_VAR, bufptr, buflen);
-}
-
-static int bt10_wl_iovar_get(const char *ifname, const char *iovar, void *bufptr, int buflen)
-{
-    char smbuf[WLC_IOCTL_SMLEN];
-    if (!ifname || !iovar || !bufptr || buflen <= 0) {
-        errno = EINVAL;
-        return -EINVAL;
-    }
-    if ((size_t)buflen > sizeof(smbuf))
-        return bt10_wl_iovar_getbuf(ifname, iovar, NULL, 0, bufptr, buflen);
-    memset(smbuf, 0, sizeof(smbuf));
-    int ret = bt10_wl_iovar_getbuf(ifname, iovar, NULL, 0, smbuf, (int)sizeof(smbuf));
-    if (ret == 0)
-        memcpy(bufptr, smbuf, (size_t)buflen);
-    return ret;
-}
-
-static int bt10_wl_iovar_getint(const char *ifname, const char *iovar, int *val)
-{
-    if (!val) {
-        errno = EINVAL;
-        return -EINVAL;
-    }
-    return bt10_wl_iovar_get(ifname, iovar, val, (int)sizeof(*val));
-}
-
-#define BT10_WL_LOCAL_WRAPPERS 1
-#define wl_ioctl bt10_wl_ioctl
-#define wl_iovar_getbuf bt10_wl_iovar_getbuf
-#define wl_iovar_get bt10_wl_iovar_get
-#define wl_iovar_getint bt10_wl_iovar_getint
+#if !defined(BT10_DIAG_TEST) && !defined(BT10_WL_TEST_STUBS)
+#include "bt10_wl_abi.h"
 #else
 extern int wl_ioctl(char *,int,void *,int);
 extern int wl_iovar_getint(char *,char *,int *);
@@ -186,6 +65,8 @@ static long long mono_ms(void)
     struct timespec ts;
     return clock_gettime(CLOCK_MONOTONIC,&ts) ? 0 : ts.tv_sec*1000LL+ts.tv_nsec/1000000;
 }
+
+#include "bt10_diag_clients.h"
 
 static json_object *field(json_object *o,const char *key)
 {
@@ -668,7 +549,7 @@ static void air(FILE *out,int u)
     for(int b=1;b<=15;b++){
         snprintf(dev,sizeof(dev),"wl%d.%d",u,b);
         snprintf(path,sizeof(path),BRIDGE_DIR "brif/%s",dev);
-        if(!access(path,F_OK)) ap_info(out,dev);
+        if(!access(path,F_OK) && bdc_ap_iface_ready(dev)) ap_info(out,dev);
     }
 }
 
@@ -785,6 +666,7 @@ static void delta(FILE *out,const char *path,int unit,int id,struct delta *old,c
 /* The only additional client we may query is httpd's own verified LAN peer.
  * Require an unambiguous br0 ARP result, BSS membership and an authorized
  * association. If the IP is reused mid-report, stop following it. */
+static void direct_client(FILE *out,const char *ip,bdr_mac *bound,struct delta *last) __attribute__((noinline));
 static void direct_client(FILE *out,const char *ip,bdr_mac *bound,struct delta *last)
 {
     char row[256],addr[16],hw[32],name[16];
@@ -812,7 +694,7 @@ static void direct_client(FILE *out,const char *ip,bdr_mac *bound,struct delta *
         if(!b) snprintf(dev,16,"wl%u",u);
         else snprintf(dev,16,"wl%u.%u",u,b);
         snprintf(path,sizeof(path),BRIDGE_DIR "brif/%s",dev);
-        if(access(path,F_OK)) continue;
+        if(access(path,F_OK) || !bdc_ap_iface_ready(dev)) continue;
         bdr_station_read((int)u,&ea,"http",&s);
         unsigned req=WL_STA_ASSOC|WL_STA_AUTHO;
         if(s.v.len<offsetof(sta_info_t,tx_pkts_fw_total) || (s.v.flags&req)!=req ||
@@ -836,7 +718,6 @@ unavailable:
 
 #include "bt10_diag_peer.h"
 #include "bt10_diag_re.h"
-#include "bt10_diag_clients.h"
 
 /* Some repeaters publish the controller in the shared AiMesh view before
  * cfg_masterip appears. Do not use the default gateway in AP/bridge mode. */
@@ -980,6 +861,7 @@ int diag_peer_sample(const char *mac,char *buf)
     return seal_report(out,buf,DIAG_RE_LIMIT) || partial;
 }
 
+static int collect(const char *mac,const char *job,const char *client) __attribute__((noinline));
 static int collect(const char *mac,const char *job,const char *client)
 {
     struct cpu_sample last={0};

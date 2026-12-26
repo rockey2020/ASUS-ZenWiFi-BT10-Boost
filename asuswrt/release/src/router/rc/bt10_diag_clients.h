@@ -1,10 +1,13 @@
 #ifndef BT10_DIAG_CLIENTS_H
 #define BT10_DIAG_CLIENTS_H
 /* Universal GET-only front-haul wireless client snapshot for CAP and RE.
- * Dynamically enumerates all active AP-mode wlX / wlX.Y interfaces under
- * DIAG_SYS_NET (covering br0 and guest/SDN bridges), excludes backhaul STAs
- * generically via WDS/DWDS/MAP flags and node MLDs, and never marks a
- * diagnostic report partial. */
+ * Primary source is the NVRAM AP whitelist (wl_ifnames + wl[0-2]_ifname +
+ * wl[0-2]_vifs, falling back to DIAG_SYS_NET only when unpopulated), filtered
+ * by four-layer AP gating: (1) NVRAM role/bss_enabled/RE-scoped sta_phy_ifnames,
+ * (2) sysfs IFF_UP, (3) SIOCETHTOOL wl/dhd driver check, and (4) runtime radio
+ * WLC_GET_UP == 1, "ap" == 1, and per-VIF "bss" (idx = -1) == 1. Excludes
+ * backhaul STAs generically via WDS/DWDS/MAP flags and node MLDs, and never
+ * marks a diagnostic report partial. */
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -171,18 +174,28 @@ static int bdc_nvram_has_token(const char *key, const char *dev)
 
 static int bdc_nvram_ap_allowed(const char *dev)
 {
-	if (bdc_nvram_has_token("sta_phy_ifnames", dev))
+	int u = 0, s = 0;
+	if (!bdc_parse_wl_name(dev, &u, &s))
 		return 0;
 	char key[32];
-	snprintf(key, sizeof(key), "%.15s_mode", dev);
-	const char *mode = nvram_get(key);
-	if (mode && (!strcmp(mode, "sta") || !strcmp(mode, "wet") ||
-	             !strcmp(mode, "psta") || !strcmp(mode, "psr")))
-		return 0;
 	snprintf(key, sizeof(key), "%.15s_bss_enabled", dev);
 	const char *en = nvram_get(key);
 	if (en && !strcmp(en, "0"))
 		return 0;
+	snprintf(key, sizeof(key), "%.15s_mode", dev);
+	const char *mode = nvram_get(key);
+	if (mode && (!strcmp(mode, "sta") || !strcmp(mode, "wet") ||
+	             !strcmp(mode, "psta") || !strcmp(mode, "psr") ||
+	             !strcmp(mode, "wds")))
+		return 0;
+	/* BT10 populates sta_phy_ifnames="wl2 wl1 wl0" even in CAP/AP mode;
+	 * only treat it as a STA exclusion when re_mode == "1" AND <dev>_mode
+	 * is not explicitly "ap" (preserving wired-backhaul RE primary APs). */
+	const char *re = nvram_get("re_mode");
+	if (re && !strcmp(re, "1") && bdc_nvram_has_token("sta_phy_ifnames", dev)) {
+		if (!mode || strcmp(mode, "ap") != 0)
+			return 0;
+	}
 	return 1;
 }
 
@@ -241,6 +254,51 @@ static int bdc_iface_is_up(const char *dev)
 	errno = 0;
 	unsigned long flags = strtoul(line, &end, 0);
 	return !errno && end && end != line && ((flags & 0x1UL) != 0);
+}
+
+/* Query operational BSS state for the exact VIF (wlcif) by passing idx = -1;
+ * wl_iovar_getint("bss") passes idx = 0 and would always read primary bsscfg[0]. */
+static int bt10_wl_bss_is_up(const char *dev)
+{
+	char ifname[16];
+	int32_t idx = -1, bss_up = 0;
+	unsigned char bss_buf[16];
+	if (!dev || !*dev || strlen(dev) >= sizeof(ifname))
+		return 0;
+	strcpy(ifname, dev);
+	memset(bss_buf, 0, sizeof(bss_buf));
+	if (wl_iovar_getbuf(ifname, "bss", &idx, (int)sizeof(idx),
+	                    bss_buf, (int)sizeof(bss_buf)) != 0)
+		return 0;
+	memcpy(&bss_up, bss_buf, sizeof(bss_up));
+	return bss_up == 1;
+}
+
+/* Unified four-layer AP interface readiness gate shared by bdc_scan(),
+ * air(), and direct_client(). */
+static int bdc_ap_iface_ready(const char *dev) __attribute__((noinline));
+static int bdc_ap_iface_ready(const char *dev)
+{
+	char ifname[16];
+	int up = 0, ap = -1;
+	/* Layer 1: strict wl name + NVRAM AP role/bss_enabled/RE sta_phy gate. */
+	if (!bdc_nvram_ap_allowed(dev))
+		return 0;
+	/* Layer 2: sysfs IFF_UP check before any ioctl. */
+	if (!bdc_iface_is_up(dev))
+		return 0;
+	/* Layer 3: SIOCETHTOOL ETHTOOL_GDRVINFO wl/dhd driver check. */
+	if (!bt10_wl_drvinfo_ok(dev))
+		return 0;
+	/* Layer 4: Radio UP + AP mode + per-VIF operational BSS state (idx=-1). */
+	snprintf(ifname, sizeof(ifname), "%.15s", dev);
+	if (wl_ioctl(ifname, WLC_GET_UP, &up, sizeof(up)) || up != 1)
+		return 0;
+	if (wl_iovar_getint(ifname, "ap", &ap) || ap != 1)
+		return 0;
+	if (!bt10_wl_bss_is_up(ifname))
+		return 0;
+	return 1;
 }
 
 static int bdc_mac_excluded(const bdr_mac *a, const unsigned char (*excl)[6], unsigned n_excl)
@@ -329,19 +387,7 @@ static unsigned bdc_scan(struct bdc_entry *entries, unsigned max_entries,
 	long long now = mono_ms();
 	for (unsigned i = 0; i < n_if; i++) {
 		char *dev = ifaces[i].dev;
-		int up = 0, ap = -1, bss_up = -1;
-		/* Layer 2: sysfs IFF_UP check before any ioctl. */
-		if (!bdc_iface_is_up(dev))
-			continue;
-		/* Layer 3: SIOCETHTOOL ETHTOOL_GDRVINFO wl/dhd driver check. */
-		if (!bt10_wl_drvinfo_ok(dev))
-			continue;
-		/* Layer 4: Radio UP + AP mode + per-BSS operational state. */
-		if (wl_ioctl(dev, WLC_GET_UP, &up, sizeof(up)) || up != 1)
-			continue;
-		if (wl_iovar_getint(dev, "ap", &ap) || ap != 1)
-			continue;
-		if (wl_iovar_getint(dev, "bss", &bss_up) || bss_up != 1)
+		if (!bdc_ap_iface_ready(dev))
 			continue;
 		ap_ifaces++;
 
@@ -397,10 +443,12 @@ static unsigned bdc_scan(struct bdc_entry *entries, unsigned max_entries,
 			e->ps = !!(v->flags & WL_STA_PS);
 			e->apsd = (int)((v->flags & (WL_STA_APSD_BE | WL_STA_APSD_BK |
 				WL_STA_APSD_VI | WL_STA_APSD_VO)) / WL_STA_APSD_BE);
-			if (v->len >= offsetof(sta_info_t, aid) + sizeof(v->aid))
+			if ((size_t)v->len >= offsetof(sta_info_t, aid) + sizeof(v->aid))
 				e->aid = v->aid & 0x3fff;
-			e->in_s = v->in;
-			e->idle_s = v->idle;
+			if ((size_t)v->len >= offsetof(sta_info_t, in) + sizeof(v->in))
+				e->in_s = v->in;
+			if ((size_t)v->len >= offsetof(sta_info_t, idle) + sizeof(v->idle))
+				e->idle_s = v->idle;
 			if (v->len >= offsetof(sta_info_t, rx_rate) + sizeof(v->rx_rate)) {
 				e->tx_phy = v->tx_rate;
 				e->rx_phy = v->rx_rate;
@@ -425,6 +473,8 @@ static unsigned bdc_scan(struct bdc_entry *entries, unsigned max_entries,
 	return n_ent;
 }
 
+static void bt10_diag_clients_round1(FILE *out, struct bdc_state *st,
+                                     const unsigned char (*excl)[6], unsigned n_excl) __attribute__((noinline));
 static void bt10_diag_clients_round1(FILE *out, struct bdc_state *st,
                                      const unsigned char (*excl)[6], unsigned n_excl)
 {
@@ -479,13 +529,16 @@ static void bt10_diag_clients_round1(FILE *out, struct bdc_state *st,
 }
 
 static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
+                                     const unsigned char (*excl)[6], unsigned n_excl) __attribute__((noinline));
+static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
                                      const unsigned char (*excl)[6], unsigned n_excl)
 {
 	static struct bdc_entry cur[BDC_MAX_SNAP];
-	struct bdc_delta_row rows[BDC_MAX_SNAP];
+	struct bdc_delta_row *rows;
 	unsigned ifaces = 0, total = 0, excluded = 0;
 	if (!out || !st)
 		return;
+	rows = calloc(BDC_MAX_SNAP, sizeof(*rows));
 	unsigned n_cur = bdc_scan(cur, BDC_MAX_SNAP, excl, n_excl, &ifaces, &total, &excluded);
 	long long now = mono_ms();
 	long long window_ms = st->r1_ms > 0 && now > st->r1_ms ? now - st->r1_ms : 0;
@@ -519,21 +572,24 @@ static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
 		uint32_t drx_pkts = c->rx_pkts - p->rx_pkts;
 		if (!dtx_b && !drx_b && !dtx_ok && !dtx_ret && !dtx_exh && !drx_pkts)
 			continue;
-		rows[active++] = (struct bdc_delta_row){
-			.cur = c, .dt_ms = dt, .dtx_b = dtx_b, .drx_b = drx_b,
-			.dtx_ok = dtx_ok, .dtx_ret = dtx_ret, .dtx_exh = dtx_exh,
-			.drx_pkts = drx_pkts
-		};
+		if (rows) {
+			rows[active] = (struct bdc_delta_row){
+				.cur = c, .dt_ms = dt, .dtx_b = dtx_b, .drx_b = drx_b,
+				.dtx_ok = dtx_ok, .dtx_ret = dtx_ret, .dtx_exh = dtx_exh,
+				.drx_pkts = drx_pkts
+			};
+		}
+		active++;
 	}
-	if (active > 1)
+	if (rows && active > 1)
 		qsort(rows, active, sizeof(rows[0]), bdc_cmp_delta);
 
-	char *body = calloc(1, BDC_R3_MAX_BYTES);
+	char *body = rows ? calloc(1, BDC_R3_MAX_BYTES) : NULL;
 	size_t used = 0;
 	size_t body_cap = BDC_R3_MAX_BYTES - 128;
 	unsigned shown = 0;
-	int truncated = st->r1_capped || (total > n_cur) || (!body && active > 0);
-	for (unsigned i = 0; body && i < active; i++) {
+	int truncated = st->r1_capped || (total > n_cur) || ((!rows || !body) && active > 0);
+	for (unsigned i = 0; rows && body && i < active; i++) {
 		if (shown >= BDC_R3_MAX_LINES) {
 			truncated = 1;
 			break;
@@ -566,6 +622,7 @@ static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
 	if (body && used)
 		fwrite(body, 1, used, out);
 	free(body);
+	free(rows);
 }
 
 #endif

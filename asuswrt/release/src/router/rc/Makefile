@@ -2633,7 +2633,7 @@ BT10_BHD_OBJS := bt10_bhd.o bt10_bh_control.o bt10_bh_queue.o bt10_bh_topology.o
 $(BT10_BHD_OBJS): %.o: %.c
 	@echo " [rc] CC $@"
 	@$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -MMD -MP -MF $(@:.o=.d) -c $< -o $@
-bt10-bhd: $(BT10_BHD_OBJS) bt10_mlo.h bt10_airtime.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h $(addprefix bt10_bh_,control.h queue.h topology.h)
+bt10-bhd: $(BT10_BHD_OBJS) bt10_wl_abi.h bt10_mlo.h bt10_airtime.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h $(addprefix bt10_bh_,control.h queue.h topology.h)
 	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -o $@ $(BT10_BHD_OBJS) \
 		-L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
 
@@ -2641,11 +2641,11 @@ BT10_DIAG_OBJS := bt10_diag.o bt10_diag_peer.o
 $(BT10_DIAG_OBJS): %.o: %.c
 	@echo " [rc] CC $@"
 	@$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/openssl/include -MMD -MP -MF $(@:.o=.d) -c $< -o $@
-bt10-diag: $(BT10_DIAG_OBJS) bt10_diag_peer.h bt10_diag_re.h bt10_diag_radio.h bt10_diag_clients.h bt10_diag_runtime.h ../shared/bt10_diag.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h
+bt10-diag: $(BT10_DIAG_OBJS) bt10_wl_abi.h bt10_diag_peer.h bt10_diag_re.h bt10_diag_radio.h bt10_diag_clients.h bt10_diag_runtime.h ../shared/bt10_diag.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h
 	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/openssl/include -o $@ $(BT10_DIAG_OBJS) \
 		-L$(TOP)/json-c/.libs -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -L$(TOP)/openssl -ljson-c -lshared -lnvram -lssl -lcrypto
 
-bt10-probe: bt10_probe.c ../shared/bt10_probe.h
+bt10-probe: bt10_probe.c bt10_wl_abi.h ../shared/bt10_probe.h
 	$(CC) $(CFLAGS) -std=gnu99 -MMD -MP -MF .bt10-probe.d -MT $@ -o $@ bt10_probe.c -lm -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
 
 BT10_GEO := ../singbox/geo

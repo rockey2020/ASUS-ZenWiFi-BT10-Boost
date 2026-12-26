@@ -90,9 +90,13 @@ static int compare_ms(const void *l,const void *r)
 #endif
 #include <wlioctl.h>
 extern char *nvram_get(const char *);
+#if !defined(BT10_PROBE_TEST) && !defined(BT10_WL_TEST_STUBS)
+#include "bt10_wl_abi.h"
+#else
 extern int wl_iovar_getint(char *,char *,int *);
 extern int wl_ioctl(char *,int,void *,int);
 extern int wl_iovar_getbuf(char *,char *,void *,int,void *,int);
+#endif
 #ifndef BT10_PROBE_ARP
 #define BT10_PROBE_ARP "/proc/net/arp"
 #endif
@@ -140,7 +144,7 @@ static int read_access(const char *ip, struct access_path *p, int full)
      * Query just the confirmed ARP peer. Keep the search bounded. */
     for(i=0;i<3;i++) for(unsigned b=0;b<=15;b++) {
         if(!full && (p->unit!=i || p->bss!=b)) continue;
-        char iface[16], member[128];
+        char iface[24], member[128];
         union {sta_info_t sta; unsigned char bytes[2048];} result={0};
         const sta_info_t *s=&result.sta;
         unsigned required=WL_STA_ASSOC|WL_STA_AUTHO;
@@ -180,7 +184,7 @@ static int ap_value(char *dev, char *name, int command, int limit)
 }
 static void read_ap(struct access_path *p)
 {
-    char iface[16];
+    char iface[24];
     if(p->bss) snprintf(iface,sizeof(iface),"wl%d.%u",p->unit,p->bss);
     else snprintf(iface,sizeof(iface),"wl%d",p->unit);
     p->ap_apsd=ap_value(iface,"wme_apsd",0,1);
@@ -443,7 +447,7 @@ static void finish_access(struct pollfd *f,const char *reason)
 }
 static int read_access_ps(const struct access_path *p)
 {
-    char iface[16];
+    char iface[24];
     unsigned char expected[6];
     union {sta_info_t sta; unsigned char bytes[2048];} result={0};
     const sta_info_t *s=&result.sta;

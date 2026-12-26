@@ -246,15 +246,18 @@ static int64_t millis(void)
 static int exchange(struct request *r, struct view *v)
 {
 	struct sockaddr_nl peer = { .nl_family = AF_NETLINK };
-	struct pollfd p = { .events = POLLIN };
-	union { struct nlmsghdr align; char data[32768]; } buf;
+	struct pollfd p = { .fd = -1, .events = POLLIN };
+	union { struct nlmsghdr align; char data[32768]; } *buf = NULL;
 	int64_t start = millis();
 	int rc = -1;
 	if (start < 0)
 		return -1;
+	buf = malloc(sizeof(*buf));
+	if (!buf)
+		return -1;
 	p.fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
 	if (p.fd < 0)
-		return -1;
+		goto out;
 	if (sendto(p.fd, r, r->h.nlmsg_len, 0, (struct sockaddr *)&peer, sizeof(peer))
 	    != (ssize_t)r->h.nlmsg_len)
 		goto out;
@@ -270,10 +273,10 @@ static int exchange(struct request *r, struct view *v)
 			continue;
 		if (wait != 1 || p.revents != POLLIN)
 			break;
-		n = recvfrom(p.fd, buf.data, sizeof(buf.data), MSG_TRUNC, (struct sockaddr *)&peer, &size);
-		if (n <= 0 || (unsigned)n > sizeof(buf.data) || size != sizeof(peer) || peer.nl_pid)
+		n = recvfrom(p.fd, buf->data, sizeof(buf->data), MSG_TRUNC, (struct sockaddr *)&peer, &size);
+		if (n <= 0 || (unsigned)n > sizeof(buf->data) || size != sizeof(peer) || peer.nl_pid)
 			break;
-		for (h = &buf.align; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+		for (h = &buf->align; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
 			if (h->nlmsg_seq != r->h.nlmsg_seq || (h->nlmsg_flags & NLM_F_DUMP_INTR))
 				goto out;
 			if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
@@ -293,7 +296,9 @@ static int exchange(struct request *r, struct view *v)
 			break;
 	}
 out:
-	close(p.fd);
+	if (p.fd >= 0)
+		close(p.fd);
+	free(buf);
 	return rc;
 }
 #else

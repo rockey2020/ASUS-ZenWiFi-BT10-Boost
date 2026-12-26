@@ -29,6 +29,7 @@ static int dre_listed(const char *key,const char *dev)
     return 0;
 }
 
+static void dre_radio(FILE *out,struct dre_path *p,int u) __attribute__((noinline));
 static void dre_radio(FILE *out,struct dre_path *p,int u)
 {
     struct bdr_table *t=&bdr.tab[u];
@@ -75,16 +76,20 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
     bdr_mac ea={{0}};
     int rc=wl_ioctl(dev,WLC_GET_BSSID,&ea,sizeof(ea));
     if(rc || !bdr_valid(&ea)){
-        struct { uint32 count; bdr_mac ea[512]; } list={.count=512};
         int empty=0;
         if(!rc){
             if(bdr_zero(&ea)) empty=1;
             else p->bssid_invalid|=1u<<u;
         } else {
-            errno=0;
-            int arc=wl_ioctl(dev,WLC_GET_ASSOCLIST,&list,sizeof(list));
-            if(!arc && !list.count) empty=1;
-            else if(arc && (arc==-EOPNOTSUPP || errno==EOPNOTSUPP)) p->assoc_unsup|=1u<<u;
+            struct { uint32 count; bdr_mac ea[512]; } *list=calloc(1,sizeof(*list));
+            if(list){
+                list->count=512;
+                errno=0;
+                int arc=wl_ioctl(dev,WLC_GET_ASSOCLIST,list,(int)sizeof(*list));
+                if(!arc && !list->count) empty=1;
+                else if(arc && (arc==-EOPNOTSUPP || errno==EOPNOTSUPP)) p->assoc_unsup|=1u<<u;
+                free(list);
+            }
         }
         fprintf(out,"PARENT unit=%d bssid_rc=%d status=%s\n",u,rc,empty?"not_associated":"unknown");
         if(!empty || forward || u==p->primary) p->bssid_err|=1u<<u;
@@ -345,6 +350,7 @@ static int dre_queue(FILE *out,const struct dre_path *p,int identity)
     return !fresh || !found || rejected || n>24 || n!=ports+observations;
 }
 
+static int diag_re_snapshot(FILE *out,int round) __attribute__((noinline));
 static int diag_re_snapshot(FILE *out,int round)
 {
     static struct delta previous[3];
