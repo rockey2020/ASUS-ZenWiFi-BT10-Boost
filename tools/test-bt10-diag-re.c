@@ -38,9 +38,23 @@ enum test {
     ASSOC_EMPTY_MCAST_PEER,ASSOC_EMPTY_STRAY_PEER,ASSOC_EMPTY_DUP_ROW,
     ASSOC_EMPTY_TRUNC_INFO,ASSOC_EMPTY_STA_FAIL,
     UPLINK_WIRED,UPLINK_ONBOARDING,
-    UPLINK_REAL_FAIL,BHD_DISABLED
+    UPLINK_REAL_FAIL,BHD_DISABLED,
+    RADIO2_OFF_DOWN,RADIO2_OFF_UP_ADV,IFACE2_DOWN_LISTED,
+    IFACE2_DOWN_UNLISTED,IFACE2_DRVINFO_FAIL,RADIO0_PRIMARY_OFF
 };
 static enum test scenario;
+static unsigned re_drvinfo_hits[3], re_flag_fopen_hits[3], re_ioctl_hits[3];
+static int re_radio_is_off(int u)
+{
+    if(u==2) return scenario==RADIO2_OFF_DOWN || scenario==RADIO2_OFF_UP_ADV;
+    if(u==0) return scenario==RADIO0_PRIMARY_OFF;
+    return 0;
+}
+static int re_iface_is_down(int u)
+{
+    if(u==2) return scenario==IFACE2_DOWN_LISTED || scenario==IFACE2_DOWN_UNLISTED;
+    return 0;
+}
 static int is_zero_bssid_scn(void)
 {
     return scenario>=ZERO_BSSID_CLEAN && scenario<=ZERO_BSSID_STA_FAIL;
@@ -55,17 +69,40 @@ static int is_two_link_unassoc_scn(void)
            scenario==TWO_LINK_BAD_EA_MSI_RE ||
            scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE ||
            scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE ||
+           scenario==RADIO2_OFF_DOWN || scenario==RADIO2_OFF_UP_ADV ||
+           scenario==IFACE2_DOWN_LISTED || scenario==IFACE2_DOWN_UNLISTED ||
+           scenario==IFACE2_DRVINFO_FAIL ||
            is_zero_bssid_scn() || is_assoc_empty_scn();
 }
 static FILE *test_fopen(const char *path,const char *mode)
 {
+    if(!strncmp(path,"sysnet/",7)){
+        assert(!strcmp(mode,"r"));
+        if(!strncmp(path,"sysnet/wl",9) && path[9]>='0' && path[9]<='2' && !strcmp(path+10,"/flags")){
+            int u=path[9]-'0';
+            re_flag_fopen_hits[u]++;
+            assert(!re_radio_is_off(u));
+        }
+        return fopen(path,mode);
+    }
     assert(!strncmp(path,"/sys/class/net/",15) && !strcmp(mode,"r"));
     if(strstr(path,"brif/") && (scenario==NO_BRIDGE ||
        (!strstr(path,"brif/wl0/") && scenario!=SEPARATE))) return NULL;
     static char normal[]="3\n";
     return fmemopen(normal,sizeof(normal),"r");
 }
+static int test_re_drvinfo_ok(const char *dev)
+{
+    assert(!strncmp(dev,"wl",2) && dev[2]>='0' && dev[2]<='2' && !dev[3]);
+    int u=dev[2]-'0';
+    re_drvinfo_hits[u]++;
+    assert(!re_radio_is_off(u) && !re_iface_is_down(u));
+    if(scenario==IFACE2_DRVINFO_FAIL && u==2) return 0;
+    return 1;
+}
 #define BT10_DIAG_TEST 1
+#define DIAG_SYS_NET "sysnet"
+#define bt10_wl_drvinfo_ok test_re_drvinfo_ok
 #define open test_open
 #define fstat test_fstat
 #define fopen test_fopen
@@ -79,6 +116,19 @@ static FILE *test_fopen(const char *path,const char *mode)
 #undef fopen
 #undef fstat
 
+static void write_sysnet_flag(const char *dev,const char *val)
+{
+    char d[64],p[80];
+    mkdir("sysnet",0700);
+    snprintf(d,sizeof(d),"sysnet/%s",dev);
+    mkdir(d,0700);
+    snprintf(p,sizeof(p),"sysnet/%s/flags",dev);
+    FILE *f=fopen(p,"w");
+    assert(f);
+    fputs(val,f);
+    assert(!fclose(f));
+}
+
 static unsigned queries,bssid_count[3],sta_gets,maps;
 static bdr_mac addr(int id)
 {
@@ -88,8 +138,11 @@ static bdr_mac addr(int id)
 static int unit_of(const char *dev)
 {
     assert(!strncmp(dev,"wl",2) && dev[2]>='0' && dev[2]<='2' && !dev[3]);
+    int u=dev[2]-'0';
+    assert(!re_radio_is_off(u) && !re_iface_is_down(u) && !(scenario==IFACE2_DRVINFO_FAIL && u==2));
+    re_ioctl_hits[u]++;
     assert(++queries<=60);
-    return dev[2]-'0';
+    return u;
 }
 static int is_real_apsta(void)
 {
@@ -100,11 +153,15 @@ static int is_real_apsta(void)
 char *nvram_get(const char *name)
 {
     if(!strcmp(name,"re_mode")) return scenario==CAP?"0":"1";
+    if(!strcmp(name,"wl0_radio")) return re_radio_is_off(0)?"0":"1";
+    if(!strcmp(name,"wl1_radio")) return re_radio_is_off(1)?"0":"1";
+    if(!strcmp(name,"wl2_radio")) return re_radio_is_off(2)?"0":"1";
     if(!strcmp(name,"amas_ifname")) return scenario==NO_AMAS?"wan0":"wl0";
     if(!strcmp(name,"mlo_map")) return scenario==NO_MAP?"wl9":is_real_apsta()?"wl0":"wl1";
     if(!strcmp(name,"bt10_bh_qos")) return scenario==BHD_DISABLED?"0":"1";
     if(!strcmp(name,"no_service")) return "0";
     assert(!strcmp(name,"sta_ifnames") || !strcmp(name,"sta_phy_ifnames"));
+    if(scenario==IFACE2_DOWN_UNLISTED) return "wl0 wl1";
     return scenario==NO_LIST?"wl0":"wl0 wl1 wl2";
 }
 int wl_ioctl(char *dev,int cmd,void *buf,int len)
@@ -376,6 +433,12 @@ static void sample(enum test which_test,int round,int partial,const char *must)
 {
     scenario=which_test;queries=sta_gets=maps=0;
     memset(bssid_count,0,sizeof(bssid_count));
+    memset(re_drvinfo_hits,0,sizeof(re_drvinfo_hits));
+    memset(re_flag_fopen_hits,0,sizeof(re_flag_fopen_hits));
+    memset(re_ioctl_hits,0,sizeof(re_ioctl_hits));
+    write_sysnet_flag("wl0",which_test==RADIO0_PRIMARY_OFF?"0x1002\n":"0x1003\n");
+    write_sysnet_flag("wl1","0x1003\n");
+    write_sysnet_flag("wl2",(which_test==RADIO2_OFF_DOWN || re_iface_is_down(2))?"0x1002\n":"0x1003\n");
     seconds+=3;queue();
     FILE *out=fmemopen(report,sizeof(report),"w");
     assert(out);
@@ -470,6 +533,22 @@ int main(void)
     sample(UPLINK_ONBOARDING,1,0,"RE_BHD fresh=1 uplink dev=none reason=onboarding detail=cfg_group_or_setup");
     sample(UPLINK_REAL_FAIL,1,1,"RE_BHD fresh=1 uplink dev=wl0 reason=mlo detail=msi_conflict");
     sample(BHD_DISABLED,1,0,"RE_BHD skipped=disabled");
-    puts("PASS RE: primary and per-STA queues, 2-link MLO partial=0, uplink wired/onboarding exemption, bhd disabled, strict fault detection");
+    /* [DEFECT-R3-02] Radio disabled / IFF_UP=0 / drvinfo-fail 0-ioctl pregate */
+    sample(RADIO2_OFF_DOWN,1,0,"PARENT unit=2 dev=wl2 skipped=radio_disabled");
+    assert(re_flag_fopen_hits[2]==0 && re_drvinfo_hits[2]==0 && re_ioctl_hits[2]==0 &&
+           strstr(report,"RE_END partial=0") && strstr(report,"connected_units=0x3"));
+    sample(RADIO2_OFF_UP_ADV,1,0,"PARENT unit=2 dev=wl2 skipped=radio_disabled");
+    assert(re_flag_fopen_hits[2]==0 && re_drvinfo_hits[2]==0 && re_ioctl_hits[2]==0 &&
+           strstr(report,"RE_END partial=0") && strstr(report,"connected_units=0x3"));
+    sample(IFACE2_DOWN_LISTED,1,1,"PARENT unit=2 dev=wl2 skipped=iface_down");
+    assert(re_drvinfo_hits[2]==0 && re_ioctl_hits[2]==0 && strstr(report,"RE_END partial=1"));
+    sample(IFACE2_DOWN_UNLISTED,1,0,"PARENT unit=2 dev=wl2 skipped=iface_down");
+    assert(re_drvinfo_hits[2]==0 && re_ioctl_hits[2]==0 && strstr(report,"RE_END partial=0"));
+    sample(IFACE2_DRVINFO_FAIL,1,1,"PARENT unit=2 dev=wl2 skipped=iface_down");
+    assert(re_drvinfo_hits[2]==1 && re_ioctl_hits[2]==0 && strstr(report,"RE_END partial=1"));
+    sample(RADIO0_PRIMARY_OFF,1,1,"PARENT unit=0 dev=wl0 skipped=radio_disabled");
+    assert(re_flag_fopen_hits[0]==0 && re_drvinfo_hits[0]==0 && re_ioctl_hits[0]==0 &&
+           strstr(report,"RE_END partial=1"));
+    puts("PASS RE: primary and per-STA queues, 2-link MLO partial=0, radio/iface pregate 0-ioctl, uplink wired/onboarding exemption, bhd disabled, strict fault detection");
     return 0;
 }

@@ -38,6 +38,24 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
     t->id=-1;
     snprintf(dev,sizeof(t->dev),"wl%d",u);
     int listed=dre_listed("sta_ifnames",dev),phy=dre_listed("sta_phy_ifnames",dev);
+    snprintf(leaf,sizeof(leaf),"brif/%s/port_no",dev);
+    long long port=counter("br0",leaf);
+    snprintf(leaf,sizeof(leaf),"brif/%s/state",dev);
+    long long state=counter("br0",leaf);
+    int forward=port>0 && state==BR_STATE_FORWARDING && counter(dev,"ifindex")>0;
+    const char *skip_reason=NULL;
+    if(!bdr_radio_iface_check(u,dev,&skip_reason)){
+        if(forward) p->forwarding|=1u<<u;
+        fprintf(out,"RE_PORT unit=%d band=%s dev=%s skipped=%s sta_ifnames=%d sta_phy_ifnames=%d br0_port=%lld state=%lld forwarding=%d\n",
+            u,u==0?"6":u==1?"5":"2.4",dev,skip_reason,listed,phy,port,state,forward);
+        fprintf(out,"PARENT unit=%d dev=%s skipped=%s\n",u,dev,skip_reason);
+        if(!strcmp(skip_reason,"radio_disabled")){
+            if(forward || u==p->primary) bdr.partial=1;
+        } else {
+            if(forward || listed || u==p->primary) bdr.partial=1;
+        }
+        return;
+    }
     int unit_rc=wl_ioctl(dev,WLC_GET_INSTANCE,&id,sizeof(id));
     /* Use per-BSS "ap" iovar; WLC_GET_AP returns radio-wide APSTA flag. */
     int bss_ap_rc=wl_iovar_getint(dev,"ap",&bss_ap);
@@ -47,11 +65,6 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
     else if(!radio_ap_rc) ap=radio_ap;
     if(wl_iovar_getint(dev,"apsta",&apsta)) apsta=-1;
     if(wl_iovar_getint(dev,"wet",&wet) && wl_iovar_getint(dev,"wet_enab",&wet)) wet=-1;
-    snprintf(leaf,sizeof(leaf),"brif/%s/port_no",dev);
-    long long port=counter("br0",leaf);
-    snprintf(leaf,sizeof(leaf),"brif/%s/state",dev);
-    long long state=counter("br0",leaf);
-    int forward=port>0 && state==BR_STATE_FORWARDING && counter(dev,"ifindex")>0;
     fprintf(out,"RE_PORT unit=%d band=%s dev=%s instance=%d instance_rc=%d ap=%d mode_rc=%d "
         "bss_ap=%d radio_ap=%d apsta=%d wet=%d sta_ifnames=%d sta_phy_ifnames=%d br0_port=%lld state=%lld forwarding=%d\n",u,
         u==0?"6":u==1?"5":"2.4",dev,id,unit_rc,ap,mode_rc,bss_ap,radio_ap,apsta,wet,listed,phy,port,state,forward);

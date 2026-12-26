@@ -7,8 +7,12 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#ifndef DIAG_SYS_NET
+#define DIAG_SYS_NET "/sys/class/net"
+#endif
 #ifndef OFFSETOF
 #define OFFSETOF(t,f) offsetof(t,f)
 #endif
@@ -18,6 +22,9 @@ extern char *nvram_get(const char *);
 #ifndef BT10_WL_LOCAL_WRAPPERS
 extern int wl_ioctl(char *, int, void *, int);
 extern int wl_iovar_getbuf(char *, char *, void *, int, void *, int);
+#if !defined(BT10_DIAG_TEST) && !defined(BT10_WL_TEST_STUBS) && !defined(bt10_wl_drvinfo_ok)
+extern int bt10_wl_drvinfo_ok(const char *);
+#endif
 #endif
 
 typedef struct ether_addr bdr_mac;
@@ -174,6 +181,53 @@ static int bdr_config(void)
 	return bdr.primary>=0;
 }
 
+static int bdr_radio_iface_check(int u, const char *dev, const char **reason_out) __attribute__((noinline));
+static int bdr_radio_iface_check(int u, const char *dev, const char **reason_out)
+{
+	char key[24], path[160], line[64];
+	if (reason_out) *reason_out = "iface_down";
+	if (u < 0 || u >= 3 || !dev || !*dev || strlen(dev) >= 16)
+		return 0;
+	snprintf(key, sizeof(key), "wl%d_radio", u);
+	const char *radio = nvram_get(key);
+	if (radio && !strcmp(radio, "0")) {
+		if (reason_out) *reason_out = "radio_disabled";
+		return 0;
+	}
+	snprintf(path, sizeof(path), DIAG_SYS_NET "/%.15s/flags", dev);
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return 0;
+	int ok = fgets(line, sizeof(line), f) != NULL;
+	fclose(f);
+	if (!ok)
+		return 0;
+	char *end = NULL;
+	errno = 0;
+	unsigned long flags = strtoul(line, &end, 0);
+	if (errno || !end || end == line || (flags & 0x1UL) == 0)
+		return 0;
+	if (!bt10_wl_drvinfo_ok(dev))
+		return 0;
+	if (reason_out) *reason_out = NULL;
+	return 1;
+}
+
+static int bdr_radio_iface_ready(int u, const char *dev) __attribute__((unused));
+static int bdr_radio_iface_ready(int u, const char *dev)
+{
+	return bdr_radio_iface_check(u, dev, NULL);
+}
+
+static int bdr_unit_in_mli(int u)
+{
+	bdr_info *m = bdr.primary >= 0 ? bdr.tab[bdr.primary].m : NULL;
+	if (!m) return 1;
+	for (int i = 0; i < m->num_links; i++)
+		if (m->mli[i].wlc_unit == u) return 1;
+	return 0;
+}
+
 static int bdr_mlo(int u,const bdr_mac *addr,void *out,int len)
 {
 	struct { uint16_t cmd,len; uint8_t payload[8]; } q={0};
@@ -310,13 +364,17 @@ static int bdr_has_msi_for_mld(int u)
 	return 0;
 }
 
-static void bdr_anchor(void)
+static void bdr_anchor(const int ready[3], const char *const skip_reason[3])
 {
 	bdr_mac derived={{0}};
 	int conflict=0, alias=0;
 	for (int i=0;i<3;i++) {
 		struct bdr_station *s=&bdr.tab[i].sta;
 		bdr.tab[i].id=bdr_link_id(i);
+		if (!ready[i]) {
+			s->status=skip_reason[i];
+			continue;
+		}
 		if (bdr_zero(&bdr.cfg[i])) continue;
 		if (!bdr_valid(&bdr.cfg[i]) || bdr_local(&bdr.cfg[i])) {
 			s->status="invalid-cfg"; bdr.partial=1; continue;
@@ -845,20 +903,75 @@ static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
 		bdr.has_pap=1;
 	}
 	if (!bdr_config()) { bdr_put("RADIO unavailable=role-or-primary partial=1\n"); return 1; }
-	bdr_put("RADIO primary=%d GET-only\n",bdr.primary);
-	for (int u=0;u<3;u++) bdr_table_read(u);
-	bdr_anchor();
+	int ready[3]={0};
+	const char *skip_reason[3]={NULL,NULL,NULL};
+	int any_ready=0;
 	for (int u=0;u<3;u++) {
+		ready[u]=bdr_radio_iface_check(u,bdr.tab[u].dev,&skip_reason[u]);
+		if (ready[u]) any_ready=1;
+	}
+	if (!any_ready) {
+		bdr.partial=1;
+		bdr_put("RADIO primary=%d GET-only\n",bdr.primary);
+		for (int u=0;u<3;u++)
+			bdr_put("INFO u=%d dev=%s band=%s skipped=%s\n",u,bdr.tab[u].dev,
+				u==0?"6":u==1?"5":"2.4",skip_reason[u]);
+		bdr_put("SCB TID_GET skipped=no-ready-radio\n");
+		bdr_put("RADIO done GETs=%u partial=%d\n",bdr.requests,bdr.partial);
+		return bdr.partial || ferror(out);
+	}
+	int cfg_primary=bdr.primary;
+	if (!ready[bdr.primary]) {
+		for (int u=0;u<3;u++) {
+			if (ready[u]) { bdr.primary=u; break; }
+		}
+		bdr_put("RADIO primary=%d GET-only fallback_from=%d\n",bdr.primary,cfg_primary);
+	} else {
+		bdr_put("RADIO primary=%d GET-only\n",bdr.primary);
+	}
+	for (int u=0;u<3;u++) {
+		if (ready[u]) bdr_table_read(u);
+		else bdr_put("INFO u=%d dev=%s band=%s skipped=%s\n",u,bdr.tab[u].dev,
+			u==0?"6":u==1?"5":"2.4",skip_reason[u]);
+	}
+	bdr_anchor(ready,skip_reason);
+	for (int u=0;u<3;u++) {
+		if (!ready[u]) {
+			bdr.tab[u].sta.status=skip_reason[u];
+			bdr_put("SELECT u=%d expected_id=%d cfg=%s EA=%s via=none status=%s list_scanned=0 list_same_group=0\n",
+				u,bdr.tab[u].id,BDR_STR(&bdr.cfg[u]),BDR_STR(&bdr.tab[u].sta.ea),skip_reason[u]);
+			bdr_sta_report(u,&bdr.tab[u].sta);
+			continue;
+		}
 		bdr_read_lists(u);
 		bdr_discover(u);
+		if (u==bdr.primary && !bdr.peer_assoc_mask)
+			bdr.peer_assoc_mask=bdr_peer_assoc_mask();
 		bdr_sta_report(u,&bdr.tab[u].sta);
 		if (bdr_confirmed(&bdr.tab[u].sta.ea)) bdr_bs_data(u,&bdr.tab[u].sta.ea);
 	}
+	if (!bdr.peer_assoc_mask)
+		bdr.peer_assoc_mask=bdr_peer_assoc_mask();
+	for (int u=0;u<3;u++) {
+		if (ready[u]) continue;
+		int in_assoc=bdr.tab[u].id>=0 && bdr.peer_assoc_mask &&
+			(bdr.peer_assoc_mask & (1u << bdr.tab[u].id));
+		int in_pap=bdr.has_pap && !bdr_zero(&bdr.pap[u]);
+		int unassoc_ok=bdr.tab[bdr.primary].m!=NULL && bdr_valid(&bdr.mld) &&
+			(!bdr_unit_in_mli(u) ||
+			 (bdr.tab[u].id>=0 && bdr.peer_assoc_mask &&
+			  !(bdr.peer_assoc_mask & (1u << bdr.tab[u].id))));
+		if (in_assoc || in_pap || !unassoc_ok)
+			bdr.partial=1;
+		else
+			bdr.not_in_mlo[u]=1;
+	}
 	for (int u=0;u<3;u++) bdr_rows(u);
 	if (bdr_valid(&bdr.mld)) {
-		for (int u=0;u<3;u++) bdr_stats(u,&bdr.mld);
+		for (int u=0;u<3;u++) if (ready[u]) bdr_stats(u,&bdr.mld);
 		for (int u=0;u<3;u++) {
 			struct bdr_station *s=&bdr.tab[u].sta;
+			if (!ready[u]) continue;
 			if (!bdr_valid(&s->ea) || bdr_eq(&s->ea,&bdr.mld) || !BDR_HAS(&s->v,peer_mld) ||
 			    !bdr_eq(&s->v.peer_mld,&bdr.mld) || !(s->v.flags&WL_STA_ASSOC)) continue;
 			bdr_stats(bdr.primary,&s->ea);

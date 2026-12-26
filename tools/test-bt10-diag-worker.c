@@ -15,6 +15,10 @@
 #include <dirent.h>
 #include <json.h>
 #include "cfg_mnt/cfg_slavelist.h"
+static int test_drvinfo_ok(const char *dev);
+#define BT10_DIAG_TEST 1
+#define bt10_wl_drvinfo_ok test_drvinfo_ok
+#define DIAG_SYS_NET "sysnet"
 #include "rc/bt10_diag_radio.h"
 #define nvram_get mock_nvram
 #define wl_ioctl mock_ioctl
@@ -36,17 +40,17 @@ static char *test_wl_pktfwd, *test_dhd_pktfwd;
 static char *test_taf_nv[3];
 static const char *test_nv_radio[3];
 static char *test_nv_wl_ifnames, *test_nv_wl_vifs[3], *test_nv_sta_phy;
-static const char *test_nv_re_mode;
+static const char *test_nv_re_mode, *test_nv_mlo_map, *test_nv_amas_ifname, *test_nv_sta_ifnames;
 static struct { const char *dev; const char *val; } test_nv_modes[6];
 static struct { const char *dev; const char *val; } test_nv_bss_en[6];
 static const char *test_bss_down_dev, *test_drvinfo_reject_dev;
-static int test_strict_gate, test_scn5a, test_short_sta_len;
+static int test_strict_gate, test_scn5a, test_short_sta_len, test_re_mlo_mode, test_dwb_cap_mlo_mode;
 static unsigned test_gate_assoc_hits, test_scn5a_blocked_hits;
 static unsigned test_drvinfo_blocked_hits, test_scn5a_ap_blocked_hits;
 static const char *const *test_scn5a_blocked_list;
 static const char *const *test_drvinfo_blocked_list;
 static const char *const *test_scn5a_ap_blocked_list;
-static char test_last_cca_dev[24];
+static char test_last_cca_dev[24], test_cca_dev_by_unit[3][24];
 static CM_CLIENT_TABLE table;
 static const char *file_path(const char *path)
 {
@@ -65,6 +69,11 @@ static const char *file_path(const char *path)
     if(!strcmp(path,"/proc/sys/net/core/netdev_budget_usecs")) return "netdev_budget_usecs";
     if(!strcmp(path,"/proc/pktfwd_wl/enable")) return "pktfwd_wl";
     if(!strcmp(path,"/proc/pktfwd_dhd/enable")) return "pktfwd_dhd";
+    if(test_re_mlo_mode){
+        if(!strcmp(path,"/sys/class/net/br0/brif/wl0/port_no")) return "sysnet/re_wl0_port_no";
+        if(!strcmp(path,"/sys/class/net/br0/brif/wl0/state")) return "sysnet/re_wl0_state";
+        if(!strcmp(path,"/sys/class/net/wl0/ifindex")) return "sysnet/re_wl0_ifindex";
+    }
     if(!strncmp(path,"sysnet/",7)) return path;
     if(!strcmp(path,"/dev/null")) return path;
     return "missing";
@@ -136,7 +145,9 @@ static unsigned fake_sleep(unsigned s)
 char *nvram_get(const char *name)
 {
     if(!strcmp(name,"re_mode")) return test_nv_re_mode ? (char *)test_nv_re_mode : mock_nvram(name);
-    if(!strcmp(name,"mlo_map")) return mock_nvram(name);
+    if(!strcmp(name,"mlo_map")) return test_nv_mlo_map ? (char *)test_nv_mlo_map : mock_nvram(name);
+    if(!strcmp(name,"amas_ifname")) return (char *)test_nv_amas_ifname;
+    if(!strcmp(name,"sta_ifnames")) return (char *)test_nv_sta_ifnames;
     if(!strcmp(name,"extendno")) return "diag-test";
     if(!strcmp(name,"wl0_ifname")) return test_wl0_ifname;
     if(!strcmp(name,"wl_ifnames")) return test_nv_wl_ifnames;
@@ -215,7 +226,11 @@ int wl_iovar_getint(char *d,char *name,int *v)
     assert_not_pregate_blocked(d);
     if(!strcmp(name,"wme_bss_disable") || !strcmp(name,"wme_apsd") || !strcmp(name,"chanspec"))
         assert_not_ap_blocked(d,name);
-    if(!strcmp(name,"ap")){ *v=(!strcmp(d,"wl2") && !test_scn5a && (!test_nv_re_mode || strcmp(test_nv_re_mode,"0")))?0:1; return 0; }
+    if(!strcmp(name,"ap")){
+        if(test_re_mlo_mode && !strchr(d,'.')){ *v=0; return 0; }
+        *v=(!strcmp(d,"wl2") && !test_scn5a && (!test_nv_re_mode || strcmp(test_nv_re_mode,"0")))?0:1;
+        return 0;
+    }
     if(!strcmp(name,"mu_features")){ *v=0x8000; return 0; }
     if(!strcmp(name,"txbf_bfe_cap")){ *v=0x6f; return 0; }
     if(!strcmp(name,"txbf_bfr_cap")){ *v=0xff; return 0; }
@@ -244,6 +259,10 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
         return 0;
     }
     if(cmd==WLC_GET_BSSID){
+        if(test_re_mlo_mode && !strncmp(d,"wl",2) && d[2]>='0' && d[2]<='2' && !d[3]){
+            *(bdr_mac *)v=candidate(d[2]-'0');
+            return 0;
+        }
         memset(v,0,6);
         return 0;
     }
@@ -263,6 +282,10 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
             return 0;
         }
         ml->count=0;
+        return 0;
+    }
+    if(!test_clients_mode && cmd==WLC_GET_ASSOCLIST && strchr(d,'.')){
+        ((maclist_t *)v)->count=0;
         return 0;
     }
     if(test_clients_mode && cmd==WLC_GET_ASSOCLIST &&
@@ -333,6 +356,8 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
     }
     if(!strcmp(k,"chanim_stats")){
         snprintf(test_last_cca_dev,sizeof(test_last_cca_dev),"%s",d);
+        if(!strncmp(d,"wl",2) && d[2]>='0' && d[2]<='2')
+            snprintf(test_cca_dev_by_unit[d[2]-'0'],sizeof(test_cca_dev_by_unit[0]),"%s",d);
         wl_chanim_stats_t *r=out;
         r->buflen=sizeof(*r);r->count=1;r->version=4;
         r->stats[0].timestamp=zero_cca_ts?0:1;r->stats[0].acc_ms=100;r->stats[0].bgnoise=-89;
@@ -371,6 +396,91 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
         return 0;
     }
     int rc=0;
+    if(test_re_mlo_mode && !strcmp(k,"mlo")){
+        uint16_t cmd=0;
+        int u=(!strncmp(d,"wl",2) && d[2]>='0' && d[2]<='2' && !d[3]) ? d[2]-'0' : -1;
+        assert(u>=0 && u<2);
+        memcpy(&cmd,in,2);
+        memset(out,0,len);
+        if(cmd==WL_MLO_CMD_INFO){
+            bdr_info *m=out;
+            m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
+            m->self_mld_addr=key(50);
+            m->no_of_mlo_scb=1;
+            m->len=offsetof(bdr_info,msi)+sizeof(bdr_row);
+            for(int i=0;i<3;i++){
+                m->mli[i].wlc_unit=i; m->mli[i].link_id=i;
+                m->mli[i].mode=WL_MLO_LINK_MODE_STA;
+                m->mli[i].link_addr=key(60+i);
+            }
+            m->msi[0].ea=candidate(u);
+            m->msi[0].peer_mld_addr=candidate(0);
+            m->msi[0].scb_link_id=0;
+            m->msi[0].aid=0x022b;
+            m->msi[0].assoc_linkid_bmp=m->msi[0].active_link_map=3;
+            m->msi[0].ttlm[0]=m->msi[0].ttlm[1]=255;
+            return 0;
+        }
+        if(cmd==WL_MLO_CMD_SCB_STATS){
+            if(u!=0){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
+            if(((unsigned char *)in)[9]!=candidate(0).octet[5]){ errno=EFAULT; return -EFAULT; }
+            bdr_scb *s=out;
+            s->ver=2; s->len=sizeof(*s);
+            s->tx_pkts[0]=777;
+            return 0;
+        }
+        if(cmd==WL_MLO_CMD_TID_MAP){
+            assert(u==0);
+            wl_mlo_t2l_map_iov_t *tv=out;
+            tv->version=1; tv->control=0x0018; tv->length=WL_MLO_TID_MAP_SIZE(tv);
+            wl_mlo_t2l_map_t *rows=(void *)((char *)out+WL_MLO_LINK_TID_MAP_OFFSET(tv));
+            for(int i=0;i<3;i++){ rows[i].link_id=i; rows[i].tid_map[0]=rows[i].tid_map[1]=255; }
+            return 0;
+        }
+    }
+    if(test_dwb_cap_mlo_mode && !strcmp(k,"mlo")){
+        uint16_t cmd=0;
+        int u=(!strncmp(d,"wl",2) && d[2]>='0' && d[2]<='2' && !d[3]) ? d[2]-'0' : -1;
+        assert(u==1 || u==2);
+        memcpy(&cmd,in,2);
+        memset(out,0,len);
+        if(cmd==WL_MLO_CMD_INFO){
+            bdr_info *m=out;
+            m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
+            m->self_mld_addr=key(50);
+            m->no_of_mlo_scb=1;
+            m->len=offsetof(bdr_info,msi)+sizeof(bdr_row);
+            for(int i=0;i<3;i++){
+                m->mli[i].wlc_unit=i; m->mli[i].link_id=i;
+                m->mli[i].link_addr=key(60+i);
+                m->mli[i].chspec=i==0?0x7041:i==1?0xeb32:0x100b;
+            }
+            m->msi[0].ea=candidate(u);
+            m->msi[0].peer_mld_addr=candidate(0);
+            m->msi[0].scb_link_id=1;
+            m->msi[0].aid=0x022b;
+            m->msi[0].assoc_linkid_bmp=m->msi[0].active_link_map=6;
+            m->msi[0].ttlm[0]=m->msi[0].ttlm[1]=255;
+            return 0;
+        }
+        if(cmd==WL_MLO_CMD_SCB_STATS){
+            if(u!=1){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
+            unsigned x=((unsigned char *)in)[9];
+            if(x!=candidate(0).octet[5] && x!=candidate(1).octet[5]){ errno=EFAULT; return -EFAULT; }
+            bdr_scb *s=out;
+            s->ver=2; s->len=sizeof(*s);
+            s->tx_pkts[1]=555;
+            return 0;
+        }
+        if(cmd==WL_MLO_CMD_TID_MAP){
+            assert(u==1);
+            wl_mlo_t2l_map_iov_t *tv=out;
+            tv->version=1; tv->control=0x0018; tv->length=WL_MLO_TID_MAP_SIZE(tv);
+            wl_mlo_t2l_map_t *rows=(void *)((char *)out+WL_MLO_LINK_TID_MAP_OFFSET(tv));
+            for(int i=0;i<3;i++){ rows[i].link_id=i; rows[i].tid_map[0]=rows[i].tid_map[1]=255; }
+            return 0;
+        }
+    }
     if(!strcmp(d,"wl0.1")){
         assert(!strcmp(k,"sta_info"));
         sta_info_t *v=out;
@@ -391,9 +501,6 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
     }
     return rc;
 }
-#define BT10_DIAG_TEST 1
-#define bt10_wl_drvinfo_ok test_drvinfo_ok
-#define DIAG_SYS_NET "sysnet"
 #define DIAG_ACS_PORT test_acs_port
 #define open fake_open
 #define fopen fake_fopen
@@ -453,15 +560,16 @@ static void reset_case(void)
     test_taf_nv[0]=test_taf_nv[1]=test_taf_nv[2]=NULL;
     test_nv_radio[0]=test_nv_radio[1]=test_nv_radio[2]=NULL;
     test_nv_wl_ifnames=test_nv_wl_vifs[0]=test_nv_wl_vifs[1]=test_nv_wl_vifs[2]=test_nv_sta_phy=NULL;
-    test_nv_re_mode=NULL;
+    test_nv_re_mode=test_nv_mlo_map=test_nv_amas_ifname=test_nv_sta_ifnames=NULL;
     memset(test_nv_modes,0,sizeof(test_nv_modes));
     memset(test_nv_bss_en,0,sizeof(test_nv_bss_en));
     test_bss_down_dev=test_drvinfo_reject_dev=NULL;
-    test_strict_gate=0; test_scn5a=0; test_short_sta_len=0;
+    test_strict_gate=0; test_scn5a=0; test_short_sta_len=0; test_re_mlo_mode=0; test_dwb_cap_mlo_mode=0;
     test_gate_assoc_hits=0; test_scn5a_blocked_hits=0; test_scn5a_blocked_list=NULL;
     test_drvinfo_blocked_hits=0; test_drvinfo_blocked_list=NULL;
     test_scn5a_ap_blocked_hits=0; test_scn5a_ap_blocked_list=NULL;
     test_last_cca_dev[0]=0;
+    memset(test_cca_dev_by_unit,0,sizeof(test_cca_dev_by_unit));
     mkdir("sysnet",0700);
     mkdir("sysnet/wl0",0700); write_sample("sysnet/wl0/flags","0x1003\n");
     mkdir("sysnet/wl1",0700); write_sample("sysnet/wl1/flags","0x1003\n");
@@ -783,7 +891,7 @@ int main(void)
         close(count_pipe[1]);
 
         reset_case();
-        remove("sysnet/wl1/flags"); rmdir("sysnet/wl1");
+        test_nv_bss_en[0].dev="wl1"; test_nv_bss_en[0].val="0";
         which=TWO_LINK_MLO;
         test_clients_mode=1;
         memcpy(table.sta5g[1],candidate(1).octet,6);
@@ -907,7 +1015,7 @@ int main(void)
 
         /* [P2-12] Round 1 > BDC_MAX_SNAP (128) propagates truncated=1 into Round 3 CLIENTS_DELTA! */
         reset_case();
-        remove("sysnet/wl1/flags"); rmdir("sysnet/wl1");
+        test_nv_bss_en[0].dev="wl1"; test_nv_bss_en[0].val="0";
         which=TWO_LINK_MLO;
         memcpy(table.sta5g[1],candidate(1).octet,6);
         memcpy(table.sta2g[1],candidate(2).octet,6);
@@ -1319,9 +1427,9 @@ int main(void)
             test_clients_mode = 0;
         }
 
-        /* [R2-B-P1-1] DWB+MLO CAP: primary wl0 disabled (wl0_bss_enabled="0", IFF_UP=0), frontend AP on wl0.1 (UP).
+        /* [R2-B-P1-1] + [DEFECT-R3-03] DWB+MLO CAP: primary wl0 disabled (wl0_bss_enabled="0", IFF_UP=0), frontend AP on wl0.1 (UP).
          * Assert 0 SIOCETHTOOL & 0 SIOCDEVPRIVATE on wl0, no "AP dev=wl0", has "AP dev=wl0.1",
-         * and CCA unit=0 succeeds via wl0.1 (never unavailable) in CCA -> AP wl0.1 order. */
+         * RADIO_RT unit=0 falls back to dev=wl0.1 with 17 non-na metrics, and CCA unit=0 succeeds via wl0.1. */
         {
             reset_case();
             test_clients_mode=1;
@@ -1339,8 +1447,26 @@ int main(void)
             char rtbuf[4096]={0}, abuf[4096]={0}, cbuf[8192]={0}, dcbuf[2048]={0};
             FILE *rtf=fmemopen(rtbuf,sizeof(rtbuf),"w"); assert(rtf);
             bt10_diag_runtime(rtf); fclose(rtf);
-            assert(strstr(rtbuf,"RADIO_RT unit=0 dev=wl0 frameburst=na ") &&
+            assert(strstr(rtbuf,"RADIO_RT unit=0 dev=wl0.1 frameburst=0 txbf=1 bfe=0x6f bfr=0xff txbf_imp=1 "
+                                "mu_features=0x8000 ampdu=1 amsdu=1 atf=1 taf=na twt=0 he=1 eht=1 "
+                                "bcn_li_dtim=1 bcn_li_bcn=1 pspretend_retry_limit=1 pktc=1 fcache=1\n") &&
                    strstr(rtbuf,"RADIO_RT unit=1 dev=wl1 frameburst=0 "));
+
+            /* When wl0.1 is disabled (bss_enabled="0") and no other wl0.X is bridged, RADIO_RT degrades to full-na dev=wl0 with 0 ioctl */
+            test_scn5a=0;
+            test_nv_bss_en[1].dev="wl0.1"; test_nv_bss_en[1].val="0";
+            static const char *const dwb_both_blk[] = {"wl0", "wl0.1", NULL};
+            test_scn5a_blocked_list = dwb_both_blk;
+            test_drvinfo_blocked_list = dwb_both_blk;
+            memset(rtbuf,0,sizeof(rtbuf));
+            rtf=fmemopen(rtbuf,sizeof(rtbuf),"w"); assert(rtf);
+            bt10_diag_runtime(rtf); fclose(rtf);
+            assert(strstr(rtbuf,"RADIO_RT unit=0 dev=wl0 frameburst=na txbf=na ") &&
+                   strstr(rtbuf," fcache=na\n"));
+            test_nv_bss_en[1].dev=NULL; test_nv_bss_en[1].val=NULL;
+            test_scn5a=2;
+            test_scn5a_blocked_list = dwb_blk;
+            test_drvinfo_blocked_list = dwb_blk;
 
             FILE *af=fmemopen(abuf,sizeof(abuf),"w"); assert(af);
             air(af,0); fclose(af);
@@ -1447,7 +1573,152 @@ int main(void)
             test_scn5a = 0;
             test_clients_mode = 0;
         }
-        puts("PASS asus-2026.13 Stage 2 + R1-BE + R2-BE worker: PAN 0200 pktfwd, bss idx=-1, sta_phy_ifnames RE-guard, Scenario 5a 0-ioctl, DWB+MLO CCA fallback, wlX_radio=0 & bdrt_radio pregate");
+        /* [R3-BE] Full-pipeline collect() (active_path=512) & diag_peer_sample() coverage:
+         * 1. CAP + RE wl2_radio="0" (both IFF_UP=0 real & IFF_UP=1 adversarial on wl2/wl2.1):
+         *    0 SIOCETHTOOL & 0 SIOCDEVPRIVATE on wl2 and wl2.1, CAP state=done, RE_END partial=0.
+         * 2. DWB+MLO CAP wl0 IFF_UP=0, wl0_radio="1", wl0.1 UP AP + active_path=512 (both
+         *    mlo_map="wl0" primary-fallback & mlo_map="wl1"): 0 SIOCETHTOOL & 0 SIOCDEVPRIVATE
+         *    on wl0, CCA unit=0 and RADIO_RT unit=0 dev=wl0.1 collect non-na values via wl0.1. */
+        {
+            static const char *const wl2_blk[] = {"wl2", "wl2.1", NULL};
+            mkdir("sysnet/wl2.1",0700);
+            for(int adv=0;adv<2;adv++){
+                /* 1a. CAP full collect() with active_path=512 and wl2_radio="0" */
+                reset_case();
+                which=RADIO2_OFF_DOWN;
+                test_scn5a=2;
+                test_nv_re_mode="0";
+                test_nv_mlo_map="wl0";
+                test_nv_wl_ifnames="wl0 wl1 wl2";
+                test_nv_wl_vifs[0]="wl0.1";
+                test_nv_wl_vifs[2]="wl2.1";
+                test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="0";
+                test_taf_nv[2]="1";
+                write_sample("sysnet/wl0/flags","0x1003\n");
+                write_sample("sysnet/wl1/flags","0x1003\n");
+                write_sample("sysnet/wl2/flags",adv?"0x1003\n":"0x1002\n");
+                write_sample("sysnet/wl2.1/flags",adv?"0x1003\n":"0x1002\n");
+                memcpy(table.sta5g[1],candidate(1).octet,6);
+                memcpy(table.sta2g[1],candidate(2).octet,6);
+                memcpy(table.pap6g[1],key(60).octet,6);
+                memcpy(table.pap5g[1],key(61).octet,6);
+                memset(table.pap2g[1],0,6);
+                test_scn5a_blocked_list = wl2_blk;
+                test_drvinfo_blocked_list = wl2_blk;
+
+                assert(collect(mac,job,"192.168.8.10"));
+                assert(test_scn5a_blocked_hits == 0);
+                assert(test_drvinfo_blocked_hits == 0);
+                o=bt10_diag_read();
+                assert(o && !strcmp(value(o,"state"),"done"));
+                const char *rep=value(o,"report");
+                assert(strstr(rep,"RADIO_RT unit=2 dev=wl2 frameburst=na txbf=na ") &&
+                       strstr(rep," taf=1 ") && strstr(rep," fcache=na\n") &&
+                       strstr(rep,"CCA unit=2 unavailable\n") &&
+                       strstr(rep,"INFO u=2 dev=wl2 band=2.4 skipped=radio_disabled\n") &&
+                       strstr(rep,"DELTA path=backhaul unit=2 skipped=not-in-mlo\n") &&
+                       strstr(rep,"RADIO done GETs=") && strstr(rep," partial=0\n") &&
+                       !strstr(rep,"AP dev=wl2"));
+                json_object_put(o);
+
+                /* 1b. RE full diag_peer_sample() with wl2_radio="0" -> RE_END partial=0 */
+                reset_case();
+                test_clients_mode=1;
+                test_re_mlo_mode=1;
+                test_scn5a=2;
+                test_nv_re_mode="1";
+                test_nv_amas_ifname="wl0";
+                test_nv_mlo_map="wl0";
+                test_nv_sta_ifnames="wl0 wl1 wl2";
+                test_nv_sta_phy="wl2 wl1 wl0";
+                test_nv_wl_ifnames="wl0 wl1 wl2";
+                test_nv_wl_vifs[0]="wl0.1";
+                test_nv_wl_vifs[1]="wl1.1";
+                test_nv_wl_vifs[2]="wl2.1";
+                test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="0";
+                test_nv_modes[0].dev="wl0"; test_nv_modes[0].val="wet";
+                test_nv_modes[1].dev="wl1"; test_nv_modes[1].val="wet";
+                test_nv_modes[2].dev="wl2"; test_nv_modes[2].val="wet";
+                test_nv_modes[3].dev="wl0.1"; test_nv_modes[3].val="ap";
+                test_nv_modes[4].dev="wl1.1"; test_nv_modes[4].val="ap";
+                write_sample("sysnet/wl0/flags","0x1003\n");
+                write_sample("sysnet/wl1/flags","0x1003\n");
+                write_sample("sysnet/wl2/flags",adv?"0x1003\n":"0x1002\n");
+                write_sample("sysnet/wl2.1/flags",adv?"0x1003\n":"0x1002\n");
+                write_sample("sysnet/re_wl0_port_no","1\n");
+                write_sample("sysnet/re_wl0_state","3\n");
+                write_sample("sysnet/re_wl0_ifindex","10\n");
+                write_sample("qos",
+                    "uptime_ms=1000000 ports=1\n"
+                    "up dev=wl0 links=2 group=u02aabbccdd09-02aabbccdd09-3 state=regulating "
+                    "coverage_pct=85 reason=hold dt_ms=2000 active_mask=3\n");
+                test_scn5a_blocked_list = wl2_blk;
+                test_drvinfo_blocked_list = wl2_blk;
+
+                char *rbuf=calloc(1,DIAG_RE_LIMIT+1);
+                assert(rbuf);
+                int rrc=diag_peer_sample(mac,rbuf);
+                assert(rrc == 0);
+                assert(test_scn5a_blocked_hits == 0);
+                assert(test_drvinfo_blocked_hits == 0);
+                assert(count_prefix(rbuf,"RE_END partial=0")==BT10_DIAG_ROUNDS &&
+                       !strstr(rbuf,"RE_END partial=1") &&
+                       strstr(rbuf,"PARENT unit=2 dev=wl2 skipped=radio_disabled\n") &&
+                       strstr(rbuf,"RADIO_RT unit=2 dev=wl2 frameburst=na ") &&
+                       strstr(rbuf,"CCA unit=2 unavailable\n"));
+                free(rbuf);
+            }
+
+            /* 2. DWB+MLO CAP full collect() with active_path=512, wl0 IFF_UP=0, wl0_radio="1", wl0.1 UP AP */
+            static const char *const wl0_blk[] = {"wl0", NULL};
+            for(int m=0;m<2;m++){
+                reset_case();
+                which=IFACE0_DOWN_FALLBACK;
+                test_dwb_cap_mlo_mode=1;
+                test_scn5a=2;
+                test_nv_re_mode="0";
+                test_nv_mlo_map=m==0?"wl0":"wl1";
+                test_nv_wl_ifnames="wl0 wl1 wl2";
+                test_nv_wl_vifs[0]="wl0.1";
+                test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="1";
+                test_nv_bss_en[0].dev="wl0"; test_nv_bss_en[0].val="0";
+                write_sample("sysnet/wl0/flags","0x1002\n");
+                write_sample("sysnet/wl0.1/flags","0x1003\n");
+                write_sample("sysnet/wl1/flags","0x1003\n");
+                write_sample("sysnet/wl2/flags","0x1003\n");
+                memset(table.sta6g[1],0,6);
+                memcpy(table.sta5g[1],candidate(1).octet,6);
+                memcpy(table.sta2g[1],candidate(2).octet,6);
+                memset(table.pap6g[1],0,6);
+                memcpy(table.pap5g[1],key(61).octet,6);
+                memcpy(table.pap2g[1],key(62).octet,6);
+                test_scn5a_blocked_list = wl0_blk;
+                test_drvinfo_blocked_list = wl0_blk;
+
+                assert(collect(mac,job,"192.168.8.10"));
+                assert(test_scn5a_blocked_hits == 0);
+                assert(test_drvinfo_blocked_hits == 0);
+                assert(!strcmp(test_cca_dev_by_unit[0],"wl0.1"));
+                o=bt10_diag_read();
+                assert(o && !strcmp(value(o,"state"),"done"));
+                const char *rep=value(o,"report");
+                assert(strstr(rep,"RADIO_RT unit=0 dev=wl0.1 frameburst=0 txbf=1 bfe=0x6f bfr=0xff txbf_imp=1 "
+                                  "mu_features=0x8000 ampdu=1 amsdu=1 atf=1 taf=na twt=0 he=1 eht=1 "
+                                  "bcn_li_dtim=1 bcn_li_bcn=1 pspretend_retry_limit=1 pktc=1 fcache=1\n") &&
+                       strstr(rep,"CCA unit=0 ctrl_chanspec=0x0000 stamp=1 acc_ms=100 bgnoise=-89") &&
+                       strstr(rep,"AP dev=wl0.1 ") && !strstr(rep,"AP dev=wl0 ") &&
+                       strstr(rep,"INFO u=0 dev=wl0 band=6 skipped=iface_down\n") &&
+                       strstr(rep,"INFO u=1 dev=wl1 ") && strstr(rep,"INFO u=2 dev=wl2 ") &&
+                       strstr(rep,"TID_GET u=1 ") &&
+                       strstr(rep,"DELTA path=backhaul unit=0 skipped=not-in-mlo\n") &&
+                       strstr(rep,m==0?"RADIO primary=1 GET-only fallback_from=0\n":"RADIO primary=1 GET-only\n") &&
+                       strstr(rep," partial=0\n"));
+                json_object_put(o);
+            }
+            test_scn5a_blocked_list = NULL;
+            test_drvinfo_blocked_list = NULL;
+        }
+        puts("PASS asus-2026.13 Stage 2 + R1-BE + R2-BE + R3-BE worker: PAN 0200 pktfwd, bss idx=-1, sta_phy_ifnames RE-guard, Scenario 5a 0-ioctl, DWB+MLO CCA+RADIO_RT wl0.1 fallback, wlX_radio=0 & full collect()/diag_peer_sample() 0-ioctl");
     }
     puts("PASS full worker: filtered snapshots, paired access, three rounds, raw identities, counter deltas, partial reads, topology changes, expiry and job replacement");
     return 0;
