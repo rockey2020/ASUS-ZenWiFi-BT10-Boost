@@ -1,5 +1,5 @@
 BT10 supplemental sing-box rules
-BT10 distribution revision: 4
+BT10 distribution revision: 5
 https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/tree/bt10-rules
 
 DustinWin/ruleset_geodata
