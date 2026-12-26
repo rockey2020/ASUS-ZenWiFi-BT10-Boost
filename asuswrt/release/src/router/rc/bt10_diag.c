@@ -15,10 +15,16 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/shm.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
+#include <net/if.h>
+#include <linux/types.h>
+#include <linux/sockios.h>
+#include <linux/ethtool.h>
 #include <linux/if_bridge.h>
 #include <dirent.h>
 #ifndef OFFSETOF
@@ -31,9 +37,137 @@
 #include "../cfg_mnt/cfg_slavelist.h"
 #include "../shared/bt10_diag.h"
 extern char *nvram_get(const char *);
+#ifndef BT10_DIAG_TEST
+/* Zero-initialized 32-byte ioctl wrapper for Broadcom wl.ko / dhd.ko.
+ * libshared.so:wl_ioctl() leaves 3 bytes of stack padding after wl_ioctl_t.set
+ * and omits the trailing dhd_ioctl_t.driver word read via 32-bit ldr in
+ * dhd_ioctl_entry(). libshared.so:wl_iovar_get() also leaves its 256B smbuf
+ * uninitialized. Keep all bt10-diag ioctls local, read-only and zeroed. */
+struct bt10_wl_ioc_req {
+    wl_ioctl_t ioc;
+    uint32_t driver_pad[2];
+};
+_Static_assert(offsetof(struct bt10_wl_ioc_req, ioc) == 0, "wl_ioctl_t offset");
+_Static_assert(sizeof(struct bt10_wl_ioc_req) >= 32, "32B zero-padded ioctl descriptor");
+
+static int bt10_wl_drvinfo_ok(const char *name) __attribute__((noinline));
+static int bt10_wl_drvinfo_ok(const char *name)
+{
+    if (!name || !*name || strlen(name) >= IFNAMSIZ)
+        return 0;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0)
+        return 0;
+    struct ifreq ifr;
+    struct ethtool_drvinfo info;
+    memset(&ifr, 0, sizeof(ifr));
+    memset(&info, 0, sizeof(info));
+    info.cmd = ETHTOOL_GDRVINFO;
+    memcpy(ifr.ifr_name, name, strlen(name) + 1);
+    ifr.ifr_data = (caddr_t)&info;
+    int rc = ioctl(s, SIOCETHTOOL, &ifr);
+    close(s);
+    if (rc < 0)
+        return 0;
+    info.driver[sizeof(info.driver) - 1] = 0;
+    return !strncmp(info.driver, "wl", 2) || !strncmp(info.driver, "dhd", 3);
+}
+
+static int bt10_wl_ioctl(const char *name, int cmd, void *buf, int len) __attribute__((noinline));
+static int bt10_wl_ioctl(const char *name, int cmd, void *buf, int len)
+{
+    if (!name || !*name || strlen(name) >= IFNAMSIZ || len < 0 || (!buf && len > 0)) {
+        errno = EINVAL;
+        return -EINVAL;
+    }
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0)
+        return errno ? -errno : -1;
+    struct ifreq ifr;
+    struct bt10_wl_ioc_req req;
+    memset(&ifr, 0, sizeof(ifr));
+    memset(&req, 0, sizeof(req));
+    req.ioc.cmd = (uint)cmd;
+    req.ioc.buf = buf;
+    req.ioc.len = (uint)len;
+    req.ioc.set = 0;
+    memcpy(ifr.ifr_name, name, strlen(name) + 1);
+    ifr.ifr_data = (caddr_t)&req;
+    int ret = ioctl(s, SIOCDEVPRIVATE, &ifr);
+    int saved_errno = ret < 0 ? errno : 0;
+    close(s);
+    if (ret < 0) {
+        errno = saved_errno;
+        return saved_errno ? -saved_errno : -1;
+    }
+    return 0;
+}
+
+static int bt10_wl_iovar_getbuf(const char *ifname, const char *iovar,
+                                const void *param, int paramlen,
+                                void *bufptr, int buflen)
+{
+    if (!ifname || !iovar || !bufptr || paramlen < 0 || buflen <= 0) {
+        errno = EINVAL;
+        return -EINVAL;
+    }
+    size_t namelen = strlen(iovar) + 1;
+    if (namelen > (size_t)buflen || (size_t)paramlen > (size_t)buflen - namelen) {
+        errno = EINVAL;
+        return -EINVAL;
+    }
+    size_t iolen = namelen + (size_t)paramlen;
+    if (paramlen > 0) {
+        if (!param) {
+            errno = EINVAL;
+            return -EINVAL;
+        }
+        memmove((char *)bufptr + namelen, param, (size_t)paramlen);
+    }
+    memcpy(bufptr, iovar, namelen);
+    if ((size_t)buflen > iolen)
+        memset((char *)bufptr + iolen, 0, (size_t)buflen - iolen);
+    return bt10_wl_ioctl(ifname, WLC_GET_VAR, bufptr, buflen);
+}
+
+static int bt10_wl_iovar_get(const char *ifname, const char *iovar, void *bufptr, int buflen)
+{
+    char smbuf[WLC_IOCTL_SMLEN];
+    if (!ifname || !iovar || !bufptr || buflen <= 0) {
+        errno = EINVAL;
+        return -EINVAL;
+    }
+    if ((size_t)buflen > sizeof(smbuf))
+        return bt10_wl_iovar_getbuf(ifname, iovar, NULL, 0, bufptr, buflen);
+    memset(smbuf, 0, sizeof(smbuf));
+    int ret = bt10_wl_iovar_getbuf(ifname, iovar, NULL, 0, smbuf, (int)sizeof(smbuf));
+    if (ret == 0)
+        memcpy(bufptr, smbuf, (size_t)buflen);
+    return ret;
+}
+
+static int bt10_wl_iovar_getint(const char *ifname, const char *iovar, int *val)
+{
+    if (!val) {
+        errno = EINVAL;
+        return -EINVAL;
+    }
+    return bt10_wl_iovar_get(ifname, iovar, val, (int)sizeof(*val));
+}
+
+#define BT10_WL_LOCAL_WRAPPERS 1
+#define wl_ioctl bt10_wl_ioctl
+#define wl_iovar_getbuf bt10_wl_iovar_getbuf
+#define wl_iovar_get bt10_wl_iovar_get
+#define wl_iovar_getint bt10_wl_iovar_getint
+#else
 extern int wl_ioctl(char *,int,void *,int);
 extern int wl_iovar_getint(char *,char *,int *);
 extern int wl_iovar_getbuf(char *,char *,void *,int,void *,int);
+#ifndef bt10_wl_drvinfo_ok
+static int bt10_wl_drvinfo_ok(const char *name) { (void)name; return 1; }
+#endif
+#endif
 #include "bt10_diag_radio.h"
 #include "bt10_diag_runtime.h"
 
@@ -273,13 +407,7 @@ static void setting(FILE *out,const char *name)
  * per-CPU softirq squeeze and wireless/archer IRQ affinity on CAP and RE. */
 static int proc_int(const char *path)
 {
-    FILE *in=fopen(path,"r");
-    int v=-1;
-    if(in){
-        if(fscanf(in,"%d",&v)!=1) v=-1;
-        fclose(in);
-    }
-    return v;
+    return bdrt_read_proc_int(path);
 }
 static int irq_wanted(const char *line)
 {
@@ -822,9 +950,10 @@ int diag_peer_sample(const char *mac,char *buf)
 {
     FILE *out=fmemopen(buf,DIAG_RE_LIMIT+1,"w");
     struct cpu_sample prev={0};
-    struct bdc_state cli_state={0};
+    struct bdc_state *cli_state=NULL;
     unsigned char excl[64][6];
     if(!out) return -1;
+    cli_state=calloc(1,sizeof(*cli_state));
     int partial=0;
     fprintf(out,"source=RE node=%s epoch_s=%lld rounds=%d spacing_s=%d tx=upstream\n",
             mac,(long long)time(NULL),BT10_DIAG_ROUNDS,ROUND_SECONDS);
@@ -836,17 +965,18 @@ int diag_peer_sample(const char *mac,char *buf)
         machine(out,&prev);
         for(int u=0;u<3;u++) air(out,u);
         int missing=diag_re_snapshot(out,i);
-        if(i==1 || i==BT10_DIAG_ROUNDS){
+        if(cli_state && (i==1 || i==BT10_DIAG_ROUNDS)){
             unsigned n_excl=collect_bdr_excl(excl,0,64);
             unsigned char self_mac[6];
             if(decode_mac(mac,self_mac)) n_excl=add_excl_mac(excl,n_excl,64,self_mac);
-            if(i==1) bt10_diag_clients_round1(out,&cli_state,excl,n_excl);
-            else bt10_diag_clients_round3(out,&cli_state,excl,n_excl);
+            if(i==1) bt10_diag_clients_round1(out,cli_state,excl,n_excl);
+            else bt10_diag_clients_round3(out,cli_state,excl,n_excl);
         }
         fprintf(out,"END RE sample=%d duration_ms=%lld incomplete=%d\n",i,mono_ms()-start,missing);
         partial|=!!missing;
         if(ferror(out)) break;
     }
+    free(cli_state);
     return seal_report(out,buf,DIAG_RE_LIMIT) || partial;
 }
 
@@ -854,13 +984,14 @@ static int collect(const char *mac,const char *job,const char *client)
 {
     struct cpu_sample last={0};
     struct delta hist[4]={0};
-    struct bdc_state cli_state={0};
+    struct bdc_state *cli_state=NULL;
     unsigned char excl[128][6];
     bdr_mac bound={{0}};
     int partial=0,round=0;
     char *report=calloc(BT10_DIAG_REPORT_MAX+1,1);
     FILE *out=report?fmemopen(report,DIAG_CAP_LIMIT+1,"w"):NULL;
     if(!out){free(report);return 0;}
+    cli_state=calloc(1,sizeof(*cli_state));
     fprintf(out,"BT10 AiMesh wireless diagnostics v2\nnode=%s epoch_s=%lld source=CAP rounds=%d spacing_s=%d\n"
             "Scope: controller, paired node and verified direct HTTP peer. CAP and RE clocks are independent. Raw addresses and association IDs included.\n"
             "Dashes are missing settings. NETDEV -1 is unavailable. A missing counter is not zero.\n"
@@ -913,16 +1044,17 @@ static int collect(const char *mac,const char *job,const char *client)
             fputs("RADIO skipped=no_direct_MLO_path_from_controller\n",out);
             missing=1;
         }
-        if(i==1 || i==BT10_DIAG_ROUNDS){
+        if(cli_state && (i==1 || i==BT10_DIAG_ROUNDS)){
             unsigned n_excl=collect_cap_excl(excl,128,mld,&t);
-            if(i==1) bt10_diag_clients_round1(out,&cli_state,excl,n_excl);
-            else bt10_diag_clients_round3(out,&cli_state,excl,n_excl);
+            if(i==1) bt10_diag_clients_round1(out,cli_state,excl,n_excl);
+            else bt10_diag_clients_round3(out,cli_state,excl,n_excl);
         }
         fprintf(out,"END sample=%d duration_ms=%lld incomplete=%d\n",i,mono_ms()-start,missing);
         partial|=missing;
         round++;
         if(ferror(out) || !bt10_diag_write(mac,job,"running",i,NULL,diag_uptime())) break;
     }
+    free(cli_state);
     partial|=seal_report(out,report,DIAG_CAP_LIMIT);
     char *remote=peer && !changed?calloc(1,DIAG_RE_LIMIT+1):NULL;
     if(peer && !remote) reason=changed?"node_address_changed":"allocation_failed";

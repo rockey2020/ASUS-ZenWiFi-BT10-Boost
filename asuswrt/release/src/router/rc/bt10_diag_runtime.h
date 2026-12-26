@@ -5,6 +5,7 @@
  * ACS query (<= 150 ms total), and never marks a diagnostic report partial. */
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -20,6 +22,9 @@
 #endif
 #ifndef DIAG_PKTFWD_DHD
 #define DIAG_PKTFWD_DHD "/proc/pktfwd_dhd/enable"
+#endif
+#ifndef DIAG_BHD_ACCEL_PATH
+#define DIAG_BHD_ACCEL_PATH "/var/run/bt10-backhaul-qos.accel"
 #endif
 #ifndef DIAG_ACS_HOST
 #define DIAG_ACS_HOST "127.0.0.1"
@@ -65,8 +70,17 @@ static long long bdrt_real_mono_ms(void)
 		(long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
 }
 
+/* Read standard Linux /proc/sys/net/core/netdev_* sysctls ONLY.
+ * Hard defense: NEVER open or read any /proc/pktfwd_* path! Broadcom wl.ko and
+ * dhd.ko pktfwd_enable_file_read_proc() call sprintf() directly on a __user
+ * pointer without uaccess_save_and_enable() / copy_to_user(). Under Linux 4.19
+ * CONFIG_CPU_SW_DOMAIN_PAN=y + CONFIG_PANIC_ON_OOPS=y, ANY read() triggers an
+ * immediate ARMv7 MMU page domain fault -> Oops -> hard reboot. */
+static int bdrt_read_proc_int(const char *path) __attribute__((unused));
 static int bdrt_read_proc_int(const char *path)
 {
+	if (!path || strstr(path, "pktfwd") != NULL)
+		return -1;
 	FILE *f = fopen(path, "r");
 	int v = -1;
 	if (f) {
@@ -77,14 +91,53 @@ static int bdrt_read_proc_int(const char *path)
 	return v;
 }
 
-static int bdrt_iovar_int(char *dev, char *primary, char *fallback, int *out_val)
+/* Read bt10-bhd Mode B regular tmpfs state file (never /proc/pktfwd_*). */
+static int bdrt_read_accel_state(int *dhd_orig, int *wl_orig)
+{
+	struct stat st;
+	char buf[64];
+	int d = -1, w = -1;
+	*dhd_orig = -1;
+	*wl_orig = -1;
+	if (strstr(DIAG_BHD_ACCEL_PATH, "pktfwd") != NULL)
+		return 0;
+	int fd = open(DIAG_BHD_ACCEL_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return 0;
+	ssize_t n = -1;
+	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid && !(st.st_mode & 0077) &&
+	    st.st_size > 0 && st.st_size < (off_t)sizeof(buf)) {
+		n = read(fd, buf, (size_t)st.st_size);
+	}
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = 0;
+	if (sscanf(buf, "dhd=%d wl=%d", &d, &w) != 2 ||
+	    d < -1 || d > 1 || w < -1 || w > 1)
+		return 0;
+	*dhd_orig = d;
+	*wl_orig = w;
+	return 1;
+}
+
+/* PAN-safe pktfwd status inference without ever opening/reading /proc/pktfwd_*.
+ * access(..., F_OK) only invokes stat/faccessat and never enters proc .read. */
+static int bdrt_infer_pktfwd(const char *path, const char *nv_key, int accel_active, int accel_orig)
+{
+	if (!path || access(path, F_OK) != 0)
+		return -1;
+	const char *v = nvram_get(nv_key);
+	int val = (v && !strcmp(v, "0")) ? 0 : 1;
+	if (accel_active && (accel_orig == 0 || accel_orig == 1))
+		val = 0;
+	return val;
+}
+
+static int bdrt_iovar_int(char *dev, char *iovar, int *out_val)
 {
 	int v = 0;
-	if (!wl_iovar_getint(dev, primary, &v)) {
-		*out_val = v;
-		return 0;
-	}
-	if (fallback && !wl_iovar_getint(dev, fallback, &v)) {
+	if (!wl_iovar_getint(dev, iovar, &v)) {
 		*out_val = v;
 		return 0;
 	}
@@ -123,27 +176,26 @@ static void bdrt_radio(struct bdrt_buf *b, unsigned u)
 	char dev[16];
 	snprintf(dev, sizeof(dev), "wl%u", u);
 	int fb = 0, txbf = 0, bfe = 0, bfr = 0, imp = 0, mu = 0;
-	int ampdu = 0, amsdu = 0, atf = 0, taf = 0, twt = 0, he = 0, eht = 0;
+	int ampdu = 0, amsdu = 0, atf = 0, twt = 0, he = 0, eht = 0;
 	int dtim_li = 0, bcn_li = 0, psp = 0, pktc = 0, fcache = 0;
 
 	int ok_fb = !wl_ioctl(dev, WLC_GET_FAKEFRAG, &fb, (int)sizeof(fb));
-	int ok_txbf = !bdrt_iovar_int(dev, "txbf", NULL, &txbf);
-	int ok_bfe = !bdrt_iovar_int(dev, "txbf_bfe_cap", NULL, &bfe);
-	int ok_bfr = !bdrt_iovar_int(dev, "txbf_bfr_cap", NULL, &bfr);
-	int ok_imp = !bdrt_iovar_int(dev, "txbf_imp", NULL, &imp);
-	int ok_mu = !bdrt_iovar_int(dev, "mu_features", NULL, &mu);
-	int ok_ampdu = !bdrt_iovar_int(dev, "ampdu", NULL, &ampdu);
-	int ok_amsdu = !bdrt_iovar_int(dev, "amsdu", NULL, &amsdu);
-	int ok_atf = !bdrt_iovar_int(dev, "atf", "ampdu_atf_us", &atf);
-	int ok_taf = !bdrt_iovar_int(dev, "taf_enable", "taf", &taf);
+	int ok_txbf = !bdrt_iovar_int(dev, "txbf", &txbf);
+	int ok_bfe = !bdrt_iovar_int(dev, "txbf_bfe_cap", &bfe);
+	int ok_bfr = !bdrt_iovar_int(dev, "txbf_bfr_cap", &bfr);
+	int ok_imp = !bdrt_iovar_int(dev, "txbf_imp", &imp);
+	int ok_mu = !bdrt_iovar_int(dev, "mu_features", &mu);
+	int ok_ampdu = !bdrt_iovar_int(dev, "ampdu", &ampdu);
+	int ok_amsdu = !bdrt_iovar_int(dev, "amsdu", &amsdu);
+	int ok_atf = !bdrt_iovar_int(dev, "atf", &atf);
 	int ok_twt = !bdrt_xtlv_enab(dev, "twt", WL_TWT_CMD_ENAB, &twt);
 	int ok_he = !bdrt_xtlv_enab(dev, "he", WL_HE_CMD_ENAB, &he);
 	int ok_eht = !bdrt_xtlv_enab(dev, "eht", WL_EHT_CMD_ENAB, &eht);
-	int ok_dtim = !bdrt_iovar_int(dev, "bcn_li_dtim", NULL, &dtim_li);
-	int ok_bcn = !bdrt_iovar_int(dev, "bcn_li_bcn", NULL, &bcn_li);
-	int ok_psp = !bdrt_iovar_int(dev, "pspretend_retry_limit", NULL, &psp);
-	int ok_pktc = !bdrt_iovar_int(dev, "pktc", NULL, &pktc);
-	int ok_fc = !bdrt_iovar_int(dev, "fcache", NULL, &fcache);
+	int ok_dtim = !bdrt_iovar_int(dev, "bcn_li_dtim", &dtim_li);
+	int ok_bcn = !bdrt_iovar_int(dev, "bcn_li_bcn", &bcn_li);
+	int ok_psp = !bdrt_iovar_int(dev, "pspretend_retry_limit", &psp);
+	int ok_pktc = !bdrt_iovar_int(dev, "pktc", &pktc);
+	int ok_fc = !bdrt_iovar_int(dev, "fcache", &fcache);
 
 	char s_fb[16], s_txbf[16], s_bfe[16], s_bfr[16], s_imp[16], s_mu[16];
 	char s_ampdu[16], s_amsdu[16], s_atf[16], s_taf[16], s_twt[16], s_he[16], s_eht[16];
@@ -157,7 +209,15 @@ static void bdrt_radio(struct bdrt_buf *b, unsigned u)
 	bdrt_fmt_int(s_ampdu, sizeof(s_ampdu), ok_ampdu, ampdu, 0);
 	bdrt_fmt_int(s_amsdu, sizeof(s_amsdu), ok_amsdu, amsdu, 0);
 	bdrt_fmt_int(s_atf, sizeof(s_atf), ok_atf, atf, 0);
-	bdrt_fmt_int(s_taf, sizeof(s_taf), ok_taf, taf, 0);
+	/* Never send integer GET for "taf_enable" (non-existent) or "taf"
+	 * (IOVT_BUFFER minlen=20 expecting wl_taf_define_t); read NVRAM only. */
+	char taf_key[24];
+	snprintf(taf_key, sizeof(taf_key), "wl%u_taf_enable", u);
+	const char *taf_nv = nvram_get(taf_key);
+	if (taf_nv && (!strcmp(taf_nv, "0") || !strcmp(taf_nv, "1") || !strcmp(taf_nv, "-1")))
+		snprintf(s_taf, sizeof(s_taf), "%s", taf_nv);
+	else
+		snprintf(s_taf, sizeof(s_taf), "na");
 	bdrt_fmt_int(s_twt, sizeof(s_twt), ok_twt, twt, 0);
 	bdrt_fmt_int(s_he, sizeof(s_he), ok_he, he, 0);
 	bdrt_fmt_int(s_eht, sizeof(s_eht), ok_eht, eht, 0);
@@ -381,9 +441,14 @@ static void bt10_diag_runtime(FILE *out)
 		return;
 	buf.used = 0;
 	buf.data[0] = 0;
-	bdrt_append(&buf, "PKTFWD wl=%d dhd=%d\n",
-		bdrt_read_proc_int(DIAG_PKTFWD_WL),
-		bdrt_read_proc_int(DIAG_PKTFWD_DHD));
+	int acc_dhd = -1, acc_wl = -1;
+	int acc_active = bdrt_read_accel_state(&acc_dhd, &acc_wl);
+	int pkt_wl = bdrt_infer_pktfwd(DIAG_PKTFWD_WL, "wl_pktfwd", acc_active, acc_wl);
+	int pkt_dhd = bdrt_infer_pktfwd(DIAG_PKTFWD_DHD, "dhd_pktfwd", acc_active, acc_dhd);
+	char s_wl[16], s_dhd[16];
+	bdrt_fmt_int(s_wl, sizeof(s_wl), pkt_wl >= 0, pkt_wl, 0);
+	bdrt_fmt_int(s_dhd, sizeof(s_dhd), pkt_dhd >= 0, pkt_dhd, 0);
+	bdrt_append(&buf, "PKTFWD wl=%s dhd=%s\n", s_wl, s_dhd);
 	for (unsigned u = 0; u < 3; u++)
 		bdrt_radio(&buf, u);
 	bdrt_acs(&buf);

@@ -29,6 +29,12 @@ static int mock_icmp_us;
 static int mock_icmp_peer = -1;
 static int fail_pktfwd_wr; /* bit0: dhd wr, bit1: wl wr, bit2: fail dhd wr after skip */
 static int fail_pktfwd_dhd_skip;
+static char *mock_dhd_pktfwd;
+static char *mock_wl_pktfwd;
+static unsigned pktfwd_dhd_writes, pktfwd_wl_writes;
+static int pktfwd_dhd_val = -1, pktfwd_wl_val = -1;
+static char pktfwd_dhd_last[3], pktfwd_wl_last[3];
+static unsigned char pktfwd_fd_kind[128]; /* 1 = dhd, 2 = wl */
 static int mock_open(const char *path, int flags, ...)
 {
 	mode_t mode = 0;
@@ -38,15 +44,62 @@ static int mock_open(const char *path, int flags, ...)
 		mode = (mode_t)va_arg(ap, unsigned);
 		va_end(ap);
 	}
-	if ((flags & O_ACCMODE) == O_WRONLY) {
-		if ((fail_pktfwd_wr & 1) && !strcmp(path, BH_PKTFWD_DHD)) { errno = EIO; return -1; }
-		if ((fail_pktfwd_wr & 2) && !strcmp(path, BH_PKTFWD_WL)) { errno = EIO; return -1; }
-		if ((fail_pktfwd_wr & 4) && !strcmp(path, BH_PKTFWD_DHD)) {
+	int kind = 0;
+	if (!strcmp(path, BH_PKTFWD_DHD)) kind = 1;
+	else if (!strcmp(path, BH_PKTFWD_WL)) kind = 2;
+	if (kind) {
+		/* Hard PAN trap (effective even as uid=0 in Docker): NEVER open pktfwd
+		 * with O_RDONLY or O_RDWR! Only O_WRONLY is PAN-safe. */
+		if ((flags & O_ACCMODE) != O_WRONLY) {
+			fprintf(stderr, "FATAL: attempted non-O_WRONLY open on %s (flags=0x%x)\n", path, flags);
+			abort();
+		}
+		if ((fail_pktfwd_wr & 1) && kind == 1) { errno = EIO; return -1; }
+		if ((fail_pktfwd_wr & 2) && kind == 2) { errno = EIO; return -1; }
+		if ((fail_pktfwd_wr & 4) && kind == 1) {
 			if (fail_pktfwd_dhd_skip > 0) fail_pktfwd_dhd_skip--;
 			else { errno = EIO; return -1; }
 		}
 	}
-	return (flags & O_CREAT) ? open(path, flags, mode) : open(path, flags);
+	int fd = (flags & O_CREAT) ? open(path, flags, mode) : open(path, flags);
+	if (fd >= 0 && fd < (int)sizeof(pktfwd_fd_kind))
+		pktfwd_fd_kind[fd] = (unsigned char)kind;
+	return fd;
+}
+static ssize_t mock_read(int fd, void *buf, size_t count)
+{
+	if (fd >= 0 && fd < (int)sizeof(pktfwd_fd_kind) && pktfwd_fd_kind[fd]) {
+		fprintf(stderr, "FATAL: attempted read() on PAN-lethal pktfwd fd %d\n", fd);
+		abort();
+	}
+	return read(fd, buf, count);
+}
+static ssize_t mock_write(int fd, const void *buf, size_t count)
+{
+	if (fd >= 0 && fd < (int)sizeof(pktfwd_fd_kind) && pktfwd_fd_kind[fd]) {
+		/* Enforce exact 3-byte NUL-terminated payload {'0'|'1','\n','\0'} so
+		 * Broadcom's unzeroed kernel stack input[64] is NUL-terminated. */
+		const char *b = buf;
+		assert(count == 3);
+		assert((b[0] == '0' || b[0] == '1') && b[1] == '\n' && b[2] == '\0');
+		if (pktfwd_fd_kind[fd] == 1) {
+			pktfwd_dhd_writes++;
+			pktfwd_dhd_val = b[0] - '0';
+			memcpy(pktfwd_dhd_last, b, 3);
+		} else {
+			pktfwd_wl_writes++;
+			pktfwd_wl_val = b[0] - '0';
+			memcpy(pktfwd_wl_last, b, 3);
+		}
+		if (ftruncate(fd, 0) < 0) { /* ignore if non-regular */ }
+	}
+	return write(fd, buf, count);
+}
+static int mock_close(int fd)
+{
+	if (fd >= 0 && fd < (int)sizeof(pktfwd_fd_kind))
+		pktfwd_fd_kind[fd] = 0;
+	return close(fd);
 }
 static uint16_t mock_cksum(const void *data, size_t len)
 {
@@ -92,6 +145,9 @@ static ssize_t mock_sendto(int fd, const void *buf, size_t len, int flags,
 	return (ssize_t)len;
 }
 #define open mock_open
+#define read mock_read
+#define write mock_write
+#define close mock_close
 #define socket offline_socket
 #define setsockopt mock_setsockopt
 #define sendto mock_sendto
@@ -101,6 +157,9 @@ static ssize_t mock_sendto(int fd, const void *buf, size_t len, int flags,
 #undef sendto
 #undef setsockopt
 #undef socket
+#undef close
+#undef write
+#undef read
 #undef open
 #undef if_nametoindex
 
@@ -142,17 +201,27 @@ static unsigned count_lines(const char *path)
 	return n;
 }
 
-static void setup_accel_mocks(const char *dhd_val, const char *wl_val)
+static void setup_accel_mocks(const char *dhd_nv, const char *wl_nv)
 {
 	unlink("ebt.post"); unlink("ebt.skip"); unlink("ebt.policy");
 	unlink("ebt.log"); unlink("ebt.inserts"); unlink("ebt.pad");
 	unlink("ebt.fail_pol"); unlink("ebt.fail_add");
 	unlink("ebt.fd8_leaked"); unlink("fc.log"); unlink(ACCEL_STATE);
+	unlink(BH_PKTFWD_DHD); unlink(BH_PKTFWD_WL);
 	write_file_str("ebt.post", "", 0600);
 	write_file_str("ebt.inserts", "", 0600);
 	write_file_str("fc.log", "", 0600);
-	write_file_str(BH_PKTFWD_DHD, dhd_val, 0600);
-	write_file_str(BH_PKTFWD_WL, wl_val, 0600);
+	/* Create pktfwd nodes as chmod 0200 (write-only, unreadable) to enforce
+	 * PAN read-prohibition alongside mock_open/mock_read abort traps. */
+	write_file_str(BH_PKTFWD_DHD, "", 0200);
+	write_file_str(BH_PKTFWD_WL, "", 0200);
+	mock_dhd_pktfwd = (char *)dhd_nv;
+	mock_wl_pktfwd = (char *)wl_nv;
+	pktfwd_dhd_writes = pktfwd_wl_writes = 0;
+	pktfwd_dhd_val = (dhd_nv && !strcmp(dhd_nv, "0")) ? 0 : 1;
+	pktfwd_wl_val = (wl_nv && !strcmp(wl_nv, "0")) ? 0 : 1;
+	memset(pktfwd_dhd_last, 0, sizeof(pktfwd_dhd_last));
+	memset(pktfwd_wl_last, 0, sizeof(pktfwd_wl_last));
 	write_file_str(BH_EBTABLES,
 		"#!/bin/sh\n"
 		"if [ -e /proc/self/fd/8 ]; then echo leaked > ebt.fd8_leaked; exit 99; fi\n"
@@ -215,6 +284,8 @@ char *nvram_get(const char *name)
 {
 	if (!strcmp(name,"no_service")) return "0";
 	if (!strcmp(name,"bt10_bh_qos")) return access("disabled",F_OK) ? "1":"0";
+	if (!strcmp(name,"dhd_pktfwd")) return mock_dhd_pktfwd;
+	if (!strcmp(name,"wl_pktfwd")) return mock_wl_pktfwd;
 	/* WAN Adaptive QoS and license settings must not become global vetoes. */
 	if (!strcmp(name,"qos_enable")) return qos_enable;
 	if (!strcmp(name,"qos_type")) return qos_type;
@@ -485,27 +556,27 @@ int main(int argc,char **argv)
 	assert(lease());
 	assert(fcntl(8, F_GETFD) & FD_CLOEXEC);
 
-	/* 2. Observing zero-write pktfwd verification (using 5-byte sentinels "0001\n"). */
-	setup_accel_mocks("0001\n", "0001\n");
+	/* 2. Observing zero-write & zero-read pktfwd verification (chmod 0200). */
+	setup_accel_mocks(NULL, NULL);
 	nports=3; step=1;
 	bh_accel_cleanup(); /* startup cleanup while observing & no .accel file */
 	for (int j=0;j<4;j++) window(1,0);
 	{
-		char d[32], w[32];
-		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
-		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
-		assert(!strcmp(d, "0001\n") && !strcmp(w, "0001\n"));
+		assert(pktfwd_dhd_writes == 0 && pktfwd_wl_writes == 0);
 		assert(!ebt_has_jump() && count_lines("fc.log") == 0);
 		assert(access(ACCEL_STATE, F_OK) != 0);
 	}
 
-	/* 3. First transition into shaping saves original values in .accel, writes pktfwd=0,
-	 *    installs BT10_BH_SKIP (-P RETURN), flushes FlowCache per-dev, and does NOT leak fd 8. */
+	/* 3. First transition into shaping saves original values in .accel, writes exact
+	 *    3-byte NUL-terminated "0\n\0" to pktfwd, installs BT10_BH_SKIP (-P RETURN),
+	 *    flushes FlowCache per-dev, and does NOT leak fd 8. */
 	for (int j=0;j<4;j++) window(0,0);
 	assert(stats[0].owned && !stats[1].owned && stats[2].owned);
 	assert(access("ebt.fd8_leaked", F_OK) != 0);
 	assert(ebt_has_jump() && count_lines("ebt.skip") == 2 && count_lines("fc.log") == 2);
-	assert(pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 0);
+	assert(pktfwd_dhd_writes == 1 && pktfwd_wl_writes == 1);
+	assert(pktfwd_dhd_val == 0 && pktfwd_wl_val == 0);
+	assert(!memcmp(pktfwd_dhd_last, "0\n\0", 3) && !memcmp(pktfwd_wl_last, "0\n\0", 3));
 	{
 		char acc[64];
 		read_file_str(ACCEL_STATE, acc, sizeof(acc));
@@ -513,18 +584,11 @@ int main(int argc,char **argv)
 	}
 
 	/* 4. Active port addition/removal must NOT re-write pktfwd=0 (no global D3LUT flush). */
-	write_file_str(BH_PKTFWD_DHD, "0000\n", 0600);
-	write_file_str(BH_PKTFWD_WL, "0000\n", 0600);
 	assert(stats[2].rate==7360000 && total[2]>UINT32_MAX);
 	for (int j=0;j<20;j++) window(0,0);
 	assert(sets==3 && changes>0 && !drops && stats[1].owned);
-	{
-		char d[32], w[32];
-		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
-		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
-		assert(!strcmp(d, "0000\n") && !strcmp(w, "0000\n"));
-		assert(count_lines("ebt.skip") == 3);
-	}
+	assert(pktfwd_dhd_writes == 1 && pktfwd_wl_writes == 1);
+	assert(count_lines("ebt.skip") == 3);
 
 	/* 5. >8 KiB POSTROUTING output must drain cleanly without SIGPIPE or duplicate inserts. */
 	{
@@ -541,6 +605,7 @@ int main(int argc,char **argv)
 			bh_accel_heal();
 		}
 		assert(count_lines("ebt.inserts") == before_ins);
+		assert(pktfwd_dhd_writes == 1 && pktfwd_wl_writes == 1);
 		unlink("ebt.pad");
 	}
 
@@ -554,6 +619,7 @@ int main(int argc,char **argv)
 		read_file_str("ebt.policy", pol, sizeof(pol));
 		assert(!strcmp(pol, "RETURN\n") && count_lines("ebt.skip") == 3);
 		assert(count_lines("fc.log") == before_fc + 3);
+		assert(pktfwd_dhd_writes == 1 && pktfwd_wl_writes == 1);
 		assert(links[0].flush_grace == 1 && links[1].flush_grace == 1 && links[2].flush_grace == 1);
 		links[0].flush_grace = links[1].flush_grace = links[2].flush_grace = 0;
 	}
@@ -562,101 +628,88 @@ int main(int argc,char **argv)
 	write_file_str("ebt.post", "", 0600);
 	bh_accel_heal();
 	assert(ebt_has_jump() && count_lines("ebt.skip") == 3);
+	assert(pktfwd_dhd_writes == 1 && pktfwd_wl_writes == 1);
 	links[0].flush_grace = links[1].flush_grace = links[2].flush_grace = 0;
 
 	bypass=1; window(0,0); assert(!stats[0].owned && drops==1);
 	conflict=2; window(0,0);
 	assert(!stats[1].owned && stats[2].owned);
 	window(0,1); assert(drops==3);
-	/* All links returned to observing: BT10_BH_SKIP removed, .accel deleted & pktfwd restored to 1! */
+	/* All links returned to observing: BT10_BH_SKIP removed, .accel deleted & pktfwd restored to "1\n\0"! */
 	assert(!ebt_has_jump() && access("ebt.skip", F_OK) != 0 && access(ACCEL_STATE, F_OK) != 0);
-	assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && pktfwd_read(BH_PKTFWD_WL) == 1);
+	assert(pktfwd_dhd_writes == 2 && pktfwd_wl_writes == 2);
+	assert(pktfwd_dhd_val == 1 && pktfwd_wl_val == 1);
+	assert(!memcmp(pktfwd_dhd_last, "1\n\0", 3) && !memcmp(pktfwd_wl_last, "1\n\0", 3));
 
-	/* 7. Preset pktfwd=0 preserved (0 writes on enter, 0 writes on exit, never flipped to 1). */
+	/* 7. Preset NVRAM pktfwd=0 preserved (0 writes on enter, 0 writes on exit, never flipped to 1). */
 	memset(links,0,sizeof(links)); conflict=bypass=0;
-	setup_accel_mocks("0000\n", "0000\n");
+	setup_accel_mocks("0", "0");
 	for(int j=0;j<24;j++) window(0,0);
 	assert(sets==6 && ebt_has_jump());
 	{
-		char d[32], w[32], acc[64];
-		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
-		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
+		char acc[64];
 		read_file_str(ACCEL_STATE, acc, sizeof(acc));
-		assert(!strcmp(d, "0000\n") && !strcmp(w, "0000\n") && !strcmp(acc, "dhd=0 wl=0\n"));
+		assert(pktfwd_dhd_writes == 0 && pktfwd_wl_writes == 0 && !strcmp(acc, "dhd=0 wl=0\n"));
 	}
 	/* Topology withdrawal removes queues & preserves original pktfwd=0! */
 	nports=0; assert(!tick(stdout)); assert(drops==6 && !ebt_has_jump());
-	{
-		char d[32], w[32];
-		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
-		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
-		assert(!strcmp(d, "0000\n") && !strcmp(w, "0000\n"));
-		assert(access(ACCEL_STATE, F_OK) != 0);
-	}
+	assert(pktfwd_dhd_writes == 0 && pktfwd_wl_writes == 0 && access(ACCEL_STATE, F_OK) != 0);
 
-	/* 8. Crash recovery from residual .accel (dhd=1 wl=0) restores dhd=1 and preserves wl=0. */
-	setup_accel_mocks("0\n", "0000\n");
+	/* 8. Crash recovery from residual .accel (dhd=1 wl=0) restores dhd=1 ("1\n\0") and skips wl=0 (0 writes). */
+	setup_accel_mocks(NULL, "0");
 	write_file_str(ACCEL_STATE, "dhd=1 wl=0\n", 0600);
 	bh_accel_cleanup();
-	{
-		char w[32];
-		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
-		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && !strcmp(w, "0000\n"));
-		assert(access(ACCEL_STATE, F_OK) != 0 && access("ebt.fd8_leaked", F_OK) != 0);
-	}
+	assert(pktfwd_dhd_writes == 1 && pktfwd_dhd_val == 1 && !memcmp(pktfwd_dhd_last, "1\n\0", 3));
+	assert(pktfwd_wl_writes == 0);
+	assert(access(ACCEL_STATE, F_OK) != 0 && access("ebt.fd8_leaked", F_OK) != 0);
 
 	/* 9. [R2-P1-4] Adversarial ebtables -P and -A failure: MUST abort immediately,
 	 *    leave 0 residual jump in POSTROUTING, remove BT10_BH_SKIP & .accel, keep
-	 *    pktfwd untouched at "0001\n", and roll back HTB queue with reason="accel". */
+	 *    pktfwd untouched (0 writes), and roll back HTB queue with reason="accel". */
 	for (int fail_kind = 0; fail_kind < 2; fail_kind++) {
 		const char *flag = fail_kind == 0 ? "ebt.fail_pol" : "ebt.fail_add";
 		memset(links, 0, sizeof(links));
 		memset(stats, 0, sizeof(stats));
-		setup_accel_mocks("0001\n", "0001\n");
+		setup_accel_mocks(NULL, NULL);
 		write_file_str(flag, "1\n", 0600);
 		nports = 1;
 		for (int j = 0; j < 8 && !links[0].ctrl.wait_ms; j++) window(0, 0);
-		char d[32], w[32];
-		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
-		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
 		assert(!stats[0].owned && !links[0].rate && !accel_bypass_active);
 		assert(links[0].ctrl.reason && !strcmp(links[0].ctrl.reason, "accel") && links[0].ctrl.wait_ms == 60000);
 		assert(!ebt_has_jump() && access("ebt.skip", F_OK) != 0 && access(ACCEL_STATE, F_OK) != 0);
-		assert(!strcmp(d, "0001\n") && !strcmp(w, "0001\n") && count_lines("fc.log") == 0);
+		assert(pktfwd_dhd_writes == 0 && pktfwd_wl_writes == 0 && count_lines("fc.log") == 0);
 		unlink(flag);
 	}
 	/* Also test active-state bh_accel_heal() failure -> full cleanup & pktfwd restored to 1! */
 	{
 		memset(links, 0, sizeof(links));
 		memset(stats, 0, sizeof(stats));
-		setup_accel_mocks("0001\n", "0001\n");
+		setup_accel_mocks(NULL, NULL);
 		nports = 1;
 		for (int j = 0; j < 8 && !stats[0].owned; j++) window(0, 0);
-		assert(stats[0].owned && accel_bypass_active && pktfwd_read(BH_PKTFWD_DHD) == 0);
+		assert(stats[0].owned && accel_bypass_active && pktfwd_dhd_val == 0 && pktfwd_wl_val == 0);
 		write_file_str("ebt.post", "", 0600);
 		write_file_str("ebt.fail_add", "1\n", 0600);
 		assert(bh_accel_heal() == -1);
 		assert(!accel_bypass_active && !ebt_has_jump() && access(ACCEL_STATE, F_OK) != 0);
-		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		assert(pktfwd_dhd_val == 1 && pktfwd_wl_val == 1);
+		assert(!memcmp(pktfwd_dhd_last, "1\n\0", 3) && !memcmp(pktfwd_wl_last, "1\n\0", 3));
 		assert(!withdraw_all_shaped("accel") && !stats[0].owned && !links[0].rate);
 		unlink("ebt.fail_add");
 	}
 
 	/* 10. [R2-P1-4] Adversarial .accel save failure: MUST NOT touch ebtables or pktfwd
-	 *     ("0001\n" zero-write) and MUST roll back HTB queue with reason="accel". */
+	 *     (0 writes) and MUST roll back HTB queue with reason="accel". */
 	{
 		memset(links, 0, sizeof(links));
 		memset(stats, 0, sizeof(stats));
-		setup_accel_mocks("0001\n", "0001\n");
+		setup_accel_mocks(NULL, NULL);
 		assert(!mkdir(ACCEL_STATE ".new", 0700));
 		nports = 1;
 		for (int j = 0; j < 8 && !links[0].ctrl.wait_ms; j++) window(0, 0);
-		char d[32], w[32];
-		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
-		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
 		assert(!stats[0].owned && !links[0].rate && !accel_bypass_active);
 		assert(links[0].ctrl.reason && !strcmp(links[0].ctrl.reason, "accel") && links[0].ctrl.wait_ms == 60000);
-		assert(!strcmp(d, "0001\n") && !strcmp(w, "0001\n"));
+		assert(pktfwd_dhd_writes == 0 && pktfwd_wl_writes == 0);
 		assert(count_lines("ebt.log") == 0 && count_lines("fc.log") == 0 && access(ACCEL_STATE, F_OK) != 0);
 		assert(!rmdir(ACCEL_STATE ".new"));
 	}
@@ -664,7 +717,7 @@ int main(int argc,char **argv)
 	/* 11. [R2-P2-6] ebt_list_chain() safety when fd 0/1/2 are pre-closed (pfd[0]/pfd[1] <= 2). */
 	{
 		static const int masks[4] = { 0x7 /*0,1,2*/, 0x6 /*1,2*/, 0x5 /*0,2*/, 0x2 /*1*/ };
-		setup_accel_mocks("1\n", "1\n");
+		setup_accel_mocks(NULL, NULL);
 		write_file_str("ebt.post", "-j BT10_BH_SKIP\n", 0600);
 		for (int m = 0; m < 4; m++) {
 			pid_t pid = fork();
@@ -692,7 +745,7 @@ int main(int argc,char **argv)
 		memset(series, 0, sizeof(series));
 		accel_bypass_active = 0;
 		accel_orig_dhd = accel_orig_wl = -1;
-		setup_accel_mocks("0001\n", "0001\n");
+		setup_accel_mocks(NULL, NULL);
 		nports = 2;
 		/* Pre-establish wl0 as confirmed shaped link, wl1 as about-to-activate sibling */
 		for (int j = 0; j < 2; j++)
@@ -764,13 +817,13 @@ int main(int argc,char **argv)
 		memset(stats, 0, sizeof(stats));
 		accel_bypass_active = 0;
 		accel_orig_dhd = accel_orig_wl = -1;
-		setup_accel_mocks("0001\n", "0001\n");
+		setup_accel_mocks(NULL, NULL);
 		nports = 1;
 		links[0].port = ports[0];
 		links[0].rate = 40000;
 		stats[0] = (struct bh_qstat){ .owned = 1, .counted = 1, .rate = 40000 };
 		assert(!bh_accel_sync("wl0"));
-		assert(accel_bypass_active && pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 0);
+		assert(accel_bypass_active && pktfwd_dhd_val == 0 && pktfwd_wl_val == 0);
 		/* Inject transient pktfwd_dhd write failure during cleanup (root-safe EIO mock) */
 		fail_pktfwd_wr = 1;
 		bh_accel_cleanup();
@@ -780,30 +833,36 @@ int main(int argc,char **argv)
 			assert(!accel_bypass_active);
 			assert(!strcmp(acc, "dhd=1 wl=1\n"));
 			assert(accel_orig_dhd == 1 && accel_orig_wl == 1);
-			assert(pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 1);
+			assert(pktfwd_dhd_val == 0 && pktfwd_wl_val == 1);
 		}
 		/* Re-entering bh_accel_sync() while .accel still holds clean baseline (even if
-		 * memory baseline was cleared) MUST preserve "dhd=1 wl=1\n", NOT overwrite "dhd=0"! */
+		 * memory baseline was cleared) MUST preserve "dhd=1 wl=1\n", NOT overwrite! */
 		accel_orig_dhd = accel_orig_wl = -1;
+		/* While dhd write still fails EIO, bh_accel_sync fails cleanly keeping .accel intact */
+		assert(bh_accel_sync("wl0") == -1);
+		assert(access(ACCEL_STATE, F_OK) == 0);
 		/* If ebtables fails during saved-baseline re-entry, .accel must STILL remain intact */
+		fail_pktfwd_wr = 0;
 		write_file_str("ebt.fail_add", "1\n", 0600);
 		assert(bh_accel_sync("wl0") == -1);
 		unlink("ebt.fail_add");
 		assert(access(ACCEL_STATE, F_OK) == 0);
-		/* Successful re-entry loads saved dhd=1 wl=1 */
+		/* Successful re-entry loads saved dhd=1 wl=1 and disables both with 3B "0\n\0" */
 		assert(!bh_accel_sync("wl0"));
 		{
 			char acc[64];
 			read_file_str(ACCEL_STATE, acc, sizeof(acc));
 			assert(!strcmp(acc, "dhd=1 wl=1\n"));
 			assert(accel_orig_dhd == 1 && accel_orig_wl == 1 && accel_bypass_active);
-			assert(pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 0);
+			assert(pktfwd_dhd_val == 0 && pktfwd_wl_val == 0);
+			assert(!memcmp(pktfwd_dhd_last, "0\n\0", 3) && !memcmp(pktfwd_wl_last, "0\n\0", 3));
 		}
-		/* Cleanup fails again while pktfwd_dhd write still fails -> .accel stays */
+		/* Cleanup fails again while pktfwd_dhd write fails -> .accel stays */
+		fail_pktfwd_wr = 1;
 		links[0].rate = 0;
 		stats[0].owned = stats[0].rate = 0;
 		bh_accel_cleanup();
-		assert(!accel_bypass_active && access(ACCEL_STATE, F_OK) == 0 && pktfwd_read(BH_PKTFWD_DHD) == 0);
+		assert(!accel_bypass_active && access(ACCEL_STATE, F_OK) == 0 && pktfwd_dhd_val == 0);
 		/* Clear transient fault -> next tick's bh_accel_heal() retries and restores original 1! */
 		fail_pktfwd_wr = 0;
 		nports = 0;
@@ -812,12 +871,13 @@ int main(int argc,char **argv)
 		FILE *of = open_memstream(&outbuf, &outlen);
 		assert(of && !tick(of) && !fclose(of));
 		free(outbuf);
-		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		assert(pktfwd_dhd_val == 1 && pktfwd_wl_val == 1);
+		assert(!memcmp(pktfwd_dhd_last, "1\n\0", 3) && !memcmp(pktfwd_wl_last, "1\n\0", 3));
 		assert(access(ACCEL_STATE, F_OK) != 0);
 		assert(accel_orig_dhd == -1 && accel_orig_wl == -1);
 
 		/* Also verify bh_accel_sync() rollback write failure preserves .accel & recovers next tick */
-		setup_accel_mocks("0001\n", "0001\n");
+		setup_accel_mocks(NULL, NULL);
 		nports = 1;
 		links[0].port = ports[0];
 		links[0].rate = 40000;
@@ -825,7 +885,7 @@ int main(int argc,char **argv)
 		fail_pktfwd_dhd_skip = 1; /* allow dhd 1->0, fail rollback dhd 0->1 */
 		fail_pktfwd_wr = 2 | 4;   /* fail wl 1->0 AND fail dhd rollback */
 		assert(bh_accel_sync("wl0") == -1);
-		assert(!accel_bypass_active && pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		assert(!accel_bypass_active && pktfwd_dhd_val == 0 && pktfwd_wl_val == 1);
 		assert(access(ACCEL_STATE, F_OK) == 0 && accel_orig_dhd == 1 && accel_orig_wl == 1);
 		fail_pktfwd_wr = 0;
 		links[0].rate = 0;
@@ -835,8 +895,29 @@ int main(int argc,char **argv)
 		of = open_memstream(&outbuf, &outlen);
 		assert(of && !tick(of) && !fclose(of));
 		free(outbuf);
-		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		assert(pktfwd_dhd_val == 1 && pktfwd_wl_val == 1);
+		assert(!memcmp(pktfwd_dhd_last, "1\n\0", 3) && !memcmp(pktfwd_wl_last, "1\n\0", 3));
 		assert(access(ACCEL_STATE, F_OK) != 0 && accel_orig_dhd == -1 && accel_orig_wl == -1);
+
+		/* Missing pktfwd node (access W_OK != 0) records orig=-1 and skips gracefully */
+		setup_accel_mocks(NULL, NULL);
+		unlink(BH_PKTFWD_DHD);
+		nports = 1;
+		links[0].port = ports[0];
+		links[0].rate = 40000;
+		stats[0] = (struct bh_qstat){ .owned = 1, .counted = 1, .rate = 40000 };
+		assert(!bh_accel_sync("wl0"));
+		{
+			char acc[64];
+			read_file_str(ACCEL_STATE, acc, sizeof(acc));
+			assert(!strcmp(acc, "dhd=-1 wl=1\n"));
+			assert(pktfwd_dhd_writes == 0 && pktfwd_wl_writes == 1 && pktfwd_wl_val == 0);
+		}
+		links[0].rate = 0;
+		stats[0].owned = stats[0].rate = 0;
+		bh_accel_cleanup();
+		assert(pktfwd_dhd_writes == 0 && pktfwd_wl_writes == 2 && pktfwd_wl_val == 1);
+		assert(access(ACCEL_STATE, F_OK) != 0);
 	}
 
 	close(8);

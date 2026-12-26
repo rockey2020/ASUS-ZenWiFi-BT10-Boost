@@ -181,6 +181,13 @@ static struct link links[BH_PORTS];
 /* Mode B on-demand acceleration coexistence:
  * - While observing (no link has rate > 0 and no residual .accel state), keep
  *   Archer/FlowCache/PKTFWD 100% untouched (never blind-write /proc/pktfwd_*).
+ * - NEVER read /proc/pktfwd_{dhd,wl}/enable: Broadcom dhd.ko/wl.ko
+ *   pktfwd_enable_file_read_proc() calls sprintf() directly on a __user
+ *   pointer under CONFIG_CPU_SW_DOMAIN_PAN=y -> instant kernel Panic.
+ * - Determine baseline orig via access(W_OK) + NVRAM ({dhd,wl}_pktfwd=="0"?0:1)
+ *   and write 3-byte NUL-terminated {'0'|'1','\n','\0'} via O_WRONLY so
+ *   pktfwd_enable_file_write_proc()'s unzeroed input[64] stack buffer is
+ *   guaranteed NUL-terminated before sscanf().
  * - On first transition into congestion shaping, save original pktfwd_{dhd,wl}
  *   values atomically to BH_STATE.accel, disable only switches that were 1,
  *   install private ebtables nat chain BT10_BH_SKIP (-P RETURN, -o <dev> -j
@@ -188,8 +195,8 @@ static struct link links[BH_PORTS];
  *   only for <bh_dev>.
  * - While active, adding/removing shaped ports updates ebtables + per-dev fc
  *   flush without re-writing pktfwd=0 (avoiding global D3LUT flushes).
- * - Self-heal POSTROUTING -> BT10_BH_SKIP, chain rules/policy, and external
- *   pktfwd re-enables.
+ * - Self-heal POSTROUTING -> BT10_BH_SKIP and chain rules/policy (and retry
+ *   pending .accel restores when idle) without ever reading /proc/pktfwd_*.
  * - Restore saved original pktfwd values and remove .accel + BT10_BH_SKIP on
  *   idle return, exit, or crash recovery. */
 static int accel_bypass_active;
@@ -374,28 +381,33 @@ static int ebt_chain_intact(const char *const devs[], int ndev)
 	return 1;
 }
 
-static int pktfwd_read(const char *path)
+/* PAN-safe pktfwd baseline inference: NEVER open(O_RDONLY|O_RDWR) or read()
+ * /proc/pktfwd_{dhd,wl}/enable! Use access(W_OK) (inode check only, no .read
+ * callback) + NVRAM switch (driver defaults to 1 unless nvram == "0"). */
+static int pktfwd_default_orig(const char *path, const char *nv_key)
 {
-	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-	char buf[32];
-	int v = -1;
-	if (fd < 0) return -1;
-	ssize_t n = read(fd, buf, sizeof(buf) - 1);
-	close(fd);
-	if (n <= 0) return -1;
-	buf[n] = 0;
-	if (sscanf(buf, "%d", &v) != 1 || (v != 0 && v != 1))
+	if (access(path, W_OK) != 0)
 		return -1;
-	return v;
+	const char *v = nvram_get(nv_key);
+	return (v && !strcmp(v, "0")) ? 0 : 1;
 }
 
 static int pktfwd_write(const char *path, int enable)
 {
-	int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	int fd;
+	do {
+		fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	} while (fd < 0 && errno == EINTR);
 	if (fd < 0) return -1;
-	const char *val = enable ? "1\n" : "0\n";
-	ssize_t wr = write(fd, val, 2);
-	int rc = (wr == 2) ? 0 : -1;
+	/* Write 3 bytes including trailing NUL so Broadcom's unzeroed stack
+	 * input[64] in pktfwd_enable_file_write_proc() is strictly NUL-terminated
+	 * before sscanf(input, "%d\n", &val32). */
+	const char buf[3] = { enable ? '1' : '0', '\n', '\0' };
+	ssize_t wr;
+	do {
+		wr = write(fd, buf, sizeof(buf));
+	} while (wr < 0 && errno == EINTR);
+	int rc = (wr == (ssize_t)sizeof(buf)) ? 0 : -1;
 	if (close(fd)) rc = -1;
 	return rc;
 }
@@ -494,14 +506,13 @@ static void bh_accel_cleanup(void)
 	int dhd = (accel_bypass_active || accel_orig_dhd >= 0) ? accel_orig_dhd : (had_file > 0 ? file_dhd : -1);
 	int wl = (accel_bypass_active || accel_orig_wl >= 0) ? accel_orig_wl : (had_file > 0 ? file_wl : -1);
 	int restore_err = 0;
-	if (dhd == 0 || dhd == 1) {
-		int cur = pktfwd_read(BH_PKTFWD_DHD);
-		if (cur < 0 || (cur != dhd && pktfwd_write(BH_PKTFWD_DHD, dhd)))
+	/* Restore only switches whose saved baseline was 1 (never read /proc/pktfwd_*). */
+	if (dhd == 1 && access(BH_PKTFWD_DHD, W_OK) == 0) {
+		if (pktfwd_write(BH_PKTFWD_DHD, 1))
 			restore_err = 1;
 	}
-	if (wl == 0 || wl == 1) {
-		int cur = pktfwd_read(BH_PKTFWD_WL);
-		if (cur < 0 || (cur != wl && pktfwd_write(BH_PKTFWD_WL, wl)))
+	if (wl == 1 && access(BH_PKTFWD_WL, W_OK) == 0) {
+		if (pktfwd_write(BH_PKTFWD_WL, 1))
 			restore_err = 1;
 	}
 	accel_bypass_active = 0;
@@ -541,8 +552,6 @@ static int bh_accel_sync(const char *flush_dev)
 		return 0;
 	}
 	if (!accel_bypass_active) {
-		int cur_dhd = pktfwd_read(BH_PKTFWD_DHD);
-		int cur_wl = pktfwd_read(BH_PKTFWD_WL);
 		int dhd = -1, wl = -1, from_saved = 0;
 		if (accel_state_load(&dhd, &wl) > 0) {
 			from_saved = 1;
@@ -553,8 +562,8 @@ static int bh_accel_sync(const char *flush_dev)
 			if (accel_state_save(dhd, wl))
 				return -1;
 		} else {
-			dhd = cur_dhd;
-			wl = cur_wl;
+			dhd = pktfwd_default_orig(BH_PKTFWD_DHD, "dhd_pktfwd");
+			wl = pktfwd_default_orig(BH_PKTFWD_WL, "wl_pktfwd");
 			/* 1. Save original pktfwd state before touching ebtables or pktfwd. */
 			if (accel_state_save(dhd, wl))
 				return -1;
@@ -565,9 +574,9 @@ static int bh_accel_sync(const char *flush_dev)
 				unlink(ACCEL_STATE);
 			return -1;
 		}
-		/* 3. Disable only enabled pktfwd switches; restore all state on error. */
+		/* 3. Disable only enabled & writable pktfwd switches; restore all state on error. */
 		int wrote_dhd = 0;
-		if (cur_dhd == 1 || (dhd == 1 && cur_dhd < 0)) {
+		if (dhd == 1 && access(BH_PKTFWD_DHD, W_OK) == 0) {
 			if (pktfwd_write(BH_PKTFWD_DHD, 0)) {
 				ebt_teardown();
 				if (!from_saved)
@@ -576,7 +585,7 @@ static int bh_accel_sync(const char *flush_dev)
 			}
 			wrote_dhd = 1;
 		}
-		if (cur_wl == 1 || (wl == 1 && cur_wl < 0)) {
+		if (wl == 1 && access(BH_PKTFWD_WL, W_OK) == 0) {
 			if (pktfwd_write(BH_PKTFWD_WL, 0)) {
 				int restore_ok = 1;
 				if (wrote_dhd && dhd == 1 && pktfwd_write(BH_PKTFWD_DHD, 1))
@@ -620,21 +629,11 @@ static int bh_accel_heal(void)
 		bh_accel_cleanup();
 		return 0;
 	}
-	int ebt_ok = ebt_has_jump() && ebt_chain_intact(devs, ndev);
-	int dhd_flipped = pktfwd_read(BH_PKTFWD_DHD) == 1;
-	int wl_flipped = pktfwd_read(BH_PKTFWD_WL) == 1;
-	if (ebt_ok && !dhd_flipped && !wl_flipped) return 0;
-	/* qos.c / lan.c flushed nat table or BT10_BH_SKIP, or pktfwd was
-	 * re-enabled externally: heal rules/switches and grant 1 grace window. */
-	if (!ebt_ok && ebt_apply_rules(devs, ndev)) {
-		bh_accel_cleanup();
-		return -1;
-	}
-	if (dhd_flipped && pktfwd_write(BH_PKTFWD_DHD, 0)) {
-		bh_accel_cleanup();
-		return -1;
-	}
-	if (wl_flipped && pktfwd_write(BH_PKTFWD_WL, 0)) {
+	/* Never read /proc/pktfwd_* (PAN Panic) and never re-write pktfwd=0
+	 * periodically while active; self-heal ebtables rules/jump only. */
+	if (ebt_has_jump() && ebt_chain_intact(devs, ndev))
+		return 0;
+	if (ebt_apply_rules(devs, ndev)) {
 		bh_accel_cleanup();
 		return -1;
 	}

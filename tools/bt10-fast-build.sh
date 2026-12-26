@@ -1035,6 +1035,46 @@ PYEOF
     done
     grep -Fqa "ps_transition" "$R/usr/sbin/bt10-probe" || { echo "ERROR: Missing 'ps_transition' in unpacked /usr/sbin/bt10-probe" >&2; exit 1; }
 
+    # Stage 2 (asus-2026.13) PAN & ABI static regression gates:
+    READELF="$TC_BIN/arm-buildroot-linux-gnueabi-readelf"
+    STRINGS="$TC_BIN/arm-buildroot-linux-gnueabi-strings"
+    NM="$TC_BIN/arm-buildroot-linux-gnueabi-nm"
+    for bin_pair in "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag"; do
+        unstripped="${bin_pair%%:*}"
+        stripped="${bin_pair#*:}"
+        NM_OUT=$("$NM" "$unstripped" 2>/dev/null)
+        STR_OUT=$("$STRINGS" "$stripped")
+        if grep -Fq "pktfwd_read" <<<"$NM_OUT"; then
+            echo "ERROR: Forbidden symbol 'pktfwd_read' found in $unstripped" >&2
+            exit 1
+        fi
+        if grep -Fq "pktfwd_read" <<<"$STR_OUT"; then
+            echo "ERROR: Forbidden string 'pktfwd_read' found in $stripped" >&2
+            exit 1
+        fi
+    done
+    DIAG_STR=$("$STRINGS" "$R/usr/sbin/bt10-diag")
+    if grep -Exq '(taf|taf_enable|ampdu_atf_us)' <<<"$DIAG_STR"; then
+        echo "ERROR: Forbidden iovar string (taf/taf_enable/ampdu_atf_us) found in $R/usr/sbin/bt10-diag" >&2
+        exit 1
+    fi
+    if grep -Fqa "ampdu_atf_us" "$R/usr/sbin/bt10-diag"; then
+        echo "ERROR: Forbidden substring 'ampdu_atf_us' found in $R/usr/sbin/bt10-diag" >&2
+        exit 1
+    fi
+    DIAG_UND=$("$READELF" --dyn-syms -W "$R/usr/sbin/bt10-diag" | awk '$7 == "UND" {print $8}' | sed 's/@.*//')
+    if grep -Exq '(wl_ioctl|wl_iovar_get|wl_iovar_getint|wl_iovar_getbuf)' <<<"$DIAG_UND"; then
+        echo "ERROR: Unzeroed external libshared.so wl_ioctl/wl_iovar_* import found in $R/usr/sbin/bt10-diag" >&2
+        exit 1
+    fi
+    DIAG_NM=$("$NM" "$SDK_ROUTER/rc/bt10-diag" 2>/dev/null)
+    for sym in bt10_wl_ioctl bt10_wl_drvinfo_ok; do
+        grep -Fq "$sym" <<<"$DIAG_NM" || {
+            echo "ERROR: Missing local zeroed ioctl helper '$sym' in $SDK_ROUTER/rc/bt10-diag" >&2
+            exit 1
+        }
+    done
+
     grep -qa "$EXTENDNO" "$R/usr/lib/libshared.so"
     python3 "$SRC_SNAP/tools/test-bt10-defaults.py" --lib "$R/usr/lib/libshared.so" >/dev/null
     (cd "$R/usr/share/sing-box/feeds" && grep -v '  feeds\.json$' "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/SHA256SUMS" | sha256sum -c - >/dev/null)

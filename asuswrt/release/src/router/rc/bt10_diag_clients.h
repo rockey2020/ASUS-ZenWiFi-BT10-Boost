@@ -138,7 +138,7 @@ static void bdc_read_bridge(const char *dev, char out[16])
 {
 	char path[160], link[160];
 	ssize_t n;
-	snprintf(path, sizeof(path), DIAG_SYS_NET "/%s/master", dev);
+	snprintf(path, sizeof(path), DIAG_SYS_NET "/%.15s/master", dev);
 	n = readlink(path, link, sizeof(link) - 1);
 	if (n <= 0) {
 		strcpy(out, "-");
@@ -153,6 +153,94 @@ static void bdc_read_bridge(const char *dev, char out[16])
 		return;
 	}
 	strcpy(out, base);
+}
+
+static int bdc_nvram_has_token(const char *key, const char *dev)
+{
+	const char *s = nvram_get(key);
+	size_t dlen = strlen(dev);
+	while (s && *s) {
+		s += strspn(s, " \t\r\n");
+		size_t n = strcspn(s, " \t\r\n");
+		if (n == dlen && !memcmp(s, dev, n))
+			return 1;
+		s += n;
+	}
+	return 0;
+}
+
+static int bdc_nvram_ap_allowed(const char *dev)
+{
+	if (bdc_nvram_has_token("sta_phy_ifnames", dev))
+		return 0;
+	char key[32];
+	snprintf(key, sizeof(key), "%.15s_mode", dev);
+	const char *mode = nvram_get(key);
+	if (mode && (!strcmp(mode, "sta") || !strcmp(mode, "wet") ||
+	             !strcmp(mode, "psta") || !strcmp(mode, "psr")))
+		return 0;
+	snprintf(key, sizeof(key), "%.15s_bss_enabled", dev);
+	const char *en = nvram_get(key);
+	if (en && !strcmp(en, "0"))
+		return 0;
+	return 1;
+}
+
+static void bdc_add_candidate(struct bdc_iface *ifaces, unsigned *n_if,
+                              const char *name, unsigned *saw_valid)
+{
+	int u = 0, b = 0;
+	if (!name || strlen(name) >= sizeof(ifaces[0].dev) || !bdc_parse_wl_name(name, &u, &b))
+		return;
+	if (saw_valid)
+		(*saw_valid)++;
+	if (!bdc_nvram_ap_allowed(name))
+		return;
+	for (unsigned i = 0; i < *n_if; i++) {
+		if (!strcmp(ifaces[i].dev, name))
+			return;
+	}
+	if (*n_if >= BDC_MAX_IFACES)
+		return;
+	strcpy(ifaces[*n_if].dev, name);
+	ifaces[*n_if].unit = u;
+	ifaces[*n_if].bss = b;
+	bdc_read_bridge(ifaces[*n_if].dev, ifaces[*n_if].bridge);
+	(*n_if)++;
+}
+
+static void bdc_add_token_list(struct bdc_iface *ifaces, unsigned *n_if,
+                               const char *list, unsigned *saw_valid)
+{
+	const char *s = list;
+	while (s && *s) {
+		s += strspn(s, " \t\r\n");
+		size_t n = strcspn(s, " \t\r\n");
+		if (n > 0 && n < sizeof(ifaces[0].dev)) {
+			char tok[16];
+			memcpy(tok, s, n);
+			tok[n] = 0;
+			bdc_add_candidate(ifaces, n_if, tok, saw_valid);
+		}
+		s += n;
+	}
+}
+
+static int bdc_iface_is_up(const char *dev)
+{
+	char path[160], line[64];
+	snprintf(path, sizeof(path), DIAG_SYS_NET "/%.15s/flags", dev);
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return 0;
+	int ok = fgets(line, sizeof(line), f) != NULL;
+	fclose(f);
+	if (!ok)
+		return 0;
+	char *end = NULL;
+	errno = 0;
+	unsigned long flags = strtoul(line, &end, 0);
+	return !errno && end && end != line && ((flags & 0x1UL) != 0);
 }
 
 static int bdc_mac_excluded(const bdr_mac *a, const unsigned char (*excl)[6], unsigned n_excl)
@@ -213,22 +301,26 @@ static unsigned bdc_scan(struct bdc_entry *entries, unsigned max_entries,
 		unsigned char raw[2048];
 	} sta_buf;
 	struct bdc_iface ifaces[BDC_MAX_IFACES];
-	unsigned n_if = 0, n_ent = 0, total = 0, excluded = 0;
-	DIR *dir = opendir(DIAG_SYS_NET);
-	if (dir) {
-		struct dirent *ent;
-		while ((ent = readdir(dir)) != NULL && n_if < BDC_MAX_IFACES) {
-			int u = 0, b = 0;
-			if (strlen(ent->d_name) >= sizeof(ifaces[0].dev) ||
-			    !bdc_parse_wl_name(ent->d_name, &u, &b))
-				continue;
-			strcpy(ifaces[n_if].dev, ent->d_name);
-			ifaces[n_if].unit = u;
-			ifaces[n_if].bss = b;
-			bdc_read_bridge(ifaces[n_if].dev, ifaces[n_if].bridge);
-			n_if++;
+	unsigned n_if = 0, n_ent = 0, total = 0, excluded = 0, saw_nvram = 0;
+	/* Layer 1: NVRAM AP whitelist (wl_ifnames + wl[0-2]_ifname + wl[0-2]_vifs)
+	 * with role/bss_enabled filtering; fall back to DIAG_SYS_NET scan only when
+	 * no NVRAM wl* interface list is populated (e.g. unit-test fixtures). */
+	bdc_add_token_list(ifaces, &n_if, nvram_get("wl_ifnames"), &saw_nvram);
+	for (int u = 0; u < 3; u++) {
+		char key[24];
+		snprintf(key, sizeof(key), "wl%d_ifname", u);
+		bdc_add_token_list(ifaces, &n_if, nvram_get(key), &saw_nvram);
+		snprintf(key, sizeof(key), "wl%d_vifs", u);
+		bdc_add_token_list(ifaces, &n_if, nvram_get(key), &saw_nvram);
+	}
+	if (!saw_nvram) {
+		DIR *dir = opendir(DIAG_SYS_NET);
+		if (dir) {
+			struct dirent *ent;
+			while ((ent = readdir(dir)) != NULL && n_if < BDC_MAX_IFACES)
+				bdc_add_candidate(ifaces, &n_if, ent->d_name, NULL);
+			closedir(dir);
 		}
-		closedir(dir);
 	}
 	if (n_if > 1)
 		qsort(ifaces, n_if, sizeof(ifaces[0]), bdc_cmp_iface);
@@ -237,10 +329,19 @@ static unsigned bdc_scan(struct bdc_entry *entries, unsigned max_entries,
 	long long now = mono_ms();
 	for (unsigned i = 0; i < n_if; i++) {
 		char *dev = ifaces[i].dev;
-		int up = 0, ap = -1;
+		int up = 0, ap = -1, bss_up = -1;
+		/* Layer 2: sysfs IFF_UP check before any ioctl. */
+		if (!bdc_iface_is_up(dev))
+			continue;
+		/* Layer 3: SIOCETHTOOL ETHTOOL_GDRVINFO wl/dhd driver check. */
+		if (!bt10_wl_drvinfo_ok(dev))
+			continue;
+		/* Layer 4: Radio UP + AP mode + per-BSS operational state. */
 		if (wl_ioctl(dev, WLC_GET_UP, &up, sizeof(up)) || up != 1)
 			continue;
 		if (wl_iovar_getint(dev, "ap", &ap) || ap != 1)
+			continue;
+		if (wl_iovar_getint(dev, "bss", &bss_up) || bss_up != 1)
 			continue;
 		ap_ifaces++;
 
@@ -334,15 +435,15 @@ static void bt10_diag_clients_round1(FILE *out, struct bdc_state *st,
 	st->r1_ms = mono_ms();
 	st->n_r1 = bdc_scan(st->r1, BDC_MAX_SNAP, excl, n_excl, &ifaces, &total, &excluded);
 
-	char body[BDC_R1_MAX_BYTES];
+	char *body = calloc(1, BDC_R1_MAX_BYTES);
 	size_t used = 0;
 	unsigned shown = 0;
 	st->r1_capped = total > st->n_r1;
-	int truncated = st->r1_capped;
+	int truncated = st->r1_capped || (!body && st->n_r1 > 0);
 
 	/* Reserve room for header line (<= 128 bytes). */
-	size_t body_cap = sizeof(body) - 128;
-	for (unsigned i = 0; i < st->n_r1; i++) {
+	size_t body_cap = BDC_R1_MAX_BYTES - 128;
+	for (unsigned i = 0; body && i < st->n_r1; i++) {
 		if (shown >= BDC_R1_MAX_LINES) {
 			truncated = 1;
 			break;
@@ -372,8 +473,9 @@ static void bt10_diag_clients_round1(FILE *out, struct bdc_state *st,
 	}
 	fprintf(out, "CLIENTS round=1 ifaces=%u total=%u shown=%u excluded_bh=%u truncated=%d\n",
 		ifaces, total, shown, excluded, truncated);
-	if (used)
+	if (body && used)
 		fwrite(body, 1, used, out);
+	free(body);
 }
 
 static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
@@ -426,12 +528,12 @@ static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
 	if (active > 1)
 		qsort(rows, active, sizeof(rows[0]), bdc_cmp_delta);
 
-	char body[BDC_R3_MAX_BYTES];
+	char *body = calloc(1, BDC_R3_MAX_BYTES);
 	size_t used = 0;
-	size_t body_cap = sizeof(body) - 128;
+	size_t body_cap = BDC_R3_MAX_BYTES - 128;
 	unsigned shown = 0;
-	int truncated = st->r1_capped || (total > n_cur);
-	for (unsigned i = 0; i < active; i++) {
+	int truncated = st->r1_capped || (total > n_cur) || (!body && active > 0);
+	for (unsigned i = 0; body && i < active; i++) {
 		if (shown >= BDC_R3_MAX_LINES) {
 			truncated = 1;
 			break;
@@ -461,8 +563,9 @@ static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
 	}
 	fprintf(out, "CLIENTS_DELTA round=3 dt_ms=%lld ifaces=%u matched=%u active=%u shown=%u excluded_bh=%u truncated=%d\n",
 		window_ms, ifaces, matched, active, shown, excluded, truncated);
-	if (used)
+	if (body && used)
 		fwrite(body, 1, used, out);
+	free(body);
 }
 
 #endif

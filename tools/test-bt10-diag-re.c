@@ -65,6 +65,7 @@ static FILE *test_fopen(const char *path,const char *mode)
     static char normal[]="3\n";
     return fmemopen(normal,sizeof(normal),"r");
 }
+#define BT10_DIAG_TEST 1
 #define open test_open
 #define fstat test_fstat
 #define fopen test_fopen

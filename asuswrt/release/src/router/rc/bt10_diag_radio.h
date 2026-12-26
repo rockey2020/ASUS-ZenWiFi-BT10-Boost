@@ -15,8 +15,10 @@
 #include <wlioctl.h>
 #include <bcmwifi_rspec.h>
 extern char *nvram_get(const char *);
+#ifndef BT10_WL_LOCAL_WRAPPERS
 extern int wl_ioctl(char *, int, void *, int);
 extern int wl_iovar_getbuf(char *, char *, void *, int, void *, int);
+#endif
 
 typedef struct ether_addr bdr_mac;
 typedef wl_mlo_info_v1_t bdr_info;

@@ -32,6 +32,14 @@ static int test_acs_port = 0;
 static int test_bhd_disabled, test_smart_disabled, test_clients_mode;
 static int test_clients_overflow, test_http_mlo_client;
 static char *test_wl0_ifname;
+static char *test_wl_pktfwd, *test_dhd_pktfwd;
+static char *test_taf_nv[3];
+static char *test_nv_wl_ifnames, *test_nv_wl_vifs[3], *test_nv_sta_phy;
+static const char *test_nv_mode_dev, *test_nv_mode_val;
+static const char *test_nv_bss_en_dev, *test_nv_bss_en_val;
+static const char *test_bss_down_dev, *test_drvinfo_reject_dev;
+static int test_strict_gate;
+static unsigned test_gate_assoc_hits;
 static CM_CLIENT_TABLE table;
 static const char *file_path(const char *path)
 {
@@ -40,6 +48,7 @@ static const char *file_path(const char *path)
     if(!strcmp(path,"/var/lock/cfg_mnt.lock")) return "cfg";
     if(!strcmp(path,"/tmp/bt10-backhaul.json")) return "probe";
     if(!strcmp(path,"/var/run/bt10-backhaul-qos.status")) return "qos";
+    if(!strcmp(path,"/var/run/bt10-backhaul-qos.accel")) return "accel";
     if(!strcmp(path,"/tmp/bt10-smarthaul.json")) return "smart";
     if(!strcmp(path,"/proc/net/arp")) return "arp";
     if(!strcmp(path,"/proc/stat")) return "cpu";
@@ -49,17 +58,38 @@ static const char *file_path(const char *path)
     if(!strcmp(path,"/proc/sys/net/core/netdev_budget_usecs")) return "netdev_budget_usecs";
     if(!strcmp(path,"/proc/pktfwd_wl/enable")) return "pktfwd_wl";
     if(!strcmp(path,"/proc/pktfwd_dhd/enable")) return "pktfwd_dhd";
+    if(!strncmp(path,"sysnet/",7)) return path;
     if(!strcmp(path,"/dev/null")) return path;
     return "missing";
 }
-static int fake_open(const char *p,int flags,...){return open(file_path(p),flags,0600);}
-static FILE *fake_fopen(const char *p,const char *mode){assert(!strcmp(mode,"r")||!strcmp(mode,"rb"));return fopen(file_path(p),mode);}
+static void assert_no_pktfwd_open(const char *p)
+{
+    /* Hard PAN trap (effective even as uid=0 in Docker): ANY open/fopen on
+     * /proc/pktfwd_* would panic Linux 4.19 CONFIG_CPU_SW_DOMAIN_PAN=y. */
+    if(p && strstr(p,"pktfwd")){
+        fprintf(stderr,"FATAL: attempted open/fopen on PAN-lethal pktfwd path: %s\n",p);
+        abort();
+    }
+}
+static int fake_open(const char *p,int flags,...){assert_no_pktfwd_open(p);return open(file_path(p),flags,0600);}
+static FILE *fake_fopen(const char *p,const char *mode){assert_no_pktfwd_open(p);assert(!strcmp(mode,"r")||!strcmp(mode,"rb"));return fopen(file_path(p),mode);}
 static int fake_fstat(int fd,struct stat *st){int e=fstat(fd,st);if(!e)st->st_uid=0;return e;}
 static int fake_lstat(const char *s,struct stat *st){return lstat(file_path(s),st);}
 static int fake_rename(const char *a,const char *b){return rename(a,file_path(b));}
 static int fake_mkstemp(char *p){assert(!strcmp(p,"/tmp/bt10-diag.json.XXXXXX"));strcpy(p,"tmp.XXXXXX");return mkstemp(p);}
 static int fake_unlink(const char *p){return unlink(!strncmp(p,"tmp.",4)?p:file_path(p));}
-static int fake_access(const char *p,int mode){assert(mode==F_OK);return strcmp(p,"/sys/class/net/br0/brif/wl0.1")?-1:0;}
+static int fake_access(const char *p,int mode){
+    assert(mode==F_OK);
+    if(!strcmp(p,"/proc/pktfwd_wl/enable") || !strcmp(p,"/proc/pktfwd_dhd/enable"))
+        return access(file_path(p),mode);
+    return strcmp(p,"/sys/class/net/br0/brif/wl0.1")?-1:0;
+}
+static int test_drvinfo_ok(const char *dev)
+{
+    if(test_drvinfo_reject_dev && !strcmp(dev,test_drvinfo_reject_dev))
+        return 0;
+    return 1;
+}
 static int fake_sysinfo(struct sysinfo *info){memset(info,0,sizeof(*info));info->uptime=sec;return 0;}
 static int fake_clock(clockid_t id,struct timespec *v){assert(id==CLOCK_MONOTONIC);v->tv_sec=sec;v->tv_nsec=0;return 0;}
 static int fake_shmget(key_t k,size_t size,int flags){assert(k==KEY_SHM_CFG&&size==sizeof(table)&&!flags);return 7;}
@@ -84,14 +114,52 @@ char *nvram_get(const char *name)
     if(!strcmp(name,"mlo_map") || !strcmp(name,"re_mode")) return mock_nvram(name);
     if(!strcmp(name,"extendno")) return "diag-test";
     if(!strcmp(name,"wl0_ifname")) return test_wl0_ifname;
+    if(!strcmp(name,"wl_ifnames")) return test_nv_wl_ifnames;
+    if(!strcmp(name,"wl0_vifs")) return test_nv_wl_vifs[0];
+    if(!strcmp(name,"wl1_vifs")) return test_nv_wl_vifs[1];
+    if(!strcmp(name,"wl2_vifs")) return test_nv_wl_vifs[2];
+    if(!strcmp(name,"sta_phy_ifnames")) return test_nv_sta_phy;
+    if(!strcmp(name,"wl_pktfwd")) return test_wl_pktfwd;
+    if(!strcmp(name,"dhd_pktfwd")) return test_dhd_pktfwd;
+    if(!strcmp(name,"wl0_taf_enable")) return test_taf_nv[0];
+    if(!strcmp(name,"wl1_taf_enable")) return test_taf_nv[1];
+    if(!strcmp(name,"wl2_taf_enable")) return test_taf_nv[2];
+    if(test_nv_mode_dev){
+        char k[32];
+        snprintf(k,sizeof(k),"%s_mode",test_nv_mode_dev);
+        if(!strcmp(name,k)) return (char *)test_nv_mode_val;
+    }
+    if(test_nv_bss_en_dev){
+        char k[32];
+        snprintf(k,sizeof(k),"%s_bss_enabled",test_nv_bss_en_dev);
+        if(!strcmp(name,k)) return (char *)test_nv_bss_en_val;
+    }
     if(!strcmp(name,"bt10_bh_qos")) return test_bhd_disabled ? "0" : "1";
     if(!strcmp(name,"smarthaul_enable")) return test_smart_disabled ? "0" : "1";
     if(strstr(name,"password") || strstr(name,"psk") || strstr(name,"ssid")) return "SECRET";
     return NULL;
 }
+static void assert_not_pregate_blocked(const char *d)
+{
+    if(!test_strict_gate) return;
+    /* Layer 1/2/3 rejected devices must NEVER receive ANY ioctl/iovar. */
+    if(!strcmp(d,"wl0.3") || !strcmp(d,"wl0.4") || !strcmp(d,"wl2") ||
+       !strcmp(d,"wl1.2") || !strcmp(d,"wl1.3") || !strcmp(d,"wl2.9") ||
+       !strcmp(d,"wl1")){
+        fprintf(stderr,"FATAL: Layer 1/2/3 blocked interface %s received ioctl/iovar!\n",d);
+        abort();
+    }
+}
 int wl_iovar_getint(char *d,char *name,int *v)
 {
+    /* [L-B1] Zero-call trap for forbidden iovars ("taf", "taf_enable", "ampdu_atf_us"). */
+    if(!strcmp(name,"taf") || !strcmp(name,"taf_enable") || !strcmp(name,"ampdu_atf_us")){
+        fprintf(stderr,"FATAL: forbidden iovar '%s' queried on %s\n",name,d);
+        abort();
+    }
+    assert_not_pregate_blocked(d);
     if(!strcmp(name,"ap")){ *v=(!strcmp(d,"wl2"))?0:1; return 0; }
+    if(!strcmp(name,"bss")){ *v=(test_bss_down_dev && !strcmp(d,test_bss_down_dev))?0:1; return 0; }
     if(!strcmp(name,"mu_features")){ *v=0x8000; return 0; }
     if(!strcmp(name,"txbf_bfe_cap")){ *v=0x6f; return 0; }
     if(!strcmp(name,"txbf_bfr_cap")){ *v=0xff; return 0; }
@@ -99,12 +167,18 @@ int wl_iovar_getint(char *d,char *name,int *v)
 }
 int wl_ioctl(char *d,int cmd,void *v,int n)
 {
+    assert_not_pregate_blocked(d);
+    if(cmd==WLC_GET_ASSOCLIST && test_bss_down_dev && !strcmp(d,test_bss_down_dev)){
+        fprintf(stderr,"FATAL: Layer 4 bss=0 interface %s received WLC_GET_ASSOCLIST!\n",d);
+        abort();
+    }
     if(cmd==WLC_GET_PHY_NOISE || cmd==WLC_GET_BCNPRD || cmd==WLC_GET_DTIMPRD ||
        cmd==WLC_GET_FAKEFRAG || cmd==WLC_GET_UP){
         *(int *)v=cmd==WLC_GET_PHY_NOISE?-90:cmd==WLC_GET_BCNPRD?100:cmd==WLC_GET_FAKEFRAG?0:1;
         return 0;
     }
     if(test_clients_mode && cmd==WLC_GET_ASSOCLIST && (!strcmp(d,"wl1.1") || !strcmp(d,"wl0"))){
+        if(test_strict_gate) test_gate_assoc_hits++;
         maclist_t *ml=v;
         if(test_clients_overflow && !strcmp(d,"wl1.1")){
             ml->count=130;
@@ -133,6 +207,11 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
 }
 int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
 {
+    if(!strcmp(k,"taf") || !strcmp(k,"taf_enable") || !strcmp(k,"ampdu_atf_us")){
+        fprintf(stderr,"FATAL: forbidden iovar '%s' via getbuf on %s\n",k,d);
+        abort();
+    }
+    assert_not_pregate_blocked(d);
     if(!strcmp(k,"twt") || !strcmp(k,"he") || !strcmp(k,"eht")){
         /* [P1-6] Enforce impl103 6-byte XTLV GET (len==0) and simulate shared/wl.c
          * leaving iovar name bytes ("twt\0"/"he\0"/"eht\0") in resp[1..3] when
@@ -198,6 +277,8 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
     }
     return rc;
 }
+#define BT10_DIAG_TEST 1
+#define bt10_wl_drvinfo_ok test_drvinfo_ok
 #define DIAG_SYS_NET "sysnet"
 #define DIAG_ACS_PORT test_acs_port
 #define open fake_open
@@ -245,10 +326,22 @@ int diag_peer_daemon(void){ abort(); }
 static void write_sample(const char *p,const char *body){
     FILE *f=fopen(p,"w");assert(f);fputs(body,f);assert(!fclose(f));assert(!chmod(p,0600));
 }
+static void write_pktfwd_trap(const char *p){
+    /* Write-only 0200 permissions emulate PAN-unreadable /proc/pktfwd_* nodes. */
+    remove(p);
+    FILE *f=fopen(p,"w");assert(f);fputs("1\n",f);assert(!fclose(f));assert(!chmod(p,0200));
+}
 static const char mac[]="02:AA:BB:CC:DD:00",job[]="1234567890abcdef1234567890abcdef";
 static void reset_case(void)
 {
     sec=1000;which=ZERO;calls=map_gets=0;offline=remote_replaced=sleep_count=0;
+    test_wl_pktfwd=test_dhd_pktfwd=NULL;
+    test_taf_nv[0]=test_taf_nv[1]=test_taf_nv[2]=NULL;
+    test_nv_wl_ifnames=test_nv_wl_vifs[0]=test_nv_wl_vifs[1]=test_nv_wl_vifs[2]=test_nv_sta_phy=NULL;
+    test_nv_mode_dev=test_nv_mode_val=test_nv_bss_en_dev=test_nv_bss_en_val=NULL;
+    test_bss_down_dev=test_drvinfo_reject_dev=NULL;
+    test_strict_gate=0; test_gate_assoc_hits=0;
+    remove("accel");
     memset(queries,0,sizeof(queries));memset(sta_reads,0,sizeof(sta_reads));
     memset(&table,0,sizeof(table));
     memcpy(table.ipAddr[1],(unsigned char[]){192,168,8,5},4);
@@ -262,8 +355,8 @@ static void reset_case(void)
     write_sample("softnet","00000100 00000001 00000002\n");
     write_sample("netdev_budget","600\n");
     write_sample("netdev_budget_usecs","4000\n");
-    write_sample("pktfwd_wl","1\n");
-    write_sample("pktfwd_dhd","1\n");
+    write_pktfwd_trap("pktfwd_wl");
+    write_pktfwd_trap("pktfwd_dhd");
     write_sample("interrupts",
         "           CPU0       CPU1       CPU2       CPU3\n"
         " 32:          1          2          3          4     GICv2  wl0\n"
@@ -497,6 +590,9 @@ int main(void)
         mkdir("sysnet/wl0",0700);
         mkdir("sysnet/wl1.1",0700);
         mkdir("sysnet/wl2",0700);
+        write_sample("sysnet/wl0/flags","0x1003\n");
+        write_sample("sysnet/wl1.1/flags","0x1003\n");
+        write_sample("sysnet/wl2/flags","0x1003\n");
         unlink("sysnet/wl0/master"); unlink("sysnet/wl1.1/master");
         assert(!symlink("../../br0","sysnet/wl0/master"));
         assert(!symlink("../../br52","sysnet/wl1.1/master"));
@@ -714,6 +810,142 @@ int main(void)
         }
         test_bhd_disabled=test_smart_disabled=test_clients_mode=test_clients_overflow=0;
         puts("PASS Stage 2B + R1-BE worker: SHUT_WR acsd2, 6B XTLV UINT8, non-MLO bdr.mld clear, R1->R3 truncated, stale SMART, exemptions & strict fault");
+
+        /* asus-2026.13 Stage 2 regression tests:
+         * 1. bdrt_read_proc_int() rejects NULL and any *pktfwd* path without touching fopen.
+         * 2. PAN-safe PKTFWD inference (0200 chmod + open/fopen abort trap): default=1,
+         *    NVRAM=0, Mode B .accel override=0, missing node=na.
+         * 3. RADIO_RT taf= solely from NVRAM wl%u_taf_enable (0 calls to taf/taf_enable/ampdu_atf_us).
+         * 4. Four-layer AP gating: NVRAM whitelist + role/bss_enabled + IFF_UP + drvinfo + bss=1.
+         * 5. RE side diag_peer_sample() also runs cleanly with 0200 pktfwd + heap cli_state. */
+        reset_case();
+        assert(bdrt_read_proc_int(NULL) == -1);
+        assert(bdrt_read_proc_int("/proc/pktfwd_wl/enable") == -1);
+        assert(bdrt_read_proc_int("/proc/pktfwd_dhd/enable") == -1);
+        assert(bdrt_read_proc_int("pktfwd_wl") == -1);
+        assert(bdrt_read_proc_int("/proc/sys/net/core/netdev_budget") == 600);
+
+        /* PKTFWD inference matrix + taf= NVRAM-only checks */
+        {
+            char rt[4096];
+            FILE *fp;
+            /* Case A: default (0200 nodes exist, no NVRAM, no .accel) -> 1/1, taf=na */
+            memset(rt,0,sizeof(rt));
+            fp=fmemopen(rt,sizeof(rt),"w"); assert(fp);
+            bt10_diag_runtime(fp); fclose(fp);
+            assert(strstr(rt,"PKTFWD wl=1 dhd=1\n"));
+            assert(strstr(rt,"RADIO_RT unit=0 dev=wl0 ") && strstr(rt," atf=1 taf=na "));
+
+            /* Case B: NVRAM wl_pktfwd=0, dhd_pktfwd=NULL + wl*_taf_enable values */
+            test_wl_pktfwd="0"; test_dhd_pktfwd=NULL;
+            test_taf_nv[0]="1"; test_taf_nv[1]="0"; test_taf_nv[2]="-1";
+            memset(rt,0,sizeof(rt));
+            fp=fmemopen(rt,sizeof(rt),"w"); assert(fp);
+            bt10_diag_runtime(fp); fclose(fp);
+            assert(strstr(rt,"PKTFWD wl=0 dhd=1\n"));
+            assert(strstr(rt,"RADIO_RT unit=0 dev=wl0 ") && strstr(rt," taf=1 "));
+            assert(strstr(rt,"RADIO_RT unit=1 dev=wl1 ") && strstr(rt," taf=0 "));
+            assert(strstr(rt,"RADIO_RT unit=2 dev=wl2 ") && strstr(rt," taf=-1 "));
+
+            /* Case C: NVRAM both 0 + invalid taf NVRAM -> na */
+            test_dhd_pktfwd="0"; test_taf_nv[0]="1;bad";
+            memset(rt,0,sizeof(rt));
+            fp=fmemopen(rt,sizeof(rt),"w"); assert(fp);
+            bt10_diag_runtime(fp); fclose(fp);
+            assert(strstr(rt,"PKTFWD wl=0 dhd=0\n"));
+            assert(strstr(rt,"RADIO_RT unit=0 dev=wl0 ") && strstr(rt," taf=na "));
+
+            /* Case D: Mode B .accel overrides default 1 -> 0 */
+            test_wl_pktfwd=NULL; test_dhd_pktfwd=NULL;
+            write_sample("accel","dhd=1 wl=1\n");
+            memset(rt,0,sizeof(rt));
+            fp=fmemopen(rt,sizeof(rt),"w"); assert(fp);
+            bt10_diag_runtime(fp); fclose(fp);
+            assert(strstr(rt,"PKTFWD wl=0 dhd=0\n"));
+            write_sample("accel","dhd=1 wl=-1\n");
+            memset(rt,0,sizeof(rt));
+            fp=fmemopen(rt,sizeof(rt),"w"); assert(fp);
+            bt10_diag_runtime(fp); fclose(fp);
+            assert(strstr(rt,"PKTFWD wl=1 dhd=0\n"));
+            remove("accel");
+
+            /* Case E: missing proc nodes -> na */
+            remove("pktfwd_wl"); remove("pktfwd_dhd");
+            memset(rt,0,sizeof(rt));
+            fp=fmemopen(rt,sizeof(rt),"w"); assert(fp);
+            bt10_diag_runtime(fp); fclose(fp);
+            assert(strstr(rt,"PKTFWD wl=na dhd=na\n"));
+            write_pktfwd_trap("pktfwd_wl");
+            write_pktfwd_trap("pktfwd_dhd");
+        }
+
+        /* Four-layer AP interface gating positive & negative tests */
+        {
+            reset_case();
+            test_clients_mode=1;
+            test_strict_gate=1;
+            test_nv_wl_ifnames="wl0 wl1 wl2";
+            test_nv_wl_vifs[0]="wl0.2 wl0.3 wl0.4";
+            test_nv_wl_vifs[1]="wl1.1 wl1.2 wl1.3";
+            test_nv_sta_phy="wl2";
+            test_nv_bss_en_dev="wl0.4"; test_nv_bss_en_val="0";
+            test_nv_mode_dev="wl1.2"; test_nv_mode_val="sta";
+            test_drvinfo_reject_dev="wl1.3";
+            test_bss_down_dev="wl0.2";
+
+            mkdir("sysnet/wl0.2",0700); write_sample("sysnet/wl0.2/flags","0x1003\n");
+            mkdir("sysnet/wl0.3",0700); write_sample("sysnet/wl0.3/flags","0x1002\n"); /* IFF_UP=0 */
+            mkdir("sysnet/wl0.4",0700); write_sample("sysnet/wl0.4/flags","0x1003\n"); /* bss_enabled=0 */
+            mkdir("sysnet/wl1.2",0700); write_sample("sysnet/wl1.2/flags","0x1003\n"); /* mode=sta */
+            mkdir("sysnet/wl1.3",0700); write_sample("sysnet/wl1.3/flags","0x1003\n"); /* drvinfo fail */
+            mkdir("sysnet/wl2.9",0700); write_sample("sysnet/wl2.9/flags","0x1003\n"); /* rogue not in NVRAM */
+            /* wl1 has no sysnet/wl1/flags -> blocked at Layer 2 */
+
+            char gbuf1[24576]={0}, gbuf3[8192]={0};
+            struct bdc_state *gst=calloc(1,sizeof(*gst));
+            assert(gst);
+            unsigned char ex[1][6];
+            memcpy(ex[0],candidate(0).octet,6);
+            FILE *gf1=fmemopen(gbuf1,sizeof(gbuf1),"w");
+            assert(gf1);
+            bt10_diag_clients_round1(gf1,gst,ex,1);
+            fclose(gf1);
+            assert(test_gate_assoc_hits==2);
+            assert(strstr(gbuf1,"CLIENTS round=1 ifaces=2 total=3 shown=3 excluded_bh=2 truncated=0"));
+            assert(strstr(gbuf1,"CLIENT dev=wl0 ") && strstr(gbuf1,"CLIENT dev=wl1.1 "));
+            assert(!strstr(gbuf1,"wl0.2") && !strstr(gbuf1,"wl0.3") && !strstr(gbuf1,"wl0.4") &&
+                   !strstr(gbuf1,"wl1.2") && !strstr(gbuf1,"wl1.3") && !strstr(gbuf1,"wl2.9"));
+            sec+=6;
+            FILE *gf3=fmemopen(gbuf3,sizeof(gbuf3),"w");
+            assert(gf3);
+            bt10_diag_clients_round3(gf3,gst,ex,1);
+            fclose(gf3);
+            assert(test_gate_assoc_hits==4);
+            assert(strstr(gbuf3,"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=2 matched=3 active=2 shown=2 excluded_bh=2 truncated=0"));
+            free(gst);
+            test_strict_gate=0;
+            test_clients_mode=0;
+        }
+
+        /* Verify RE side diag_peer_sample() runs cleanly with 0200 pktfwd + heap cli_state */
+        {
+            reset_case();
+            test_clients_mode=1;
+            test_nv_wl_ifnames="wl0 wl1 wl2";
+            test_nv_sta_phy="wl0 wl1 wl2";
+            test_nv_wl_vifs[1]="wl1.1";
+            char *re_buf=calloc(1,DIAG_RE_LIMIT+1);
+            assert(re_buf);
+            (void)diag_peer_sample(mac,re_buf);
+            assert(strstr(re_buf,"source=RE node=02:AA:BB:CC:DD:00") &&
+                   strstr(re_buf,"PKTFWD wl=1 dhd=1\n") &&
+                   strstr(re_buf,"RADIO_RT unit=0 dev=wl0 ") &&
+                   strstr(re_buf,"CLIENTS round=1 ifaces=1 ") &&
+                   strstr(re_buf,"CLIENT dev=wl1.1 br=br52 "));
+            free(re_buf);
+            test_clients_mode=0;
+        }
+        puts("PASS asus-2026.13 Stage 2 worker: PAN 0200 pktfwd trap, PKTFWD derivation, NVRAM-only taf, 4-layer AP gating & RE heap path");
     }
     puts("PASS full worker: filtered snapshots, paired access, three rounds, raw identities, counter deltas, partial reads, topology changes, expiry and job replacement");
     return 0;
