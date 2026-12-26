@@ -39,6 +39,9 @@
 #ifndef DIAG_RUNTIME_MAX_BYTES
 #define DIAG_RUNTIME_MAX_BYTES 3072
 #endif
+#ifndef DIAG_SYS_NET
+#define DIAG_SYS_NET "/sys/class/net"
+#endif
 
 _Static_assert(WLC_GET_FAKEFRAG == 218, "WLC_GET_FAKEFRAG ABI");
 
@@ -172,6 +175,34 @@ static void bdrt_fmt_int(char *dst, size_t cap, int ok, int val, int hex)
 		snprintf(dst, cap, "%d", val);
 }
 
+static int bdrt_radio_ready(unsigned int u, const char *dev)
+{
+	char key[24], path[160], line[64];
+	if (!dev || !*dev || strlen(dev) >= 16)
+		return 0;
+	snprintf(key, sizeof(key), "wl%u_radio", u);
+	const char *radio = nvram_get(key);
+	if (radio && !strcmp(radio, "0"))
+		return 0;
+	snprintf(path, sizeof(path), DIAG_SYS_NET "/%.15s/flags", dev);
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return 0;
+	int ok = fgets(line, sizeof(line), f) != NULL;
+	fclose(f);
+	if (!ok)
+		return 0;
+	char *end = NULL;
+	errno = 0;
+	unsigned long flags = strtoul(line, &end, 0);
+	if (errno || !end || end == line || (flags & 0x1UL) == 0)
+		return 0;
+	if (!bt10_wl_drvinfo_ok(dev))
+		return 0;
+	return 1;
+}
+
+static void bdrt_radio(struct bdrt_buf *b, unsigned u) __attribute__((noinline));
 static void bdrt_radio(struct bdrt_buf *b, unsigned u)
 {
 	char dev[16];
@@ -179,24 +210,29 @@ static void bdrt_radio(struct bdrt_buf *b, unsigned u)
 	int fb = 0, txbf = 0, bfe = 0, bfr = 0, imp = 0, mu = 0;
 	int ampdu = 0, amsdu = 0, atf = 0, twt = 0, he = 0, eht = 0;
 	int dtim_li = 0, bcn_li = 0, psp = 0, pktc = 0, fcache = 0;
+	int ok_fb = 0, ok_txbf = 0, ok_bfe = 0, ok_bfr = 0, ok_imp = 0, ok_mu = 0;
+	int ok_ampdu = 0, ok_amsdu = 0, ok_atf = 0, ok_twt = 0, ok_he = 0, ok_eht = 0;
+	int ok_dtim = 0, ok_bcn = 0, ok_psp = 0, ok_pktc = 0, ok_fc = 0;
 
-	int ok_fb = !wl_ioctl(dev, WLC_GET_FAKEFRAG, &fb, (int)sizeof(fb));
-	int ok_txbf = !bdrt_iovar_int(dev, "txbf", &txbf);
-	int ok_bfe = !bdrt_iovar_int(dev, "txbf_bfe_cap", &bfe);
-	int ok_bfr = !bdrt_iovar_int(dev, "txbf_bfr_cap", &bfr);
-	int ok_imp = !bdrt_iovar_int(dev, "txbf_imp", &imp);
-	int ok_mu = !bdrt_iovar_int(dev, "mu_features", &mu);
-	int ok_ampdu = !bdrt_iovar_int(dev, "ampdu", &ampdu);
-	int ok_amsdu = !bdrt_iovar_int(dev, "amsdu", &amsdu);
-	int ok_atf = !bdrt_iovar_int(dev, "atf", &atf);
-	int ok_twt = !bdrt_xtlv_enab(dev, "twt", WL_TWT_CMD_ENAB, &twt);
-	int ok_he = !bdrt_xtlv_enab(dev, "he", WL_HE_CMD_ENAB, &he);
-	int ok_eht = !bdrt_xtlv_enab(dev, "eht", WL_EHT_CMD_ENAB, &eht);
-	int ok_dtim = !bdrt_iovar_int(dev, "bcn_li_dtim", &dtim_li);
-	int ok_bcn = !bdrt_iovar_int(dev, "bcn_li_bcn", &bcn_li);
-	int ok_psp = !bdrt_iovar_int(dev, "pspretend_retry_limit", &psp);
-	int ok_pktc = !bdrt_iovar_int(dev, "pktc", &pktc);
-	int ok_fc = !bdrt_iovar_int(dev, "fcache", &fcache);
+	if (bdrt_radio_ready(u, dev)) {
+		ok_fb = !wl_ioctl(dev, WLC_GET_FAKEFRAG, &fb, (int)sizeof(fb));
+		ok_txbf = !bdrt_iovar_int(dev, "txbf", &txbf);
+		ok_bfe = !bdrt_iovar_int(dev, "txbf_bfe_cap", &bfe);
+		ok_bfr = !bdrt_iovar_int(dev, "txbf_bfr_cap", &bfr);
+		ok_imp = !bdrt_iovar_int(dev, "txbf_imp", &imp);
+		ok_mu = !bdrt_iovar_int(dev, "mu_features", &mu);
+		ok_ampdu = !bdrt_iovar_int(dev, "ampdu", &ampdu);
+		ok_amsdu = !bdrt_iovar_int(dev, "amsdu", &amsdu);
+		ok_atf = !bdrt_iovar_int(dev, "atf", &atf);
+		ok_twt = !bdrt_xtlv_enab(dev, "twt", WL_TWT_CMD_ENAB, &twt);
+		ok_he = !bdrt_xtlv_enab(dev, "he", WL_HE_CMD_ENAB, &he);
+		ok_eht = !bdrt_xtlv_enab(dev, "eht", WL_EHT_CMD_ENAB, &eht);
+		ok_dtim = !bdrt_iovar_int(dev, "bcn_li_dtim", &dtim_li);
+		ok_bcn = !bdrt_iovar_int(dev, "bcn_li_bcn", &bcn_li);
+		ok_psp = !bdrt_iovar_int(dev, "pspretend_retry_limit", &psp);
+		ok_pktc = !bdrt_iovar_int(dev, "pktc", &pktc);
+		ok_fc = !bdrt_iovar_int(dev, "fcache", &fcache);
+	}
 
 	char s_fb[16], s_txbf[16], s_bfe[16], s_bfr[16], s_imp[16], s_mu[16];
 	char s_ampdu[16], s_amsdu[16], s_atf[16], s_taf[16], s_twt[16], s_he[16], s_eht[16];

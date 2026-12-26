@@ -3,7 +3,7 @@
 /* Universal GET-only front-haul wireless client snapshot for CAP and RE.
  * Primary source is the NVRAM AP whitelist (wl_ifnames + wl[0-2]_ifname +
  * wl[0-2]_vifs, falling back to DIAG_SYS_NET only when unpopulated), filtered
- * by four-layer AP gating: (1) NVRAM role/bss_enabled/RE-scoped sta_phy_ifnames,
+ * by four-layer AP gating: (1) NVRAM radio/role/bss_enabled/RE-scoped sta_phy_ifnames,
  * (2) sysfs IFF_UP, (3) SIOCETHTOOL wl/dhd driver check, and (4) runtime radio
  * WLC_GET_UP == 1, "ap" == 1, and per-VIF "bss" (idx = -1) == 1. Excludes
  * backhaul STAs generically via WDS/DWDS/MAP flags and node MLDs, and never
@@ -178,6 +178,10 @@ static int bdc_nvram_ap_allowed(const char *dev)
 	if (!bdc_parse_wl_name(dev, &u, &s))
 		return 0;
 	char key[32];
+	snprintf(key, sizeof(key), "wl%d_radio", u);
+	const char *radio = nvram_get(key);
+	if (radio && !strcmp(radio, "0"))
+		return 0;
 	snprintf(key, sizeof(key), "%.15s_bss_enabled", dev);
 	const char *en = nvram_get(key);
 	if (en && !strcmp(en, "0"))

@@ -523,33 +523,56 @@ static void ap_info(FILE *out,char *dev)
     }
     fputc('\n',out);
 }
+static void air(FILE *out,int u) __attribute__((noinline));
 static void air(FILE *out,int u)
 {
-    char dev[24],path[96];
-    snprintf(dev,sizeof(dev),"wl%d",u);
-    ap_info(out,dev);
-    union {wl_chanim_stats_t s; char buf[1536];} data={0};
-    wl_chanim_stats_t req={0},*r=&data.s;
-    req.version=WL_CHANIM_STATS_VERSION_4;
-    req.count=1; req.buflen=sizeof(data);
-    int rc=wl_iovar_getbuf(dev,"chanim_stats",&req,offsetof(wl_chanim_stats_t,stats),r,sizeof(data));
-    chanim_stats_t *cs=r->stats;
-    if(rc || r->version!=req.version || r->count!=1 || r->buflen<sizeof(*r) ||
-       r->buflen>sizeof(data) || !cs->acc_ms)
-        fprintf(out,"CCA unit=%d unavailable rc=%d version=%u count=%u\n",u,rc,r->version,r->count);
-    else {
-        fprintf(out,"CCA unit=%d ctrl_chanspec=0x%04x stamp=%u acc_ms=%u bgnoise=%d glitch=%u badplcp=%u "
-                "bphy_glitch=%u bphy_badplcp=%u idle_raw=%u utilization_raw=%u txop_pct=%.2f obss_pct=%.2f acc_us=",
-                u,cs->chanspec,cs->timestamp,cs->acc_ms,cs->bgnoise,cs->glitchcnt,cs->badplcp,
-                cs->bphy_glitchcnt,cs->bphy_badplcp,cs->chan_idle,cs->channel_utilization,
-                cs->acc_ccastats[CCASTATS_TXOP]/(10.0*cs->acc_ms),cs->acc_ccastats[CCASTATS_OBSS]/(10.0*cs->acc_ms));
-        for(int i=0;i<CCASTATS_MAX;i++) fprintf(out,"%s%u",i?",":"",cs->acc_ccastats[i]);
-        fputc('\n',out);
+    char main_dev[24],vif_dev[24],cca_dev[24]="",path[96];
+    unsigned char vif_ready[16]={0};
+    snprintf(main_dev,sizeof(main_dev),"wl%d",u);
+    int main_ready=bdc_ap_iface_ready(main_dev);
+    for(int b=1;b<=15;b++){
+        snprintf(vif_dev,sizeof(vif_dev),"wl%d.%d",u,b);
+        snprintf(path,sizeof(path),BRIDGE_DIR "brif/%s",vif_dev);
+        if(!access(path,F_OK) && bdc_ap_iface_ready(vif_dev))
+            vif_ready[b]=1;
+    }
+    if(main_ready){
+        ap_info(out,main_dev);
+        strcpy(cca_dev,main_dev);
+    } else {
+        for(int b=1;b<=15;b++){
+            if(vif_ready[b]){
+                snprintf(cca_dev,sizeof(cca_dev),"wl%d.%d",u,b);
+                break;
+            }
+        }
+    }
+    if(!cca_dev[0]){
+        fprintf(out,"CCA unit=%d unavailable\n",u);
+    } else {
+        union {wl_chanim_stats_t s; char buf[1536];} data={0};
+        wl_chanim_stats_t req={0},*r=&data.s;
+        req.version=WL_CHANIM_STATS_VERSION_4;
+        req.count=1; req.buflen=sizeof(data);
+        int rc=wl_iovar_getbuf(cca_dev,"chanim_stats",&req,offsetof(wl_chanim_stats_t,stats),r,sizeof(data));
+        chanim_stats_t *cs=r->stats;
+        if(rc || r->version!=req.version || r->count!=1 || r->buflen<sizeof(*r) ||
+           r->buflen>sizeof(data) || !cs->acc_ms)
+            fprintf(out,"CCA unit=%d unavailable rc=%d version=%u count=%u\n",u,rc,r->version,r->count);
+        else {
+            fprintf(out,"CCA unit=%d ctrl_chanspec=0x%04x stamp=%u acc_ms=%u bgnoise=%d glitch=%u badplcp=%u "
+                    "bphy_glitch=%u bphy_badplcp=%u idle_raw=%u utilization_raw=%u txop_pct=%.2f obss_pct=%.2f acc_us=",
+                    u,cs->chanspec,cs->timestamp,cs->acc_ms,cs->bgnoise,cs->glitchcnt,cs->badplcp,
+                    cs->bphy_glitchcnt,cs->bphy_badplcp,cs->chan_idle,cs->channel_utilization,
+                    cs->acc_ccastats[CCASTATS_TXOP]/(10.0*cs->acc_ms),cs->acc_ccastats[CCASTATS_OBSS]/(10.0*cs->acc_ms));
+            for(int i=0;i<CCASTATS_MAX;i++) fprintf(out,"%s%u",i?",":"",cs->acc_ccastats[i]);
+            fputc('\n',out);
+        }
     }
     for(int b=1;b<=15;b++){
-        snprintf(dev,sizeof(dev),"wl%d.%d",u,b);
-        snprintf(path,sizeof(path),BRIDGE_DIR "brif/%s",dev);
-        if(!access(path,F_OK) && bdc_ap_iface_ready(dev)) ap_info(out,dev);
+        if(!vif_ready[b]) continue;
+        snprintf(vif_dev,sizeof(vif_dev),"wl%d.%d",u,b);
+        ap_info(out,vif_dev);
     }
 }
 
