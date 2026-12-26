@@ -206,6 +206,46 @@ def make_payload(tick: int, rssi6: int = -53, rtt_us: int = 2345, probe_running:
     }
 
 
+def make_two_link_payload(tick: int, rssi6: int = -53, rtt_us: int = 2345, include_counts: bool = True) -> dict:
+    payload = make_payload(tick, rssi6=rssi6, rtt_us=rtt_us)
+    node = payload["smart"]["nodes"][0]
+    node["expected"] = 7
+    node["reported_assoc"] = 3
+    node["effective_assoc"] = 3
+    node["effective_active"] = 3
+    node["assoc"] = 3
+    if include_counts:
+        node["expected_count"] = 3
+        node["reported_assoc_count"] = 2
+        node["effective_assoc_count"] = 2
+        node["effective_active_count"] = 2
+    node["links"] = node["links"][:2]
+    for link in node["links"]:
+        link["active"] = 3
+        link["assoc"] = 3
+    q = payload["queues"][0]
+    q["group"] = f"d{NODE.lower().replace(':', '')}-{MLD.lower().replace(':', '')}-3"
+    q["active_mask"] = 3
+    return payload
+
+
+def make_zero_or_legacy_payload(legacy: bool = False) -> dict:
+    payload = make_two_link_payload(0, include_counts=False)
+    node = payload["smart"]["nodes"][0]
+    if legacy:
+        node.pop("effective_active", None)
+        node["maps"] = "unknown"
+    else:
+        node["reported_assoc"] = 0
+        node["effective_assoc"] = 0
+        node["effective_active"] = 0
+        node["assoc"] = 0
+        node["maps"] = "unknown"
+    payload["queues"] = []
+    payload["probe"] = None
+    return payload
+
+
 def make_conflict_payload() -> dict:
     uptime = 2000
     return {
@@ -349,6 +389,13 @@ def make_context(browser, lang: str, viewport: dict, html_source: Path, payload_
     errors = []
     polls = {"n": 0}
     page.on("pageerror", lambda err: errors.append(str(err)))
+    page.on(
+        "console",
+        lambda msg: errors.append(f"console:{msg.text}")
+        if msg.type == "error"
+        and not ("Permissions policy violation: unload" in msg.text and "Main_WirelessDiag_Content.asp" in page.url)
+        else None,
+    )
 
     def route(req):
         r = req.request
@@ -400,6 +447,57 @@ def make_context(browser, lang: str, viewport: dict, html_source: Path, payload_
 def assert_no_bad_strings(text: str, label: str):
     for bad in BAD_STRINGS:
         assert bad not in text, f"unexpected {bad!r} in {label}: {text[:200]}"
+
+
+def assert_driver_mask_rows(page, expected_rows: dict, label: str) -> dict:
+    info = page.evaluate("""() => {
+        const overlay = document.querySelector('[data-bt10-modal="1"]');
+        const dlg = overlay.querySelector('[role="dialog"]');
+        const body = dlg.children[1];
+        const drv = dlg.querySelector('details[data-bt10-section="driver"]');
+        const rows = {};
+        for (const row of drv.querySelectorAll('[data-bt10-mask-row]')) {
+            const key = row.getAttribute('data-bt10-mask-row');
+            const lbl = row.children[0];
+            const val = row.querySelector('[data-bt10-kv-val="1"]');
+            const rr = row.getBoundingClientRect();
+            const lr = lbl.getBoundingClientRect();
+            const vr = val.getBoundingClientRect();
+            rows[key] = {
+                text: val.textContent,
+                rowScrollW: row.scrollWidth, rowClientW: row.clientWidth,
+                valScrollW: val.scrollWidth, valClientW: val.clientWidth,
+                rowW: rr.width,
+                lblTop: lr.top, lblBottom: lr.bottom, lblLeft: lr.left, lblRight: lr.right,
+                valTop: vr.top, valBottom: vr.bottom, valLeft: vr.left, valRight: vr.right,
+                valHeight: vr.height,
+            };
+        }
+        return {
+            open: !!(drv && drv.open),
+            drvScrollW: drv.scrollWidth, drvClientW: drv.clientWidth,
+            bodyScrollW: body.scrollWidth, bodyClientW: body.clientWidth,
+            docScrollW: document.documentElement.scrollWidth, innerW: window.innerWidth,
+            text: drv.innerText,
+            rows,
+        };
+    }""")
+    assert info["open"], f"{label}: driver details must be expanded"
+    assert_no_bad_strings(info["text"], f"{label}_driver_details")
+    assert info["drvScrollW"] <= info["drvClientW"], f"{label}: driver details overflow {info}"
+    assert info["bodyScrollW"] <= info["bodyClientW"], f"{label}: modal body overflow {info}"
+    assert info["docScrollW"] <= info["innerW"], f"{label}: document overflow {info}"
+    for key, expected_text in expected_rows.items():
+        assert key in info["rows"], f"{label}: missing mask row {key}, got {list(info['rows'].keys())}"
+        r = info["rows"][key]
+        assert r["text"] == expected_text, f"{label} [{key}]: expected {expected_text!r}, got {r['text']!r}"
+        assert r["rowScrollW"] <= r["rowClientW"] + 1, f"{label} [{key}]: row overflow {r}"
+        assert r["valScrollW"] <= r["valClientW"] + 1, f"{label} [{key}]: val overflow {r}"
+        assert r["valHeight"] <= 26.0, f"{label} [{key}]: mask value wrapped awkwardly (height={r['valHeight']}): {r}"
+        same_line = abs(r["lblTop"] - r["valTop"]) <= 6.0 and r["lblRight"] <= r["valLeft"] + 1.0
+        clean_stack = r["lblBottom"] <= r["valTop"] + 1.0
+        assert same_line or clean_stack, f"{label} [{key}]: label/value overlap or misaligned: {r}"
+    return info
 
 
 def measure_sidebar(page) -> dict:
@@ -502,6 +600,8 @@ def run_desktop_full_case(browser, lang: str, html_source: Path, metrics: dict, 
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()
     expect(dialog).to_contain_text("无线回程详情" if cn else "Wireless Backhaul Details")
+    expect(dialog).to_contain_text("无线回程链路详情" if cn else "Wireless backhaul links")
+    expect(dialog).not_to_contain_text("三频无线链路详情")
     expect(dialog).to_contain_text(NODE)
     expect(dialog).to_contain_text(MLD)
     expect(dialog).to_contain_text("0x07 / 0x07")
@@ -557,6 +657,13 @@ def run_desktop_full_case(browser, lang: str, html_source: Path, metrics: dict, 
     expect(driver_details).to_contain_text(
         "SCB 地址未回填（已由逐站核验）" if cn else "SCB address absent (STA-verified)"
     )
+    mask3 = "0x07 (3链: 6G+5G+2.4G)" if cn else "0x07 (3 links: 6G+5G+2.4G)"
+    assert_driver_mask_rows(page, {
+        "expected": mask3,
+        "reported_assoc": mask3,
+        "effective_assoc": mask3,
+        "effective_active": mask3,
+    }, f"desktop_3link_{lang}{tag}")
 
     page.evaluate("""() => {
         window.__overlayRef = document.querySelector('[data-bt10-modal="1"]');
@@ -680,6 +787,8 @@ def run_edge_disabled_and_missing_cases(browser, html_source: Path, metrics: dic
     sidebar.get_by_role("button", name="查看回程详情").click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text("无线回程链路详情")
+    expect(dialog).not_to_contain_text("三频无线链路详情")
     pills = page.evaluate("""() => Array.from(document.querySelectorAll('[data-bt10-verified-pill="1"]')).map(el => {
         const cs = getComputedStyle(el);
         return { text: el.textContent, tone: el.getAttribute('data-bt10-tone'), color: cs.color, bg: cs.backgroundColor };
@@ -692,6 +801,96 @@ def run_edge_disabled_and_missing_cases(browser, html_source: Path, metrics: dic
     metrics["missing_verified_tones"] = [p["tone"] for p in pills]
     assert not errors, errors
     context.close()
+
+    # 3. 0x00 mask boundary and legacy JSON missing effective_active (CN & EN).
+    for lang in ("CN", "EN"):
+        cn = lang == "CN"
+        mask3 = "0x07 (3链: 6G+5G+2.4G)" if cn else "0x07 (3 links: 6G+5G+2.4G)"
+        mask2 = "0x03 (2链: 6G+5G)" if cn else "0x03 (2 links: 6G+5G)"
+        mask0 = "0x00 (0链)" if cn else "0x00 (0 links)"
+        for legacy in (False, True):
+            context, page, errors = make_context(
+                browser, lang, {"width": 390, "height": 844}, html_source,
+                payload_fn=lambda n, leg=legacy: make_zero_or_legacy_payload(legacy=leg),
+                sidebar_width=None, online="1",
+            )
+            sidebar = page.locator('[data-bt10-card="1"]')
+            expect(sidebar).to_contain_text("无线回程监控" if cn else "Wireless backhaul")
+            sidebar.get_by_role("button", name="查看回程详情" if cn else "Backhaul Details").click()
+            dialog = page.get_by_role("dialog")
+            expect(dialog).to_be_visible()
+            expect(dialog).to_contain_text("无线回程链路详情" if cn else "Wireless backhaul links")
+            expect(dialog).not_to_contain_text("三频无线链路详情")
+            drv = dialog.locator('details[data-bt10-section="driver"]')
+            drv.locator("summary").click()
+            expected_rows = (
+                {"expected": mask3, "reported_assoc": mask2, "effective_assoc": mask2, "effective_active": "—"}
+                if legacy else
+                {"expected": mask3, "reported_assoc": mask0, "effective_assoc": mask0, "effective_active": mask0}
+            )
+            assert_driver_mask_rows(page, expected_rows, f"edge_{'legacy' if legacy else 'zero'}_{lang}")
+            assert not errors, errors
+            context.close()
+
+
+def run_two_link_mlo_cases(browser, html_source: Path, escaped_html: Path, metrics: dict):
+    for mode, lang, viewport, src, mobile in [
+        ("desktop_2link_CN", "CN", {"width": 1280, "height": 800}, html_source, False),
+        ("desktop_2link_EN", "EN", {"width": 1280, "height": 800}, html_source, False),
+        ("desktop_2link_CN_escaped", "CN", {"width": 1280, "height": 800}, escaped_html, False),
+        ("mobile_2link_CN_escaped", "CN", {"width": 390, "height": 844}, escaped_html, True),
+        ("mobile_2link_EN_escaped", "EN", {"width": 390, "height": 844}, escaped_html, True),
+    ]:
+        cn = lang == "CN"
+        context, page, errors = make_context(
+            browser, lang, viewport, src,
+            payload_fn=lambda n: make_two_link_payload(0, rssi6=-53, rtt_us=2345, include_counts=True),
+            sidebar_width=None, online="1", escaped_diag=(src == escaped_html),
+        )
+        sidebar = page.locator('[data-bt10-card="1"]')
+        expect(sidebar).to_contain_text("无线回程监控" if cn else "Wireless backhaul")
+        expect(sidebar).to_contain_text("双链 MLO" if cn else "Two links MLO")
+        sm = measure_sidebar(page)
+        assert_sidebar_metrics(sm, mode, max_height=370.0 if mobile else 360.0, mobile=mobile, expect_bands=2)
+
+        sidebar.get_by_role("button", name="查看回程详情" if cn else "Backhaul Details").click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        expect(dialog).to_contain_text("无线回程链路详情" if cn else "Wireless backhaul links")
+        expect(dialog).not_to_contain_text("三频无线链路详情")
+        expect(dialog).to_contain_text("0x03 / 0x03")
+
+        if not mobile:
+            align = page.evaluate("""() => {
+                const dlg = document.querySelector('[data-bt10-modal="1"] [role="dialog"]');
+                const heads = Array.from(dlg.querySelectorAll('[data-bt10-link-head="1"]')).map(el => el.getBoundingClientRect().height);
+                const firstBoxes = Array.from(dlg.querySelectorAll('[data-bt10-link-box="1"]')).map(el => el.offsetTop);
+                return { heads, firstBoxes };
+            }""")
+            assert len(align["heads"]) == 2 and len(align["firstBoxes"]) == 2, align
+            assert max(align["heads"]) - min(align["heads"]) == 0, f"{mode}: dual-band head delta != 0: {align}"
+            assert max(align["firstBoxes"]) - min(align["firstBoxes"]) == 0, f"{mode}: dual-band firstBox delta != 0: {align}"
+            metrics[f"{mode}_head_h_delta"] = 0
+            metrics[f"{mode}_first_box_offset_delta"] = 0
+
+        drv = dialog.locator('details[data-bt10-section="driver"]')
+        assert not drv.evaluate("el => el.open")
+        drv.locator("summary").click()
+        mask3 = "0x07 (3链: 6G+5G+2.4G)" if cn else "0x07 (3 links: 6G+5G+2.4G)"
+        mask2 = "0x03 (2链: 6G+5G)" if cn else "0x03 (2 links: 6G+5G)"
+        assert_driver_mask_rows(page, {
+            "expected": mask3,
+            "reported_assoc": mask2,
+            "effective_assoc": mask2,
+            "effective_active": mask2,
+        }, mode)
+        metrics[f"{mode}_mask_rows_ok"] = True
+
+        dialog.get_by_role("button", name="关闭" if cn else "Close").click()
+        expect(dialog).to_have_count(0)
+        assert page.evaluate("document.body.style.overflow") == "auto"
+        assert not errors, errors
+        context.close()
 
 
 def run_mobile_escaped_case(browser, lang: str, escaped_html: Path, metrics: dict):
@@ -710,6 +909,8 @@ def run_mobile_escaped_case(browser, lang: str, escaped_html: Path, metrics: dic
     open_btn.click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text("无线回程链路详情" if cn else "Wireless backhaul links")
+    expect(dialog).not_to_contain_text("三频无线链路详情")
 
     mob = page.evaluate("""() => {
         const overlay = document.querySelector('[data-bt10-modal="1"]');
@@ -740,6 +941,13 @@ def run_mobile_escaped_case(browser, lang: str, escaped_html: Path, metrics: dic
     # Verify 4 s polling also works on the Makefile-escaped copy.
     driver_details = dialog.locator('details[data-bt10-section="driver"]')
     driver_details.locator("summary").click()
+    mask3 = "0x07 (3链: 6G+5G+2.4G)" if cn else "0x07 (3 links: 6G+5G+2.4G)"
+    assert_driver_mask_rows(page, {
+        "expected": mask3,
+        "reported_assoc": mask3,
+        "effective_assoc": mask3,
+        "effective_active": mask3,
+    }, f"mobile_3link_escaped_{lang}")
     page.evaluate("""() => {
         window.__overlayRef = document.querySelector('[data-bt10-modal="1"]');
         const body = window.__overlayRef.querySelector('[role="dialog"]').children[1];
@@ -775,6 +983,7 @@ if __name__ == "__main__":
             run_desktop_full_case(browser, "CN", escaped_html, metrics, escaped_diag=True, tag="_escaped")
             run_narrow_300_cases(browser, src_html, metrics)
             run_edge_disabled_and_missing_cases(browser, src_html, metrics)
+            run_two_link_mlo_cases(browser, src_html, escaped_html, metrics)
             run_mobile_escaped_case(browser, "CN", escaped_html, metrics)
             run_mobile_escaped_case(browser, "EN", escaped_html, metrics)
             browser.close()

@@ -332,7 +332,8 @@ refresh7(smart7,[port,{...port,group:'d0211223344bc-0211223344bb-3',dev:'other'}
 // Sidebar compactly reflects verified MLO, shaping rate, and peer RTT / P95.
 for (const value of ['Two links MLO','84 Mbps','2.345 ms / 6.543 ms','6 GHz','5 GHz','CH 37 · 320M','-57 dBm'])
     assert(host.textContent.includes(value), 'sidebar missing: ' + value);
-for(const value of ['Two links','Verified per link','0.00032 / 0','0x03 / 0x03 / 0x03',
+for(const value of ['Two links','Verified per link','0.00032 / 0','Wireless backhaul links',
+    'Local link map','Verified assoc.','Verified active','0x03 (2 links: 5G+6G)',
     '2.5%','1–2, 55','1 / 2 / 1','CPU3 51','-47 dBm','2.934 ms','On / 5 / 12',
     'Group peer probe','wds0.1','2.345 ms / 6.543 ms / 8','199000 / 200000','99%',
     '5432 / 7','5678 μs','84 Mbps']) assert(modal().textContent.includes(value), 'modal missing: ' + value);
@@ -382,13 +383,14 @@ for(const value of ['SCB peer mismatch','1 / 3','5 / 0 / 1','2 / 1 / 0','17 / 30
     'P99 / peak','116.912 ms','71, 81']) assert(modal().textContent.includes(value), 'modal missing: ' + value);
 assert.doesNotMatch(modal().textContent,/Verified queue coverage|Three links|NaN|undefined/);
 const filled8={...smart7,links:[{...primary8,sample_frames:38,sample_ready:1,sample_ms:6100},
-    {...full,id:1,unit:1,verified:1,msi:'sta',tid_src:'peer',tx_bytes:375}]};
+    {...full,id:1,unit:1,band:5,verified:1,msi:'sta',tid_src:'peer',tx_bytes:375}]};
 // A local third radio does not invalidate a verified two-link peer.
 const peerPair={...filled8,expected:7,reported_assoc:3,maps:'full',links:[
     filled8.links[0],{...filled8.links[1],lookup:'auth'}]};
 refresh7(peerPair,[observer8]);
 assert.match(modal().textContent,/Two links/);
-assert.match(modal().textContent,/0x07 \/ 0x03 \/ 0x03/);
+assert(modal().textContent.includes('0x07 (3 links: 6G+5G+2.4G)'));
+assert(modal().textContent.includes('0x03 (2 links: 6G+5G)'));
 assert.match(modal().textContent,/Authenticated list/);
 assert.doesNotMatch(modal().textContent,/Three links|Verified queue coverage/);
 const missingPair = {...peerPair,reason:'msi_missing',maps:'unknown',effective_assoc:undefined,
@@ -429,6 +431,69 @@ refresh7(filled8,[{...active8,coexist:4,rate_kbit:0,cov30:56,direct:509}],{...p8
 assert.match(modal().textContent,/Coverage failed/);
 assert.match(modal().textContent,/HTB direct packets Δ 509/);
 assert.doesNotMatch(modal().textContent,/58 \/ 59 \/ 2|Verified queue coverage/);
+
+// Stage 2A: maskLabel formatting, 2-link / 3-link / 0x00 / legacy JSON compatibility (EN).
+const bt10Links2 = [{...primary8, id:0, unit:0, band:6, verified:1, msi:'primary'},
+    {...full, id:1, unit:1, band:5, verified:1, msi:'secondary', tx_bytes:375}];
+const bt10Links3 = [...bt10Links2, {...full, id:2, unit:2, band:2, verified:1, msi:'secondary', tx_bytes:120}];
+const mlEn = ctx.bt10Backhaul.maskLabel;
+assert.equal(mlEn(0, {links:bt10Links2}), '0x00 (0 links)');
+assert.equal(mlEn('0x00', {links:bt10Links2}), '0x00 (0 links)');
+assert.equal(mlEn('0', null), '0x00 (0 links)');
+assert.equal(mlEn(1, {links:bt10Links2}), '0x01 (1 link: 6G)');
+assert.equal(mlEn('0x1', {links:bt10Links2}), '0x01 (1 link: 6G)');
+assert.equal(mlEn(3, {links:bt10Links2}), '0x03 (2 links: 6G+5G)');
+assert.equal(mlEn('0x03', {links:bt10Links2}, 2), '0x03 (2 links: 6G+5G)');
+assert.equal(mlEn(3, {links:bt10Links2}, 9), '0x03 (2 links: 6G+5G)');
+assert.equal(mlEn(7, {links:bt10Links2}), '0x07 (3 links: 6G+5G+2.4G)');
+assert.equal(mlEn('0X07', null), '0x07 (3 links: 6G+5G+2.4G)');
+assert.equal(mlEn(5, {links:bt10Links3}), '0x05 (2 links: 6G+2.4G)');
+assert.equal(mlEn(8, {links:bt10Links3}), '0x08 (1 link: L3)');
+assert.equal(mlEn(3, {links:[{id:0, band:'5 GHz'}, {id:1, band:'6G'}]}), '0x03 (2 links: 5G+6G)');
+for (const badMask of [null, undefined, NaN, -1, 1.5, '', '0x', '0xgg', '<img>', {}, true])
+    assert.equal(mlEn(badMask, {links:bt10Links2}), '—', 'invalid mask must fallback safely: ' + String(badMask));
+
+const maskRowVal = key => {
+    const r = findAll(modal(), el => el['data-bt10-mask-row'] === key)[0];
+    assert(r, 'missing mask row: ' + key);
+    return findAll(r, el => el['data-bt10-kv-val'] === '1')[0].textContent;
+};
+// Real-device 2-link MLO (with new *_count fields).
+const twoLinkNode = {...snapshot, expected:7, expected_count:3, reported_assoc:3, reported_assoc_count:2,
+    effective_assoc:3, effective_assoc_count:2, effective_active:3, effective_active_count:2,
+    maps:'full', scb:'scb_zero', reason:'ready', links:bt10Links2};
+refresh7(twoLinkNode, [observer8]);
+assert(modal().textContent.includes('Wireless backhaul links'));
+assert.equal(maskRowVal('expected'), '0x07 (3 links: 6G+5G+2.4G)');
+assert.equal(maskRowVal('reported_assoc'), '0x03 (2 links: 6G+5G)');
+assert.equal(maskRowVal('effective_assoc'), '0x03 (2 links: 6G+5G)');
+assert.equal(maskRowVal('effective_active'), '0x03 (2 links: 6G+5G)');
+assert.doesNotMatch(modal().textContent, /NaN|undefined/);
+
+// 3-link MLO (0x07).
+const threeLinkNode = {...twoLinkNode, reported_assoc:7, reported_assoc_count:3,
+    effective_assoc:7, effective_assoc_count:3, effective_active:7, effective_active_count:3, links:bt10Links3};
+refresh7(threeLinkNode, [observer8]);
+assert(modal().textContent.includes('Wireless backhaul links'));
+assert(modal().textContent.includes('Three links'));
+for (const k of ['expected', 'reported_assoc', 'effective_assoc', 'effective_active'])
+    assert.equal(maskRowVal(k), '0x07 (3 links: 6G+5G+2.4G)');
+
+// 0x00 boundary.
+refresh7({...twoLinkNode, reported_assoc:0, reported_assoc_count:0, effective_assoc:0, effective_assoc_count:0,
+    effective_active:0, effective_active_count:0, maps:'unknown'}, [observer8]);
+assert.equal(maskRowVal('expected'), '0x07 (3 links: 6G+5G+2.4G)');
+assert.equal(maskRowVal('reported_assoc'), '0x00 (0 links)');
+assert.equal(maskRowVal('effective_assoc'), '0x00 (0 links)');
+assert.equal(maskRowVal('effective_active'), '0x00 (0 links)');
+
+// Legacy JSON missing effective_active and *_count fields.
+refresh7({...snapshot, expected:7, reported_assoc:3, effective_assoc:3, maps:'unknown', links:bt10Links2}, [observer8]);
+assert.equal(maskRowVal('expected'), '0x07 (3 links: 6G+5G+2.4G)');
+assert.equal(maskRowVal('reported_assoc'), '0x03 (2 links: 6G+5G)');
+assert.equal(maskRowVal('effective_assoc'), '0x03 (2 links: 6G+5G)');
+assert.equal(maskRowVal('effective_active'), '—');
+assert.doesNotMatch(modal().textContent, /NaN|undefined/);
 
 // Replay the MLO diagnostic card. Its Tx/Rx are from the node's perspective.
 const legacy = part('function network_set_backhaul_info(', 'function network_set_fronthaul_info(');
@@ -495,11 +560,52 @@ assert.match(host.textContent,/查看回程详情/);
 assert.equal(host.links()[0].textContent,'无线诊断导出');
 openDetails();
 assert.match(modal().textContent,/无线回程详情/);
+assert.match(modal().textContent,/无线回程链路详情/);
+assert.doesNotMatch(modal().textContent,/三频无线链路详情/);
 assert.match(modal().textContent,/底层驱动核验与说明/);
 assert.match(modal().textContent,/未取得 SCB 统计/);
 assert.match(modal().textContent,/页面不累加多链/);
 assert.match(modal().textContent,/TID 下行/);
 assert.match(modal().textContent,/全局启用调度/);
+
+// Stage 2A: CN maskLabel unit + 2-link / 3-link / 0x00 / legacy JSON modal checks.
+const mlCn = ctx.bt10Backhaul.maskLabel;
+assert.equal(mlCn(0, {links:bt10Links2}), '0x00 (0链)');
+assert.equal(mlCn('0x00', null), '0x00 (0链)');
+assert.equal(mlCn(1, {links:bt10Links2}), '0x01 (1链: 6G)');
+assert.equal(mlCn(3, {links:bt10Links2}), '0x03 (2链: 6G+5G)');
+assert.equal(mlCn('0x03', {links:bt10Links2}, 2), '0x03 (2链: 6G+5G)');
+assert.equal(mlCn(7, {links:bt10Links2}), '0x07 (3链: 6G+5G+2.4G)');
+assert.equal(mlCn(7, {links:bt10Links3}, 3), '0x07 (3链: 6G+5G+2.4G)');
+assert.equal(mlCn(8, {links:bt10Links3}), '0x08 (1链: L3)');
+assert.equal(mlCn(undefined, {links:bt10Links2}), '—');
+
+refresh7(twoLinkNode, [observer8]);
+assert(modal().textContent.includes('无线回程链路详情'));
+assert.doesNotMatch(modal().textContent, /三频无线链路详情|NaN|undefined/);
+assert.equal(maskRowVal('expected'), '0x07 (3链: 6G+5G+2.4G)');
+assert.equal(maskRowVal('reported_assoc'), '0x03 (2链: 6G+5G)');
+assert.equal(maskRowVal('effective_assoc'), '0x03 (2链: 6G+5G)');
+assert.equal(maskRowVal('effective_active'), '0x03 (2链: 6G+5G)');
+
+refresh7(threeLinkNode, [observer8]);
+assert(modal().textContent.includes('无线回程链路详情'));
+for (const k of ['expected', 'reported_assoc', 'effective_assoc', 'effective_active'])
+    assert.equal(maskRowVal(k), '0x07 (3链: 6G+5G+2.4G)');
+
+refresh7({...twoLinkNode, reported_assoc:0, reported_assoc_count:0, effective_assoc:0, effective_assoc_count:0,
+    effective_active:0, effective_active_count:0, maps:'unknown'}, [observer8]);
+assert.equal(maskRowVal('reported_assoc'), '0x00 (0链)');
+assert.equal(maskRowVal('effective_assoc'), '0x00 (0链)');
+assert.equal(maskRowVal('effective_active'), '0x00 (0链)');
+
+refresh7({...snapshot, expected:7, reported_assoc:3, effective_assoc:3, maps:'unknown', links:bt10Links2}, [observer8]);
+assert.equal(maskRowVal('expected'), '0x07 (3链: 6G+5G+2.4G)');
+assert.equal(maskRowVal('reported_assoc'), '0x03 (2链: 6G+5G)');
+assert.equal(maskRowVal('effective_assoc'), '0x03 (2链: 6G+5G)');
+assert.equal(maskRowVal('effective_active'), '—');
+assert.doesNotMatch(modal().textContent, /NaN|undefined/);
+
 assert.equal(mlo({rssi5g:'-81'}).quality_text,'弱');
 host.root = false; tick();
 assert(!timers.size && !host.children.length && !modal());

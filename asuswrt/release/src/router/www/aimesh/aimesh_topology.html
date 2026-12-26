@@ -1382,6 +1382,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		add(line, label, hint + ";flex:0 1 auto;min-width:0");
 		const val = add(line, value, "margin-left:auto;text-align:right;overflow-wrap:anywhere;word-break:break-word;max-width:100%;font-variant-numeric:tabular-nums;font-weight:500;color:#e8f0f4");
 		val.setAttribute("data-bt10-kv-val", "1");
+		return line;
 	}
 	function trend(parent, history){
 		if(!Array.isArray(history) || !history.length) return;
@@ -1428,6 +1429,53 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	const linkState = (bits, id) => integer(bits,255) && integer(id,7) ? state((bits >> id) & 1) : "—";
 	const millis = v => integer(v,2000000) && v > 0 ? v/1000 + " ms" : "—";
 	const bandName = b => b === 2 ? "2.4" : [5,6].includes(b) ? String(b) : "—";
+	function parseMask(bits){
+		let n = null;
+		if(typeof bits === "number"){
+			if(Number.isSafeInteger(bits) && bits >= 0 && bits <= 0xffff) n = bits;
+		} else if(typeof bits === "string"){
+			const s = bits.trim();
+			if(/^0x[0-9a-f]+$/i.test(s)) n = parseInt(s.slice(2), 16);
+			else if(/^[0-9]+$/.test(s)) n = Number(s);
+			if(!Number.isSafeInteger(n) || n < 0 || n > 0xffff) n = null;
+		}
+		return n;
+	}
+	function compactBand(b){
+		if(b === 6 || b === "6") return "6G";
+		if(b === 5 || b === "5") return "5G";
+		if(b === 2 || b === 2.4 || b === "2" || b === "2.4") return "2.4G";
+		if(typeof b === "string"){
+			const s = b.trim().toUpperCase().replace(/\s+/g, "");
+			if(s === "6G" || s === "6GHZ") return "6G";
+			if(s === "5G" || s === "5GHZ") return "5G";
+			if(s === "2G" || s === "2.4G" || s === "2.4GHZ") return "2.4G";
+		}
+		return "";
+	}
+	function maskLabel(bits, node, hintCount){
+		const n = parseMask(bits);
+		if(n === null) return "—";
+		const hex = "0x" + n.toString(16).padStart(2, "0");
+		const ids = [];
+		for(let i = 0; i < 16; i++){
+			if(n & (1 << i)) ids.push(i);
+		}
+		const cnt = integer(hintCount, 16) && hintCount === ids.length ? hintCount : ids.length;
+		if(!cnt) return hex + " (" + text("0链", "0 links") + ")";
+		const fallback = {0:"6G", 1:"5G", 2:"2.4G"};
+		const bandMap = {};
+		if(node && Array.isArray(node.links)){
+			node.links.forEach(l => {
+				if(!l || typeof l !== "object" || !integer(l.id, 15)) return;
+				const tag = compactBand(l.band);
+				if(tag && !Object.prototype.hasOwnProperty.call(bandMap, l.id)) bandMap[l.id] = tag;
+			});
+		}
+		const labels = ids.map(i => Object.prototype.hasOwnProperty.call(bandMap, i) ? bandMap[i] :
+			(Object.prototype.hasOwnProperty.call(fallback, i) ? fallback[i] : "L" + i));
+		return hex + " (" + text(cnt + "链", cnt === 1 ? "1 link" : cnt + " links") + ": " + labels.join("+") + ")";
+	}
 	const rssiColor = dbm => dbm === null ? "#9fb2be" : dbm < -80 ? "#f28b82" : dbm <= -70 ? "#f6bd6b" : "#6ee7a8";
 	function mode(mcs,nss,gi){
 		return [integer(mcs,15) ? mcs : "—", integer(nss,4) && nss ? nss : "—",
@@ -1624,9 +1672,15 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		if(ctx.node && ctx.ev){
 			const node = ctx.node, ev = ctx.ev;
 			row(inner, text("归并方式 / SCB", "Map source / SCB"), pair(ev.sourceText, ev.scbText));
-			if(integer(ev.raw,255)) row(inner, text("主接口 MSI 关联报告", "Primary MSI association"), mask(ev.raw));
-			row(inner, text("本机链路 / 核实关联 / 核实活动", "Local / verified assoc. / active"),
-				[ev.expected, node.effective_assoc, ev.bits].map(mask).join(" / "));
+			row(inner, text("本机链路位图", "Local link map"),
+				maskLabel(ev.expected, node, node.expected_count)).setAttribute("data-bt10-mask-row", "expected");
+			if(parseMask(ev.raw) !== null)
+				row(inner, text("主接口 MSI 关联报告", "Primary MSI association"),
+					maskLabel(ev.raw, node, node.reported_assoc_count)).setAttribute("data-bt10-mask-row", "reported_assoc");
+			row(inner, text("核实关联位图", "Verified assoc."),
+				maskLabel(node.effective_assoc, node, node.effective_assoc_count)).setAttribute("data-bt10-mask-row", "effective_assoc");
+			row(inner, text("核实活动位图", "Verified active"),
+				maskLabel(ev.bits, node, node.effective_active_count)).setAttribute("data-bt10-mask-row", "effective_active");
 			row(inner, text("关联 (MSI) / 活动 (SCB) 位图", "Associated (MSI) / active (SCB) maps"), pair(mask(node.assoc), mask(node.active)));
 			if(integer(node.scb_tries) && node.scb_tries){
 				row(inner, text("SCB 查询 / 精确匹配 / 未知对端", "SCB reads / exact / foreign"),
@@ -1667,7 +1721,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		if(!ctx.node || !Array.isArray(ctx.node.links) || !ctx.node.links.length) return;
 		const node = ctx.node;
 		const wrap = add(parent, "", "margin-top:12px");
-		add(wrap, text("三频无线链路详情", "Wireless backhaul links"), title + ";margin-bottom:8px");
+		add(wrap, text("无线回程链路详情", "Wireless backhaul links"), title + ";margin-bottom:8px");
 		const grid = add(wrap, "", "display:grid;grid-template-columns:repeat(auto-fit,minmax(265px,1fr));gap:12px");
 		const lookups = {
 			assoc:text("关联名单","Association list"),auth:text("认证名单","Authenticated list"),
@@ -2289,7 +2343,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		};
 		poll(v);
 	}
-	return {quality,select,close,station};
+	return {quality,select,close,station,maskLabel};
 })() : null;
 // BT10_BACKHAUL_END
 function display_network_block(){
