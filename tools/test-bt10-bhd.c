@@ -11,7 +11,10 @@
 #include <net/if.h>
 #define BH_SYS "net"
 #define BH_STATE "state"
-#define BH_ACCEL_TEST
+#define BH_PKTFWD_DHD "pktfwd_dhd"
+#define BH_PKTFWD_WL "pktfwd_wl"
+#define BH_EBTABLES "./mock-ebtables"
+#define BH_FC "./mock-fc"
 static unsigned fake_index(const char *dev);
 #define if_nametoindex fake_index
 #include <sys/socket.h>
@@ -31,23 +34,95 @@ static struct bh_port ports[] = {
 };
 static char *qos_enable="1",*qos_type="1";
 static unsigned reject, nports, step, conflict, drops, sets, changes, bypass;
-static int mock_ebt_jump, mock_ebt_rules, mock_pktfwd=1, mock_fc_flushes, mock_ebt_teardowns;
-static char mock_flushed_dev[16], mock_ebt_devs[BH_PORTS][16];
-static int ebt_has_jump(void) { return mock_ebt_jump; }
-static void pktfwd_set(int enable) { mock_pktfwd = enable; }
-static void fc_flush_if(const char *dev) { mock_fc_flushes++; snprintf(mock_flushed_dev, sizeof(mock_flushed_dev), "%s", dev); }
-static void ebt_apply_rules(const char *const devs[], int ndev)
+
+static void write_file_str(const char *path, const char *s, mode_t mode)
 {
-	mock_ebt_jump = 1;
-	mock_ebt_rules = ndev;
-	for (int i = 0; i < ndev && i < BH_PORTS; i++)
-		snprintf(mock_ebt_devs[i], sizeof(mock_ebt_devs[i]), "%s", devs[i]);
+	FILE *fp = fopen(path, "w");
+	assert(fp);
+	fputs(s, fp);
+	assert(!fclose(fp));
+	if (mode) assert(!chmod(path, mode));
 }
-static void ebt_teardown(void)
+
+static void read_file_str(const char *path, char *buf, size_t cap)
 {
-	mock_ebt_jump = 0;
-	mock_ebt_rules = 0;
-	mock_ebt_teardowns++;
+	FILE *fp = fopen(path, "r");
+	buf[0] = 0;
+	if (!fp) return;
+	size_t n = fread(buf, 1, cap - 1, fp);
+	buf[n] = 0;
+	fclose(fp);
+}
+
+static unsigned count_lines(const char *path)
+{
+	FILE *fp = fopen(path, "r");
+	unsigned n = 0;
+	int c;
+	if (!fp) return 0;
+	while ((c = fgetc(fp)) != EOF) if (c == '\n') n++;
+	fclose(fp);
+	return n;
+}
+
+static void setup_accel_mocks(const char *dhd_val, const char *wl_val)
+{
+	unlink("ebt.post"); unlink("ebt.skip"); unlink("ebt.policy");
+	unlink("ebt.log"); unlink("ebt.inserts"); unlink("ebt.pad");
+	unlink("ebt.fd8_leaked"); unlink("fc.log"); unlink(ACCEL_STATE);
+	write_file_str("ebt.post", "", 0600);
+	write_file_str("ebt.inserts", "", 0600);
+	write_file_str("fc.log", "", 0600);
+	write_file_str(BH_PKTFWD_DHD, dhd_val, 0600);
+	write_file_str(BH_PKTFWD_WL, wl_val, 0600);
+	write_file_str(BH_EBTABLES,
+		"#!/bin/sh\n"
+		"if [ -e /proc/self/fd/8 ]; then echo leaked > ebt.fd8_leaked; exit 99; fi\n"
+		"echo \"$*\" >> ebt.log\n"
+		"case \"$*\" in\n"
+		"  \"-t nat -N BT10_BH_SKIP -P RETURN\")\n"
+		"    [ ! -e ebt.skip ] || exit 1\n"
+		"    : > ebt.skip; echo RETURN > ebt.policy; exit 0 ;;\n"
+		"  \"-t nat -P BT10_BH_SKIP \"*)\n"
+		"    [ -e ebt.skip ] || exit 1\n"
+		"    echo \"$5\" > ebt.policy; exit 0 ;;\n"
+		"  \"-t nat -F BT10_BH_SKIP\")\n"
+		"    [ -e ebt.skip ] || exit 1\n"
+		"    : > ebt.skip; exit 0 ;;\n"
+		"  \"-t nat -A BT10_BH_SKIP -o \"*\" -j SKIPLOG\")\n"
+		"    [ -e ebt.skip ] || exit 1\n"
+		"    echo \"-o $6 -j SKIPLOG\" >> ebt.skip; exit 0 ;;\n"
+		"  \"-t nat -I POSTROUTING 1 -j BT10_BH_SKIP\")\n"
+		"    echo INSERT >> ebt.inserts\n"
+		"    printf '%s\\n' '-j BT10_BH_SKIP' > ebt.post.tmp\n"
+		"    cat ebt.post >> ebt.post.tmp 2>/dev/null || true\n"
+		"    mv ebt.post.tmp ebt.post; exit 0 ;;\n"
+		"  \"-t nat -D POSTROUTING -j BT10_BH_SKIP\")\n"
+		"    grep -qx -- '-j BT10_BH_SKIP' ebt.post || exit 1\n"
+		"    awk '!d && $0==\"-j BT10_BH_SKIP\" {d=1; next} {print}' ebt.post > ebt.post.tmp\n"
+		"    mv ebt.post.tmp ebt.post; exit 0 ;;\n"
+		"  \"-t nat -X BT10_BH_SKIP\")\n"
+		"    [ -e ebt.skip ] || exit 1\n"
+		"    rm -f ebt.skip ebt.policy; exit 0 ;;\n"
+		"  \"-t nat -L POSTROUTING\")\n"
+		"    echo 'Bridge table: nat'\n"
+		"    echo 'Bridge chain: POSTROUTING, entries: 1, policy: ACCEPT'\n"
+		"    [ ! -f ebt.pad ] || cat ebt.pad\n"
+		"    cat ebt.post 2>/dev/null || true\n"
+		"    exit 0 ;;\n"
+		"  \"-t nat -L BT10_BH_SKIP\")\n"
+		"    [ -e ebt.skip ] || exit 1\n"
+		"    pol=$(cat ebt.policy 2>/dev/null || echo ACCEPT)\n"
+		"    echo 'Bridge table: nat'\n"
+		"    echo \"Bridge chain: BT10_BH_SKIP, entries: 1, policy: $pol\"\n"
+		"    cat ebt.skip; exit 0 ;;\n"
+		"esac\n"
+		"exit 1\n", 0755);
+	write_file_str(BH_FC,
+		"#!/bin/sh\n"
+		"if [ -e /proc/self/fd/8 ]; then echo leaked > ebt.fd8_leaked; exit 99; fi\n"
+		"echo \"$*\" >> fc.log\n"
+		"exit 0\n", 0755);
 }
 static uint64_t total[3];
 static struct bh_qstat stats[3];
@@ -320,35 +395,139 @@ int main(int argc,char **argv)
 	struct echo pkt={.type=8,.id=53,.seq=28};
 	pkt.sum=checksum(&pkt,sizeof(pkt)); assert(!checksum(&pkt,sizeof(pkt)));
 	pkt.seq++; assert(checksum(&pkt,sizeof(pkt)));
+	/* 1. Hold real lease on fd 8 and verify FD_CLOEXEC + child /proc/self/fd/8 isolation. */
+	int lease_fd = open(BH_STATE ".lease", O_CREAT | O_RDWR, 0600);
+	assert(lease_fd >= 0);
+	if (lease_fd != 8) {
+		assert(dup2(lease_fd, 8) == 8);
+		close(lease_fd);
+	}
+	assert(lease());
+	assert(fcntl(8, F_GETFD) & FD_CLOEXEC);
+
+	/* 2. Observing zero-write pktfwd verification (using 5-byte sentinels "0001\n"). */
+	setup_accel_mocks("0001\n", "0001\n");
 	nports=3; step=1;
-	mock_ebt_jump=0; mock_ebt_rules=0; mock_pktfwd=1; mock_fc_flushes=0; mock_ebt_teardowns=0;
+	bh_accel_cleanup(); /* startup cleanup while observing & no .accel file */
 	for (int j=0;j<4;j++) window(1,0);
-	/* Observing stage: 100% hardware acceleration kept intact. */
-	assert(!mock_ebt_jump && mock_pktfwd==1 && mock_fc_flushes==0);
+	{
+		char d[32], w[32];
+		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
+		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
+		assert(!strcmp(d, "0001\n") && !strcmp(w, "0001\n"));
+		assert(!ebt_has_jump() && count_lines("fc.log") == 0);
+		assert(access(ACCEL_STATE, F_OK) != 0);
+	}
+
+	/* 3. First transition into shaping saves original values in .accel, writes pktfwd=0,
+	 *    installs BT10_BH_SKIP (-P RETURN), flushes FlowCache per-dev, and does NOT leak fd 8. */
 	for (int j=0;j<4;j++) window(0,0);
 	assert(stats[0].owned && !stats[1].owned && stats[2].owned);
-	/* Active shaping triggered Mode B bypass: BT10_BH_SKIP + pktfwd=0 + fc flush! */
-	assert(mock_ebt_jump==1 && mock_ebt_rules==2 && mock_pktfwd==0 && mock_fc_flushes==2);
-	/* Simulate qos.c/lan.c flushing ebtables -t nat -F: bh_accel_heal() restores jump! */
-	mock_ebt_jump=0;
-	bh_accel_heal();
-	assert(mock_ebt_jump==1 && mock_ebt_rules==2 && mock_pktfwd==0);
+	assert(access("ebt.fd8_leaked", F_OK) != 0);
+	assert(ebt_has_jump() && count_lines("ebt.skip") == 2 && count_lines("fc.log") == 2);
+	assert(pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 0);
+	{
+		char acc[64];
+		read_file_str(ACCEL_STATE, acc, sizeof(acc));
+		assert(!strcmp(acc, "dhd=1 wl=1\n"));
+	}
+
+	/* 4. Active port addition/removal must NOT re-write pktfwd=0 (no global D3LUT flush). */
+	write_file_str(BH_PKTFWD_DHD, "0000\n", 0600);
+	write_file_str(BH_PKTFWD_WL, "0000\n", 0600);
 	assert(stats[2].rate==7360000 && total[2]>UINT32_MAX);
 	for (int j=0;j<20;j++) window(0,0);
 	assert(sets==3 && changes>0 && !drops && stats[1].owned);
+	{
+		char d[32], w[32];
+		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
+		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
+		assert(!strcmp(d, "0000\n") && !strcmp(w, "0000\n"));
+		assert(count_lines("ebt.skip") == 3);
+	}
+
+	/* 5. >8 KiB POSTROUTING output must drain cleanly without SIGPIPE or duplicate inserts. */
+	{
+		FILE *pad = fopen("ebt.pad", "w");
+		assert(pad);
+		for (int k = 0; k < 220; k++)
+			fprintf(pad, "-s 02:00:00:00:%02x:%02x -j CONTINUE --padding-rule-for-large-nat-table\n",
+				(k >> 8) & 0xff, k & 0xff);
+		assert(!fclose(pad));
+		unsigned before_ins = count_lines("ebt.inserts");
+		assert(before_ins == 1);
+		for (int k = 0; k < 4; k++) {
+			assert(ebt_has_jump());
+			bh_accel_heal();
+		}
+		assert(count_lines("ebt.inserts") == before_ins);
+		unlink("ebt.pad");
+	}
+
+	/* 6. BT10_BH_SKIP chain emptied/wrong-policy while POSTROUTING jump remains -> self-heals! */
+	{
+		unsigned before_fc = count_lines("fc.log");
+		write_file_str("ebt.skip", "", 0600);
+		write_file_str("ebt.policy", "ACCEPT\n", 0600);
+		bh_accel_heal();
+		char pol[32];
+		read_file_str("ebt.policy", pol, sizeof(pol));
+		assert(!strcmp(pol, "RETURN\n") && count_lines("ebt.skip") == 3);
+		assert(count_lines("fc.log") == before_fc + 3);
+		assert(links[0].flush_grace == 1 && links[1].flush_grace == 1 && links[2].flush_grace == 1);
+		links[0].flush_grace = links[1].flush_grace = links[2].flush_grace = 0;
+	}
+
+	/* Also heal qos.c/lan.c full nat flush (POSTROUTING jump deleted). */
+	write_file_str("ebt.post", "", 0600);
+	bh_accel_heal();
+	assert(ebt_has_jump() && count_lines("ebt.skip") == 3);
+	links[0].flush_grace = links[1].flush_grace = links[2].flush_grace = 0;
+
 	bypass=1; window(0,0); assert(!stats[0].owned && drops==1);
 	conflict=2; window(0,0);
 	assert(!stats[1].owned && stats[2].owned);
 	window(0,1); assert(drops==3);
-	/* All links returned to observing: BT10_BH_SKIP removed & pktfwd restored to 1! */
-	assert(!mock_ebt_jump && mock_ebt_rules==0 && mock_pktfwd==1);
+	/* All links returned to observing: BT10_BH_SKIP removed, .accel deleted & pktfwd restored to 1! */
+	assert(!ebt_has_jump() && access("ebt.skip", F_OK) != 0 && access(ACCEL_STATE, F_OK) != 0);
+	assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && pktfwd_read(BH_PKTFWD_WL) == 1);
+
+	/* 7. Preset pktfwd=0 preserved (0 writes on enter, 0 writes on exit, never flipped to 1). */
 	memset(links,0,sizeof(links)); conflict=bypass=0;
+	setup_accel_mocks("0000\n", "0000\n");
 	for(int j=0;j<24;j++) window(0,0);
-	assert(sets==6 && mock_ebt_jump==1 && mock_pktfwd==0);
-	/* Topology withdrawal removes the original queues & restores hw accel even without RTT. */
-	nports=0; assert(!tick(stdout)); assert(drops==6 && !mock_ebt_jump && mock_pktfwd==1);
+	assert(sets==6 && ebt_has_jump());
+	{
+		char d[32], w[32], acc[64];
+		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
+		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
+		read_file_str(ACCEL_STATE, acc, sizeof(acc));
+		assert(!strcmp(d, "0000\n") && !strcmp(w, "0000\n") && !strcmp(acc, "dhd=0 wl=0\n"));
+	}
+	/* Topology withdrawal removes queues & preserves original pktfwd=0! */
+	nports=0; assert(!tick(stdout)); assert(drops==6 && !ebt_has_jump());
+	{
+		char d[32], w[32];
+		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
+		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
+		assert(!strcmp(d, "0000\n") && !strcmp(w, "0000\n"));
+		assert(access(ACCEL_STATE, F_OK) != 0);
+	}
+
+	/* 8. Crash recovery from residual .accel (dhd=1 wl=0) restores dhd=1 and preserves wl=0. */
+	setup_accel_mocks("0\n", "0000\n");
+	write_file_str(ACCEL_STATE, "dhd=1 wl=0\n", 0600);
+	bh_accel_cleanup();
+	{
+		char w[32];
+		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
+		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && !strcmp(w, "0000\n"));
+		assert(access(ACCEL_STATE, F_OK) != 0 && access("ebt.fd8_leaked", F_OK) != 0);
+	}
+	close(8);
+	unlink(BH_STATE ".lease");
 	unlink(PID_PATH);
 	assert(!running());
-	puts("PASS CAP/RE MLO independent egress, Mode B on-demand BT10_BH_SKIP+pktfwd+fc flush+heal, 8G admission, bypass and cleanup");
+	puts("PASS CAP/RE MLO independent egress, Mode B fd8 isolation, pktfwd preserve/restore, >8KiB ebtables, chain heal and cleanup");
 	return 0;
 }

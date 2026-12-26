@@ -42,6 +42,7 @@
 #define PID_PATH BH_STATE ".auto.pid"
 #define REPORT BH_STATE ".status"
 #define RECOVERY BH_STATE ".recover"
+#define ACCEL_STATE BH_STATE ".accel"
 extern char *nvram_get(const char *);
 
 static volatile sig_atomic_t done;
@@ -178,14 +179,22 @@ struct link {
 static struct link links[BH_PORTS];
 
 /* Mode B on-demand acceleration coexistence:
- * - While observing (no link has rate > 0), keep Archer/FlowCache/PKTFWD 100% enabled.
- * - When congestion shaping activates on <bh_dev>, insert private ebtables nat chain
- *   BT10_BH_SKIP (-o <bh_dev> -j SKIPLOG, 0 skb->mark bits -> zero sing-box conflict),
- *   set /proc/pktfwd_{dhd,wl}/enable = 0, and flush FlowCache only for <bh_dev>.
- * - Self-heal POSTROUTING -> BT10_BH_SKIP if qos.c/lan.c runs ebtables -t nat -F.
- * - Immediately remove BT10_BH_SKIP and restore pktfwd=1 upon returning to observing,
- *   withdrawal, daemon exit, or cleanup. */
+ * - While observing (no link has rate > 0 and no residual .accel state), keep
+ *   Archer/FlowCache/PKTFWD 100% untouched (never blind-write /proc/pktfwd_*).
+ * - On first transition into congestion shaping, save original pktfwd_{dhd,wl}
+ *   values atomically to BH_STATE.accel, disable only switches that were 1,
+ *   install private ebtables nat chain BT10_BH_SKIP (-P RETURN, -o <dev> -j
+ *   SKIPLOG, 0 skb->mark bits -> zero sing-box conflict), and flush FlowCache
+ *   only for <bh_dev>.
+ * - While active, adding/removing shaped ports updates ebtables + per-dev fc
+ *   flush without re-writing pktfwd=0 (avoiding global D3LUT flushes).
+ * - Self-heal POSTROUTING -> BT10_BH_SKIP, chain rules/policy, and external
+ *   pktfwd re-enables.
+ * - Restore saved original pktfwd values and remove .accel + BT10_BH_SKIP on
+ *   idle return, exit, or crash recovery. */
 static int accel_bypass_active;
+static int accel_orig_dhd = -1;
+static int accel_orig_wl = -1;
 
 static int valid_bh_dev(const char *dev)
 {
@@ -205,7 +214,15 @@ static int valid_bh_dev(const char *dev)
 	return 0;
 }
 
-#ifndef BH_ACCEL_TEST
+static void close_extra_fds(void)
+{
+	long maxfd = sysconf(_SC_OPEN_MAX);
+	if (maxfd < 256) maxfd = 256;
+	if (maxfd > 4096) maxfd = 4096;
+	for (int fd = 3; fd < (int)maxfd; fd++)
+		close(fd);
+}
+
 static int exec_tool(char *const argv[])
 {
 	pid_t pid = fork();
@@ -217,8 +234,8 @@ static int exec_tool(char *const argv[])
 			dup2(nullfd, STDIN_FILENO);
 			dup2(nullfd, STDOUT_FILENO);
 			dup2(nullfd, STDERR_FILENO);
-			if (nullfd > 2) close(nullfd);
 		}
+		close_extra_fds();
 		execv(argv[0], argv);
 		_exit(127);
 	}
@@ -227,82 +244,202 @@ static int exec_tool(char *const argv[])
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
-static int ebt_has_jump(void)
+static int ebt_list_chain(const char *chain, void (*cb)(const char *, void *), void *ctx)
 {
-	int pfd[2], found = 0, status = 0;
+	int pfd[2], status = 0;
 	pid_t pid;
-	char buf[4096];
-	size_t used = 0;
-	if (pipe2(pfd, O_CLOEXEC)) return 0;
+	char chunk[1024], line[512];
+	size_t lused = 0;
+	int overflow = 0;
+	if (pipe2(pfd, O_CLOEXEC)) return -1;
 	pid = fork();
-	if (pid < 0) { close(pfd[0]); close(pfd[1]); return 0; }
+	if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
 	if (!pid) {
 		int nullfd = open("/dev/null", O_RDWR);
-		close(pfd[0]);
 		if (nullfd >= 0) {
 			dup2(nullfd, STDIN_FILENO);
 			dup2(nullfd, STDERR_FILENO);
-			if (nullfd > 2) close(nullfd);
 		}
 		dup2(pfd[1], STDOUT_FILENO);
-		close(pfd[1]);
-		char *argv[] = { BH_EBTABLES, "-t", "nat", "-L", "POSTROUTING", NULL };
+		close_extra_fds();
+		char *argv[] = { BH_EBTABLES, "-t", "nat", "-L", (char *)chain, NULL };
 		execv(argv[0], argv);
 		_exit(127);
 	}
 	close(pfd[1]);
-	while (used + 1 < sizeof(buf)) {
-		ssize_t n = read(pfd[0], buf + used, sizeof(buf) - 1 - used);
+	for (;;) {
+		ssize_t n = read(pfd[0], chunk, sizeof(chunk));
 		if (n < 0 && errno == EINTR) continue;
 		if (n <= 0) break;
-		used += (size_t)n;
+		for (ssize_t i = 0; i < n; i++) {
+			if (chunk[i] == '\n') {
+				line[lused] = 0;
+				cb(line, ctx);
+				lused = 0;
+				overflow = 0;
+			} else if (!overflow) {
+				if (lused + 1 < sizeof(line))
+					line[lused++] = chunk[i];
+				else
+					overflow = 1;
+			}
+		}
+	}
+	if (lused) {
+		line[lused] = 0;
+		cb(line, ctx);
 	}
 	close(pfd[0]);
-	buf[used] = 0;
 	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-	if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && strstr(buf, "-j " BH_SKIP_CHAIN))
-		found = 1;
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static int has_token_seq(const char *line, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	for (const char *p = line; (p = strstr(p, needle)) != NULL; p += nlen) {
+		int left_ok = (p == line || p[-1] == ' ' || p[-1] == '\t');
+		char end = p[nlen];
+		int right_ok = (!end || end == ' ' || end == '\t' || end == '\r');
+		if (left_ok && right_ok) return 1;
+	}
+	return 0;
+}
+
+static void ebt_jump_cb(const char *line, void *ctx)
+{
+	int *found = ctx;
+	if (!*found && has_token_seq(line, "-j " BH_SKIP_CHAIN))
+		*found = 1;
+}
+
+static int ebt_has_jump(void)
+{
+	int found = 0;
+	if (ebt_list_chain("POSTROUTING", ebt_jump_cb, &found))
+		return 0;
 	return found;
 }
 
-static void pktfwd_write(const char *path, int enable)
+struct ebt_chain_chk {
+	const char *const *devs;
+	int ndev;
+	unsigned char seen[BH_PORTS];
+	int bad_policy;
+};
+
+static void ebt_chain_cb(const char *line, void *ctx)
 {
-	int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-	if (fd < 0) return;
-	const char *val = enable ? "1\n" : "0\n";
-	ssize_t wr = write(fd, val, 2);
-	(void)wr;
-	close(fd);
+	struct ebt_chain_chk *c = ctx;
+	if (strstr(line, "policy:") && !strstr(line, "policy: RETURN"))
+		c->bad_policy = 1;
+	if (!has_token_seq(line, "-j SKIPLOG"))
+		return;
+	for (int i = 0; i < c->ndev; i++) {
+		char want[32];
+		snprintf(want, sizeof(want), "-o %s", c->devs[i]);
+		if (has_token_seq(line, want))
+			c->seen[i] = 1;
+	}
 }
 
-static void pktfwd_set(int enable)
+static int ebt_chain_intact(const char *const devs[], int ndev)
 {
-	pktfwd_write(BH_PKTFWD_DHD, enable);
-	pktfwd_write(BH_PKTFWD_WL, enable);
+	struct ebt_chain_chk c = { .devs = devs, .ndev = ndev };
+	if (ndev <= 0 || ndev > BH_PORTS) return 0;
+	if (ebt_list_chain(BH_SKIP_CHAIN, ebt_chain_cb, &c) || c.bad_policy)
+		return 0;
+	for (int i = 0; i < ndev; i++)
+		if (!c.seen[i]) return 0;
+	return 1;
+}
+
+static int pktfwd_read(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	char buf[32];
+	int v = -1;
+	if (fd < 0) return -1;
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	buf[n] = 0;
+	if (sscanf(buf, "%d", &v) != 1 || (v != 0 && v != 1))
+		return -1;
+	return v;
+}
+
+static int pktfwd_write(const char *path, int enable)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) return -1;
+	const char *val = enable ? "1\n" : "0\n";
+	ssize_t wr = write(fd, val, 2);
+	int rc = (wr == 2) ? 0 : -1;
+	if (close(fd)) rc = -1;
+	return rc;
+}
+
+static int accel_state_save(int dhd, int wl)
+{
+	char buf[48];
+	int len = snprintf(buf, sizeof(buf), "dhd=%d wl=%d\n", dhd, wl);
+	if (len <= 0 || (size_t)len >= sizeof(buf)) return -1;
+	unlink(ACCEL_STATE ".new");
+	int fd = open(ACCEL_STATE ".new", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (fd < 0) return -1;
+	ssize_t wr = write(fd, buf, (size_t)len);
+	if (close(fd) || wr != len || rename(ACCEL_STATE ".new", ACCEL_STATE)) {
+		unlink(ACCEL_STATE ".new");
+		return -1;
+	}
+	return 0;
+}
+
+static int accel_state_load(int *dhd, int *wl)
+{
+	char buf[64];
+	int d = -1, w = -1;
+	int fd = open(ACCEL_STATE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) return errno == ENOENT ? 0 : -1;
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) return -1;
+	buf[n] = 0;
+	if (sscanf(buf, "dhd=%d wl=%d", &d, &w) != 2 ||
+	    d < -1 || d > 1 || w < -1 || w > 1)
+		return -1;
+	*dhd = d;
+	*wl = w;
+	return 1;
 }
 
 static void fc_flush_if(const char *dev)
 {
 	if (!valid_bh_dev(dev)) return;
 	char *argv[] = { BH_FC, "flush", "--if", (char *)dev, NULL };
-	exec_tool(argv);
+	(void)exec_tool(argv);
 }
 
-static void ebt_apply_rules(const char *const devs[], int ndev)
+static int ebt_apply_rules(const char *const devs[], int ndev)
 {
 	char *mk[] = { BH_EBTABLES, "-t", "nat", "-N", BH_SKIP_CHAIN, "-P", "RETURN", NULL };
+	char *pol[] = { BH_EBTABLES, "-t", "nat", "-P", BH_SKIP_CHAIN, "RETURN", NULL };
 	char *fl[] = { BH_EBTABLES, "-t", "nat", "-F", BH_SKIP_CHAIN, NULL };
 	char *ins[] = { BH_EBTABLES, "-t", "nat", "-I", "POSTROUTING", "1", "-j", BH_SKIP_CHAIN, NULL };
-	exec_tool(mk);
-	exec_tool(fl);
+	int ok = 1;
+	(void)exec_tool(mk); /* fails harmlessly if chain already exists */
+	if (exec_tool(pol)) ok = 0;
+	if (exec_tool(fl)) ok = 0;
 	for (int i = 0; i < ndev; i++) {
 		if (!valid_bh_dev(devs[i])) continue;
 		char *add[] = { BH_EBTABLES, "-t", "nat", "-A", BH_SKIP_CHAIN,
 				"-o", (char *)devs[i], "-j", "SKIPLOG", NULL };
-		exec_tool(add);
+		if (exec_tool(add)) ok = 0;
 	}
-	if (!ebt_has_jump())
-		exec_tool(ins);
+	if (!ebt_has_jump() && exec_tool(ins))
+		ok = 0;
+	return ok ? 0 : -1;
 }
 
 static void ebt_teardown(void)
@@ -312,27 +449,40 @@ static void ebt_teardown(void)
 	char *rm[] = { BH_EBTABLES, "-t", "nat", "-X", BH_SKIP_CHAIN, NULL };
 	for (int i = 0; i < 8; i++)
 		if (exec_tool(del)) break;
-	exec_tool(fl);
-	exec_tool(rm);
+	(void)exec_tool(fl);
+	(void)exec_tool(rm);
 }
-#else
-static int ebt_has_jump(void);
-static void pktfwd_set(int enable);
-static void fc_flush_if(const char *dev);
-static void ebt_apply_rules(const char *const devs[], int ndev);
-static void ebt_teardown(void);
-#endif
 
 static void bh_accel_cleanup(void)
 {
+	int file_dhd = -1, file_wl = -1;
+	int had_file = accel_state_load(&file_dhd, &file_wl);
+	if (!accel_bypass_active && !had_file) {
+		if (ebt_has_jump())
+			ebt_teardown();
+		return;
+	}
 	ebt_teardown();
-	pktfwd_set(1);
+	int dhd = accel_bypass_active ? accel_orig_dhd : (had_file > 0 ? file_dhd : -1);
+	int wl = accel_bypass_active ? accel_orig_wl : (had_file > 0 ? file_wl : -1);
+	if (dhd == 0 || dhd == 1) {
+		int cur = pktfwd_read(BH_PKTFWD_DHD);
+		if (cur >= 0 && cur != dhd)
+			(void)pktfwd_write(BH_PKTFWD_DHD, dhd);
+	}
+	if (wl == 0 || wl == 1) {
+		int cur = pktfwd_read(BH_PKTFWD_WL);
+		if (cur >= 0 && cur != wl)
+			(void)pktfwd_write(BH_PKTFWD_WL, wl);
+	}
+	unlink(ACCEL_STATE);
 	accel_bypass_active = 0;
+	accel_orig_dhd = -1;
+	accel_orig_wl = -1;
 }
 
-static void bh_accel_sync(const char *flush_dev)
+static int collect_active_devs(const char *devs[BH_PORTS])
 {
-	const char *devs[BH_PORTS];
 	int ndev = 0;
 	for (int i = 0; i < BH_PORTS; i++) {
 		if (!links[i].rate || !valid_bh_dev(links[i].port.dev)) continue;
@@ -341,14 +491,29 @@ static void bh_accel_sync(const char *flush_dev)
 			if (!strcmp(devs[j], links[i].port.dev)) { dup = 1; break; }
 		if (!dup) devs[ndev++] = links[i].port.dev;
 	}
+	return ndev;
+}
+
+static void bh_accel_sync(const char *flush_dev)
+{
+	const char *devs[BH_PORTS];
+	int ndev = collect_active_devs(devs);
 	if (!ndev) {
 		if (accel_bypass_active)
 			bh_accel_cleanup();
 		return;
 	}
-	ebt_apply_rules(devs, ndev);
-	pktfwd_set(0);
-	accel_bypass_active = 1;
+	(void)ebt_apply_rules(devs, ndev);
+	if (!accel_bypass_active) {
+		int dhd = pktfwd_read(BH_PKTFWD_DHD);
+		int wl = pktfwd_read(BH_PKTFWD_WL);
+		(void)accel_state_save(dhd, wl);
+		accel_orig_dhd = dhd;
+		accel_orig_wl = wl;
+		if (dhd == 1) (void)pktfwd_write(BH_PKTFWD_DHD, 0);
+		if (wl == 1) (void)pktfwd_write(BH_PKTFWD_WL, 0);
+		accel_bypass_active = 1;
+	}
 	if (flush_dev && valid_bh_dev(flush_dev))
 		fc_flush_if(flush_dev);
 }
@@ -356,20 +521,22 @@ static void bh_accel_sync(const char *flush_dev)
 static void bh_accel_heal(void)
 {
 	const char *devs[BH_PORTS];
-	int ndev = 0;
+	int ndev;
 	if (!accel_bypass_active) return;
-	for (int i = 0; i < BH_PORTS; i++)
-		if (links[i].rate && valid_bh_dev(links[i].port.dev))
-			devs[ndev++] = links[i].port.dev;
+	ndev = collect_active_devs(devs);
 	if (!ndev) {
 		bh_accel_cleanup();
 		return;
 	}
-	if (ebt_has_jump()) return;
-	/* qos.c / lan.c ran ebtables -t nat -F: re-establish BT10_BH_SKIP,
-	 * flush FlowCache on each active backhaul device, and grant 1 grace window. */
-	ebt_apply_rules(devs, ndev);
-	pktfwd_set(0);
+	int ebt_ok = ebt_has_jump() && ebt_chain_intact(devs, ndev);
+	int dhd_flipped = pktfwd_read(BH_PKTFWD_DHD) == 1;
+	int wl_flipped = pktfwd_read(BH_PKTFWD_WL) == 1;
+	if (ebt_ok && !dhd_flipped && !wl_flipped) return;
+	/* qos.c / lan.c flushed nat table or BT10_BH_SKIP, or pktfwd was
+	 * re-enabled externally: heal rules/switches and grant 1 grace window. */
+	if (!ebt_ok) (void)ebt_apply_rules(devs, ndev);
+	if (dhd_flipped) (void)pktfwd_write(BH_PKTFWD_DHD, 0);
+	if (wl_flipped) (void)pktfwd_write(BH_PKTFWD_WL, 0);
 	for (int i = 0; i < BH_PORTS; i++) {
 		if (!links[i].rate || !valid_bh_dev(links[i].port.dev)) continue;
 		fc_flush_if(links[i].port.dev);
@@ -792,9 +959,13 @@ static int tick(FILE *out)
 static int lease(void)
 {
 	struct stat held, path;
-	return !fstat(8, &held) && !stat(BH_STATE ".lease", &path) &&
-		S_ISREG(held.st_mode) && held.st_ino == path.st_ino &&
-		held.st_dev == path.st_dev && !flock(8, LOCK_EX|LOCK_NB);
+	if (fstat(8, &held) || stat(BH_STATE ".lease", &path) ||
+	    !S_ISREG(held.st_mode) || held.st_ino != path.st_ino ||
+	    held.st_dev != path.st_dev || flock(8, LOCK_EX|LOCK_NB))
+		return 0;
+	if (fcntl(8, F_SETFD, FD_CLOEXEC) < 0)
+		return 0;
+	return 1;
 }
 int main(int argc, char **argv)
 {

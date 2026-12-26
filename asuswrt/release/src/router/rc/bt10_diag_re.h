@@ -118,7 +118,7 @@ static void dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *p
     struct bdr_table *t=&bdr.tab[u];
     bdr_info *m=(void *)t->raw.bytes;
     bdr_mac ea={{0}};
-    int hits=0;
+    int hits=0, bad=0;
     if(bdr_mlo(u,NULL,m,sizeof(t->raw)) || m->ver!=WL_MLO_INFO_VER_1 ||
        m->len>sizeof(t->raw) || !m->num_links || m->num_links>3 ||
        m->no_of_mlo_scb>WL_MAX_MLO_SCB ||
@@ -126,10 +126,12 @@ static void dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *p
         return;
     for(int i=0;i<m->no_of_mlo_scb;i++){
         bdr_row *r=&m->msi[i];
-        if(!bdr_valid(&r->ea) || !bdr_eq(&r->peer_mld_addr,parent_mld)) continue;
+        if(!bdr_eq(&r->peer_mld_addr,parent_mld)) continue;
+        if(!bdr_valid(&r->ea)){ bad=1; continue; }
         if(hits++ && !bdr_eq(&ea,&r->ea)) return;
         ea=r->ea;
     }
+    if(bad) return;
     if(hits==0){
         p->msi_checked_empty|=1u<<u;
         return;
@@ -460,15 +462,15 @@ static int diag_re_snapshot(FILE *out,int round)
         "link_ids=0x%x parent_MLD=" MAC_FMT " station_identity=%s\n",p.connected,p.valid,p.forwarding,
         ids,MAC_ARG(bdr.mld.octet),identity?"consistent":"unverified");
     if(!identity || !(p.forwarding&(1u<<p.primary))) bdr.partial=1;
-    for(int u=0;u<3;u++){
+    for(unsigned u=0;u<3;u++){
         if(!identity || !(p.valid&(1u<<u))){
             memset(&previous[u],0,sizeof(previous[u]));
-            if(p.connected&(1u<<u)) fprintf(out,"DELTA path=parent unit=%d unavailable=parent_identity\n",u);
+            if(p.connected&(1u<<u)) fprintf(out,"DELTA path=parent unit=%u unavailable=parent_identity\n",u);
             continue;
         }
         struct bdr_table *t=&bdr.tab[u];
         if(!(t->sta.v.flags&WL_STA_SCBSTATS)) bdr.partial=1;
-        delta(out,"parent",u,mlo?t->id:0,&previous[u],&t->sta.v);
+        delta(out,"parent",(int)u,mlo?t->id:0,&previous[u],&t->sta.v);
     }
     bdr.partial|=dre_queue(out,&p,identity);
     fprintf(out,"RE_END partial=%d\n",bdr.partial);

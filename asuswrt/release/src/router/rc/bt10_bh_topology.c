@@ -624,9 +624,13 @@ static int re_is_wired(const struct survey *s, const CM_CLIENT_TABLE *t, int sel
 {
 	wired_dev[0] = 0;
 	if (t && self > 0 && self < t->count && t->activePath[self] == 1) {
-		int p = unicast(t->macAddr[0]) ? fdb_port(t->macAddr[0]) :
-			unicast(t->realMacAddr[0]) ? fdb_port(t->realMacAddr[0]) : -1;
-		if (p > 0) non_wireless_brport_name(p, wired_dev);
+		int p = -1;
+		if (unicast(t->macAddr[0])) p = fdb_port(t->macAddr[0]);
+		if ((p <= 0 || !non_wireless_brport_name(p, wired_dev)) &&
+		    unicast(t->realMacAddr[0]) && !same(t->realMacAddr[0], t->macAddr[0])) {
+			p = fdb_port(t->realMacAddr[0]);
+			if (p > 0) non_wireless_brport_name(p, wired_dev);
+		}
 		if (!wired_dev[0]) strcpy(wired_dev, "eth");
 		*detail = "activePath";
 		return 1;
@@ -634,10 +638,16 @@ static int re_is_wired(const struct survey *s, const CM_CLIENT_TABLE *t, int sel
 	if (t && t->count >= 2 && self > 0 && self < t->count) {
 		int p = -1;
 		if (unicast(t->macAddr[0])) p = fdb_port(t->macAddr[0]);
-		if (p <= 0 && unicast(t->realMacAddr[0])) p = fdb_port(t->realMacAddr[0]);
 		if (p > 0 && non_wireless_brport_name(p, wired_dev)) {
 			*detail = "fdb";
 			return 1;
+		}
+		if (unicast(t->realMacAddr[0]) && !same(t->realMacAddr[0], t->macAddr[0])) {
+			p = fdb_port(t->realMacAddr[0]);
+			if (p > 0 && non_wireless_brport_name(p, wired_dev)) {
+				*detail = "fdb";
+				return 1;
+			}
 		}
 	}
 	(void)s;
@@ -656,6 +666,10 @@ static int upstream(struct survey *s, const CM_CLIENT_TABLE *t, int self,
 		add_uplink_observer("none", "onboarding", "cfg_group_or_setup");
 		return 0;
 	}
+	if (listed("sta_phy_ifnames", "dpsta")) {
+		add_uplink_observer("dpsta", "dpsta", "unsupported");
+		return 0;
+	}
 	if (re_is_wired(s, t, self, wired_dev, &wired_detail)) {
 		add_uplink_observer(wired_dev, "wired", wired_detail);
 		return 0;
@@ -664,10 +678,6 @@ static int upstream(struct survey *s, const CM_CLIENT_TABLE *t, int self,
 	if (!bt10_on_lan(s->gateway, s->lan, s->mask)) {
 		add_uplink_observer(a >= 0 && a < RADIOS ? s->wl[a].dev : "none",
 				    "no_peer_ip", "lan_check");
-		return 0;
-	}
-	if (listed("sta_phy_ifnames", "dpsta")) {
-		add_uplink_observer("dpsta", "dpsta", "unsupported");
 		return 0;
 	}
 	for (i = 0; i < RADIOS; i++) {
@@ -811,7 +821,7 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 		static const mac_t zero;
 		int any_pap = 0;
 		for (int u = 0; u < RADIOS; u++)
-			if (unicast(&p.pap[u]) || p.rssi[u] != 0) any_pap = 1;
+			if (!same(&p.pap[u], &zero) || p.rssi[u] != 0) any_pap = 1;
 		for (int u = 0; u < RADIOS; u++) {
 			if (any_pap) {
 				/* Unassociated static placeholder from cfg_server:
@@ -1037,6 +1047,10 @@ static int resolve(struct survey s, CM_CLIENT_TABLE *t, struct bh_port *out, int
 	int n = 0, self = -1, valid_table = 0;
 	observer_count = 0;
 	if (!s.re && is_onboarding(0)) return 0;
+	if (s.re && is_onboarding(1)) {
+		add_uplink_observer("none", "onboarding", "cfg_group_or_setup");
+		return 0;
+	}
 	if (t && t->count >= 2 && t->count <= CFG_CLIENT_NUM) {
 		valid_table = 1;
 		for (int i = 0; i < t->count; i++) {

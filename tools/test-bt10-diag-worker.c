@@ -30,6 +30,8 @@ static long sec=1000;
 static int offline, remote_replaced, sleep_count, zero_cca_ts;
 static int test_acs_port = 0;
 static int test_bhd_disabled, test_smart_disabled, test_clients_mode;
+static int test_clients_overflow, test_http_mlo_client;
+static char *test_wl0_ifname;
 static CM_CLIENT_TABLE table;
 static const char *file_path(const char *path)
 {
@@ -81,6 +83,7 @@ char *nvram_get(const char *name)
 {
     if(!strcmp(name,"mlo_map") || !strcmp(name,"re_mode")) return mock_nvram(name);
     if(!strcmp(name,"extendno")) return "diag-test";
+    if(!strcmp(name,"wl0_ifname")) return test_wl0_ifname;
     if(!strcmp(name,"bt10_bh_qos")) return test_bhd_disabled ? "0" : "1";
     if(!strcmp(name,"smarthaul_enable")) return test_smart_disabled ? "0" : "1";
     if(strstr(name,"password") || strstr(name,"psk") || strstr(name,"ssid")) return "SECRET";
@@ -103,6 +106,12 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
     }
     if(test_clients_mode && cmd==WLC_GET_ASSOCLIST && (!strcmp(d,"wl1.1") || !strcmp(d,"wl0"))){
         maclist_t *ml=v;
+        if(test_clients_overflow && !strcmp(d,"wl1.1")){
+            ml->count=130;
+            for(unsigned i=0;i<130;i++)
+                ml->ea[i]=(bdr_mac){{0x02,0x22,0x33,0x44,(uint8_t)(0x60 + (i>>8)),(uint8_t)(i & 0xff)}};
+            return 0;
+        }
         if(!strcmp(d,"wl1.1")){
             ml->count=3;
             ml->ea[0]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x01}}; /* active guest client */
@@ -112,9 +121,11 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
         }
         if(!strcmp(d,"wl0") && ml->count==512){
             /* First call on wl0 during radio scan or client scan */
-            ml->count=2;
+            ml->count=test_http_mlo_client ? 3 : 2;
             ml->ea[0]=candidate(0); /* node backhaul STA -> excluded by MLD/STA excl */
             ml->ea[1]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x10}}; /* active main LAN client */
+            if(test_http_mlo_client)
+                ml->ea[2]=(bdr_mac){{0x02,0x12,0x34,0x56,0x78,0x01}}; /* frontend MLO HTTP peer */
             return 0;
         }
     }
@@ -123,8 +134,15 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
 int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
 {
     if(!strcmp(k,"twt") || !strcmp(k,"he") || !strcmp(k,"eht")){
-        uint32_t val = !strcmp(k,"twt") ? 0 : 1;
-        memcpy(out,&val,sizeof(val));
+        /* [P1-6] Enforce impl103 6-byte XTLV GET (len==0) and simulate shared/wl.c
+         * leaving iovar name bytes ("twt\0"/"he\0"/"eht\0") in resp[1..3] when
+         * the driver overwrites only the 1-byte IOVT_UINT8 result at resp[0]. */
+        uint16_t hdr[3];
+        assert(size==6 && len==256);
+        memcpy(hdr,in,6);
+        assert(hdr[1]==0 && hdr[2]==0);
+        memcpy(out,k,strlen(k)+1);
+        ((uint8_t *)out)[0] = !strcmp(k,"twt") ? 0 : 1;
         return 0;
     }
     if(!strcmp(k,"chanim_stats")){
@@ -133,17 +151,26 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
         r->stats[0].timestamp=zero_cca_ts?0:1;r->stats[0].acc_ms=100;r->stats[0].bgnoise=-89;
         return 0;
     }
-    if(test_clients_mode && !strcmp(k,"sta_info") && ((unsigned char *)in)[1]==0x22){
+    if(test_clients_mode && !strcmp(k,"sta_info") &&
+       (((unsigned char *)in)[1]==0x22 ||
+        (test_http_mlo_client && ((unsigned char *)in)[1]==0x12))){
         sta_info_t *v=out;
         unsigned char id=((unsigned char *)in)[5];
+        int is_http = ((unsigned char *)in)[1]==0x12;
         v->ver=8;v->len=sizeof(*v);memcpy(&v->ea,in,6);
         v->flags=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_SCBSTATS;
-        if(id==0x03) v->flags|=WL_STA_DWDS;
+        if(!is_http && ((unsigned char *)in)[4]==0x55 && id==0x03) v->flags|=WL_STA_DWDS;
+        if(is_http) v->peer_mld=(bdr_mac){{0x02,0x12,0x34,0x56,0x78,0x99}};
         v->aid=0xc010+id;v->in=sec;v->srssi=-48;v->nf[0]=-91;
         v->tx_rate=1200000;v->rx_rate=960000;
-        if(id==0x02){
+        if(!is_http && ((unsigned char *)in)[4]==0x55 && id==0x02){
             v->tx_ucast_bytes=50000;v->rx_ucast_bytes=20000;
             v->tx_pkts_total=100;v->tx_pkts_retries=2;
+        } else if(test_clients_overflow && !is_http && ((unsigned char *)in)[4]==0x60){
+            v->tx_ucast_bytes=(uint64_t)(sec-990)*50000;
+            v->rx_ucast_bytes=(uint64_t)(sec-990)*10000;
+            v->tx_pkts_total=(uint32_t)(sec-990)*20;
+            v->tx_pkts_retries=(uint32_t)(sec-990)*1;
         } else {
             v->tx_ucast_bytes=(uint64_t)(sec-990)*(id==0x10?250000:100000);
             v->rx_ucast_bytes=(uint64_t)(sec-990)*50000;
@@ -158,6 +185,8 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
         sta_info_t *v=out;
         v->ver=8;v->len=sizeof(*v);v->flags=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_SCBSTATS;
         v->aid=7;memcpy(&v->ea,in,6);
+        if(test_http_mlo_client)
+            v->peer_mld=(bdr_mac){{0x02,0x12,0x34,0x56,0x78,0x99}};
     }else rc=mock_iovar(d,k,in,size,out,len);
     if(!rc && !strcmp(k,"sta_info")){
         sta_info_t *v=out;
@@ -472,13 +501,16 @@ int main(void)
         assert(!symlink("../../br0","sysnet/wl0/master"));
         assert(!symlink("../../br52","sysnet/wl1.1/master"));
 
-        /* Start local mock ACS server on an ephemeral loopback port */
+        /* Start local mock acsd2 server on an ephemeral loopback port.
+         * [P1-5] Real acsd2 loops read() until client sends FIN (shutdown SHUT_WR)
+         * before writing response (split in 2 chunks) and immediately closing. */
         int srv=socket(AF_INET,SOCK_STREAM,0);
         struct sockaddr_in sa={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
         socklen_t slen=sizeof(sa);
         assert(srv>=0 && !bind(srv,(void *)&sa,sizeof(sa)) && !listen(srv,8));
         assert(!getsockname(srv,(void *)&sa,&slen));
         test_acs_port=ntohs(sa.sin_port);
+        test_wl0_ifname="eth5";
         pid_t acs_pid=fork();
         assert(acs_pid>=0);
         if(!acs_pid){
@@ -486,12 +518,19 @@ int main(void)
                 int c=accept(srv,NULL,NULL);
                 if(c<0) _exit(1);
                 char q[64]={0};
-                ssize_t r=read(c,q,sizeof(q)-1);
-                (void)r;
-                char resp[128];
-                snprintf(resp,sizeof(resp),"acs_mode=2 chanspec=0x7041 req=%s\n",q);
-                ssize_t w=write(c,resp,strlen(resp));
-                (void)w;
+                size_t off=0;
+                while(off < sizeof(q)-1){
+                    ssize_t r=read(c,q+off,sizeof(q)-1-off);
+                    if(r<=0) break; /* Must see EOF from client shutdown(SHUT_WR)! */
+                    off+=(size_t)r;
+                }
+                q[off]=0;
+                char p1[64], p2[80];
+                snprintf(p1,sizeof(p1),"acs_mode=2 chanspec=0x7041 ");
+                snprintf(p2,sizeof(p2),"req=%s\n",q);
+                ssize_t w1=write(c,p1,strlen(p1));
+                ssize_t w2=write(c,p2,strlen(p2));
+                (void)w1; (void)w2;
                 close(c);
             }
             close(srv);
@@ -509,6 +548,7 @@ int main(void)
         memset(table.pap2g[1],0,6);
         assert(collect(mac,job,"192.168.8.10"));
         waitpid(acs_pid,NULL,0);
+        test_wl0_ifname=NULL;
         json_object *o=bt10_diag_read();
         assert(o && !strcmp(value(o,"state"),"done"));
         const char *s=value(o,"report");
@@ -517,7 +557,9 @@ int main(void)
                strstr(s,"PEER state=done") &&
                strstr(s,"PKTFWD wl=1 dhd=1") &&
                strstr(s,"RADIO_RT unit=0 dev=wl0 frameburst=0") &&
-               strstr(s,"ACS_RT dev=wl0 acs_mode=2 chanspec=0x7041 req=info&ifname=wl0") &&
+               strstr(s,"twt=0 he=1 eht=1") &&
+               strstr(s,"ACS_RT dev=eth5 acs_mode=2 chanspec=0x7041 req=info&ifname=eth5") &&
+               strstr(s,"ACS_RT dev=wl1 acs_mode=2 chanspec=0x7041 req=info&ifname=wl1") &&
                strstr(s,"CLIENTS round=1 ifaces=2 total=3 shown=3 excluded_bh=2 truncated=0") &&
                strstr(s,"CLIENT dev=wl0 br=br0 band=6 ea=02:22:33:44:55:10") &&
                strstr(s,"CLIENT dev=wl1.1 br=br52 band=5 ea=02:22:33:44:55:01") &&
@@ -584,8 +626,66 @@ int main(void)
                strstr(value(o,"report"),"BHD skipped=disabled") &&
                strstr(value(o,"report"),"SMART skipped=disabled"));
         json_object_put(o);
-        test_bhd_disabled=test_smart_disabled=test_clients_mode=0;
-        puts("PASS Stage 2B worker: 2-of-3 MLO partial=0, CLIENTS R1+R3 br0+br52, PKTFWD/RADIO_RT/ACS_RT <=3KiB + timeout, exemptions & strict fault");
+
+        /* [P2-13] Stale SMART_FILE with node present while smarthaul_enable=0 MUST NOT be exempted -> partial! */
+        reset_case();
+        which=TWO_LINK_MLO;
+        memcpy(table.sta5g[1],candidate(1).octet,6);
+        memcpy(table.sta2g[1],candidate(2).octet,6);
+        memcpy(table.pap6g[1],key(60).octet,6);
+        memcpy(table.pap5g[1],key(61).octet,6);
+        memset(table.pap2g[1],0,6);
+        write_sample("smart","{\"uptime\":900,\"enabled\":0,\"nodes\":[{\"mac\":\"02:AA:BB:CC:DD:00\",\"mld\":\"02:AA:BB:CC:DD:09\"}]}");
+        test_bhd_disabled=0; test_smart_disabled=1;
+        assert(collect(mac,job,"192.168.8.10"));
+        o=bt10_diag_read();
+        assert(o && !strcmp(value(o,"state"),"partial") &&
+               strstr(value(o,"report"),"SMART anchor=unavailable_or_stale"));
+        json_object_put(o);
+        test_smart_disabled=0;
+
+        /* [P2-11] Non-MLO path clears bdr.mld after direct_client so frontend MLO client is NOT excluded from CLIENTS! */
+        reset_case();
+        table.activePath[1]=2; /* non-MLO path -> RADIO skipped */
+        test_clients_mode=1; test_http_mlo_client=1;
+        assert(collect(mac,job,"192.168.8.10"));
+        o=bt10_diag_read();
+        assert(o && strstr(value(o,"report"),"CLIENT dev=wl0 br=br0 band=6 ea=02:12:34:56:78:01 mld=02:12:34:56:78:99"));
+        json_object_put(o);
+        test_http_mlo_client=0;
+
+        /* [P2-12] Round 1 > BDC_MAX_SNAP (128) propagates truncated=1 into Round 3 CLIENTS_DELTA! */
+        reset_case();
+        which=TWO_LINK_MLO;
+        memcpy(table.sta5g[1],candidate(1).octet,6);
+        memcpy(table.sta2g[1],candidate(2).octet,6);
+        memcpy(table.pap6g[1],key(60).octet,6);
+        memcpy(table.pap5g[1],key(61).octet,6);
+        memset(table.pap2g[1],0,6);
+        test_clients_mode=1; test_clients_overflow=1;
+        assert(collect(mac,job,"192.168.8.10"));
+        o=bt10_diag_read();
+        assert(o && strstr(value(o,"report"),"CLIENTS round=1 ifaces=2 total=131 shown=64 excluded_bh=1 truncated=1") &&
+               strstr(value(o,"report"),"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=2 matched=128 active=128") &&
+               strstr(value(o,"report"),"excluded_bh=1 truncated=1"));
+        json_object_put(o);
+        /* Also test when Round 3 has <= 32 active clients while Round 1 was capped at >128 -> still truncated=1! */
+        {
+            char cbuf[24576]={0}, cbuf3[8192]={0};
+            FILE *cf=fmemopen(cbuf,sizeof(cbuf),"w");
+            struct bdc_state cst={0};
+            unsigned char ex[1][6]={{0}};
+            bt10_diag_clients_round1(cf,&cst,ex,0);
+            fclose(cf);
+            test_clients_overflow=0;
+            sec+=6;
+            FILE *cf3=fmemopen(cbuf3,sizeof(cbuf3),"w");
+            bt10_diag_clients_round3(cf3,&cst,ex,0);
+            fclose(cf3);
+            assert(cst.r1_capped==1 && strstr(cbuf3,"CLIENTS_DELTA round=3") && strstr(cbuf3,"truncated=1"));
+        }
+        test_bhd_disabled=test_smart_disabled=test_clients_mode=test_clients_overflow=0;
+        puts("PASS Stage 2B + R1-BE worker: SHUT_WR acsd2, 6B XTLV UINT8, non-MLO bdr.mld clear, R1->R3 truncated, stale SMART, exemptions & strict fault");
     }
     puts("PASS full worker: filtered snapshots, paired access, three rounds, raw identities, counter deltas, partial reads, topology changes, expiry and job replacement");
     return 0;

@@ -32,20 +32,57 @@ nvram)
         sta_ifnames) echo 'wl0 wl1 wl2' ;;
         sta_phy_ifnames) if [ "$CASE" = dpsta ]; then echo dpsta; else echo 'wl0 wl1 wl2'; fi ;;
         qos_enable) if [ "$CASE" = qos ]; then echo 1; else echo 0; fi ;;
-        mld_enable) if [ "$CASE" = mlo2 ]; then echo 1; else echo 0; fi ;;
+        mld_enable) if [ "$CASE" = mlo2 ] || [ "$CASE" = case_dup ] || [ "$CASE" = apsta_assoc ]; then echo 1; else echo 0; fi ;;
         wl1_vifnames) echo wl1.1 ;;
         wl1.1_bw_enabled) if [ "$CASE" = guest ]; then echo 1; else echo 0; fi ;;
     esac ;;
 wl)
+    echo "wl $*" >> wl_calls
+    if [ "$1" = -i ] && [ "$3" = -C ] && [ "$4" = 0 ] && [ "$5" = ap ]; then
+        case "$CASE" in
+            ap_managed|apsta_assoc|apsta_unassoc) echo 1; exit 0 ;;
+            ap_c0_direct)
+                if [ "$2" = wl1 ]; then echo 0; else echo 1; fi
+                exit 0 ;;
+            *) exit 1 ;;
+        esac
+    fi
     case "$3" in
         ap)
-            if [ "$2" = wl1 ] || [ "$CASE" = multi ]; then echo 0
+            if [ "$4" = -C ]; then exit 99; fi
+            if [ "$2" = wl1 ] || [ "$CASE" = multi ] || [ "$CASE" = case_dup ]; then echo 0
             elif [ "$CASE" = mlo2 ] && [ "$2" = wl0 ]; then echo 0
             else echo 1; fi ;;
         bssid)
             if [ "$CASE" = roam ] && [ -f active ]; then echo 02:11:22:33:44:56
             elif [ "$CASE" = mlo2 ] && [ "$2" = wl0 ]; then echo 02:11:22:33:44:50
+            elif [ "$CASE" = multi ] && [ "$2" = wl0 ]; then echo 02:11:22:33:44:55
+            elif [ "$CASE" = case_dup ] && [ "$2" = wl0 ]; then echo 02:aa:bb:cc:dd:ee
+            elif [ "$CASE" = case_dup ] && [ "$2" = wl1 ]; then echo 02:AA:BB:CC:DD:EE
+            elif [ "$CASE" = ap_managed ] && [ "$2" = wl2 ]; then echo 04:42:1a:aa:bb:cc
+            elif [ "$CASE" = ap_managed ] && [ "$2" = wl0 ]; then echo 04:42:1a:aa:bb:00
+            elif [ "$CASE" = apsta_assoc ] && [ "$2" = wl0 ]; then echo 02:11:22:33:44:50
+            elif [ "$CASE" = apsta_assoc ] && [ "$2" = wl2 ]; then echo 04:42:1a:aa:bb:cc
+            elif [ "$CASE" = apsta_unassoc ] && [ "$2" = wl0 ]; then echo 00:00:00:00:00:00
+            elif [ "$CASE" = apsta_unassoc ] && [ "$2" = wl2 ]; then echo 04:42:1a:aa:bb:cc
+            elif [ "$2" = wl0 ]; then echo 04:42:1A:AA:BB:00
+            elif [ "$2" = wl2 ]; then echo 04:42:1A:AA:BB:CC
             else echo 02:11:22:33:44:55; fi ;;
+        cur_etheraddr)
+            case "$2" in
+                wl0) echo "cur_etheraddr 04:42:1A:AA:BB:00" ;;
+                wl1) echo "cur_etheraddr 04:42:1A:AA:BB:11" ;;
+                wl2) echo "cur_etheraddr 04:42:1A:AA:BB:CC" ;;
+                *) exit 1 ;;
+            esac ;;
+        status)
+            if [ "$CASE" = ap_managed ] && [ "$2" = wl2 ]; then
+                printf 'SSID: "BT10"\nMode: Managed\tRSSI: 0 dBm\nBSSID: 04:42:1A:AA:BB:CC\n'
+            elif [ "$CASE" = apsta_unassoc ] && [ "$2" = wl0 ]; then
+                echo "Not associated."
+            else
+                printf 'SSID: "BT10"\nMode: Managed\tRSSI: -45 dBm\n'
+            fi ;;
         *) exit 1 ;;
     esac ;;
 ip)
@@ -107,7 +144,7 @@ class Lab(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
-        for app in ("awk", "cat", "echo", "flock", "kill", "rm", "touch", "sleep", "printf", "["):
+        for app in ("awk", "cat", "cp", "echo", "flock", "grep", "kill", "mv", "rm", "touch", "sleep", "printf", "["):
             (self.d/app).symlink_to(shutil.which(app))
         for app in ("nvram", "ip", "ping", "tc", "wl"):
             (self.d/app).write_text(MOCK)
@@ -212,6 +249,26 @@ class Lab(unittest.TestCase):
         self.assertIn("Trial active", out)
         self.assertEqual(self.calls().count("qdisc del"), 1)
 
+    def test_bss_ap_mode_and_bssid_case(self):
+        # Pure AP wl2 reporting Mode: Managed + BSSID==cur_etheraddr must be classified as AP (1),
+        # and wl must be called as `wl -i wl2 -C 0 ap` (never `ap -C 0`).
+        (self.d/"wl_calls").write_text("")
+        out = self.invoke("ap_managed", *TRIAL, ok=True)
+        self.assertIn("Trial active", out)
+        wl_log = (self.d/"wl_calls").read_text()
+        self.assertIn("wl -i wl2 -C 0 ap", wl_log)
+        self.assertNotIn(" ap -C 0", wl_log)
+        # APSTA associated STA (ap==1, bssid!=cur_etheraddr) classified as STA (0) -> works in 2-link MLO
+        (self.d/"net/wl0/ifindex").parent.mkdir(parents=True, exist_ok=True)
+        (self.d/"net/wl0/ifindex").write_text("6\n")
+        out = self.invoke("apsta_assoc", *TRIAL, ok=True)
+        self.assertIn("Trial active", out)
+        # APSTA unassociated STA (ap==1, bssid==00:00:00:00:00:00 + "Not associated") -> skipped cleanly
+        out = self.invoke("apsta_unassoc", *TRIAL, ok=True)
+        self.assertIn("Trial active", out)
+        # Case-insensitive duplicate BSSID across STAs in role() must be rejected
+        self.invoke("case_dup", *TRIAL, ok=False)
+
     def start_stalled(self):
         p = subprocess.Popen(["/bin/sh", "trial.sh", *TRIAL], cwd=self.d,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -283,15 +340,22 @@ class Lab(unittest.TestCase):
 
     def interrupts(self, arm=False):
         aff = AFF.read_text()
-        names = ("get_interrupt_nv_name", "get_interrupt_name", "get_process_name",
+        names = ("isDHDRadio", "getStrByPos", "getPidByName",
+                 "get_interrupt_nv_name", "get_interrupt_name", "get_process_name",
                  "bt10_radio_cpu", "getIntrNum", "bt10_irq_equal",
-                 "setIntrAffinity", "set_xBow_socket_affinity", "extra_cpu_for_xBow")
+                 "setIntrAffinity", "set_xBow_socket_affinity", "extra_cpu_for_xBow",
+                 "set_default_affinity_priority_xBow")
         script = "\n".join(re.search(r"^"+fn+r"\(\)\s*\{.*?^\}", aff, re.M|re.S).group()
                            for fn in names).replace("/proc/", "./")
         script += r"""
 WL_AFFINITY_MODEL=BT10
 WL_INTF_LIST="0 1 2"
 NUM_PROCESSOR=4
+WLDRV_PROC_LIST=""
+PLTDRV_PROC_CPU_LIST=""
+PLTDRV_PROC_COMMON_LIST=""
+WLDRV_INTR_LIST=""
+PROC_LIST_COMMON=""
 nvram() { :; }
 sleep() { echo wait >> calls; echo ' 37: 0 0 0 100 GICv2 crossbow_socket[1]:37' >> interrupts; }
 
@@ -309,9 +373,24 @@ sleep() { echo wait >> calls; echo ' 37: 0 0 0 100 GICv2 crossbow_socket[1]:37' 
 
 # Verify extra_cpu_for_xBow narrowed to pure CPU2 (4) on BT10
 isDHDRadio() { [ "$1" = 0 ] && echo 1 || echo 0; }
-getPidByName() { echo 0; }
+getPidByName() {
+    case "$1" in
+        dhd_rxf) echo 4321 ;;
+        *) echo 0 ;;
+    esac
+}
 extra_cpu_for_xBow
 [ "$extra_cpu_affinity" = 4 ] && [ "$xbow_fwq_unit" = 1 ] || exit 16
+
+# Verify [P1-1] dhd_rxf fallback binds CPU1 (mask 2) + RT prio 5 ONLY on DHD radio 0
+(
+    setProcAffinity() { echo "aff:$2:$3:$4" >> proc_log; }
+    setProcPriority() { echo "prio:$2:$3:$4" >> proc_log; }
+    set_xBow_socket_affinity() { :; }
+    set_default_affinity_priority_xBow
+    wait
+)
+[ "$(cat proc_log)" = "$(printf 'aff:dhd_rxf:4321:2\nprio:dhd_rxf:4321:5')" ] || exit 17
 
 echo 00000002 > irq/36/effective_affinity
 echo 00000004 > irq/37/effective_affinity
@@ -331,7 +410,45 @@ set_xBow_socket_affinity || exit 7
 bt10_irq_equal 00000a A || exit 8
 if bt10_irq_equal 0 0; then exit 9; fi
 
-# Duplicate IRQ match and malformed suffix must still be rejected
+# [P2-1] :bogus and empty colon suffix must be rejected
+if getIntrNum 'crossbow_socket[0]'; then :; else exit 18; fi
+cp interrupts interrupts.bak
+echo ' 47: 0 0 0 100 GICv2 crossbow_socket[0]:bogus' > interrupts
+if getIntrNum 'crossbow_socket[0]'; then exit 19; fi
+echo ' 48: 0 0 0 100 GICv2 crossbow_socket[0]:' > interrupts
+if getIntrNum 'crossbow_socket[0]'; then exit 20; fi
+
+# [P2-2] POSIX getIntrNum for non-crossbow IRQs: exact match, reject prefix & shared IRQ
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 50:          0          1          0          0     GICv2  wl0_tx
+ 51:          0          1          0          0     GICv2  wl0.1
+ 52:          0          1          0          0     GICv2  wl0:bogus
+ 53:          0          1          0          0     GICv2  wl0:
+ 54:          0          1          0          0     GICv2  wl0:54
+EOF
+[ "$(getIntrNum wl0)" = "54" ] || exit 21
+echo ' 55: 0 1 0 0 GICv2 eth0, wl1' >> interrupts
+if getIntrNum wl1; then exit 22; fi
+echo ' 56: 0 1 0 0 GICv2 wl0' >> interrupts
+if getIntrNum wl0; then exit 23; fi
+
+# [P2-3] Single radio 60s timeout must still pin crossbow_socket[3..4] (GDX on CPU3)
+cp interrupts.bak interrupts
+grep -v 'crossbow_socket\[1\]' interrupts.bak > interrupts
+echo 0000000f > irq/36/smp_affinity
+echo 0000000f > irq/38/smp_affinity
+echo 0000000f > irq/39/smp_affinity
+echo 0000000f > irq/40/smp_affinity
+sleep() { :; }
+if set_xBow_socket_affinity; then exit 24; fi
+[ "$(cat irq/36/smp_affinity)" = "2" ] || exit 25
+[ "$(cat irq/38/smp_affinity)" = "1" ] || exit 26
+[ "$(cat irq/39/smp_affinity)" = "8" ] || exit 27
+[ "$(cat irq/40/smp_affinity)" = "8" ] || exit 28
+mv interrupts.bak interrupts
+
+# Duplicate IRQ match and shared IRQ must still be rejected
 echo ' 41: 0 0 0 100 GICv2 crossbow_socket[1]:41' >> interrupts
 if getIntrNum 'crossbow_socket[1]'; then exit 2; fi
 echo ' 42: 0 0 0 100 GICv2 other, crossbow_socket[4]:42' >> interrupts
@@ -353,8 +470,8 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
         )
         cmd = ["/bin/sh"]
         if arm:
-            cmd = self.arm() + ["bash"]
-            self.applets("awk", "[", "echo", "printf")
+            cmd = self.arm() + ["sh"]
+            self.applets("awk", "[", "echo", "printf", "cp", "mv", "grep")
         p = subprocess.run(cmd + ["-c", script], cwd=self.d, env=self.env, text=True, capture_output=True, timeout=15)
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertEqual(self.calls(), "wait\n")

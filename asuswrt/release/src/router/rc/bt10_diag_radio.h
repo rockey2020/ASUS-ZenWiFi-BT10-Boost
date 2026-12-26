@@ -286,6 +286,7 @@ static int bdr_has_msi_for_mld(int u)
 	for (int j = 0; j < m->no_of_mlo_scb; j++) {
 		bdr_row *p = &m->msi[j];
 		if (bdr_eq(&p->peer_mld_addr, &bdr.mld) ||
+		    bdr_eq(&p->ea, &bdr.mld) ||
 		    (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u])))
 			return 1;
 	}
@@ -294,6 +295,8 @@ static int bdr_has_msi_for_mld(int u)
 		int pid = bdr.tab[bdr.primary].id;
 		for (int j = 0; j < root->no_of_mlo_scb; j++) {
 			bdr_row *p = &root->msi[j];
+			if (!bdr_valid(&p->ea) && bdr_eq(&p->peer_mld_addr, &bdr.mld))
+				return 1;
 			if (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u]))
 				return 1;
 			if (uid >= 0 && uid != pid &&
@@ -734,9 +737,9 @@ static void bdr_stats(int u,const bdr_mac *addr)
 			bdr_put(" window=%d",n);
 			if (n>0 && n<=MLO_MA_WINDOW_SZ) {
 				bdr_signal("rssi",r->rssi_window,n);
-				for (int k=0;k<WL_RSSI_ANT_MAX;k++) {
-					char tag[16];
-					snprintf(tag,sizeof(tag),"chain%d",k);
+				for (unsigned k=0;k<WL_RSSI_ANT_MAX;k++) {
+					char tag[24];
+					snprintf(tag,sizeof(tag),"chain%u",k);
 					bdr_signal(tag,r->rssi_chain_window[k],n);
 				}
 			} else if (n) { bdr.partial=1; bdr_put(" invalid-window"); }

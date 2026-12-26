@@ -26,19 +26,50 @@ number() {
 }
 now() { awk '{print int($1)}' /proc/uptime; }
 
+is_valid_nonzero_mac() {
+    case "$1" in 00:00:00:00:00:00) return 1 ;; esac
+    printf '%s\n' "$1" | awk -F: '
+      NF != 6 {exit 1}
+      {for(i=1;i<=6;i++) if ($i !~ /^[0-9A-F][0-9A-F]$/) exit 1}
+    '
+}
+
 # Per-BSS AP mode check: on APSTA radios `wl ap` can return radio-wide 1 even
-# when BSS 0 (wlN) is STA. Try per-BSS `-C 0` and fall back to `wl status`.
+# when BSS 0 (wlN) is STA. Try per-BSS `-C 0` before `ap` and disambiguate
+# AP vs STA using BSSID vs cur_etheraddr (never `Mode: Managed`, which Broadcom
+# prints for pure APs as well).
 bss_ap_mode() {
-    local mode status
-    mode=$(wl -i "$1" ap -C 0 2>/dev/null) || mode=$(wl -i "$1" ap 2>/dev/null) || return 1
+    local mode raw_bssid bssid raw_self self status
+    mode=$(wl -i "$1" -C 0 ap 2>/dev/null) || mode=""
+    case "$mode" in
+        0|1) ;;
+        *) mode=$(wl -i "$1" ap 2>/dev/null) || return 1 ;;
+    esac
     case "$mode" in
         0) echo 0; return 0 ;;
         1)
-            status=$(wl -i "$1" status 2>/dev/null) || { echo 1; return 0; }
-            case "$status" in
-                *"Mode: Managed"*|"Not associated."|"Not associated. Last associated with "*)
-                    echo 0; return 0 ;;
-            esac
+            if raw_bssid=$(wl -i "$1" bssid 2>/dev/null); then
+                bssid=$(printf '%s\n' "$raw_bssid" | awk '{print toupper($NF)}')
+            else
+                bssid=""
+            fi
+            if [ -z "$bssid" ] || [ "$bssid" = "00:00:00:00:00:00" ]; then
+                status=$(wl -i "$1" status 2>/dev/null) || { echo 1; return 0; }
+                case "$status" in
+                    *"Not associated"*) echo 0; return 0 ;;
+                esac
+                echo 1; return 0
+            fi
+            if is_valid_nonzero_mac "$bssid"; then
+                if raw_self=$(wl -i "$1" cur_etheraddr 2>/dev/null); then
+                    self=$(printf '%s\n' "$raw_self" | awk '{print toupper($NF)}')
+                else
+                    self=""
+                fi
+                if is_valid_nonzero_mac "$self" && [ "$bssid" != "$self" ]; then
+                    echo 0; return 0
+                fi
+            fi
             echo 1; return 0 ;;
         *) return 1 ;;
     esac
@@ -69,10 +100,11 @@ role() {
                 *) return 1 ;;
             esac
         fi
+        bssid=$(printf '%s\n' "$bssid" | awk '{print toupper($NF)}')
         case "$bssid" in 00:00:00:00:00:00) [ "$i" != "$dev" ] && continue || return 1 ;; esac
-        echo "$bssid" | awk -F: '
-          NF != 6 || $1 !~ /[02468aAcCeE]$/ {exit 1}
-          {for(i=1;i<=6;i++) if ($i !~ /^[0-9a-fA-F][0-9a-fA-F]$/) exit 1}
+        printf '%s\n' "$bssid" | awk -F: '
+          NF != 6 || $1 !~ /[02468ACE]$/ {exit 1}
+          {for(i=1;i<=6;i++) if ($i !~ /^[0-9A-F][0-9A-F]$/) exit 1}
         ' || return 1
         if [ "$i" = "$dev" ]; then
             target_bssid=$bssid

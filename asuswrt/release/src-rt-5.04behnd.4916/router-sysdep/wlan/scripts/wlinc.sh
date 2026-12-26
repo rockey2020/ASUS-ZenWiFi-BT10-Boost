@@ -285,17 +285,19 @@ get_process_name()
 getIntrNum()
 {
   local int_name=$1
-  local hndler
+  local hndler interrupt_line msi_core
 
-  # BusyBox [[ does not implement Bash prefix matching. The brackets
-  # in a Crossbow socket name are literal. Never guess at shared IRQs.
+  [ -n "$int_name" ] || return 1
+
+  # BusyBox ash does not support [[. The brackets in a Crossbow socket
+  # name are literal. Never guess at shared IRQs or duplicate matches.
   # archer_gpl.c registers IRQ names as crossbow_socket[N]:<hwirq>.
   case "$WL_AFFINITY_MODEL:$int_name" in
     BT10:crossbow_socket\[[0-4]\])
       awk -v name="$int_name" '
         $1 ~ /^[0-9]+:$/ {
           shared = gsub(/,/, " ")
-          for (i = 2; i <= NF; i++) if ($i == name || index($i, name ":") == 1) {
+          for (i = 2; i <= NF; i++) if ($i == name || (index($i, name ":") == 1 && substr($i, length(name) + 2) ~ /^[0-9]+$/)) {
             count++
             irq = $1
             sub(/:$/, "", irq)
@@ -308,31 +310,71 @@ getIntrNum()
       ;;
   esac
 
-  if [ -z "$2" ]; then
-    hndler="wl"
-  else
-    hndler=$2
-  fi
+  case "$int_name" in
+    crossbow*)
+      hndler=""
+      ;;
+    *)
+      if [ -z "$2" ]; then
+        hndler="wl"
+      else
+        hndler=$2
+      fi
+      ;;
+  esac
 
-  if [[ "$int_name" == "crossbow"* ]]; then
-      local interrupt_line=`cat /proc/interrupts |grep -F "$int_name"`
-  else
-      local interrupt_line=`cat /proc/interrupts |grep $int_name |grep $hndler`
-  fi
+  interrupt_line=$(awk -v name="$int_name" -v hndler="$hndler" '
+    $1 ~ /^[0-9]+:$/ {
+      orig = $0
+      shared = gsub(/,/, " ")
+      matched = 0
+      for (i = 2; i <= NF; i++) {
+        if ($i == name ||
+            (index($i, name ":") == 1 && substr($i, length(name) + 2) ~ /^[0-9]+$/) ||
+            (hndler != "" && $i == hndler ":" name)) {
+          matched = 1
+          break
+        }
+      }
+      if (matched && (hndler == "" || index(orig, hndler) > 0)) {
+        count++
+        line = orig
+        if (shared) ambiguous = 1
+      }
+    }
+    END { if (count == 1 && !ambiguous) print line; else exit 1 }
+  ' /proc/interrupts) || return 1
 
   # Check if interrupt is PCIe MSI interrupt
   # contains "msi_pcie:"X string, where [X] is msi core
-  local msi_interrupt_line=`echo $interrupt_line | grep "msi_pcie:" | sed -r -e 's/[ ]+/ /g'`
-  if [ ! -z "$msi_interrupt_line" ]; then
-    # get the msi core
-    msi_core=$(getStrByPos "$(getStrByPos "${msi_interrupt_line}" ":" 3)" " " 1)
+  msi_core=$(printf '%s\n' "$interrupt_line" | awk '
+    {
+      for (i = 2; i <= NF; i++) {
+        if (index($i, "msi_pcie:") == 1) {
+          c = substr($i, 10)
+          if (c ~ /^[0-9]+$/) { print c; exit }
+        }
+      }
+    }
+  ')
+  if [ -n "$msi_core" ]; then
     # get the parent msi core interrupt
-    local interrupt_line=`cat /proc/interrupts |grep "msi_pcie:$msi_core"`
+    interrupt_line=$(awk -v target="msi_pcie:$msi_core" '
+      $1 ~ /^[0-9]+:$/ {
+        orig = $0
+        shared = gsub(/,/, " ")
+        if ($NF == target || (index($NF, target ":") == 1 && substr($NF, length(target) + 2) ~ /^[0-9]+$/)) {
+          count++
+          line = orig
+          if (shared) ambiguous = 1
+        }
+      }
+      END { if (count == 1 && !ambiguous) print line; else exit 1 }
+    ' /proc/interrupts) || return 1
   fi
 
-  if [ ! -z "$interrupt_line" ]; then
-      interrupt=$(getStrByPos "${interrupt_line}" ":" 1)
-      echo $(trim $interrupt);
+  if [ -n "$interrupt_line" ]; then
+      printf '%s\n' "$interrupt_line" | awk '$1 ~ /^[0-9]+:$/ { sub(/:$/, "", $1); print $1 }'
   fi
 }
 
@@ -450,7 +492,10 @@ setProcAffinity() {
     local affinity=$4
     # BT10 BusyBox taskset accepts decimal masks (including 10) directly.
     if [ "$WL_AFFINITY_MODEL" != BT10 ]; then
-        [[ $4 =~ ^[0-9]+$ ]] && affinity=`printf \%x $4`
+        case "$4" in
+            ''|*[!0-9]*) ;;
+            *) affinity=$(printf '%x' "$4") ;;
+        esac
     fi
     echo "set $proc_name $pid to aff:$affinity"
     echo ""
@@ -1257,7 +1302,7 @@ set_default_affinity_Archer_NRCPUS4()
 
 # BT10 4-core conflict-free topology:
 #   CPU0 (1): ENET + wl2 (2.4 GHz) + crossbow_socket[2] + wl2-kthrd / xbow_wlan_2_fwq
-#   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + dhd0_dpc / dhd0_rxf / xbow_wlan_0_fwq
+#   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + dhd0_dpc / dhd_rxf / xbow_wlan_0_fwq
 #   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd / xbow_wlan_1_fwq
 #   CPU3 (8): bcm_archer_us (kernel pinned) + crossbow_socket[4] (GDX) / [3]
 bt10_radio_cpu()
@@ -1303,7 +1348,8 @@ set_xBow_socket_affinity()
             [ -n "$retry" ] || break
             if [ "$elapsed" -ge 60 ]; then
                 echo "wlaffinity: unresolved Crossbow radios:$retry" >&2
-                return 1
+                failed=1
+                break
             fi
             pending=$retry
             sleep 1 || return 1
@@ -1428,11 +1474,15 @@ set_default_affinity_priority_xBow()
             fi
         done
         if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
-            proc_name=$(get_process_name "dhd-rxf" $radio);
-            proc_pid=$(getPidByName $proc_name);
-            if [ $proc_pid -gt 0 ]; then
-                setProcAffinity "" $proc_name $proc_pid $affinity
-                setProcPriority "" $proc_name $proc_pid $priority
+            proc_name=$(get_process_name "dhd-rxf" "$radio")
+            proc_pid=$(getPidByName "$proc_name")
+            if [ "${proc_pid:-0}" -le 0 ] && [ "$(isDHDRadio "$radio")" -eq 1 ]; then
+                proc_name="dhd_rxf"
+                proc_pid=$(getPidByName "$proc_name")
+            fi
+            if [ "${proc_pid:-0}" -gt 0 ]; then
+                setProcAffinity "" "$proc_name" "$proc_pid" "$affinity"
+                setProcPriority "" "$proc_name" "$proc_pid" "$priority"
             fi
         fi
 
@@ -1468,7 +1518,7 @@ set_default_affinity_priority_xBow()
 
     for ctl_item in $PROC_LIST_COMMON
     do
-        if [ "$ctl_item" == "bcm_archer_us" ]; then
+        if [ "$ctl_item" = "bcm_archer_us" ]; then
             # exclude bcm_archer_us from default affinity setting
             continue
         fi

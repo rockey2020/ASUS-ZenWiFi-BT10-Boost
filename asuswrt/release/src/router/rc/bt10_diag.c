@@ -205,7 +205,7 @@ static int read_smart(FILE *out,const char *mac,unsigned char mld[6])
         ok=1;
     } else fputs("SMART selected_node=unavailable_or_ambiguous\n",out);
     if(root) json_object_put(root);
-    return ok || !smarthaul_expected_running();
+    return ok;
 }
 
 /* Retain the whole paired series, including missing replies and pre-send PS.
@@ -678,19 +678,19 @@ static void direct_client(FILE *out,const char *ip,bdr_mac *bound,struct delta *
     *bound=ea;
     memset(&bdr,0,sizeof(bdr));
     bdr.out=out; bdr.primary=-1;
-    for(int u=0;u<3;u++) for(int b=0;b<=15;b++){
+    for(unsigned u=0;u<3;u++) for(unsigned b=0;b<=15;b++){
         char path[96], *dev=bdr.tab[u].dev;
         struct bdr_station s;
-        if(!b) snprintf(dev,16,"wl%d",u);
-        else snprintf(dev,16,"wl%d.%d",u,b);
+        if(!b) snprintf(dev,16,"wl%u",u);
+        else snprintf(dev,16,"wl%u.%u",u,b);
         snprintf(path,sizeof(path),BRIDGE_DIR "brif/%s",dev);
         if(access(path,F_OK)) continue;
-        bdr_station_read(u,&ea,"http",&s);
+        bdr_station_read((int)u,&ea,"http",&s);
         unsigned req=WL_STA_ASSOC|WL_STA_AUTHO;
         if(s.v.len<offsetof(sta_info_t,tx_pkts_fw_total) || (s.v.flags&req)!=req ||
            (s.v.flags&WL_STA_WDS) || !(s.v.aid&0x3fff)) continue;
         if(unit>=0) goto unavailable;
-        unit=u; bss=b; sample=s;
+        unit=(int)u; bss=(int)b; sample=s;
     }
     if(unit<0) goto unavailable;
     sample.status="direct-client";
@@ -698,8 +698,10 @@ static void direct_client(FILE *out,const char *ip,bdr_mac *bound,struct delta *
     fprintf(out,"ACCESS source=http_peer unit=%d bss=%d\n",unit,bss);
     bdr_sta_report(unit,&sample);
     delta(out,"access",unit,bss,last,&sample.v);
+    memset(&bdr,0,sizeof(bdr));
     return;
 unavailable:
+    memset(&bdr,0,sizeof(bdr));
     fputs("ACCESS unavailable=no_unique_direct_LAN_station\n",out);
     memset(last,0,sizeof(*last));
 }
@@ -906,6 +908,7 @@ static int collect(const char *mac,const char *job,const char *client)
                 delta(out,"backhaul",u,bdr.tab[u].id,&hist[u],&bdr.tab[u].sta.v);
             }
         } else {
+            memset(&bdr,0,sizeof(bdr));
             memset(hist,0,3*sizeof(*hist));
             fputs("RADIO skipped=no_direct_MLO_path_from_controller\n",out);
             missing=1;

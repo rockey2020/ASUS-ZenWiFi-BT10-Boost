@@ -10,7 +10,7 @@ enum scenario {
 	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS,REAL_IMPL103,
 	TID_DEFAULT,MLD_FAULT_DIFF_EA,
 	TWO_LINK_MLO,TWO_LINK_PAP_NONZERO,TWO_LINK_EIO,TWO_LINK_IN_MASK,
-	TWO_LINK_STRAY_MSI,TWO_LINK_STRAY_STA
+	TWO_LINK_STRAY_MSI,TWO_LINK_BAD_EA_MSI,TWO_LINK_STRAY_STA
 };
 static enum scenario which;
 static int is_two_link(void) { return which >= TWO_LINK_MLO; }
@@ -152,7 +152,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
 		m->self_mld_addr=key(50);
 		if (which==REAL_IMPL103 || is_two_link()) {
-			int has_row = !is_two_link() || u < 2 || which == TWO_LINK_STRAY_MSI;
+			int has_row = !is_two_link() || u < 2 || which == TWO_LINK_STRAY_MSI || which == TWO_LINK_BAD_EA_MSI;
 			m->no_of_mlo_scb = has_row ? 1 : 0;
 			m->len = offsetof(bdr_info,msi) + m->no_of_mlo_scb * sizeof(bdr_row);
 			for (int i=0;i<3;i++) {
@@ -162,7 +162,10 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 			}
 			if (has_row) {
 				bdr_row *p=&m->msi[0];
-				p->ea=candidate(u);
+				if (which == TWO_LINK_BAD_EA_MSI && u == 2)
+					memset(&p->ea,0,6); /* malformed !bdr_valid(&p->ea) row hitting bdr.mld */
+				else
+					p->ea=candidate(u);
 				p->peer_mld_addr=mld;
 				p->scb_link_id=0;
 				p->aid=0x022b;
@@ -346,6 +349,7 @@ int main(void)
 		{TWO_LINK_EIO,1,"RADIO done GETs="},
 		{TWO_LINK_IN_MASK,1,"RADIO done GETs="},
 		{TWO_LINK_STRAY_MSI,1,"RADIO done GETs="},
+		{TWO_LINK_BAD_EA_MSI,1,"RADIO done GETs="},
 		{TWO_LINK_STRAY_STA,1,"status=stray-sta"}
 	};
 	for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++) {
@@ -372,6 +376,7 @@ int main(void)
 			assert(strstr(s,"expected=aux-unsupported") && strstr(s,"expected=aux-ea-on-primary"));
 			assert(strstr(s,"peer_echo=absent") && strstr(s,"TID id=1 tid_ul=0xff tid_dl=0xff MSI_rows=1 differing_masks=0 scope=bss"));
 		}
+		if (cases[i].id==TWO_LINK_BAD_EA_MSI) assert(!strstr(s,"status=not-in-mlo"));
 		free(s);
 	}
 	puts("PASS BT10 radio diagnostics: ID/EA/MLD conflicts, ambiguity, ABI lengths, redaction, peer-only TID, list and output bounds");

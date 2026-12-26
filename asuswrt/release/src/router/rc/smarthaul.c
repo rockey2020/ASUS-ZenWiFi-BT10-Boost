@@ -1118,24 +1118,36 @@ static int sh_reprobe_ticks(const struct sh_node *n)
 static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 {
 	int next = 0, score = 0, all = SH_ALL(n->count), i, healthy = 0, sig_healthy = 0, high_load = 0;
-	int passive_clean = 0, has_restricted = 0;
+	int passive_clean = 0, passive_congested = 0, has_restricted = 0;
+	if (!c->enabled) {
+		n->reprobe_open = 0;
+		n->open_healthy = 0;
+	}
 	if (n->owned && n->requested == all &&
 	    (n->control || n->reopen) && sh_readback(n, all)) {
+		int reprobe = n->reprobe_open;
 		n->owned = n->pending = n->limited = n->reopen = n->retry_re = 0;
 		n->clean_hits = 0;
-		/* A dual-link pair must spend at least as many open cycles as
-		 * its base recheck interval before considering another reduction. */
-		n->wait = n->count == 2 && c->cooldown < SH_RECHECK/2 ?
-			SH_RECHECK/2 : c->cooldown;
+		/* Active reprobe uses a short observation cooldown (2 ticks + 3
+		 * confirmations = 5 ticks) to keep open duty cycle <= 10%;
+		 * safety and clean recoveries retain the full open interval. */
+		n->wait = reprobe ?
+			(c->cooldown < SH_REPROBE_COOLDOWN ? c->cooldown : SH_REPROBE_COOLDOWN) :
+			(n->count == 2 && c->cooldown < SH_RECHECK/2 ?
+			 SH_RECHECK/2 : c->cooldown);
 	}
 	if (n->owned && (!fresh || !c->enabled || !sh_matches(n, n->requested))) {
-		if (!n->pending)
+		if (!n->pending) {
 			n->wait = 0; /* recovery bypasses normal cooldown */
+			n->reprobe_open = 0;
+		}
 		n->pending = 1;
-		n->reprobe_open = 0;
+		if (!c->enabled)
+			n->reprobe_open = 0;
 	}
 	if (n->owned && !n->pending) {
 		passive_clean = 1;
+		passive_congested = 1;
 		for (i = 0; i < n->count; i++) {
 			struct sh_link *l = &n->link[i];
 			/* Reopen early on a productive restricted path or rising
@@ -1162,6 +1174,8 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 				      l->rssi >= -75 &&
 				      (l->exhausted < 0 || l->exhausted < SH_EXHAUST_WARN)))
 					passive_clean = 0;
+				if (!(l->txop >= 0 && (ext >= 45 || l->txop <= c->low)))
+					passive_congested = 0;
 			}
 		}
 		n->busy = high_load ? n->busy + 1 : 0;
@@ -1179,7 +1193,9 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 		}
 		/* Immediate 1-cycle fail-open if anchor signal/airtime degrades.
 		 * Early passive CCA hysteresis recovery after 2 clean cycles.
-		 * Exponential backoff reprobe (30s -> 60s -> 120s -> 240s). */
+		 * Passive CCA-gated silent backoff continuation under persistent
+		 * high external congestion; active reprobe only when CCA clears
+		 * the hard congestion zone. */
 		n->idle = healthy ? 0 : n->idle + 1;
 		if (!sig_healthy || n->slow >= 2 || n->busy >= 2 || n->idle >= c->hits) {
 			n->pending = 1;
@@ -1193,17 +1209,15 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 			n->backoff_level = 0;
 			n->clean_hits = 0;
 		} else if (++n->held >= sh_reprobe_ticks(n)) {
-			n->pending = 1;
-			n->wait = 0;
-			n->reprobe_open = 1;
-		}
-	} else if (!n->owned && fresh && n->control && !n->wait && n->backoff_level > 0) {
-		/* Staying open and healthy resets reprobe backoff. */
-		if (++n->open_healthy >= (n->count == 2 ? SH_RECHECK / 2 : SH_RECHECK)) {
-			n->backoff_level = 0;
-			n->last_limited = 0;
-			n->reprobe_open = 0;
-			n->open_healthy = 0;
+			if (healthy && has_restricted && passive_congested) {
+				if (n->backoff_level < 3)
+					n->backoff_level++;
+				n->held = 0;
+			} else {
+				n->pending = 1;
+				n->wait = 0;
+				n->reprobe_open = 1;
+			}
 		}
 	}
 	if (n->wait)
@@ -1214,6 +1228,18 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 		if (n->hits && n->link[0].prev.sampled - n->last_hit > SH_SAMPLE_MAX_MS)
 			n->hits = 0;
 		score = sh_score(n, c, &next);
+		if (!n->owned && n->control && !score && !n->hits &&
+		    (n->backoff_level > 0 || n->reprobe_open)) {
+			/* Staying open and healthy resets reprobe backoff and reprobe_open. */
+			if (++n->open_healthy >= (n->count == 2 ? SH_RECHECK / 2 : SH_RECHECK)) {
+				n->backoff_level = 0;
+				n->last_limited = 0;
+				n->reprobe_open = 0;
+				n->open_healthy = 0;
+			}
+		} else if (score) {
+			n->open_healthy = 0;
+		}
 		/* A third link that is still filling its sample must not
 		 * block two ready links. If either voter is waiting, keep
 		 * but never advance its streak. Idle and stale votes expire. */

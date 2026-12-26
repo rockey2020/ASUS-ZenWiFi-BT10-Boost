@@ -25,7 +25,9 @@ static int shared_scb_id=-1, scb_id_override[3]={-1,-1,-1}, aux_dup_ea;
 static int ap_iovar_fail, ap_ioctl_val=1, real_scb_err;
 static int wet_val[3], wet_fail;
 static char *nv_cfg_group="testgroup", *nv_ob_auto="0", *nv_x_setting="1", *nv_masterip="192.168.1.1";
-static int aux_bss_mismatch_u=-1, aux_stray_mld_u=-1;
+static char *nv_sta_phy="wl2 wl1 wl0";
+static int aux_bss_mismatch_u=-1, aux_stray_mld_u=-1, aux_stray_mode;
+static int assoc_fail_u=-1;
 static mac_t mac(int n) { mac_t a={{2,1,2,3,4,(unsigned char)n}}; return a; }
 
 int wl_iovar_getint(char *dev, char *key, int *value)
@@ -45,7 +47,8 @@ int wl_iovar_getint(char *dev, char *key, int *value)
 
 char *nvram_get(const char *key)
 {
-	if (!strcmp(key,"sta_ifnames") || !strcmp(key,"sta_phy_ifnames")) return "wl2 wl1 wl0";
+	if (!strcmp(key,"sta_ifnames")) return "wl2 wl1 wl0";
+	if (!strcmp(key,"sta_phy_ifnames")) return nv_sta_phy;
 	if (!strcmp(key,"mlo_map")) return "wl0";
 	if (!strcmp(key,"mld0_ifnames")) return count==3?"wl2 wl0 wl1":"wl1 wl0";
 	if (!strcmp(key,"mld0_numlinks")) return count==3?"3":"2";
@@ -73,6 +76,7 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 	case WLC_GET_ASSOCLIST:
 		if (size < 3076) { errno = E2BIG; return -1; }
 		assert(*(uint32 *)out >= 512);
+		if (u == assoc_fail_u) return -1;
 		if (absent & (1 << u)) { *(uint32 *)out=0; break; }
 		if (u==1 && skip_assoc) { *(uint32 *)out=0; return skip_assoc<0 ? -1 : 0; }
 		if (u == fail_bssid || (fail_bssid_mask & (1 << u))) {
@@ -165,11 +169,23 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 		if (aux_stray_mld_u == unit(dev)) {
 			wl_mlo_scb_info_v1_t stray = {0};
 			stray.scb_link_id = unit(dev);
-			stray.ea = peers[unit(dev)];
-			stray.peer_mld_addr = mld;
+			if (aux_stray_mode == 1) {
+				/* Foreign M_other peer_mld_addr on standby STA wl2 */
+				stray.ea = mac(95);
+				stray.peer_mld_addr = mac(96);
+			} else if (aux_stray_mode == 2) {
+				/* Primary link EA alias collision in aux->msi */
+				stray.ea = peers[0];
+				stray.peer_mld_addr = mac(97);
+			} else {
+				stray.ea = peers[unit(dev)];
+				stray.peer_mld_addr = mld;
+			}
 			stray.aid = 43;
 			stray.assoc_linkid_bmp = 7;
 			stray.active_link_map = 7;
+			m->no_of_mlo_scb = 1;
+			m->len = offsetof(wl_mlo_info_v1_t, msi) + sizeof(*m->msi);
 			m->msi[0] = stray;
 		}
 		if (aux_dup_ea && unit(dev)==1) {
@@ -766,6 +782,102 @@ int main(void)
 		nv_masterip = "192.168.1.1";
 		id_order = assoc = active = omit = absent = split_bss = 0;
 		puts("PASS Stage 2B 12-case matrix: CAP 2-of-3/1-of-3 static placeholder, conflicts, RE bss_mismatch, wired, onboarding, 3-tier peer IP + VPN route");
+
+		/* R1-BE adversarial regressions ([P1-3], [P2-6], [P2-8]):
+		 * 1) STA non-member bss_mismatch with foreign M_other peer_mld_addr -> msi_conflict
+		 * 2) AP & STA non-member bss_mismatch with primary EA alias collision -> msi_conflict
+		 * 3) AP non-member bss_mismatch with bt10_mlo_unique_sta no_list -> sta_ambiguous
+		 * 4) CAP malformed multicast pap2g=ff:ff:ff:ff:ff:ff + empty sta2g + all rssi=0 -> cfg_conflict
+		 * 5) RE activePath==1 macAddr[0] FDB miss falls back to realMacAddr[0], and dpsta precedes wired
+		 * 6) RE onboarding early-return skips downstream child() scan; min_links=2 vs min_links=1 contract */
+		/* Case A: STA foreign M_other peer_mld_addr on standby wl2 -> msi_conflict */
+		init(1, 3);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
+		aux_bss_mismatch_u = 2; aux_stray_mld_u = 2; aux_stray_mode = 1;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+
+		/* Case B: STA & AP primary EA alias collision on non-member wl2 -> msi_conflict */
+		aux_stray_mode = 2;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		aux_stray_mld_u = -1; aux_stray_mode = 0; aux_bss_mismatch_u = -1; fail_bssid = -1;
+
+		init(0, 3); fdb(1, 261);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = mac(4);
+		memset(table.sta2g[1], 0, 6);
+		aux_bss_mismatch_u = 2; aux_stray_mld_u = 2; aux_stray_mode = 2;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		aux_stray_mld_u = -1; aux_stray_mode = 0;
+
+		/* Case C: AP non_member_bss_mismatch with no_list -> sta_ambiguous (and passes when list proves no_match) */
+		assoc_fail_u = 2; auth_count = -1;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "sta_ambiguous"));
+		assoc_fail_u = -1;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		aux_bss_mismatch_u = -1;
+
+		/* Case D: CAP malformed broadcast/multicast pap2g + empty sta2g + all rssi==0 -> cfg_conflict */
+		init(0, 3); fdb(1, 261);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		memset(table.sta2g[1], 0, 6);
+		memset(table.pap6g[1], 0, 6); memset(table.pap5g[1], 0, 6);
+		memset(table.pap2g[1], 0xff, 6);
+		table.rssi6g[1] = table.rssi5g[1] = table.rssi2g[1] = 0;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "cfg_conflict"));
+
+		/* Case E: RE activePath==1 macAddr[0] FDB miss falls back to realMacAddr[0] -> dev=eth1;
+		 * and dpsta check takes precedence over re_is_wired() */
+		init(1, 3);
+		table.activePath[1] = 1;
+		table.macAddr[0][5] ^= 0x11; /* macAddr[0] differs from realMacAddr[0] and is NOT in FDB */
+		write_num("bridge/brif/eth1/state", 3);
+		write_num("bridge/brif/eth1/port_no", 5);
+		{
+			struct __fdb_entry row = {.port_no = 5};
+			FILE *fp = fopen(BRIDGE "brforward", "wb");
+			memcpy(row.mac_addr, table.realMacAddr[0], 6);
+			assert(fp && fwrite(&row, sizeof(row), 1, fp) == 1);
+			fclose(fp);
+		}
+		assert(!discover() && observer_count == 1 && !observers[0].down &&
+		       !strcmp(observers[0].observe, "wired") && !strcmp(observers[0].dev, "eth1"));
+		nv_sta_phy = "dpsta";
+		assert(!discover() && observer_count == 1 && !observers[0].down &&
+		       !strcmp(observers[0].observe, "dpsta"));
+		nv_sta_phy = "wl2 wl1 wl0";
+		write_num("bridge/brif/eth1/state", 2);
+
+		/* Case F: RE onboarding early-return skips downstream child() scan */
+		init(1, 1);
+		table.count = 3;
+		memcpy(table.sta6g[2], table.sta6g[1], 6);
+		memset(table.sta6g[1], 0, 6);
+		fdb(2, 261);
+		nv_ob_auto = "1";
+		assert(!discover() && observer_count == 1 && !observers[0].down &&
+		       !strcmp(observers[0].observe, "onboarding"));
+		nv_ob_auto = "0";
+
+		/* Case G: Lock bt10_mlo_collect() (min_links=2) vs bt10_mlo_collect_ex(..., 1) contract */
+		{
+			init(0, 3);
+			id_order = 1; assoc = active = 1; omit = absent = 6; split_bss = 1;
+			shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+			union bt10_mlo_buf mbuf;
+			struct bt10_mlo_group grp;
+			char *ifaces[3] = {"wl0", "wl1", "wl2"};
+			wl_mlo_info_v1_t *minfo = bt10_mlo_info("wl0", &mbuf);
+			assert(minfo != NULL);
+			assert(!bt10_mlo_collect(&grp, minfo, "wl0", ifaces, &mld, NULL));
+			assert(bt10_mlo_collect_ex(&grp, minfo, "wl0", ifaces, &mld, NULL, 1));
+			assert(grp.assoc_units == 1 && grp.active_units == 1);
+		}
+		id_order = assoc = active = omit = absent = split_bss = zero_scb = real_scb_err = 0;
+		shared_scb_id = -1;
+		puts("PASS R1-BE adversarial topology: STA foreign M_other, EA alias, AP no_list, multicast pap, realMacAddr wired, dpsta precedence, RE onboarding early-return, min_links contract");
 	}
 	return 0;
 }

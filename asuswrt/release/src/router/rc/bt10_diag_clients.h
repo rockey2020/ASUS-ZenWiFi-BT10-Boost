@@ -85,6 +85,7 @@ struct bdc_delta_row {
 struct bdc_state {
 	struct bdc_entry r1[BDC_MAX_SNAP];
 	unsigned n_r1;
+	int r1_capped;
 	long long r1_ms;
 };
 
@@ -336,7 +337,8 @@ static void bt10_diag_clients_round1(FILE *out, struct bdc_state *st,
 	char body[BDC_R1_MAX_BYTES];
 	size_t used = 0;
 	unsigned shown = 0;
-	int truncated = total > st->n_r1;
+	st->r1_capped = total > st->n_r1;
+	int truncated = st->r1_capped;
 
 	/* Reserve room for header line (<= 128 bytes). */
 	size_t body_cap = sizeof(body) - 128;
@@ -428,7 +430,7 @@ static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
 	size_t used = 0;
 	size_t body_cap = sizeof(body) - 128;
 	unsigned shown = 0;
-	int truncated = 0;
+	int truncated = st->r1_capped || (total > n_cur);
 	for (unsigned i = 0; i < active; i++) {
 		if (shown >= BDC_R3_MAX_LINES) {
 			truncated = 1;

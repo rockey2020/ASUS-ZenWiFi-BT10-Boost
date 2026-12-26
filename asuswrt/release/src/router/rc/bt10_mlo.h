@@ -566,8 +566,11 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 			aux = bt10_mlo_info(dev[u],&buf);
 			if (aux && !bt10_mlo_local(m,aux,l)) {
 				/* For a non-member auxiliary radio where bss_mismatch would
-				 * otherwise be non-fatal, still reject any stray/conflicting
-				 * MSI row referencing our peer MLD. */
+				 * otherwise be non-fatal, reject any stray/conflicting MSI row:
+				 * - In STA mode, a standby unassociated radio cannot legally hold
+				 *   any valid peer_mld_addr or ea row at all.
+				 * - In both AP and STA modes, reject any row referencing g->mld,
+				 *   primary_shared_ea, or any resolved/known member EA. */
 				int non_member = primary_reported_map &&
 					!(primary_reported_map & (1u << id)) &&
 					(!ea || !bt10_mac(ea));
@@ -575,12 +578,29 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 				if (non_member) {
 					for (j=0; j<aux->no_of_mlo_scb; j++) {
 						wl_mlo_scb_info_v1_t *q = &aux->msi[j];
-						if (bt10_eq(&q->peer_mld_addr,&g->mld) ||
+						if ((l->mode == WL_MLO_LINK_MODE_STA &&
+						     (bt10_mac(&q->peer_mld_addr) || bt10_mac(&q->ea))) ||
+						    bt10_eq(&q->peer_mld_addr,&g->mld) ||
 						    bt10_eq(&q->ea,&g->mld) ||
-						    (ea && bt10_mac(ea) && bt10_eq(&q->ea,ea))) {
+						    (primary_shared_ea && bt10_mac(primary_shared_ea) &&
+						     (bt10_eq(&q->ea,primary_shared_ea) ||
+						      bt10_eq(&q->peer_mld_addr,primary_shared_ea)))) {
 							stray = 1;
 							break;
 						}
+						for (int k=0; k<m->num_links; k++) {
+							if (((g->present[k] || g->verified[k]) &&
+							     bt10_mac(&g->peer[k].ea) &&
+							     (bt10_eq(&q->ea,&g->peer[k].ea) ||
+							      bt10_eq(&q->peer_mld_addr,&g->peer[k].ea))) ||
+							    (known && bt10_mac(&known[m->mli[k].wlc_unit]) &&
+							     (bt10_eq(&q->ea,&known[m->mli[k].wlc_unit]) ||
+							      bt10_eq(&q->peer_mld_addr,&known[m->mli[k].wlc_unit])))) {
+								stray = 1;
+								break;
+							}
+						}
+						if (stray) break;
 					}
 				}
 				g->issue[i] = stray ? "msi_conflict" : "bss_mismatch";
@@ -620,7 +640,10 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 					continue;
 				}
 			}
-			if (non_member_bss_mismatch && rc < 0) g->issue[i] = "sta_ambiguous";
+			if (non_member_bss_mismatch &&
+			    (rc < 0 || (l->mode == WL_MLO_LINK_MODE_AP &&
+			                (!g->lookup[i] || !strcmp(g->lookup[i],"no_list")))))
+				g->issue[i] = "sta_ambiguous";
 			if (!g->issue[i]) g->issue[i] = rc < 0 ? "sta_ambiguous" : "msi_missing";
 			continue;
 		}
@@ -692,7 +715,8 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 			if (g->present[i] || g->verified[i]) { g->reason = "bitmap"; return 0; }
 			if (g->issue[i] && strcmp(g->issue[i],"msi_missing") &&
 			    !(!strcmp(g->issue[i],"bss_mismatch") &&
-			      primary_reported_map && !(primary_reported_map & (1u << m->mli[i].link_id)) &&
+			      primary_reported_map && primary_reported_map == members &&
+			      !(primary_reported_map & (1u << m->mli[i].link_id)) &&
 			      (!known || !bt10_mac(&known[m->mli[i].wlc_unit])))) {
 				g->reason = g->issue[i]; return 0;
 			}

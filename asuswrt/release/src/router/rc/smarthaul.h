@@ -13,6 +13,7 @@
 #define SH_EXHAUST_HIGH 20
 #define SH_RECHECK 20 /* reopen to remeasure the limited path */
 #define SH_RECHECK_MAX 80 /* 240s max reprobe backoff at default 3s cycle */
+#define SH_REPROBE_COOLDOWN 2 /* short observation cooldown after active reprobe */
 #define SH_ALL(n) ((1 << (n)) - 1)
 
 struct sh_config {

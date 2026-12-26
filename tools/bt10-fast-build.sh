@@ -384,15 +384,8 @@ def parse_name_status(args):
     return items
 
 
-changed = {}
-for st, p in parse_name_status(["diff", "-z", "--name-status", f"{baseline_ver}..HEAD", "--", prefix]):
-    changed[p] = st
-
-if source_mode == "worktree":
-    # Identify macOS/Windows case-collision sibling blobs in HEAD so checkout
-    # overwrite artifacts under iptables-* do not false-fail --source worktree,
-    # while genuine edits or committed changes to iptables-* are still caught.
-    tree_out = subprocess.check_output(["git", "-C", "/work", "ls-tree", "-r", "-z", "HEAD", "--", prefix])
+def collect_case_siblings(tree_prefix: str):
+    tree_out = subprocess.check_output(["git", "-C", "/work", "ls-tree", "-r", "-z", "HEAD", "--", tree_prefix])
     by_lower = {}
     blob_of = {}
     for entry in tree_out.split(b"\0"):
@@ -403,35 +396,48 @@ if source_mode == "worktree":
         path = path_b.decode("utf-8", "surrogateescape")
         blob_of[path] = sha
         by_lower.setdefault(path.lower(), []).append(path)
-
     case_siblings = {
         p: [s for s in group if s != p]
         for group in by_lower.values()
         if len(group) > 1
         for p in group
     }
+    return blob_of, case_siblings
 
-    use_sha256 = any(len(sha) == 64 for sha in blob_of.values())
-    for st, p in parse_name_status(["diff", "-z", "--name-status", "HEAD", "--", prefix]):
-        if st == "M" and p in case_siblings:
-            disk = os.path.join("/work", p)
-            if os.path.isfile(disk) and not os.path.islink(disk):
-                with open(disk, "rb") as f:
-                    disk_oid = git_blob_oid(f.read(), use_sha256)
-                if any(disk_oid == blob_of.get(sib) for sib in case_siblings[p]):
-                    continue
-        changed[p] = st
 
-    untracked = subprocess.check_output(
-        ["git", "-C", "/work", "ls-files", "-z", "--others", "--exclude-standard", "--", prefix]
-    )
-    for p_b in untracked.split(b"\0"):
-        if not p_b:
-            continue
-        p = p_b.decode("utf-8", "surrogateescape")
-        if p in blob_of:
-            continue
-        changed[p] = "A"
+def collect_tree_changes(tree_prefix: str, handle_case_collisions: bool):
+    tree_changed = {}
+    for st, p in parse_name_status(["diff", "-z", "--name-status", f"{baseline_ver}..HEAD", "--", tree_prefix]):
+        tree_changed[p] = st
+    if source_mode == "worktree":
+        blob_of, case_siblings = collect_case_siblings(tree_prefix) if handle_case_collisions else ({}, {})
+        use_sha256 = any(len(sha) == 64 for sha in blob_of.values())
+        for st, p in parse_name_status(["diff", "-z", "--name-status", "HEAD", "--", tree_prefix]):
+            if handle_case_collisions and st == "M" and p in case_siblings:
+                disk = os.path.join("/work", p)
+                if os.path.isfile(disk) and not os.path.islink(disk):
+                    with open(disk, "rb") as f:
+                        disk_oid = git_blob_oid(f.read(), use_sha256)
+                    if any(disk_oid == blob_of.get(sib) for sib in case_siblings[p]):
+                        continue
+            tree_changed[p] = st
+        untracked = subprocess.check_output(
+            ["git", "-C", "/work", "ls-files", "-z", "--others", "--exclude-standard", "--", tree_prefix]
+        )
+        for p_b in untracked.split(b"\0"):
+            if not p_b:
+                continue
+            p = p_b.decode("utf-8", "surrogateescape")
+            if p in blob_of:
+                continue
+            tree_changed[p] = "A"
+    return tree_changed
+
+
+# Identify macOS/Windows case-collision sibling blobs in HEAD so checkout
+# overwrite artifacts under iptables-* and kernel/linux-4.19 do not false-fail
+# --source worktree, while genuine edits or committed changes are always caught.
+changed = collect_tree_changes(prefix, handle_case_collisions=True)
 
 # Explicit coverage rules matching Phase 1-4 of bt10-fast-build.sh.
 COVERED_EXACT = {
@@ -523,23 +529,23 @@ for p in sorted(changed):
 
 sysdep_prefix = "asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/"
 sysdep_covered = {"wlan/scripts/wlinc.sh"}
-sysdep_changed = {}
-for st, p in parse_name_status(["diff", "-z", "--name-status", f"{baseline_ver}..HEAD", "--", sysdep_prefix]):
-    sysdep_changed[p] = st
-if source_mode == "worktree":
-    for st, p in parse_name_status(["diff", "-z", "--name-status", "HEAD", "--", sysdep_prefix]):
-        sysdep_changed[p] = st
-    untracked_sd = subprocess.check_output(
-        ["git", "-C", "/work", "ls-files", "-z", "--others", "--exclude-standard", "--", sysdep_prefix]
-    )
-    for p_b in untracked_sd.split(b"\0"):
-        if p_b:
-            sysdep_changed[p_b.decode("utf-8", "surrogateescape")] = "A"
+sysdep_changed = collect_tree_changes(sysdep_prefix, handle_case_collisions=False)
 for p in sorted(sysdep_changed):
     rel = p[len(sysdep_prefix):]
     st = sysdep_changed[p]
     if st == "D" or rel not in sysdep_covered:
         uncovered.append(f"  [{st}] {p}")
+
+# Intercept real changes under kernel/ (exempting the 15 macOS case-collision
+# pairs in worktree mode via sibling blob hash check) and bcmdrivers/.
+kernel_prefix = "asuswrt/release/src-rt-5.04behnd.4916/kernel/"
+bcmdrv_prefix = "asuswrt/release/src-rt-5.04behnd.4916/bcmdrivers/"
+kernel_changed = collect_tree_changes(kernel_prefix, handle_case_collisions=True)
+bcmdrv_changed = collect_tree_changes(bcmdrv_prefix, handle_case_collisions=False)
+for p in sorted(kernel_changed):
+    uncovered.append(f"  [{kernel_changed[p]}] {p}")
+for p in sorted(bcmdrv_changed):
+    uncovered.append(f"  [{bcmdrv_changed[p]}] {p}")
 
 if uncovered:
     sys.stderr.write(
@@ -549,7 +555,10 @@ if uncovered:
     )
     sys.exit(1)
 
-print(f"==> [gate] diff coverage check PASS ({len(changed)} router + {len(sysdep_changed)} router-sysdep changed paths vs {baseline_ver}, 0 uncovered)")
+print(
+    f"==> [gate] diff coverage check PASS ({len(changed)} router + {len(sysdep_changed)} router-sysdep"
+    f" + {len(kernel_changed)} kernel + {len(bcmdrv_changed)} bcmdrivers changed paths vs {baseline_ver}, 0 uncovered)"
+)
 PYEOF
 
 SYNC_PATHS=(
@@ -606,7 +615,14 @@ rsync -rlc --quiet "$SRC_SNAP/tools/" "$SDK_DIR/tools/"
 rsync -rlc "$SRC_SNAP/asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh" \
     "$SDK_RT/router-sysdep/wlan/scripts/wlinc.sh"
 for sub in shared rc httpd www singbox adguardhome; do
+    extra_rsync=()
+    if [[ "$sub" == "rc" ]]; then
+        # Align with COVERED_GLOBS (rc/prebuild/*.o) and bt10-fast-rc while
+        # still preserving mtimes of compiled rc/*.o objects.
+        extra_rsync=(--include='/prebuild/' --include='/prebuild/*.o')
+    fi
     rsync -rlc --quiet \
+        "${extra_rsync[@]}" \
         --exclude='*.o' --exclude='*.d' --exclude='.*.d' --exclude='*.a' --exclude='*.so' \
         --exclude='.*.depend' --exclude='*.prep' \
         --exclude='version.h' --exclude='version' --exclude='rtconfig.h' --exclude='bbid.h' \
@@ -1014,7 +1030,7 @@ PYEOF
     for sym in /proc/sys/net/core/netdev_budget /proc/sys/net/core/netdev_budget_usecs /proc/sys/net/core/netdev_max_backlog expected_count ext_busy; do
         grep -Fqa "$sym" "$R/sbin/rc" || { echo "ERROR: Missing '$sym' in unpacked /sbin/rc" >&2; exit 1; }
     done
-    for sym in BT10_BH_SKIP /proc/pktfwd_dhd/enable /proc/pktfwd_wl/enable "uplink dev="; do
+    for sym in BT10_BH_SKIP /var/run/bt10-backhaul-qos.accel /proc/pktfwd_dhd/enable /proc/pktfwd_wl/enable "uplink dev=" bt10-bhq. fq_codel learning coverage; do
         grep -Fqa "$sym" "$R/usr/sbin/bt10-bhd" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-bhd" >&2; exit 1; }
     done
     for sym in not-in-mlo CLIENTS_DELTA RADIO_RT PKTFWD ACS_RT; do

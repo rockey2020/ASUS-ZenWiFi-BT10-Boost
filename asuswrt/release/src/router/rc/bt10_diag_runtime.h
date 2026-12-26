@@ -91,23 +91,20 @@ static int bdrt_iovar_int(char *dev, char *primary, char *fallback, int *out_val
 	return -1;
 }
 
-static int bdrt_xtlv_enab(char *dev, char *iovar, uint16_t cmd_id, char *fallback, int *out_val)
+static int bdrt_xtlv_enab(char *dev, char *iovar, uint16_t cmd_id, int *out_val)
 {
 	struct {
 		uint16_t id;
 		uint16_t len;
-		uint32_t val;
-	} req = { cmd_id, 4, 0 };
-	union {
-		uint32_t u32;
-		uint8_t raw[64];
-	} resp = {0};
-	if (!wl_iovar_getbuf(dev, iovar, &req, (int)sizeof(req), &resp, (int)sizeof(resp))) {
-		*out_val = (int)resp.u32;
+		uint16_t pad;
+	} req = { cmd_id, 0, 0 };
+	uint8_t resp[256];
+	_Static_assert(sizeof(req) == 6, "impl103 XTLV GET header size");
+	memset(resp, 0, sizeof(resp));
+	if (!wl_iovar_getbuf(dev, iovar, &req, (int)sizeof(req), resp, (int)sizeof(resp))) {
+		*out_val = (int)resp[0];
 		return 0;
 	}
-	if (fallback && !wl_iovar_getint(dev, fallback, out_val))
-		return 0;
 	return -1;
 }
 
@@ -121,10 +118,10 @@ static void bdrt_fmt_int(char *dst, size_t cap, int ok, int val, int hex)
 		snprintf(dst, cap, "%d", val);
 }
 
-static void bdrt_radio(struct bdrt_buf *b, int u)
+static void bdrt_radio(struct bdrt_buf *b, unsigned u)
 {
-	char dev[8];
-	snprintf(dev, sizeof(dev), "wl%d", u);
+	char dev[16];
+	snprintf(dev, sizeof(dev), "wl%u", u);
 	int fb = 0, txbf = 0, bfe = 0, bfr = 0, imp = 0, mu = 0;
 	int ampdu = 0, amsdu = 0, atf = 0, taf = 0, twt = 0, he = 0, eht = 0;
 	int dtim_li = 0, bcn_li = 0, psp = 0, pktc = 0, fcache = 0;
@@ -139,9 +136,9 @@ static void bdrt_radio(struct bdrt_buf *b, int u)
 	int ok_amsdu = !bdrt_iovar_int(dev, "amsdu", NULL, &amsdu);
 	int ok_atf = !bdrt_iovar_int(dev, "atf", "ampdu_atf_us", &atf);
 	int ok_taf = !bdrt_iovar_int(dev, "taf_enable", "taf", &taf);
-	int ok_twt = !bdrt_xtlv_enab(dev, "twt", WL_TWT_CMD_ENAB, NULL, &twt);
-	int ok_he = !bdrt_xtlv_enab(dev, "he", WL_HE_CMD_ENAB, "he_features", &he);
-	int ok_eht = !bdrt_xtlv_enab(dev, "eht", WL_EHT_CMD_ENAB, "eht_features", &eht);
+	int ok_twt = !bdrt_xtlv_enab(dev, "twt", WL_TWT_CMD_ENAB, &twt);
+	int ok_he = !bdrt_xtlv_enab(dev, "he", WL_HE_CMD_ENAB, &he);
+	int ok_eht = !bdrt_xtlv_enab(dev, "eht", WL_EHT_CMD_ENAB, &eht);
 	int ok_dtim = !bdrt_iovar_int(dev, "bcn_li_dtim", NULL, &dtim_li);
 	int ok_bcn = !bdrt_iovar_int(dev, "bcn_li_bcn", NULL, &bcn_li);
 	int ok_psp = !bdrt_iovar_int(dev, "pspretend_retry_limit", NULL, &psp);
@@ -171,11 +168,29 @@ static void bdrt_radio(struct bdrt_buf *b, int u)
 	bdrt_fmt_int(s_fc, sizeof(s_fc), ok_fc, fcache, 0);
 
 	bdrt_append(b,
-		"RADIO_RT unit=%d dev=%s frameburst=%s txbf=%s bfe=%s bfr=%s txbf_imp=%s"
+		"RADIO_RT unit=%u dev=%s frameburst=%s txbf=%s bfe=%s bfr=%s txbf_imp=%s"
 		" mu_features=%s ampdu=%s amsdu=%s atf=%s taf=%s twt=%s he=%s eht=%s"
 		" bcn_li_dtim=%s bcn_li_bcn=%s pspretend_retry_limit=%s pktc=%s fcache=%s\n",
 		u, dev, s_fb, s_txbf, s_bfe, s_bfr, s_imp, s_mu, s_ampdu, s_amsdu,
 		s_atf, s_taf, s_twt, s_he, s_eht, s_dtim, s_bcn, s_psp, s_pktc, s_fc);
+}
+
+static int bdrt_poll(int fd, short events, long long deadline, short *revents_out)
+{
+	for (;;) {
+		long long left = deadline - bdrt_real_mono_ms();
+		if (left < 1)
+			return 0;
+		if (left > DIAG_ACS_TIMEOUT_MS)
+			left = DIAG_ACS_TIMEOUT_MS;
+		struct pollfd p = { fd, events, 0 };
+		int pr = poll(&p, 1, (int)left);
+		if (pr < 0 && errno == EINTR)
+			continue;
+		if (revents_out)
+			*revents_out = p.revents;
+		return pr;
+	}
 }
 
 static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, size_t cap,
@@ -201,19 +216,7 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 		return -1;
 	}
 	if (rc < 0) {
-		long long left = deadline - bdrt_real_mono_ms();
-		if (left < 1) {
-			*err_out = "timeout";
-			close(fd);
-			return -1;
-		}
-		if (left > DIAG_ACS_TIMEOUT_MS)
-			left = DIAG_ACS_TIMEOUT_MS;
-		struct pollfd p = { fd, POLLOUT, 0 };
-		int pr;
-		do {
-			pr = poll(&p, 1, (int)left);
-		} while (pr < 0 && errno == EINTR);
+		int pr = bdrt_poll(fd, POLLOUT, deadline, NULL);
 		if (pr <= 0) {
 			*err_out = pr == 0 ? "timeout" : "poll";
 			close(fd);
@@ -227,7 +230,7 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 			return -1;
 		}
 	}
-	char req[32];
+	char req[48];
 	int rlen = snprintf(req, sizeof(req), "info&ifname=%s", dev);
 	if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
 		*err_out = "req";
@@ -237,19 +240,7 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 	size_t to_send = (size_t)rlen + 1; /* acs_cli2 wire protocol includes trailing NUL */
 	size_t sent = 0;
 	for (int iter = 0; iter < 8 && sent < to_send; iter++) {
-		long long left = deadline - bdrt_real_mono_ms();
-		if (left < 1) {
-			*err_out = "timeout";
-			close(fd);
-			return -1;
-		}
-		if (left > DIAG_ACS_TIMEOUT_MS)
-			left = DIAG_ACS_TIMEOUT_MS;
-		struct pollfd p = { fd, POLLOUT, 0 };
-		int pr;
-		do {
-			pr = poll(&p, 1, (int)left);
-		} while (pr < 0 && errno == EINTR);
+		int pr = bdrt_poll(fd, POLLOUT, deadline, NULL);
 		if (pr <= 0) {
 			*err_out = pr == 0 ? "timeout" : "poll";
 			close(fd);
@@ -270,25 +261,19 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 		close(fd);
 		return -1;
 	}
+	/* Real acsd2 blocks reading until client half-closes write side (FIN/EOF),
+	 * matching official acs_cli2. */
+	if (shutdown(fd, SHUT_WR) < 0) {
+		*err_out = "shutdown";
+		close(fd);
+		return -1;
+	}
 	char raw[768];
 	size_t got = 0;
-	for (int iter = 0; iter < 16 && got < sizeof(raw) - 1; iter++) {
-		long long left = deadline - bdrt_real_mono_ms();
-		if (left < 1) {
-			if (!got) {
-				*err_out = "timeout";
-				close(fd);
-				return -1;
-			}
-			break;
-		}
-		if (left > DIAG_ACS_TIMEOUT_MS)
-			left = DIAG_ACS_TIMEOUT_MS;
-		struct pollfd p = { fd, POLLIN, 0 };
-		int pr;
-		do {
-			pr = poll(&p, 1, (int)left);
-		} while (pr < 0 && errno == EINTR);
+	int eof = 0;
+	for (int iter = 0; iter < 64 && got < sizeof(raw) - 1 && !eof; iter++) {
+		short revents = 0;
+		int pr = bdrt_poll(fd, POLLIN, deadline, &revents);
 		if (pr == 0) {
 			if (!got) {
 				*err_out = "timeout";
@@ -302,14 +287,28 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 			close(fd);
 			return -1;
 		}
-		ssize_t r = recv(fd, raw + got, sizeof(raw) - 1 - got, 0);
-		if (r < 0 && (errno == EAGAIN || errno == EINTR))
-			continue;
-		if (r <= 0)
+		/* Drain until recv()==0 (EOF) or EAGAIN even when POLLIN|POLLHUP
+		 * are set together after acsd2 writes and immediately closes. */
+		while (got < sizeof(raw) - 1) {
+			ssize_t r = recv(fd, raw + got, sizeof(raw) - 1 - got, 0);
+			if (r > 0) {
+				got += (size_t)r;
+				continue;
+			}
+			if (r == 0) {
+				eof = 1;
+				break;
+			}
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				if (revents & (POLLHUP | POLLERR))
+					eof = 1;
+				break;
+			}
+			eof = 1;
 			break;
-		got += (size_t)r;
-		if (p.revents & POLLHUP)
-			break;
+		}
 	}
 	close(fd);
 	if (!got) {
@@ -349,10 +348,16 @@ static void bdrt_acs(struct bdrt_buf *b)
 		return;
 	}
 	long long deadline = bdrt_real_mono_ms() + DIAG_ACS_TIMEOUT_MS;
-	for (int u = 0; u < 3; u++) {
-		char dev[8], text[512];
+	for (unsigned u = 0; u < 3; u++) {
+		char key[24], dev[16], text[512];
 		const char *err = "unavailable";
-		snprintf(dev, sizeof(dev), "wl%d", u);
+		snprintf(key, sizeof(key), "wl%u_ifname", u);
+		const char *ifn = nvram_get(key);
+		if (ifn && *ifn && strlen(ifn) < sizeof(dev) &&
+		    !ifn[strspn(ifn, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")])
+			snprintf(dev, sizeof(dev), "%s", ifn);
+		else
+			snprintf(dev, sizeof(dev), "wl%u", u);
 		if (bdrt_acs_query_one(dev, deadline, text, sizeof(text), &err)) {
 			bdrt_append(b, "ACS_RT dev=%s unavailable=%s\n", dev, err);
 			if (!strcmp(err, "refused") || !strcmp(err, "timeout") || !strcmp(err, "bad_host"))
@@ -382,7 +387,7 @@ static void bt10_diag_runtime(FILE *out)
 	bdrt_append(&buf, "PKTFWD wl=%d dhd=%d\n",
 		bdrt_read_proc_int(DIAG_PKTFWD_WL),
 		bdrt_read_proc_int(DIAG_PKTFWD_DHD));
-	for (int u = 0; u < 3; u++)
+	for (unsigned u = 0; u < 3; u++)
 		bdrt_radio(&buf, u);
 	bdrt_acs(&buf);
 	if (buf.used)

@@ -33,6 +33,16 @@ static int triage, peer_read, peer_calls, scb_case;
 static int pair_rows, last_count, auth_rows, auth_third, auth_calls[SH_LINKS], aux_pair;
 static int real_impl103, real_scb_id[SH_LINKS], real_aux_dup;
 static unsigned real_aux_scb_calls;
+static int async_reopen_delay, async_pending_ticks, async_pending_count;
+static uint8 async_pending_mask[SH_LINKS];
+
+static void flush_async_msi(void)
+{
+	if (async_pending_ticks > 0 && --async_pending_ticks == 0) {
+		for (int k = 0; k < async_pending_count; k++)
+			memset(info->msi[info->num_links - 1 - k].ttlm, async_pending_mask[k], 2);
+	}
+}
 
 /* Independent impl103 v1 response, out of order. Missing MSI on links 1
  * and 2 must never become an implicit FF. The wl binary uses a 38-byte
@@ -263,8 +273,15 @@ int sh_set_cap_tidmap(int count, int unit, uint8 *mask, struct ether_addr *peer)
 	for (i = 0; i < count; i++) {
 		assert(mask[i] == SH_FULL || mask[i] == SH_LIMIT);
 		if (mask[i] == SH_FULL) last |= 1 << i;
-		if (!fail_cap)
+		if (!fail_cap && !(async_reopen_delay > 0 && mask[0] == SH_FULL &&
+				   (count < 2 || mask[1] == SH_FULL) &&
+				   (count < 3 || mask[2] == SH_FULL)))
 			memset(info->msi[info->num_links-1-i].ttlm, mask[i], 2);
+	}
+	if (!fail_cap && async_reopen_delay > 0 && last == SH_ALL(count)) {
+		async_pending_ticks = async_reopen_delay + 1;
+		async_pending_count = count;
+		memcpy(async_pending_mask, mask, count);
 	}
 	assert(last != 0);
 	return fail_cap ? -1 : 0;
@@ -302,6 +319,7 @@ static struct sh_node *setup(int count)
 	pair_rows = last_count = auth_rows = auth_third = aux_pair = 0;
 	real_impl103 = real_aux_dup = 0;
 	real_aux_scb_calls = 0;
+	async_reopen_delay = async_pending_ticks = async_pending_count = 0;
 	memset(real_scb_id, 0, sizeof(real_scb_id));
 	memset(auth_calls,0,sizeof(auth_calls));
 	scan = balanced = secondary_info = by_link = wrong_scb = 0;
@@ -868,9 +886,13 @@ static void changes(void)
 	repeat(3);
 	assert(calls == 1);
 	check_message("\"0\":256,\"1\":192");
-	repeat(SH_RECHECK);
+	repeat(SH_RECHECK / 2);
 	assert(calls == 2 && last == 3);
 	check_message("\"0\":256,\"1\":256");
+	/* Short reprobe cooldown (2) + 3 confirmations re-narrows and advances backoff_level */
+	repeat(SH_REPROBE_COOLDOWN + 3);
+	assert(calls == 3 && last == 1 && n->backoff_level == 1);
+	check_message("\"0\":256,\"1\":192");
 	n = setup(2);
 	repeat(4);
 	check_message("\"0\":256,\"1\":192");
@@ -1025,6 +1047,7 @@ static void dual_step(int frames)
 {
 	struct sh_config config = sh_configure();
 	int i;
+	flush_async_msi();
 	for (i = 0; i < 2; i++) {
 		stats.tx_pkts[i] += frames;
 		stats.rx_pkts[i] += frames/2;
@@ -1852,6 +1875,10 @@ static void preserve_parallel(void)
 	}
 	assert(calls==2 && last==3 && !n->owned);
 	check_message("\"0\":256,\"1\":256");
+	/* Non-reprobe recovery retains full SH_RECHECK/2 open cooldown even if link degrades again. */
+	balanced=0;
+	repeat(SH_RECHECK/2 - 1);
+	assert(!n->owned && !n->hits && calls==2);
 	n=setup(2);
 	repeat(4);
 	check_message("\"0\":256,\"1\":192");
@@ -1860,9 +1887,13 @@ static void preserve_parallel(void)
 	tick();
 	assert(calls==2 && last==3);
 	check_message("\"0\":256,\"1\":256");
-	repeat(SH_RECHECK/2);
+	/* Active reprobe uses short observation cooldown (SH_REPROBE_COOLDOWN) before re-voting. */
+	repeat(SH_REPROBE_COOLDOWN);
 	assert(!n->owned && !n->hits && calls==2);
-	puts("PASS measured parallel traffic preserved, early recovery under load and dual-link open interval");
+	repeat(3);
+	assert(n->owned && calls==3 && last==1 && n->backoff_level==1);
+	check_message("\"0\":256,\"1\":192");
+	puts("PASS measured parallel traffic preserved, early recovery under load and dual-link open/reprobe intervals");
 }
 
 /* A tri-radio local MLD and a dual-link peer are distinct objects.
@@ -2134,25 +2165,23 @@ static void stage2b_smarthaul(void)
 	json_object *obs, *node, *l0, *l1;
 	int i, prev_calls, hold_ticks[4] = {0}, hold_idx = 0, cur_hold = 0, was_owned = 0;
 
-	/* 1. Real-device 6G clean (-53 dBm, 320 MHz, TXOP=95%, ext_busy=2%) +
-	 *    5G high external busy (-38 dBm, 160 MHz, TXOP=45%, OBSS=35%+NOCTG=10%+NOPKT=10%=55%)
-	 *    300-cycle simulation at real 3s cycle:
-	 *    - Eliminates 15 dBm raw RSSI path-loss bias
-	 *    - Preventively narrows 5G to 0xf0 after min_cnt=3
-	 *    - Exponentially backs off reprobes: 10->20->40->80 ticks (30s->60s->120s->240s) */
+	/* 1. [PERF-GAP-02] Real-device parameters:
+	 *    6G clean (SNR=30: -62/-92 dBm, 320 MHz, TXOP=88%, ext_busy=2%) +
+	 *    5G persistent high external congestion (ext_busy=54% = OBSS 34%+NOCTG 10%+NOPKT 10%, TXOP=42%).
+	 *    Passive CCA-gated silent backoff keeps 5G narrowed with 0 blind 0xff opens across 300 cycles! */
 	n = dual();
 	cycle_ms = "3000";
 	cca[0].stats->bgnoise = -92;
 	cca[1].stats->bgnoise = -92;
-	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 950000;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
 	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
 	cca[0].stats->acc_ccastats[CCASTATS_NOCTG] = 0;
 	cca[0].stats->acc_ccastats[CCASTATS_NOPKT] = 0;
-	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 450000;
-	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 350000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 420000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 340000;
 	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 100000;
 	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 100000;
-	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -53;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62; /* SNR=30 */
 	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
 
 	/* Warm baseline + 3 confirmations -> preventive narrowing on 5G */
@@ -2164,13 +2193,52 @@ static void stage2b_smarthaul(void)
 	assert(sh_quality(&n->link[0]) > sh_quality(&n->link[1]) + 500);
 	check_message("\"0\":256,\"1\":192");
 
-	/* Run 300 continuous cycles (900s) and verify backoff ladder 10->20->40->80 ticks */
-	was_owned = 1;
-	cur_hold = 0;
+	/* Run 300 continuous cycles (900s) and measure open duty cycle */
+	int open_300_obss = 0, steady_open_obss = 0;
 	for (i = 0; i < 300; i++) {
-		prev_calls = calls;
 		stations[1].tx_pkts_retries += 5;
 		dual_step(100);
+		if (info->msi[0].ttlm[0] == SH_FULL) open_300_obss++;
+	}
+	for (i = 0; i < 160; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+		if (info->msi[0].ttlm[0] == SH_FULL) steady_open_obss++;
+	}
+	fprintf(stderr, "PERF-GAP-02 persistent 54%% OBSS: 300-cyc open=%d/300 (%.2f%%), steady open=%d/160 (%.2f%%), backoff=%d, calls=%d\n",
+		open_300_obss, open_300_obss * 100.0 / 300.0,
+		steady_open_obss, steady_open_obss * 100.0 / 160.0, n->backoff_level, calls);
+	assert(open_300_obss == 0 && steady_open_obss == 0 && n->backoff_level == 3 && calls == 1);
+
+	/* 1b. [PERF-GAP-02] Critical gray zone (5G passive CCA falls to ext_busy=38%, TXOP=52%
+	 *     requiring active 0xff reprobe, yet active traffic still hits high retry 35% + RSSI -80).
+	 *     Verify BOTH first 300 cycles and steady-state open duty cycle <= 10.0%! */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 0;
+	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 0;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 4; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(calls == 1 && last == 1 && n->owned && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+	was_owned = 1;
+	cur_hold = 0;
+	hold_idx = 0;
+	int open_300_gray = 0;
+	for (i = 0; i < 300; i++) {
+		prev_calls = calls;
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+		if (info->msi[0].ttlm[0] == SH_FULL) open_300_gray++;
 		if (calls > prev_calls) {
 			check_message(last == 1 ? "\"0\":256,\"1\":192" : "\"0\":256,\"1\":256");
 			if (last == 3 && was_owned) {
@@ -2186,10 +2254,155 @@ static void stage2b_smarthaul(void)
 			cur_hold++;
 		}
 	}
+	int steady_open_gray = 0;
+	for (i = 0; i < 170; i++) {
+		prev_calls = calls;
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+		if (info->msi[0].ttlm[0] == SH_FULL) steady_open_gray++;
+		if (calls > prev_calls)
+			check_message(last == 1 ? "\"0\":256,\"1\":192" : "\"0\":256,\"1\":256");
+	}
+	fprintf(stderr, "PERF-GAP-02 gray-zone active reprobe: 300-cyc open=%d/300 (%.2f%%), steady open=%d/170 (%.2f%%), holds=%d/%d/%d/%d, backoff=%d\n",
+		open_300_gray, open_300_gray * 100.0 / 300.0,
+		steady_open_gray, steady_open_gray * 100.0 / 170.0,
+		hold_ticks[0], hold_ticks[1], hold_ticks[2], hold_ticks[3], n->backoff_level);
 	assert(hold_idx == 4);
 	assert(hold_ticks[0] == 10 && hold_ticks[1] == 20 &&
 	       hold_ticks[2] == 40 && hold_ticks[3] == 80);
-	assert(n->backoff_level == 3 && calls <= 12);
+	assert(n->backoff_level == 3);
+	assert(open_300_gray * 10 <= 300);       /* <= 10.0% in first 300 cycles (25/300 = 8.33%) */
+	assert(steady_open_gray * 10 <= 170);    /* <= 10.0% in steady state (10/170 = 5.88%) */
+
+	/* 1c. [P1-7] 1-cycle and 2-cycle async MSI ttlm readback delay must preserve
+	 *     reprobe_open and advance backoff_level strictly 0 -> 1 -> 2 -> 3! */
+	for (int delay = 1; delay <= 2; delay++) {
+		n = dual();
+		cycle_ms = "3000";
+		async_reopen_delay = delay;
+		cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+		cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+		cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+		cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+		cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+		stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+		stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+		for (i = 0; i < 4; i++) {
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+		}
+		assert(calls == 1 && last == 1 && n->owned && n->backoff_level == 0);
+		check_message("\"0\":256,\"1\":192");
+		int max_seen = 0;
+		for (i = 0; i < 160; i++) {
+			prev_calls = calls;
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+			if (calls > prev_calls)
+				check_message(last == 1 ? "\"0\":256,\"1\":192" : "\"0\":256,\"1\":256");
+			if (n->backoff_level > max_seen) max_seen = n->backoff_level;
+		}
+		assert(max_seen == 3 && n->backoff_level == 3);
+		async_reopen_delay = 0;
+	}
+	/* Also verify IPC retry_re during reprobe_open preserves reprobe_open & advances backoff_level! */
+	{
+		n = dual();
+		cycle_ms = "3000";
+		cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+		cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+		cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+		cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+		cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+		stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+		stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+		for (i = 0; i < 4; i++) {
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+		}
+		assert(calls == 1 && last == 1 && n->owned && n->backoff_level == 0);
+		check_message("\"0\":256,\"1\":192");
+		for (i = 0; i < 9; i++) {
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+		}
+		/* Close cfg socket right as reprobe fires -> CAP flips to 0xff, IPC fails -> retry_re=1! */
+		close(cfgfd);
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+		assert(n->retry_re == 1 && n->pending == 1 && n->reprobe_open == 1);
+		cfgfd = listen_cfg();
+		/* Drain retry wait -> IPC succeeds without touching CAP again -> reprobe_open stays 1 -> re-narrows with backoff_level==1! */
+		for (i = 0; i < 12 && n->backoff_level == 0; i++) {
+			prev_calls = calls;
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+			if (n->requested == 3 && !n->retry_re && n->pending)
+				check_message("\"0\":256,\"1\":256");
+			if (calls > prev_calls && last == 1)
+				check_message("\"0\":256,\"1\":192");
+		}
+		assert(n->owned && last == 1 && n->backoff_level == 1);
+	}
+
+	/* 1d. [P2-10] First reprobe (backoff_level == 0) recovers healthy for 100 cycles:
+	 *     reprobe_open must reset so a later new congestion starts at level 0 (10 ticks), NOT level 1! */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 4; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(calls == 1 && last == 1 && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+	/* Hold 10 ticks -> active reprobe opens (backoff_level still 0, reprobe_open == 1) */
+	for (i = 0; i < 10; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(calls == 2 && last == 3 && n->backoff_level == 0 && n->reprobe_open == 1);
+	check_message("\"0\":256,\"1\":256");
+	/* 5G recovers healthy for 100 cycles -> reprobe_open must be cleared */
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 850000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 10000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -55;
+	for (i = 0; i < 100; i++)
+		dual_step(100);
+	assert(!n->owned && calls == 2 && n->backoff_level == 0 && n->reprobe_open == 0);
+	/* Brand new congestion event -> must narrow at backoff_level == 0 (initial ladder step) */
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 3; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(calls == 3 && last == 1 && n->owned && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+
+	/* Re-enter high-OBSS state at max backoff for passive CCA early recovery test below */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 420000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 540000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
+	for (i = 0; i < 80; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 3);
+	check_message("\"0\":256,\"1\":192");
 
 	/* 2. Passive CCA hysteresis early recovery (ext_busy <= 25 && txop >= 65 x2)
 	 *    while restricted at max backoff: 1 clean tick holds, 2nd reopens & resets backoff. */
