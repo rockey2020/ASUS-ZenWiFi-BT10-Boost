@@ -432,6 +432,26 @@ assert.match(modal().textContent,/Coverage failed/);
 assert.match(modal().textContent,/HTB direct packets Δ 509/);
 assert.doesNotMatch(modal().textContent,/58 \/ 59 \/ 2|Verified queue coverage/);
 
+// RT-202614-UI-01: probe.access.ps_max_us valid domain [1, 100000] us (EN & CN).
+function assertPsMaxGap(lang) {
+    const label = lang === 'CN' ? '状态取样至发送最长间隔' : 'Max sample-to-send gap';
+    const gapRows = () => findAll(modal(), el => el.className === 'bt10-kv' && el.children[0]?.textContent === label);
+    for (const [us, expected] of [[26000, '26 ms'], [100000, '100 ms']]) {
+        refresh7(filled8, [active8], {...p8, access:{...a8, ps_max_us:us}});
+        assert(modal().textContent.includes('58 / 59 / 2'), `${lang} accessTail must render for ps_max_us=${us}`);
+        const rows = gapRows();
+        assert.equal(rows.length, 1, `${lang} ps_max_us=${us} should render gap row`);
+        assert.equal(rows[0].children[1].textContent, expected, `${lang} ps_max_us=${us} should format as ${expected}`);
+    }
+    for (const badUs of [100001, 0]) {
+        refresh7(filled8, [active8], {...p8, access:{...a8, ps_max_us:badUs}});
+        assert(modal().textContent.includes('58 / 59 / 2'), `${lang} accessTail must render for rejected ps_max_us=${badUs}`);
+        assert.equal(gapRows().length, 0, `${lang} ps_max_us=${badUs} must not render gap row`);
+        assert(!modal().textContent.includes(label), `${lang} ps_max_us=${badUs} must omit gap label`);
+    }
+}
+assertPsMaxGap('EN');
+
 // Stage 2A: maskLabel formatting, 2-link / 3-link / 0x00 / legacy JSON compatibility (EN).
 const bt10Links2 = [{...primary8, id:0, unit:0, band:6, verified:1, msi:'primary'},
     {...full, id:1, unit:1, band:5, verified:1, msi:'secondary', tx_bytes:375}];
@@ -605,6 +625,8 @@ assert.equal(maskRowVal('reported_assoc'), '0x03 (2链: 6G+5G)');
 assert.equal(maskRowVal('effective_assoc'), '0x03 (2链: 6G+5G)');
 assert.equal(maskRowVal('effective_active'), '—');
 assert.doesNotMatch(modal().textContent, /NaN|undefined/);
+
+assertPsMaxGap('CN');
 
 assert.equal(mlo({rssi5g:'-81'}).quality_text,'弱');
 host.root = false; tick();

@@ -1889,7 +1889,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			return g && g.sent === subset.length && g.received === subset.filter(number).length &&
 				g.over50 === subset.filter(v=>v!==null && v>50).length;
 		})) return;
-		if(integer(a.ps_max_us,25000)) row(box,text("状态取样至发送最长间隔","Max sample-to-send gap"),a.ps_max_us/1000 + " ms");
+		if(integer(a.ps_max_us,100000) && a.ps_max_us > 0) row(box,text("状态取样至发送最长间隔","Max sample-to-send gap"),a.ps_max_us/1000 + " ms");
 		rows.forEach((g,i)=>{
 			row(box,(i ? text("省电开","PS on") : text("省电关","PS off")) + text(" · 应答 / 发送 / 超过 50 ms"," · replies / sent / over 50 ms"),
 				[g.received,g.sent,g.over50].join(" / "));
