@@ -434,10 +434,13 @@ def collect_tree_changes(tree_prefix: str, handle_case_collisions: bool):
     return tree_changed
 
 
-# Identify macOS/Windows case-collision sibling blobs in HEAD so checkout
-# overwrite artifacts under iptables-* and kernel/linux-4.19 do not false-fail
-# --source worktree, while genuine edits or committed changes are always caught.
-changed = collect_tree_changes(prefix, handle_case_collisions=True)
+# Identify macOS/Windows case-collision sibling blobs in HEAD across the ENTIRE
+# asuswrt/ tree so checkout overwrite artifacts under iptables-* and
+# kernel/linux-4.19 do not false-fail --source worktree, while ANY real edit or
+# committed change anywhere under asuswrt/ (router/, router-sysdep/, kernel/,
+# bcmdrivers/, userspace/, targets/, shared/, bootloaders/, rdp/, data-model/,
+# etc.) outside explicit Phase 1-4 coverage rules is 100% intercepted.
+all_changed = collect_tree_changes("asuswrt/", handle_case_collisions=True)
 
 # Explicit coverage rules matching Phase 1-4 of bt10-fast-build.sh.
 COVERED_EXACT = {
@@ -518,34 +521,28 @@ def is_covered(rel: str, st: str) -> bool:
     return False
 
 
-uncovered = []
-for p in sorted(changed):
-    if not p.startswith(prefix):
-        continue
-    rel = p[len(prefix):]
-    st = changed[p]
-    if not is_covered(rel, st):
-        uncovered.append(f"  [{st}] {p}")
-
 sysdep_prefix = "asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/"
 sysdep_covered = {"wlan/scripts/wlinc.sh"}
-sysdep_changed = collect_tree_changes(sysdep_prefix, handle_case_collisions=False)
-for p in sorted(sysdep_changed):
-    rel = p[len(sysdep_prefix):]
-    st = sysdep_changed[p]
-    if st == "D" or rel not in sysdep_covered:
-        uncovered.append(f"  [{st}] {p}")
 
-# Intercept real changes under kernel/ (exempting the 15 macOS case-collision
-# pairs in worktree mode via sibling blob hash check) and bcmdrivers/.
-kernel_prefix = "asuswrt/release/src-rt-5.04behnd.4916/kernel/"
-bcmdrv_prefix = "asuswrt/release/src-rt-5.04behnd.4916/bcmdrivers/"
-kernel_changed = collect_tree_changes(kernel_prefix, handle_case_collisions=True)
-bcmdrv_changed = collect_tree_changes(bcmdrv_prefix, handle_case_collisions=False)
-for p in sorted(kernel_changed):
-    uncovered.append(f"  [{kernel_changed[p]}] {p}")
-for p in sorted(bcmdrv_changed):
-    uncovered.append(f"  [{bcmdrv_changed[p]}] {p}")
+uncovered = []
+router_cnt = 0
+sysdep_cnt = 0
+other_cnt = 0
+for p in sorted(all_changed):
+    st = all_changed[p]
+    if p.startswith(prefix):
+        router_cnt += 1
+        rel = p[len(prefix):]
+        if not is_covered(rel, st):
+            uncovered.append(f"  [{st}] {p}")
+    elif p.startswith(sysdep_prefix):
+        sysdep_cnt += 1
+        rel = p[len(sysdep_prefix):]
+        if st == "D" or rel not in sysdep_covered:
+            uncovered.append(f"  [{st}] {p}")
+    else:
+        other_cnt += 1
+        uncovered.append(f"  [{st}] {p}")
 
 if uncovered:
     sys.stderr.write(
@@ -556,8 +553,8 @@ if uncovered:
     sys.exit(1)
 
 print(
-    f"==> [gate] diff coverage check PASS ({len(changed)} router + {len(sysdep_changed)} router-sysdep"
-    f" + {len(kernel_changed)} kernel + {len(bcmdrv_changed)} bcmdrivers changed paths vs {baseline_ver}, 0 uncovered)"
+    f"==> [gate] diff coverage check PASS ({len(all_changed)} asuswrt/ changed paths vs {baseline_ver}: "
+    f"{router_cnt} router + {sysdep_cnt} router-sysdep + {other_cnt} other, 0 uncovered)"
 )
 PYEOF
 

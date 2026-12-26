@@ -26,51 +26,73 @@ number() {
 }
 now() { awk '{print int($1)}' /proc/uptime; }
 
-is_valid_nonzero_mac() {
+is_valid_unicast_mac() {
     case "$1" in 00:00:00:00:00:00) return 1 ;; esac
     printf '%s\n' "$1" | awk -F: '
-      NF != 6 {exit 1}
-      {for(i=1;i<=6;i++) if ($i !~ /^[0-9A-F][0-9A-F]$/) exit 1}
+      NR == 1 && NF == 6 && $1 ~ /^[0-9A-F][02468ACE]$/ {
+        ok = 1
+        for (i = 2; i <= 6; i++)
+          if ($i !~ /^[0-9A-F][0-9A-F]$/) ok = 0
+      }
+      END { exit (NR == 1 && ok ? 0 : 1) }
     '
 }
 
-# Per-BSS AP mode check: on APSTA radios `wl ap` can return radio-wide 1 even
-# when BSS 0 (wlN) is STA. Try per-BSS `-C 0` before `ap` and disambiguate
-# AP vs STA using BSSID vs cur_etheraddr (never `Mode: Managed`, which Broadcom
-# prints for pure APs as well).
+# Read-only per-BSS AP mode check: on APSTA radios `wl ap` can return
+# radio-wide 1 even when BSS 0 (wlN) is STA. Disambiguate AP vs STA strictly
+# fail-closed via cur_etheraddr, bssid, and line-anchored status output.
 bss_ap_mode() {
-    local mode raw_bssid bssid raw_self self status
-    mode=$(wl -i "$1" -C 0 ap 2>/dev/null) || mode=""
-    case "$mode" in
-        0|1) ;;
-        *) mode=$(wl -i "$1" ap 2>/dev/null) || return 1 ;;
-    esac
+    local mode raw_self self bssid_out bssid st st_kind
+    mode=$(wl -i "$1" ap 2>/dev/null) || return 1
     case "$mode" in
         0) echo 0; return 0 ;;
         1)
-            if raw_bssid=$(wl -i "$1" bssid 2>/dev/null); then
-                bssid=$(printf '%s\n' "$raw_bssid" | awk '{print toupper($NF)}')
-            else
-                bssid=""
-            fi
-            if [ -z "$bssid" ] || [ "$bssid" = "00:00:00:00:00:00" ]; then
-                status=$(wl -i "$1" status 2>/dev/null) || { echo 1; return 0; }
-                case "$status" in
-                    *"Not associated"*) echo 0; return 0 ;;
-                esac
-                echo 1; return 0
-            fi
-            if is_valid_nonzero_mac "$bssid"; then
-                if raw_self=$(wl -i "$1" cur_etheraddr 2>/dev/null); then
-                    self=$(printf '%s\n' "$raw_self" | awk '{print toupper($NF)}')
-                else
-                    self=""
-                fi
-                if is_valid_nonzero_mac "$self" && [ "$bssid" != "$self" ]; then
+            raw_self=$(wl -i "$1" cur_etheraddr 2>/dev/null) || return 1
+            self=$(printf '%s\n' "$raw_self" | awk '
+              NR == 1 && ((NF == 2 && $1 == "cur_etheraddr") || NF == 1) { m = toupper($NF) }
+              END { if (NR == 1 && m != "") print m; else exit 1 }
+            ') || return 1
+            is_valid_unicast_mac "$self" || return 1
+
+            if bssid_out=$(wl -i "$1" bssid 2>/dev/null); then
+                bssid=$(printf '%s\n' "$bssid_out" | awk '
+                  NR == 1 && NF == 1 { m = toupper($1) }
+                  END { if (NR == 1 && m != "") print m; else exit 1 }
+                ') || return 1
+                if [ "$bssid" != "00:00:00:00:00:00" ]; then
+                    is_valid_unicast_mac "$bssid" || return 1
+                    if [ "$bssid" = "$self" ]; then
+                        echo 1; return 0
+                    fi
                     echo 0; return 0
                 fi
             fi
-            echo 1; return 0 ;;
+
+            st=$(wl -i "$1" status 2>/dev/null) || return 1
+            [ -n "$st" ] || return 1
+            st_kind=$(printf '%s\n' "$st" | awk -v self="$self" '
+              /^Not associated\.($| Last associated with )/ { not_assoc++ }
+              /^BSSID:[[:space:]]*/ {
+                s = $0
+                sub(/^BSSID:[[:space:]]*/, "", s)
+                sub(/[[:space:]].*$/, "", s)
+                bssid_val = toupper(s)
+                bssid_cnt++
+              }
+              END {
+                if (not_assoc == 1 && bssid_cnt == 0 && NR == 1)
+                  print "STA"
+                else if (not_assoc == 0 && bssid_cnt == 1 && bssid_val == self)
+                  print "AP"
+                else
+                  exit 1
+              }
+            ') || return 1
+            case "$st_kind" in
+                STA) echo 0; return 0 ;;
+                AP) echo 1; return 0 ;;
+                *) return 1 ;;
+            esac ;;
         *) return 1 ;;
     esac
 }
@@ -94,18 +116,19 @@ role() {
         # also present in sta_ifnames. Require positive confirmation.
         if ! bssid=$(wl -i "$i" bssid 2>/dev/null); then
             [ "$i" != "$dev" ] || return 1
-            status=$(wl -i "$i" status) || return 1
-            case "$status" in
-                "Not associated."|"Not associated. Last associated with "*) continue ;;
-                *) return 1 ;;
-            esac
+            status=$(wl -i "$i" status 2>/dev/null) || return 1
+            printf '%s\n' "$status" | awk '
+              NR == 1 && /^Not associated\.($| Last associated with )/ { ok = 1 }
+              END { exit (NR == 1 && ok ? 0 : 1) }
+            ' || return 1
+            continue
         fi
-        bssid=$(printf '%s\n' "$bssid" | awk '{print toupper($NF)}')
+        bssid=$(printf '%s\n' "$bssid" | awk '
+          NR == 1 && NF == 1 { m = toupper($1) }
+          END { if (NR == 1 && m != "") print m; else exit 1 }
+        ') || return 1
         case "$bssid" in 00:00:00:00:00:00) [ "$i" != "$dev" ] && continue || return 1 ;; esac
-        printf '%s\n' "$bssid" | awk -F: '
-          NF != 6 || $1 !~ /[02468ACE]$/ {exit 1}
-          {for(i=1;i<=6;i++) if ($i !~ /^[0-9A-F][0-9A-F]$/) exit 1}
-        ' || return 1
+        is_valid_unicast_mac "$bssid" || return 1
         if [ "$i" = "$dev" ]; then
             target_bssid=$bssid
         else

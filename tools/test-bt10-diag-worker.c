@@ -503,40 +503,62 @@ int main(void)
 
         /* Start local mock acsd2 server on an ephemeral loopback port.
          * [P1-5] Real acsd2 loops read() until client sends FIN (shutdown SHUT_WR)
-         * before writing response (split in 2 chunks) and immediately closing. */
+         * before writing response (split in 2 chunks) and immediately closing.
+         * [R2-P2-7] Count all accepted connections until collect() finishes and
+         * assert acsd2 was contacted exactly ONCE. */
         int srv=socket(AF_INET,SOCK_STREAM,0);
+        int ctrl[2], count_pipe[2];
         struct sockaddr_in sa={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
         socklen_t slen=sizeof(sa);
         assert(srv>=0 && !bind(srv,(void *)&sa,sizeof(sa)) && !listen(srv,8));
         assert(!getsockname(srv,(void *)&sa,&slen));
+        assert(!pipe(ctrl) && !pipe(count_pipe));
         test_acs_port=ntohs(sa.sin_port);
         test_wl0_ifname="eth5";
         pid_t acs_pid=fork();
         assert(acs_pid>=0);
         if(!acs_pid){
-            for(int k=0;k<3;k++){
-                int c=accept(srv,NULL,NULL);
-                if(c<0) _exit(1);
-                char q[64]={0};
-                size_t off=0;
-                while(off < sizeof(q)-1){
-                    ssize_t r=read(c,q+off,sizeof(q)-1-off);
-                    if(r<=0) break; /* Must see EOF from client shutdown(SHUT_WR)! */
-                    off+=(size_t)r;
+            close(ctrl[1]);
+            close(count_pipe[0]);
+            int conns=0;
+            for(;;){
+                struct pollfd pfds[2]={{srv,POLLIN,0},{ctrl[0],POLLIN,0}};
+                int pr=poll(pfds,2,2000);
+                if(pr<=0) break;
+                if(pfds[0].revents & POLLIN){
+                    int c=accept(srv,NULL,NULL);
+                    if(c<0) _exit(1);
+                    conns++;
+                    char q[64]={0};
+                    size_t off=0;
+                    while(off < sizeof(q)-1){
+                        ssize_t r=read(c,q+off,sizeof(q)-1-off);
+                        if(r<=0) break; /* Must see EOF from client shutdown(SHUT_WR)! */
+                        off+=(size_t)r;
+                    }
+                    q[off]=0;
+                    char p1[80], p2[80];
+                    snprintf(p1,sizeof(p1),"acs_mode=2 slot0=eth5:0x7041 slot1=wl1:0xe06a ");
+                    snprintf(p2,sizeof(p2),"req=%s\n",q);
+                    ssize_t w1=write(c,p1,strlen(p1));
+                    ssize_t w2=write(c,p2,strlen(p2));
+                    (void)w1; (void)w2;
+                    close(c);
+                    continue;
                 }
-                q[off]=0;
-                char p1[64], p2[80];
-                snprintf(p1,sizeof(p1),"acs_mode=2 chanspec=0x7041 ");
-                snprintf(p2,sizeof(p2),"req=%s\n",q);
-                ssize_t w1=write(c,p1,strlen(p1));
-                ssize_t w2=write(c,p2,strlen(p2));
-                (void)w1; (void)w2;
-                close(c);
+                if(pfds[1].revents & (POLLIN|POLLHUP|POLLERR))
+                    break;
             }
+            ssize_t wc=write(count_pipe[1],&conns,sizeof(conns));
+            (void)wc;
+            close(count_pipe[1]);
+            close(ctrl[0]);
             close(srv);
             _exit(0);
         }
         close(srv);
+        close(ctrl[0]);
+        close(count_pipe[1]);
 
         reset_case();
         which=TWO_LINK_MLO;
@@ -547,19 +569,24 @@ int main(void)
         memcpy(table.pap5g[1],key(61).octet,6);
         memset(table.pap2g[1],0,6);
         assert(collect(mac,job,"192.168.8.10"));
+        close(ctrl[1]);
+        int acs_conns=-1;
+        assert(read(count_pipe[0],&acs_conns,sizeof(acs_conns))==(ssize_t)sizeof(acs_conns));
+        close(count_pipe[0]);
         waitpid(acs_pid,NULL,0);
+        assert(acs_conns==1);
         test_wl0_ifname=NULL;
         json_object *o=bt10_diag_read();
         assert(o && !strcmp(value(o,"state"),"done"));
         const char *s=value(o,"report");
-        assert(strstr(s,"status=not-in-mlo") &&
+        assert(count_prefix(s,"ACS_RT ")==1 &&
+               strstr(s,"status=not-in-mlo") &&
                strstr(s,"DELTA path=backhaul unit=2 skipped=not-in-mlo") &&
                strstr(s,"PEER state=done") &&
                strstr(s,"PKTFWD wl=1 dhd=1") &&
                strstr(s,"RADIO_RT unit=0 dev=wl0 frameburst=0") &&
                strstr(s,"twt=0 he=1 eht=1") &&
-               strstr(s,"ACS_RT dev=eth5 acs_mode=2 chanspec=0x7041 req=info&ifname=eth5") &&
-               strstr(s,"ACS_RT dev=wl1 acs_mode=2 chanspec=0x7041 req=info&ifname=wl1") &&
+               strstr(s,"ACS_RT acs_mode=2 slot0=eth5:0x7041 slot1=wl1:0xe06a req=info&ifname=eth5") &&
                strstr(s,"CLIENTS round=1 ifaces=2 total=3 shown=3 excluded_bh=2 truncated=0") &&
                strstr(s,"CLIENT dev=wl0 br=br0 band=6 ea=02:22:33:44:55:10") &&
                strstr(s,"CLIENT dev=wl1.1 br=br52 band=5 ea=02:22:33:44:55:01") &&
@@ -596,7 +623,8 @@ int main(void)
         fclose(rt_fp);
         waitpid(acs_pid,NULL,0);
         assert(strlen(rt_buf)<=DIAG_RUNTIME_MAX_BYTES &&
-               strstr(rt_buf,"ACS_RT dev=wl0 unavailable=timeout"));
+               count_prefix(rt_buf,"ACS_RT ")==1 &&
+               strstr(rt_buf,"ACS_RT unavailable=timeout"));
         test_acs_port=0;
 
         /* Verify real fault: non-zero pap2g on unassociated wl2 MUST produce state=partial! */

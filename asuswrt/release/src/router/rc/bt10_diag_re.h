@@ -112,35 +112,39 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
 }
 
 /* Fallback for MLO aux STA radios if WLC_GET_BSSID failed despite an active
- * driver MSI row for the verified parent MLD. Read-only and bounded. */
-static void dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *parent_mld)
+ * driver MSI row for the verified parent MLD. Read-only and bounded.
+ * Returns 0 on clean empty/recovered result, -1 on any malformed/stray row. */
+static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *parent_mld)
 {
     struct bdr_table *t=&bdr.tab[u];
     bdr_info *m=(void *)t->raw.bytes;
     bdr_mac ea={{0}};
-    int hits=0, bad=0;
+    int hits=0;
     if(bdr_mlo(u,NULL,m,sizeof(t->raw)) || m->ver!=WL_MLO_INFO_VER_1 ||
        m->len>sizeof(t->raw) || !m->num_links || m->num_links>3 ||
        m->no_of_mlo_scb>WL_MAX_MLO_SCB ||
        m->len<offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row))
-        return;
+        return -1;
     for(int i=0;i<m->no_of_mlo_scb;i++){
         bdr_row *r=&m->msi[i];
-        if(!bdr_eq(&r->peer_mld_addr,parent_mld)) continue;
-        if(!bdr_valid(&r->ea)){ bad=1; continue; }
-        if(hits++ && !bdr_eq(&ea,&r->ea)) return;
+        if(bdr_zero(&r->ea) && bdr_zero(&r->peer_mld_addr)) continue;
+        if(!bdr_eq(&r->peer_mld_addr,parent_mld) || !bdr_valid(&r->ea)){
+            if(bdr_zero(&r->peer_mld_addr) || !bdr_valid(&r->ea))
+                bdr.partial=1;
+            return -1;
+        }
+        if(hits++ && !bdr_eq(&ea,&r->ea)) return -1;
         ea=r->ea;
     }
-    if(bad) return;
     if(hits==0){
         p->msi_checked_empty|=1u<<u;
-        return;
+        return 0;
     }
-    if(hits!=1) return;
+    if(hits!=1) return -1;
     struct bdr_station s={0};
     if(!bdr_station_read(u,&ea,"MSI", &s) || !bdr_eq(&s.v.peer_mld,parent_mld) ||
        !(s.v.aid&0x3fff))
-        return;
+        return -1;
     t->sta=s;
     p->connected|=1u<<u;
     p->valid|=1u<<u;
@@ -156,6 +160,7 @@ static void dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *p
     else fputs(" rssi_dbm=unavailable",out);
     if(!rate_rc && rate>0) fprintf(out," rate_500kbps=%d\n",rate);
     else fprintf(out," rate_500kbps=unavailable rate_rc=%d\n",rate_rc);
+    return 0;
 }
 
 /* A BSS-scoped INFO reply may contain only that interface. Verify

@@ -38,18 +38,9 @@ nvram)
     esac ;;
 wl)
     echo "wl $*" >> wl_calls
-    if [ "$1" = -i ] && [ "$3" = -C ] && [ "$4" = 0 ] && [ "$5" = ap ]; then
-        case "$CASE" in
-            ap_managed|apsta_assoc|apsta_unassoc) echo 1; exit 0 ;;
-            ap_c0_direct)
-                if [ "$2" = wl1 ]; then echo 0; else echo 1; fi
-                exit 0 ;;
-            *) exit 1 ;;
-        esac
-    fi
+    if [ "$3" = -C ] || [ "$4" = -C ]; then exit 99; fi
     case "$3" in
         ap)
-            if [ "$4" = -C ]; then exit 99; fi
             if [ "$2" = wl1 ] || [ "$CASE" = multi ] || [ "$CASE" = case_dup ]; then echo 0
             elif [ "$CASE" = mlo2 ] && [ "$2" = wl0 ]; then echo 0
             else echo 1; fi ;;
@@ -59,25 +50,41 @@ wl)
             elif [ "$CASE" = multi ] && [ "$2" = wl0 ]; then echo 02:11:22:33:44:55
             elif [ "$CASE" = case_dup ] && [ "$2" = wl0 ]; then echo 02:aa:bb:cc:dd:ee
             elif [ "$CASE" = case_dup ] && [ "$2" = wl1 ]; then echo 02:AA:BB:CC:DD:EE
-            elif [ "$CASE" = ap_managed ] && [ "$2" = wl2 ]; then echo 04:42:1a:aa:bb:cc
-            elif [ "$CASE" = ap_managed ] && [ "$2" = wl0 ]; then echo 04:42:1a:aa:bb:00
+            elif [ "$CASE" = ap_managed ] && [ "$2" = wl2 ]; then echo 02:42:1a:aa:bb:cc
+            elif [ "$CASE" = ap_managed ] && [ "$2" = wl0 ]; then echo 02:42:1a:aa:bb:00
             elif [ "$CASE" = apsta_assoc ] && [ "$2" = wl0 ]; then echo 02:11:22:33:44:50
-            elif [ "$CASE" = apsta_assoc ] && [ "$2" = wl2 ]; then echo 04:42:1a:aa:bb:cc
+            elif [ "$CASE" = apsta_assoc ] && [ "$2" = wl2 ]; then echo 02:42:1a:aa:bb:cc
             elif [ "$CASE" = apsta_unassoc ] && [ "$2" = wl0 ]; then echo 00:00:00:00:00:00
-            elif [ "$CASE" = apsta_unassoc ] && [ "$2" = wl2 ]; then echo 04:42:1a:aa:bb:cc
-            elif [ "$2" = wl0 ]; then echo 04:42:1A:AA:BB:00
-            elif [ "$2" = wl2 ]; then echo 04:42:1A:AA:BB:CC
+            elif [ "$CASE" = apsta_unassoc ] && [ "$2" = wl2 ]; then echo 02:42:1a:aa:bb:cc
+            elif [ "$CASE" = bssid_garbage ] && [ "$2" = wl2 ]; then echo "bogus not-a-mac"
+            elif [ "$CASE" = bssid_multiline ] && [ "$2" = wl2 ]; then printf '02:42:1A:AA:BB:CC\n02:42:1A:AA:BB:DD\n'
+            elif [ "$CASE" = status_fail ] && [ "$2" = wl2 ]; then exit 1
+            elif [ "$CASE" = ssid_not_assoc_ap ] && [ "$2" = wl2 ]; then exit 1
+            elif [ "$CASE" = ssid_not_assoc_ambig ] && [ "$2" = wl2 ]; then exit 1
+            elif [ "$CASE" = self_fail_fwd2 ] && [ "$2" = wl0 ]; then echo 02:11:22:33:44:50
+            elif [ "$2" = wl0 ]; then echo 02:42:1A:AA:BB:00
+            elif [ "$2" = wl2 ]; then echo 02:42:1A:AA:BB:CC
             else echo 02:11:22:33:44:55; fi ;;
         cur_etheraddr)
+            if [ "$CASE" = self_fail_fwd2 ] && [ "$2" = wl0 ]; then exit 1; fi
+            if [ "$CASE" = self_multiline ] && [ "$2" = wl2 ]; then
+                printf 'cur_etheraddr 02:42:1A:AA:BB:CC\ncur_etheraddr 02:42:1A:AA:BB:DD\n'
+                exit 0
+            fi
             case "$2" in
-                wl0) echo "cur_etheraddr 04:42:1A:AA:BB:00" ;;
-                wl1) echo "cur_etheraddr 04:42:1A:AA:BB:11" ;;
-                wl2) echo "cur_etheraddr 04:42:1A:AA:BB:CC" ;;
+                wl0) echo "cur_etheraddr 02:42:1A:AA:BB:00" ;;
+                wl1) echo "cur_etheraddr 02:42:1A:AA:BB:11" ;;
+                wl2) echo "cur_etheraddr 02:42:1A:AA:BB:CC" ;;
                 *) exit 1 ;;
             esac ;;
         status)
-            if [ "$CASE" = ap_managed ] && [ "$2" = wl2 ]; then
-                printf 'SSID: "BT10"\nMode: Managed\tRSSI: 0 dBm\nBSSID: 04:42:1A:AA:BB:CC\n'
+            if [ "$CASE" = status_fail ] && [ "$2" = wl2 ]; then exit 1
+            elif [ "$CASE" = ap_managed ] && [ "$2" = wl2 ]; then
+                printf 'SSID: "BT10"\nMode: Managed\tRSSI: 0 dBm\nBSSID: 02:42:1A:AA:BB:CC\n'
+            elif [ "$CASE" = ssid_not_assoc_ap ] && [ "$2" = wl2 ]; then
+                printf 'SSID: "Not associated."\nMode: Managed\tRSSI: 0 dBm\nBSSID: 02:42:1A:AA:BB:CC\tCapability: ESS\n'
+            elif [ "$CASE" = ssid_not_assoc_ambig ] && [ "$2" = wl2 ]; then
+                printf 'SSID: "Not associated."\nMode: Managed\tRSSI: -45 dBm\n'
             elif [ "$CASE" = apsta_unassoc ] && [ "$2" = wl0 ]; then
                 echo "Not associated."
             else
@@ -250,22 +257,37 @@ class Lab(unittest.TestCase):
         self.assertEqual(self.calls().count("qdisc del"), 1)
 
     def test_bss_ap_mode_and_bssid_case(self):
-        # Pure AP wl2 reporting Mode: Managed + BSSID==cur_etheraddr must be classified as AP (1),
-        # and wl must be called as `wl -i wl2 -C 0 ap` (never `ap -C 0`).
+        # Pure AP wl2 reporting BSSID==cur_etheraddr must be classified as AP (1),
+        # and wl must ONLY call read-only `wl -i wl2 ap` (never `-C 0 ap` or `ap -C 0`).
         (self.d/"wl_calls").write_text("")
         out = self.invoke("ap_managed", *TRIAL, ok=True)
         self.assertIn("Trial active", out)
         wl_log = (self.d/"wl_calls").read_text()
-        self.assertIn("wl -i wl2 -C 0 ap", wl_log)
-        self.assertNotIn(" ap -C 0", wl_log)
+        self.assertIn("wl -i wl2 ap", wl_log)
+        self.assertNotIn(" -C ", wl_log)
         # APSTA associated STA (ap==1, bssid!=cur_etheraddr) classified as STA (0) -> works in 2-link MLO
         (self.d/"net/wl0/ifindex").parent.mkdir(parents=True, exist_ok=True)
         (self.d/"net/wl0/ifindex").write_text("6\n")
         out = self.invoke("apsta_assoc", *TRIAL, ok=True)
         self.assertIn("Trial active", out)
-        # APSTA unassociated STA (ap==1, bssid==00:00:00:00:00:00 + "Not associated") -> skipped cleanly
+        # APSTA unassociated STA (ap==1, bssid==00:00:00:00:00:00 + "Not associated.") -> skipped cleanly
         out = self.invoke("apsta_unassoc", *TRIAL, ok=True)
         self.assertIn("Trial active", out)
+        # Pure AP whose SSID literally contains "Not associated." + BSSID==self -> classified as AP (1)
+        out = self.invoke("ssid_not_assoc_ap", *TRIAL, ok=True)
+        self.assertIn("Trial active", out)
+        # Fail-closed checks: SSID "Not associated." without matching BSSID==self -> rejected
+        self.invoke("ssid_not_assoc_ambig", *TRIAL, ok=False)
+        # Fail-closed checks: garbage bssid, status failure, multi-line bssid/cur_etheraddr -> rejected
+        for fail_case in ("bssid_garbage", "status_fail", "bssid_multiline", "self_multiline"):
+            with self.subTest(case=fail_case):
+                self.invoke(fail_case, *TRIAL, ok=False)
+        # Fail-closed check: cur_etheraddr failure on a 2nd forwarding STA (wl0) MUST NOT skip wl0!
+        p_wl0_state = self.d / "net/br0/brif/wl0/state"
+        p_wl0_state.parent.mkdir(parents=True, exist_ok=True)
+        p_wl0_state.write_text("3\n")
+        self.invoke("self_fail_fwd2", *TRIAL, ok=False)
+        p_wl0_state.unlink()
         # Case-insensitive duplicate BSSID across STAs in role() must be rejected
         self.invoke("case_dup", *TRIAL, ok=False)
 
@@ -339,7 +361,8 @@ class Lab(unittest.TestCase):
             subprocess.run(self.arm()+["sh", "-n", str(path)], env=self.env, check=True)
 
     def interrupts(self, arm=False):
-        aff = AFF.read_text()
+        aff_path = (FS / "bin/wlinc.sh") if (arm and (FS / "bin/wlinc.sh").is_file()) else AFF
+        aff = aff_path.read_text()
         names = ("isDHDRadio", "getStrByPos", "getPidByName",
                  "get_interrupt_nv_name", "get_interrupt_name", "get_process_name",
                  "bt10_radio_cpu", "getIntrNum", "bt10_irq_equal",
@@ -433,6 +456,92 @@ if getIntrNum wl1; then exit 22; fi
 echo ' 56: 0 1 0 0 GICv2 wl0' >> interrupts
 if getIntrNum wl0; then exit 23; fi
 
+# [R2-P1-1] Real BT10 /proc/interrupts PCIe comma-prefixed IRQ names + parent MSI companion:
+# Must hit 8/8 (wl0->2, wl1->4, wl2->1, xbow[0..4]->2,4,1,8,8) + aux wlpcie m2m0/mlc/phy
+# and reject foreign shared IRQs, prefix matches, and duplicate parent msi_pcie lines.
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 36:          0          0          0      12345     GICv2  36 Level     crossbow_socket[0]:36
+ 37:          0          0          0      12346     GICv2  37 Level     crossbow_socket[1]:37
+ 38:          0          0          0      23456     GICv2  38 Level     crossbow_socket[2]:38
+ 39:          0          0          0          0     GICv2  39 Level     crossbow_socket[3]:39
+ 40:          0          0          0      34567     GICv2  40 Level     crossbow_socket[4]:40
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 62:          0          1          0          0     GICv2 101 Level     wlpcie:0000:01:00.0,wl1
+ 63:          0          1          0          0     GICv2 102 Level     wlpcie:0001:01:01.0,wl2
+ 64:          0          1          0          0     GICv2 103 Level     wlpcie:0000:01:00.0,wlan_1_m2m0
+ 65:          0          1          0          0     GICv2 104 Level     wlpcie:0000:01:00.0,wlan_1_mlc
+ 66:          0          1          0          0     GICv2 105 Level     wlpcie:0000:01:00.0,wlan_1_phy
+ 70:          0          1          0          0     GICv2 110 Level     bcm963xx-pcie, msi_pcie:0
+ 75:          0          1          0          0     GICv2 115 Level     wlpcie:0000:01:00.0, wl0_tx
+ 76:          0          1          0          0     GICv2 116 Level     wlpcie:0000:01:00.0, wl0.1
+ 77:          0          1          0          0     GICv2 117 Level     eth0, usb0
+EOF
+[ "$(getIntrNum wl0)" = "70" ] || exit 30
+[ "$(getIntrNum wl0 dhdpcie)" = "70" ] || exit 31
+[ "$(getIntrNum wl1)" = "62" ] || exit 32
+[ "$(getIntrNum wl2)" = "63" ] || exit 33
+[ "$(getIntrNum wlan_1_m2m0)" = "64" ] || exit 34
+[ "$(getIntrNum wlan_1_mlc)" = "65" ] || exit 35
+[ "$(getIntrNum wlan_1_phy)" = "66" ] || exit 36
+
+# Exercise full 8/8 BT10 affinity pinning (wl0/wl1/wl2 + crossbow_socket[0..4])
+for n in 70 62 63 36 37 38 39 40; do
+    echo 0000000f > "irq/$n/smp_affinity"
+done
+echo 00000002 > irq/70/effective_affinity
+echo 00000004 > irq/62/effective_affinity
+echo 00000001 > irq/63/effective_affinity
+(
+    WLDRV_INTR_LIST="d11"
+    setProcAffinity() { :; }
+    setProcPriority() { :; }
+    set_default_affinity_priority_xBow
+    wait
+) || exit 37
+[ "$(cat irq/70/smp_affinity)" = "2" ] || exit 38
+[ "$(cat irq/62/smp_affinity)" = "4" ] || exit 39
+[ "$(cat irq/63/smp_affinity)" = "1" ] || exit 40
+[ "$(cat irq/36/smp_affinity)" = "2" ] || exit 41
+[ "$(cat irq/37/smp_affinity)" = "4" ] || exit 42
+[ "$(cat irq/38/smp_affinity)" = "1" ] || exit 43
+[ "$(cat irq/39/smp_affinity)" = "8" ] || exit 44
+[ "$(cat irq/40/smp_affinity)" = "8" ] || exit 45
+
+# Also accept pcie_errlog companion on parent MSI line
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     pcie_errlog, msi_pcie:0
+EOF
+[ "$(getIntrNum wl0)" = "70" ] || exit 46
+
+# Reject foreign sharing on child PCIe IRQ and on parent MSI IRQ, plus duplicate parent msi_pcie
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0     GICv2 100 Level     dhdpcie:0002:01:00.0, wl0, eth0
+ 62:          0          1          0          0     GICv2 101 Level     eth0, wl1
+ 63:          0          1          0          0     GICv2 102 Level     eth0, wlpcie:0001:01:01.0,wl2
+EOF
+if getIntrNum wl0; then exit 47; fi
+if getIntrNum wl1; then exit 48; fi
+if getIntrNum wl2; then exit 49; fi
+
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     msi_pcie:0, eth0
+EOF
+if getIntrNum wl0; then exit 50; fi
+
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     bcm963xx-pcie, msi_pcie:0
+ 71:          0          1          0          0     GICv2 111 Level     pcie_errlog, msi_pcie:0
+EOF
+if getIntrNum wl0; then exit 51; fi
+
 # [P2-3] Single radio 60s timeout must still pin crossbow_socket[3..4] (GDX on CPU3)
 cp interrupts.bak interrupts
 grep -v 'crossbow_socket\[1\]' interrupts.bak > interrupts
@@ -454,7 +563,7 @@ if getIntrNum 'crossbow_socket[1]'; then exit 2; fi
 echo ' 42: 0 0 0 100 GICv2 other, crossbow_socket[4]:42' >> interrupts
 if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
 """
-        for n in (36, 37, 38, 39, 40):
+        for n in (36, 37, 38, 39, 40, 62, 63, 70):
             p = self.d / "irq" / str(n) / "smp_affinity"
             p.parent.mkdir(parents=True)
             p.write_text("8\n")
@@ -472,7 +581,8 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
         if arm:
             cmd = self.arm() + ["sh"]
             self.applets("awk", "[", "echo", "printf", "cp", "mv", "grep")
-        p = subprocess.run(cmd + ["-c", script], cwd=self.d, env=self.env, text=True, capture_output=True, timeout=15)
+        p = subprocess.run(cmd + ["-c", script], cwd=self.d, env=self.env, text=True, capture_output=True,
+                           timeout=60 if arm else 15)
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertEqual(self.calls(), "wait\n")
         masks = [(self.d / "irq" / str(n) / "smp_affinity").read_text().strip() for n in (36, 37, 38, 39, 40)]

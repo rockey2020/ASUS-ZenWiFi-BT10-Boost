@@ -268,7 +268,7 @@ static int bdrt_acs_query_one(const char *dev, long long deadline, char *out, si
 		close(fd);
 		return -1;
 	}
-	char raw[768];
+	char raw[1024];
 	size_t got = 0;
 	int eof = 0;
 	for (int iter = 0; iter < 64 && got < sizeof(raw) - 1 && !eof; iter++) {
@@ -347,32 +347,29 @@ static void bdrt_acs(struct bdrt_buf *b)
 		bdrt_append(b, "ACS_RT unavailable=disabled\n");
 		return;
 	}
+	/* Real acsd2 returns all radio slots in a single TCP :5916 "info" reply.
+	 * Perform one connection with first-radio ifname + SHUT_WR to avoid
+	 * 3x duplicate TCP handshakes and ~430 B of redundant output. */
 	long long deadline = bdrt_real_mono_ms() + DIAG_ACS_TIMEOUT_MS;
-	for (unsigned u = 0; u < 3; u++) {
-		char key[24], dev[16], text[512];
-		const char *err = "unavailable";
-		snprintf(key, sizeof(key), "wl%u_ifname", u);
-		const char *ifn = nvram_get(key);
-		if (ifn && *ifn && strlen(ifn) < sizeof(dev) &&
-		    !ifn[strspn(ifn, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")])
-			snprintf(dev, sizeof(dev), "%s", ifn);
-		else
-			snprintf(dev, sizeof(dev), "wl%u", u);
-		if (bdrt_acs_query_one(dev, deadline, text, sizeof(text), &err)) {
-			bdrt_append(b, "ACS_RT dev=%s unavailable=%s\n", dev, err);
-			if (!strcmp(err, "refused") || !strcmp(err, "timeout") || !strcmp(err, "bad_host"))
-				break;
-			continue;
-		}
-		if (!bdrt_append(b, "ACS_RT dev=%s %s\n", dev, text)) {
-			/* Trim text to fit remaining strict 3 KiB runtime budget. */
-			size_t avail = sizeof(b->data) > b->used + 32 ? sizeof(b->data) - b->used - 32 : 0;
-			if (avail > 8) {
-				if (avail < sizeof(text))
-					text[avail] = 0;
-				bdrt_append(b, "ACS_RT dev=%s %s\n", dev, text);
-			}
-			break;
+	char dev[16], text[1024];
+	const char *err = "unavailable";
+	const char *ifn = nvram_get("wl0_ifname");
+	if (ifn && *ifn && strlen(ifn) < sizeof(dev) &&
+	    !ifn[strspn(ifn, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")])
+		snprintf(dev, sizeof(dev), "%s", ifn);
+	else
+		snprintf(dev, sizeof(dev), "wl0");
+	if (bdrt_acs_query_one(dev, deadline, text, sizeof(text), &err)) {
+		bdrt_append(b, "ACS_RT unavailable=%s\n", err);
+		return;
+	}
+	if (!bdrt_append(b, "ACS_RT %s\n", text)) {
+		/* Trim text to fit remaining strict 3 KiB runtime budget. */
+		size_t avail = sizeof(b->data) > b->used + 16 ? sizeof(b->data) - b->used - 16 : 0;
+		if (avail > 8) {
+			if (avail < sizeof(text))
+				text[avail] = 0;
+			bdrt_append(b, "ACS_RT %s\n", text);
 		}
 	}
 }

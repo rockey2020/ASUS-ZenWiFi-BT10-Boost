@@ -326,20 +326,48 @@ getIntrNum()
   interrupt_line=$(awk -v name="$int_name" -v hndler="$hndler" '
     $1 ~ /^[0-9]+:$/ {
       orig = $0
-      shared = gsub(/,/, " ")
+      desc = $0
+      sub(/^[[:space:]]*[0-9]+:[[:space:]]*/, "", desc)
+      while (desc ~ /^[0-9]+[[:space:]]+/)
+        sub(/^[0-9]+[[:space:]]+/, "", desc)
+      if (!sub(/^[^[:space:]]+[[:space:]]+/, "", desc))
+        next
+      if (desc ~ /^[0-9]+[[:space:]]+/)
+        sub(/^[0-9]+[[:space:]]+/, "", desc)
+      else if (desc ~ /^[0-9]+$/)
+        next
+      if (desc ~ /^(Level|Edge)(-[^[:space:]]+)?[[:space:]]+/)
+        sub(/^(Level|Edge)(-[^[:space:]]+)?[[:space:]]+/, "", desc)
+      else if (desc ~ /^(Level|Edge)(-[^[:space:]]+)?$/)
+        next
+      sub(/[[:space:]]+$/, "", desc)
+      if (desc == "")
+        next
+
+      # Strip at most one Broadcom PCIe single-driver prefix (e.g.
+      # "dhdpcie:0002:01:00.0, wl0" or "wlpcie:0000:01:00.0,wl1").
+      # Any remaining comma indicates a genuinely shared IRQ line.
+      dev = desc
+      sub(/^(dhdpcie|wlpcie):[^,[:space:]]+,[[:space:]]*/, "", dev)
+      has_comma = (index(dev, ",") > 0)
       matched = 0
-      for (i = 2; i <= NF; i++) {
-        if ($i == name ||
-            (index($i, name ":") == 1 && substr($i, length(name) + 2) ~ /^[0-9]+$/) ||
-            (hndler != "" && $i == hndler ":" name)) {
+      n = split(dev, items, ",")
+      for (i = 1; i <= n; i++) {
+        tok = items[i]
+        sub(/^[[:space:]]+/, "", tok)
+        sub(/[[:space:]]+$/, "", tok)
+        if (tok == name ||
+            (index(tok, name ":") == 1 && substr(tok, length(name) + 2) ~ /^[0-9]+$/) ||
+            (hndler != "" && tok == hndler ":" name)) {
           matched = 1
           break
         }
       }
-      if (matched && (hndler == "" || index(orig, hndler) > 0)) {
+      if (matched && (hndler == "" || index(desc, hndler) > 0)) {
         count++
         line = orig
-        if (shared) ambiguous = 1
+        if (has_comma)
+          ambiguous = 1
       }
     }
     END { if (count == 1 && !ambiguous) print line; else exit 1 }
@@ -358,15 +386,48 @@ getIntrNum()
     }
   ')
   if [ -n "$msi_core" ]; then
-    # get the parent msi core interrupt
+    # get the parent msi core interrupt; allow same-controller PCIe companions
+    # (bcm963xx-pcie, pcie_errlog, brcm-pcie*) while rejecting foreign devices.
     interrupt_line=$(awk -v target="msi_pcie:$msi_core" '
       $1 ~ /^[0-9]+:$/ {
         orig = $0
-        shared = gsub(/,/, " ")
-        if ($NF == target || (index($NF, target ":") == 1 && substr($NF, length(target) + 2) ~ /^[0-9]+$/)) {
+        desc = $0
+        sub(/^[[:space:]]*[0-9]+:[[:space:]]*/, "", desc)
+        while (desc ~ /^[0-9]+[[:space:]]+/)
+          sub(/^[0-9]+[[:space:]]+/, "", desc)
+        if (!sub(/^[^[:space:]]+[[:space:]]+/, "", desc))
+          next
+        if (desc ~ /^[0-9]+[[:space:]]+/)
+          sub(/^[0-9]+[[:space:]]+/, "", desc)
+        else if (desc ~ /^[0-9]+$/)
+          next
+        if (desc ~ /^(Level|Edge)(-[^[:space:]]+)?[[:space:]]+/)
+          sub(/^(Level|Edge)(-[^[:space:]]+)?[[:space:]]+/, "", desc)
+        else if (desc ~ /^(Level|Edge)(-[^[:space:]]+)?$/)
+          next
+        sub(/[[:space:]]+$/, "", desc)
+        if (desc == "")
+          next
+
+        hits = 0
+        foreign = 0
+        n = split(desc, items, ",")
+        for (i = 1; i <= n; i++) {
+          tok = items[i]
+          sub(/^[[:space:]]+/, "", tok)
+          sub(/[[:space:]]+$/, "", tok)
+          if (tok == target ||
+              (index(tok, target ":") == 1 && substr(tok, length(target) + 2) ~ /^[0-9]+$/)) {
+            hits++
+          } else if (tok !~ /^(bcm963xx-pcie([.:_-][0-9A-Za-z._-]+)?|pcie_errlog([.:_-][0-9A-Za-z._-]+)?|brcm-pcie[^[:space:],]*)$/) {
+            foreign = 1
+          }
+        }
+        if (hits > 0) {
           count++
           line = orig
-          if (shared) ambiguous = 1
+          if (hits > 1 || foreign)
+            ambiguous = 1
         }
       }
       END { if (count == 1 && !ambiguous) print line; else exit 1 }

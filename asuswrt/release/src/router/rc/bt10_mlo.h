@@ -32,10 +32,15 @@ static inline int bt10_eq(const struct ether_addr *a, const struct ether_addr *b
 	return !memcmp(a, b, 6);
 }
 
-static inline int bt10_mac(const struct ether_addr *a)
+static inline int bt10_zero(const struct ether_addr *a)
 {
 	static const struct ether_addr zero;
-	return !(a->octet[0] & 1) && !bt10_eq(a, &zero);
+	return bt10_eq(a, &zero);
+}
+
+static inline int bt10_mac(const struct ether_addr *a)
+{
+	return !(a->octet[0] & 1) && !bt10_zero(a);
 }
 
 /* SCB_STATS carries only the address. No clear flag. */
@@ -540,9 +545,12 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 	const struct ether_addr *primary_shared_ea = NULL;
 	for (i=0; i<m->num_links; i++)
 		if (!strcmp(primary, dev[m->mli[i].wlc_unit])) primary_idx = i;
-	if (primary_idx >= 0) order[norder++] = primary_idx;
-	for (i=0; i<m->num_links; i++)
-		if (i != primary_idx) order[norder++] = i;
+	if (primary_idx >= 0) {
+		order[norder++] = primary_idx;
+	} else {
+		for (i=0; i<m->num_links; i++)
+			order[norder++] = i;
+	}
 	for (int step=0; step<norder; step++) {
 		i = order[step];
 		wl_mlo_link_info_v1_t *l = &m->mli[i];
@@ -562,13 +570,25 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 					primary_reported_map = rm;
 			}
 		}
+		if (step == 0 && primary_idx >= 0) {
+			/* Two-pass ordering: resolve all associated member links from
+			 * primary_reported_map before inspecting any non-member radio,
+			 * so every member's peer[k].ea is populated before aux->msi[]
+			 * conflict checks run (even when known == NULL). */
+			for (int k=0; k<m->num_links; k++)
+				if (k != primary_idx && (primary_reported_map & (1u << m->mli[k].link_id)))
+					order[norder++] = k;
+			for (int k=0; k<m->num_links; k++)
+				if (k != primary_idx && !(primary_reported_map & (1u << m->mli[k].link_id)))
+					order[norder++] = k;
+		}
 		if (!g->present[i] && !g->issue[i] && !is_primary) {
 			aux = bt10_mlo_info(dev[u],&buf);
 			if (aux && !bt10_mlo_local(m,aux,l)) {
 				/* For a non-member auxiliary radio where bss_mismatch would
 				 * otherwise be non-fatal, reject any stray/conflicting MSI row:
 				 * - In STA mode, a standby unassociated radio cannot legally hold
-				 *   any valid peer_mld_addr or ea row at all.
+				 *   any non-zero peer_mld_addr or ea row (including multicast/bcast).
 				 * - In both AP and STA modes, reject any row referencing g->mld,
 				 *   primary_shared_ea, or any resolved/known member EA. */
 				int non_member = primary_reported_map &&
@@ -579,7 +599,7 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 					for (j=0; j<aux->no_of_mlo_scb; j++) {
 						wl_mlo_scb_info_v1_t *q = &aux->msi[j];
 						if ((l->mode == WL_MLO_LINK_MODE_STA &&
-						     (bt10_mac(&q->peer_mld_addr) || bt10_mac(&q->ea))) ||
+						     (!bt10_zero(&q->peer_mld_addr) || !bt10_zero(&q->ea))) ||
 						    bt10_eq(&q->peer_mld_addr,&g->mld) ||
 						    bt10_eq(&q->ea,&g->mld) ||
 						    (primary_shared_ea && bt10_mac(primary_shared_ea) &&

@@ -177,6 +177,17 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 				/* Primary link EA alias collision in aux->msi */
 				stray.ea = peers[0];
 				stray.peer_mld_addr = mac(97);
+			} else if (aux_stray_mode == 3) {
+				/* Later member link EA (wl2) collision on earlier non-member wl1 */
+				stray.ea = peers[2];
+				stray.peer_mld_addr = mac(97);
+			} else if (aux_stray_mode == 4) {
+				/* STA non-zero broadcast EA with zero peer_mld_addr */
+				memset(&stray.ea, 0xff, 6);
+			} else if (aux_stray_mode == 5) {
+				/* STA zero EA with non-zero multicast peer_mld_addr */
+				static const unsigned char mc[6] = {0x01, 0x00, 0x5e, 0x00, 0x00, 0x01};
+				memcpy(&stray.peer_mld_addr, mc, 6);
 			} else {
 				stray.ea = peers[unit(dev)];
 				stray.peer_mld_addr = mld;
@@ -875,9 +886,50 @@ int main(void)
 			assert(bt10_mlo_collect_ex(&grp, minfo, "wl0", ifaces, &mld, NULL, 1));
 			assert(grp.assoc_units == 1 && grp.active_units == 1);
 		}
+
+		/* Case H ([R2-P1-3]): CAP 6G+2G (wl0+wl2) with known==NULL where intermediate
+		 * non-member wl1 has bss_mismatch carrying wl2's EA -> MUST intercept as msi_conflict
+		 * in BOTH bt10_mlo_collect and bt10_mlo_collect_ex! */
+		{
+			init(0, 3);
+			id_order = 1; assoc = active = 5; omit = absent = 2; split_bss = 1;
+			shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = mac(4);
+			aux_bss_mismatch_u = 1; aux_stray_mld_u = 1; aux_stray_mode = 3;
+			union bt10_mlo_buf mbuf;
+			struct bt10_mlo_group grp;
+			char *ifaces[3] = {"wl0", "wl1", "wl2"};
+			wl_mlo_info_v1_t *minfo = bt10_mlo_info("wl0", &mbuf);
+			assert(minfo != NULL);
+			assert(!bt10_mlo_collect(&grp, minfo, "wl0", ifaces, &mld, NULL));
+			assert(grp.reason && !strcmp(grp.reason, "msi_conflict"));
+			assert(!bt10_mlo_collect_ex(&grp, minfo, "wl0", ifaces, &mld, NULL, 1));
+			assert(grp.reason && !strcmp(grp.reason, "msi_conflict"));
+			/* Clean wl1 bss_mismatch without stray row succeeds with assoc_units == 5 */
+			aux_stray_mld_u = -1; aux_stray_mode = 0;
+			assert(bt10_mlo_collect(&grp, minfo, "wl0", ifaces, &mld, NULL));
+			assert(grp.assoc_units == 5 && grp.active_units == 5);
+			assert(bt10_mlo_collect_ex(&grp, minfo, "wl0", ifaces, &mld, NULL, 1));
+			assert(grp.assoc_units == 5 && grp.active_units == 5);
+			aux_bss_mismatch_u = -1;
+		}
+
+		/* Case I ([R2-P2-5]): STA non-member bss_mismatch rejects non-zero broadcast/multicast
+		 * dirty rows in aux->msi[] as msi_conflict. */
+		{
+			init(1, 3);
+			id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+			shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+			fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
+			aux_bss_mismatch_u = 2; aux_stray_mld_u = 2;
+			aux_stray_mode = 4;
+			assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+			aux_stray_mode = 5;
+			assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+			aux_stray_mld_u = -1; aux_stray_mode = 0; aux_bss_mismatch_u = -1; fail_bssid = -1;
+		}
 		id_order = assoc = active = omit = absent = split_bss = zero_scb = real_scb_err = 0;
 		shared_scb_id = -1;
-		puts("PASS R1-BE adversarial topology: STA foreign M_other, EA alias, AP no_list, multicast pap, realMacAddr wired, dpsta precedence, RE onboarding early-return, min_links contract");
+		puts("PASS R1-BE + R2-BE adversarial topology: member-first 6G+2G order, STA multicast/bcast dirty row, EA alias, AP no_list, multicast pap, realMacAddr wired, dpsta precedence, RE onboarding early-return, min_links contract");
 	}
 	return 0;
 }

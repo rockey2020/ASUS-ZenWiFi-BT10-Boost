@@ -2387,6 +2387,60 @@ static void stage2b_smarthaul(void)
 	assert(calls == 3 && last == 1 && n->owned && n->backoff_level == 0);
 	check_message("\"0\":256,\"1\":192");
 
+	/* 1e. [R2-P2-9] smarthaul_enable 1 -> 0 -> 1 resets backoff_level & last_limited
+	 *     so new congestion starts at backoff_level == 0 (10 ticks = 30s). */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 420000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 540000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
+	for (i = 0; i < 80; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 3 && n->last_limited != 0);
+	check_message("\"0\":256,\"1\":192");
+	/* Toggle 1 -> 0: immediately resets backoff_level & last_limited and reopens full map. */
+	enable = "0";
+	dual_step(100);
+	assert(last == 3 && n->backoff_level == 0 && n->last_limited == 0 && n->reprobe_open == 0);
+	check_message("\"0\":256,\"1\":256");
+	dual_step(100);
+	assert(!n->owned && !n->pending && n->backoff_level == 0 && n->last_limited == 0);
+	/* Toggle 0 -> 1: switch to gray-zone active reprobe and verify fresh 10-tick (30s) hold! */
+	enable = "1";
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < SH_RECHECK / 2 + 5 && !n->owned; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+	/* Verify it reopens after exactly 10 ticks (backoff_level == 0), NOT 20/40/80. */
+	prev_calls = calls;
+	for (i = 0; i < 9; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+		assert(calls == prev_calls && n->owned);
+	}
+	stations[1].tx_pkts_retries += 60;
+	dual_step(100);
+	assert(calls == prev_calls + 1 && last == 3 && n->reprobe_open == 1);
+	check_message("\"0\":256,\"1\":256");
+	/* Also verify 1 -> 0 while !owned & reprobe_open == 1 resets reprobe_open/last_limited/backoff. */
+	dual_step(100);
+	assert(!n->owned && n->reprobe_open == 1 && n->last_limited != 0);
+	enable = "0";
+	dual_step(100);
+	assert(n->backoff_level == 0 && n->last_limited == 0 && n->reprobe_open == 0);
+	enable = "1";
+
 	/* Re-enter high-OBSS state at max backoff for passive CCA early recovery test below */
 	n = dual();
 	cycle_ms = "3000";

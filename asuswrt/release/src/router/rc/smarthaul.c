@@ -1122,6 +1122,8 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 	if (!c->enabled) {
 		n->reprobe_open = 0;
 		n->open_healthy = 0;
+		n->backoff_level = 0;
+		n->last_limited = 0;
 	}
 	if (n->owned && n->requested == all &&
 	    (n->control || n->reopen) && sh_readback(n, all)) {

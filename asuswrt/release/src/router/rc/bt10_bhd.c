@@ -231,9 +231,10 @@ static int exec_tool(char *const argv[])
 	if (!pid) {
 		int nullfd = open("/dev/null", O_RDWR);
 		if (nullfd >= 0) {
-			dup2(nullfd, STDIN_FILENO);
-			dup2(nullfd, STDOUT_FILENO);
-			dup2(nullfd, STDERR_FILENO);
+			if (nullfd != STDIN_FILENO) dup2(nullfd, STDIN_FILENO);
+			if (nullfd != STDOUT_FILENO) dup2(nullfd, STDOUT_FILENO);
+			if (nullfd != STDERR_FILENO) dup2(nullfd, STDERR_FILENO);
+			if (nullfd > 2) close(nullfd);
 		}
 		close_extra_fds();
 		execv(argv[0], argv);
@@ -255,12 +256,21 @@ static int ebt_list_chain(const char *chain, void (*cb)(const char *, void *), v
 	pid = fork();
 	if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
 	if (!pid) {
+		/* Safely bind pipe write end to STDOUT_FILENO even if pfd[0]/pfd[1]
+		 * landed on 0/1/2 (and clear FD_CLOEXEC when pfd[1] == STDOUT_FILENO). */
+		if (pfd[1] == STDOUT_FILENO) {
+			if (fcntl(STDOUT_FILENO, F_SETFD, 0) < 0) _exit(127);
+		} else {
+			if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(127);
+		}
+		if (pfd[0] != STDOUT_FILENO) close(pfd[0]);
+		if (pfd[1] != STDOUT_FILENO) close(pfd[1]);
 		int nullfd = open("/dev/null", O_RDWR);
 		if (nullfd >= 0) {
-			dup2(nullfd, STDIN_FILENO);
-			dup2(nullfd, STDERR_FILENO);
+			if (nullfd != STDIN_FILENO) dup2(nullfd, STDIN_FILENO);
+			if (nullfd != STDERR_FILENO) dup2(nullfd, STDERR_FILENO);
+			if (nullfd > 2) close(nullfd);
 		}
-		dup2(pfd[1], STDOUT_FILENO);
 		close_extra_fds();
 		char *argv[] = { BH_EBTABLES, "-t", "nat", "-L", (char *)chain, NULL };
 		execv(argv[0], argv);
@@ -313,12 +323,19 @@ static void ebt_jump_cb(const char *line, void *ctx)
 		*found = 1;
 }
 
-static int ebt_has_jump(void)
+static int ebt_check_jump(int *found_out)
 {
 	int found = 0;
 	if (ebt_list_chain("POSTROUTING", ebt_jump_cb, &found))
-		return 0;
-	return found;
+		return -1;
+	*found_out = found;
+	return 0;
+}
+
+static int ebt_has_jump(void)
+{
+	int found = 0;
+	return ebt_check_jump(&found) == 0 && found;
 }
 
 struct ebt_chain_chk {
@@ -421,27 +438,6 @@ static void fc_flush_if(const char *dev)
 	(void)exec_tool(argv);
 }
 
-static int ebt_apply_rules(const char *const devs[], int ndev)
-{
-	char *mk[] = { BH_EBTABLES, "-t", "nat", "-N", BH_SKIP_CHAIN, "-P", "RETURN", NULL };
-	char *pol[] = { BH_EBTABLES, "-t", "nat", "-P", BH_SKIP_CHAIN, "RETURN", NULL };
-	char *fl[] = { BH_EBTABLES, "-t", "nat", "-F", BH_SKIP_CHAIN, NULL };
-	char *ins[] = { BH_EBTABLES, "-t", "nat", "-I", "POSTROUTING", "1", "-j", BH_SKIP_CHAIN, NULL };
-	int ok = 1;
-	(void)exec_tool(mk); /* fails harmlessly if chain already exists */
-	if (exec_tool(pol)) ok = 0;
-	if (exec_tool(fl)) ok = 0;
-	for (int i = 0; i < ndev; i++) {
-		if (!valid_bh_dev(devs[i])) continue;
-		char *add[] = { BH_EBTABLES, "-t", "nat", "-A", BH_SKIP_CHAIN,
-				"-o", (char *)devs[i], "-j", "SKIPLOG", NULL };
-		if (exec_tool(add)) ok = 0;
-	}
-	if (!ebt_has_jump() && exec_tool(ins))
-		ok = 0;
-	return ok ? 0 : -1;
-}
-
 static void ebt_teardown(void)
 {
 	char *del[] = { BH_EBTABLES, "-t", "nat", "-D", "POSTROUTING", "-j", BH_SKIP_CHAIN, NULL };
@@ -451,6 +447,35 @@ static void ebt_teardown(void)
 		if (exec_tool(del)) break;
 	(void)exec_tool(fl);
 	(void)exec_tool(rm);
+}
+
+static int ebt_apply_rules(const char *const devs[], int ndev)
+{
+	char *mk[] = { BH_EBTABLES, "-t", "nat", "-N", BH_SKIP_CHAIN, "-P", "RETURN", NULL };
+	char *pol[] = { BH_EBTABLES, "-t", "nat", "-P", BH_SKIP_CHAIN, "RETURN", NULL };
+	char *fl[] = { BH_EBTABLES, "-t", "nat", "-F", BH_SKIP_CHAIN, NULL };
+	char *ins[] = { BH_EBTABLES, "-t", "nat", "-I", "POSTROUTING", "1", "-j", BH_SKIP_CHAIN, NULL };
+	int valid = 0, has_jump = 0;
+
+	if (ndev <= 0 || ndev > BH_PORTS)
+		return -1;
+	(void)exec_tool(mk); /* fails harmlessly if chain already exists */
+	if (exec_tool(pol)) goto fail;
+	if (exec_tool(fl)) goto fail;
+	for (int i = 0; i < ndev; i++) {
+		if (!valid_bh_dev(devs[i])) continue;
+		char *add[] = { BH_EBTABLES, "-t", "nat", "-A", BH_SKIP_CHAIN,
+				"-o", (char *)devs[i], "-j", "SKIPLOG", NULL };
+		if (exec_tool(add)) goto fail;
+		valid++;
+	}
+	if (!valid) goto fail;
+	if (ebt_check_jump(&has_jump)) goto fail;
+	if (!has_jump && exec_tool(ins)) goto fail;
+	return 0;
+fail:
+	ebt_teardown();
+	return -1;
 }
 
 static void bh_accel_cleanup(void)
@@ -494,54 +519,92 @@ static int collect_active_devs(const char *devs[BH_PORTS])
 	return ndev;
 }
 
-static void bh_accel_sync(const char *flush_dev)
+static int bh_accel_sync(const char *flush_dev)
 {
 	const char *devs[BH_PORTS];
 	int ndev = collect_active_devs(devs);
 	if (!ndev) {
 		if (accel_bypass_active)
 			bh_accel_cleanup();
-		return;
+		return 0;
 	}
-	(void)ebt_apply_rules(devs, ndev);
 	if (!accel_bypass_active) {
 		int dhd = pktfwd_read(BH_PKTFWD_DHD);
 		int wl = pktfwd_read(BH_PKTFWD_WL);
-		(void)accel_state_save(dhd, wl);
+		/* 1. Save original pktfwd state before touching ebtables or pktfwd. */
+		if (accel_state_save(dhd, wl))
+			return -1;
+		/* 2. Apply ebtables nat rules atomically (rolls back on any error). */
+		if (ebt_apply_rules(devs, ndev)) {
+			unlink(ACCEL_STATE);
+			return -1;
+		}
+		/* 3. Disable only enabled pktfwd switches; restore all state on error. */
+		int wrote_dhd = 0;
+		if (dhd == 1) {
+			if (pktfwd_write(BH_PKTFWD_DHD, 0)) {
+				ebt_teardown();
+				unlink(ACCEL_STATE);
+				return -1;
+			}
+			wrote_dhd = 1;
+		}
+		if (wl == 1 && pktfwd_write(BH_PKTFWD_WL, 0)) {
+			if (wrote_dhd)
+				(void)pktfwd_write(BH_PKTFWD_DHD, dhd);
+			ebt_teardown();
+			unlink(ACCEL_STATE);
+			return -1;
+		}
+		/* 4. Commit active bypass state before FlowCache flush. */
 		accel_orig_dhd = dhd;
 		accel_orig_wl = wl;
-		if (dhd == 1) (void)pktfwd_write(BH_PKTFWD_DHD, 0);
-		if (wl == 1) (void)pktfwd_write(BH_PKTFWD_WL, 0);
 		accel_bypass_active = 1;
+	} else {
+		if (ebt_apply_rules(devs, ndev)) {
+			bh_accel_cleanup();
+			return -1;
+		}
 	}
 	if (flush_dev && valid_bh_dev(flush_dev))
 		fc_flush_if(flush_dev);
+	return 0;
 }
 
-static void bh_accel_heal(void)
+static int bh_accel_heal(void)
 {
 	const char *devs[BH_PORTS];
 	int ndev;
-	if (!accel_bypass_active) return;
+	if (!accel_bypass_active) return 0;
 	ndev = collect_active_devs(devs);
 	if (!ndev) {
 		bh_accel_cleanup();
-		return;
+		return 0;
 	}
 	int ebt_ok = ebt_has_jump() && ebt_chain_intact(devs, ndev);
 	int dhd_flipped = pktfwd_read(BH_PKTFWD_DHD) == 1;
 	int wl_flipped = pktfwd_read(BH_PKTFWD_WL) == 1;
-	if (ebt_ok && !dhd_flipped && !wl_flipped) return;
+	if (ebt_ok && !dhd_flipped && !wl_flipped) return 0;
 	/* qos.c / lan.c flushed nat table or BT10_BH_SKIP, or pktfwd was
 	 * re-enabled externally: heal rules/switches and grant 1 grace window. */
-	if (!ebt_ok) (void)ebt_apply_rules(devs, ndev);
-	if (dhd_flipped) (void)pktfwd_write(BH_PKTFWD_DHD, 0);
-	if (wl_flipped) (void)pktfwd_write(BH_PKTFWD_WL, 0);
+	if (!ebt_ok && ebt_apply_rules(devs, ndev)) {
+		bh_accel_cleanup();
+		return -1;
+	}
+	if (dhd_flipped && pktfwd_write(BH_PKTFWD_DHD, 0)) {
+		bh_accel_cleanup();
+		return -1;
+	}
+	if (wl_flipped && pktfwd_write(BH_PKTFWD_WL, 0)) {
+		bh_accel_cleanup();
+		return -1;
+	}
 	for (int i = 0; i < BH_PORTS; i++) {
 		if (!links[i].rate || !valid_bh_dev(links[i].port.dev)) continue;
 		fc_flush_if(links[i].port.dev);
 		links[i].flush_grace = 1;
 	}
+	return 0;
 }
 static int same_group(const struct bh_port *a, const struct bh_port *b)
 {
@@ -627,12 +690,29 @@ static unsigned speed(uint64_t a, uint64_t b, unsigned ms)
 	if (b < a || !ms || (b-a) > 2500000ULL*ms) return UINT_MAX;
 	return (unsigned)((b-a)*8/ms);
 }
+static int withdraw_all_shaped(const char *reason)
+{
+	for (int i = 0; i < BH_PORTS; i++) {
+		if (!links[i].rate) continue;
+		if (bh_qdrop(links[i].port.dev, links[i].port.index))
+			return -1;
+		memset(&links[i].ctrl, 0, sizeof(links[i].ctrl));
+		links[i].ctrl.reason = reason;
+		links[i].ctrl.wait_ms = 60000;
+		links[i].last = links[i].rate = links[i].flush_grace = 0;
+	}
+	return 0;
+}
+
 static int drop(struct link *l)
 {
 	int was_shaped = l->rate != 0;
 	if (l->rate && bh_qdrop(l->port.dev, l->port.index)) return -1;
 	memset(l, 0, sizeof(*l));
-	if (was_shaped) bh_accel_sync(NULL);
+	if (was_shaped && bh_accel_sync(NULL)) {
+		syslog(LOG_WARNING, "bt10-bhd: acceleration bypass update failed on drop, withdrawing shaped queues");
+		if (withdraw_all_shaped("accel")) return -1;
+	}
 	return 0;
 }
 /* Do not admit two unconfirmed trials on the same RTT observation.
@@ -765,7 +845,10 @@ static const char *apply(struct link *l, struct bh_sample *s)
 			l->last = 0;
 			l->flush_grace = 0;
 			l->rate = 0;
-			bh_accel_sync(NULL);
+			if (bh_accel_sync(NULL)) {
+				syslog(LOG_WARNING, "bt10-bhd: acceleration bypass update failed on withdraw, rolling back remaining queues");
+				if (withdraw_all_shaped("accel")) return "withdraw-failed";
+			}
 		} else {
 			int activating = !l->rate;
 			if (!running()) return "apply-failed";
@@ -777,14 +860,21 @@ static const char *apply(struct link *l, struct bh_sample *s)
 				l->ctrl.reason = "queue";
 				l->ctrl.wait_ms = 60000;
 				l->last = l->rate = l->flush_grace = 0;
-				bh_accel_sync(NULL);
+				if (!activating && bh_accel_sync(NULL)) {
+					syslog(LOG_WARNING, "bt10-bhd: acceleration bypass update failed after queue error, rolling back remaining queues");
+					if (withdraw_all_shaped("accel")) return "withdraw-failed";
+				}
 				return "cooldown";
 			}
 			l->rate = rate;
 			if (activating) {
 				/* Activate Mode B bypass (BT10_BH_SKIP + pktfwd=0 + fc flush)
 				 * before rebasing counters, plus 1-window flush_grace. */
-				bh_accel_sync(p->dev);
+				if (bh_accel_sync(p->dev)) {
+					syslog(LOG_WARNING, "bt10-bhd: acceleration bypass failed on %s, rolling back HTB", p->dev);
+					if (withdraw_all_shaped("accel")) return "withdraw-failed";
+					return "cooldown";
+				}
 				struct bh_qstat q = {0};
 				if (bh_qread(p->dev,p->index,&q) || !q.owned || q.rate != rate ||
 				    counters(p,&l->tx,&l->rx)) {
@@ -793,7 +883,10 @@ static const char *apply(struct link *l, struct bh_sample *s)
 					l->ctrl.reason = "queue";
 					l->ctrl.wait_ms = 60000;
 					l->last = l->rate = l->flush_grace = 0;
-					bh_accel_sync(NULL);
+					if (bh_accel_sync(NULL)) {
+						syslog(LOG_WARNING, "bt10-bhd: acceleration bypass update failed after qread error, rolling back remaining queues");
+						if (withdraw_all_shaped("accel")) return "withdraw-failed";
+					}
 					return "cooldown";
 				}
 				l->sent = q.bytes;
@@ -855,7 +948,7 @@ static void balance(struct observation *rows, int n, int i)
 
 static int coexist(const struct observation *r, const char *reason)
 {
-	if (!strcmp(reason,"queue")) return 0;
+	if (!strcmp(reason,"queue") || !strcmp(reason,"accel")) return 0;
 	if (r->s.rate && !strcmp(reason,"coverage")) return 4;
 	if (!strcmp(reason,"interface")) return -1;
 	if (!r->l->rate) return 1;
@@ -881,7 +974,10 @@ static int tick(FILE *out)
 		for (i = 0; i < n; i++) if (same(&l->port, &p[i])) break;
 		if (i == n && drop(l)) return -1;
 	}
-	bh_accel_heal();
+	if (bh_accel_heal()) {
+		syslog(LOG_WARNING, "bt10-bhd: acceleration bypass heal failed, withdrawing shaped queues");
+		if (withdraw_all_shaped("accel")) return -1;
+	}
 	sample_peers(p, n, delay);
 	now = now_us();
 	for (i = 0; i < n && running(); i++) {

@@ -69,6 +69,7 @@ static void setup_accel_mocks(const char *dhd_val, const char *wl_val)
 {
 	unlink("ebt.post"); unlink("ebt.skip"); unlink("ebt.policy");
 	unlink("ebt.log"); unlink("ebt.inserts"); unlink("ebt.pad");
+	unlink("ebt.fail_pol"); unlink("ebt.fail_add");
 	unlink("ebt.fd8_leaked"); unlink("fc.log"); unlink(ACCEL_STATE);
 	write_file_str("ebt.post", "", 0600);
 	write_file_str("ebt.inserts", "", 0600);
@@ -84,12 +85,14 @@ static void setup_accel_mocks(const char *dhd_val, const char *wl_val)
 		"    [ ! -e ebt.skip ] || exit 1\n"
 		"    : > ebt.skip; echo RETURN > ebt.policy; exit 0 ;;\n"
 		"  \"-t nat -P BT10_BH_SKIP \"*)\n"
+		"    [ ! -e ebt.fail_pol ] || exit 1\n"
 		"    [ -e ebt.skip ] || exit 1\n"
 		"    echo \"$5\" > ebt.policy; exit 0 ;;\n"
 		"  \"-t nat -F BT10_BH_SKIP\")\n"
 		"    [ -e ebt.skip ] || exit 1\n"
 		"    : > ebt.skip; exit 0 ;;\n"
 		"  \"-t nat -A BT10_BH_SKIP -o \"*\" -j SKIPLOG\")\n"
+		"    [ ! -e ebt.fail_add ] || exit 1\n"
 		"    [ -e ebt.skip ] || exit 1\n"
 		"    echo \"-o $6 -j SKIPLOG\" >> ebt.skip; exit 0 ;;\n"
 		"  \"-t nat -I POSTROUTING 1 -j BT10_BH_SKIP\")\n"
@@ -524,10 +527,86 @@ int main(int argc,char **argv)
 		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && !strcmp(w, "0000\n"));
 		assert(access(ACCEL_STATE, F_OK) != 0 && access("ebt.fd8_leaked", F_OK) != 0);
 	}
+
+	/* 9. [R2-P1-4] Adversarial ebtables -P and -A failure: MUST abort immediately,
+	 *    leave 0 residual jump in POSTROUTING, remove BT10_BH_SKIP & .accel, keep
+	 *    pktfwd untouched at "0001\n", and roll back HTB queue with reason="accel". */
+	for (int fail_kind = 0; fail_kind < 2; fail_kind++) {
+		const char *flag = fail_kind == 0 ? "ebt.fail_pol" : "ebt.fail_add";
+		memset(links, 0, sizeof(links));
+		memset(stats, 0, sizeof(stats));
+		setup_accel_mocks("0001\n", "0001\n");
+		write_file_str(flag, "1\n", 0600);
+		nports = 1;
+		for (int j = 0; j < 8 && !links[0].ctrl.wait_ms; j++) window(0, 0);
+		char d[32], w[32];
+		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
+		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
+		assert(!stats[0].owned && !links[0].rate && !accel_bypass_active);
+		assert(links[0].ctrl.reason && !strcmp(links[0].ctrl.reason, "accel") && links[0].ctrl.wait_ms == 60000);
+		assert(!ebt_has_jump() && access("ebt.skip", F_OK) != 0 && access(ACCEL_STATE, F_OK) != 0);
+		assert(!strcmp(d, "0001\n") && !strcmp(w, "0001\n") && count_lines("fc.log") == 0);
+		unlink(flag);
+	}
+	/* Also test active-state bh_accel_heal() failure -> full cleanup & pktfwd restored to 1! */
+	{
+		memset(links, 0, sizeof(links));
+		memset(stats, 0, sizeof(stats));
+		setup_accel_mocks("0001\n", "0001\n");
+		nports = 1;
+		for (int j = 0; j < 8 && !stats[0].owned; j++) window(0, 0);
+		assert(stats[0].owned && accel_bypass_active && pktfwd_read(BH_PKTFWD_DHD) == 0);
+		write_file_str("ebt.post", "", 0600);
+		write_file_str("ebt.fail_add", "1\n", 0600);
+		assert(bh_accel_heal() == -1);
+		assert(!accel_bypass_active && !ebt_has_jump() && access(ACCEL_STATE, F_OK) != 0);
+		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		assert(!withdraw_all_shaped("accel") && !stats[0].owned && !links[0].rate);
+		unlink("ebt.fail_add");
+	}
+
+	/* 10. [R2-P1-4] Adversarial .accel save failure: MUST NOT touch ebtables or pktfwd
+	 *     ("0001\n" zero-write) and MUST roll back HTB queue with reason="accel". */
+	{
+		memset(links, 0, sizeof(links));
+		memset(stats, 0, sizeof(stats));
+		setup_accel_mocks("0001\n", "0001\n");
+		assert(!mkdir(ACCEL_STATE ".new", 0700));
+		nports = 1;
+		for (int j = 0; j < 8 && !links[0].ctrl.wait_ms; j++) window(0, 0);
+		char d[32], w[32];
+		read_file_str(BH_PKTFWD_DHD, d, sizeof(d));
+		read_file_str(BH_PKTFWD_WL, w, sizeof(w));
+		assert(!stats[0].owned && !links[0].rate && !accel_bypass_active);
+		assert(links[0].ctrl.reason && !strcmp(links[0].ctrl.reason, "accel") && links[0].ctrl.wait_ms == 60000);
+		assert(!strcmp(d, "0001\n") && !strcmp(w, "0001\n"));
+		assert(count_lines("ebt.log") == 0 && count_lines("fc.log") == 0 && access(ACCEL_STATE, F_OK) != 0);
+		assert(!rmdir(ACCEL_STATE ".new"));
+	}
+
+	/* 11. [R2-P2-6] ebt_list_chain() safety when fd 0/1/2 are pre-closed (pfd[0]/pfd[1] <= 2). */
+	{
+		static const int masks[4] = { 0x7 /*0,1,2*/, 0x6 /*1,2*/, 0x5 /*0,2*/, 0x2 /*1*/ };
+		setup_accel_mocks("1\n", "1\n");
+		write_file_str("ebt.post", "-j BT10_BH_SKIP\n", 0600);
+		for (int m = 0; m < 4; m++) {
+			pid_t pid = fork();
+			assert(pid >= 0);
+			if (!pid) {
+				if (masks[m] & 1) close(STDIN_FILENO);
+				if (masks[m] & 2) close(STDOUT_FILENO);
+				if (masks[m] & 4) close(STDERR_FILENO);
+				_exit(ebt_has_jump() == 1 ? 0 : 1);
+			}
+			int st = 0;
+			assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		}
+	}
+
 	close(8);
 	unlink(BH_STATE ".lease");
 	unlink(PID_PATH);
 	assert(!running());
-	puts("PASS CAP/RE MLO independent egress, Mode B fd8 isolation, pktfwd preserve/restore, >8KiB ebtables, chain heal and cleanup");
+	puts("PASS CAP/RE MLO independent egress, Mode B fd8 isolation, pktfwd preserve/restore, >8KiB ebtables, chain heal, atomic rollback, pfd<=2 and cleanup");
 	return 0;
 }
