@@ -1083,9 +1083,12 @@ PYEOF
 
     # Automated ARMv7 stack-frame hard gate (< 4096 bytes per function) on
     # bt10-diag, bt10-bhd, bt10-probe, and /sbin/rc's smarthaul.o.
-    # Scans entire function bodies with strict kill-on-write, call-clobber,
-    # basic-block merge invalidation, shifted/dynamic sub/add sp rejection,
-    # and signed literal-pool tracking.
+    # Scans entire function bodies with conservative whitelist invalidation,
+    # ldrd/ldrexd implicit pair clobber, unified pre/post-indexed [sp] writeback
+    # auditing, full stm*/vstm*/srs* sp! decrement accounting, call-clobber,
+    # pc-write & embedded jump-table data invalidation, basic-block merge
+    # invalidation, shifted/dynamic sub/add sp rejection, and signed literal-pool
+    # tracking.
     python3 - "$OBJDUMP" "$READELF" \
         "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag" \
         "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" \
@@ -1101,59 +1104,76 @@ MAX_STACK_BYTES = 4096
 REG_ALIAS = {
     "sl": "r10", "fp": "r11", "ip": "r12", "sp": "r13", "lr": "r14", "pc": "r15",
 }
-CALL_CLOBBER = ("r0", "r1", "r2", "r3", "r12")
+CALL_CLOBBER = ("r0", "r1", "r2", "r3", "r12", "r14")
 COND_PAT = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)"
 REG_PAT = r"(?:r1[0-5]|r[0-9]|sl|fp|ip|sp|lr|pc)"
 NON_SP_REG_PAT = r"(?:r1[0-2]|r14|r[0-9]|sl|fp|ip|lr)"
-POS_IMM_PAT = r"#(0x[0-9a-fA-F]+|\d+)"
+POS_IMM_PAT = r"#\+?(0x[0-9a-fA-F]+|\d+)"
 NEG_IMM_PAT = r"#-(0x[0-9a-fA-F]+|\d+)"
-ANY_IMM_PAT = r"#(-?(?:0x[0-9a-fA-F]+|\d+))"
+ANY_IMM_PAT = r"#([+-]?(?:0x[0-9a-fA-F]+|\d+))"
 
+RE_GP_REG = re.compile(rf"\b({REG_PAT})\b")
 RE_BRANCH = re.compile(rf"^b({COND_PAT})?$")
 RE_BL = re.compile(rf"^bl({COND_PAT})?$")
 RE_BLX = re.compile(rf"^blx({COND_PAT})?$")
-RE_BX = re.compile(rf"^bx({COND_PAT})?$")
+RE_BX = re.compile(rf"^bxj?({COND_PAT})?$")
 RE_CBZ = re.compile(r"^cbn?z$")
 RE_TB = re.compile(r"^tb[bh]$")
+RE_RFE = re.compile(rf"^rfe(?:ia|fd|db|ea|ib|fa|da|ed)?({COND_PAT})?$")
 RE_PUSH = re.compile(rf"^push({COND_PAT})?$")
-RE_VPUSH = re.compile(rf"^vpush({COND_PAT})?$")
+RE_VPUSH = re.compile(rf"^vpush({COND_PAT})?(?:\.(?:32|64))?$")
 RE_POP = re.compile(rf"^pop({COND_PAT})?$")
-RE_VPOP = re.compile(rf"^vpop({COND_PAT})?$")
-RE_STM_DEC = re.compile(rf"^(?:stmdb|stmfd)({COND_PAT})?$")
-RE_VSTM_DEC = re.compile(rf"^vstmdb({COND_PAT})?$")
+RE_VPOP = re.compile(rf"^vpop({COND_PAT})?(?:\.(?:32|64))?$")
+RE_STM_DEC = re.compile(rf"^(?:stmdb|stmfd|stmda|stmed)({COND_PAT})?$")
+RE_STM_INC = re.compile(rf"^(?:stm|stmia|stmea|stmib|stmfa)({COND_PAT})?$")
+RE_VSTM_DEC = re.compile(rf"^(?:vstmdb|vstmfd|vstmda|vstmed)({COND_PAT})?(?:\.(?:32|64))?$")
+RE_VSTM_INC = re.compile(rf"^(?:vstm|vstmia|vstmea|vstmib|vstmfa)({COND_PAT})?(?:\.(?:32|64))?$")
+RE_SRS_DEC = re.compile(rf"^(?:srsdb|srsfd|srsda|srsed)({COND_PAT})?$")
+RE_SRS_INC = re.compile(rf"^(?:srs|srsia|srsea|srsib|srsfa)({COND_PAT})?$")
 RE_LDM = re.compile(rf"^ldm(?:ia|fd|db|ea|ib|fa|da|ed)?({COND_PAT})?$")
-RE_VLDM = re.compile(rf"^vldm(?:ia|db)?({COND_PAT})?$")
+RE_LDM_DEC = re.compile(rf"^ldm(?:db|ea|da|fa)({COND_PAT})?$")
+RE_VLDM = re.compile(rf"^vldm(?:ia|fd|db|ea|ib|fa|da|ed)?({COND_PAT})?(?:\.(?:32|64))?$")
+RE_VLDM_DEC = re.compile(rf"^vldm(?:db|ea|da|fa)({COND_PAT})?(?:\.(?:32|64))?$")
 RE_SUB = re.compile(rf"^(subw|sub)(s)?({COND_PAT})?$")
 RE_ADD = re.compile(rf"^(addw|add)(s)?({COND_PAT})?$")
 RE_MOV = re.compile(rf"^(movw|movt|mov)(s)?({COND_PAT})?$")
 RE_MVN = re.compile(rf"^mvn(s)?({COND_PAT})?$")
 RE_ORR = re.compile(rf"^orr(s)?({COND_PAT})?$")
 RE_LDR32 = re.compile(rf"^ldr({COND_PAT})?$")
-RE_LDRD = re.compile(rf"^ldrd({COND_PAT})?$")
+RE_LDRD_EXD = re.compile(rf"^(?:ldrd|ldrexd)(?:{COND_PAT})?(?:\.[wn])?$")
 RE_TWO_DST = re.compile(rf"^(?:smull|umull|smlal|umlal|umaal)(s)?({COND_PAT})?$")
+RE_MRRC = re.compile(rf"^mrrc2?({COND_PAT})?$")
+RE_MRC = re.compile(rf"^mrc2?({COND_PAT})?$")
+RE_VMOV = re.compile(rf"^vmov(?:{COND_PAT})?(?:\.[a-z0-9]+)*$")
 RE_NO_WRITE = re.compile(
-    rf"^(?:cmp|cmn|tst|teq|nop|dmb|dsb|isb|pld|pldw|pli|svc|bkpt|udf|yield|wfe|wfi|sev|it[te]{{0,3}})({COND_PAT})?$"
+    rf"^(?:cmp|cmn|tst|teq|nop|dmb|dsb|isb|pld|pldw|pli|bkpt|udf|yield|wfe|wfi|sev|it[te]{{0,3}})({COND_PAT})?$"
 )
-RE_STORE = re.compile(rf"^(?:str(?:d|b|h|t|bt|ht)?|stm(?:ia|ib|da|db|fd|fa|ed|ea)?|vstr|vstm(?:ia|db)?)({COND_PAT})?$")
+RE_SVC = re.compile(rf"^(?:svc|swi)({COND_PAT})?$")
+RE_STORE = re.compile(
+    rf"^(?:str(?:d|b|h|t|bt|ht)?|stm(?:ia|ib|da|db|fd|fa|ed|ea)?)(?:{COND_PAT})?$"
+    rf"|^(?:vstr|vstm(?:ia|ib|da|db|fd|fa|ed|ea)?)(?:{COND_PAT})?(?:\.(?:32|64))?$"
+)
 
-RE_SUB_SP_IMM = re.compile(rf"^sp,\s*sp,\s*{POS_IMM_PAT}$")
-RE_SUB_SP_NEG_IMM = re.compile(rf"^sp,\s*sp,\s*{NEG_IMM_PAT}$")
-RE_SUB_SP_REG = re.compile(rf"^sp,\s*sp,\s*({NON_SP_REG_PAT})$")
-RE_SP_FP_IMM = re.compile(rf"^sp,\s*(?:fp|r11),\s*{POS_IMM_PAT}$")
-RE_ADD_SP_IMM = re.compile(rf"^sp,\s*sp,\s*{POS_IMM_PAT}$")
-RE_ADD_SP_NEG_IMM = re.compile(rf"^sp,\s*sp,\s*{NEG_IMM_PAT}$")
-RE_ADD_SP_REG = re.compile(rf"^sp,\s*sp,\s*({NON_SP_REG_PAT})$")
-RE_MOV_SP_FP = re.compile(r"^sp,\s*(?:fp|r11)$")
+RE_SP_BANG = re.compile(r"^(?:sp|r13)!(?:\s*,|$)")
+RE_SP_PRE_WB = re.compile(r"\[\s*(?:sp|r13)\s*,\s*([^\]]+)\]!")
+RE_SP_POST_WB = re.compile(r"\[\s*(?:sp|r13)\s*\]\s*,\s*(.+)$")
+RE_PURE_IMM = re.compile(r"^#([+-]?(?:0x[0-9a-fA-F]+|\d+))$")
+
+RE_SUB_SP_IMM = re.compile(rf"^(?:sp|r13),\s*(?:(?:sp|r13),\s*)?{POS_IMM_PAT}$")
+RE_SUB_SP_NEG_IMM = re.compile(rf"^(?:sp|r13),\s*(?:(?:sp|r13),\s*)?{NEG_IMM_PAT}$")
+RE_SUB_SP_REG = re.compile(rf"^(?:sp|r13),\s*(?:(?:sp|r13),\s*)?({NON_SP_REG_PAT})$")
+RE_SP_FP_IMM = re.compile(rf"^(?:sp|r13),\s*(?:fp|r11),\s*{POS_IMM_PAT}$")
+RE_ADD_SP_IMM = re.compile(rf"^(?:sp|r13),\s*(?:(?:sp|r13),\s*)?{POS_IMM_PAT}$")
+RE_ADD_SP_NEG_IMM = re.compile(rf"^(?:sp|r13),\s*(?:(?:sp|r13),\s*)?{NEG_IMM_PAT}$")
+RE_ADD_SP_REG = re.compile(rf"^(?:sp|r13),\s*(?:(?:sp|r13),\s*)?({NON_SP_REG_PAT})$")
+RE_MOV_SP_FP = re.compile(r"^(?:sp|r13),\s*(?:fp|r11)$")
 
 RE_MOV_IMM = re.compile(rf"^({REG_PAT}),\s*{ANY_IMM_PAT}$")
 RE_ALU_IMM = re.compile(rf"^({REG_PAT}),\s*({REG_PAT}),\s*{ANY_IMM_PAT}$")
 RE_LDR_PC = re.compile(rf"^({REG_PAT}),\s*\[pc(?:,\s*{ANY_IMM_PAT})?\]$")
 RE_FIRST_REG = re.compile(rf"^({REG_PAT})(?:!)?(?:\s*,|$)")
-RE_TWO_REGS = re.compile(rf"^({REG_PAT}),\s*({REG_PAT})\s*,")
 RE_WB_PRE = re.compile(rf"\[({REG_PAT})\s*,[^\]]+\]!")
 RE_WB_POST = re.compile(rf"\[({REG_PAT})\]\s*,")
-RE_STR_SP_NEG_WB = re.compile(rf"\[sp,\s*{NEG_IMM_PAT}\]!")
-RE_STR_SP_DYN_WB = re.compile(r"\[sp,\s*[^#][^\]]*\]!")
 
 
 def norm_reg(tok: str) -> str:
@@ -1231,14 +1251,14 @@ def count_reg_bytes(ins: str, ops: str) -> int:
         if "-" in tok:
             a, b = [x.strip() for x in tok.split("-", 1)]
             if is_vfp:
-                sz = 8 if a.startswith("d") else 4
+                sz = 16 if a.startswith("q") else (8 if a.startswith("d") else 4)
                 total += (int(b[1:]) - int(a[1:]) + 1) * sz
             else:
                 an, bn = norm_reg(a), norm_reg(b)
                 total += (int(bn[1:]) - int(an[1:]) + 1) * 4
         else:
             if is_vfp:
-                total += 8 if tok.startswith("d") else 4
+                total += 16 if tok.startswith("q") else (8 if tok.startswith("d") else 4)
             else:
                 total += 4
     return total
@@ -1248,9 +1268,9 @@ def is_fp_epilogue(instrs: list, idx: int) -> bool:
     for k in range(idx + 1, min(len(instrs), idx + 5)):
         _, nins, nops, _ = instrs[k]
         ni = strip_width(nins)
-        if RE_VPOP.match(ni) or RE_VLDM.match(ni) or ni.startswith("nop"):
+        if RE_VPOP.match(ni) or (RE_VLDM.match(ni) and not RE_VLDM_DEC.match(ni)) or ni.startswith("nop"):
             continue
-        if RE_POP.match(ni) or (RE_LDM.match(ni) and re.match(r"^sp!?,\s*\{", nops)):
+        if RE_POP.match(ni) or (RE_LDM.match(ni) and not RE_LDM_DEC.match(ni) and re.match(r"^(?:sp|r13)!?,\s*\{", nops)):
             regs = set(expand_reg_list(nops))
             if regs & {"r15", "r14", "r11"}:
                 return True
@@ -1260,8 +1280,12 @@ def is_fp_epilogue(instrs: list, idx: int) -> bool:
 
 def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words: dict) -> int:
     branch_targets = set()
-    for _, ins_raw, ops, _ in instrs:
+    pc_lit_addrs = set()
+    instr_addrs = set()
+    for addr, ins_raw, ops, comment in instrs:
         ins = strip_width(ins_raw)
+        if not ins.startswith("."):
+            instr_addrs.add(addr)
         if RE_BRANCH.match(ins):
             mt = re.match(r"^([0-9a-fA-F]+)\b", ops)
             if mt:
@@ -1270,6 +1294,22 @@ def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words:
             mt = re.search(r",\s*([0-9a-fA-F]+)\b", ops)
             if mt:
                 branch_targets.add(int(mt.group(1), 16))
+        elif RE_LDR32.match(ins) and RE_LDR_PC.match(ops):
+            mc = re.match(r"^\(?(?:0x)?([0-9a-fA-F]+)\b", comment)
+            if mc:
+                pc_lit_addrs.add(int(mc.group(1), 16))
+
+    # Treat non-literal-pool embedded .word targets pointing to instructions
+    # inside this function (e.g., switch jump tables) as control-flow merge points.
+    for addr, ins_raw, ops, _ in instrs:
+        if ins_raw.lower() == ".word" and addr not in pc_lit_addrs:
+            mw = re.match(r"^(?:0x)?([0-9a-fA-F]+)\b", ops)
+            if mw:
+                val = int(mw.group(1), 16) & 0xFFFFFFFF
+                if val in instr_addrs:
+                    branch_targets.add(val)
+                if (val & ~1) in instr_addrs:
+                    branch_targets.add(val & ~1)
 
     total_push = 0
     total_alloc = 0
@@ -1283,18 +1323,58 @@ def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words:
 
         ins = strip_width(ins_raw)
 
-        # 1. Stack push / store-multiple-decrement to sp!
-        if RE_PUSH.match(ins) or (RE_STM_DEC.match(ins) and ops.startswith("sp!")):
-            total_push += count_reg_bytes(ins, ops)
-            continue
-        if RE_VPUSH.match(ins) or (RE_VSTM_DEC.match(ins) and ops.startswith("sp!")):
-            total_push += count_reg_bytes(ins, ops)
+        # 0. Embedded data / jump-table directives (.word/.short/.byte/etc.)
+        if ins.startswith("."):
+            reg_vals.clear()
+            prev_uncond_jump = True
             continue
 
-        # 2. Stack pop / load-multiple from sp!
+        # 1. Unified pre-indexed [sp, ...]! and post-indexed [sp], ... audit
+        #    across ALL memory-access instructions (str*/ldr*/vstr*/vldr*/etc.).
+        m_sp_pre = RE_SP_PRE_WB.search(ops)
+        if m_sp_pre:
+            off_str = m_sp_pre.group(1).strip()
+            m_imm = RE_PURE_IMM.match(off_str)
+            if not m_imm:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack writeback in {label}:{fn}: {ins_raw} {ops}"
+                )
+            off_val = int(m_imm.group(1), 0)
+            if off_val < 0:
+                total_alloc += -off_val
+        m_sp_post = RE_SP_POST_WB.search(ops)
+        if m_sp_post:
+            off_str = m_sp_post.group(1).strip()
+            m_imm = RE_PURE_IMM.match(off_str)
+            if not m_imm:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack writeback in {label}:{fn}: {ins_raw} {ops}"
+                )
+            off_val = int(m_imm.group(1), 0)
+            if off_val < 0:
+                total_alloc += -off_val
+
+        # 2. Stack push / store-multiple / srs to sp!
+        if RE_PUSH.match(ins) or RE_VPUSH.match(ins):
+            total_push += count_reg_bytes(ins, ops)
+            continue
+        has_sp_bang = bool(RE_SP_BANG.match(ops))
+        if has_sp_bang:
+            if RE_STM_DEC.match(ins) or RE_VSTM_DEC.match(ins):
+                total_push += count_reg_bytes(ins, ops)
+                continue
+            if RE_SRS_DEC.match(ins):
+                total_push += 8
+                continue
+            if RE_STM_INC.match(ins) or RE_VSTM_INC.match(ins) or RE_SRS_INC.match(ins):
+                continue
+
+        # 3. Stack pop / load-multiple (any base)
         mpop = RE_POP.match(ins)
         mldm = RE_LDM.match(ins)
-        if mpop or (mldm and re.match(r"^sp!?,\s*\{", ops)):
+        if mpop or mldm:
+            if mldm and has_sp_bang and RE_LDM_DEC.match(ins):
+                total_push += count_reg_bytes(ins, ops)
             regs = expand_reg_list(ops)
             if "r13" in regs:
                 raise SystemExit(
@@ -1302,55 +1382,60 @@ def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words:
                 )
             for r in regs:
                 reg_vals.pop(r, None)
-            cond = mpop.group(1) if mpop else mldm.group(1)
-            if "r15" in regs and is_uncond(cond):
+            if mldm and "!" in ops.split(",", 1)[0]:
+                mfr = RE_FIRST_REG.match(ops)
+                if mfr:
+                    reg_vals.pop(norm_reg(mfr.group(1)), None)
+            if "r15" in regs:
+                reg_vals.clear()
                 prev_uncond_jump = True
             continue
         if RE_VPOP.match(ins) or RE_VLDM.match(ins):
-            mwb = RE_FIRST_REG.match(ops)
-            if mwb and "!" in ops.split(",", 1)[0]:
-                reg_vals.pop(norm_reg(mwb.group(1)), None)
+            if has_sp_bang and RE_VLDM_DEC.match(ins):
+                total_push += count_reg_bytes(ins, ops)
+            if "!" in ops.split(",", 1)[0]:
+                mfr = RE_FIRST_REG.match(ops)
+                if mfr:
+                    reg_vals.pop(norm_reg(mfr.group(1)), None)
             continue
+        if has_sp_bang:
+            raise SystemExit(
+                f"ERROR: Unsupported stack writeback in {label}:{fn}: {ins_raw} {ops}"
+            )
 
-        # 3. Calls: clobber caller-saved r0-r3, r12 (ip)
-        if RE_BL.match(ins) or RE_BLX.match(ins):
+        # 4. Calls & syscalls: clobber caller-saved r0-r3, r12 (ip), r14 (lr)
+        if RE_BL.match(ins) or RE_BLX.match(ins) or RE_SVC.match(ins):
             for r in CALL_CLOBBER:
                 reg_vals.pop(r, None)
             continue
 
-        # 4. Branches & non-writing instructions
+        # 5. Branches, table branches & pure read-only / no-dest whitelist
         mbr = RE_BRANCH.match(ins)
         if mbr:
             if is_uncond(mbr.group(1)):
+                reg_vals.clear()
                 prev_uncond_jump = True
             continue
-        mbx = RE_BX.match(ins)
-        if mbx:
-            if is_uncond(mbx.group(1)):
-                prev_uncond_jump = True
+        if RE_BX.match(ins) or RE_TB.match(ins) or RE_RFE.match(ins):
+            reg_vals.clear()
+            prev_uncond_jump = True
             continue
-        if RE_CBZ.match(ins) or RE_TB.match(ins) or RE_NO_WRITE.match(ins):
+        if RE_CBZ.match(ins) or RE_NO_WRITE.match(ins):
             continue
 
-        # 5. Stores: check for sp pre-indexed alloc or base writeback
+        # 6. Pure stores (sp writebacks already audited in step 1 & 2; only
+        #    invalidate non-sp base register writeback here).
         if RE_STORE.match(ins):
-            if RE_STR_SP_DYN_WB.search(ops):
-                raise SystemExit(
-                    f"ERROR: Dynamic stack writeback in {label}:{fn}: {ins_raw} {ops}"
-                )
-            msneg = RE_STR_SP_NEG_WB.search(ops)
-            if msneg:
-                total_alloc += int(msneg.group(1), 0)
             for mwb in (RE_WB_PRE.search(ops), RE_WB_POST.search(ops)):
                 if mwb:
                     reg_vals.pop(norm_reg(mwb.group(1)), None)
-            if ins.startswith("stm") and "!" in ops.split(",", 1)[0]:
+            if (ins.startswith("stm") or ins.startswith("vstm")) and "!" in ops.split(",", 1)[0]:
                 mfr = RE_FIRST_REG.match(ops)
                 if mfr:
                     reg_vals.pop(norm_reg(mfr.group(1)), None)
             continue
 
-        # 6. Any instruction writing directly to sp (r13)
+        # 7. Any instruction writing directly to sp (r13) or pc (r15)
         m_dst = RE_FIRST_REG.match(ops)
         dst_reg = norm_reg(m_dst.group(1)) if m_dst else None
 
@@ -1411,7 +1496,12 @@ def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words:
                 f"ERROR: Dynamic stack pointer modification in {label}:{fn}: {ins_raw} {ops}"
             )
 
-        # 7. Unconditional pure-constant tracking for non-sp GP registers
+        if dst_reg == "r15":
+            reg_vals.clear()
+            prev_uncond_jump = True
+            continue
+
+        # 8. Pure-constant construction whitelist (unconditional only)
         mmov = RE_MOV.match(ins)
         if mmov and is_uncond(mmov.group(3)):
             op_kind = mmov.group(1)
@@ -1427,9 +1517,6 @@ def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words:
                     else:
                         reg_vals.pop(rd, None)
                 continue
-            if dst_reg:
-                reg_vals.pop(dst_reg, None)
-            continue
 
         mmvn = RE_MVN.match(ins)
         if mmvn and is_uncond(mmvn.group(2)):
@@ -1438,9 +1525,6 @@ def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words:
                 rd = norm_reg(m_mi.group(1))
                 reg_vals[rd] = to_u32(~int(m_mi.group(2), 0))
                 continue
-            if dst_reg:
-                reg_vals.pop(dst_reg, None)
-            continue
 
         morr = RE_ORR.match(ins)
         madd = RE_ADD.match(ins)
@@ -1462,16 +1546,13 @@ def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words:
                 else:
                     reg_vals.pop(rd, None)
                 continue
-            if dst_reg:
-                reg_vals.pop(dst_reg, None)
-            continue
 
         mldr32 = RE_LDR32.match(ins)
         if mldr32 and is_uncond(mldr32.group(1)):
             m_lpc = RE_LDR_PC.match(ops)
             if m_lpc:
                 rd = norm_reg(m_lpc.group(1))
-                mc = re.match(r"^\(?([0-9a-fA-F]+)\b", comment)
+                mc = re.match(r"^\(?(?:0x)?([0-9a-fA-F]+)\b", comment)
                 if mc:
                     taddr = int(mc.group(1), 16)
                     if (sec, taddr) in literal_words:
@@ -1480,33 +1561,61 @@ def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words:
                 reg_vals.pop(rd, None)
                 continue
 
-        # 8. Kill-on-write catch-all for all remaining instructions
-        if mldm:
-            regs = expand_reg_list(ops)
-            if "r13" in regs:
-                raise SystemExit(
-                    f"ERROR: Dynamic stack pointer load in {label}:{fn}: {ins_raw} {ops}"
-                )
-            for r in regs:
-                reg_vals.pop(r, None)
-            if "!" in ops.split(",", 1)[0] and dst_reg:
-                reg_vals.pop(dst_reg, None)
-            if "r15" in regs and is_uncond(mldm.group(1)):
-                prev_uncond_jump = True
-            continue
+        # 9. Conservative whitelist invalidation catch-all:
+        #    Clear every GP register appearing before '[' (plus implicit r(2k+1)
+        #    for binutils 2.36 single-operand ldrd/ldrexd shorthand and any
+        #    non-sp base writeback register).
+        pre_mem = ops.split("[", 1)[0]
+        pre_regs = [norm_reg(r) for r in RE_GP_REG.findall(pre_mem)]
 
-        if RE_LDRD.match(ins) or RE_TWO_DST.match(ins):
-            m2 = RE_TWO_REGS.match(ops)
-            if m2:
-                r1, r2 = norm_reg(m2.group(1)), norm_reg(m2.group(2))
-                if r1 == "r13" or r2 == "r13":
-                    raise SystemExit(
-                        f"ERROR: Dynamic stack pointer write in {label}:{fn}: {ins_raw} {ops}"
-                    )
-                reg_vals.pop(r1, None)
-                reg_vals.pop(r2, None)
-        elif dst_reg:
-            reg_vals.pop(dst_reg, None)
+        if RE_LDRD_EXD.match(ins_raw.lower()):
+            if pre_regs:
+                r0 = pre_regs[0]
+                if r0.startswith("r") and r0[1:].isdigit():
+                    rnum = int(r0[1:])
+                    if rnum % 2 == 0 and rnum + 1 <= 15:
+                        pair_reg = f"r{rnum + 1}"
+                        if pair_reg not in pre_regs:
+                            pre_regs.append(pair_reg)
+            if "r13" in pre_regs:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack pointer write in {label}:{fn}: {ins_raw} {ops}"
+                )
+            if "r15" in pre_regs:
+                reg_vals.clear()
+                prev_uncond_jump = True
+        elif RE_TWO_DST.match(ins):
+            if "r13" in pre_regs[:2]:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack pointer write in {label}:{fn}: {ins_raw} {ops}"
+                )
+            if "r15" in pre_regs[:2]:
+                reg_vals.clear()
+                prev_uncond_jump = True
+        elif RE_MRRC.match(ins):
+            if "r13" in pre_regs:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack pointer write in {label}:{fn}: {ins_raw} {ops}"
+                )
+            if "r15" in pre_regs:
+                reg_vals.clear()
+                prev_uncond_jump = True
+        elif RE_MRC.match(ins):
+            if "r13" in pre_regs[:1]:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack pointer write in {label}:{fn}: {ins_raw} {ops}"
+                )
+        elif RE_VMOV.match(ins) and m_dst:
+            if "r13" in pre_regs:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack pointer write in {label}:{fn}: {ins_raw} {ops}"
+                )
+            if "r15" in pre_regs:
+                reg_vals.clear()
+                prev_uncond_jump = True
+
+        for r in pre_regs:
+            reg_vals.pop(r, None)
 
         for mwb in (RE_WB_PRE.search(ops), RE_WB_POST.search(ops)):
             if mwb:
@@ -1563,20 +1672,25 @@ def scan_binary(spec: str) -> None:
         addr = int(addr_tok, 16)
         ins = parts[2].strip()
         rest = parts[3] if len(parts) > 3 else ""
-        if ";" in rest:
-            ops_part, comment_part = rest.split(";", 1)
+        m_cmt = re.search(r"[;@]", rest)
+        if m_cmt:
+            ops_part = rest[:m_cmt.start()]
+            comment_part = rest[m_cmt.start() + 1:]
         else:
-            ops_part, comment_part = rest, ""
+            ops_part = rest
+            comment_part = ""
         ops = ops_part.strip()
         comment = comment_part.strip()
         if ins == ".word":
-            mw = re.match(r"^(0x[0-9a-fA-F]+|[0-9a-fA-F]+)\b", ops)
+            mw = re.match(r"^(?:0x)?([0-9a-fA-F]+)\b", ops)
             if mw:
                 val = int(mw.group(1), 16) & 0xFFFFFFFF
                 if val != 0:
                     literal_words[(cur_sec, addr)] = val
+            cur_instrs.append((addr, ins, ops, comment))
             continue
         if ins.startswith("."):
+            cur_instrs.append((addr, ins, ops, comment))
             continue
         cur_instrs.append((addr, ins, ops, comment))
 
