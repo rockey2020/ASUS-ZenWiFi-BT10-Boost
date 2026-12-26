@@ -1082,7 +1082,10 @@ PYEOF
     }
 
     # Automated ARMv7 stack-frame hard gate (< 4096 bytes per function) on
-    # bt10-diag, bt10-bhd, bt10-probe, and /sbin/rc's smarthaul.o
+    # bt10-diag, bt10-bhd, bt10-probe, and /sbin/rc's smarthaul.o.
+    # Scans entire function bodies with strict kill-on-write, call-clobber,
+    # basic-block merge invalidation, shifted/dynamic sub/add sp rejection,
+    # and signed literal-pool tracking.
     python3 - "$OBJDUMP" "$READELF" \
         "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag" \
         "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" \
@@ -1094,6 +1097,88 @@ import sys
 
 objdump, readelf = sys.argv[1], sys.argv[2]
 MAX_STACK_BYTES = 4096
+
+REG_ALIAS = {
+    "sl": "r10", "fp": "r11", "ip": "r12", "sp": "r13", "lr": "r14", "pc": "r15",
+}
+CALL_CLOBBER = ("r0", "r1", "r2", "r3", "r12")
+COND_PAT = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)"
+REG_PAT = r"(?:r1[0-5]|r[0-9]|sl|fp|ip|sp|lr|pc)"
+NON_SP_REG_PAT = r"(?:r1[0-2]|r14|r[0-9]|sl|fp|ip|lr)"
+POS_IMM_PAT = r"#(0x[0-9a-fA-F]+|\d+)"
+NEG_IMM_PAT = r"#-(0x[0-9a-fA-F]+|\d+)"
+ANY_IMM_PAT = r"#(-?(?:0x[0-9a-fA-F]+|\d+))"
+
+RE_BRANCH = re.compile(rf"^b({COND_PAT})?$")
+RE_BL = re.compile(rf"^bl({COND_PAT})?$")
+RE_BLX = re.compile(rf"^blx({COND_PAT})?$")
+RE_BX = re.compile(rf"^bx({COND_PAT})?$")
+RE_CBZ = re.compile(r"^cbn?z$")
+RE_TB = re.compile(r"^tb[bh]$")
+RE_PUSH = re.compile(rf"^push({COND_PAT})?$")
+RE_VPUSH = re.compile(rf"^vpush({COND_PAT})?$")
+RE_POP = re.compile(rf"^pop({COND_PAT})?$")
+RE_VPOP = re.compile(rf"^vpop({COND_PAT})?$")
+RE_STM_DEC = re.compile(rf"^(?:stmdb|stmfd)({COND_PAT})?$")
+RE_VSTM_DEC = re.compile(rf"^vstmdb({COND_PAT})?$")
+RE_LDM = re.compile(rf"^ldm(?:ia|fd|db|ea|ib|fa|da|ed)?({COND_PAT})?$")
+RE_VLDM = re.compile(rf"^vldm(?:ia|db)?({COND_PAT})?$")
+RE_SUB = re.compile(rf"^(subw|sub)(s)?({COND_PAT})?$")
+RE_ADD = re.compile(rf"^(addw|add)(s)?({COND_PAT})?$")
+RE_MOV = re.compile(rf"^(movw|movt|mov)(s)?({COND_PAT})?$")
+RE_MVN = re.compile(rf"^mvn(s)?({COND_PAT})?$")
+RE_ORR = re.compile(rf"^orr(s)?({COND_PAT})?$")
+RE_LDR32 = re.compile(rf"^ldr({COND_PAT})?$")
+RE_LDRD = re.compile(rf"^ldrd({COND_PAT})?$")
+RE_TWO_DST = re.compile(rf"^(?:smull|umull|smlal|umlal|umaal)(s)?({COND_PAT})?$")
+RE_NO_WRITE = re.compile(
+    rf"^(?:cmp|cmn|tst|teq|nop|dmb|dsb|isb|pld|pldw|pli|svc|bkpt|udf|yield|wfe|wfi|sev|it[te]{{0,3}})({COND_PAT})?$"
+)
+RE_STORE = re.compile(rf"^(?:str(?:d|b|h|t|bt|ht)?|stm(?:ia|ib|da|db|fd|fa|ed|ea)?|vstr|vstm(?:ia|db)?)({COND_PAT})?$")
+
+RE_SUB_SP_IMM = re.compile(rf"^sp,\s*sp,\s*{POS_IMM_PAT}$")
+RE_SUB_SP_NEG_IMM = re.compile(rf"^sp,\s*sp,\s*{NEG_IMM_PAT}$")
+RE_SUB_SP_REG = re.compile(rf"^sp,\s*sp,\s*({NON_SP_REG_PAT})$")
+RE_SP_FP_IMM = re.compile(rf"^sp,\s*(?:fp|r11),\s*{POS_IMM_PAT}$")
+RE_ADD_SP_IMM = re.compile(rf"^sp,\s*sp,\s*{POS_IMM_PAT}$")
+RE_ADD_SP_NEG_IMM = re.compile(rf"^sp,\s*sp,\s*{NEG_IMM_PAT}$")
+RE_ADD_SP_REG = re.compile(rf"^sp,\s*sp,\s*({NON_SP_REG_PAT})$")
+RE_MOV_SP_FP = re.compile(r"^sp,\s*(?:fp|r11)$")
+
+RE_MOV_IMM = re.compile(rf"^({REG_PAT}),\s*{ANY_IMM_PAT}$")
+RE_ALU_IMM = re.compile(rf"^({REG_PAT}),\s*({REG_PAT}),\s*{ANY_IMM_PAT}$")
+RE_LDR_PC = re.compile(rf"^({REG_PAT}),\s*\[pc(?:,\s*{ANY_IMM_PAT})?\]$")
+RE_FIRST_REG = re.compile(rf"^({REG_PAT})(?:!)?(?:\s*,|$)")
+RE_TWO_REGS = re.compile(rf"^({REG_PAT}),\s*({REG_PAT})\s*,")
+RE_WB_PRE = re.compile(rf"\[({REG_PAT})\s*,[^\]]+\]!")
+RE_WB_POST = re.compile(rf"\[({REG_PAT})\]\s*,")
+RE_STR_SP_NEG_WB = re.compile(rf"\[sp,\s*{NEG_IMM_PAT}\]!")
+RE_STR_SP_DYN_WB = re.compile(r"\[sp,\s*[^#][^\]]*\]!")
+
+
+def norm_reg(tok: str) -> str:
+    t = tok.strip().rstrip("!")
+    return REG_ALIAS.get(t, t)
+
+
+def to_u32(v: int) -> int:
+    return v & 0xFFFFFFFF
+
+
+def to_s32(v: int) -> int:
+    v &= 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def strip_width(ins: str) -> str:
+    ins = ins.lower()
+    if ins.endswith((".w", ".n")):
+        return ins[:-2]
+    return ins
+
+
+def is_uncond(cond: str) -> bool:
+    return not cond or cond == "al"
 
 
 def section_bytes(elf_path: str, sec_name: str) -> bytes:
@@ -1109,6 +1194,28 @@ def section_bytes(elf_path: str, sec_name: str) -> bytes:
                 f.seek(off)
                 return f.read(size)
     raise RuntimeError(f"Section {sec_name} not found in {elf_path}")
+
+
+def expand_reg_list(ops: str) -> list[str]:
+    m = re.search(r"\{([^}]+)\}", ops)
+    if not m:
+        return []
+    regs = []
+    for tok in m.group(1).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, b = [norm_reg(x) for x in tok.split("-", 1)]
+            if a.startswith("r") and b.startswith("r"):
+                for n in range(int(a[1:]), int(b[1:]) + 1):
+                    regs.append(f"r{n}")
+            else:
+                regs.append(a)
+                regs.append(b)
+        else:
+            regs.append(norm_reg(tok))
+    return regs
 
 
 def count_reg_bytes(ins: str, ops: str) -> int:
@@ -1127,13 +1234,285 @@ def count_reg_bytes(ins: str, ops: str) -> int:
                 sz = 8 if a.startswith("d") else 4
                 total += (int(b[1:]) - int(a[1:]) + 1) * sz
             else:
-                total += (int(b[1:]) - int(a[1:]) + 1) * 4
+                an, bn = norm_reg(a), norm_reg(b)
+                total += (int(bn[1:]) - int(an[1:]) + 1) * 4
         else:
             if is_vfp:
                 total += 8 if tok.startswith("d") else 4
             else:
                 total += 4
     return total
+
+
+def is_fp_epilogue(instrs: list, idx: int) -> bool:
+    for k in range(idx + 1, min(len(instrs), idx + 5)):
+        _, nins, nops, _ = instrs[k]
+        ni = strip_width(nins)
+        if RE_VPOP.match(ni) or RE_VLDM.match(ni) or ni.startswith("nop"):
+            continue
+        if RE_POP.match(ni) or (RE_LDM.match(ni) and re.match(r"^sp!?,\s*\{", nops)):
+            regs = set(expand_reg_list(nops))
+            if regs & {"r15", "r14", "r11"}:
+                return True
+        return False
+    return False
+
+
+def analyze_function(label: str, fn: str, sec: str, instrs: list, literal_words: dict) -> int:
+    branch_targets = set()
+    for _, ins_raw, ops, _ in instrs:
+        ins = strip_width(ins_raw)
+        if RE_BRANCH.match(ins):
+            mt = re.match(r"^([0-9a-fA-F]+)\b", ops)
+            if mt:
+                branch_targets.add(int(mt.group(1), 16))
+        elif RE_CBZ.match(ins):
+            mt = re.search(r",\s*([0-9a-fA-F]+)\b", ops)
+            if mt:
+                branch_targets.add(int(mt.group(1), 16))
+
+    total_push = 0
+    total_alloc = 0
+    reg_vals = {}
+    prev_uncond_jump = False
+
+    for idx, (addr, ins_raw, ops, comment) in enumerate(instrs):
+        if addr in branch_targets or prev_uncond_jump:
+            reg_vals.clear()
+            prev_uncond_jump = False
+
+        ins = strip_width(ins_raw)
+
+        # 1. Stack push / store-multiple-decrement to sp!
+        if RE_PUSH.match(ins) or (RE_STM_DEC.match(ins) and ops.startswith("sp!")):
+            total_push += count_reg_bytes(ins, ops)
+            continue
+        if RE_VPUSH.match(ins) or (RE_VSTM_DEC.match(ins) and ops.startswith("sp!")):
+            total_push += count_reg_bytes(ins, ops)
+            continue
+
+        # 2. Stack pop / load-multiple from sp!
+        mpop = RE_POP.match(ins)
+        mldm = RE_LDM.match(ins)
+        if mpop or (mldm and re.match(r"^sp!?,\s*\{", ops)):
+            regs = expand_reg_list(ops)
+            if "r13" in regs:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack pointer load in {label}:{fn}: {ins_raw} {ops}"
+                )
+            for r in regs:
+                reg_vals.pop(r, None)
+            cond = mpop.group(1) if mpop else mldm.group(1)
+            if "r15" in regs and is_uncond(cond):
+                prev_uncond_jump = True
+            continue
+        if RE_VPOP.match(ins) or RE_VLDM.match(ins):
+            mwb = RE_FIRST_REG.match(ops)
+            if mwb and "!" in ops.split(",", 1)[0]:
+                reg_vals.pop(norm_reg(mwb.group(1)), None)
+            continue
+
+        # 3. Calls: clobber caller-saved r0-r3, r12 (ip)
+        if RE_BL.match(ins) or RE_BLX.match(ins):
+            for r in CALL_CLOBBER:
+                reg_vals.pop(r, None)
+            continue
+
+        # 4. Branches & non-writing instructions
+        mbr = RE_BRANCH.match(ins)
+        if mbr:
+            if is_uncond(mbr.group(1)):
+                prev_uncond_jump = True
+            continue
+        mbx = RE_BX.match(ins)
+        if mbx:
+            if is_uncond(mbx.group(1)):
+                prev_uncond_jump = True
+            continue
+        if RE_CBZ.match(ins) or RE_TB.match(ins) or RE_NO_WRITE.match(ins):
+            continue
+
+        # 5. Stores: check for sp pre-indexed alloc or base writeback
+        if RE_STORE.match(ins):
+            if RE_STR_SP_DYN_WB.search(ops):
+                raise SystemExit(
+                    f"ERROR: Dynamic stack writeback in {label}:{fn}: {ins_raw} {ops}"
+                )
+            msneg = RE_STR_SP_NEG_WB.search(ops)
+            if msneg:
+                total_alloc += int(msneg.group(1), 0)
+            for mwb in (RE_WB_PRE.search(ops), RE_WB_POST.search(ops)):
+                if mwb:
+                    reg_vals.pop(norm_reg(mwb.group(1)), None)
+            if ins.startswith("stm") and "!" in ops.split(",", 1)[0]:
+                mfr = RE_FIRST_REG.match(ops)
+                if mfr:
+                    reg_vals.pop(norm_reg(mfr.group(1)), None)
+            continue
+
+        # 6. Any instruction writing directly to sp (r13)
+        m_dst = RE_FIRST_REG.match(ops)
+        dst_reg = norm_reg(m_dst.group(1)) if m_dst else None
+
+        if dst_reg == "r13":
+            msub = RE_SUB.match(ins)
+            if msub:
+                m_imm = RE_SUB_SP_IMM.match(ops)
+                if m_imm:
+                    total_alloc += int(m_imm.group(1), 0)
+                    continue
+                if RE_SUB_SP_NEG_IMM.match(ops):
+                    continue
+                m_reg = RE_SUB_SP_REG.match(ops)
+                if m_reg:
+                    rsrc = norm_reg(m_reg.group(1))
+                    if rsrc in reg_vals and to_s32(reg_vals[rsrc]) > 0:
+                        total_alloc += to_s32(reg_vals[rsrc])
+                        continue
+                    raise SystemExit(
+                        f"ERROR: Dynamic stack allocation (VLA/alloca) in {label}:{fn}: {ins_raw} {ops}"
+                    )
+                if RE_SP_FP_IMM.match(ops) and is_fp_epilogue(instrs, idx):
+                    continue
+                raise SystemExit(
+                    f"ERROR: Dynamic stack allocation in {label}:{fn}: {ins_raw} {ops}"
+                )
+
+            madd = RE_ADD.match(ins)
+            if madd:
+                if RE_ADD_SP_IMM.match(ops):
+                    continue
+                m_neg = RE_ADD_SP_NEG_IMM.match(ops)
+                if m_neg:
+                    total_alloc += int(m_neg.group(1), 0)
+                    continue
+                m_reg = RE_ADD_SP_REG.match(ops)
+                if m_reg:
+                    rsrc = norm_reg(m_reg.group(1))
+                    if rsrc in reg_vals:
+                        sval = to_s32(reg_vals[rsrc])
+                        if sval < 0:
+                            total_alloc += -sval
+                        continue
+                    raise SystemExit(
+                        f"ERROR: Dynamic stack adjustment in {label}:{fn}: {ins_raw} {ops}"
+                    )
+                if RE_SP_FP_IMM.match(ops) and is_fp_epilogue(instrs, idx):
+                    continue
+                raise SystemExit(
+                    f"ERROR: Dynamic stack adjustment in {label}:{fn}: {ins_raw} {ops}"
+                )
+
+            mmov = RE_MOV.match(ins)
+            if mmov and mmov.group(1) == "mov" and RE_MOV_SP_FP.match(ops) and is_fp_epilogue(instrs, idx):
+                continue
+
+            raise SystemExit(
+                f"ERROR: Dynamic stack pointer modification in {label}:{fn}: {ins_raw} {ops}"
+            )
+
+        # 7. Unconditional pure-constant tracking for non-sp GP registers
+        mmov = RE_MOV.match(ins)
+        if mmov and is_uncond(mmov.group(3)):
+            op_kind = mmov.group(1)
+            m_mi = RE_MOV_IMM.match(ops)
+            if m_mi:
+                rd = norm_reg(m_mi.group(1))
+                imm = int(m_mi.group(2), 0)
+                if op_kind in ("mov", "movw"):
+                    reg_vals[rd] = to_u32(imm)
+                elif op_kind == "movt":
+                    if rd in reg_vals:
+                        reg_vals[rd] = (reg_vals[rd] & 0xFFFF) | ((imm & 0xFFFF) << 16)
+                    else:
+                        reg_vals.pop(rd, None)
+                continue
+            if dst_reg:
+                reg_vals.pop(dst_reg, None)
+            continue
+
+        mmvn = RE_MVN.match(ins)
+        if mmvn and is_uncond(mmvn.group(2)):
+            m_mi = RE_MOV_IMM.match(ops)
+            if m_mi:
+                rd = norm_reg(m_mi.group(1))
+                reg_vals[rd] = to_u32(~int(m_mi.group(2), 0))
+                continue
+            if dst_reg:
+                reg_vals.pop(dst_reg, None)
+            continue
+
+        morr = RE_ORR.match(ins)
+        madd = RE_ADD.match(ins)
+        msub = RE_SUB.match(ins)
+        if (morr and is_uncond(morr.group(2))) or (madd and is_uncond(madd.group(3))) or (msub and is_uncond(msub.group(3))):
+            m_ai = RE_ALU_IMM.match(ops)
+            if m_ai:
+                rd = norm_reg(m_ai.group(1))
+                rn = norm_reg(m_ai.group(2))
+                imm = int(m_ai.group(3), 0)
+                src = reg_vals.get(rn)
+                if src is not None:
+                    if morr:
+                        reg_vals[rd] = to_u32(src | imm)
+                    elif madd:
+                        reg_vals[rd] = to_u32(src + imm)
+                    else:
+                        reg_vals[rd] = to_u32(src - imm)
+                else:
+                    reg_vals.pop(rd, None)
+                continue
+            if dst_reg:
+                reg_vals.pop(dst_reg, None)
+            continue
+
+        mldr32 = RE_LDR32.match(ins)
+        if mldr32 and is_uncond(mldr32.group(1)):
+            m_lpc = RE_LDR_PC.match(ops)
+            if m_lpc:
+                rd = norm_reg(m_lpc.group(1))
+                mc = re.match(r"^\(?([0-9a-fA-F]+)\b", comment)
+                if mc:
+                    taddr = int(mc.group(1), 16)
+                    if (sec, taddr) in literal_words:
+                        reg_vals[rd] = literal_words[(sec, taddr)]
+                        continue
+                reg_vals.pop(rd, None)
+                continue
+
+        # 8. Kill-on-write catch-all for all remaining instructions
+        if mldm:
+            regs = expand_reg_list(ops)
+            if "r13" in regs:
+                raise SystemExit(
+                    f"ERROR: Dynamic stack pointer load in {label}:{fn}: {ins_raw} {ops}"
+                )
+            for r in regs:
+                reg_vals.pop(r, None)
+            if "!" in ops.split(",", 1)[0] and dst_reg:
+                reg_vals.pop(dst_reg, None)
+            if "r15" in regs and is_uncond(mldm.group(1)):
+                prev_uncond_jump = True
+            continue
+
+        if RE_LDRD.match(ins) or RE_TWO_DST.match(ins):
+            m2 = RE_TWO_REGS.match(ops)
+            if m2:
+                r1, r2 = norm_reg(m2.group(1)), norm_reg(m2.group(2))
+                if r1 == "r13" or r2 == "r13":
+                    raise SystemExit(
+                        f"ERROR: Dynamic stack pointer write in {label}:{fn}: {ins_raw} {ops}"
+                    )
+                reg_vals.pop(r1, None)
+                reg_vals.pop(r2, None)
+        elif dst_reg:
+            reg_vals.pop(dst_reg, None)
+
+        for mwb in (RE_WB_PRE.search(ops), RE_WB_POST.search(ops)):
+            if mwb:
+                reg_vals.pop(norm_reg(mwb.group(1)), None)
+
+    return total_push + total_alloc
 
 
 def scan_binary(spec: str) -> None:
@@ -1151,83 +1530,62 @@ def scan_binary(spec: str) -> None:
             raise SystemExit(f"ERROR: .text mismatch between {unstripped} and unpacked {stripped}")
 
     out = subprocess.check_output([objdump, "-d", unstripped], text=True)
-    fn = None
-    frames = {}
-    in_prologue = False
-    prologue_push = 0
-    prologue_sub = 0
-    total_sub = 0
-    reg_vals = {}
+    cur_sec = ".text"
+    cur_fn = None
+    funcs = []
+    cur_instrs = []
     literal_words = {}
 
-    # Pass 1: collect .word literal pool entries per function (safe for -ffunction-sections .o)
-    cur_fn = None
     for line in out.splitlines():
-        m = re.match(r"^[0-9a-f]+ <([^>]+)>:$", line)
-        if m:
-            cur_fn = m.group(1)
+        msec = re.match(r"^Disassembly of section ([^:]+):$", line)
+        if msec:
+            if cur_fn is not None:
+                funcs.append((cur_sec, cur_fn, cur_instrs))
+                cur_fn = None
+                cur_instrs = []
+            cur_sec = msec.group(1)
             continue
-        mw = re.match(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+\.word\s+0x([0-9a-f]+)", line)
-        if mw and cur_fn:
-            literal_words[(cur_fn, int(mw.group(1), 16))] = int(mw.group(3), 16)
-
-    def finish_fn():
-        if not fn:
-            return
-        frames[fn] = prologue_push + max(prologue_sub, total_sub)
-
-    for line in out.splitlines():
-        m = re.match(r"^[0-9a-f]+ <([^>]+)>:$", line)
-        if m:
-            finish_fn()
-            fn = m.group(1)
-            in_prologue = True
-            prologue_push = 0
-            prologue_sub = 0
-            total_sub = 0
-            reg_vals = {}
+        mfn = re.match(r"^[0-9a-f]+ <([^>]+)>:$", line)
+        if mfn:
+            if cur_fn is not None:
+                funcs.append((cur_sec, cur_fn, cur_instrs))
+            cur_fn = mfn.group(1)
+            cur_instrs = []
             continue
-        if not fn:
+        if cur_fn is None:
             continue
-        parts = line.split("\t")
+        parts = line.split("\t", 3)
         if len(parts) < 3:
             continue
+        addr_tok = parts[0].strip().rstrip(":")
+        if not re.fullmatch(r"[0-9a-fA-F]+", addr_tok):
+            continue
+        addr = int(addr_tok, 16)
         ins = parts[2].strip()
-        ops = parts[3].strip() if len(parts) > 3 else ""
-        if ins in ("push", "push.w") or (ins in ("stmdb", "stmfd") and ops.startswith("sp!")):
-            if in_prologue:
-                prologue_push += count_reg_bytes(ins, ops)
-        elif ins in ("vpush", "vstmdb") and ("sp!" in ops or ins == "vpush"):
-            if in_prologue:
-                prologue_push += count_reg_bytes(ins, ops)
-        elif ins.startswith("sub") and ops.startswith("sp, sp, "):
-            m_imm = re.search(r"#(\d+)", ops)
-            if m_imm:
-                amt = int(m_imm.group(1))
-            else:
-                m_reg = re.match(r"sp, sp, (r\d+|ip|lr|fp|sl)", ops)
-                if m_reg and m_reg.group(1) in reg_vals:
-                    amt = reg_vals[m_reg.group(1)]
-                else:
-                    raise SystemExit(f"ERROR: Unresolved dynamic stack allocation in {label}:{fn}: {ins} {ops}")
-            if in_prologue:
-                prologue_sub += amt
-            total_sub += amt
-        elif ins in ("mov", "movw") and re.match(r"(r\d+|ip), #(\d+)", ops):
-            rm = re.match(r"(r\d+|ip), #(\d+)", ops)
-            reg_vals[rm.group(1)] = int(rm.group(2))
-        elif ins == "movt" and re.match(r"(r\d+|ip), #(\d+)", ops):
-            rm = re.match(r"(r\d+|ip), #(\d+)", ops)
-            reg_vals[rm.group(1)] = reg_vals.get(rm.group(1), 0) + (int(rm.group(2)) << 16)
-        elif ins == "ldr" and "[pc," in ops:
-            rm = re.match(r"(r\d+|ip), \[pc,.*\];\s*([0-9a-f]+)", ops)
-            if rm:
-                addr = int(rm.group(2), 16)
-                if (fn, addr) in literal_words:
-                    reg_vals[rm.group(1)] = literal_words[(fn, addr)]
-        elif ins in ("bl", "blx", "b", "bx") or (ins.startswith("add") and ops.startswith("sp, sp,")):
-            in_prologue = False
-    finish_fn()
+        rest = parts[3] if len(parts) > 3 else ""
+        if ";" in rest:
+            ops_part, comment_part = rest.split(";", 1)
+        else:
+            ops_part, comment_part = rest, ""
+        ops = ops_part.strip()
+        comment = comment_part.strip()
+        if ins == ".word":
+            mw = re.match(r"^(0x[0-9a-fA-F]+|[0-9a-fA-F]+)\b", ops)
+            if mw:
+                val = int(mw.group(1), 16) & 0xFFFFFFFF
+                if val != 0:
+                    literal_words[(cur_sec, addr)] = val
+            continue
+        if ins.startswith("."):
+            continue
+        cur_instrs.append((addr, ins, ops, comment))
+
+    if cur_fn is not None:
+        funcs.append((cur_sec, cur_fn, cur_instrs))
+
+    frames = {}
+    for sec, fn, instrs in funcs:
+        frames[fn] = analyze_function(label, fn, sec, instrs, literal_words)
 
     if not frames:
         raise SystemExit(f"ERROR: No functions found in {label}")

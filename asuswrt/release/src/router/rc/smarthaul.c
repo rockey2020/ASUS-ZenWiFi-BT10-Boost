@@ -248,15 +248,44 @@ static void sh_cca(struct sh_radio *radio, uint16 channel)
 		radio->bgnoise = cs->bgnoise;
 }
 
+static int sh_iface_unit(const char *name)
+{
+	int u, found = -1;
+	if (!name || !*name)
+		return -1;
+	if (!strncmp(name, "wl", 2) && name[2] >= '0' && name[2] < '0' + SH_LINKS) {
+		if (!name[3])
+			return name[2] - '0';
+		if (name[3] == '.' && name[4] >= '0' && name[4] <= '9' &&
+		    !name[4 + strspn(name + 4, "0123456789")])
+			return name[2] - '0';
+	}
+	for (u = 0; u < SH_LINKS; u++) {
+		char key[24];
+		const char *ifn;
+		snprintf(key, sizeof(key), "wl%d_ifname", u);
+		ifn = nvram_get(key);
+		if (ifn && !strcmp(ifn, name)) {
+			if (found >= 0)
+				return -1;
+			found = u;
+		}
+	}
+	return found;
+}
+
 static wl_mlo_info_v1_t *sh_read(struct sh_snapshot *snap)
 {
 	wl_mlo_info_v1_t *m;
 	const char *name = nvram_get("mlo_map");
-	int i, j;
+	int i, j, unit;
 	if (!name || !*name || strlen(name) >= sizeof(snap->iface))
 		return NULL;
 	strcpy(snap->iface, name);
-	if (!sh_option("mld_enable", 0, 1, 0) || !(m = bt10_mlo_info(snap->iface, &snap->buf)))
+	unit = sh_iface_unit(snap->iface);
+	if (unit < 0 || !sh_option("mld_enable", 0, 1, 0) ||
+	    !bt10_mlo_iface_ready(unit, snap->iface) ||
+	    !(m = bt10_mlo_info(snap->iface, &snap->buf)))
 		return NULL;
 	if (m->num_links == 1) {
 		char *dev[] = {"wl0", "wl1", "wl2"};
@@ -297,7 +326,13 @@ static wl_mlo_info_v1_t *sh_read(struct sh_snapshot *snap)
 			snprintf(radio->iface, sizeof(radio->iface), "wl%u", l->wlc_unit);
 		if (l->link_id != i || l->bsscfg_unit || (!i && strcmp(snap->iface, radio->iface)))
 			snap->physical = 0;
-		sh_cca(radio, l->chspec);
+		if (bt10_mlo_iface_ready(l->wlc_unit, radio->iface)) {
+			sh_cca(radio, l->chspec);
+		} else {
+			radio->txop = radio->obss = radio->ext_busy = -1;
+			radio->bgnoise = 0;
+			radio->timestamp = 0;
+		}
 	}
 	return m;
 }

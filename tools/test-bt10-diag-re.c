@@ -60,12 +60,22 @@ enum test {
     POC_B1A_DIRTY_1C,POC_B1B_INACTIVE_ZERO_ROW,POC_B1B_INACTIVE_LINKS_NONZERO,
     POC_B2_C2_BEFORE_MEMBER_FALLBACK,POC_B2_CLEAN_MEMBER_FALLBACK,
     P6B_BSS2_OFF_DOWN_LISTED,P6B_BSS2_OFF_UP_ADV_LISTED,
-    P6B_BSS2_OFF_UNLISTED,P6B_BSS0_PRIMARY_OFF
+    P6B_BSS2_OFF_UNLISTED,P6B_BSS0_PRIMARY_OFF,
+    /* asus-2026.14 Stage R2-BE regressions (PROBE R5a/R5b/R5c & 2-link MLI) */
+    PROBE_R5A_BSS1_OFF,PROBE_R5B_RADIO1_OFF,
+    PROBE_R5C_MEMBER_EMPTY_MSI,PROBE_R5C_MEMBER_INACTIVE_EMPTY,
+    HEALTHY_2OF3_MLI2_RADIO2_OFF,HEALTHY_2OF3_MLI2_BSS2_OFF
 };
 static enum test scenario;
 static int is_s14_scn(void) {
     return scenario >= T01_STANDBY_1A &&
-           !(scenario >= P6B_BSS2_OFF_DOWN_LISTED && scenario <= P6B_BSS0_PRIMARY_OFF);
+           !(scenario >= P6B_BSS2_OFF_DOWN_LISTED && scenario <= HEALTHY_2OF3_MLI2_BSS2_OFF);
+}
+static int is_r5_scn(void) {
+    return scenario >= PROBE_R5A_BSS1_OFF && scenario <= PROBE_R5C_MEMBER_INACTIVE_EMPTY;
+}
+static int is_mli2_healthy_scn(void) {
+    return scenario == HEALTHY_2OF3_MLI2_RADIO2_OFF || scenario == HEALTHY_2OF3_MLI2_BSS2_OFF;
 }
 static int is_t04_scn(void) {
     return scenario == T04_NON_U0_S1 || scenario == T04_NON_U0_S2 ||
@@ -76,7 +86,9 @@ static int is_t15_scn(void) { return scenario >= T15_EVIDENCE_C1 && scenario <= 
 static unsigned re_drvinfo_hits[3], re_flag_fopen_hits[3], re_ioctl_hits[3];
 static int re_radio_is_off(int u)
 {
-    if(u==2) return scenario==RADIO2_OFF_DOWN || scenario==RADIO2_OFF_UP_ADV;
+    if(u==2) return scenario==RADIO2_OFF_DOWN || scenario==RADIO2_OFF_UP_ADV ||
+                    scenario==HEALTHY_2OF3_MLI2_RADIO2_OFF;
+    if(u==1) return scenario==PROBE_R5B_RADIO1_OFF;
     if(u==0) return scenario==RADIO0_PRIMARY_OFF;
     return 0;
 }
@@ -84,7 +96,9 @@ static int re_bss_is_off(int u)
 {
     if(u==2) return scenario==P6B_BSS2_OFF_DOWN_LISTED ||
                     scenario==P6B_BSS2_OFF_UP_ADV_LISTED ||
-                    scenario==P6B_BSS2_OFF_UNLISTED;
+                    scenario==P6B_BSS2_OFF_UNLISTED ||
+                    scenario==HEALTHY_2OF3_MLI2_BSS2_OFF;
+    if(u==1) return scenario==PROBE_R5A_BSS1_OFF;
     if(u==0) return scenario==P6B_BSS0_PRIMARY_OFF;
     return 0;
 }
@@ -111,6 +125,7 @@ static int is_two_link_unassoc_scn(void)
            scenario==IFACE2_DOWN_LISTED || scenario==IFACE2_DOWN_UNLISTED ||
            scenario==IFACE2_DRVINFO_FAIL ||
            (scenario>=P6B_BSS2_OFF_DOWN_LISTED && scenario<=P6B_BSS2_OFF_UNLISTED) ||
+           is_r5_scn() || is_mli2_healthy_scn() ||
            is_zero_bssid_scn() || is_assoc_empty_scn() ||
            (is_s14_scn() && !is_t15_scn() && !is_t04_scn() && scenario!=T12_RE_1OF3_DEGRADED);
 }
@@ -223,6 +238,10 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
         assert(len==6 && !(scenario==SINGLE && u));
         bssid_count[u]++;
         if(is_zero_bssid_scn() && u==2){ memset(buf,0,6); return 0; }
+        if(is_r5_scn() && u==2){ memset(buf,0,6); return 0; }
+        if((scenario==PROBE_R5C_MEMBER_EMPTY_MSI || scenario==PROBE_R5C_MEMBER_INACTIVE_EMPTY) && u==1){
+            memset(buf,0,6); return 0;
+        }
         if(is_t04_scn() && u==0){ errno=EINVAL; return -EINVAL; }
         if((scenario==POC_B2_C2_BEFORE_MEMBER_FALLBACK || scenario==POC_B2_CLEAN_MEMBER_FALLBACK) && u==2){
             errno=EINVAL; return -EINVAL;
@@ -468,19 +487,27 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
             return 0;
         }
         if(is_real_apsta()){
+            if(scenario==PROBE_R5C_MEMBER_INACTIVE_EMPTY && u==1){
+                m->ver=1;m->num_links=0;m->enab=1;m->mlo_active=0;
+                m->self_mld_addr=addr(64);
+                m->no_of_mlo_scb=0;
+                m->len=offsetof(bdr_info,msi);
+                return 0;
+            }
             int rows = 1;
-            if(u==2 && (scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE ||
-                        scenario==ZERO_BSSID_CLEAN))
+            if((u==2 && (scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE ||
+                         scenario==ZERO_BSSID_CLEAN || is_r5_scn())) ||
+               (u==1 && scenario==PROBE_R5C_MEMBER_EMPTY_MSI))
                 rows = 0;
             else if(u==2 && (scenario==ZERO_BSSID_DUP_ROW || scenario==ASSOC_EMPTY_DUP_ROW))
                 rows = 2;
-            m->ver=1;m->num_links=3;m->enab=m->mlo_active=1;
+            m->ver=1;m->num_links=is_mli2_healthy_scn()?2:3;m->enab=m->mlo_active=1;
             m->self_mld_addr=addr(64);
             m->no_of_mlo_scb=rows;
             m->len=offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row);
             if(u==2 && (scenario==ZERO_BSSID_TRUNC_INFO || scenario==ASSOC_EMPTY_TRUNC_INFO))
                 m->len=offsetof(bdr_info,msi); /* truncated len < header + rows */
-            for(int i=0;i<3;i++){
+            for(int i=0;i<m->num_links;i++){
                 m->mli[i].wlc_unit=i;m->mli[i].link_id=i;
                 m->mli[i].mode=WL_MLO_LINK_MODE_STA;
                 m->mli[i].link_addr=addr(65+i);
@@ -536,7 +563,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
             bdr_row *s=&m->msi[i];
             s->ea=addr(16+unit);s->peer_mld_addr=addr(32);
             s->aid=42;s->scb_link_id=id;
-            s->assoc_linkid_bmp=7;s->active_link_map=scenario==ACTIVE_SUBSET?5:7;
+            s->assoc_linkid_bmp=scenario==IDLE?5:7;s->active_link_map=(scenario==ACTIVE_SUBSET||scenario==IDLE)?5:7;
             s->ttlm[0]=s->ttlm[1]=255;
         }
         if(m->no_of_mlo_scb){
@@ -611,11 +638,11 @@ static void queue(void)
     fputs("node mac=SECRET\ndown dev=wds1.2 links=2 group=SECRET\n",f);
     for(int i=0;i<(scenario==SEPARATE?3:1);i++){
         int dev_u = is_t04_scn() ? 1 : i;
-        int nlinks = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED) ? 1 :
+        int nlinks = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED || is_r5_scn()) ? 1 :
                      (is_two_link_unassoc_scn() || is_t04_scn()) ? 2 : 3;
-        int gmask = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED) ? 1 :
+        int gmask = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED || is_r5_scn()) ? 1 :
                     is_t04_scn() ? 6 : is_two_link_unassoc_scn() ? 3 : 7;
-        int amask = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED) ? 1 :
+        int amask = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED || is_r5_scn()) ? 1 :
                     is_t04_scn() ? 6 : is_two_link_unassoc_scn() ? 3 :
                     scenario==WRONG_MASK ? 8 : scenario==ACTIVE_SUBSET ? 5 : 7;
         const char *b0 = scenario==OLD_QUEUE ? "98" : is_t04_scn() ? "11" : "10";
@@ -856,6 +883,26 @@ int main(void)
     assert(re_flag_fopen_hits[0]==0 && re_drvinfo_hits[0]==0 && re_ioctl_hits[0]==0 &&
            strstr(report,"RE_END partial=1"));
 
-    puts("PASS RE: primary and per-STA queues, 2-link MLO partial=0, 18-group + R1-BE (B1a/B1b/B2/P6b) standby/evidence/TID-isolation/non-u0/T15/T16, radio/bss/iface pregate 0-ioctl, uplink wired/onboarding exemption, bhd disabled, strict fault detection");
+    /* Stage R2-BE regressions: PROBE R5a/R5b/R5c (assoc_mask declared member disabled
+     * or empty MSI must fail closed with partial=1) + healthy 2-of-3 RE disabling
+     * non-member wl2 (both 3-link MLI above and 2-link MLI below -> partial=0, 0 ioctl). */
+    sample(PROBE_R5A_BSS1_OFF,1,1,"PARENT unit=1 dev=wl1 skipped=bss_disabled");
+    assert(re_flag_fopen_hits[1]==0 && re_drvinfo_hits[1]==0 && re_ioctl_hits[1]==0 &&
+           strstr(report,"station_identity=unverified") && strstr(report,"RE_END partial=1"));
+    sample(PROBE_R5B_RADIO1_OFF,1,1,"PARENT unit=1 dev=wl1 skipped=radio_disabled");
+    assert(re_flag_fopen_hits[1]==0 && re_drvinfo_hits[1]==0 && re_ioctl_hits[1]==0 &&
+           strstr(report,"station_identity=unverified") && strstr(report,"RE_END partial=1"));
+    sample(PROBE_R5C_MEMBER_EMPTY_MSI,1,1,"RE_STANDBY unit=1 state=conflict reason=member_empty_msi");
+    assert(strstr(report,"station_identity=unverified") && strstr(report,"RE_END partial=1"));
+    sample(PROBE_R5C_MEMBER_INACTIVE_EMPTY,1,1,"RE_STANDBY unit=1 state=conflict reason=member_empty_msi");
+    assert(strstr(report,"station_identity=unverified") && strstr(report,"RE_END partial=1"));
+    sample(HEALTHY_2OF3_MLI2_RADIO2_OFF,1,0,"PARENT unit=2 dev=wl2 skipped=radio_disabled");
+    assert(re_flag_fopen_hits[2]==0 && re_drvinfo_hits[2]==0 && re_ioctl_hits[2]==0 &&
+           strstr(report,"RE_END partial=0") && strstr(report,"connected_units=0x3"));
+    sample(HEALTHY_2OF3_MLI2_BSS2_OFF,1,0,"PARENT unit=2 dev=wl2 skipped=bss_disabled");
+    assert(re_flag_fopen_hits[2]==0 && re_drvinfo_hits[2]==0 && re_ioctl_hits[2]==0 &&
+           strstr(report,"RE_END partial=0") && strstr(report,"connected_units=0x3"));
+
+    puts("PASS RE: primary and per-STA queues, 2-link MLO partial=0, 18-group + R1-BE/R2-BE (B1a/B1b/B2/P6b/R5a/R5b/R5c/2-link-MLI) standby/evidence/TID-isolation/non-u0/T15/T16, radio/bss/iface pregate 0-ioctl, uplink wired/onboarding exemption, bhd disabled, strict fault detection");
     return 0;
 }

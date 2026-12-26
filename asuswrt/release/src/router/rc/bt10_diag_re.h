@@ -7,7 +7,7 @@
 struct dre_path {
     int primary, map;
     unsigned eligible, connected, forwarding, valid, msi_fallback, bssid_err;
-    unsigned bssid_invalid, assoc_unsup, msi_checked_empty;
+    unsigned bssid_invalid, assoc_unsup, msi_checked_empty, skipped_disabled;
     bdr_mac bssid[3];
 };
 
@@ -50,6 +50,7 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
             u,u==0?"6":u==1?"5":"2.4",dev,skip_reason,listed,phy,port,state,forward);
         fprintf(out,"PARENT unit=%d dev=%s skipped=%s\n",u,dev,skip_reason);
         if(!strcmp(skip_reason,"radio_disabled") || !strcmp(skip_reason,"bss_disabled")){
+            p->skipped_disabled|=1u<<u;
             if(forward || u==p->primary) bdr.partial=1;
         } else {
             if(forward || listed || u==p->primary) bdr.partial=1;
@@ -281,6 +282,10 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
      * is valid; any non-zero num_links or no_of_mlo_scb (even all-zero slots) fails closed. */
     if(m->mlo_active==0){
         if(m->num_links==0 && m->no_of_mlo_scb==0){
+            if(has_anchor && !is_nonmember){
+                fprintf(out,"RE_STANDBY unit=%d state=conflict reason=member_empty_msi\n",u);
+                return -1;
+            }
             p->msi_checked_empty|=1u<<u;
             if(is_nonmember && !(p->bssid_err&(1u<<u))) bdr.not_in_mlo[u]=1;
             fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=mlo_inactive_empty\n",u);
@@ -300,6 +305,10 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
         sole=r;
     }
     if(hits==0){
+        if(has_anchor && !is_nonmember){
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=member_empty_msi\n",u);
+            return -1;
+        }
         p->msi_checked_empty|=1u<<u;
         if(is_nonmember && !(p->bssid_err&(1u<<u))) bdr.not_in_mlo[u]=1;
         fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=no_msi_rows\n",u);
@@ -723,6 +732,18 @@ static int diag_re_snapshot(FILE *out,int round)
         }
         for(int v=0;v<u;v++)
             if((p.connected&(1u<<v)) && bdr_eq(&p.bssid[u],&p.bssid[v])) conflict=1;
+    }
+    if(mlo && assoc_mask && (assoc_mask & ~ids)){
+        conflict=1;
+        bdr.partial=1;
+    }
+    if(mlo && p.skipped_disabled){
+        for(int u=0;u<3;u++){
+            if(!(p.skipped_disabled&(1u<<u))) continue;
+            int uid=bdr.tab[u].id>=0 ? bdr.tab[u].id : bdr_link_id(u);
+            if(!assoc_mask || (uid>=0 && (assoc_mask & (1u<<uid))))
+                bdr.partial=1;
+        }
     }
     for(int u=0;u<3;u++){
         struct bdr_table *t=&bdr.tab[u];

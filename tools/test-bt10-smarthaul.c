@@ -1,11 +1,19 @@
 /* Exercise the actual daemon in a private test directory. No router, network,
  * NVRAM, prebuilt objects or live driver are used. */
 #include <assert.h>
+#include <string.h>
 #include <sys/wait.h>
 #define SH_STATUS "observations.json"
 #define SH_BH_STATUS "daemon.status"
 #define BH_SYS_NET "sysnet"
-static int test_sh_drvinfo_ok(const char *dev) { (void)dev; return 1; }
+static unsigned sh_drvinfo_calls[3], sh_mlo_info_calls[3], sh_cca_calls[3];
+static char *sh_wl_radio[3], *sh_wl_bss[3];
+static int test_sh_drvinfo_ok(const char *dev)
+{
+	if (dev && !strncmp(dev, "wl", 2) && dev[2] >= '0' && dev[2] <= '2')
+		sh_drvinfo_calls[dev[2] - '0']++;
+	return 1;
+}
 #define bt10_wl_drvinfo_ok test_sh_drvinfo_ok
 static long long fake_ms;
 #define SH_SAMPLE_TIME() fake_ms
@@ -135,6 +143,12 @@ char *nvram_get(const char *name)
 	if (!strcmp(name,"mld0_ifnames")) return "wl0 wl1";
 	if (!strcmp(name,"mld0_numlinks")) return info->num_links == 2 ? "2" : "3";
 	if (!strcmp(name,"mlo_map")) return primary;
+	if (!strcmp(name,"wl0_radio")) return sh_wl_radio[0];
+	if (!strcmp(name,"wl1_radio")) return sh_wl_radio[1];
+	if (!strcmp(name,"wl2_radio")) return sh_wl_radio[2];
+	if (!strcmp(name,"wl0_bss_enabled")) return sh_wl_bss[0];
+	if (!strcmp(name,"wl1_bss_enabled")) return sh_wl_bss[1];
+	if (!strcmp(name,"wl2_bss_enabled")) return sh_wl_bss[2];
 	return NULL;
 }
 
@@ -151,6 +165,7 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 		}
 		if (hdr[0] == WL_MLO_CMD_INFO) {
 			wl_mlo_info_v1_t *response = out;
+			sh_mlo_info_calls[id]++;
 			assert(size == 8 && hdr[1] == 4 && space >= info->len);
 			if (real_impl103) {
 				memcpy(out, info, info->len);
@@ -252,6 +267,7 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 		for (int i=0;i<rows;i++) memcpy((char *)out+4+6*i,&stations[id].ea,6);
 		return 0;
 	} else if (!strcmp(op,"chanim_stats")) {
+		sh_cca_calls[id]++;
 		assert(size == 12 && ((wl_chanim_stats_t *)in)->count == 1);
 		assert(space >= (int)sizeof(cca[id]));
 		memcpy(out, &cca[id], sizeof(cca[id]));
@@ -325,6 +341,11 @@ static struct sh_node *setup(int count)
 	async_reopen_delay = async_pending_ticks = async_pending_count = 0;
 	memset(real_scb_id, 0, sizeof(real_scb_id));
 	memset(auth_calls,0,sizeof(auth_calls));
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	memset(sh_wl_radio, 0, sizeof(sh_wl_radio));
+	memset(sh_wl_bss, 0, sizeof(sh_wl_bss));
 	scan = balanced = secondary_info = by_link = wrong_scb = 0;
 	extra_reads = address_reads = 0;
 	fake_ms = 1000;
@@ -2646,6 +2667,91 @@ static void sh_write_flag(const char *dev, const char *val)
 	assert(!fclose(f));
 }
 
+static void probe_sh_pregate(void)
+{
+	struct sh_node *n;
+	wl_mlo_info_v1_t *m;
+
+	/* PROBE SH-1: disabling wl2 (wl2_radio=0, wl2_bss_enabled=0, IFF_UP=0)
+	 * must issue 0 chanim_stats/mlo_info/drvinfo calls on wl2 and mark
+	 * snap.radio[2] metrics -1 while keeping wl0/wl1 CCA healthy. */
+	n = setup(3);
+	sh_wl_radio[2] = "0";
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	m = sh_read(&snap);
+	assert(m != NULL);
+	assert(sh_cca_calls[0] == 1 && sh_cca_calls[1] == 1 && sh_cca_calls[2] == 0);
+	assert(sh_mlo_info_calls[2] == 0 && sh_drvinfo_calls[2] == 0);
+	assert(snap.radio[2].txop == -1 && snap.radio[2].obss == -1 &&
+	       snap.radio[2].ext_busy == -1 && snap.radio[2].bgnoise == 0 &&
+	       snap.radio[2].timestamp == 0);
+	assert(snap.radio[0].txop >= 0 && snap.radio[1].txop >= 0);
+
+	sh_wl_radio[2] = NULL;
+	sh_wl_bss[2] = "0";
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	m = sh_read(&snap);
+	assert(m != NULL);
+	assert(sh_cca_calls[0] == 1 && sh_cca_calls[1] == 1 && sh_cca_calls[2] == 0);
+	assert(sh_mlo_info_calls[2] == 0 && sh_drvinfo_calls[2] == 0);
+	assert(snap.radio[2].txop == -1 && snap.radio[2].obss == -1 && snap.radio[2].ext_busy == -1);
+
+	sh_wl_bss[2] = NULL;
+	sh_write_flag("wl2", "0x1002\n");
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	m = sh_read(&snap);
+	assert(m != NULL);
+	assert(sh_cca_calls[0] == 1 && sh_cca_calls[1] == 1 && sh_cca_calls[2] == 0);
+	assert(sh_drvinfo_calls[2] == 0);
+	assert(snap.radio[2].txop == -1 && snap.radio[2].obss == -1 && snap.radio[2].ext_busy == -1);
+	sh_write_flag("wl2", "0x1003\n");
+
+	/* PROBE SH-2: disabling primary wl0 (wl0_radio=0, wl0_bss_enabled=0, IFF_UP=0)
+	 * must issue 0 mlo_info, 0 chanim_stats, and 0 drvinfo calls on wl0 and
+	 * safely transition the node to no_info without steering. */
+	n = setup(3);
+	sh_wl_radio[0] = "0";
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	assert(sh_read(&snap) == NULL);
+	tick();
+	assert(sh_mlo_info_calls[0] == 0 && sh_cca_calls[0] == 0 && sh_drvinfo_calls[0] == 0);
+	assert(!n->control && n->reason && !strcmp(n->reason, "no_info"));
+
+	sh_wl_radio[0] = NULL;
+	sh_wl_bss[0] = "0";
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	assert(sh_read(&snap) == NULL);
+	tick();
+	assert(sh_mlo_info_calls[0] == 0 && sh_cca_calls[0] == 0 && sh_drvinfo_calls[0] == 0);
+	assert(!n->control && n->reason && !strcmp(n->reason, "no_info"));
+
+	sh_wl_bss[0] = NULL;
+	sh_write_flag("wl0", "0x1002\n");
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	assert(sh_read(&snap) == NULL);
+	tick();
+	assert(sh_mlo_info_calls[0] == 0 && sh_cca_calls[0] == 0 && sh_drvinfo_calls[0] == 0);
+	assert(!n->control && n->reason && !strcmp(n->reason, "no_info"));
+
+	sh_write_flag("wl0", "0x1003\n");
+	assert(sh_read(&snap) != NULL);
+	assert(sh_mlo_info_calls[0] == 1 && sh_cca_calls[0] == 1 && sh_cca_calls[2] == 1);
+	unlink(SH_STATUS);
+	puts("PASS PROBE SH-1/SH-2: SmartHaul sh_read 0-ioctl pre-gate on wl2/wl0 radio/bss/IFF_UP disabled");
+}
+
 int main(int argc, char **argv)
 {
 	sh_write_flag("wl0", "0x1003\n");
@@ -2655,6 +2761,7 @@ int main(int argc, char **argv)
 	sh_write_flag("wl1.1", "0x1003\n");
 	cfgfd = listen_cfg();
 	control_channels();
+	probe_sh_pregate();
 	paired_cases();
 	paired_proofs();
 	paired_owner();

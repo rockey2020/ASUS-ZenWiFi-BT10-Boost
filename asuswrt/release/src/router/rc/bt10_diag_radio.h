@@ -63,6 +63,18 @@ struct bdr_list {
 	int rc, err, valid;
 	bdr_mac ea[BDR_SCAN];
 };
+struct bdr_cand {
+	const char *source;
+	bdr_mac ea, peer;
+	uint16_t aid;
+	unsigned char autho;
+};
+struct bdr_disc {
+	int valid, scan_lists, uncertain;
+	unsigned count, hits, errors, short_peer, wrong_ea, other;
+	struct bdr_cand cands[BDR_SCAN];
+	struct bdr_list lists[5];
+};
 static struct {
 	FILE *out;
 	int primary, partial, clipped, sta_mode, has_pap;
@@ -70,7 +82,7 @@ static struct {
 	bdr_mac mld, cfg[3], pap[3], reported;
 	unsigned char defer_partial[3], not_in_mlo[3];
 	struct bdr_table tab[3];
-	struct bdr_list lists[5];
+	struct bdr_disc prim_disc, cur_disc;
 	union { uint64_t align; struct { uint32_t count; bdr_mac ea[2730]; } data; } scratch;
 } bdr;
 
@@ -456,14 +468,14 @@ static void bdr_anchor(const int ready[3], const char *const skip_reason[3])
 		bdr.peer_assoc_mask);
 }
 
-static void bdr_read_lists(int u)
+static void bdr_read_lists(int u, struct bdr_list lists[5])
 {
 	static const char *const names[]={"assoc16","assoc","mlo","authe","autho"};
 	/* impl103 WLC_GET_ASSOCLIST requires >= 3076 bytes (512 MACs). */
 	static const unsigned caps[]={512,2730,2730,128,2730};
-	memset(bdr.lists,0,sizeof(bdr.lists));
+	memset(lists,0,5*sizeof(*lists));
 	for (int j=0;j<5;j++) {
-		struct bdr_list *p=&bdr.lists[j];
+		struct bdr_list *p=&lists[j];
 		unsigned flag=j==2 ? ASSOCLIST_SCB_LIST_MLO_ONLY:0;
 		void *raw=&bdr.scratch;
 		int size=4+6*caps[j];
@@ -495,56 +507,78 @@ static void bdr_read_lists(int u)
 	}
 }
 
-static void bdr_discover(int u)
+static void bdr_scan_unit(int u, struct bdr_disc *d) __attribute__((noinline));
+static void bdr_scan_unit(int u, struct bdr_disc *d)
 {
 	struct bdr_station *s=&bdr.tab[u].sta, picked={0};
 	bdr_mac seen[BDR_SCAN];
-	unsigned count=0,hits=0,errors=0,short_peer=0,wrong_ea=0,other=0;
-	int uncertain=0;
-	int scan_lists=bdr_valid(&bdr.mld) && (bdr_zero(&bdr.cfg[u]) || bdr.defer_partial[u]);
+	memset(d,0,sizeof(*d));
+	bdr_read_lists(u,d->lists);
+	d->valid=1;
+	d->scan_lists=bdr_valid(&bdr.mld) && (bdr_zero(&bdr.cfg[u]) || bdr.defer_partial[u]);
 	/* Compare the union, querying a distinct EA at most once on this
 	 * radio. Keep the first match only when all candidates agree. */
-	if (scan_lists) {
-		if (!bdr.lists[1].valid || !bdr.lists[3].valid) uncertain=1;
+	if (d->scan_lists) {
+		if (!d->lists[1].valid || !d->lists[3].valid) d->uncertain=1;
 		for (int j=0;j<4;j++) {
-			struct bdr_list *p=&bdr.lists[j];
+			struct bdr_list *p=&d->lists[j];
 			if (j==2 || !p->valid) continue;
-			if (p->count>BDR_SCAN || (j==3 && p->count==p->cap)) uncertain=1;
+			if (p->count>BDR_SCAN || (j==3 && p->count==p->cap)) d->uncertain=1;
 			for (unsigned k=0;k<p->count && k<BDR_SCAN;k++) {
 				const bdr_mac *a=&p->ea[k];
 				struct bdr_station v;
 				unsigned i;
-				for (i=0;i<count;i++) if (bdr_eq(a,&seen[i])) break;
-				if (i<count) {
-					for (i=0;i<k;i++) if (bdr_eq(a,&p->ea[i])) uncertain=1;
+				for (i=0;i<d->count;i++) if (bdr_eq(a,&seen[i])) break;
+				if (i<d->count) {
+					for (i=0;i<k;i++) if (bdr_eq(a,&p->ea[i])) d->uncertain=1;
 					continue;
 				}
-				if (bdr_local(a) || count==BDR_SCAN) { uncertain=1;continue; }
-				seen[count++]=*a;
+				if (bdr_local(a) || d->count==BDR_SCAN) { d->uncertain=1; continue; }
+				seen[d->count++]=*a;
 				if (!bdr_station_read(u,a,j==3?"auth":"assoc",&v)) {
-					if (v.rc) errors++;
-					else if (!strcmp(v.status,"EA-mismatch")) wrong_ea++;
-					else if (!BDR_HAS(&v.v,peer_mld)) short_peer++;
-					else other++;
-					if (v.rc || !BDR_HAS(&v.v,peer_mld)) uncertain=1;
+					if (v.rc) d->errors++;
+					else if (!strcmp(v.status,"EA-mismatch")) d->wrong_ea++;
+					else if (!BDR_HAS(&v.v,peer_mld)) d->short_peer++;
+					else d->other++;
+					if (v.rc || !BDR_HAS(&v.v,peer_mld)) d->uncertain=1;
 					continue;
 				}
-				if (!bdr_eq(&v.v.peer_mld,&bdr.mld)) { other++; continue; }
-				bdr.tab[u].matches[hits++]=*a;
+				if (!bdr_eq(&v.v.peer_mld,&bdr.mld)) { d->other++; continue; }
+				if (d->hits<BDR_SCAN) {
+					bdr.tab[u].matches[d->hits]=*a;
+					d->cands[d->hits].source=v.source;
+					d->cands[d->hits].ea=*a;
+					d->cands[d->hits].peer=v.v.peer_mld;
+					d->cands[d->hits].aid=v.v.aid;
+					d->cands[d->hits].autho=!!(v.v.flags&WL_STA_AUTHO);
+				}
+				d->hits++;
 				picked=v;
-				bdr_put("CANDIDATE u=%d via=%s EA=%s peer=%s aid=0x%04x authorized=%d\n",u,
-					v.source,BDR_STR(a),BDR_STR(&v.v.peer_mld),v.v.aid,!!(v.v.flags&WL_STA_AUTHO));
 			}
 		}
-		bdr.tab[u].nmatch=hits;
-		bdr_put("SEARCH u=%d io_errors=%u invalid_or_short=%u wrong_EA=%u other=%u uncertain=%d\n",
-			u,errors,short_peer,wrong_ea,other,uncertain);
+		bdr.tab[u].nmatch=d->hits<BDR_SCAN ? d->hits : BDR_SCAN;
 		if (bdr_zero(&bdr.cfg[u])) {
-			if (hits==1 && !uncertain) *s=picked;
-			else s->status=hits>1?"ambiguous":uncertain?"incomplete":count?"no-match":"no-candidates";
-		} else if (hits>0) {
+			if (d->hits==1 && !d->uncertain) *s=picked;
+			else s->status=d->hits>1?"ambiguous":d->uncertain?"incomplete":d->count?"no-match":"no-candidates";
+		} else if (d->hits>0) {
 			s->status="stray-sta";
 		}
+	}
+}
+
+static void bdr_emit_discover(int u, const struct bdr_disc *d) __attribute__((noinline));
+static void bdr_emit_discover(int u, const struct bdr_disc *d)
+{
+	struct bdr_station *s=&bdr.tab[u].sta;
+	if (d->scan_lists) {
+		unsigned nh=d->hits<BDR_SCAN ? d->hits : BDR_SCAN;
+		for (unsigned i=0;i<nh;i++) {
+			const struct bdr_cand *c=&d->cands[i];
+			bdr_put("CANDIDATE u=%d via=%s EA=%s peer=%s aid=0x%04x authorized=%d\n",u,
+				c->source,BDR_STR(&c->ea),BDR_STR(&c->peer),c->aid,c->autho);
+		}
+		bdr_put("SEARCH u=%d io_errors=%u invalid_or_short=%u wrong_EA=%u other=%u uncertain=%d\n",
+			u,d->errors,d->short_peer,d->wrong_ea,d->other,d->uncertain);
 	}
 	/* Two-phase adjudication for an unassociated non-member aux link
 	 * (e.g., standby 2.4 GHz on a healthy 2-link 6+5 GHz MLO node).
@@ -558,8 +592,8 @@ static void bdr_discover(int u)
 	    !(bdr.peer_assoc_mask & (1u << bdr.tab[u].id)) &&
 	    bdr.has_pap && bdr_zero(&bdr.pap[u]) &&
 	    (bdr_zero(&bdr.cfg[u]) || bdr.defer_partial[u]) &&
-	    scan_lists && hits==0 && !uncertain &&
-	    bdr.lists[1].valid && bdr.lists[3].valid &&
+	    d->scan_lists && d->hits==0 && !d->uncertain &&
+	    d->lists[1].valid && d->lists[3].valid &&
 	    !bdr_has_msi_for_mld(u)) {
 		bdr.not_in_mlo[u]=1;
 		s->status="not-in-mlo";
@@ -569,9 +603,9 @@ static void bdr_discover(int u)
 	    (!bdr_valid(&s->ea) || !BDR_HAS(&s->v,peer_mld) || !(s->v.aid&0x3fff) ||
 	     !bdr_eq(&s->v.peer_mld,&bdr.mld) || !(s->v.flags&WL_STA_ASSOC))) bdr.partial=1;
 	bdr_put("SELECT u=%d expected_id=%d cfg=%s EA=%s via=%s status=%s list_scanned=%u list_same_group=%u\n",u,
-		bdr.tab[u].id,BDR_STR(&bdr.cfg[u]),BDR_STR(&s->ea),s->source?:"none",s->status,count,hits);
+		bdr.tab[u].id,BDR_STR(&bdr.cfg[u]),BDR_STR(&s->ea),s->source?:"none",s->status,d->count,d->hits);
 	for (int j=0;j<5;j++) {
-		struct bdr_list *p=&bdr.lists[j];
+		const struct bdr_list *p=&d->lists[j];
 		int ea=0,mld=0;
 		for (unsigned k=0;p->valid && k<p->count && k<BDR_SCAN;k++) {
 			ea+=bdr_eq(&p->ea[k],&s->ea);
@@ -1040,6 +1074,11 @@ static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
 		}
 	}
 	bdr_anchor(ready,skip_reason);
+	if (bdr.primary>=0 && bdr.primary<3 && ready[bdr.primary]) {
+		bdr_scan_unit(bdr.primary,&bdr.prim_disc);
+		if (!bdr.peer_assoc_mask)
+			bdr.peer_assoc_mask=bdr_peer_assoc_mask();
+	}
 	for (int u=0;u<3;u++) {
 		if (!ready[u]) {
 			bdr.tab[u].sta.status=skip_reason[u];
@@ -1048,8 +1087,14 @@ static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
 			bdr_sta_report(u,&bdr.tab[u].sta);
 			continue;
 		}
-		bdr_read_lists(u);
-		bdr_discover(u);
+		const struct bdr_disc *d;
+		if (u==bdr.primary && bdr.prim_disc.valid) {
+			d=&bdr.prim_disc;
+		} else {
+			bdr_scan_unit(u,&bdr.cur_disc);
+			d=&bdr.cur_disc;
+		}
+		bdr_emit_discover(u,d);
 		if (u==bdr.primary && !bdr.peer_assoc_mask)
 			bdr.peer_assoc_mask=bdr_peer_assoc_mask();
 		bdr_sta_report(u,&bdr.tab[u].sta);
