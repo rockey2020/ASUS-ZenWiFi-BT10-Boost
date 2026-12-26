@@ -26,12 +26,12 @@ enum scenario {
 	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS,REAL_IMPL103,
 	TID_DEFAULT,MLD_FAULT_DIFF_EA,
 	TWO_LINK_MLO,TWO_LINK_PAP_NONZERO,TWO_LINK_EIO,TWO_LINK_IN_MASK,
-	TWO_LINK_STRAY_MSI,TWO_LINK_BAD_EA_MSI,TWO_LINK_STRAY_STA,
+	TWO_LINK_STRAY_MSI,TWO_LINK_BAD_EA_MSI,TWO_LINK_STRAY_STA,TWO_LINK_MLO_1C,
 	RADIO2_OFF_DOWN,RADIO2_OFF_UP_ADV,RADIO2_OFF_IN_ASSOC,RADIO2_OFF_PAP_NONZERO,
 	IFACE0_DOWN_FALLBACK,IFACE0_DOWN_REQUIRED,IFACE2_DRVINFO_FAIL,ALL_RADIOS_OFF
 };
 static enum scenario which;
-static int is_two_link(void) { return which >= TWO_LINK_MLO && which <= TWO_LINK_STRAY_STA; }
+static int is_two_link(void) { return which >= TWO_LINK_MLO && which <= TWO_LINK_MLO_1C; }
 static int is_radio2_off(void) {
 	return which == RADIO2_OFF_DOWN || which == RADIO2_OFF_UP_ADV ||
 	       which == RADIO2_OFF_IN_ASSOC || which == RADIO2_OFF_PAP_NONZERO ||
@@ -240,7 +240,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		m->self_mld_addr=key(50);
 		if (which==REAL_IMPL103 || is_two_link() || is_radio2_off() || is_iface0_down() || which==IFACE2_DRVINFO_FAIL) {
 			int has_row = !is_two_link() || u < 2 || which == TWO_LINK_STRAY_MSI || which == TWO_LINK_BAD_EA_MSI;
-			m->no_of_mlo_scb = has_row ? 1 : 0;
+			m->no_of_mlo_scb = (which == TWO_LINK_MLO_1C && u == 2) ? 2 : (has_row ? 1 : 0);
 			m->len = offsetof(bdr_info,msi) + m->no_of_mlo_scb * sizeof(bdr_row);
 			for (int i=0;i<3;i++) {
 				m->mli[i].link_addr=key(60+i);
@@ -455,6 +455,7 @@ int main(void)
 		{TID_DEFAULT,0,"TID_DEFAULT all_tids=0xff scope=bss"},
 		{MLD_FAULT_DIFF_EA,1,"SCB u=0 query=02:AA:BB:CC:DD:08 rc=-"},
 		{TWO_LINK_MLO,0,"status=not-in-mlo"},
+		{TWO_LINK_MLO_1C,0,"status=not-in-mlo"},
 		{TWO_LINK_PAP_NONZERO,1,"RADIO done GETs="},
 		{TWO_LINK_EIO,1,"RADIO done GETs="},
 		{TWO_LINK_IN_MASK,1,"RADIO done GETs="},
@@ -493,6 +494,12 @@ int main(void)
 			assert(strstr(s,"mld_echo=absent") && strstr(s,"SCB_LINK slot=0 tx=1234"));
 			assert(strstr(s,"expected=aux-unsupported") && strstr(s,"expected=aux-ea-on-primary"));
 			assert(strstr(s,"peer_echo=absent") && strstr(s,"TID id=1 tid_ul=0xff tid_dl=0xff MSI_rows=1 differing_masks=0 scope=bss"));
+		}
+		if (cases[i].id==TWO_LINK_MLO || cases[i].id==TWO_LINK_MLO_1C) {
+			assert(strstr(s,"TID id=0 tid_ul=0xff tid_dl=0xff MSI_rows=1 differing_masks=0 scope=bss"));
+			assert(strstr(s,"TID id=1 tid_ul=0xff tid_dl=0xff MSI_rows=1 differing_masks=0 scope=bss"));
+			assert(strstr(s,"TID id=2 tid_ul=0xff tid_dl=0xff MSI_rows=0 differing_masks=0 scope=bss"));
+			assert(strstr(s,"RADIO done GETs=") && strstr(s," partial=0\n"));
 		}
 		if (cases[i].id==TWO_LINK_BAD_EA_MSI) assert(!strstr(s,"status=not-in-mlo"));
 #ifdef RADIO_TEST_STANDALONE

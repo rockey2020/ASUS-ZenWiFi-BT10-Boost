@@ -498,6 +498,7 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
     if(send(f->fd,&e,sizeof(e),0)!=sizeof(e)){finish_access(f,"error");return;}
     run->sent_us[i]=us;
     s->sent++;
+    if(us-now>client.max_us) client.max_us=(int)(us-now);
     if(us-now<=25000){
         int ps_after=read_access_ps(&client);
         int64_t after=microseconds();
@@ -507,7 +508,6 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
         } else {
             client.before[i]=client.ps+1;
         }
-        if(us-now>client.max_us) client.max_us=us-now;
     }
 }
 int main(int argc,char **argv)

@@ -29,6 +29,13 @@ static char *nv_cfg_group="testgroup", *nv_ob_auto="0", *nv_x_setting="1", *nv_m
 static char *nv_sta_phy="wl2 wl1 wl0";
 static int aux_bss_mismatch_u=-1, aux_stray_mld_u=-1, aux_stray_mode;
 static int assoc_fail_u=-1;
+static int mlo_map_override=-1, primary_dup_ea;
+static int standby_u=-1, standby_nrows, standby_chspec_drift, standby_mlo_inactive;
+static int standby_bad_self_mld, standby_bad_link_addr, standby_bad_mode, standby_sta_mode;
+static int standby_u2=-1, standby2_nrows, standby2_chspec_drift, standby2_mlo_inactive, standby2_sta_mode;
+static wl_mlo_scb_info_v1_t standby_rows[4], standby2_rows[4];
+static int dual_re_mode;
+static mac_t peers2[3], mld2;
 static mac_t mac(int n) { mac_t a={{2,1,2,3,4,(unsigned char)n}}; return a; }
 
 int wl_iovar_getint(char *dev, char *key, int *value)
@@ -50,7 +57,7 @@ char *nvram_get(const char *key)
 {
 	if (!strcmp(key,"sta_ifnames")) return "wl2 wl1 wl0";
 	if (!strcmp(key,"sta_phy_ifnames")) return nv_sta_phy;
-	if (!strcmp(key,"mlo_map")) return "wl0";
+	if (!strcmp(key,"mlo_map")) return mlo_map_override==1?"wl1":mlo_map_override==2?"wl2":"wl0";
 	if (!strcmp(key,"mld0_ifnames")) return count==3?"wl2 wl0 wl1":"wl1 wl0";
 	if (!strcmp(key,"mld0_numlinks")) return count==3?"3":"2";
 	if (!strcmp(key,"cfg_group")) return nv_cfg_group;
@@ -70,7 +77,10 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 	case WLC_GET_AP: *(int *)out=ap_ioctl_val; break;
 	case WLC_WDS_GET_REMOTE_HWADDR:
 		assert(is_wds(dev));
-		memcpy(out, &peers[u], 6);
+		if (dual_re_mode && dev[4]=='.' && dev[5]=='2')
+			memcpy(out, &peers2[u], 6);
+		else
+			memcpy(out, &peers[u], 6);
 		if (u==2 && stray_wds) memcpy(out,stray_wds==1 ? &mld : &peers[0],6);
 		if (bad_wds) ((uint8 *)out)[5]++;
 		break;
@@ -116,17 +126,55 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 	if (!strcmp(name,"bs_data")) return -1;
 	if (!strcmp(name,"sta_info")) {
 		sta_info_t *v=out;
-		if ((no_sta && unit(dev)==1) || (absent & (1 << unit(dev)))) return -1;
+		int u=unit(dev);
+		if (u==standby_u && standby_sta_mode) {
+			if (standby_sta_mode==1) { errno=EFAULT; return -EFAULT; }
+			if (standby_sta_mode==2) { errno=ENOENT; return -ENOENT; }
+			if (standby_sta_mode==3) { errno=EFAULT; return -1; }
+			if (standby_sta_mode==6) { errno=EIO; return -EIO; }
+			if (standby_sta_mode==7) { errno=0; return -1; }
+			v->ver=(standby_sta_mode==8)?7:WL_STA_VER_8;
+			v->len=sizeof(*v);
+			memcpy(&v->ea,in,6);
+			if (standby_sta_mode==9) v->ea.octet[5]^=0x55;
+			v->flags=(standby_sta_mode==5)?(WL_STA_ASSOC|WL_STA_SCBSTATS):0;
+			v->aid=43; v->in=(uint32)s.now; v->peer_mld=mld;
+			return 0;
+		}
+		if (u==standby_u2 && standby2_sta_mode) {
+			if (standby2_sta_mode==1) { errno=EFAULT; return -EFAULT; }
+			if (standby2_sta_mode==2) { errno=ENOENT; return -ENOENT; }
+			v->ver=WL_STA_VER_8; v->len=sizeof(*v);
+			memcpy(&v->ea,in,6); v->flags=0;
+			return 0;
+		}
+		if (dual_re_mode) {
+			assert(size == 6 && len >= (int)sizeof(*v));
+			if (same(in, &peers[u]) && (u==0 || u==1)) {
+				v->ver=WL_STA_VER_8; v->len=sizeof(*v); v->ea=peers[u];
+				v->flags=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_SCBSTATS;
+				v->aid=43; v->in=(uint32)s.now; v->peer_mld=mld;
+				return 0;
+			}
+			if (same(in, &peers2[u]) && (u==1 || u==2)) {
+				v->ver=WL_STA_VER_8; v->len=sizeof(*v); v->ea=peers2[u];
+				v->flags=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_SCBSTATS;
+				v->aid=55; v->in=(uint32)s.now; v->peer_mld=mld2;
+				return 0;
+			}
+			errno=EFAULT; return -EFAULT;
+		}
+		if ((no_sta && u==1) || (absent & (1 << u))) { errno=EFAULT; return -EFAULT; }
 		assert(size == 6 && len >= (int)sizeof(*v));
-		v->ver=WL_STA_VER_8; v->len=sizeof(*v); v->ea=peers[unit(dev)];
+		v->ver=WL_STA_VER_8; v->len=sizeof(*v); v->ea=peers[u];
 		v->flags=WL_STA_ASSOC|(untrusted ? 0 : WL_STA_AUTHO)|(no_stats ? 0 : WL_STA_SCBSTATS);
 		v->aid=43+changed_aid; v->in=(uint32)s.now;
-		if (unit(dev)==1) {
+		if (u==1) {
 			v->aid+=aux_aid;
 			if (aux_denied) v->flags&=~WL_STA_AUTHO;
 		}
 		v->tx_pkts_total=frames; v->tx_pkts_retries=retry_count;
-		if (count>1) v->peer_mld=wrong_sta && unit(dev)==1 ? mac(99) : mld;
+		if (count>1) v->peer_mld=wrong_sta && u==1 ? mac(99) : mld;
 		return 0;
 	}
 	assert(!strcmp(name,"mlo") && unit(dev)>=0);
@@ -166,6 +214,61 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 				if (extra_aux==AUX_TID) r->ttlm[0]=0xf0;
 				if (extra_aux==AUX_FOREIGN || extra_aux==AUX_OTHER) r->peer_mld_addr=mac(92);
 			} else if ((omit & (1 << i)) || (split_bss && i!=unit(dev))) memset(r,0,sizeof(*r));
+		}
+		if (dual_re_mode) {
+			int u=unit(dev), nr=0;
+			m->ver=WL_MLO_INFO_VER_1; m->enab=m->mlo_active=1; m->num_links=3;
+			m->self_mld_addr=mac(44);
+			for (int i=0;i<3;i++) {
+				m->mli[i].wlc_unit=i; m->mli[i].link_id=i;
+				m->mli[i].link_addr=mac(100+i);
+				m->mli[i].mode=WL_MLO_LINK_MODE_AP;
+				m->mli[i].chspec=i==0?0x7041:i==1?0xeb32:0x100b;
+			}
+			if (u==0 || u==1) {
+				wl_mlo_scb_info_v1_t *r=&m->msi[nr++];
+				r->ea=peers[u]; r->peer_mld_addr=mld; r->aid=43;
+				r->scb_link_id=0; r->assoc_linkid_bmp=r->active_link_map=3;
+			}
+			if (u==1 || u==2) {
+				wl_mlo_scb_info_v1_t *r=&m->msi[nr++];
+				r->ea=peers2[u]; r->peer_mld_addr=mld2; r->aid=55;
+				r->scb_link_id=1; r->assoc_linkid_bmp=r->active_link_map=6;
+			}
+			m->no_of_mlo_scb=nr;
+			m->len=offsetof(wl_mlo_info_v1_t,msi)+nr*sizeof(*m->msi);
+			return 0;
+		}
+		if (standby_u >= 0 && unit(dev)==standby_u) {
+			int du = standby_u;
+			if (standby_bad_self_mld) m->self_mld_addr.octet[5]^=0x33;
+			if (standby_chspec_drift) m->mli[du].chspec^=0x000a;
+			if (standby_bad_link_addr) m->mli[du].link_addr.octet[5]^=0x11;
+			if (standby_bad_mode) m->mli[du].mode=WL_MLO_LINK_MODE_AP;
+			if (standby_mlo_inactive) {
+				m->mlo_active=0;
+				if (standby_mlo_inactive==2) m->num_links=0;
+			}
+			m->no_of_mlo_scb=standby_nrows;
+			for (int k=0;k<standby_nrows;k++) m->msi[k]=standby_rows[k];
+			m->len=offsetof(wl_mlo_info_v1_t,msi)+m->no_of_mlo_scb*sizeof(*m->msi);
+		}
+		if (standby_u2 >= 0 && unit(dev)==standby_u2) {
+			int du = standby_u2;
+			if (standby2_chspec_drift) m->mli[du].chspec^=0x000a;
+			if (standby2_mlo_inactive) {
+				m->mlo_active=0;
+				if (standby2_mlo_inactive==2) m->num_links=0;
+			}
+			m->no_of_mlo_scb=standby2_nrows;
+			for (int k=0;k<standby2_nrows;k++) m->msi[k]=standby2_rows[k];
+			m->len=offsetof(wl_mlo_info_v1_t,msi)+m->no_of_mlo_scb*sizeof(*m->msi);
+		}
+		if (primary_dup_ea && unit(dev)==0) {
+			wl_mlo_scb_info_v1_t dup=m->msi[count-1];
+			dup.ea=mac(89);
+			m->msi[m->no_of_mlo_scb++]=dup;
+			m->len=offsetof(wl_mlo_info_v1_t,msi)+m->no_of_mlo_scb*sizeof(*m->msi);
 		}
 		if (aux_stray_mld_u == unit(dev)) {
 			wl_mlo_scb_info_v1_t stray = {0};
@@ -216,13 +319,19 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 		wl_scb_mlo_stats_v2_t *v=out;
 		assert(hdr[0]==WL_MLO_CMD_SCB_STATS && size==12 && hdr[1]==6);
 		if (real_scb_err) {
-			if (unit(dev) != 0) { errno = EOPNOTSUPP; return -EOPNOTSUPP; }
-			if (!same((char *)in+4, &mld)) { errno = EFAULT; return -EFAULT; }
+			int prim_u = mlo_map_override >= 0 ? mlo_map_override :
+				(dual_re_mode && same((char *)in+4, &mld2)) ? 1 : 0;
+			if (unit(dev) != prim_u) { errno = EOPNOTSUPP; return -EOPNOTSUPP; }
+			if (!same((char *)in+4, &mld) && !(dual_re_mode && same((char *)in+4, &mld2))) {
+				errno = EFAULT; return -EFAULT;
+			}
 		}
 		if (no_stats) return -1;
 		scb_calls++;
 		assert(same((char *)in+4,&mld) || same((char *)in+4,&peers[0]) ||
-		       same((char *)in+4,&peers[1]) || same((char *)in+4,&peers[2]));
+		       same((char *)in+4,&peers[1]) || same((char *)in+4,&peers[2]) ||
+		       (dual_re_mode && (same((char *)in+4,&mld2) || same((char *)in+4,&peers2[1]) ||
+		                         same((char *)in+4,&peers2[2]))));
 		v->ver=WL_SCB_MLO_STATS_VER_2; v->len=sizeof(*v);
 		v->mld_addr=foreign_scb && scb_calls==1 ? mac(77) : alias_scb ? peers[0] : mld;
 		if (zero_scb) memset(&v->mld_addr,0,6);
@@ -931,6 +1040,323 @@ int main(void)
 		id_order = assoc = active = omit = absent = split_bss = zero_scb = real_scb_err = 0;
 		shared_scb_id = -1;
 		puts("PASS R1-BE + R2-BE adversarial topology: member-first 6G+2G order, STA multicast/bcast dirty row, EA alias, AP no_list, multicast pap, realMacAddr wired, dpsta precedence, RE onboarding early-return, min_links contract");
+	}
+
+	/* asus-2026.14 Stage 2 18-group adversarial topology matrix (T01..T12):
+	 * Positive mirrors (T01, T01E, T01B, T02, T03, T04), Fail-Closed negatives
+	 * (T05..T10), and extended boundaries (T11 dual-RE, T12 1-of-3 RE). */
+	{
+		wl_mlo_scb_info_v1_t row;
+		mac_t ea_standby = mac(70), ea_standby2 = mac(71);
+
+		/* Helper setup: RE 2-of-3 (wl0+wl1 associated, wl2 standby unassoc) */
+		init(1, 3);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
+		standby_u = 2; standby_sta_mode = 1; /* -EFAULT */
+
+		/* T01: RE 2-of-3 wl2 Form 1A (pre-allocated same-MLD standby SCB) */
+		memset(&row, 0, sizeof(row));
+		row.ea = ea_standby; row.peer_mld_addr = mld; row.aid = 43;
+		row.scb_link_id = 0; row.assoc_linkid_bmp = 3; row.active_link_map = 3;
+		standby_rows[0] = row; standby_nrows = 1;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+		/* Also verify -ENOENT, errno=EFAULT/-1, and v8 flags=0 unassoc proofs */
+		standby_sta_mode = 2; assert(discover() == 1);
+		standby_sta_mode = 3; assert(discover() == 1);
+		standby_sta_mode = 4; assert(discover() == 1);
+		standby_sta_mode = 1;
+
+		/* T01E: wl2 Form 1E sub-variants (aid=0, active=0, assoc=0+sid=0, assoc=0+sid=s*) */
+		standby_rows[0] = row; standby_rows[0].aid = 0;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_rows[0] = row; standby_rows[0].active_link_map = 0;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_rows[0] = row; standby_rows[0].assoc_linkid_bmp = 0;
+		standby_rows[0].active_link_map = 0; standby_rows[0].scb_link_id = 0; standby_rows[0].aid = 0;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_rows[0] = row; standby_rows[0].assoc_linkid_bmp = 0;
+		standby_rows[0].active_link_map = 0; standby_rows[0].scb_link_id = 0;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+
+		/* T01B: wl2 Form 1B (osl_mallocz zero-initialized unicast SCB) */
+		memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
+		standby_rows[0].ea = ea_standby;
+		standby_nrows = 1;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_sta_mode = 4;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_sta_mode = 1;
+
+		/* T02: Report B mirror: 1F-chspec drift + 1A/1E/1B/1C + 1F-inactive-empty */
+		standby_chspec_drift = 1;
+		memset(standby_rows, 0, sizeof(standby_rows));
+		standby_rows[1] = row; /* leading & trailing 1C all-zero slots */
+		standby_nrows = 3;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_rows[1].aid = 0; standby_rows[1].active_link_map = 0; /* 1E + 1C + 1F-chspec */
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		memset(&standby_rows[1], 0, sizeof(standby_rows[1]));
+		standby_rows[1].ea = ea_standby; /* 1B + 1C + 1F-chspec */
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		memset(standby_rows, 0, sizeof(standby_rows));
+		standby_nrows = 2; /* pure 1C all-zero slots */
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_chspec_drift = 0;
+		standby_mlo_inactive = 2; standby_nrows = 0; /* 1F-inactive-empty */
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_mlo_inactive = 0;
+
+		/* T03: 3-link full connection CAP & RE */
+		standby_u = -1; standby_sta_mode = 0; fail_bssid = -1;
+		init(1, 3);
+		id_order = 1; assoc = active = 7; omit = absent = 0; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		s.wl[1].idx = s.wl[2].idx = 0;
+		assert(discover() == 1 && !ports[0].down && ports[0].links == 3 && ports[0].active_mask == 7);
+		init(0, 3); fdb(1, 261);
+		assert(discover() == 1 && ports[0].down && ports[0].links == 3 && ports[0].active_mask == 7);
+
+		/* T04: Non-unit=0 primary link (scb_link_id=1 and 2), RE & CAP wl1+wl2 without wl0 */
+		assert(!mkdir("bridge/brif/wds1.1", 0700));
+		write_num("bridge/brif/wds1.1/state", 3);
+		write_num("bridge/brif/wds1.1/port_no", 262);
+		for (int sstar = 1; sstar <= 2; sstar++) {
+			/* T04-RE: wl1+wl2 associated, wl0 standby with 1A, 1E, and 1B (scb_link_id=0 == id_0!) */
+			init(1, 3);
+			id_order = 1; assoc = active = 6; omit = absent = 1; split_bss = 1;
+			shared_scb_id = sstar; zero_scb = 1; real_scb_err = 1; mld = peers[sstar];
+			mlo_map_override = 1; s.primary = 1; fail_bssid = 0; sta_list = 0;
+			s.wl[0].idx = 0; s.wl[2].idx = 0;
+			standby_u = 0; standby_sta_mode = 1; standby_nrows = 1;
+			memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
+			standby_rows[0].ea = ea_standby; standby_rows[0].peer_mld_addr = mld;
+			standby_rows[0].aid = 43; standby_rows[0].scb_link_id = sstar;
+			standby_rows[0].assoc_linkid_bmp = 6; standby_rows[0].active_link_map = 6;
+			assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl1") &&
+			       ports[0].links == 2 && ports[0].active_mask == 6);
+			/* Form 1E with assoc=0, scb_link_id=0 on standby wl0 (id=0!) */
+			standby_rows[0].assoc_linkid_bmp = 0; standby_rows[0].active_link_map = 0;
+			standby_rows[0].scb_link_id = 0; standby_rows[0].aid = 0;
+			assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 6);
+			/* Form 1B (all-zero attributes, scb_link_id=0 == id_0) on standby wl0 */
+			memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
+			standby_rows[0].ea = ea_standby;
+			assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 6);
+			/* Also verify bt10_mlo_root alias resolution on non-unit=0 primary */
+			alias_ea = 1; mld = mac(4);
+			standby_u = -1; standby_sta_mode = 0;
+			assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 6);
+			alias_ea = 0;
+
+			/* T04-CAP: CAP wl1+wl2 subset while mlo_map="wl0" (wl0 idle placeholder) */
+			init(0, 3); fdb(1, 262);
+			write_num("bridge/brif/wds0.1/state", 2);
+			id_order = 1; assoc = active = 6; omit = absent = 1; split_bss = 1;
+			shared_scb_id = sstar; zero_scb = 1; real_scb_err = 0; mld = peers[sstar];
+			mlo_map_override = 0; /* default mlo_map="wl0" must fall back smoothly to wl1! */
+			fail_bssid = -1;
+			{
+				mac_t ap1 = mac(101), ap2 = mac(102);
+				memset(table.pap6g[1], 0, 6); table.rssi6g[1] = 0;
+				memcpy(table.pap5g[1], &ap1, 6); table.rssi5g[1] = -40;
+				memcpy(table.pap2g[1], &ap2, 6); table.rssi2g[1] = -45;
+			}
+			assert(discover() == 1 && ports[0].down && !strcmp(ports[0].dev, "wds1.1") &&
+			       ports[0].links == 2 && ports[0].active_mask == 6);
+			write_num("bridge/brif/wds0.1/state", 3);
+		}
+		write_num("bridge/brif/wds1.1/state", 2);
+		mlo_map_override = -1; standby_u = -1; standby_sta_mode = 0; fail_bssid = -1;
+
+		/* T05: C1 same-table dual EA on primary (wl0) and aux (wl1) -> MUST REJECT */
+		init(1, 3);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
+		primary_dup_ea = 1;
+		assert(!discover() && observer_count == 1 &&
+		       (!strcmp(observers[0].detail, "msi_conflict") || !strcmp(observers[0].detail, "duplicate")));
+		primary_dup_ea = 0;
+		aux_dup_ea = 1;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		aux_dup_ea = 0;
+
+		/* T06: self_mld tampered, mlo_active=0 w/ row, link_addr/mode mismatch,
+		 * foreign M_other, multicast/zero/self/MLD EA, and AP mode wl2 non-zero row */
+		standby_u = 2; standby_sta_mode = 1; standby_nrows = 1;
+		standby_rows[0] = row;
+		standby_bad_self_mld = 1;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_bad_self_mld = 0;
+		standby_mlo_inactive = 1; /* mlo_active=0, num_links=3, 1 non-zero row */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_mlo_inactive = 2; /* mlo_active=0, num_links=0, 1 non-zero row */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_mlo_inactive = 0;
+		standby_bad_link_addr = 1;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_bad_link_addr = 0;
+		standby_bad_mode = 1;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_bad_mode = 0;
+		/* Foreign M_other */
+		standby_rows[0] = row; standby_rows[0].peer_mld_addr = mac(96);
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		/* Multicast EA, zero EA (with non-zero peer), self MLD EA, local link_addr EA, parent MLD EA */
+		standby_rows[0] = row; standby_rows[0].ea = (mac_t){{0x01,0x00,0x5e,0x00,0x00,0x01}};
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; memset(&standby_rows[0].ea, 0, 6);
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; standby_rows[0].ea = mac(44); /* self_mld_addr */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; standby_rows[0].ea = mac(102); /* local link_addr */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; standby_rows[0].ea = mld; /* parent MLD */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		/* AP mode (CAP!) wl2 non-zero Form 1A & Form 1B rows MUST NEVER be exempted! */
+		init(0, 3); fdb(1, 261);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		memset(table.sta2g[1], 0, 6); fail_bssid = -1;
+		standby_u = 2; standby_sta_mode = 1; standby_nrows = 1;
+		standby_rows[0] = row;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
+		standby_rows[0].ea = ea_standby; /* Form 1B on AP mode wl2 */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+
+		/* T07: Non-zero aid14 mismatch (555 != 554 -> 44 != 43) and Form 1B non-zero aid */
+		init(1, 3);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
+		standby_u = 2; standby_sta_mode = 1; standby_nrows = 1;
+		standby_rows[0] = row; standby_rows[0].aid = 44; /* 44 != 43 */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
+		standby_rows[0].ea = ea_standby; standby_rows[0].aid = 43; /* Form 1B with non-zero aid */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+
+		/* T08: Usurping non-primary scb_link_id=2 or assoc/active containing own bit */
+		standby_rows[0] = row; standby_rows[0].scb_link_id = 2;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; standby_rows[0].assoc_linkid_bmp = 0; standby_rows[0].scb_link_id = 2;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; standby_rows[0].assoc_linkid_bmp = 7; /* includes own bit (1<<2) */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; standby_rows[0].active_link_map = 7; /* includes own bit (1<<2) */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; standby_rows[0].assoc_linkid_bmp = 1; /* != 0 && != A */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
+		standby_rows[0].ea = ea_standby; standby_rows[0].scb_link_id = 1; /* 1B non-zero sid */
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+
+		/* T09: sta_info WL_STA_ASSOC=1, -EIO, generic -1 without EFAULT/ENOENT, v7, wrong EA */
+		standby_rows[0] = row;
+		for (int sm = 5; sm <= 9; sm++) {
+			standby_sta_mode = sm;
+			assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		}
+		standby_sta_mode = 1;
+
+		/* T10: wl2 has 2 non-zero rows (1A+1A, 1B+1B, 1A+1B) OR cross-radio same EA C2 */
+		standby_rows[0] = row; standby_rows[1] = row; standby_rows[1].ea = ea_standby2;
+		standby_nrows = 2;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		memset(standby_rows, 0, sizeof(standby_rows));
+		standby_rows[0].ea = ea_standby; standby_rows[1].ea = ea_standby2;
+		standby_nrows = 2;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row;
+		memset(&standby_rows[1], 0, sizeof(standby_rows[1]));
+		standby_rows[1].ea = ea_standby2;
+		standby_nrows = 2;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		/* Cross-radio same EA C2: wl2 impersonates EA_0 or EA_1 */
+		standby_nrows = 1;
+		standby_rows[0] = row; standby_rows[0].ea = peers[0];
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0] = row; standby_rows[0].ea = peers[1];
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_u = -1; standby_sta_mode = 0; fail_bssid = -1;
+
+		/* T11: Dual RE coexistence on CAP (RE1 wl0+wl1 via wds0.1, RE2 wl1+wl2 via wds1.2) */
+		{
+			init(0, 3);
+			assert(!mkdir("bridge/brif/wds1.2", 0700));
+			write_num("bridge/brif/wds1.2/state", 3);
+			write_num("bridge/brif/wds1.2/port_no", 264);
+			table.count = 3;
+			table.ipAddr[2][0] = 192; table.ipAddr[2][1] = 168;
+			table.ipAddr[2][2] = 1;   table.ipAddr[2][3] = 3;
+			table.level[2] = 1; table.reportStartTime[2] = 990; table.activePath[2] = 512;
+			mac_t id2 = mac(38);
+			memcpy(table.realMacAddr[2], &id2, 6);
+			memcpy(table.macAddr[2], &id2, 6);
+			peers2[0] = mac(50); peers2[1] = mac(51); peers2[2] = mac(52);
+			mld = peers[0]; mld2 = peers2[1];
+			/* RE1 on wl0+wl1 (pap2g=0) */
+			mac_t ap0 = mac(100), ap1 = mac(101), ap2 = mac(102);
+			memcpy(table.pap6g[1], &ap0, 6); table.rssi6g[1] = -50;
+			memcpy(table.pap5g[1], &ap1, 6); table.rssi5g[1] = -40;
+			memset(table.pap2g[1], 0, 6);    table.rssi2g[1] = 0;
+			/* RE2 on wl1+wl2 (pap6g=0, non-unit-0 fallback!) */
+			memcpy(table.sta6g[2], &peers2[0], 6);
+			memcpy(table.sta5g[2], &peers2[1], 6);
+			memcpy(table.sta2g[2], &peers2[2], 6);
+			memset(table.pap6g[2], 0, 6);    table.rssi6g[2] = 0;
+			memcpy(table.pap5g[2], &ap1, 6); table.rssi5g[2] = -42;
+			memcpy(table.pap2g[2], &ap2, 6); table.rssi2g[2] = -48;
+			{
+				struct __fdb_entry rows[2] = {
+					{.port_no = 261 & 0xff, .port_hi = 261 >> 8},
+					{.port_no = 264 & 0xff, .port_hi = 264 >> 8}
+				};
+				memcpy(rows[0].mac_addr, table.macAddr[1], 6);
+				memcpy(rows[1].mac_addr, table.macAddr[2], 6);
+				FILE *fp = fopen(BRIDGE "brforward", "wb");
+				assert(fp && fwrite(rows, sizeof(rows[0]), 2, fp) == 2 && !fclose(fp));
+			}
+			dual_re_mode = 1; zero_scb = 1; real_scb_err = 1;
+			assert(discover() == 2);
+			assert(ports[0].down && !strcmp(ports[0].dev, "wds0.1") &&
+			       ports[0].links == 2 && ports[0].active_mask == 3);
+			assert(ports[1].down && !strcmp(ports[1].dev, "wds1.2") &&
+			       ports[1].links == 2 && ports[1].active_mask == 6);
+			assert(strcmp(ports[0].group, ports[1].group) != 0);
+			dual_re_mode = 0;
+			write_num("bridge/brif/wds1.2/state", 2);
+		}
+
+		/* T12: RE 1-of-3 single-link degradation with both wl1 & wl2 standby (1A + 1B + 1F-chspec) */
+		init(1, 3);
+		id_order = 1; assoc = active = 1; omit = absent = 6; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		s.primary = 0; s.ap[0] = s.ap[1] = s.ap[2] = 0;
+		fail_bssid = -1; fail_bssid_mask = 6; sta_list = 0;
+		s.wl[1].idx = 0; s.wl[2].idx = 0;
+		standby_u = 1; standby_sta_mode = 1; standby_nrows = 1;
+		memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
+		standby_rows[0].ea = ea_standby; standby_rows[0].peer_mld_addr = mld;
+		standby_rows[0].aid = 43; standby_rows[0].scb_link_id = 0;
+		standby_rows[0].assoc_linkid_bmp = 1; standby_rows[0].active_link_map = 1;
+		standby_u2 = 2; standby2_sta_mode = 1; standby2_chspec_drift = 1; standby2_nrows = 1;
+		memset(&standby2_rows[0], 0, sizeof(standby2_rows[0]));
+		standby2_rows[0].ea = ea_standby2; /* Form 1B + 1F-chspec */
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 1 && ports[0].active_mask == 1);
+		/* Also wl2 1F-inactive-empty */
+		standby2_chspec_drift = 0; standby2_mlo_inactive = 2; standby2_nrows = 0;
+		assert(discover() == 1 && ports[0].links == 1 && ports[0].active_mask == 1);
+		standby_u = standby_u2 = -1; standby_sta_mode = standby2_sta_mode = 0;
+		standby2_mlo_inactive = 0; fail_bssid_mask = 0;
+		id_order = assoc = active = omit = absent = split_bss = zero_scb = real_scb_err = 0;
+		shared_scb_id = -1;
+		puts("PASS asus-2026.14 Stage 2 18-group topology matrix (T01..T12): 1A/1E/1B/1C/1F-chspec/1F-inactive-empty, non-u0 CAP+RE, C1/C2/T05..T10 Fail-Closed, dual-RE & 1-of-3");
 	}
 	return 0;
 }

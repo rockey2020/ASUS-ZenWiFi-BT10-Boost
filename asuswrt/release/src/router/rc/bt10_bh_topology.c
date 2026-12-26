@@ -288,6 +288,33 @@ static int aggregate(struct survey *s, struct partner *p, int down, int port)
 	if (!down && (map < 0 || !(p->mask & (1u << map))) &&
 	    s->primary >= 0 && s->primary < RADIOS && (p->mask & (1u << s->primary)))
 		map = s->primary;
+	if (down && (map < 0 || map >= RADIOS || s->ap[map] != 1 ||
+	    (p->cfg_claimed && !(p->cfg_claimed & (1u << map))))) {
+		int fb = -1;
+		for (int u = 0; u < RADIOS; u++) {
+			if (s->ap[u] == 1 && (p->cfg_claimed & (1u << u)) && unicast(&p->addr[u])) {
+				fb = u;
+				break;
+			}
+		}
+		if (fb < 0 && (map < 0 || map >= RADIOS || s->ap[map] != 1)) {
+			for (int u = 0; u < RADIOS; u++) {
+				if (s->ap[u] == 1 && (p->cfg_claimed & (1u << u))) {
+					fb = u;
+					break;
+				}
+			}
+			if (fb < 0) {
+				for (int u = 0; u < RADIOS; u++) {
+					if (s->ap[u] == 1) {
+						fb = u;
+						break;
+					}
+				}
+			}
+		}
+		if (fb >= 0) map = fb;
+	}
 	p->detail = "no_info";
 	if (map < 0 || !(m = bt10_mlo_info(s->wl[map].dev, &buf))) return 0;
 	p->detail = "topology";

@@ -375,7 +375,7 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
     assert a['history'][:6]==[3.120,116.912,3.120,116.912,3.120,None]
     assert a['ps_history'][:6]==[0,1,0,1,None,1]
     assert a['ps_transition']==2 and a['ps_history'][10] is None and a['ps_history'][11] is None
-    assert a['ps_max_us']==500 and len(a['ps_history'])==120
+    assert a['ps_max_us']==26000 and a['ps_max_us']>25000 and len(a['ps_history'])==120
     assert (a['ap_apsd'],a['ap_wmm'],a['bi_tu'],a['dtim'],a['bss'])==(1,1,100,1,1)
     assert a['p95_us']==116912 and a['received']==119 and a['sent']==120
     assert a['ps_on']==dict(sent=59,received=58,over50=58,p95_us=116912)

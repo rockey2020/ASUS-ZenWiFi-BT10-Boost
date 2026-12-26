@@ -41,6 +41,11 @@ static inline int bt10_zero(const struct ether_addr *a)
 	return bt10_eq(a, &zero);
 }
 
+static inline int bt10_zero_ea(const struct ether_addr *a)
+{
+	return bt10_zero(a);
+}
+
 static inline int bt10_mac(const struct ether_addr *a)
 {
 	return !(a->octet[0] & 1) && !bt10_zero(a);
@@ -63,16 +68,22 @@ static inline int bt10_mlo_get(char *dev, struct ether_addr *peer, void *out, in
 	return !bt10_mlo_get_rc(dev, peer, out, len);
 }
 
-static inline wl_mlo_info_v1_t *bt10_mlo_info(char *dev, union bt10_mlo_buf *buf)
+static inline wl_mlo_info_v1_t *bt10_mlo_info_raw(char *dev, union bt10_mlo_buf *buf)
 {
 	wl_mlo_info_v1_t *m = (void *)buf->bytes;
 	if (!dev || !*dev || !bt10_mlo_get(dev, NULL, m, sizeof(*buf)) ||
 	    m->ver != WL_MLO_INFO_VER_1 || m->len > sizeof(*buf) ||
-	    !m->num_links || m->num_links > BT10_MLO_MAX ||
+	    m->num_links > BT10_MLO_MAX ||
 	    m->no_of_mlo_scb > WL_MAX_MLO_SCB ||
 	    m->len < offsetof(wl_mlo_info_v1_t, msi) + m->no_of_mlo_scb * sizeof(*m->msi))
 		return NULL;
 	return m;
+}
+
+static inline wl_mlo_info_v1_t *bt10_mlo_info(char *dev, union bt10_mlo_buf *buf)
+{
+	wl_mlo_info_v1_t *m = bt10_mlo_info_raw(dev, buf);
+	return (m && m->num_links) ? m : NULL;
 }
 
 /* A count is not a radio list. A two-member group need not be wl0+wl1. */
@@ -126,9 +137,12 @@ static inline int bt10_mlo_expand(wl_mlo_info_v1_t *m, char **dev, unsigned unit
 		extra[n++] = *l;
 	}
 	if (n < 2 || ids != ((1u << n)-1)) return 0;
-	for (i=0; i<m->no_of_mlo_scb; i++)
+	for (i=0; i<m->no_of_mlo_scb; i++) {
+		if (bt10_zero_ea(&m->msi[i].ea) && bt10_zero_ea(&m->msi[i].peer_mld_addr))
+			continue;
 		if (m->msi[i].scb_link_id >= MAX_MLO_LINKS ||
 		    !(ids & (1u << m->msi[i].scb_link_id))) return 0;
+	}
 	memcpy(m->mli,extra,n*sizeof(*extra));
 	m->num_links = n;
 	return 1;
@@ -152,11 +166,37 @@ static inline int bt10_sta_mld(const sta_info_t *v)
 	       bt10_mac(&v->peer_mld);
 }
 
-static inline int bt10_mlo_local(wl_mlo_info_v1_t *m, wl_mlo_info_v1_t *aux,
-				wl_mlo_link_info_v1_t *local)
+static inline int bt10_mlo_sta_unassoc_ok(const char *ifname, const struct ether_addr *ea)
+{
+	static union { sta_info_t v; char data[2048]; } b;
+	char dev[16];
+	struct ether_addr addr;
+	int rc, saved_errno;
+	if (!ifname || !*ifname || strlen(ifname) >= sizeof(dev) || !ea || !bt10_mac(ea))
+		return 0;
+	strcpy(dev, ifname);
+	addr = *ea;
+	memset(&b, 0, sizeof(b));
+	errno = 0;
+	rc = wl_iovar_getbuf(dev, "sta_info", &addr, 6, &b.v, sizeof(b));
+	saved_errno = errno;
+	if (rc == -EFAULT || rc == -ENOENT ||
+	    (rc == -1 && (saved_errno == EFAULT || saved_errno == ENOENT)))
+		return 1;
+	if (rc == 0 && b.v.ver == WL_STA_VER_8 &&
+	    b.v.len >= offsetof(sta_info_t, ea) + sizeof(b.v.ea) &&
+	    b.v.len <= sizeof(b) &&
+	    bt10_eq(&b.v.ea, &addr) &&
+	    !(b.v.flags & WL_STA_ASSOC))
+		return 1;
+	return 0;
+}
+
+static inline int bt10_mlo_local_ex(wl_mlo_info_v1_t *m, wl_mlo_info_v1_t *aux,
+				    wl_mlo_link_info_v1_t *local, int allow_chspec_drift)
 {
 	int i, n = 0;
-	if (!aux || !aux->enab || !aux->mlo_active || aux->mld_unit != m->mld_unit ||
+	if (!aux || aux->enab != 1 || aux->mlo_active != 1 || aux->mld_unit != m->mld_unit ||
 	    !bt10_eq(&aux->self_mld_addr, &m->self_mld_addr)) return 0;
 	for (i = 0; i < aux->num_links; i++) {
 		wl_mlo_link_info_v1_t *x = &aux->mli[i];
@@ -166,11 +206,18 @@ static inline int bt10_mlo_local(wl_mlo_info_v1_t *m, wl_mlo_info_v1_t *aux,
 			continue;
 		}
 		if (x->wlc_unit != local->wlc_unit || x->bsscfg_unit != local->bsscfg_unit ||
-		    x->mode != local->mode || x->chspec != local->chspec ||
+		    x->mode != local->mode ||
+		    (!allow_chspec_drift && x->chspec != local->chspec) ||
 		    !bt10_eq(&local->link_addr, &x->link_addr)) return 0;
 		n++;
 	}
 	return n == 1;
+}
+
+static inline int bt10_mlo_local(wl_mlo_info_v1_t *m, wl_mlo_info_v1_t *aux,
+				wl_mlo_link_info_v1_t *local)
+{
+	return bt10_mlo_local_ex(m, aux, local, 0);
 }
 
 /* An EA reported as the group address is only a candidate. Require live
@@ -197,13 +244,20 @@ static inline int bt10_mlo_root(struct bt10_mlo_group *g, wl_mlo_info_v1_t *m,
 			if (k == m->num_links) continue;
 		}
 		/* A driver may echo EA both as the link and group address. Only
-		 * a matching, associated v8 STA can resolve that ambiguity. */
+		 * a matching, associated v8 STA can resolve that ambiguity.
+		 * Probe primary first, then mli[k] and remaining mli[] links so
+		 * non-unit-0 primary association links (scb_link_id 1 or 2) are symmetric. */
 		if (bt10_eq(&p->ea,&candidate)) {
 			sta_info_t v = {0};
 			char *sta_dev = dev[m->mli[k].wlc_unit];
-			int ok = bt10_mlo_sta(sta_dev,&p->ea,&v);
-			if (ok <= 0 && reported && strcmp(primary, sta_dev))
-				ok = bt10_mlo_sta(primary,&p->ea,&v);
+			int ok = bt10_mlo_sta(primary,&p->ea,&v);
+			if (ok <= 0 && strcmp(sta_dev, primary))
+				ok = bt10_mlo_sta(sta_dev,&p->ea,&v);
+			for (int t = 0; ok <= 0 && t < m->num_links; t++) {
+				char *td = dev[m->mli[t].wlc_unit];
+				if (!strcmp(td, primary) || t == k) continue;
+				ok = bt10_mlo_sta(td,&p->ea,&v);
+			}
 			if (ok > 0 && bt10_sta_mld(&v) && (v.aid & 0x3fff) &&
 			    !((v.aid ^ p->aid) & 0x3fff))
 				candidate = v.peer_mld;
@@ -241,6 +295,7 @@ static inline void bt10_mlo_peer(struct bt10_mlo_group *g, int i, int id, char *
 	int j, tries = 0;
 	for (j = 0; j < m->no_of_mlo_scb; j++) {
 		wl_mlo_scb_info_v1_t *p = &m->msi[j];
+		if (bt10_zero_ea(&p->ea) && bt10_zero_ea(&p->peer_mld_addr)) continue;
 		int exact = bt10_eq(&p->peer_mld_addr, &g->mld);
 		if (exact && (p->scb_link_id >= 8 || !(g->ids & (1u << p->scb_link_id)))) {
 			g->reason = "msi_conflict";
@@ -269,6 +324,7 @@ static inline void bt10_mlo_peer(struct bt10_mlo_group *g, int i, int id, char *
 		int found_j = -1;
 		for (j = 0; j < m->no_of_mlo_scb; j++) {
 			wl_mlo_scb_info_v1_t *p = &m->msi[j];
+			if (bt10_zero_ea(&p->ea) && bt10_zero_ea(&p->peer_mld_addr)) continue;
 			int exact = bt10_eq(&p->peer_mld_addr, &g->mld);
 			if (p->scb_link_id == id) continue;
 			if (p->scb_link_id >= MAX_MLO_LINKS ||
@@ -306,6 +362,7 @@ static inline void bt10_mlo_peer(struct bt10_mlo_group *g, int i, int id, char *
 			for (j = 0; j < m->no_of_mlo_scb; j++) {
 				wl_mlo_scb_info_v1_t *q = &m->msi[j];
 				if (j == found_j) continue;
+				if (bt10_zero_ea(&q->ea) && bt10_zero_ea(&q->peer_mld_addr)) continue;
 				if (bt10_eq(&q->peer_mld_addr,&g->mld) &&
 				    !bt10_eq(&q->ea,&g->peer[i].ea)) {
 					g->issue[i] = "msi_conflict";
@@ -322,6 +379,7 @@ static inline void bt10_mlo_peer(struct bt10_mlo_group *g, int i, int id, char *
 		int seen = 0;
 		for (j=0; j<m->no_of_mlo_scb; j++) {
 			wl_mlo_scb_info_v1_t *q = &m->msi[j];
+			if (bt10_zero_ea(&q->ea) && bt10_zero_ea(&q->peer_mld_addr)) continue;
 			if (!bt10_eq(&q->ea,&g->peer[i].ea)) continue;
 			if (bt10_eq(&q->peer_mld_addr,&g->peer[i].peer_mld_addr)) {
 				if (++seen == 1) continue;
@@ -496,12 +554,14 @@ static inline int bt10_mlo_consistent(const struct bt10_mlo_group *g,
 	unsigned seen = 0;
 	for (unsigned j=0; j<aux->count; j++) {
 		const wl_mlo_scb_info_v1_t *q = &aux->rows[j];
+		if (bt10_zero_ea(&q->ea) && bt10_zero_ea(&q->peer_mld_addr)) continue;
 		int group = bt10_eq(&q->peer_mld_addr,&g->mld);
 		int i;
 		for (i=0; i<m->num_links; i++)
 			if ((g->present[i] || g->verified[i]) && bt10_eq(&q->ea,&g->peer[i].ea)) break;
 		if (i == m->num_links) {
-			if (group || bt10_eq(&q->ea,&g->mld)) return 0;
+			if (group || bt10_eq(&q->ea,&g->mld) ||
+			    !bt10_mac(&q->peer_mld_addr) || !bt10_mac(&q->ea)) return 0;
 			continue; /* Unrelated station on the same AP. */
 		}
 		const wl_mlo_scb_info_v1_t *p = &g->peer[i];
@@ -514,6 +574,67 @@ static inline int bt10_mlo_consistent(const struct bt10_mlo_group *g,
 		seen |= 1u << i;
 	}
 	return 1;
+}
+
+/* Strict Fail-Closed exemption predicate for a single benign pre-allocated
+ * unassociated standby STA SCB on impl103 (Branch A: 1A/1E, Branch B: 1B).
+ * Never exempts AP mode, non-matching self_mld/MLI, multi-row tables,
+ * aid14/link_id/assoc mismatches, or any associated/unverified sta_info. */
+static inline int bt10_mlo_nonmember_sta_row_benign(
+	const struct bt10_mlo_group *g,
+	wl_mlo_info_v1_t *m,
+	wl_mlo_info_v1_t *aux,
+	wl_mlo_link_info_v1_t *l,
+	int anchor,
+	unsigned assoc_mask,
+	const struct ether_addr *known,
+	char **dev,
+	const wl_mlo_scb_info_v1_t *q)
+{
+	unsigned s_star;
+	int branch_a, branch_b, k;
+	/* P1: strictly non-member STA radio with valid associated anchor */
+	if (!g || !m || !aux || !l || !dev || !q || anchor < 0 || !g->present[anchor])
+		return 0;
+	if (l->mode != WL_MLO_LINK_MODE_STA || l->bsscfg_unit != 0)
+		return 0;
+	if (!assoc_mask || (assoc_mask & (1u << l->link_id)))
+		return 0;
+	if (known && !bt10_zero_ea(&known[l->wlc_unit]))
+		return 0;
+	s_star = g->peer[anchor].scb_link_id;
+	if (s_star >= MAX_MLO_LINKS || !(assoc_mask & (1u << s_star)))
+		return 0;
+	/* P2: hard-locked local MLD identity (chspec drift allowed only here) */
+	if (!bt10_mlo_local_ex(m, aux, l, 1))
+		return 0;
+	/* P3: legal unicast EA distinct from self, MLD and all member EAs */
+	if (!bt10_mac(&q->ea) || bt10_mlo_self(m, &q->ea) || bt10_mlo_self(aux, &q->ea) ||
+	    bt10_eq(&q->ea, &g->mld))
+		return 0;
+	for (k = 0; k < m->num_links; k++) {
+		if ((g->present[k] || g->verified[k]) && bt10_mac(&g->peer[k].ea) &&
+		    bt10_eq(&q->ea, &g->peer[k].ea))
+			return 0;
+		if (known && bt10_mac(&known[m->mli[k].wlc_unit]) &&
+		    bt10_eq(&q->ea, &known[m->mli[k].wlc_unit]))
+			return 0;
+	}
+	/* Branch A (1A / 1E) vs Branch B (1B) mutually exclusive signatures */
+	branch_a = bt10_eq(&q->peer_mld_addr, &g->mld) &&
+		(q->assoc_linkid_bmp == 0 || q->assoc_linkid_bmp == assoc_mask) &&
+		!(q->assoc_linkid_bmp & (1u << l->link_id)) &&
+		(q->active_link_map == 0 || q->active_link_map == g->peer[anchor].active_link_map) &&
+		!(q->active_link_map & (1u << l->link_id)) &&
+		(q->scb_link_id == s_star || (q->assoc_linkid_bmp == 0 && q->scb_link_id == 0)) &&
+		(((q->aid & 0x3fff) == 0) || (((q->aid ^ g->peer[anchor].aid) & 0x3fff) == 0));
+	branch_b = bt10_zero_ea(&q->peer_mld_addr) &&
+		q->aid == 0 && q->assoc_linkid_bmp == 0 &&
+		q->active_link_map == 0 && q->scb_link_id == 0;
+	if (!branch_a && !branch_b)
+		return 0;
+	/* P6: independent read-only sta_info check ONLY after P1..P5 pass */
+	return bt10_mlo_sta_unassoc_ok(dev[l->wlc_unit], &q->ea);
 }
 
 /* Exactly one anchor is supplied: a reported MLD/EA or known EAs by unit.
@@ -593,53 +714,101 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 					order[norder++] = k;
 		}
 		if (!g->present[i] && !g->issue[i] && !is_primary) {
-			aux = bt10_mlo_info(dev[u],&buf);
-			if (aux && !bt10_mlo_local(m,aux,l)) {
-				/* For a non-member auxiliary radio where bss_mismatch would
-				 * otherwise be non-fatal, reject any stray/conflicting MSI row:
-				 * - In STA mode, a standby unassociated radio cannot legally hold
-				 *   any non-zero peer_mld_addr or ea row (including multicast/bcast).
-				 * - In both AP and STA modes, reject any row referencing g->mld,
-				 *   primary_shared_ea, or any resolved/known member EA. */
-				int non_member = primary_reported_map &&
-					!(primary_reported_map & (1u << id)) &&
-					(!ea || !bt10_mac(ea));
-				int stray = 0;
-				if (non_member) {
+			int non_member = primary_reported_map &&
+				!(primary_reported_map & (1u << id)) &&
+				(!ea || bt10_zero_ea(ea));
+			if (non_member && l->mode == WL_MLO_LINK_MODE_STA) {
+				aux = bt10_mlo_info_raw(dev[u],&buf);
+				if (aux) {
+					unsigned nonzero = 0;
+					const wl_mlo_scb_info_v1_t *sole = NULL;
 					for (j=0; j<aux->no_of_mlo_scb; j++) {
 						wl_mlo_scb_info_v1_t *q = &aux->msi[j];
-						if ((l->mode == WL_MLO_LINK_MODE_STA &&
-						     (!bt10_zero(&q->peer_mld_addr) || !bt10_zero(&q->ea))) ||
-						    bt10_eq(&q->peer_mld_addr,&g->mld) ||
-						    bt10_eq(&q->ea,&g->mld) ||
-						    (primary_shared_ea && bt10_mac(primary_shared_ea) &&
-						     (bt10_eq(&q->ea,primary_shared_ea) ||
-						      bt10_eq(&q->peer_mld_addr,primary_shared_ea)))) {
-							stray = 1;
-							break;
+						if (bt10_zero_ea(&q->ea) && bt10_zero_ea(&q->peer_mld_addr))
+							continue;
+						nonzero++;
+						sole = q;
+					}
+					if (!nonzero) {
+						if (!bt10_mlo_local_ex(m,aux,l,1))
+							g->issue[i] = "bss_mismatch";
+					} else {
+						int global_echo = 0;
+						unsigned nexp = (unsigned)__builtin_popcount(primary_reported_map);
+						if (aux->num_links > 0 && bt10_mlo_local(m,aux,l) &&
+						    nexp >= 2 && nonzero == nexp) {
+							global_echo = 1;
+							for (int k=0; k<m->num_links; k++) {
+								if (!(primary_reported_map & (1u << m->mli[k].link_id)))
+									continue;
+								if (!g->present[k] || g->secondary[k]) {
+									global_echo = 0;
+									break;
+								}
+							}
 						}
-						for (int k=0; k<m->num_links; k++) {
-							if (((g->present[k] || g->verified[k]) &&
-							     bt10_mac(&g->peer[k].ea) &&
-							     (bt10_eq(&q->ea,&g->peer[k].ea) ||
-							      bt10_eq(&q->peer_mld_addr,&g->peer[k].ea))) ||
-							    (known && bt10_mac(&known[m->mli[k].wlc_unit]) &&
-							     (bt10_eq(&q->ea,&known[m->mli[k].wlc_unit]) ||
-							      bt10_eq(&q->peer_mld_addr,&known[m->mli[k].wlc_unit])))) {
+						if (global_echo) {
+							struct bt10_mlo_rows *t = &tables[replies++];
+							t->count = aux->no_of_mlo_scb;
+							memcpy(t->rows,aux->msi,t->count * sizeof(*t->rows));
+							bt10_mlo_peer(g,i,id,dev[u],aux,ea,1,NULL);
+							g->secondary[i] = g->present[i];
+						} else if (nonzero == 1 && aux->num_links > 0 &&
+							   bt10_mlo_nonmember_sta_row_benign(
+								g,m,aux,l,anchor,primary_reported_map,
+								known,dev,sole)) {
+							/* Benign pre-allocated standby STA SCB (1A/1E/1B):
+							 * verified unassociated via sta_info; keep excluded. */
+						} else {
+							g->issue[i] = "msi_conflict";
+						}
+					}
+				}
+			} else {
+				aux = bt10_mlo_info(dev[u],&buf);
+				if (aux && !bt10_mlo_local(m,aux,l)) {
+					/* For a non-member auxiliary AP radio where bss_mismatch would
+					 * otherwise be non-fatal, reject any row referencing g->mld,
+					 * primary_shared_ea, or any resolved/known member EA. */
+					int stray = 0;
+					if (non_member) {
+						for (j=0; j<aux->no_of_mlo_scb; j++) {
+							wl_mlo_scb_info_v1_t *q = &aux->msi[j];
+							if (bt10_zero_ea(&q->ea) && bt10_zero_ea(&q->peer_mld_addr))
+								continue;
+							if ((l->mode == WL_MLO_LINK_MODE_STA &&
+							     (!bt10_zero(&q->peer_mld_addr) || !bt10_zero(&q->ea))) ||
+							    bt10_eq(&q->peer_mld_addr,&g->mld) ||
+							    bt10_eq(&q->ea,&g->mld) ||
+							    (primary_shared_ea && bt10_mac(primary_shared_ea) &&
+							     (bt10_eq(&q->ea,primary_shared_ea) ||
+							      bt10_eq(&q->peer_mld_addr,primary_shared_ea)))) {
 								stray = 1;
 								break;
 							}
+							for (int k=0; k<m->num_links; k++) {
+								if (((g->present[k] || g->verified[k]) &&
+								     bt10_mac(&g->peer[k].ea) &&
+								     (bt10_eq(&q->ea,&g->peer[k].ea) ||
+								      bt10_eq(&q->peer_mld_addr,&g->peer[k].ea))) ||
+								    (known && bt10_mac(&known[m->mli[k].wlc_unit]) &&
+								     (bt10_eq(&q->ea,&known[m->mli[k].wlc_unit]) ||
+								      bt10_eq(&q->peer_mld_addr,&known[m->mli[k].wlc_unit])))) {
+									stray = 1;
+									break;
+								}
+							}
+							if (stray) break;
 						}
-						if (stray) break;
 					}
+					g->issue[i] = stray ? "msi_conflict" : "bss_mismatch";
+				} else if (aux) {
+					struct bt10_mlo_rows *t = &tables[replies++];
+					t->count = aux->no_of_mlo_scb; /* bounded by bt10_mlo_info */
+					memcpy(t->rows,aux->msi,t->count * sizeof(*t->rows));
+					bt10_mlo_peer(g,i,id,dev[u],aux,ea,1,NULL);
+					g->secondary[i] = g->present[i];
 				}
-				g->issue[i] = stray ? "msi_conflict" : "bss_mismatch";
-			} else if (aux) {
-				struct bt10_mlo_rows *t = &tables[replies++];
-				t->count = aux->no_of_mlo_scb; /* bounded by bt10_mlo_info */
-				memcpy(t->rows,aux->msi,t->count * sizeof(*t->rows));
-				bt10_mlo_peer(g,i,id,dev[u],aux,ea,1,NULL);
-				g->secondary[i] = g->present[i];
 			}
 		}
 		if (!g->present[i]) {

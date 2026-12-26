@@ -39,6 +39,9 @@ static char *test_wl0_ifname;
 static char *test_wl_pktfwd, *test_dhd_pktfwd;
 static char *test_taf_nv[3];
 static const char *test_nv_radio[3];
+static const char *test_nv_acs_dfs, *test_nv_psc6g;
+static const char *test_nv_user_rssi[3], *test_nv_wl_acs_dfs[3];
+static int test_re_standby_1a;
 static char *test_nv_wl_ifnames, *test_nv_wl_vifs[3], *test_nv_sta_phy;
 static const char *test_nv_re_mode, *test_nv_mlo_map, *test_nv_amas_ifname, *test_nv_sta_ifnames;
 static struct { const char *dev; const char *val; } test_nv_modes[6];
@@ -163,6 +166,14 @@ char *nvram_get(const char *name)
     if(!strcmp(name,"wl0_radio")) return (char *)test_nv_radio[0];
     if(!strcmp(name,"wl1_radio")) return (char *)test_nv_radio[1];
     if(!strcmp(name,"wl2_radio")) return (char *)test_nv_radio[2];
+    if(!strcmp(name,"acs_dfs")) return (char *)test_nv_acs_dfs;
+    if(!strcmp(name,"psc6g")) return (char *)test_nv_psc6g;
+    if(!strcmp(name,"wl0_user_rssi")) return (char *)test_nv_user_rssi[0];
+    if(!strcmp(name,"wl1_user_rssi")) return (char *)test_nv_user_rssi[1];
+    if(!strcmp(name,"wl2_user_rssi")) return (char *)test_nv_user_rssi[2];
+    if(!strcmp(name,"wl0_acs_dfs")) return (char *)test_nv_wl_acs_dfs[0];
+    if(!strcmp(name,"wl1_acs_dfs")) return (char *)test_nv_wl_acs_dfs[1];
+    if(!strcmp(name,"wl2_acs_dfs")) return (char *)test_nv_wl_acs_dfs[2];
     for(size_t i=0;i<sizeof(test_nv_modes)/sizeof(test_nv_modes[0]);i++){
         if(!test_nv_modes[i].dev) continue;
         char k[32];
@@ -260,10 +271,15 @@ int wl_ioctl(char *d,int cmd,void *v,int n)
     }
     if(cmd==WLC_GET_BSSID){
         if(test_re_mlo_mode && !strncmp(d,"wl",2) && d[2]>='0' && d[2]<='2' && !d[3]){
+            if(test_re_standby_1a && d[2]=='2'){ errno=EINVAL; return -EINVAL; }
             *(bdr_mac *)v=candidate(d[2]-'0');
             return 0;
         }
         memset(v,0,6);
+        return 0;
+    }
+    if(cmd==WLC_GET_ASSOCLIST && test_re_standby_1a && !strcmp(d,"wl2")){
+        ((maclist_t *)v)->count=0;
         return 0;
     }
     if(cmd==WLC_GET_RSSI){
@@ -396,10 +412,14 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
         return 0;
     }
     int rc=0;
+    if(test_re_mlo_mode && !strcmp(k,"sta_info") && test_re_standby_1a && !strcmp(d,"wl2")){
+        errno=EFAULT;
+        return -EFAULT;
+    }
     if(test_re_mlo_mode && !strcmp(k,"mlo")){
         uint16_t cmd=0;
         int u=(!strncmp(d,"wl",2) && d[2]>='0' && d[2]<='2' && !d[3]) ? d[2]-'0' : -1;
-        assert(u>=0 && u<2);
+        assert(u>=0 && (u<2 || (test_re_standby_1a && u==2)));
         memcpy(&cmd,in,2);
         memset(out,0,len);
         if(cmd==WL_MLO_CMD_INFO){
@@ -412,13 +432,14 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
                 m->mli[i].wlc_unit=i; m->mli[i].link_id=i;
                 m->mli[i].mode=WL_MLO_LINK_MODE_STA;
                 m->mli[i].link_addr=key(60+i);
+                m->mli[i].chspec=i==0?0x7041:i==1?0xeb32:((u==2 && test_re_standby_1a)?0x1001:0x100b);
             }
-            m->msi[0].ea=candidate(u);
+            m->msi[0].ea=(u==2 && test_re_standby_1a)?key(28):candidate(u);
             m->msi[0].peer_mld_addr=candidate(0);
             m->msi[0].scb_link_id=0;
-            m->msi[0].aid=0x022b;
+            m->msi[0].aid=0x002b;
             m->msi[0].assoc_linkid_bmp=m->msi[0].active_link_map=3;
-            m->msi[0].ttlm[0]=m->msi[0].ttlm[1]=255;
+            m->msi[0].ttlm[0]=m->msi[0].ttlm[1]=(u==2 && test_re_standby_1a)?0:255;
             return 0;
         }
         if(cmd==WL_MLO_CMD_SCB_STATS){
@@ -559,6 +580,10 @@ static void reset_case(void)
     test_wl_pktfwd=test_dhd_pktfwd=NULL;
     test_taf_nv[0]=test_taf_nv[1]=test_taf_nv[2]=NULL;
     test_nv_radio[0]=test_nv_radio[1]=test_nv_radio[2]=NULL;
+    test_nv_acs_dfs=test_nv_psc6g=NULL;
+    test_nv_user_rssi[0]=test_nv_user_rssi[1]=test_nv_user_rssi[2]=NULL;
+    test_nv_wl_acs_dfs[0]=test_nv_wl_acs_dfs[1]=test_nv_wl_acs_dfs[2]=NULL;
+    test_re_standby_1a=0;
     test_nv_wl_ifnames=test_nv_wl_vifs[0]=test_nv_wl_vifs[1]=test_nv_wl_vifs[2]=test_nv_sta_phy=NULL;
     test_nv_re_mode=test_nv_mlo_map=test_nv_amas_ifname=test_nv_sta_ifnames=NULL;
     memset(test_nv_modes,0,sizeof(test_nv_modes));
@@ -1718,7 +1743,79 @@ int main(void)
             test_scn5a_blocked_list = NULL;
             test_drvinfo_blocked_list = NULL;
         }
-        puts("PASS asus-2026.13 Stage 2 + R1-BE + R2-BE + R3-BE worker: PAN 0200 pktfwd, bss idx=-1, sta_phy_ifnames RE-guard, Scenario 5a 0-ioctl, DWB+MLO CCA+RADIO_RT wl0.1 fallback, wlX_radio=0 & full collect()/diag_peer_sample() 0-ioctl");
+        /* T17 + RE standby full-pipeline checks (asus-2026.14 Stage 2):
+         * 1) CONFIG emits acs_dfs, psc6g, wlX_user_rssi, wlX_acs_dfs (and NOT wlX_roam_rssi / wlX_dfs)
+         *    alongside CAP RADIO partial=0 -> state=done.
+         * 2) RE diag_peer_sample() with 2-of-3 MLO + standby wl2 Form 1A + chspec drift emits
+         *    INFO u=2, TABLE u=2, RE_STANDBY unit=2 state=benign_unassoc,
+         *    RE_MSI same_group_and_id_other_EA=0 sibling_primary_id_rows=1,
+         *    TID id=2 MSI_rows=0, and RE_END partial=0 across all 3 rounds! */
+        {
+            reset_case();
+            test_clients_mode=0;
+            which=TWO_LINK_MLO;
+            test_nv_re_mode="0";
+            test_nv_wl_ifnames="wl0 wl1 wl2";
+            test_nv_wl_vifs[0]="wl0.1";
+            test_nv_acs_dfs="1"; test_nv_psc6g="1";
+            test_nv_user_rssi[0]="-70"; test_nv_user_rssi[1]="-65"; test_nv_user_rssi[2]="0";
+            test_nv_wl_acs_dfs[0]="2"; test_nv_wl_acs_dfs[1]="1"; test_nv_wl_acs_dfs[2]="0";
+            memcpy(table.sta5g[1],candidate(1).octet,6);
+            memcpy(table.sta2g[1],candidate(2).octet,6);
+            memcpy(table.pap6g[1],key(60).octet,6);
+            memcpy(table.pap5g[1],key(61).octet,6);
+            memset(table.pap2g[1],0,6);
+            assert(collect(mac,job,"192.168.8.10"));
+            o=bt10_diag_read();
+            assert(o && !strcmp(value(o,"state"),"done"));
+            const char *rep=value(o,"report");
+            assert(strstr(rep," acs_dfs=1 psc6g=1") &&
+                   strstr(rep," wl0_user_rssi=-70 wl0_acs_dfs=2 ") &&
+                   strstr(rep," wl1_user_rssi=-65 wl1_acs_dfs=1 ") &&
+                   strstr(rep," wl2_user_rssi=0 wl2_acs_dfs=0 ") &&
+                   !strstr(rep,"_roam_rssi=") && !strstr(rep,"wl0_dfs=") &&
+                   !strstr(rep,"wl1_dfs=") && !strstr(rep,"wl2_dfs=") &&
+                   strstr(rep,"RADIO done GETs=") && strstr(rep," partial=0\n"));
+            json_object_put(o);
+
+            reset_case();
+            test_re_mlo_mode=1;
+            test_re_standby_1a=1;
+            test_nv_re_mode="1";
+            test_nv_amas_ifname="wl0";
+            test_nv_mlo_map="wl0";
+            test_nv_sta_ifnames="wl0 wl1 wl2";
+            test_nv_sta_phy="wl2 wl1 wl0";
+            test_nv_wl_ifnames="wl0 wl1 wl2";
+            test_nv_wl_vifs[0]="wl0.1";
+            test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="1";
+            test_nv_modes[0].dev="wl0"; test_nv_modes[0].val="wet";
+            test_nv_modes[1].dev="wl1"; test_nv_modes[1].val="wet";
+            test_nv_modes[2].dev="wl2"; test_nv_modes[2].val="wet";
+            test_nv_modes[3].dev="wl0.1"; test_nv_modes[3].val="ap";
+            write_sample("sysnet/wl0/flags","0x1003\n");
+            write_sample("sysnet/wl1/flags","0x1003\n");
+            write_sample("sysnet/wl2/flags","0x1003\n");
+            write_sample("sysnet/re_wl0_port_no","1\n");
+            write_sample("sysnet/re_wl0_state","3\n");
+            write_sample("sysnet/re_wl0_ifindex","10\n");
+            write_sample("qos",
+                "uptime_ms=1000000 ports=1\n"
+                "up dev=wl0 links=2 group=u02aabbccdd09-02aabbccdd09-3 state=regulating "
+                "coverage_pct=85 reason=hold dt_ms=2000 active_mask=3\n");
+            char *rbuf=calloc(1,DIAG_RE_LIMIT+1);
+            assert(rbuf);
+            assert(diag_peer_sample(mac,rbuf)==0);
+            assert(count_prefix(rbuf,"RE_END partial=0")==BT10_DIAG_ROUNDS &&
+                   !strstr(rbuf,"RE_END partial=1") &&
+                   strstr(rbuf,"INFO u=2 dev=wl2 band=2.4 rc=0 errno=0 ") &&
+                   strstr(rbuf,"TABLE u=2 primary_self=same") &&
+                   strstr(rbuf,"RE_STANDBY unit=2 state=benign_unassoc reason=prealloc_mld_scb") &&
+                   strstr(rbuf,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=1") &&
+                   strstr(rbuf,"TID id=2 tid_ul=0xff tid_dl=0xff MSI_rows=0 differing_masks=0 scope=bss"));
+            free(rbuf);
+        }
+        puts("PASS asus-2026.13 + asus-2026.14 Stage 2 worker: CONFIG new keys, RE standby 1A+chspec partial=0, TID isolation, PAN 0200 pktfwd, 0-ioctl pregates");
     }
     puts("PASS full worker: filtered snapshots, paired access, three rounds, raw identities, counter deltas, partial reads, topology changes, expiry and job replacement");
     return 0;

@@ -720,6 +720,7 @@ static void bdr_rows(int table)
 		bdr_eq(&root->self_mld_addr,&m->self_mld_addr)?"same":"different");
 	for (int j=0;j<m->no_of_mlo_scb;j++) {
 		bdr_row *p=&m->msi[j];
+		if (bdr_zero(&p->ea) && bdr_zero(&p->peer_mld_addr)) continue;
 		if (!bdr_target(&p->ea) && (!bdr_valid(&bdr.mld) || !bdr_eq(&p->peer_mld_addr,&bdr.mld))) continue;
 		rows++;
 		bdr_put(" MSI table=%d row=%d id=%u EA=%s peer=%s peer_class=%s aid=0x%04x amt=%u mode=%u"
@@ -862,8 +863,11 @@ static void bdr_tid(void)
 		else ids|=1u<<id;
 		for (int tab=0;tab<3;tab++) {
 			bdr_info *m=bdr.tab[tab].m;
-			for (int j=0;m && j<m->no_of_mlo_scb;j++) {
+			if (!m || bdr.not_in_mlo[tab]) continue;
+			if (bdr.sta_mode && !bdr_valid(&bdr.tab[tab].sta.ea)) continue;
+			for (int j=0;j<m->no_of_mlo_scb;j++) {
 				bdr_row *p=&m->msi[j];
+				if (bdr_zero(&p->ea) && bdr_zero(&p->peer_mld_addr)) continue;
 				if (!bdr_target(&p->ea) && !bdr_eq(&p->peer_mld_addr,&bdr.mld)) continue;
 				int own = bdr.tab[tab].id >= 0 && bdr_valid(&bdr.tab[tab].sta.ea) &&
 					bdr_eq(&p->ea, &bdr.tab[tab].sta.ea);

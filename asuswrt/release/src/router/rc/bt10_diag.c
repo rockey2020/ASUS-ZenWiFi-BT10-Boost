@@ -439,11 +439,12 @@ static void configuration(FILE *out)
         "smarthaul_enable","sh_algo_type","sh_algo_stop","sh_algo_disable_band",
         "sh_algo_anchor_band","sh_algo_cycle_ms","sh_algo_min_cnt","sh_algo_min_cycle",
         "sh_algo_txop_lo","sh_algo_txop_hi","sh_algo_retry","bt10_bh_qos","qos_enable",
-        "qos_type","qos_ibw","qos_obw","ctf_disable","fc_disable","runner_disable",NULL};
+        "qos_type","qos_ibw","qos_obw","ctf_disable","fc_disable","runner_disable",
+        "acs_dfs","psc6g",NULL};
     static const char *const wl[]={
         "radio","ifname","chanspec","bw","bw_160","bw_320","nmode_x","11ax","11be",
         "dtim","bcn","wme","wme_apsd","ampdu","amsdu","txbf","mumimo","ofdma",
-        "atf","twt","txpower","frameburst","roam_rssi","dfs","reg_mode","country_code",NULL};
+        "atf","twt","txpower","frameburst","user_rssi","acs_dfs","reg_mode","country_code",NULL};
     struct utsname u;
     if(!uname(&u)) fprintf(out,"SYSTEM kernel=%s arch=%s\n",u.release,u.machine);
     fprintf(out,"ACCEL archer_module=%d pktflow_module=%d module_presence_only=1\n",

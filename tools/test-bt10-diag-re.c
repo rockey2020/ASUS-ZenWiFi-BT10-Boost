@@ -40,9 +40,27 @@ enum test {
     UPLINK_WIRED,UPLINK_ONBOARDING,
     UPLINK_REAL_FAIL,BHD_DISABLED,
     RADIO2_OFF_DOWN,RADIO2_OFF_UP_ADV,IFACE2_DOWN_LISTED,
-    IFACE2_DOWN_UNLISTED,IFACE2_DRVINFO_FAIL,RADIO0_PRIMARY_OFF
+    IFACE2_DOWN_UNLISTED,IFACE2_DRVINFO_FAIL,RADIO0_PRIMARY_OFF,
+    /* asus-2026.14 Stage 2 18-group RE scenarios */
+    T01_STANDBY_1A,T01_STANDBY_ENOENT,T01_STANDBY_V8_UNASSOC,
+    T01E_AID0,T01E_ACTIVE0,T01E_ASSOC0_SID0,T01B_ZERO_INIT,
+    T02_CHSPEC_1A_1C,T02_CHSPEC_1B_1C,T02_INACTIVE_EMPTY,
+    T04_NON_U0_S1,T04_NON_U0_S2,
+    T06_SELF_MLD_TAMPER,T06_INACTIVE_WITH_ROW,T06_FOREIGN_M,
+    T06_MCAST_EA,T06_LOCAL_EA,T06_PARENT_MLD_EA,
+    T07_AID14_MISMATCH,T07_1B_NONZERO_AID,
+    T08_WRONG_SID2,T08_ASSOC_SELF_BIT,T08_ACTIVE_SELF_BIT,
+    T09_STA_ASSOC_SET,T09_STA_EIO,T09_STA_GENERIC_NEG1,
+    T10_TWO_NONZERO_ROWS,T10_CROSS_RADIO_EA_C2,
+    T12_RE_1OF3_DEGRADED,
+    T13_T14_TID_ISOLATION,
+    T15_EVIDENCE_C1,T15_EVIDENCE_C2,T15_EVIDENCE_C3,T15_EVIDENCE_C4,
+    T15_EVIDENCE_C5_AID,T15_EVIDENCE_C5_ASSOC
 };
 static enum test scenario;
+static int is_s14_scn(void) { return scenario >= T01_STANDBY_1A; }
+static int is_t04_scn(void) { return scenario == T04_NON_U0_S1 || scenario == T04_NON_U0_S2; }
+static int is_t15_scn(void) { return scenario >= T15_EVIDENCE_C1 && scenario <= T15_EVIDENCE_C5_ASSOC; }
 static unsigned re_drvinfo_hits[3], re_flag_fopen_hits[3], re_ioctl_hits[3];
 static int re_radio_is_off(int u)
 {
@@ -72,7 +90,8 @@ static int is_two_link_unassoc_scn(void)
            scenario==RADIO2_OFF_DOWN || scenario==RADIO2_OFF_UP_ADV ||
            scenario==IFACE2_DOWN_LISTED || scenario==IFACE2_DOWN_UNLISTED ||
            scenario==IFACE2_DRVINFO_FAIL ||
-           is_zero_bssid_scn() || is_assoc_empty_scn();
+           is_zero_bssid_scn() || is_assoc_empty_scn() ||
+           (is_s14_scn() && !is_t15_scn() && !is_t04_scn() && scenario!=T12_RE_1OF3_DEGRADED);
 }
 static FILE *test_fopen(const char *path,const char *mode)
 {
@@ -87,7 +106,7 @@ static FILE *test_fopen(const char *path,const char *mode)
     }
     assert(!strncmp(path,"/sys/class/net/",15) && !strcmp(mode,"r"));
     if(strstr(path,"brif/") && (scenario==NO_BRIDGE ||
-       (!strstr(path,"brif/wl0/") && scenario!=SEPARATE))) return NULL;
+       (is_t04_scn() ? !strstr(path,"brif/wl1/") : (!strstr(path,"brif/wl0/") && scenario!=SEPARATE)))) return NULL;
     static char normal[]="3\n";
     return fmemopen(normal,sizeof(normal),"r");
 }
@@ -156,8 +175,8 @@ char *nvram_get(const char *name)
     if(!strcmp(name,"wl0_radio")) return re_radio_is_off(0)?"0":"1";
     if(!strcmp(name,"wl1_radio")) return re_radio_is_off(1)?"0":"1";
     if(!strcmp(name,"wl2_radio")) return re_radio_is_off(2)?"0":"1";
-    if(!strcmp(name,"amas_ifname")) return scenario==NO_AMAS?"wan0":"wl0";
-    if(!strcmp(name,"mlo_map")) return scenario==NO_MAP?"wl9":is_real_apsta()?"wl0":"wl1";
+    if(!strcmp(name,"amas_ifname")) return scenario==NO_AMAS?"wan0":is_t04_scn()?"wl1":"wl0";
+    if(!strcmp(name,"mlo_map")) return scenario==NO_MAP?"wl9":is_t04_scn()?"wl1":is_real_apsta()?"wl0":"wl1";
     if(!strcmp(name,"bt10_bh_qos")) return scenario==BHD_DISABLED?"0":"1";
     if(!strcmp(name,"no_service")) return "0";
     assert(!strcmp(name,"sta_ifnames") || !strcmp(name,"sta_phy_ifnames"));
@@ -179,6 +198,11 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
         assert(len==6 && !(scenario==SINGLE && u));
         bssid_count[u]++;
         if(is_zero_bssid_scn() && u==2){ memset(buf,0,6); return 0; }
+        if(is_t04_scn() && u==0){ errno=EINVAL; return -EINVAL; }
+        if(scenario==T12_RE_1OF3_DEGRADED && (u==1 || u==2)){ errno=EINVAL; return -EINVAL; }
+        if(is_s14_scn() && !is_t04_scn() && !is_t15_scn() && scenario!=T12_RE_1OF3_DEGRADED && u==2){
+            errno=EINVAL; return -EINVAL;
+        }
         if((scenario==IDLE || is_assoc_empty_scn()) && u==2) return -1;
         if((scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE ||
             scenario==TWO_LINK_BAD_EA_MSI_RE ||
@@ -193,8 +217,11 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
                          scenario==TWO_LINK_MLO_RE ||
                          scenario==THREE_LINK_FAULT_RE || scenario==TWO_LINK_BAD_EA_MSI_RE ||
                          scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE ||
-                         scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE)) ||
-               (u==1 && (scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL)));
+                         scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE ||
+                         (is_s14_scn() && !is_t04_scn() && !is_t15_scn()))) ||
+               (u==0 && is_t04_scn()) ||
+               (u==1 && (scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL ||
+                         scenario==T12_RE_1OF3_DEGRADED)));
         if(scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL ||
            scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE ||
            scenario==TWO_LINK_BAD_EA_MSI_RE ||
@@ -230,6 +257,28 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
     memset(out,0,len);
     if(!strcmp(name,"sta_info")){
         sta_info_t *v=out;
+        if(is_s14_scn() && !is_t15_scn() &&
+           ((is_t04_scn() && u==0) ||
+            (scenario==T12_RE_1OF3_DEGRADED && (u==1 || u==2)) ||
+            (!is_t04_scn() && scenario!=T12_RE_1OF3_DEGRADED && u==2))){
+            assert(size==6);
+            int expected_id = (scenario==T12_RE_1OF3_DEGRADED && u==1) ? 27 : 28;
+            assert(((unsigned char *)req)[5]==expected_id);
+            sta_gets++;
+            if(scenario==T09_STA_EIO){ errno=EIO; return -EIO; }
+            if(scenario==T09_STA_GENERIC_NEG1){ errno=0; return -1; }
+            if(scenario==T09_STA_ASSOC_SET){
+                v->ver=8; v->len=sizeof(*v); v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
+                v->aid=0xc02a; v->in=seconds; v->ea=addr(expected_id); v->peer_mld=addr(16);
+                return 0;
+            }
+            if(scenario==T01_STANDBY_V8_UNASSOC){
+                v->ver=8; v->len=sizeof(*v); v->flags=0; v->ea=addr(expected_id);
+                return 0;
+            }
+            if(scenario==T01_STANDBY_ENOENT){ errno=ENOENT; return -ENOENT; }
+            errno=EFAULT; return -EFAULT;
+        }
         int want=(scenario==MSI_FALLBACK_LOCAL && u==1) ? 66 : 16+u;
         assert(size==6 && ((unsigned char *)req)[5]==want);
         if(u==2 && (scenario==ZERO_BSSID_STA_FAIL || scenario==ASSOC_EMPTY_STA_FAIL))
@@ -239,7 +288,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         v->aid=0xc02a;v->in=seconds;
         v->ea=addr(want);
         if(is_real_apsta()){
-            v->peer_mld=addr(16);
+            v->peer_mld=is_t04_scn() ? addr(17) : addr(16);
             if(!u) v->rspec_map_aap[0]=EHT_RSPEC(11,2)|WL_RSPEC_BW_160MHZ|
                 EHT_GI_TO_RSPEC(WL_RSPEC_EHT_2x_LTF_GI_0_8us);
         }
@@ -250,7 +299,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         v->tx_pkts_retries=5*seconds;
         if(!u && scenario==RESTART) v->tx_pkts_total=0;
         if(!u && scenario==CHANGED_AID) v->aid++;
-        if(u==1 && scenario==STA_WRONG) v->ea=addr(91);
+        if(u==1 && (scenario==STA_WRONG || scenario==T15_EVIDENCE_C4)) v->ea=addr(91);
         if(u==1 && scenario==WRONG_MLD) v->peer_mld=addr(33);
         if(u==1 && scenario==NO_STATS) v->flags&=~WL_STA_SCBSTATS;
         if(u==1 && scenario==BAD_STA_LEN) v->len=offsetof(sta_info_t,peer_mld);
@@ -276,6 +325,93 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         assert(size==8 && len==16384);
         if(scenario==PARTIAL_INFO && u==2) return -1;
         if(scenario==ZERO_BSSID_MLO_FAIL && u==2) return -1;
+        if(is_s14_scn()){
+            bdr_mac pmld = is_t04_scn() ? addr(17) : addr(16);
+            unsigned amap = is_t04_scn() ? 6 : scenario==T12_RE_1OF3_DEGRADED ? 1 : is_t15_scn() ? 7 : 3;
+            unsigned sstar = scenario==T04_NON_U0_S1 ? 1 : scenario==T04_NON_U0_S2 ? 2 : 0;
+            int sb_u = is_t04_scn() ? 0 : 2;
+            m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
+            m->self_mld_addr=addr(64);
+            for(int i=0;i<3;i++){
+                m->mli[i].wlc_unit=i; m->mli[i].link_id=i;
+                m->mli[i].mode=WL_MLO_LINK_MODE_STA;
+                m->mli[i].link_addr=addr(65+i);
+                m->mli[i].chspec=i==0?0x7041:i==1?0xeb32:0x100b;
+            }
+            if(is_t15_scn()){
+                m->no_of_mlo_scb=1;
+                bdr_row *s=&m->msi[0];
+                s->ea=addr(16+u); s->peer_mld_addr=pmld; s->aid=42;
+                s->scb_link_id=0; s->assoc_linkid_bmp=s->active_link_map=7;
+                s->ttlm[0]=s->ttlm[1]=255;
+                if(scenario==T15_EVIDENCE_C1 && u==0){
+                    m->no_of_mlo_scb=2;
+                    m->msi[1]=*s; m->msi[1].ea=addr(88);
+                } else if(scenario==T15_EVIDENCE_C2 && u==1){
+                    s->ea=addr(18); /* impersonate wl2's EA on wl1 */
+                } else if(scenario==T15_EVIDENCE_C3 && u==2){
+                    s->scb_link_id=1; /* usurp non-primary link_id=1 */
+                } else if(scenario==T15_EVIDENCE_C5_AID && u==1){
+                    s->aid=43; /* aid14 mismatch */
+                } else if(scenario==T15_EVIDENCE_C5_ASSOC && u==1){
+                    s->assoc_linkid_bmp=1; /* missing bit 1 */
+                }
+                m->len=offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row);
+                return 0;
+            }
+            if(scenario==T12_RE_1OF3_DEGRADED && u==1){
+                m->no_of_mlo_scb=1;
+                bdr_row *s=&m->msi[0];
+                s->ea=addr(27); s->peer_mld_addr=pmld; s->aid=42;
+                s->scb_link_id=0; s->assoc_linkid_bmp=1; s->active_link_map=1;
+                s->ttlm[0]=s->ttlm[1]=0;
+                m->len=offsetof(bdr_info,msi)+sizeof(bdr_row);
+                return 0;
+            }
+            if(u==sb_u){
+                if(scenario==T02_INACTIVE_EMPTY){
+                    m->mlo_active=0; m->num_links=0; m->no_of_mlo_scb=0;
+                    m->len=offsetof(bdr_info,msi);
+                    return 0;
+                }
+                if(scenario==T02_CHSPEC_1A_1C || scenario==T02_CHSPEC_1B_1C || scenario==T12_RE_1OF3_DEGRADED)
+                    m->mli[u].chspec^=0x000a;
+                if(scenario==T06_SELF_MLD_TAMPER) m->self_mld_addr.octet[5]^=0x33;
+                if(scenario==T06_INACTIVE_WITH_ROW) m->mlo_active=0;
+                int idx = (scenario==T02_CHSPEC_1A_1C || scenario==T02_CHSPEC_1B_1C) ? 1 : 0;
+                m->no_of_mlo_scb = (scenario==T02_CHSPEC_1A_1C || scenario==T02_CHSPEC_1B_1C) ? 3 :
+                                   (scenario==T10_TWO_NONZERO_ROWS) ? 2 : 1;
+                bdr_row *s=&m->msi[idx];
+                s->ea=addr(28); s->peer_mld_addr=pmld; s->aid=42;
+                s->scb_link_id=sstar; s->assoc_linkid_bmp=amap; s->active_link_map=amap;
+                s->ttlm[0]=s->ttlm[1]=(scenario==T13_T14_TID_ISOLATION)?0:255;
+                if(scenario==T01E_AID0) s->aid=0;
+                else if(scenario==T01E_ACTIVE0) s->active_link_map=0;
+                else if(scenario==T01E_ASSOC0_SID0){ s->assoc_linkid_bmp=0; s->active_link_map=0; s->scb_link_id=0; s->aid=0; }
+                else if(scenario==T01B_ZERO_INIT || scenario==T02_CHSPEC_1B_1C || scenario==T12_RE_1OF3_DEGRADED){
+                    memset(s,0,sizeof(*s)); s->ea=addr(28);
+                } else if(scenario==T06_FOREIGN_M){ s->peer_mld_addr=addr(89); }
+                else if(scenario==T06_MCAST_EA){ s->ea=(bdr_mac){{0x01,0x00,0x5e,0x00,0x00,0x01}}; }
+                else if(scenario==T06_LOCAL_EA){ s->ea=addr(67); }
+                else if(scenario==T06_PARENT_MLD_EA){ s->ea=pmld; }
+                else if(scenario==T07_AID14_MISMATCH){ s->aid=43; }
+                else if(scenario==T07_1B_NONZERO_AID){ memset(s,0,sizeof(*s)); s->ea=addr(28); s->aid=42; }
+                else if(scenario==T08_WRONG_SID2){ s->scb_link_id=2; }
+                else if(scenario==T08_ASSOC_SELF_BIT){ s->assoc_linkid_bmp=7; }
+                else if(scenario==T08_ACTIVE_SELF_BIT){ s->active_link_map=7; }
+                else if(scenario==T10_TWO_NONZERO_ROWS){ m->msi[1]=*s; m->msi[1].ea=addr(29); }
+                else if(scenario==T10_CROSS_RADIO_EA_C2){ s->ea=addr(17); }
+                m->len=offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row);
+                return 0;
+            }
+            m->no_of_mlo_scb=1;
+            bdr_row *s=&m->msi[0];
+            s->ea=addr(16+u); s->peer_mld_addr=pmld; s->aid=42;
+            s->scb_link_id=sstar; s->assoc_linkid_bmp=s->active_link_map=amap;
+            s->ttlm[0]=s->ttlm[1]=255;
+            m->len=offsetof(bdr_info,msi)+sizeof(bdr_row);
+            return 0;
+        }
         if(is_real_apsta()){
             int rows = 1;
             if(u==2 && (scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE ||
@@ -360,8 +496,10 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         unsigned x=((unsigned char *)req)[9];
         if(is_real_apsta()){
             if(scenario==STA_UNSUP){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
-            if(u!=0){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
-            if(x!=16){ errno=EFAULT; return -EFAULT; }
+            int prim_u = is_t04_scn() ? 1 : 0;
+            unsigned prim_x = is_t04_scn() ? 17 : 16;
+            if(u!=prim_u){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
+            if(x!=prim_x){ errno=EFAULT; return -EFAULT; }
             s->ver=2;s->len=sizeof(*s);
             memset(&s->mld_addr,0,6);
             s->active_link_bmp=0;
@@ -375,7 +513,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         return 0;
     }
     if(is_real_apsta()){
-        assert(cmd==WL_MLO_CMD_TID_MAP && u==0 && !maps++);
+        int prim_u = is_t04_scn() ? 1 : 0;
+        assert(cmd==WL_MLO_CMD_TID_MAP && u==prim_u && !maps++);
         wl_mlo_t2l_map_iov_t *v=out;
         v->version=1;
         if(scenario==TID_DEFAULT){
@@ -415,17 +554,25 @@ static void queue(void)
     fprintf(f,"uptime_ms=%ld ports=%d\n",(seconds-(scenario==STALE?10:1))*1000,
         scenario==SEPARATE?4:2);
     fputs("node mac=SECRET\ndown dev=wds1.2 links=2 group=SECRET\n",f);
-    for(int i=0;i<(scenario==SEPARATE?3:1);i++)
+    for(int i=0;i<(scenario==SEPARATE?3:1);i++){
+        int dev_u = is_t04_scn() ? 1 : i;
+        int nlinks = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED) ? 1 :
+                     (is_two_link_unassoc_scn() || is_t04_scn()) ? 2 : 3;
+        int gmask = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED) ? 1 :
+                    is_t04_scn() ? 6 : is_two_link_unassoc_scn() ? 3 : 7;
+        int amask = (scenario==SINGLE || scenario==T12_RE_1OF3_DEGRADED) ? 1 :
+                    is_t04_scn() ? 6 : is_two_link_unassoc_scn() ? 3 :
+                    scenario==WRONG_MASK ? 8 : scenario==ACTIVE_SUBSET ? 5 : 7;
+        const char *b0 = scenario==OLD_QUEUE ? "98" : is_t04_scn() ? "11" : "10";
+        const char *gmld = scenario==SINGLE ? "000000000000" :
+                           scenario==DIFFERENT ? "020304050699" :
+                           is_t04_scn() ? "020304050611" :
+                           is_real_apsta() ? "020304050610" : "020304050620";
         fprintf(f,"up dev=wl%d links=%d group=u0203040506%s-%s-%d state=regulating "
             "coverage_pct=85 reason=hold dt_ms=2000 q_bytes=123 tx_bytes=144 rtt_us=2000 "
-            "active_mask=%d cov30=84 cov_n=8 share_pct=25 filled=0 direct=0 token=SECRET\n",i,
-            scenario==SINGLE?1:is_two_link_unassoc_scn()?2:3,
-            scenario==OLD_QUEUE?"98":"10",
-            scenario==SINGLE?"000000000000":scenario==DIFFERENT?"020304050699":
-            is_real_apsta()?"020304050610":"020304050620",
-            scenario==SINGLE?1:is_two_link_unassoc_scn()?3:7,
-            scenario==SINGLE?1:is_two_link_unassoc_scn()?3:
-            scenario==WRONG_MASK?8:scenario==ACTIVE_SUBSET?5:7);
+            "active_mask=%d cov30=84 cov_n=8 share_pct=25 filled=0 direct=0 token=SECRET\n",
+            dev_u,nlinks,b0,gmld,gmask,amask);
+    }
     assert(!fclose(f) && !chmod("queue",0600));
 }
 static char report[49152];
@@ -497,7 +644,8 @@ int main(void)
         strstr(report,"scope=bss") && strstr(report,"selected_units=0x1") &&
         strstr(report,"MAP_AAP_PHY slot0=11:2:800/-") &&
         strstr(report,"BS_DATA u=0 EA=02:03:04:05:06:10 throughput=4567890 acked=300") &&
-        strstr(report,"RE_MSI unit=1 EA_rows=1 duplicate_in_table=0 other_id=1 primary_id_hits=1"));
+        strstr(report,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=2") &&
+        strstr(report,"RE_MSI unit=1 EA_rows=1 duplicate_in_table=0 other_id=1 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=0"));
     sample(STA_UNSUP,1,0,"expected=sta-unsupported");
     sample(TID_DEFAULT,1,0,"TID_DEFAULT all_tids=0xff scope=bss");
     sample(MSI_FALLBACK,1,0,"PARENT unit=1 source=MSI_fallback BSSID=02:03:04:05:06:11");
@@ -514,12 +662,12 @@ int main(void)
     assert(strstr(report,"RE_PATH connected_units=0x3 verified_STA_units=0x3") && strstr(report,"RE_END partial=0"));
     sample(THREE_LINK_FAULT_RE,1,1,"RE_END partial=1");
     sample(TWO_LINK_BAD_EA_MSI_RE,1,1,"RE_END partial=1");
-    assert(!strstr(report,"status=not-in-mlo"));
+    assert(sta_gets==2 && !strstr(report,"status=not-in-mlo"));
     sample(TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE,1,1,"RE_END partial=1");
-    assert(!strstr(report,"status=not-in-mlo"));
+    assert(sta_gets==2 && !strstr(report,"status=not-in-mlo"));
     sample(TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE,1,1,"RE_END partial=1");
-    assert(!strstr(report,"status=not-in-mlo"));
-    /* [R3-C-P2-1] ZERO_BSSID & ASSOC_EMPTY paths: clean empty passes, any malformed/stray/dup/trunc/fail sets partial=1 */
+    assert(sta_gets==2 && !strstr(report,"status=not-in-mlo"));
+    /* [R3-C-P2-1] + T16: ZERO_BSSID & ASSOC_EMPTY paths preserve RE_END partial=1 and 0 sta_info calls on structural rejects */
     sample(ZERO_BSSID_CLEAN,1,0,"RE_END partial=0");
     assert(strstr(report,"PARENT unit=2 bssid_rc=0 status=not_associated") &&
            strstr(report,"selected_units=0x1"));
@@ -528,6 +676,8 @@ int main(void)
         assert(strstr(report,"status=not_associated") &&
                strstr(report,"selected_units=0x1") &&
                !strstr(report,"rejected_up=1"));
+        if(sc!=ZERO_BSSID_STA_FAIL && sc!=ASSOC_EMPTY_STA_FAIL)
+            assert(sta_gets==2);
     }
     sample(UPLINK_WIRED,1,0,"RE_BHD fresh=1 uplink dev=eth1 reason=wired detail=fdb");
     sample(UPLINK_ONBOARDING,1,0,"RE_BHD fresh=1 uplink dev=none reason=onboarding detail=cfg_group_or_setup");
@@ -549,6 +699,81 @@ int main(void)
     sample(RADIO0_PRIMARY_OFF,1,1,"PARENT unit=0 dev=wl0 skipped=radio_disabled");
     assert(re_flag_fopen_hits[0]==0 && re_drvinfo_hits[0]==0 && re_ioctl_hits[0]==0 &&
            strstr(report,"RE_END partial=1"));
-    puts("PASS RE: primary and per-STA queues, 2-link MLO partial=0, radio/iface pregate 0-ioctl, uplink wired/onboarding exemption, bhd disabled, strict fault detection");
+
+    /* asus-2026.14 Stage 2 RE 18-group adversarial suite (T01..T16): */
+    /* T01, T01E, T01B positive mirrors */
+    sample(T01_STANDBY_1A,1,0,"RE_END partial=0");
+    assert(strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=prealloc_mld_scb") &&
+           strstr(report,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=1") &&
+           strstr(report,"INFO u=2 dev=wl2 band=2.4 rc=0") &&
+           strstr(report,"TABLE u=2 primary_self=same") &&
+           strstr(report,"RE_BHD selected_units=0x1"));
+    sample(T01_STANDBY_ENOENT,1,0,"RE_END partial=0");
+    sample(T01_STANDBY_V8_UNASSOC,1,0,"RE_END partial=0");
+    sample(T01E_AID0,1,0,"RE_END partial=0");
+    sample(T01E_ACTIVE0,1,0,"RE_END partial=0");
+    sample(T01E_ASSOC0_SID0,1,0,"RE_END partial=0");
+    sample(T01B_ZERO_INIT,1,0,"RE_END partial=0");
+    assert(strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=zero_init_scb"));
+
+    /* T02: Report B mirror (1F-chspec + 1A/1B/1C + 1F-inactive-empty) */
+    sample(T02_CHSPEC_1A_1C,1,0,"RE_END partial=0");
+    assert(strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=prealloc_mld_scb") &&
+           strstr(report,"same_group_and_id_other_EA=0 sibling_primary_id_rows=1"));
+    sample(T02_CHSPEC_1B_1C,1,0,"RE_END partial=0");
+    assert(strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=zero_init_scb"));
+    sample(T02_INACTIVE_EMPTY,1,0,"RE_END partial=0");
+    assert(strstr(report,"RE_STANDBY unit=2 state=inactive_empty reason=mlo_inactive_empty") &&
+           strstr(report,"INFO u=2 dev=wl2 band=2.4 rc=0 errno=0 ") &&
+           strstr(report,"links=0 rows=0"));
+
+    /* T04: Non-unit=0 primary (wl1+wl2 connected, wl0 standby, s*=1 and s*=2) */
+    sample(T04_NON_U0_S1,1,0,"RE_END partial=0");
+    assert(strstr(report,"RE_STANDBY unit=0 state=benign_unassoc reason=prealloc_mld_scb") &&
+           strstr(report,"RE_MSI unit=1 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=1") &&
+           strstr(report,"RE_BHD selected_units=0x2"));
+    sample(T04_NON_U0_S2,1,0,"RE_END partial=0");
+    assert(strstr(report,"RE_STANDBY unit=0 state=benign_unassoc reason=prealloc_mld_scb") &&
+           strstr(report,"RE_MSI unit=2 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=1") &&
+           strstr(report,"RE_BHD selected_units=0x2"));
+
+    /* T06..T10: Fail-Closed standby rejections (0 sta_info calls for structural rejects!) */
+    for(enum test sc=T06_SELF_MLD_TAMPER; sc<=T10_CROSS_RADIO_EA_C2; sc++){
+        sample(sc,1,1,"RE_END partial=1");
+        assert(strstr(report,"RE_STANDBY unit=2 state=conflict"));
+        if(sc < T09_STA_ASSOC_SET || sc > T09_STA_GENERIC_NEG1)
+            assert(sta_gets==2);
+    }
+
+    /* T12: RE 1-of-3 single-link degradation with both wl1 & wl2 standby */
+    sample(T12_RE_1OF3_DEGRADED,1,0,"RE_END partial=0");
+    assert(strstr(report,"RE_STANDBY unit=1 state=benign_unassoc reason=prealloc_mld_scb") &&
+           strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=zero_init_scb") &&
+           strstr(report,"RE_PATH connected_units=0x1 verified_STA_units=0x1"));
+
+    /* T13/T14: INFO u=2 / TABLE u=2 visible AND bdr_tid() TID MSI_rows/differing_masks unpolluted */
+    sample(T13_T14_TID_ISOLATION,1,0,"RE_END partial=0");
+    assert(strstr(report,"INFO u=2 dev=wl2 band=2.4 rc=0 errno=0 ") &&
+           strstr(report,"TABLE u=2 primary_self=same") &&
+           strstr(report,"TID id=0 tid_ul=0xff tid_dl=0xff MSI_rows=1 differing_masks=0 scope=bss") &&
+           strstr(report,"TID id=1 tid_ul=0xff tid_dl=0xff MSI_rows=1 differing_masks=0 scope=bss") &&
+           strstr(report,"TID id=2 tid_ul=0xff tid_dl=0xff MSI_rows=0 differing_masks=0 scope=bss") &&
+           strstr(report,"TID_CHECK link_ids=0x7 invalid_ids=0 conflicting_masks=0"));
+
+    /* T15: dre_evidence C1/C2/C3/C4/C5 conflict injections -> same_group_and_id_other_EA >= 1 */
+    sample(T15_EVIDENCE_C1,1,0,"RE_MSI unit=0 ");
+    assert(strstr(report,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=1 sibling_primary_id_rows=2"));
+    sample(T15_EVIDENCE_C2,1,0,"RE_MSI unit=0 ");
+    assert(strstr(report,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=1 sibling_primary_id_rows=1"));
+    sample(T15_EVIDENCE_C3,1,0,"RE_MSI unit=1 ");
+    assert(strstr(report,"RE_MSI unit=1 EA_rows=1 duplicate_in_table=0 other_id=1 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=1 sibling_primary_id_rows=0"));
+    sample(T15_EVIDENCE_C4,1,1,"RE_MSI unit=0 ");
+    assert(strstr(report,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=1 sibling_primary_id_rows=1"));
+    sample(T15_EVIDENCE_C5_AID,1,0,"RE_MSI unit=0 ");
+    assert(strstr(report,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=1 sibling_primary_id_rows=1"));
+    sample(T15_EVIDENCE_C5_ASSOC,1,0,"RE_MSI unit=0 ");
+    assert(strstr(report,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=1 sibling_primary_id_rows=1"));
+
+    puts("PASS RE: primary and per-STA queues, 2-link MLO partial=0, 18-group standby/evidence/TID-isolation/non-u0/T15/T16, radio/iface pregate 0-ioctl, uplink wired/onboarding exemption, bhd disabled, strict fault detection");
     return 0;
 }

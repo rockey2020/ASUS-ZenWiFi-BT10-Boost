@@ -129,40 +129,256 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
     else bdr.partial=1;
 }
 
-/* Fallback for MLO aux STA radios if WLC_GET_BSSID failed despite an active
- * driver MSI row for the verified parent MLD. Read-only and bounded.
- * Returns 0 on clean empty/recovered result, -1 on any malformed/stray row. */
-static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *parent_mld)
+/* Verify local MLD identity for an unassociated standby STA radio (P2),
+ * matching bt10_mlo_local_ex(..., allow_chspec_drift=1) in bt10_mlo.h. */
+static int dre_standby_local_ok(const bdr_info *root,const bdr_info *aux,int u,int *id_out)
+{
+    const wl_mlo_link_info_v1_t *rl=NULL;
+    int rn=0, an=0;
+    if(!root || !aux || root->enab!=1 || root->mlo_active!=1 ||
+       aux->enab!=1 || aux->mlo_active!=1 ||
+       aux->mld_unit!=root->mld_unit || !bdr_valid(&root->self_mld_addr) ||
+       !bdr_eq(&aux->self_mld_addr,&root->self_mld_addr))
+        return 0;
+    for(int i=0;i<root->num_links;i++){
+        const wl_mlo_link_info_v1_t *l=&root->mli[i];
+        if(l->wlc_unit!=u) continue;
+        if(rn++ || l->bsscfg_unit || l->link_id>=8 ||
+           l->mode!=WL_MLO_LINK_MODE_STA || !bdr_valid(&l->link_addr))
+            return 0;
+        rl=l;
+    }
+    if(rn!=1 || !rl) return 0;
+    for(int i=0;i<aux->num_links;i++){
+        const wl_mlo_link_info_v1_t *x=&aux->mli[i];
+        if(x->link_id!=rl->link_id){
+            if(x->wlc_unit==rl->wlc_unit || bdr_eq(&x->link_addr,&rl->link_addr))
+                return 0;
+            continue;
+        }
+        if(x->wlc_unit!=rl->wlc_unit || x->bsscfg_unit!=0 ||
+           x->mode!=WL_MLO_LINK_MODE_STA || !bdr_eq(&x->link_addr,&rl->link_addr))
+            return 0;
+        an++;
+    }
+    if(an!=1) return 0;
+    if(id_out) *id_out=(int)rl->link_id;
+    return 1;
+}
+
+static int dre_root_anchor(const struct dre_path *p,const bdr_mac *parent_mld,
+                           const bdr_info **root_out,unsigned *assoc_out,
+                           unsigned *s_star_out,unsigned *active_out,uint16_t *aid_out)
+{
+    int au=(p->map>=0 && (p->connected&(1u<<p->map)) && bdr.tab[p->map].m) ? p->map : p->primary;
+    const bdr_info *root=(au>=0 && au<3) ? bdr.tab[au].m : NULL;
+    int aid_link=-1, rn=0;
+    if(!root || root->enab!=1 || root->mlo_active!=1) return 0;
+    for(int i=0;i<root->num_links;i++){
+        const wl_mlo_link_info_v1_t *l=&root->mli[i];
+        if(l->wlc_unit!=au) continue;
+        if(rn++ || l->bsscfg_unit || l->link_id>=8 || l->mode!=WL_MLO_LINK_MODE_STA) return 0;
+        aid_link=(int)l->link_id;
+    }
+    if(rn!=1 || aid_link<0) return 0;
+    const bdr_row *anchor_row=NULL;
+    for(int j=0;j<root->no_of_mlo_scb;j++){
+        const bdr_row *r=&root->msi[j];
+        if(bdr_zero(&r->ea) && bdr_zero(&r->peer_mld_addr)) continue;
+        if(!bdr_eq(&r->peer_mld_addr,parent_mld) &&
+           (!bdr_valid(&bdr.tab[au].sta.ea) || !bdr_eq(&r->ea,&bdr.tab[au].sta.ea)))
+            continue;
+        if(bdr_valid(&bdr.tab[au].sta.ea) && !bdr_eq(&r->ea,&bdr.tab[au].sta.ea))
+            continue;
+        if(anchor_row) return 0;
+        anchor_row=r;
+    }
+    if(!anchor_row || !anchor_row->assoc_linkid_bmp ||
+       !(anchor_row->assoc_linkid_bmp & (1u << aid_link)) ||
+       anchor_row->scb_link_id>=MAX_MLO_LINKS ||
+       !(anchor_row->assoc_linkid_bmp & (1u << anchor_row->scb_link_id)))
+        return 0;
+    if(root_out) *root_out=root;
+    if(assoc_out) *assoc_out=anchor_row->assoc_linkid_bmp;
+    if(s_star_out) *s_star_out=anchor_row->scb_link_id;
+    if(active_out) *active_out=anchor_row->active_link_map;
+    if(aid_out) *aid_out=anchor_row->aid;
+    return 1;
+}
+
+static int dre_root_link_id(const bdr_info *root,int u)
+{
+    int id=-1;
+    if(!root) return -1;
+    for(int i=0;i<root->num_links;i++){
+        if(root->mli[i].wlc_unit!=u) continue;
+        if(id>=0 || root->mli[i].link_id>=8) return -1;
+        id=(int)root->mli[i].link_id;
+    }
+    for(int i=0;i<root->num_links;i++)
+        if(root->mli[i].wlc_unit!=u && root->mli[i].link_id==id) return -1;
+    return id;
+}
+
+static void dre_emit_info(int u,const bdr_info *m,int rc,int err)
 {
     struct bdr_table *t=&bdr.tab[u];
-    bdr_info *m=(void *)t->raw.bytes;
-    bdr_mac ea={{0}};
-    int hits=0;
-    if(bdr_mlo(u,NULL,m,sizeof(t->raw)) || m->ver!=WL_MLO_INFO_VER_1 ||
-       m->len>sizeof(t->raw) || !m->num_links || m->num_links>3 ||
+    bdr_put("INFO u=%d dev=%s band=%s rc=%d errno=%d ",u,t->dev,u==0?"6":u==1?"5":"2.4",rc,err);
+    if(rc){
+        bdr_put("unavailable\n");
+        return;
+    }
+    if(m->ver!=WL_MLO_INFO_VER_1 || m->len>sizeof(t->raw) ||
+       m->len<offsetof(bdr_info,msi) || m->num_links>3 ||
        m->no_of_mlo_scb>WL_MAX_MLO_SCB ||
-       m->len<offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row))
+       m->len<offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row) ||
+       (!m->num_links && m->mlo_active)){
+        bdr_put("invalid-layout version=%u len=%u\n",m->ver,m->len);
+        return;
+    }
+    bdr_put("version=%u len=%u flags=0x%x self_mld=" MAC_FMT
+            " mld_unit=%u enabled=%u active=%u linkup=0x%x links=%u rows=%u\n",
+            m->ver,m->len,m->flags,MAC_ARG(m->self_mld_addr.octet),m->mld_unit,m->enab,
+            m->mlo_active,m->linkup_mlc_wlc_up_bm,m->num_links,m->no_of_mlo_scb);
+    for(int j=0;j<m->num_links;j++){
+        const wl_mlo_link_info_v1_t *l=&m->mli[j];
+        bdr_put(" MLI table=%d id=%u unit=%u bss=%u mode=%u BSSID=" MAC_FMT
+                " chanspec=0x%04x bss_chg=%u chan_count=%u\n",
+                u,l->link_id,l->wlc_unit,l->bsscfg_unit,l->mode,MAC_ARG(l->link_addr.octet),
+                l->chspec,l->bss_chg,l->chan_count);
+    }
+}
+
+/* Fallback & standby adjudication for unassociated MLO aux STA radios.
+ * Aligns 100% with bt10_mlo.h SSOT predicates (1A/1E/1B/1C/1F-chspec/1F-inactive-empty).
+ * Never calls bdr_station_read() if bssid_err is set on a non-member or structural
+ * checks fail. Returns 0 on clean empty/benign/recovered result, -1 on conflict/fault. */
+static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *parent_mld) __attribute__((noinline));
+static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *parent_mld)
+{
+    static struct bdr_station s;
+    struct bdr_table *t=&bdr.tab[u];
+    bdr_info *m=(void *)t->raw.bytes;
+    int rc=bdr_mlo(u,NULL,m,sizeof(t->raw)), err=errno;
+    dre_emit_info(u,m,rc,err);
+    if(rc || m->ver!=WL_MLO_INFO_VER_1 || m->len>sizeof(t->raw) ||
+       m->len<offsetof(bdr_info,msi) || m->num_links>3 ||
+       m->no_of_mlo_scb>WL_MAX_MLO_SCB ||
+       m->len<offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row) ||
+       (!m->num_links && m->mlo_active)){
+        fprintf(out,"RE_STANDBY unit=%d state=conflict reason=mlo_info_fail\n",u);
         return -1;
+    }
+    t->m=m;
+    const bdr_info *root=NULL;
+    unsigned assoc_mask=0, s_star=0, active_anchor=0;
+    uint16_t aid_anchor=0;
+    int has_anchor=dre_root_anchor(p,parent_mld,&root,&assoc_mask,&s_star,&active_anchor,&aid_anchor);
+    int uid=has_anchor ? dre_root_link_id(root,u) : -1;
+    int is_nonmember=has_anchor && uid>=0 && !(assoc_mask & (1u << uid));
+
+    /* Form 1F-inactive-empty: mlo_active==0 && num_links==0 && no_of_mlo_scb==0 */
+    if(m->mlo_active==0 && m->num_links==0 && m->no_of_mlo_scb==0){
+        p->msi_checked_empty|=1u<<u;
+        if(is_nonmember && !(p->bssid_err&(1u<<u))) bdr.not_in_mlo[u]=1;
+        fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=mlo_inactive_empty\n",u);
+        return 0;
+    }
+
+    int hits=0;
+    const bdr_row *sole=NULL;
     for(int i=0;i<m->no_of_mlo_scb;i++){
-        bdr_row *r=&m->msi[i];
+        const bdr_row *r=&m->msi[i];
+        /* Form 1C: unconditionally skip all-zero empty slots */
         if(bdr_zero(&r->ea) && bdr_zero(&r->peer_mld_addr)) continue;
-        if(!bdr_eq(&r->peer_mld_addr,parent_mld) || !bdr_valid(&r->ea)){
-            if(!bdr_valid(&r->peer_mld_addr) || !bdr_valid(&r->ea))
-                bdr.partial=1;
-            return -1;
-        }
-        if(hits++ && !bdr_eq(&ea,&r->ea)) return -1;
-        ea=r->ea;
+        hits++;
+        sole=r;
     }
     if(hits==0){
         p->msi_checked_empty|=1u<<u;
+        if(is_nonmember && !(p->bssid_err&(1u<<u))) bdr.not_in_mlo[u]=1;
+        fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=%s\n",
+                u,m->mlo_active==0?"mlo_inactive_empty":"no_msi_rows");
         return 0;
     }
-    if(hits!=1) return -1;
-    struct bdr_station s={0};
-    if(!bdr_station_read(u,&ea,"MSI", &s) || !bdr_eq(&s.v.peer_mld,parent_mld) ||
-       !(s.v.aid&0x3fff))
+    if(hits!=1){
+        fprintf(out,"RE_STANDBY unit=%d state=conflict reason=multiple_msi_rows\n",u);
         return -1;
+    }
+    /* Non-member standby STA radio (uid not in assoc_mask): enforce strict Fail-Closed
+     * P1..P5 structural checks & !(bssid_err) BEFORE calling bdr_station_read() (P6). */
+    if(is_nonmember){
+        if(p->bssid_err&(1u<<u)){
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=bssid_err\n",u);
+            return -1;
+        }
+        if(m->mlo_active==0){
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=mlo_inactive_with_rows\n",u);
+            return -1;
+        }
+        int local_uid=-1;
+        if(!dre_standby_local_ok(root,m,u,&local_uid) || local_uid!=uid){
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=local_mld_mismatch\n",u);
+            return -1;
+        }
+        if(!bdr_valid(&sole->ea) || bdr_local(&sole->ea) || bdr_eq(&sole->ea,parent_mld)){
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=invalid_or_local_ea\n",u);
+            return -1;
+        }
+        for(int k=0;k<3;k++){
+            if((p->connected&(1u<<k)) && bdr_valid(&p->bssid[k]) && bdr_eq(&sole->ea,&p->bssid[k])){
+                fprintf(out,"RE_STANDBY unit=%d state=conflict reason=member_ea_collision\n",u);
+                return -1;
+            }
+        }
+        int branch_a = bdr_eq(&sole->peer_mld_addr,parent_mld) &&
+            (sole->assoc_linkid_bmp==0 || sole->assoc_linkid_bmp==assoc_mask) &&
+            !(sole->assoc_linkid_bmp & (1u << uid)) &&
+            (sole->active_link_map==0 || sole->active_link_map==active_anchor) &&
+            !(sole->active_link_map & (1u << uid)) &&
+            (sole->scb_link_id==s_star || (sole->assoc_linkid_bmp==0 && sole->scb_link_id==0)) &&
+            (((sole->aid & 0x3fff)==0) || (((sole->aid ^ aid_anchor) & 0x3fff)==0));
+        int branch_b = bdr_zero(&sole->peer_mld_addr) &&
+            sole->aid==0 && sole->assoc_linkid_bmp==0 &&
+            sole->active_link_map==0 && sole->scb_link_id==0;
+        if(!branch_a && !branch_b){
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=row_signature_mismatch\n",u);
+            return -1;
+        }
+        memset(&s,0,sizeof(s));
+        if(bdr_station_read(u,&sole->ea,"MSI",&s)){
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=sta_associated\n",u);
+            return -1;
+        }
+        int unassoc = bdr_not_found(s.rc,s.err) ||
+            (s.rc==0 && s.version==WL_STA_VER_8 &&
+             s.length>=offsetof(sta_info_t,ea)+sizeof(s.v.ea) && s.length<=2048 &&
+             bdr_eq(&s.v.ea,&sole->ea) && !(s.v.flags & WL_STA_ASSOC));
+        if(!unassoc){
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=sta_unverified\n",u);
+            return -1;
+        }
+        p->msi_checked_empty|=1u<<u;
+        bdr.not_in_mlo[u]=1;
+        fprintf(out,"RE_STANDBY unit=%d state=benign_unassoc reason=%s\n",
+                u,branch_a?"prealloc_mld_scb":"zero_init_scb");
+        return 0;
+    }
+
+    /* Associated-member recovery path (WLC_GET_BSSID failed despite live MLO link). */
+    if(!bdr_eq(&sole->peer_mld_addr,parent_mld) || !bdr_valid(&sole->ea)){
+        if(!bdr_valid(&sole->peer_mld_addr) || !bdr_valid(&sole->ea))
+            bdr.partial=1;
+        fprintf(out,"RE_STANDBY unit=%d state=conflict reason=bad_member_row\n",u);
+        return -1;
+    }
+    bdr_mac ea=sole->ea;
+    memset(&s,0,sizeof(s));
+    if(!bdr_station_read(u,&ea,"MSI",&s) || !bdr_eq(&s.v.peer_mld,parent_mld) ||
+       !(s.v.aid&0x3fff)){
+        fprintf(out,"RE_STANDBY unit=%d state=conflict reason=member_sta_failed\n",u);
+        return -1;
+    }
     t->sta=s;
     p->connected|=1u<<u;
     p->valid|=1u<<u;
@@ -210,26 +426,46 @@ static int dre_mapping(int u,bdr_info *root)
 }
 
 /* Count disagreements without normalizing the driver rows. A good STA
- * counter sample cannot by itself establish a valid TID/link mapping. */
-static void dre_evidence(FILE *out,int u)
+ * counter sample cannot by itself establish a valid TID/link mapping.
+ * Legitimate cross-table sibling rows sharing primary association scb_link_id
+ * (ValidSibling) are separated into sibling_primary_id_rows while all C1..C5
+ * conflicts remain counted in same_group_and_id_other_EA / error counters. */
+static void dre_evidence(FILE *out,const struct dre_path *p,int u,unsigned assoc_mask)
 {
     struct bdr_table *t=&bdr.tab[u];
     int hits=0,wrong_id=0,primary_hits=0,wrong_peer=0,wrong_aid=0,other_ea=0,duplicates=0;
+    int sibling_primary=0;
     int primary_id=bdr_primary_scb_id();
     for(int k=0;k<3;k++){
         bdr_info *m=bdr.tab[k].m;
         int seen=0;
-        if(!m) continue;
+        if(!m || bdr.not_in_mlo[k]) continue;
         for(int i=0;i<m->no_of_mlo_scb;i++){
             bdr_row *r=&m->msi[i];
+            if(bdr_zero(&r->ea) && bdr_zero(&r->peer_mld_addr)) continue;
             int same_group=bdr_valid(&bdr.mld) && bdr_eq(&r->peer_mld_addr,&bdr.mld);
             if(!bdr_eq(&r->ea,&t->sta.ea)){
-                if(same_group && r->scb_link_id==t->id) other_ea++;
+                if(same_group && t->id>=0 && r->scb_link_id==(unsigned)t->id){
+                    int valid_sibling = k!=u &&
+                        (p->valid & (1u << k)) &&
+                        bdr.tab[k].id>=0 &&
+                        assoc_mask && (assoc_mask & (1u << bdr.tab[k].id)) &&
+                        primary_id>=0 && (assoc_mask & (1u << primary_id)) &&
+                        r->scb_link_id==(unsigned)primary_id &&
+                        bdr_valid(&bdr.tab[k].sta.ea) &&
+                        bdr_eq(&r->ea,&bdr.tab[k].sta.ea) &&
+                        (r->assoc_linkid_bmp & (1u << bdr.tab[k].id)) &&
+                        (r->assoc_linkid_bmp & (1u << primary_id)) &&
+                        (t->sta.v.aid & 0x3fff) &&
+                        !((r->aid ^ t->sta.v.aid) & 0x3fff);
+                    if(valid_sibling) sibling_primary++;
+                    else other_ea++;
+                }
                 continue;
             }
             hits++;
             if(seen++) duplicates++;
-            if(t->id>=0 && r->scb_link_id!=t->id) wrong_id++;
+            if(t->id>=0 && r->scb_link_id!=(unsigned)t->id) wrong_id++;
             if(primary_id>=0 && r->scb_link_id==(unsigned)primary_id &&
                (r->assoc_linkid_bmp & (1u << primary_id))) primary_hits++;
             if(bdr_valid(&bdr.mld) && !same_group) wrong_peer++;
@@ -237,8 +473,8 @@ static void dre_evidence(FILE *out,int u)
         }
     }
     fprintf(out,"RE_MSI unit=%d EA_rows=%d duplicate_in_table=%d other_id=%d primary_id_hits=%d "
-        "peer_not_parent_MLD=%d aid14_mismatch=%d same_group_and_id_other_EA=%d\n",
-        u,hits,duplicates,wrong_id,primary_hits,wrong_peer,wrong_aid,other_ea);
+        "peer_not_parent_MLD=%d aid14_mismatch=%d same_group_and_id_other_EA=%d sibling_primary_id_rows=%d\n",
+        u,hits,duplicates,wrong_id,primary_hits,wrong_peer,wrong_aid,other_ea,sibling_primary);
 }
 
 /* Select known counters from a private BHD snapshot. Never reproduce an
@@ -385,6 +621,14 @@ static int diag_re_snapshot(FILE *out,int round)
     fprintf(out,"RE round=%d amas_unit=%d mlo_map_unit=%d source=STA tx_direction=up\n",round,p.primary,p.map);
     netdev(out,"br0");
     for(int u=0;u<3;u++) dre_radio(out,&p,u);
+    int mlo_pre=__builtin_popcount(p.connected)>1;
+    for(int u=0;u<3;u++)
+        if((p.valid&(1u<<u)) && bdr_valid(&bdr.tab[u].sta.v.peer_mld))
+            mlo_pre=1;
+    if(mlo_pre){
+        fputs("RE_INFO MLI.BSSID=local_STA_address PARENT.BSSID=upstream_AP\n",out);
+        for(int u=0;u<3;u++) if(p.connected&(1u<<u)) bdr_table_read(u);
+    }
     if(p.primary>=0 && (p.valid&(1u<<p.primary)) && bdr_valid(&bdr.tab[p.primary].sta.v.peer_mld)){
         bdr_mac parent_mld=bdr.tab[p.primary].sta.v.peer_mld;
         for(int u=0;u<3;u++)
@@ -407,8 +651,10 @@ static int diag_re_snapshot(FILE *out,int round)
     }
     int mlo=multi || bdr_valid(&mld);
     if(mlo){
-        fputs("RE_INFO MLI.BSSID=local_STA_address PARENT.BSSID=upstream_AP\n",out);
-        for(int u=0;u<3;u++) if(p.connected&(1u<<u)) bdr_table_read(u);
+        if(!mlo_pre){
+            fputs("RE_INFO MLI.BSSID=local_STA_address PARENT.BSSID=upstream_AP\n",out);
+            for(int u=0;u<3;u++) if((p.connected&(1u<<u)) && !bdr.tab[u].m) bdr_table_read(u);
+        }
         for(int u=0;u<3;u++) if((p.connected&(1u<<u)) && bdr_local(&p.bssid[u])){
             fprintf(out,"RE_LINK unit=%d unavailable=BSSID_is_local\n",u);
             p.connected&=~(1u<<u);
@@ -426,9 +672,10 @@ static int diag_re_snapshot(FILE *out,int round)
     }
     bdr.primary=mapped?p.map:anchor?p.primary:0;
     if(!conflict) bdr.mld=mld;
+    unsigned assoc_mask=0;
     if(mlo && mapped && !conflict && bdr_valid(&bdr.mld) && bdr.tab[p.map].m){
         bdr.tab[bdr.primary].id=dre_mapping(bdr.primary,bdr.tab[p.map].m);
-        unsigned assoc_mask=bdr_peer_assoc_mask();
+        assoc_mask=bdr_peer_assoc_mask();
         for(int u=0;u<3;u++){
             if(u==p.primary || (p.connected&(1u<<u)) || !(p.bssid_err&(1u<<u))) continue;
             if(!(p.assoc_unsup&(1u<<u)) || (p.bssid_invalid&(1u<<u)) ||
@@ -453,12 +700,16 @@ static int diag_re_snapshot(FILE *out,int round)
             ids|=1u<<t->id;
         }
         for(int v=0;v<u;v++)
-            if(bdr_eq(&p.bssid[u],&p.bssid[v])) conflict=1;
+            if((p.connected&(1u<<v)) && bdr_eq(&p.bssid[u],&p.bssid[v])) conflict=1;
+    }
+    for(int u=0;u<3;u++){
+        struct bdr_table *t=&bdr.tab[u];
+        if(!(p.connected&(1u<<u))) continue;
         if(!mlo && (p.valid&(1u<<u))) t->sta.status="associated-single";
         fprintf(out,"RE_LINK unit=%d id=%d kind=%s\n",u,t->id,mlo?"MLI":"single_BSS0");
         bdr_sta_report(u,&t->sta);
         if(p.valid&(1u<<u)) bdr_bs_data(u,&t->sta.ea);
-        if(mlo) dre_evidence(out,u);
+        if(mlo) dre_evidence(out,&p,u,assoc_mask);
     }
     if(mlo){
         for(int u=0;u<3;u++) if(bdr.tab[u].m) bdr_rows(u);
