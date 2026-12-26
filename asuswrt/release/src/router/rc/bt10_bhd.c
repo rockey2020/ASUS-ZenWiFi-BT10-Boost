@@ -300,7 +300,10 @@ static int ebt_list_chain(const char *chain, void (*cb)(const char *, void *), v
 		cb(line, ctx);
 	}
 	close(pfd[0]);
-	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
@@ -482,28 +485,36 @@ static void bh_accel_cleanup(void)
 {
 	int file_dhd = -1, file_wl = -1;
 	int had_file = accel_state_load(&file_dhd, &file_wl);
-	if (!accel_bypass_active && !had_file) {
+	if (!accel_bypass_active && !had_file && accel_orig_dhd < 0 && accel_orig_wl < 0) {
 		if (ebt_has_jump())
 			ebt_teardown();
 		return;
 	}
 	ebt_teardown();
-	int dhd = accel_bypass_active ? accel_orig_dhd : (had_file > 0 ? file_dhd : -1);
-	int wl = accel_bypass_active ? accel_orig_wl : (had_file > 0 ? file_wl : -1);
+	int dhd = (accel_bypass_active || accel_orig_dhd >= 0) ? accel_orig_dhd : (had_file > 0 ? file_dhd : -1);
+	int wl = (accel_bypass_active || accel_orig_wl >= 0) ? accel_orig_wl : (had_file > 0 ? file_wl : -1);
+	int restore_err = 0;
 	if (dhd == 0 || dhd == 1) {
 		int cur = pktfwd_read(BH_PKTFWD_DHD);
-		if (cur >= 0 && cur != dhd)
-			(void)pktfwd_write(BH_PKTFWD_DHD, dhd);
+		if (cur < 0 || (cur != dhd && pktfwd_write(BH_PKTFWD_DHD, dhd)))
+			restore_err = 1;
 	}
 	if (wl == 0 || wl == 1) {
 		int cur = pktfwd_read(BH_PKTFWD_WL);
-		if (cur >= 0 && cur != wl)
-			(void)pktfwd_write(BH_PKTFWD_WL, wl);
+		if (cur < 0 || (cur != wl && pktfwd_write(BH_PKTFWD_WL, wl)))
+			restore_err = 1;
 	}
-	unlink(ACCEL_STATE);
 	accel_bypass_active = 0;
-	accel_orig_dhd = -1;
-	accel_orig_wl = -1;
+	if (!restore_err) {
+		unlink(ACCEL_STATE);
+		accel_orig_dhd = -1;
+		accel_orig_wl = -1;
+	} else {
+		accel_orig_dhd = dhd;
+		accel_orig_wl = wl;
+		if (had_file <= 0 && (dhd >= 0 || wl >= 0))
+			(void)accel_state_save(dhd, wl);
+	}
 }
 
 static int collect_active_devs(const char *devs[BH_PORTS])
@@ -524,37 +535,61 @@ static int bh_accel_sync(const char *flush_dev)
 	const char *devs[BH_PORTS];
 	int ndev = collect_active_devs(devs);
 	if (!ndev) {
-		if (accel_bypass_active)
+		if (accel_bypass_active || accel_orig_dhd >= 0 || accel_orig_wl >= 0 ||
+		    !access(ACCEL_STATE, F_OK))
 			bh_accel_cleanup();
 		return 0;
 	}
 	if (!accel_bypass_active) {
-		int dhd = pktfwd_read(BH_PKTFWD_DHD);
-		int wl = pktfwd_read(BH_PKTFWD_WL);
-		/* 1. Save original pktfwd state before touching ebtables or pktfwd. */
-		if (accel_state_save(dhd, wl))
-			return -1;
+		int cur_dhd = pktfwd_read(BH_PKTFWD_DHD);
+		int cur_wl = pktfwd_read(BH_PKTFWD_WL);
+		int dhd = -1, wl = -1, from_saved = 0;
+		if (accel_state_load(&dhd, &wl) > 0) {
+			from_saved = 1;
+		} else if (accel_orig_dhd >= 0 || accel_orig_wl >= 0) {
+			dhd = accel_orig_dhd;
+			wl = accel_orig_wl;
+			from_saved = 1;
+			if (accel_state_save(dhd, wl))
+				return -1;
+		} else {
+			dhd = cur_dhd;
+			wl = cur_wl;
+			/* 1. Save original pktfwd state before touching ebtables or pktfwd. */
+			if (accel_state_save(dhd, wl))
+				return -1;
+		}
 		/* 2. Apply ebtables nat rules atomically (rolls back on any error). */
 		if (ebt_apply_rules(devs, ndev)) {
-			unlink(ACCEL_STATE);
+			if (!from_saved)
+				unlink(ACCEL_STATE);
 			return -1;
 		}
 		/* 3. Disable only enabled pktfwd switches; restore all state on error. */
 		int wrote_dhd = 0;
-		if (dhd == 1) {
+		if (cur_dhd == 1 || (dhd == 1 && cur_dhd < 0)) {
 			if (pktfwd_write(BH_PKTFWD_DHD, 0)) {
 				ebt_teardown();
-				unlink(ACCEL_STATE);
+				if (!from_saved)
+					unlink(ACCEL_STATE);
 				return -1;
 			}
 			wrote_dhd = 1;
 		}
-		if (wl == 1 && pktfwd_write(BH_PKTFWD_WL, 0)) {
-			if (wrote_dhd)
-				(void)pktfwd_write(BH_PKTFWD_DHD, dhd);
-			ebt_teardown();
-			unlink(ACCEL_STATE);
-			return -1;
+		if (cur_wl == 1 || (wl == 1 && cur_wl < 0)) {
+			if (pktfwd_write(BH_PKTFWD_WL, 0)) {
+				int restore_ok = 1;
+				if (wrote_dhd && dhd == 1 && pktfwd_write(BH_PKTFWD_DHD, 1))
+					restore_ok = 0;
+				ebt_teardown();
+				if (!from_saved && restore_ok) {
+					unlink(ACCEL_STATE);
+				} else {
+					accel_orig_dhd = dhd;
+					accel_orig_wl = wl;
+				}
+				return -1;
+			}
 		}
 		/* 4. Commit active bypass state before FlowCache flush. */
 		accel_orig_dhd = dhd;
@@ -575,7 +610,11 @@ static int bh_accel_heal(void)
 {
 	const char *devs[BH_PORTS];
 	int ndev;
-	if (!accel_bypass_active) return 0;
+	if (!accel_bypass_active) {
+		if (accel_orig_dhd >= 0 || accel_orig_wl >= 0 || !access(ACCEL_STATE, F_OK))
+			bh_accel_cleanup();
+		return 0;
+	}
 	ndev = collect_active_devs(devs);
 	if (!ndev) {
 		bh_accel_cleanup();
@@ -1005,6 +1044,10 @@ static int tick(FILE *out)
 			if (rows[i].l && !rows[i].result && (!best || rows[i].priority > best->priority))
 				best = rows+i;
 		if (!best) break;
+		if (!best->l->rate && best->s.rate) {
+			best->result = "cooldown";
+			continue;
+		}
 		best->result = apply(best->l, &best->s);
 		if (!strcmp(best->result,"apply-failed") || !strcmp(best->result,"withdraw-failed")) return -1;
 	}
@@ -1029,6 +1072,9 @@ static int tick(FILE *out)
 			continue;
 		}
 		if (!l) continue;
+		if (!l->rate && (!strcmp(result, "regulating") || !strcmp(result, "probing") ||
+		    (s.rate && !strcmp(result, "warming"))))
+			result = "cooldown";
 		reason = l->ctrl.reason;
 		if (!strcmp(result, "warming")) reason = "warming";
 		if (!strcmp(result, "conflict") || !strcmp(result, "interface-changed")) {

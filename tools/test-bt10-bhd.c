@@ -18,13 +18,90 @@
 static unsigned fake_index(const char *dev);
 #define if_nametoindex fake_index
 #include <sys/socket.h>
-/* The serialization test must publish missing RTT without opening ICMP. */
-static int offline_socket(int a,int b,int c) { (void)a; (void)b; (void)c; return -1; }
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+/* The serialization test must publish missing RTT without opening ICMP.
+ * When mock_icmp_us > 0, synthesize an ICMP echo reply over a local socketpair
+ * so tick() tests can also exercise live regulating/activating siblings. */
+static int mock_icmp_us;
+static int mock_icmp_peer = -1;
+static int fail_pktfwd_wr; /* bit0: dhd wr, bit1: wl wr, bit2: fail dhd wr after skip */
+static int fail_pktfwd_dhd_skip;
+static int mock_open(const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = (mode_t)va_arg(ap, unsigned);
+		va_end(ap);
+	}
+	if ((flags & O_ACCMODE) == O_WRONLY) {
+		if ((fail_pktfwd_wr & 1) && !strcmp(path, BH_PKTFWD_DHD)) { errno = EIO; return -1; }
+		if ((fail_pktfwd_wr & 2) && !strcmp(path, BH_PKTFWD_WL)) { errno = EIO; return -1; }
+		if ((fail_pktfwd_wr & 4) && !strcmp(path, BH_PKTFWD_DHD)) {
+			if (fail_pktfwd_dhd_skip > 0) fail_pktfwd_dhd_skip--;
+			else { errno = EIO; return -1; }
+		}
+	}
+	return (flags & O_CREAT) ? open(path, flags, mode) : open(path, flags);
+}
+static uint16_t mock_cksum(const void *data, size_t len)
+{
+	const uint8_t *p = data;
+	uint32_t sum = 0;
+	for (; len >= 2; len -= 2, p += 2)
+		sum += ((unsigned)p[0] << 8) + p[1];
+	while (sum >> 16) sum = (sum & 65535) + (sum >> 16);
+	return htons((uint16_t)~sum);
+}
+static int offline_socket(int a,int b,int c)
+{
+	(void)a; (void)b; (void)c;
+	if (mock_icmp_us <= 0) return -1;
+	int sp[2];
+	assert(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sp));
+	if (mock_icmp_peer >= 0) close(mock_icmp_peer);
+	mock_icmp_peer = sp[1];
+	return sp[0];
+}
+static int mock_setsockopt(int fd, int level, int opt, const void *val, socklen_t len)
+{
+	if (mock_icmp_us > 0) { (void)fd; (void)level; (void)opt; (void)val; (void)len; return 0; }
+	return setsockopt(fd, level, opt, val, len);
+}
+static ssize_t mock_sendto(int fd, const void *buf, size_t len, int flags,
+			   const struct sockaddr *addr, socklen_t alen)
+{
+	if (mock_icmp_us <= 0) return sendto(fd, buf, len, flags, addr, alen);
+	(void)fd; (void)flags; (void)alen;
+	assert(mock_icmp_peer >= 0 && len <= 64);
+	uint8_t pkt[96] = {0};
+	const struct sockaddr_in *to = (const struct sockaddr_in *)addr;
+	pkt[0] = 0x45;
+	memcpy(pkt + 12, &to->sin_addr, 4);
+	memcpy(pkt + 20, buf, len);
+	pkt[20] = 0; /* ICMP echo reply */
+	pkt[22] = pkt[23] = 0;
+	uint16_t sum = mock_cksum(pkt + 20, len);
+	memcpy(pkt + 22, &sum, 2);
+	usleep((useconds_t)mock_icmp_us);
+	assert(write(mock_icmp_peer, pkt, 20 + len) == (ssize_t)(20 + len));
+	return (ssize_t)len;
+}
+#define open mock_open
 #define socket offline_socket
+#define setsockopt mock_setsockopt
+#define sendto mock_sendto
 #define main worker_main
 #include "../asuswrt/release/src/router/rc/bt10_bhd.c"
 #undef main
+#undef sendto
+#undef setsockopt
 #undef socket
+#undef open
 #undef if_nametoindex
 
 static struct bh_port ports[] = {
@@ -601,6 +678,165 @@ int main(int argc,char **argv)
 			int st = 0;
 			assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
 		}
+	}
+
+	/* 12. [R3-B-P2-1] Dual-link same-tick accel failure preserves sibling state:
+	 *     Case A: higher-priority wl1 fails accel -> withdraw_all_shaped("accel") ->
+	 *     lower-priority already-shaped wl0 skips stale apply(), keeping reason="accel",
+	 *     wait_ms=60000, coexist=0, state=cooldown (never overwritten to invalid/30000/1).
+	 *     Case B: higher-priority wl0 already applied ("regulating"), then lower-priority
+	 *     wl1 fails accel -> publish loop fixes wl0 state to "cooldown" with reason="accel". */
+	for (int order = 0; order < 2; order++) {
+		memset(links, 0, sizeof(links));
+		memset(stats, 0, sizeof(stats));
+		memset(series, 0, sizeof(series));
+		accel_bypass_active = 0;
+		accel_orig_dhd = accel_orig_wl = -1;
+		setup_accel_mocks("0001\n", "0001\n");
+		nports = 2;
+		/* Pre-establish wl0 as confirmed shaped link, wl1 as about-to-activate sibling */
+		for (int j = 0; j < 2; j++)
+			links[j].port = ports[j];
+		stats[0] = (struct bh_qstat){ .owned = 1, .counted = 1, .rate = 40000, .bytes = 1000000 };
+		links[0].rate = links[0].ctrl.target = 40000;
+		links[0].ctrl.confirmed = 1;
+		links[0].ctrl.hold = 8000;
+		links[0].ctrl.loaded_us = 25000;
+		links[0].ctrl.reference = 43000;
+		links[0].ctrl.reason = "hold";
+		links[0].tx = 1000000;
+		links[0].sent = 1000000;
+		/* Set active bypass for wl0 before stamping .last so dt_ms stays ~2000ms */
+		assert(!bh_accel_sync("wl0"));
+		assert(accel_bypass_active && ebt_has_jump());
+		links[0].last = links[1].last = now_us() - 2000000;
+		/* Arm wl1 ready to activate on this tick (5 warm samples, high loaded delay) */
+		links[1].ctrl.count = 5;
+		links[1].ctrl.elapsed = 10000;
+		links[1].ctrl.evidence = 4;
+		links[1].ctrl.smooth_tx = 100000;
+		for (int k = 0; k < 5; k++) {
+			links[1].ctrl.tx[k] = 100000;
+			links[1].ctrl.delay[k] = 20000;
+		}
+		links[1].tx = 1000000;
+		/* Order 0: wl1 gets higher share/priority (air_busy=1 on wl1) -> wl1 applies FIRST.
+		 * Order 1: wl0 gets higher share/priority (air_busy=1 on wl0) -> wl0 applies FIRST. */
+		ports[0].air_busy = (order == 1) ? 1 : 0;
+		ports[1].air_busy = (order == 0) ? 1 : 0;
+		counter("wl0", 't', 1000000 + 10000000ULL);
+		counter("wl0", 'r', 0);
+		stats[0].bytes = 1000000 + 10000000ULL;
+		counter("wl1", 't', 1000000 + 25000000ULL);
+		counter("wl1", 'r', 0);
+		/* Inject ebtables failure during wl1 activation -> bh_accel_sync("wl1") fails */
+		write_file_str("ebt.fail_add", "1\n", 0600);
+		mock_icmp_us = 18000;
+		char *outbuf = NULL;
+		size_t outlen = 0;
+		FILE *of = open_memstream(&outbuf, &outlen);
+		assert(of && !tick(of) && !fclose(of));
+		if (mock_icmp_peer >= 0) { close(mock_icmp_peer); mock_icmp_peer = -1; }
+		mock_icmp_us = 0;
+		unlink("ebt.fail_add");
+		ports[0].air_busy = ports[1].air_busy = 0;
+		assert(!stats[0].owned && !stats[1].owned && !links[0].rate && !links[1].rate);
+		assert(links[0].ctrl.reason && !strcmp(links[0].ctrl.reason, "accel"));
+		assert(links[0].ctrl.wait_ms == 60000);
+		assert(links[1].ctrl.reason && !strcmp(links[1].ctrl.reason, "accel"));
+		assert(links[1].ctrl.wait_ms == 60000);
+		char *l0 = strstr(outbuf, "up dev=wl0 ");
+		char *l1 = strstr(outbuf, "up dev=wl1 ");
+		assert(l0 && l1);
+		char *nl0 = strchr(l0, '\n');
+		assert(nl0);
+		*nl0 = 0;
+		assert(strstr(l0, "state=cooldown ") && strstr(l0, "rate_kbit=0 ") &&
+		       strstr(l0, "reason=accel ") && strstr(l0, "coexist=0 ") &&
+		       !strstr(l0, "reason=invalid") && !strstr(l0, "state=regulating"));
+		free(outbuf);
+	}
+
+	/* 13. [R3-B-P2-2] pktfwd_write() restore failure retains clean .accel baseline &
+	 *     retries on next tick (and bh_accel_sync reuses retained .accel without overwriting). */
+	{
+		memset(links, 0, sizeof(links));
+		memset(stats, 0, sizeof(stats));
+		accel_bypass_active = 0;
+		accel_orig_dhd = accel_orig_wl = -1;
+		setup_accel_mocks("0001\n", "0001\n");
+		nports = 1;
+		links[0].port = ports[0];
+		links[0].rate = 40000;
+		stats[0] = (struct bh_qstat){ .owned = 1, .counted = 1, .rate = 40000 };
+		assert(!bh_accel_sync("wl0"));
+		assert(accel_bypass_active && pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 0);
+		/* Inject transient pktfwd_dhd write failure during cleanup (root-safe EIO mock) */
+		fail_pktfwd_wr = 1;
+		bh_accel_cleanup();
+		{
+			char acc[64];
+			read_file_str(ACCEL_STATE, acc, sizeof(acc));
+			assert(!accel_bypass_active);
+			assert(!strcmp(acc, "dhd=1 wl=1\n"));
+			assert(accel_orig_dhd == 1 && accel_orig_wl == 1);
+			assert(pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		}
+		/* Re-entering bh_accel_sync() while .accel still holds clean baseline (even if
+		 * memory baseline was cleared) MUST preserve "dhd=1 wl=1\n", NOT overwrite "dhd=0"! */
+		accel_orig_dhd = accel_orig_wl = -1;
+		/* If ebtables fails during saved-baseline re-entry, .accel must STILL remain intact */
+		write_file_str("ebt.fail_add", "1\n", 0600);
+		assert(bh_accel_sync("wl0") == -1);
+		unlink("ebt.fail_add");
+		assert(access(ACCEL_STATE, F_OK) == 0);
+		/* Successful re-entry loads saved dhd=1 wl=1 */
+		assert(!bh_accel_sync("wl0"));
+		{
+			char acc[64];
+			read_file_str(ACCEL_STATE, acc, sizeof(acc));
+			assert(!strcmp(acc, "dhd=1 wl=1\n"));
+			assert(accel_orig_dhd == 1 && accel_orig_wl == 1 && accel_bypass_active);
+			assert(pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 0);
+		}
+		/* Cleanup fails again while pktfwd_dhd write still fails -> .accel stays */
+		links[0].rate = 0;
+		stats[0].owned = stats[0].rate = 0;
+		bh_accel_cleanup();
+		assert(!accel_bypass_active && access(ACCEL_STATE, F_OK) == 0 && pktfwd_read(BH_PKTFWD_DHD) == 0);
+		/* Clear transient fault -> next tick's bh_accel_heal() retries and restores original 1! */
+		fail_pktfwd_wr = 0;
+		nports = 0;
+		char *outbuf = NULL;
+		size_t outlen = 0;
+		FILE *of = open_memstream(&outbuf, &outlen);
+		assert(of && !tick(of) && !fclose(of));
+		free(outbuf);
+		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		assert(access(ACCEL_STATE, F_OK) != 0);
+		assert(accel_orig_dhd == -1 && accel_orig_wl == -1);
+
+		/* Also verify bh_accel_sync() rollback write failure preserves .accel & recovers next tick */
+		setup_accel_mocks("0001\n", "0001\n");
+		nports = 1;
+		links[0].port = ports[0];
+		links[0].rate = 40000;
+		stats[0] = (struct bh_qstat){ .owned = 1, .counted = 1, .rate = 40000 };
+		fail_pktfwd_dhd_skip = 1; /* allow dhd 1->0, fail rollback dhd 0->1 */
+		fail_pktfwd_wr = 2 | 4;   /* fail wl 1->0 AND fail dhd rollback */
+		assert(bh_accel_sync("wl0") == -1);
+		assert(!accel_bypass_active && pktfwd_read(BH_PKTFWD_DHD) == 0 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		assert(access(ACCEL_STATE, F_OK) == 0 && accel_orig_dhd == 1 && accel_orig_wl == 1);
+		fail_pktfwd_wr = 0;
+		links[0].rate = 0;
+		stats[0].owned = stats[0].rate = 0;
+		nports = 0;
+		outbuf = NULL; outlen = 0;
+		of = open_memstream(&outbuf, &outlen);
+		assert(of && !tick(of) && !fclose(of));
+		free(outbuf);
+		assert(pktfwd_read(BH_PKTFWD_DHD) == 1 && pktfwd_read(BH_PKTFWD_WL) == 1);
+		assert(access(ACCEL_STATE, F_OK) != 0 && accel_orig_dhd == -1 && accel_orig_wl == -1);
 	}
 
 	close(8);

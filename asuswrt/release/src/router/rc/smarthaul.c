@@ -1610,6 +1610,7 @@ static void sh_event(json_object *root)
 	} else {
 		n->pending = n->owned;
 		n->count = n->control = n->hits = n->requested = n->wait = 0;
+		n->backoff_level = n->last_limited = n->reprobe_open = n->open_healthy = 0;
 		memset(n->link, 0, sizeof(n->link));
 	}
 	n->present = 1;

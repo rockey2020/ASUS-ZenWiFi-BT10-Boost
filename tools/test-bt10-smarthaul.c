@@ -2441,6 +2441,66 @@ static void stage2b_smarthaul(void)
 	assert(n->backoff_level == 0 && n->last_limited == 0 && n->reprobe_open == 0);
 	enable = "1";
 
+	/* 1f. [R3-C-P2-2] Same-MLD link set/order change in sh_event() while !n->owned
+	 *     must clear backoff_level, last_limited, reprobe_open, and open_healthy. */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 4; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+	/* Hold 10 ticks -> reprobe open -> re-narrow (backoff_level==1) -> hold 20 ticks -> reprobe open */
+	for (i = 0; i < 10; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(last == 3 && n->reprobe_open == 1);
+	check_message("\"0\":256,\"1\":256");
+	for (i = 0; i < 10 && !(n->owned && last == 1); i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 1);
+	check_message("\"0\":256,\"1\":192");
+	for (i = 0; i < 20; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(last == 3 && n->reprobe_open == 1);
+	check_message("\"0\":256,\"1\":256");
+	/* Finish reopen so !n->owned, then let 1 healthy tick advance open_healthy */
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 850000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 10000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -55;
+	for (i = 0; i < 5 && (n->owned || n->open_healthy == 0); i++)
+		dual_step(100);
+	assert(!n->owned && n->backoff_level == 1 && n->last_limited == 2 &&
+	       n->reprobe_open == 1 && n->open_healthy >= 1);
+	/* Same MLD, changed link order (U1,U0) while !n->owned -> all 4 backoff fields cleared! */
+	event(2, FIRST, U1 "," U0, 1);
+	assert(n->present && !n->owned && n->backoff_level == 0 &&
+	       n->last_limited == 0 && n->reprobe_open == 0 && n->open_healthy == 0);
+	/* Restore BOTH order, re-trigger congestion -> must start at backoff_level==0 (not 2)! */
+	event(2, FIRST, BOTH, 0);
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 10 && !n->owned; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+
 	/* Re-enter high-OBSS state at max backoff for passive CCA early recovery test below */
 	n = dual();
 	cycle_ms = "3000";

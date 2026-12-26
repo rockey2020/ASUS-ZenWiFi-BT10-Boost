@@ -387,7 +387,7 @@ getIntrNum()
   ')
   if [ -n "$msi_core" ]; then
     # get the parent msi core interrupt; allow same-controller PCIe companions
-    # (bcm963xx-pcie, pcie_errlog, brcm-pcie*) while rejecting foreign devices.
+    # (bcm963xx-pcie, bcm-pcie, pcie_errlog, brcm-pcie*, <hex>.pcie*) while rejecting foreign devices.
     interrupt_line=$(awk -v target="msi_pcie:$msi_core" '
       $1 ~ /^[0-9]+:$/ {
         orig = $0
@@ -419,7 +419,7 @@ getIntrNum()
           if (tok == target ||
               (index(tok, target ":") == 1 && substr(tok, length(target) + 2) ~ /^[0-9]+$/)) {
             hits++
-          } else if (tok !~ /^(bcm963xx-pcie([.:_-][0-9A-Za-z._-]+)?|pcie_errlog([.:_-][0-9A-Za-z._-]+)?|brcm-pcie[^[:space:],]*)$/) {
+          } else if (tok !~ /^(bcm963xx-pcie([.:_-][0-9A-Za-z._-]+)?|bcm-pcie([.:_-][0-9A-Za-z._-]+)?|pcie_errlog([.:_-][0-9A-Za-z._-]+)?|brcm-pcie[^[:space:],]*|[0-9a-fA-F]+\.pcie([0-9]+)?)$/) {
             foreign = 1
           }
         }

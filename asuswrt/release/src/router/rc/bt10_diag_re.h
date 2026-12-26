@@ -129,7 +129,7 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
         bdr_row *r=&m->msi[i];
         if(bdr_zero(&r->ea) && bdr_zero(&r->peer_mld_addr)) continue;
         if(!bdr_eq(&r->peer_mld_addr,parent_mld) || !bdr_valid(&r->ea)){
-            if(bdr_zero(&r->peer_mld_addr) || !bdr_valid(&r->ea))
+            if(!bdr_valid(&r->peer_mld_addr) || !bdr_valid(&r->ea))
                 bdr.partial=1;
             return -1;
         }
@@ -370,7 +370,7 @@ static int diag_re_snapshot(FILE *out,int round)
         bdr_mac parent_mld=bdr.tab[p.primary].sta.v.peer_mld;
         for(int u=0;u<3;u++)
             if(u!=p.primary && (p.eligible&(1u<<u)) && !(p.connected&(1u<<u)))
-                dre_msi_fallback(out,&p,u,&parent_mld);
+                if(dre_msi_fallback(out,&p,u,&parent_mld)<0) bdr.partial=1;
     }
     int multi=__builtin_popcount(p.connected)>1;
     int anchor=p.primary>=0 && (p.connected&(1u<<p.primary));

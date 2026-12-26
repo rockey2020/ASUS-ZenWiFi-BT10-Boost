@@ -33,10 +33,30 @@ enum test {
     MSI_FALLBACK_LOCAL,
     TWO_LINK_MLO_RE,THREE_LINK_FAULT_RE,TWO_LINK_BAD_EA_MSI_RE,
     TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE,TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE,
+    ZERO_BSSID_CLEAN,ZERO_BSSID_MCAST_PEER,ZERO_BSSID_STRAY_PEER,
+    ZERO_BSSID_DUP_ROW,ZERO_BSSID_TRUNC_INFO,ZERO_BSSID_MLO_FAIL,ZERO_BSSID_STA_FAIL,
+    ASSOC_EMPTY_MCAST_PEER,ASSOC_EMPTY_STRAY_PEER,ASSOC_EMPTY_DUP_ROW,
+    ASSOC_EMPTY_TRUNC_INFO,ASSOC_EMPTY_STA_FAIL,
     UPLINK_WIRED,UPLINK_ONBOARDING,
     UPLINK_REAL_FAIL,BHD_DISABLED
 };
 static enum test scenario;
+static int is_zero_bssid_scn(void)
+{
+    return scenario>=ZERO_BSSID_CLEAN && scenario<=ZERO_BSSID_STA_FAIL;
+}
+static int is_assoc_empty_scn(void)
+{
+    return scenario>=ASSOC_EMPTY_MCAST_PEER && scenario<=ASSOC_EMPTY_STA_FAIL;
+}
+static int is_two_link_unassoc_scn(void)
+{
+    return scenario==IDLE || scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE ||
+           scenario==TWO_LINK_BAD_EA_MSI_RE ||
+           scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE ||
+           scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE ||
+           is_zero_bssid_scn() || is_assoc_empty_scn();
+}
 static FILE *test_fopen(const char *path,const char *mode)
 {
     assert(!strncmp(path,"/sys/class/net/",15) && !strcmp(mode,"r"));
@@ -100,7 +120,8 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
     case WLC_GET_BSSID:
         assert(len==6 && !(scenario==SINGLE && u));
         bssid_count[u]++;
-        if(scenario==IDLE && u==2) return -1;
+        if(is_zero_bssid_scn() && u==2){ memset(buf,0,6); return 0; }
+        if((scenario==IDLE || is_assoc_empty_scn()) && u==2) return -1;
         if((scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE ||
             scenario==TWO_LINK_BAD_EA_MSI_RE ||
             scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE ||
@@ -110,7 +131,8 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
         *(bdr_mac *)buf=addr(scenario==UNSTABLE && u==1 && bssid_count[u]>1?88:16+u);
         return 0;
     case WLC_GET_ASSOCLIST:
-        assert((u==2 && (scenario==IDLE || scenario==TWO_LINK_MLO_RE ||
+        assert((u==2 && (scenario==IDLE || is_assoc_empty_scn() ||
+                         scenario==TWO_LINK_MLO_RE ||
                          scenario==THREE_LINK_FAULT_RE || scenario==TWO_LINK_BAD_EA_MSI_RE ||
                          scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE ||
                          scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE)) ||
@@ -152,6 +174,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         sta_info_t *v=out;
         int want=(scenario==MSI_FALLBACK_LOCAL && u==1) ? 66 : 16+u;
         assert(size==6 && ((unsigned char *)req)[5]==want);
+        if(u==2 && (scenario==ZERO_BSSID_STA_FAIL || scenario==ASSOC_EMPTY_STA_FAIL))
+            return -1;
         sta_gets++;
         v->ver=8;v->len=sizeof(*v);v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
         v->aid=0xc02a;v->in=seconds;
@@ -193,18 +217,26 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         bdr_info *m=out;
         assert(size==8 && len==16384);
         if(scenario==PARTIAL_INFO && u==2) return -1;
+        if(scenario==ZERO_BSSID_MLO_FAIL && u==2) return -1;
         if(is_real_apsta()){
-            int has_row = !((scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE) && u==2);
+            int rows = 1;
+            if(u==2 && (scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE ||
+                        scenario==ZERO_BSSID_CLEAN))
+                rows = 0;
+            else if(u==2 && (scenario==ZERO_BSSID_DUP_ROW || scenario==ASSOC_EMPTY_DUP_ROW))
+                rows = 2;
             m->ver=1;m->num_links=3;m->enab=m->mlo_active=1;
             m->self_mld_addr=addr(64);
-            m->no_of_mlo_scb=has_row?1:0;
+            m->no_of_mlo_scb=rows;
             m->len=offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row);
+            if(u==2 && (scenario==ZERO_BSSID_TRUNC_INFO || scenario==ASSOC_EMPTY_TRUNC_INFO))
+                m->len=offsetof(bdr_info,msi); /* truncated len < header + rows */
             for(int i=0;i<3;i++){
                 m->mli[i].wlc_unit=i;m->mli[i].link_id=i;
                 m->mli[i].mode=WL_MLO_LINK_MODE_STA;
                 m->mli[i].link_addr=addr(65+i);
             }
-            if(has_row){
+            if(rows){
                 bdr_row *s=&m->msi[0];
                 if(scenario==TWO_LINK_BAD_EA_MSI_RE && u==2){
                     memset(&s->ea,0,6); /* malformed !bdr_valid(&r->ea) row hitting parent_mld */
@@ -215,22 +247,35 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
                 } else if(scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE && u==2){
                     s->ea=addr(99); /* stray {ea=other, peer_mld=0} on unassociated STA */
                     memset(&s->peer_mld_addr,0,6);
+                } else if(scenario==ZERO_BSSID_MCAST_PEER && u==2){
+                    s->ea=addr(18);
+                    bdr_mac mc={{0x01,0x00,0x5e,0x00,0x00,0x01}};
+                    s->peer_mld_addr=mc; /* multicast peer_mld */
+                } else if(scenario==ASSOC_EMPTY_MCAST_PEER && u==2){
+                    s->ea=addr(18);
+                    memset(&s->peer_mld_addr,0xff,6); /* broadcast peer_mld */
+                } else if((scenario==ZERO_BSSID_STRAY_PEER || scenario==ASSOC_EMPTY_STRAY_PEER) && u==2){
+                    s->ea=addr(18);
+                    s->peer_mld_addr=addr(99); /* stray foreign unicast peer_mld */
                 } else {
                     s->ea=addr(scenario==MSI_FALLBACK_LOCAL && u==1 ? 66 : 16+u);
                     s->peer_mld_addr=addr(16);
                 }
                 s->aid=42;s->scb_link_id=0;
                 s->assoc_linkid_bmp=s->active_link_map=
-                    (scenario==TWO_LINK_MLO_RE || scenario==TWO_LINK_BAD_EA_MSI_RE ||
-                     scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE ||
-                     scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE)?3:7;
+                    (is_two_link_unassoc_scn() && scenario!=THREE_LINK_FAULT_RE)?3:7;
                 s->ttlm[0]=s->ttlm[1]=255;
+                if(rows==2){
+                    m->msi[1]=*s;
+                    if(scenario==ASSOC_EMPTY_DUP_ROW)
+                        m->msi[1].ea=addr(88); /* conflicting duplicate EA */
+                }
             }
             return 0;
         }
         m->ver=1;m->num_links=scenario==SPLIT?1:3;m->enab=m->mlo_active=1;
         m->self_mld_addr=addr(64);
-        m->no_of_mlo_scb=m->num_links+1;
+        m->no_of_mlo_scb=(scenario==IDLE && u==2)?0:m->num_links+1;
         m->len=offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row);
         for(int i=0;i<m->num_links;i++){
             int unit=scenario==SPLIT?u:i;
@@ -238,14 +283,17 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
             m->mli[i].wlc_unit=unit;m->mli[i].link_id=id;
             m->mli[i].mode=scenario==WRONG_MODE?WL_MLO_LINK_MODE_AP:WL_MLO_LINK_MODE_STA;
             m->mli[i].link_addr=addr(65+unit);
+            if(!m->no_of_mlo_scb) continue;
             bdr_row *s=&m->msi[i];
             s->ea=addr(16+unit);s->peer_mld_addr=addr(32);
             s->aid=42;s->scb_link_id=id;
             s->assoc_linkid_bmp=7;s->active_link_map=scenario==ACTIVE_SUBSET?5:7;
             s->ttlm[0]=s->ttlm[1]=255;
         }
-        m->msi[m->num_links].ea=addr(99);
-        m->msi[m->num_links].peer_mld_addr=addr(100);
+        if(m->no_of_mlo_scb){
+            m->msi[m->num_links].ea=addr(99);
+            m->msi[m->num_links].peer_mld_addr=addr(100);
+        }
         return 0;
     }
     if(cmd==WL_MLO_CMD_SCB_STATS){
@@ -313,12 +361,12 @@ static void queue(void)
         fprintf(f,"up dev=wl%d links=%d group=u0203040506%s-%s-%d state=regulating "
             "coverage_pct=85 reason=hold dt_ms=2000 q_bytes=123 tx_bytes=144 rtt_us=2000 "
             "active_mask=%d cov30=84 cov_n=8 share_pct=25 filled=0 direct=0 token=SECRET\n",i,
-            scenario==SINGLE?1:(scenario==IDLE||scenario==TWO_LINK_MLO_RE||scenario==THREE_LINK_FAULT_RE||scenario==TWO_LINK_BAD_EA_MSI_RE||scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE||scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE)?2:3,
+            scenario==SINGLE?1:is_two_link_unassoc_scn()?2:3,
             scenario==OLD_QUEUE?"98":"10",
             scenario==SINGLE?"000000000000":scenario==DIFFERENT?"020304050699":
             is_real_apsta()?"020304050610":"020304050620",
-            scenario==SINGLE?1:(scenario==IDLE||scenario==TWO_LINK_MLO_RE||scenario==THREE_LINK_FAULT_RE||scenario==TWO_LINK_BAD_EA_MSI_RE||scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE||scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE)?3:7,
-            scenario==SINGLE?1:(scenario==IDLE||scenario==TWO_LINK_MLO_RE||scenario==THREE_LINK_FAULT_RE||scenario==TWO_LINK_BAD_EA_MSI_RE||scenario==TWO_LINK_ZERO_PEER_PARENT_EA_MSI_RE||scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE)?3:
+            scenario==SINGLE?1:is_two_link_unassoc_scn()?3:7,
+            scenario==SINGLE?1:is_two_link_unassoc_scn()?3:
             scenario==WRONG_MASK?8:scenario==ACTIVE_SUBSET?5:7);
     assert(!fclose(f) && !chmod("queue",0600));
 }
@@ -407,6 +455,16 @@ int main(void)
     assert(!strstr(report,"status=not-in-mlo"));
     sample(TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE,1,1,"RE_END partial=1");
     assert(!strstr(report,"status=not-in-mlo"));
+    /* [R3-C-P2-1] ZERO_BSSID & ASSOC_EMPTY paths: clean empty passes, any malformed/stray/dup/trunc/fail sets partial=1 */
+    sample(ZERO_BSSID_CLEAN,1,0,"RE_END partial=0");
+    assert(strstr(report,"PARENT unit=2 bssid_rc=0 status=not_associated") &&
+           strstr(report,"selected_units=0x1"));
+    for(enum test sc=ZERO_BSSID_MCAST_PEER; sc<=ASSOC_EMPTY_STA_FAIL; sc++){
+        sample(sc,1,1,"RE_END partial=1");
+        assert(strstr(report,"status=not_associated") &&
+               strstr(report,"selected_units=0x1") &&
+               !strstr(report,"rejected_up=1"));
+    }
     sample(UPLINK_WIRED,1,0,"RE_BHD fresh=1 uplink dev=eth1 reason=wired detail=fdb");
     sample(UPLINK_ONBOARDING,1,0,"RE_BHD fresh=1 uplink dev=none reason=onboarding detail=cfg_group_or_setup");
     sample(UPLINK_REAL_FAIL,1,1,"RE_BHD fresh=1 uplink dev=wl0 reason=mlo detail=msi_conflict");

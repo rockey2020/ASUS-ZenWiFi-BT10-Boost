@@ -508,13 +508,59 @@ echo 00000001 > irq/63/effective_affinity
 [ "$(cat irq/39/smp_affinity)" = "8" ] || exit 44
 [ "$(cat irq/40/smp_affinity)" = "8" ] || exit 45
 
-# Also accept pcie_errlog companion on parent MSI line
+# Also accept pcie_errlog, DT <hex>.pcie, and bcm-pcie companions on parent MSI line
 cat > interrupts <<'EOF'
            CPU0       CPU1       CPU2       CPU3
  60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
  70:          0          1          0          0     GICv2 110 Level     pcie_errlog, msi_pcie:0
 EOF
 [ "$(getIntrNum wl0)" = "70" ] || exit 46
+
+# [R3-A-P1-1] Real BT10 DT PCIe platform names (fdt_BT10 pcie@0=80080000, pcie@1=80090000) and bcm-pcie
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     80080000.pcie, msi_pcie:0
+EOF
+[ "$(getIntrNum wl0)" = "70" ] || exit 52
+[ "$(getIntrNum wl0 dhdpcie)" = "70" ] || exit 53
+
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     80090000.pcie, msi_pcie:0
+EOF
+[ "$(getIntrNum wl0)" = "70" ] || exit 54
+
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     bcm-pcie, msi_pcie:0
+EOF
+[ "$(getIntrNum wl0)" = "70" ] || exit 55
+
+# Reject foreign device sharing alongside DT PCIe parent MSI companion
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     80080000.pcie, msi_pcie:0, eth0
+EOF
+if getIntrNum wl0; then exit 56; fi
+
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     80080000.pcie, msi_pcie:0, wl1
+EOF
+if getIntrNum wl0; then exit 57; fi
+
+cat > interrupts <<'EOF'
+           CPU0       CPU1       CPU2       CPU3
+ 60:          0          1          0          0 msi_pcie:0   0 Edge      dhdpcie:0002:01:00.0, wl0
+ 70:          0          1          0          0     GICv2 110 Level     80080000.pcie, msi_pcie:0
+ 71:          0          1          0          0     GICv2 111 Level     80090000.pcie, msi_pcie:0
+EOF
+if getIntrNum wl0; then exit 58; fi
 
 # Reject foreign sharing on child PCIe IRQ and on parent MSI IRQ, plus duplicate parent msi_pcie
 cat > interrupts <<'EOF'
