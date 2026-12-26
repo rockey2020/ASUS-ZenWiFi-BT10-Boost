@@ -7,6 +7,7 @@
 struct dre_path {
     int primary, map;
     unsigned eligible, connected, forwarding, valid, msi_fallback, bssid_err;
+    unsigned bssid_invalid, assoc_unsup, msi_checked_empty;
     bdr_mac bssid[3];
 };
 
@@ -44,7 +45,7 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
     if(!bss_ap_rc) ap=bss_ap;
     else if(!radio_ap_rc) ap=radio_ap;
     if(wl_iovar_getint(dev,"apsta",&apsta)) apsta=-1;
-    if(wl_iovar_getint(dev,"wet",&wet)) wet=-1;
+    if(wl_iovar_getint(dev,"wet",&wet) && wl_iovar_getint(dev,"wet_enab",&wet)) wet=-1;
     snprintf(leaf,sizeof(leaf),"brif/%s/port_no",dev);
     long long port=counter("br0",leaf);
     snprintf(leaf,sizeof(leaf),"brif/%s/state",dev);
@@ -75,7 +76,16 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
     int rc=wl_ioctl(dev,WLC_GET_BSSID,&ea,sizeof(ea));
     if(rc || !bdr_valid(&ea)){
         struct { uint32 count; bdr_mac ea[512]; } list={.count=512};
-        int empty=rc ? !wl_ioctl(dev,WLC_GET_ASSOCLIST,&list,sizeof(list)) && !list.count:bdr_zero(&ea);
+        int empty=0;
+        if(!rc){
+            if(bdr_zero(&ea)) empty=1;
+            else p->bssid_invalid|=1u<<u;
+        } else {
+            errno=0;
+            int arc=wl_ioctl(dev,WLC_GET_ASSOCLIST,&list,sizeof(list));
+            if(!arc && !list.count) empty=1;
+            else if(arc && (arc==-EOPNOTSUPP || errno==EOPNOTSUPP)) p->assoc_unsup|=1u<<u;
+        }
         fprintf(out,"PARENT unit=%d bssid_rc=%d status=%s\n",u,rc,empty?"not_associated":"unknown");
         if(!empty || forward || u==p->primary) p->bssid_err|=1u<<u;
         return;
@@ -119,6 +129,10 @@ static void dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *p
         if(!bdr_valid(&r->ea) || !bdr_eq(&r->peer_mld_addr,parent_mld)) continue;
         if(hits++ && !bdr_eq(&ea,&r->ea)) return;
         ea=r->ea;
+    }
+    if(hits==0){
+        p->msi_checked_empty|=1u<<u;
+        return;
     }
     if(hits!=1) return;
     struct bdr_station s={0};
@@ -243,33 +257,53 @@ static int dre_fields(FILE *out,char *row,unsigned mask)
  * snapshot is labelled and never treated as evidence of current coverage. */
 static int dre_queue(FILE *out,const struct dre_path *p,int identity)
 {
+    int expected=bhd_expected_running();
     char *text=read_snapshot(QUEUE_FILE),*save=NULL,*line=text?strtok_r(text,"\n",&save):NULL;
-    int ports=0,n=0,observations=0;
+    int ports=0,n=0,observations=0,uplink_exempt=0;
     long long stamp=0;
     char tail;
     if(!line || sscanf(line,"uptime_ms=%lld ports=%d%c",&stamp,&ports,&tail)!=2 ||
        stamp<=0 || ports<0 || ports>24){
-        fputs("RE_BHD unavailable=missing_or_invalid_snapshot\n",out);
         free(text);
+        if(!expected){
+            fputs("RE_BHD skipped=disabled\n",out);
+            return 0;
+        }
+        fputs("RE_BHD unavailable=missing_or_invalid_snapshot\n",out);
         return 1;
     }
     long long age=mono_ms()-stamp;
     int fresh=age>=0 && age<=6000;
     unsigned found=0,rejected=0;
     fprintf(out,"RE_BHD age_ms=%lld fresh=%d total_ports=%d direction=up\n",age,fresh,ports);
-    if(!identity || p->primary<0){
-        fputs("RE_BHD omitted=unverified_parent\n",out);
-        free(text);
-        return 1;
+    char group[32]="";
+    if(identity && p->primary>=0){
+        const char *fmt="u%02x%02x%02x%02x%02x%02x-%02x%02x%02x%02x%02x%02x-%x";
+        snprintf(group,sizeof(group),fmt,MAC_ARG(p->bssid[p->primary].octet),MAC_ARG(bdr.mld.octet),p->connected&7u);
     }
-    char group[32];
-    const char *fmt="u%02x%02x%02x%02x%02x%02x-%02x%02x%02x%02x%02x%02x-%x";
-    snprintf(group,sizeof(group),fmt,MAC_ARG(p->bssid[p->primary].octet),MAC_ARG(bdr.mld.octet),p->connected&7u);
     while((line=strtok_r(NULL,"\n",&save)) && n++<24){
         char dev[16],id[32];
         unsigned links;
         if(!strncmp(line,"node ",5)){ observations++; continue; }
+        if(!strncmp(line,"uplink ",7)){
+            char udev[16], ureason[32], udetail[64]="";
+            observations++;
+            if(strlen(line)<=1024 &&
+               !line[strspn(line,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ =.-")] &&
+               sscanf(line,"uplink dev=%15s reason=%31s",udev,ureason)==2){
+                const char *dp=strstr(line," detail=");
+                if(dp) sscanf(dp," detail=%63s",udetail);
+                fprintf(out,"RE_BHD fresh=%d uplink dev=%s reason=%s%s%s\n",
+                        fresh,udev,ureason,udetail[0]?" detail=":"",udetail);
+                if(!strcmp(ureason,"wired") || !strcmp(ureason,"onboarding"))
+                    uplink_exempt=1;
+            } else {
+                rejected++;
+            }
+            continue;
+        }
         if(strncmp(line,"up ",3)) continue;
+        if(!identity || p->primary<0) continue;
         if(strlen(line)>1024 || line[strspn(line,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_ =.-")] ||
            sscanf(line,"up dev=%15s links=%u group=%31s",dev,&links,id)!=3 ||
            strcmp(id,group) || links!=(unsigned)__builtin_popcount(p->connected) ||
@@ -286,9 +320,21 @@ static int dre_queue(FILE *out,const struct dre_path *p,int identity)
         fprintf(out,"RE_BHD fresh=%d up dev=%s links=%u group=%s",fresh,dev,links,id);
         if(!dre_fields(out,line,p->connected)) rejected++;
     }
+    if(!identity || p->primary<0){
+        if(!uplink_exempt) fputs("RE_BHD omitted=unverified_parent\n",out);
+        free(text);
+        if(!expected) return 0;
+        return !(fresh && !rejected && uplink_exempt && n<=24 && n==ports+observations);
+    }
     fprintf(out,"RE_BHD selected_units=0x%x rejected_up=%u\n",found,rejected);
-    if(!found) fputs("RE_BHD unavailable=no_matching_uplink\n",out);
+    if(!found && !uplink_exempt){
+        if(!expected) fputs("RE_BHD skipped=disabled\n",out);
+        else fputs("RE_BHD unavailable=no_matching_uplink\n",out);
+    }
     free(text);
+    if(!expected) return 0;
+    if(!found && uplink_exempt)
+        return !fresh || rejected || n>24 || n!=ports+observations;
     return !fresh || !found || rejected || n>24 || n!=ports+observations;
 }
 
@@ -319,7 +365,6 @@ static int diag_re_snapshot(FILE *out,int round)
             if(u!=p.primary && (p.eligible&(1u<<u)) && !(p.connected&(1u<<u)))
                 dre_msi_fallback(out,&p,u,&parent_mld);
     }
-    if(p.bssid_err & ~p.connected) bdr.partial=1;
     int multi=__builtin_popcount(p.connected)>1;
     int anchor=p.primary>=0 && (p.connected&(1u<<p.primary));
     int mapped=p.map>=0 && (p.connected&(1u<<p.map));
@@ -355,6 +400,22 @@ static int diag_re_snapshot(FILE *out,int round)
     }
     bdr.primary=mapped?p.map:anchor?p.primary:0;
     if(!conflict) bdr.mld=mld;
+    if(mlo && mapped && !conflict && bdr_valid(&bdr.mld) && bdr.tab[p.map].m){
+        bdr.tab[bdr.primary].id=dre_mapping(bdr.primary,bdr.tab[p.map].m);
+        unsigned assoc_mask=bdr_peer_assoc_mask();
+        for(int u=0;u<3;u++){
+            if(u==p.primary || (p.connected&(1u<<u)) || !(p.bssid_err&(1u<<u))) continue;
+            if(!(p.assoc_unsup&(1u<<u)) || (p.bssid_invalid&(1u<<u)) ||
+               (p.forwarding&(1u<<u)) || !(p.msi_checked_empty&(1u<<u))) continue;
+            int uid=bdr_link_id(u);
+            if(uid>=0 && assoc_mask && !(assoc_mask & (1u << uid))){
+                p.bssid_err&=~(1u<<u);
+                bdr.not_in_mlo[u]=1;
+                fprintf(out,"PARENT unit=%d status=not-in-mlo\n",u);
+            }
+        }
+    }
+    if(p.bssid_err & ~p.connected) bdr.partial=1;
     unsigned ids=0;
     for(int u=0;u<3;u++){
         struct bdr_table *t=&bdr.tab[u];

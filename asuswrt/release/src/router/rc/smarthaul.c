@@ -193,7 +193,7 @@ static int sh_parse(json_object *dev, struct sh_report *r)
 
 struct sh_radio {
 	char iface[16];
-	int band, txop, obss;
+	int band, txop, obss, ext_busy, bgnoise;
 	uint32 timestamp;
 };
 
@@ -215,7 +215,9 @@ static void sh_cca(struct sh_radio *radio, uint16 channel)
 	union { wl_chanim_stats_t stats; char bytes[1536]; } result = {0};
 	wl_chanim_stats_t req = {0}, *p = &result.stats;
 	chanim_stats_t *cs = p->stats;
-	radio->txop = radio->obss = -1;
+	unsigned long long ext_us, ext_pct;
+	radio->txop = radio->obss = radio->ext_busy = -1;
+	radio->bgnoise = 0;
 	radio->timestamp = 0;
 	req.buflen = sizeof(result);
 	req.version = WL_CHANIM_STATS_VERSION_4;
@@ -232,10 +234,18 @@ static void sh_cca(struct sh_radio *radio, uint16 channel)
 	    (cs->chanspec != channel &&
 	     cs->chanspec != wf_chspec_primary20_chspec(channel)))
 		return;
-	/* Same v4 units as wl chanim_stats -d 2, not the raw byte fields. */
+	/* Same v4 units as wl chanim_stats -d 2, not the raw byte fields.
+	 * External channel busy includes OBSS + NOCTG + NOPKT interference. */
 	radio->timestamp = cs->timestamp;
 	radio->txop = sh_percent(cs->acc_ccastats[CCASTATS_TXOP], cs->acc_ms);
 	radio->obss = sh_percent(cs->acc_ccastats[CCASTATS_OBSS], cs->acc_ms);
+	ext_us = (unsigned long long)cs->acc_ccastats[CCASTATS_OBSS] +
+		(unsigned long long)cs->acc_ccastats[CCASTATS_NOCTG] +
+		(unsigned long long)cs->acc_ccastats[CCASTATS_NOPKT];
+	ext_pct = ext_us / (10ULL * cs->acc_ms);
+	radio->ext_busy = ext_pct > 100 ? 100 : (int)ext_pct;
+	if (cs->bgnoise < 0 && cs->bgnoise > -127)
+		radio->bgnoise = cs->bgnoise;
 }
 
 static wl_mlo_info_v1_t *sh_read(struct sh_snapshot *snap)
@@ -450,8 +460,22 @@ static int sh_delta(struct sh_link *l, struct sh_counts now)
 	l->retry = l->exhausted = -1;
 	l->successes = l->ms = l->tx_kbps = l->rx_kbps = 0;
 	l->traffic = 0;
-	if (p.valid && p.channel == now.channel && stale_ts)
-		l->txop = l->obss = -1;
+	if (p.valid && p.channel == now.channel && stale_ts) {
+		l->txop = l->obss = l->ext_busy = l->ext_busy_raw = -1;
+		l->ext_valid = l->ext_ewma_q8 = 0;
+	} else if (l->ext_busy_raw >= 0) {
+		if (!l->ext_valid || (p.valid && p.channel != now.channel)) {
+			l->ext_ewma_q8 = l->ext_busy_raw << 8;
+			l->ext_valid = 1;
+		} else {
+			/* Fixed-point EWMA with alpha = 3/8. */
+			l->ext_ewma_q8 = (5 * l->ext_ewma_q8 + 3 * (l->ext_busy_raw << 8) + 4) / 8;
+		}
+		l->ext_busy = (l->ext_ewma_q8 + 128) >> 8;
+	} else {
+		l->ext_busy = -1;
+		l->ext_valid = l->ext_ewma_q8 = 0;
+	}
 	if (!now.valid || !p.valid || !sh_equal(&now.station, &p.station) ||
 	    !sh_equal(&now.mld,&p.mld) || !sh_equal(&now.cap,&p.cap) ||
 	    now.aid != p.aid || now.authorized != p.authorized || now.scb != p.scb ||
@@ -548,6 +572,7 @@ static void sh_retire(struct sh_node *n)
 {
 	int i;
 	n->owned = n->pending = n->limited = n->retry_re = 0;
+	n->backoff_level = n->clean_hits = n->open_healthy = n->last_limited = n->reprobe_open = 0;
 	n->requested = n->candidate = n->hits = n->control = 0;
 	n->wait = n->failures = n->held = n->idle = 0;
 	n->reason = "identity";
@@ -556,6 +581,7 @@ static void sh_retire(struct sh_node *n)
 		memset(&l->sample,0,sizeof(l->sample));
 		l->windows = l->ms = 0;
 		l->retry = l->exhausted = -1;
+		l->ext_valid = l->ext_ewma_q8 = 0;
 	}
 }
 
@@ -664,6 +690,8 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		}
 		l->txop = radio->txop;
 		l->obss = radio->obss;
+		l->ext_busy_raw = radio->ext_busy;
+		l->bgnoise = radio->bgnoise;
 		l->tid = l->tid_dl = l->tid_ul = l->active = l->assoc = -1;
 		l->rssi = l->tx_phy = l->rx_phy = l->tx_rspec = l->rx_rspec = 0;
 		memset(&l->sta, 0, sizeof(l->sta));
@@ -908,8 +936,24 @@ static int sh_request(struct sh_node *n, int set, const struct sh_config *c)
 	}
 	n->owned = 1;
 	/* Remember what actually reached CAP, independent of IPC delivery.
-	 * The published request still requires both operations to succeed. */
-	if (set != all) n->limited = all ^ set;
+	 * Track exponential reprobe backoff across consecutive re-restrictions
+	 * of the same degraded auxiliary link (30s -> 60s -> 120s -> 240s). */
+	if (set != all) {
+		int lim = all ^ set;
+		if (n->reprobe_open && lim == n->last_limited) {
+			if (n->backoff_level < 3)
+				n->backoff_level++;
+		} else if (lim != n->last_limited) {
+			n->backoff_level = 0;
+		}
+		n->limited = lim;
+		n->last_limited = lim;
+		n->reprobe_open = 0;
+		n->clean_hits = 0;
+		n->open_healthy = 0;
+	} else {
+		n->clean_hits = 0;
+	}
 	if (!sh_send(msg)) {
 		n->retry_re = set == all;
 		if (set != all) {
@@ -940,15 +984,40 @@ static int sh_matches(const struct sh_node *n, int set)
 	return n->control && sh_readback(n, set);
 }
 
+/* Q8 fixed-point log2(x) via clz (no floating point; returns 0 for x == 0). */
+static int sh_log2_q8(uint32 x)
+{
+	int exp;
+	uint32 frac;
+	if (!x) return 0;
+	exp = 31 - __builtin_clz(x);
+	if (exp >= 8)
+		frac = (x >> (exp - 8)) & 0xffu;
+	else
+		frac = (x << (8 - exp)) & 0xffu;
+	return (exp << 8) + (int)frac;
+}
+
 static int sh_quality(const struct sh_link *l)
 {
-	/* TXOP, RSSI, competing BSS airtime and measured retry pressure.
-	 * Use traffic only as a bounded tie breaker, never reward load alone. */
-	int q = l->txop + l->rssi + 90 - l->obss / 2;
+	/* Eliminate raw RSSI path-loss bias across 6/5/2.4 GHz by using a
+	 * saturated SNR term [0..30], Q8 clz log2 effective idle capacity,
+	 * and progressive heavy external-busy penalty. Traffic stays a
+	 * bounded tie-breaker only. */
+	int noise = (l->bgnoise < 0 && l->bgnoise > -127) ? l->bgnoise : -92;
+	int snr = l->rssi ? l->rssi - noise : 0;
+	int snr_term = snr < 0 ? 0 : snr > 30 ? 30 : snr;
+	uint32 bw_mhz = l->bw > 0 ? (uint32)l->bw : 20u;
+	uint32 nominal_mbps = l->tx_phy >= 10000 ? l->tx_phy / 1000 : bw_mhz * 10u;
+	uint32 eff_cap = l->txop > 0 ? (nominal_mbps * (uint32)l->txop) / 100u : 0;
+	int cap_term = eff_cap ? (sh_log2_q8(eff_cap) * 8) >> 8 : 0;
+	int ext = l->ext_busy >= 0 ? l->ext_busy : (l->obss >= 0 ? l->obss : 0);
+	int ext_pen = ext / 2 + (ext > 30 ? ((ext - 30) * 3) / 2 : 0);
+	int q = l->txop + 2 * snr_term + cap_term - ext_pen;
 	if (l->retry >= 0)
-		q -= l->windows >= 2 ? (l->retry+l->mean_retry)/2 : l->retry;
+		q -= l->windows >= 2 ? (l->retry + l->mean_retry) / 2 : l->retry;
 	if (l->windows >= 2)
-		q -= (100-l->stability)/4;
+		q -= (100 - l->stability) / 4;
 	if (l->exhausted >= 0)
 		q -= 2 * l->exhausted;
 	return q * 10 + (l->traffic > 900 ? 9 : (int)(l->traffic / 100));
@@ -1015,27 +1084,47 @@ static int sh_score(struct sh_node *n, const struct sh_config *c, int *next)
 		    (l->sample.traffic < SH_MIN_FRAMES || l->retry < 0)))
 			continue;
 		/* Severe exhaustion is sufficient evidence even when the retry
-		 * counter is missing or no successful traffic was observed. */
-		poor = (l->txop <= c->low) + (l->rssi <= -78) +
-			(l->retry >= c->retry) + (l->obss >= 50) +
-			(l->exhausted >= SH_EXHAUST_WARN) + (l->exhausted >= SH_EXHAUST_HIGH);
-		score = sh_quality(&n->link[anchor]) - sh_quality(l);
-		if (poor >= 2 && score >= 150 && score > best) {
-			best = score;
-			*next = current & ~(1 << i);
+		 * counter is missing or no successful traffic was observed.
+		 * Preventive narrowing: when the anchor is ultra-clean and an
+		 * auxiliary link suffers persistent heavy external busy, narrow
+		 * the congested auxiliary link after min_cnt consecutive cycles. */
+		{
+			struct sh_link *a = &n->link[anchor];
+			int ext = l->ext_busy >= 0 ? l->ext_busy : l->obss;
+			int anchor_clean = a->txop >= 75 && a->ext_busy >= 0 && a->ext_busy <= 15;
+			int preventive = anchor_clean && ext >= 0 &&
+				((ext >= 45 && l->txop >= 0 && l->txop <= 50) || ext >= 60);
+			poor = (l->txop <= c->low) + (l->rssi <= -78) +
+				(l->retry >= c->retry) + (ext >= 50) +
+				(l->exhausted >= SH_EXHAUST_WARN) + (l->exhausted >= SH_EXHAUST_HIGH);
+			score = sh_quality(a) - sh_quality(l);
+			if ((poor >= 2 || preventive) && score >= 150 && score > best) {
+				best = score;
+				*next = current & ~(1 << i);
+			}
 		}
 	}
 	return best;
 }
 
+static int sh_reprobe_ticks(const struct sh_node *n)
+{
+	int base = n->count == 2 ? SH_RECHECK / 2 : SH_RECHECK;
+	int level = n->backoff_level < 0 ? 0 : n->backoff_level > 3 ? 3 : n->backoff_level;
+	int limit = base << level;
+	return limit > SH_RECHECK_MAX ? SH_RECHECK_MAX : limit;
+}
+
 static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 {
-	int next = 0, score = 0, all = SH_ALL(n->count), i, healthy = 0, high_load = 0;
+	int next = 0, score = 0, all = SH_ALL(n->count), i, healthy = 0, sig_healthy = 0, high_load = 0;
+	int passive_clean = 0, has_restricted = 0;
 	if (n->owned && n->requested == all &&
 	    (n->control || n->reopen) && sh_readback(n, all)) {
 		n->owned = n->pending = n->limited = n->reopen = n->retry_re = 0;
+		n->clean_hits = 0;
 		/* A dual-link pair must spend at least as many open cycles as
-		 * its recheck interval before considering another reduction. */
+		 * its base recheck interval before considering another reduction. */
 		n->wait = n->count == 2 && c->cooldown < SH_RECHECK/2 ?
 			SH_RECHECK/2 : c->cooldown;
 	}
@@ -1043,8 +1132,10 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 		if (!n->pending)
 			n->wait = 0; /* recovery bypasses normal cooldown */
 		n->pending = 1;
+		n->reprobe_open = 0;
 	}
 	if (n->owned && !n->pending) {
+		passive_clean = 1;
 		for (i = 0; i < n->count; i++) {
 			struct sh_link *l = &n->link[i];
 			/* Reopen early on a productive restricted path or rising
@@ -1057,11 +1148,24 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 			if ((n->requested & (1 << i)) && l->windows >= 2 &&
 			    ((l->tx_phy && l->mean_tx > l->tx_phy * 8 / 10) ||
 			     (l->rx_phy && l->mean_rx > l->rx_phy * 8 / 10))) high_load = 1;
-			if ((n->requested & (1 << i)) && (c->mode != 1 || c->anchor == i) &&
-			    l->rssi > -78 && l->txop > c->low && sh_tx_healthy(l, c))
-				healthy = 1;
+			if ((n->requested & (1 << i)) && (c->mode != 1 || c->anchor == i)) {
+				if (l->rssi > -78 && l->txop > c->low &&
+				    (l->ext_busy < 0 || l->ext_busy < 55))
+					sig_healthy = 1;
+				if (l->rssi > -78 && l->txop > c->low && sh_tx_healthy(l, c))
+					healthy = 1;
+			}
+			if (!(n->requested & (1 << i))) {
+				int ext = l->ext_busy >= 0 ? l->ext_busy : l->obss;
+				has_restricted = 1;
+				if (!(ext >= 0 && ext <= 25 && l->txop >= 65 &&
+				      l->rssi >= -75 &&
+				      (l->exhausted < 0 || l->exhausted < SH_EXHAUST_WARN)))
+					passive_clean = 0;
+			}
 		}
 		n->busy = high_load ? n->busy + 1 : 0;
+		n->clean_hits = (has_restricted && passive_clean) ? n->clean_hits + 1 : 0;
 		/* Do not count the same daemon reading twice. Only a consistent
 		 * post-change RTT regression may restore the original full map. */
 		if (!n->rtt_us) n->slow = 0;
@@ -1073,11 +1177,33 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 				n->rtt_us > n->base_rtt + 3000;
 			n->slow = tail || n->rtt_us > 2*n->base_rtt + 5000 ? n->slow + 1 : 0;
 		}
-		/* Abort on sustained idle, poor remaining path or a lost anchor. */
+		/* Immediate 1-cycle fail-open if anchor signal/airtime degrades.
+		 * Early passive CCA hysteresis recovery after 2 clean cycles.
+		 * Exponential backoff reprobe (30s -> 60s -> 120s -> 240s). */
 		n->idle = healthy ? 0 : n->idle + 1;
-		if (n->slow >= 2 || n->busy >= 2 || n->idle >= c->hits || ++n->held >= (n->count == 2 ? SH_RECHECK/2 : SH_RECHECK)) {
+		if (!sig_healthy || n->slow >= 2 || n->busy >= 2 || n->idle >= c->hits) {
 			n->pending = 1;
 			n->wait = 0;
+			n->reprobe_open = 0;
+			n->backoff_level = 0;
+		} else if (n->clean_hits >= 2) {
+			n->pending = 1;
+			n->wait = 0;
+			n->reprobe_open = 0;
+			n->backoff_level = 0;
+			n->clean_hits = 0;
+		} else if (++n->held >= sh_reprobe_ticks(n)) {
+			n->pending = 1;
+			n->wait = 0;
+			n->reprobe_open = 1;
+		}
+	} else if (!n->owned && fresh && n->control && !n->wait && n->backoff_level > 0) {
+		/* Staying open and healthy resets reprobe backoff. */
+		if (++n->open_healthy >= (n->count == 2 ? SH_RECHECK / 2 : SH_RECHECK)) {
+			n->backoff_level = 0;
+			n->last_limited = 0;
+			n->reprobe_open = 0;
+			n->open_healthy = 0;
 		}
 	}
 	if (n->wait)
@@ -1241,12 +1367,15 @@ static void sh_publish(const struct sh_config *c)
 				n->scb,n->scb_tries,n->scb_exact,n->scb_zero,n->scb_alias,
 				n->scb_foreign,n->scb_local,n->scb_io,n->scb_bad);
 		if (n->expected)
-			fprintf(out, ",\"expected\":%d,\"maps\":\"%s\"", n->expected,n->maps);
+			fprintf(out, ",\"expected\":%d,\"expected_count\":%d,\"maps\":\"%s\"",
+				n->expected, __builtin_popcount((unsigned)n->expected), n->maps);
 		if (n->reported_assoc)
-			fprintf(out, ",\"reported_assoc\":%d", n->reported_assoc);
+			fprintf(out, ",\"reported_assoc\":%d,\"reported_assoc_count\":%d",
+				n->reported_assoc, __builtin_popcount((unsigned)n->reported_assoc));
 		if (n->effective_assoc)
-			fprintf(out, ",\"effective_assoc\":%d,\"effective_active\":%d",
-				n->effective_assoc,n->effective_active);
+			fprintf(out, ",\"effective_assoc\":%d,\"effective_assoc_count\":%d,\"effective_active\":%d,\"effective_active_count\":%d",
+				n->effective_assoc, __builtin_popcount((unsigned)n->effective_assoc),
+				n->effective_active, __builtin_popcount((unsigned)n->effective_active));
 		if (n->rtt_tail_us > 0)
 			fprintf(out, ",\"rtt_tail_us\":%d,\"rtt_n\":%d", n->rtt_tail_us,n->rtt_n);
 		fprintf(out, ",\"mld\":\"%s\",\"reason\":\"%s\",\"hits\":%d,\"wait\":%d",
@@ -1262,8 +1391,11 @@ static void sh_publish(const struct sh_config *c)
 				j ? "," : "", l->id, l->unit, l->band);
 			if (l->rssi)
 				fprintf(out, ",\"rssi\":%d", l->rssi);
-			if (l->txop >= 0)
+			if (l->txop >= 0) {
 				fprintf(out, ",\"txop\":%d,\"obss\":%d", l->txop, l->obss);
+				if (l->ext_busy >= 0)
+					fprintf(out, ",\"ext_busy\":%d", l->ext_busy);
+			}
 			if (l->retry >= 0)
 				fprintf(out, ",\"retry\":%d", l->retry);
 			if (l->exhausted >= 0)

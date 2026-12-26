@@ -30,7 +30,9 @@ enum test {
     BAD_STA_LEN,NO_BRIDGE,UNKNOWN_MODE,NO_LIST,WRONG_MODE,ACTIVE_SUBSET,
     WRONG_MASK,WRONG_INSTANCE,OLD_QUEUE,SEPARATE,PARTIAL_INFO,CHANGED_AID,
     REAL_APSTA,AP_FALLBACK,FOREIGN_SCB,STA_UNSUP,TID_DEFAULT,MSI_FALLBACK,
-    MSI_FALLBACK_LOCAL
+    MSI_FALLBACK_LOCAL,
+    TWO_LINK_MLO_RE,THREE_LINK_FAULT_RE,UPLINK_WIRED,UPLINK_ONBOARDING,
+    UPLINK_REAL_FAIL,BHD_DISABLED
 };
 static enum test scenario;
 static FILE *test_fopen(const char *path,const char *mode)
@@ -70,13 +72,15 @@ static int is_real_apsta(void)
 {
     return scenario==REAL_APSTA || scenario==STA_UNSUP ||
            scenario==TID_DEFAULT || scenario==MSI_FALLBACK ||
-           scenario==MSI_FALLBACK_LOCAL;
+           scenario==MSI_FALLBACK_LOCAL || scenario>=TWO_LINK_MLO_RE;
 }
 char *nvram_get(const char *name)
 {
     if(!strcmp(name,"re_mode")) return scenario==CAP?"0":"1";
     if(!strcmp(name,"amas_ifname")) return scenario==NO_AMAS?"wan0":"wl0";
     if(!strcmp(name,"mlo_map")) return scenario==NO_MAP?"wl9":is_real_apsta()?"wl0":"wl1";
+    if(!strcmp(name,"bt10_bh_qos")) return scenario==BHD_DISABLED?"0":"1";
+    if(!strcmp(name,"no_service")) return "0";
     assert(!strcmp(name,"sta_ifnames") || !strcmp(name,"sta_phy_ifnames"));
     return scenario==NO_LIST?"wl0":"wl0 wl1 wl2";
 }
@@ -95,14 +99,16 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
         assert(len==6 && !(scenario==SINGLE && u));
         bssid_count[u]++;
         if(scenario==IDLE && u==2) return -1;
+        if((scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE) && u==2) return -1;
         if((scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL) && u==1) return -1;
         if(scenario==INVALID_BSSID && u==1){ memset(buf,0xff,6);return 0; }
         *(bdr_mac *)buf=addr(scenario==UNSTABLE && u==1 && bssid_count[u]>1?88:16+u);
         return 0;
     case WLC_GET_ASSOCLIST:
-        assert((u==2 && scenario==IDLE) ||
+        assert((u==2 && (scenario==IDLE || scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE)) ||
                (u==1 && (scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL)));
-        if(scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL){ errno=EOPNOTSUPP; return -1; }
+        if(scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL ||
+           scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
         if(len < 3076) { errno=E2BIG; return -E2BIG; }
         assert(((maclist_t *)buf)->count >= 512);
         ((maclist_t *)buf)->count=0;
@@ -177,21 +183,24 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         assert(size==8 && len==16384);
         if(scenario==PARTIAL_INFO && u==2) return -1;
         if(is_real_apsta()){
+            int has_row = !((scenario==TWO_LINK_MLO_RE || scenario==THREE_LINK_FAULT_RE) && u==2);
             m->ver=1;m->num_links=3;m->enab=m->mlo_active=1;
             m->self_mld_addr=addr(64);
-            m->no_of_mlo_scb=1;
-            m->len=offsetof(bdr_info,msi)+sizeof(bdr_row);
+            m->no_of_mlo_scb=has_row?1:0;
+            m->len=offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row);
             for(int i=0;i<3;i++){
                 m->mli[i].wlc_unit=i;m->mli[i].link_id=i;
                 m->mli[i].mode=WL_MLO_LINK_MODE_STA;
                 m->mli[i].link_addr=addr(65+i);
             }
-            bdr_row *s=&m->msi[0];
-            s->ea=addr(scenario==MSI_FALLBACK_LOCAL && u==1 ? 66 : 16+u);
-            s->peer_mld_addr=addr(16);
-            s->aid=42;s->scb_link_id=0;
-            s->assoc_linkid_bmp=7;s->active_link_map=7;
-            s->ttlm[0]=s->ttlm[1]=255;
+            if(has_row){
+                bdr_row *s=&m->msi[0];
+                s->ea=addr(scenario==MSI_FALLBACK_LOCAL && u==1 ? 66 : 16+u);
+                s->peer_mld_addr=addr(16);
+                s->aid=42;s->scb_link_id=0;
+                s->assoc_linkid_bmp=s->active_link_map=(scenario==TWO_LINK_MLO_RE)?3:7;
+                s->ttlm[0]=s->ttlm[1]=255;
+            }
             return 0;
         }
         m->ver=1;m->num_links=scenario==SPLIT?1:3;m->enab=m->mlo_active=1;
@@ -261,9 +270,17 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
 }
 static void queue(void)
 {
-    if(scenario==MISSING){ unlink("queue");return; }
+    if(scenario==MISSING || scenario==BHD_DISABLED){ unlink("queue");return; }
     FILE *f=fopen("queue","w");
     assert(f);
+    if(scenario==UPLINK_WIRED || scenario==UPLINK_ONBOARDING || scenario==UPLINK_REAL_FAIL){
+        fprintf(f,"uptime_ms=%ld ports=0\n",(seconds-1)*1000);
+        if(scenario==UPLINK_WIRED) fputs("uplink dev=eth1 reason=wired detail=fdb\n",f);
+        else if(scenario==UPLINK_ONBOARDING) fputs("uplink dev=none reason=onboarding detail=cfg_group_or_setup\n",f);
+        else fputs("uplink dev=wl0 reason=mlo detail=msi_conflict\n",f);
+        assert(!fclose(f) && !chmod("queue",0600));
+        return;
+    }
     fprintf(f,"uptime_ms=%ld ports=%d\n",(seconds-(scenario==STALE?10:1))*1000,
         scenario==SEPARATE?4:2);
     fputs("node mac=SECRET\ndown dev=wds1.2 links=2 group=SECRET\n",f);
@@ -271,10 +288,12 @@ static void queue(void)
         fprintf(f,"up dev=wl%d links=%d group=u0203040506%s-%s-%d state=regulating "
             "coverage_pct=85 reason=hold dt_ms=2000 q_bytes=123 tx_bytes=144 rtt_us=2000 "
             "active_mask=%d cov30=84 cov_n=8 share_pct=25 filled=0 direct=0 token=SECRET\n",i,
-            scenario==SINGLE?1:scenario==IDLE?2:3,scenario==OLD_QUEUE?"98":"10",
+            scenario==SINGLE?1:(scenario==IDLE||scenario==TWO_LINK_MLO_RE||scenario==THREE_LINK_FAULT_RE)?2:3,
+            scenario==OLD_QUEUE?"98":"10",
             scenario==SINGLE?"000000000000":scenario==DIFFERENT?"020304050699":
             is_real_apsta()?"020304050610":"020304050620",
-            scenario==SINGLE?1:scenario==IDLE?3:7,scenario==SINGLE?1:scenario==IDLE?3:
+            scenario==SINGLE?1:(scenario==IDLE||scenario==TWO_LINK_MLO_RE||scenario==THREE_LINK_FAULT_RE)?3:7,
+            scenario==SINGLE?1:(scenario==IDLE||scenario==TWO_LINK_MLO_RE||scenario==THREE_LINK_FAULT_RE)?3:
             scenario==WRONG_MASK?8:scenario==ACTIVE_SUBSET?5:7);
     assert(!fclose(f) && !chmod("queue",0600));
 }
@@ -354,6 +373,13 @@ int main(void)
            strstr(report,"RE_END partial=1"));
     sample(AP_FALLBACK,1,0,"RE_END partial=0");
     sample(FOREIGN_SCB,1,1,"omitted=unverified-peer");
-    puts("PASS RE: primary and per-STA queues, strict parent identities, split MLI, raw GETs, bs_data, MSI fallback, default TID, APSTA ap iovar and impl103 semantics");
+    sample(TWO_LINK_MLO_RE,1,0,"PARENT unit=2 status=not-in-mlo");
+    assert(strstr(report,"RE_PATH connected_units=0x3 verified_STA_units=0x3") && strstr(report,"RE_END partial=0"));
+    sample(THREE_LINK_FAULT_RE,1,1,"RE_END partial=1");
+    sample(UPLINK_WIRED,1,0,"RE_BHD fresh=1 uplink dev=eth1 reason=wired detail=fdb");
+    sample(UPLINK_ONBOARDING,1,0,"RE_BHD fresh=1 uplink dev=none reason=onboarding detail=cfg_group_or_setup");
+    sample(UPLINK_REAL_FAIL,1,1,"RE_BHD fresh=1 uplink dev=wl0 reason=mlo detail=msi_conflict");
+    sample(BHD_DISABLED,1,0,"RE_BHD skipped=disabled");
+    puts("PASS RE: primary and per-STA queues, 2-link MLO partial=0, uplink wired/onboarding exemption, bhd disabled, strict fault detection");
     return 0;
 }

@@ -8,9 +8,12 @@ enum scenario {
 	DUP_TID,UNKNOWN,NO_PRIMARY,RE_MODE,LIMIT,MANY,TRUNCATED,DUP_LIST,CFG_CONFLICT,
 	SCB_BAD,SCB_ZERO,GET_FAIL,STA_WRONG_EA,SHORT_INFO,TID_FLAGS,TID_BAD_MASK,
 	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS,REAL_IMPL103,
-	TID_DEFAULT,MLD_FAULT_DIFF_EA
+	TID_DEFAULT,MLD_FAULT_DIFF_EA,
+	TWO_LINK_MLO,TWO_LINK_PAP_NONZERO,TWO_LINK_EIO,TWO_LINK_IN_MASK,
+	TWO_LINK_STRAY_MSI,TWO_LINK_STRAY_STA
 };
 static enum scenario which;
+static int is_two_link(void) { return which >= TWO_LINK_MLO; }
 static unsigned calls,queries[3],sta_reads[3],map_gets;
 static bdr_mac key(int id)
 {
@@ -44,6 +47,17 @@ int wl_ioctl(char *dev,int cmd,void *buf,int size)
 	int u=radio_id(dev);
 	maclist_t *p=buf;
 	int cap=(size-4)/6;
+	if (is_two_link()) {
+		if (cmd==WLC_GET_ASSOCLIST) {
+			if (size < 3076) { errno = E2BIG; return -E2BIG; }
+			p->count = u < 2 ? 1 : (which == TWO_LINK_STRAY_STA ? 1 : 0);
+		} else {
+			assert(cmd==WLC_GET_VAR);
+			p->count = u < 2 ? 1 : (which == TWO_LINK_STRAY_STA ? 1 : 0);
+		}
+		if (p->count) p->ea[0] = (u == 2 && which == TWO_LINK_STRAY_STA) ? key(77) : candidate(u);
+		return 0;
+	}
 	if (cmd==WLC_GET_ASSOCLIST) {
 		if (size < 3076) { errno = E2BIG; return -E2BIG; }
 		assert((cap==512 || cap==2730) && (p->count==(unsigned)cap ||
@@ -76,6 +90,16 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 	if (!strcmp(name,"sta_info")) {
 		sta_info_t *v=out;
 		assert(size==6 && len==2048 && ++sta_reads[u]<=16);
+		if (is_two_link() && u == 2) {
+			if (which == TWO_LINK_STRAY_STA && !memcmp(input, key(77).octet, 6)) {
+				v->ver=8; v->len=sizeof(*v); memcpy(&v->ea,input,6);
+				v->flags=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_MLO_CAP|WL_STA_SCBSTATS;
+				v->aid=0xc02b; v->peer_mld=mld; v->srssi=-60;
+				return 0;
+			}
+			if (which == TWO_LINK_EIO) { errno = EIO; return -EIO; }
+			errno = EFAULT; return -EFAULT;
+		}
 		v->ver=8; v->len=sizeof(*v);
 		memcpy(&v->ea,input,6);
 		v->flags=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_PS|WL_STA_MLO_CAP|WL_STA_SCBSTATS;
@@ -127,21 +151,25 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		assert(len==16384 && size==8 && hdr[1]==4 && !memcmp((char *)input+4,"\0\0\0\0",4));
 		m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
 		m->self_mld_addr=key(50);
-		if (which==REAL_IMPL103) {
-			m->no_of_mlo_scb=1;
-			m->len=offsetof(bdr_info,msi)+sizeof(bdr_row);
+		if (which==REAL_IMPL103 || is_two_link()) {
+			int has_row = !is_two_link() || u < 2 || which == TWO_LINK_STRAY_MSI;
+			m->no_of_mlo_scb = has_row ? 1 : 0;
+			m->len = offsetof(bdr_info,msi) + m->no_of_mlo_scb * sizeof(bdr_row);
 			for (int i=0;i<3;i++) {
 				m->mli[i].link_addr=key(60+i);
 				m->mli[i].link_id=m->mli[i].wlc_unit=i;
 				m->mli[i].chspec=i==0?0x7041:i==1?0xeb32:0x100b;
 			}
-			bdr_row *p=&m->msi[0];
-			p->ea=candidate(u);
-			p->peer_mld_addr=mld;
-			p->scb_link_id=0;
-			p->aid=0x022b;
-			p->ttlm[0]=p->ttlm[1]=255;
-			p->assoc_linkid_bmp=p->active_link_map=7;
+			if (has_row) {
+				bdr_row *p=&m->msi[0];
+				p->ea=candidate(u);
+				p->peer_mld_addr=mld;
+				p->scb_link_id=0;
+				p->aid=0x022b;
+				p->ttlm[0]=p->ttlm[1]=255;
+				p->assoc_linkid_bmp=p->active_link_map=
+					(is_two_link() && which != TWO_LINK_IN_MASK) ? 3 : 7;
+			}
 			return 0;
 		}
 		m->no_of_mlo_scb=which==MANY?WL_MAX_MLO_SCB:4;
@@ -186,7 +214,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 			s->rssi_perlink[0].rssi_window[0]=-55;
 			return 0;
 		}
-		if (which==REAL_IMPL103) {
+		if (which==REAL_IMPL103 || is_two_link()) {
 			if (u != 0) { errno=EOPNOTSUPP; return -EOPNOTSUPP; }
 			if (q[9] != 9) { errno=EFAULT; return -EFAULT; }
 			s->ver=2; s->len=sizeof(*s); s->active_link_bmp=0;
@@ -223,13 +251,13 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		v->length=WL_MLO_TID_MAP_SIZE(v);
 		return 0;
 	}
-	v->control=which==REAL_IMPL103 ? 0x0018 : 0x81c;
+	v->control=(which==REAL_IMPL103 || is_two_link()) ? 0x0018 : 0x81c;
 	if (which==TID_FLAGS) v->control|=0x380;
 	if (which==NO_PEER) v->control&=~WL_MLO_TID_MAP_PEER_MASK;
 	v->length=WL_MLO_TID_MAP_SIZE(v);
 	if (which==SHORT_TID) v->length--;
 	if (which==WRONG_TID) mld=key(240);
-	if (which!=NO_PEER && which!=REAL_IMPL103) memcpy((char *)out+WL_MLO_TID_MAP_PEER_OFFSET(v),&mld,6);
+	if (which!=NO_PEER && which!=REAL_IMPL103 && !is_two_link()) memcpy((char *)out+WL_MLO_TID_MAP_PEER_OFFSET(v),&mld,6);
 	wl_mlo_t2l_map_t *row=(void *)((char *)out+WL_MLO_LINK_TID_MAP_OFFSET(v));
 	for (int i=0;i<3;i++) {
 		row[i].link_id=which==DUP_TID?0:2-i;
@@ -244,15 +272,22 @@ static char *report_round(enum scenario test,int expected)
 	size_t n=0;
 	char *buf=NULL;
 	FILE *fp=open_memstream(&buf,&n);
-	unsigned char cfg[3][6]={{0}},m[6]={0};
+	unsigned char cfg[3][6]={{0}},pap[3][6]={{0}},m[6]={0};
 	which=test; calls=map_gets=0;
 	memset(queries,0,sizeof(queries));
 	memset(sta_reads,0,sizeof(sta_reads));
 	if (test!=UNKNOWN && test!=ASSOC && test!=MAX_CALLS) memcpy(cfg[0],candidate(0).octet,6);
 	if (test==CFG_CONFLICT) memcpy(cfg[1],candidate(1).octet,6);
 	if (test==ASSOC || test==MAX_CALLS) memcpy(m,candidate(0).octet,6);
+	if (is_two_link()) {
+		memcpy(cfg[1],candidate(1).octet,6);
+		memcpy(cfg[2],candidate(2).octet,6);
+		memcpy(pap[0],key(60).octet,6);
+		memcpy(pap[1],key(61).octet,6);
+		if (test==TWO_LINK_PAP_NONZERO) memcpy(pap[2],key(62).octet,6);
+	}
 	assert(fp);
-	int actual=bt10_diag_radio(fp,m,cfg);
+	int actual=is_two_link() ? bt10_diag_radio_ex(fp,m,cfg,pap) : bt10_diag_radio(fp,m,cfg);
 	if (actual!=expected) fprintf(stderr,"Scenario %d returned %d, expected %d\n",test,actual,expected);
 	assert(actual==expected);
 	assert(!fclose(fp) && n && n<40960 && calls<=80);
@@ -305,7 +340,13 @@ int main(void)
 		{STA_FAIL,1,"io_errors=1"},{MAX_CALLS,1,"RADIO done GETs=77"},
 		{REAL_IMPL103,0,"RADIO done GETs=32 partial=0"},
 		{TID_DEFAULT,0,"TID_DEFAULT all_tids=0xff scope=bss"},
-		{MLD_FAULT_DIFF_EA,1,"SCB u=0 query=02:AA:BB:CC:DD:08 rc=-"}
+		{MLD_FAULT_DIFF_EA,1,"SCB u=0 query=02:AA:BB:CC:DD:08 rc=-"},
+		{TWO_LINK_MLO,0,"status=not-in-mlo"},
+		{TWO_LINK_PAP_NONZERO,1,"RADIO done GETs="},
+		{TWO_LINK_EIO,1,"RADIO done GETs="},
+		{TWO_LINK_IN_MASK,1,"RADIO done GETs="},
+		{TWO_LINK_STRAY_MSI,1,"RADIO done GETs="},
+		{TWO_LINK_STRAY_STA,1,"status=stray-sta"}
 	};
 	for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++) {
 		s=report_round(cases[i].id,cases[i].partial);

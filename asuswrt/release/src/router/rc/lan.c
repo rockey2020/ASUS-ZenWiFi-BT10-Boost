@@ -1502,6 +1502,13 @@ void start_lan(void)
 		fc_init();
 #endif /* HND_ROUTER */
 
+#if defined(BT10)
+	/* Runtime softirq & backlog tuning for multi-gigabit Wi-Fi 7 forwarding (CAP + RE). */
+	f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_max_backlog", "2048", 0, 0);
+#endif
+
 #if defined(RTCONFIG_AMAS) && defined(RTCONFIG_PSR_GUEST) && !defined(RTCONFIG_HND_ROUTER_BE_4916)
 	update_wlx_psr_mbss();
 #endif	// #if defined(RTCONFIG_AMAS) && defined(RTCONFIG_PSR_GUEST) && !defined(RTCONFIG_HND_ROUTER_BE_4916)

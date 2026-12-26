@@ -89,10 +89,22 @@ static void admission(void)
 			case 2: s.rx = 2000000; s.retry = 40; break;
 			case 3: s.rx = s.tx * 3 / 2; break;
 			case 4: if (j % 2) s.tx /= 4; break;
-			case 5: s.qtx = 15000; break;
+			case 5: s.rate = 200000; s.qtx = 15000; break;
 			}
 			assert(!run(&x, s));
 		}
+	}
+	/* Mode B: observing stage (s.rate == 0) keeps hardware acceleration
+	 * enabled (qtx == 0) and must NOT veto congestion admission; once
+	 * shaping activates (s.rate > 0), low qtx / byte_gap strictly vetoes. */
+	{
+		struct bh_ctrl mb = {0};
+		mb.byte_gap = 1; /* ignored while observing (s.rate == 0) */
+		for (i = 0; i < 7; i++)
+			assert(!run(&mb, load(100000, 1200, 32000, -1)));
+		assert(run(&mb, load(100000, 1200, 32000, -1)) == 92000);
+		/* Active shaping (s.rate > 0) immediately enforces coverage guard. */
+		assert(!run(&mb, queued(&mb, 3000)) && !strcmp(mb.reason, "coverage"));
 	}
 	/* With no local instrumentation the reverse flow must remain steady.
 	 * A falling download during the trial cannot confirm improvement. */

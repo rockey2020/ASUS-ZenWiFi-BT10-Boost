@@ -165,7 +165,11 @@ static int exchange(struct request *r, struct view *v)
 		if (d->fail == 2)
 			return -1;
 		assert(!field(attrs, TCA_HTB_PARMS, &d->c, sizeof(d->c)));
-		assert(d->c.quantum == 1514 && d->c.rate.linklayer == TC_LINKLAYER_ETHERNET);
+		{
+			unsigned rate_kbit = (unsigned)(((uint64_t)d->c.rate.rate * 8 + 500) / 1000);
+			assert(d->c.quantum == htb_quantum(rate_kbit) &&
+			       d->c.rate.linklayer == TC_LINKLAYER_ETHERNET);
+		}
 		if (!adding)
 			d->changes++;
 	} else {
@@ -236,8 +240,19 @@ int main(void)
 	assert(MAX_RATE == 10000000U && !bh_qset(WDS, 2, MAX_RATE));
 	assert(!bh_qread(WDS, 2, &q) && q.owned && q.rate == 10000000U);
 	assert(devices[2].c.rate.rate == 1250000000U && devices[2].c.ceil.rate == 1250000000U);
+	assert(devices[2].c.quantum == 4542);
 	assert(devices[2].c.buffer == 15645);
-	assert(!bh_qset(WDS, 2, 2500001) && !bh_qset(WDS, 2, MAX_RATE));
+	assert(!bh_qset(WDS, 2, 2500001) && devices[2].c.quantum == 3028);
+	assert(!bh_qread(WDS, 2, &q) && q.owned && q.rate == 2500001U);
+	assert(!bh_qset(WDS, 2, 1999999) && devices[2].c.quantum == 1514);
+	assert(!bh_qset(WDS, 2, 2000000) && devices[2].c.quantum == 3028);
+	assert(!bh_qset(WDS, 2, 4999999) && devices[2].c.quantum == 3028);
+	assert(!bh_qset(WDS, 2, 5000000) && devices[2].c.quantum == 4542);
+	/* Tampered HTB quantum must be rejected by ownership validation. */
+	devices[2].c.quantum = 1514;
+	assert(bh_qread(WDS, 2, &q));
+	devices[2].c.quantum = 4542;
+	assert(!bh_qset(WDS, 2, MAX_RATE));
 	assert(!bh_qset("eth1", 3, 1));
 	d->clsact = 1;
 	assert(!bh_qread(WL, 1, &q));

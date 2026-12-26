@@ -56,9 +56,10 @@ struct bdr_list {
 };
 static struct {
 	FILE *out;
-	int primary, partial, clipped, sta_mode;
-	unsigned written, requests;
-	bdr_mac mld, cfg[3], reported;
+	int primary, partial, clipped, sta_mode, has_pap;
+	unsigned written, requests, peer_assoc_mask;
+	bdr_mac mld, cfg[3], pap[3], reported;
+	unsigned char defer_partial[3], not_in_mlo[3];
 	struct bdr_table tab[3];
 	struct bdr_list lists[5];
 	union { uint64_t align; struct { uint32_t count; bdr_mac ea[2730]; } data; } scratch;
@@ -250,6 +251,60 @@ static int bdr_station_read(int u, const bdr_mac *ea, const char *source, struct
 	return 0;
 }
 
+static int bdr_not_found(int rc, int err)
+{
+	return rc == -EFAULT || rc == -ENOENT ||
+		(rc == -1 && (err == EFAULT || err == ENOENT));
+}
+
+static unsigned bdr_peer_assoc_mask(void)
+{
+	bdr_info *root = bdr.primary >= 0 ? bdr.tab[bdr.primary].m : NULL;
+	int pid = bdr.primary >= 0 ? bdr.tab[bdr.primary].id : -1;
+	unsigned mask = 0;
+	if (!root || pid < 0 || !bdr_valid(&bdr.mld)) return 0;
+	for (int j = 0; j < root->no_of_mlo_scb; j++) {
+		bdr_row *p = &root->msi[j];
+		if (!bdr_eq(&p->peer_mld_addr, &bdr.mld) &&
+		    (!bdr_valid(&bdr.tab[bdr.primary].sta.ea) ||
+		     !bdr_eq(&p->ea, &bdr.tab[bdr.primary].sta.ea)))
+			continue;
+		if (!p->assoc_linkid_bmp || !(p->assoc_linkid_bmp & (1u << pid)))
+			return 0;
+		if (mask && mask != p->assoc_linkid_bmp)
+			return 0;
+		mask = p->assoc_linkid_bmp;
+	}
+	return mask;
+}
+
+static int bdr_has_msi_for_mld(int u)
+{
+	bdr_info *m = bdr.tab[u].m;
+	bdr_info *root = bdr.primary >= 0 ? bdr.tab[bdr.primary].m : NULL;
+	if (!m || !root || !bdr_valid(&bdr.mld)) return 1;
+	for (int j = 0; j < m->no_of_mlo_scb; j++) {
+		bdr_row *p = &m->msi[j];
+		if (bdr_eq(&p->peer_mld_addr, &bdr.mld) ||
+		    (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u])))
+			return 1;
+	}
+	if (root != m) {
+		int uid = bdr.tab[u].id;
+		int pid = bdr.tab[bdr.primary].id;
+		for (int j = 0; j < root->no_of_mlo_scb; j++) {
+			bdr_row *p = &root->msi[j];
+			if (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u]))
+				return 1;
+			if (uid >= 0 && uid != pid &&
+			    bdr_eq(&p->peer_mld_addr, &bdr.mld) &&
+			    p->scb_link_id == (unsigned)uid)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 static void bdr_anchor(void)
 {
 	bdr_mac derived={{0}};
@@ -261,7 +316,14 @@ static void bdr_anchor(void)
 		if (!bdr_valid(&bdr.cfg[i]) || bdr_local(&bdr.cfg[i])) {
 			s->status="invalid-cfg"; bdr.partial=1; continue;
 		}
-		if (!bdr_station_read(i,&bdr.cfg[i],"cfg",s)) { bdr.partial=1; continue; }
+		if (!bdr_station_read(i,&bdr.cfg[i],"cfg",s)) {
+			if (i!=bdr.primary && bdr.has_pap && bdr_zero(&bdr.pap[i]) &&
+			    bdr_not_found(s->rc,s->err))
+				bdr.defer_partial[i]=1;
+			else
+				bdr.partial=1;
+			continue;
+		}
 		if (bdr_eq(&s->ea,&bdr.reported)) alias=1;
 		if (!bdr_zero(&derived) && !bdr_eq(&derived,&s->v.peer_mld)) conflict=1;
 		derived=s->v.peer_mld;
@@ -271,8 +333,10 @@ static void bdr_anchor(void)
 	} else if (!bdr_zero(&bdr.reported)) conflict=1;
 	if (!conflict) bdr.mld=bdr_zero(&derived)?bdr.reported:derived;
 	if (!bdr_valid(&bdr.mld)) bdr.partial=1;
-	bdr_put("ANCHOR reported=%s MLD=%s source=%s\n",BDR_STR(&bdr.reported),BDR_STR(&bdr.mld),
-		conflict?"conflicting-cfg":!bdr_valid(&bdr.mld)?"unknown":bdr_zero(&derived)?"reported":"sta_info");
+	bdr.peer_assoc_mask=bdr_peer_assoc_mask();
+	bdr_put("ANCHOR reported=%s MLD=%s source=%s assoc_mask=0x%x\n",BDR_STR(&bdr.reported),BDR_STR(&bdr.mld),
+		conflict?"conflicting-cfg":!bdr_valid(&bdr.mld)?"unknown":bdr_zero(&derived)?"reported":"sta_info",
+		bdr.peer_assoc_mask);
 }
 
 static void bdr_read_lists(int u)
@@ -320,9 +384,11 @@ static void bdr_discover(int u)
 	bdr_mac seen[BDR_SCAN];
 	unsigned count=0,hits=0,errors=0,short_peer=0,wrong_ea=0,other=0;
 	int uncertain=0;
+	int scan_lists=bdr_valid(&bdr.mld) && (bdr_zero(&bdr.cfg[u]) || bdr.defer_partial[u]);
 	/* Compare the union, querying a distinct EA at most once on this
 	 * radio. Keep the first match only when all candidates agree. */
-	if (bdr_valid(&bdr.mld) && bdr_zero(&bdr.cfg[u])) {
+	if (scan_lists) {
+		if (!bdr.lists[1].valid || !bdr.lists[3].valid) uncertain=1;
 		for (int j=0;j<4;j++) {
 			struct bdr_list *p=&bdr.lists[j];
 			if (j==2 || !p->valid) continue;
@@ -356,12 +422,32 @@ static void bdr_discover(int u)
 		bdr.tab[u].nmatch=hits;
 		bdr_put("SEARCH u=%d io_errors=%u invalid_or_short=%u wrong_EA=%u other=%u uncertain=%d\n",
 			u,errors,short_peer,wrong_ea,other,uncertain);
-		if (hits==1 && !uncertain) *s=picked;
-		else s->status=hits>1?"ambiguous":uncertain?"incomplete":count?"no-match":"no-candidates";
+		if (bdr_zero(&bdr.cfg[u])) {
+			if (hits==1 && !uncertain) *s=picked;
+			else s->status=hits>1?"ambiguous":uncertain?"incomplete":count?"no-match":"no-candidates";
+		} else if (hits>0) {
+			s->status="stray-sta";
+		}
+	}
+	/* Two-phase adjudication for an unassociated non-member aux link
+	 * (e.g., standby 2.4 GHz on a healthy 2-link 6+5 GHz MLO node).
+	 * Never exempt if in assoc_mask, pap[u] is set, I/O error occurred,
+	 * or any stray MSI/associated STA exists for this MLD. */
+	if (!bdr_confirmed(&s->ea) && u!=bdr.primary &&
+	    bdr.tab[u].id>=0 && bdr.peer_assoc_mask &&
+	    !(bdr.peer_assoc_mask & (1u << bdr.tab[u].id)) &&
+	    bdr.has_pap && bdr_zero(&bdr.pap[u]) &&
+	    (bdr_zero(&bdr.cfg[u]) || bdr.defer_partial[u]) &&
+	    scan_lists && hits==0 && !uncertain &&
+	    bdr.lists[1].valid && bdr.lists[3].valid &&
+	    !bdr_has_msi_for_mld(u)) {
+		bdr.not_in_mlo[u]=1;
+		s->status="not-in-mlo";
 	}
 	if (!s->status) s->status="no-anchor";
-	if (!bdr_valid(&s->ea) || !BDR_HAS(&s->v,peer_mld) || !(s->v.aid&0x3fff) ||
-	    !bdr_eq(&s->v.peer_mld,&bdr.mld) || !(s->v.flags&WL_STA_ASSOC)) bdr.partial=1;
+	if (!bdr.not_in_mlo[u] &&
+	    (!bdr_valid(&s->ea) || !BDR_HAS(&s->v,peer_mld) || !(s->v.aid&0x3fff) ||
+	     !bdr_eq(&s->v.peer_mld,&bdr.mld) || !(s->v.flags&WL_STA_ASSOC))) bdr.partial=1;
 	bdr_put("SELECT u=%d expected_id=%d cfg=%s EA=%s via=%s status=%s list_scanned=%u list_same_group=%u\n",u,
 		bdr.tab[u].id,BDR_STR(&bdr.cfg[u]),BDR_STR(&s->ea),s->source?:"none",s->status,count,hits);
 	for (int j=0;j<5;j++) {
@@ -617,6 +703,8 @@ static void bdr_stats(int u,const bdr_mac *addr)
 			if (aux_unsup) bdr_put("unavailable expected=aux-unsupported\n");
 			else if (sta_unsup) bdr_put("unavailable expected=sta-unsupported\n");
 			else if (aux_ea_fault) bdr_put("unavailable expected=aux-ea-on-primary\n");
+			else if (bdr.not_in_mlo[u] && bdr_not_found(rc, err))
+				bdr_put("unavailable expected=not-in-mlo\n");
 			else { bdr_put("unavailable\n"); bdr.partial=1; }
 		} else {
 			bdr_put("invalid-layout version=%u len=%u\n",s->ver,s->len);
@@ -738,7 +826,8 @@ static void bdr_tid(void)
 
 /* Maximum per round: 3 INFO + 15 lists + 3*16 STA + 8 SCB + 1 TID GET.
  * Scratch state is process-private and is cleared between all rounds. */
-static int bt10_diag_radio(FILE *out, const unsigned char mld[6], const unsigned char sta[3][6])
+static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
+                              const unsigned char sta[3][6], const unsigned char pap[3][6])
 {
 	memset(&bdr,0,sizeof(bdr));
 	if (!out || !mld || !sta) return 1;
@@ -746,6 +835,10 @@ static int bt10_diag_radio(FILE *out, const unsigned char mld[6], const unsigned
 	bdr.primary=-1;
 	memcpy(&bdr.reported,mld,6);
 	memcpy(bdr.cfg,sta,sizeof(bdr.cfg));
+	if (pap) {
+		memcpy(bdr.pap,pap,sizeof(bdr.pap));
+		bdr.has_pap=1;
+	}
 	if (!bdr_config()) { bdr_put("RADIO unavailable=role-or-primary partial=1\n"); return 1; }
 	bdr_put("RADIO primary=%d GET-only\n",bdr.primary);
 	for (int u=0;u<3;u++) bdr_table_read(u);
@@ -770,6 +863,11 @@ static int bt10_diag_radio(FILE *out, const unsigned char mld[6], const unsigned
 	} else bdr_put("SCB TID_GET skipped=no-anchor\n");
 	bdr_put("RADIO done GETs=%u partial=%d\n",bdr.requests,bdr.partial);
 	return bdr.partial || ferror(out);
+}
+
+static inline int bt10_diag_radio(FILE *out, const unsigned char mld[6], const unsigned char sta[3][6])
+{
+	return bt10_diag_radio_ex(out, mld, sta, NULL);
 }
 
 #undef BDR_SCAN

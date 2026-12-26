@@ -32,13 +32,20 @@ nvram)
         sta_ifnames) echo 'wl0 wl1 wl2' ;;
         sta_phy_ifnames) if [ "$CASE" = dpsta ]; then echo dpsta; else echo 'wl0 wl1 wl2'; fi ;;
         qos_enable) if [ "$CASE" = qos ]; then echo 1; else echo 0; fi ;;
+        mld_enable) if [ "$CASE" = mlo2 ]; then echo 1; else echo 0; fi ;;
         wl1_vifnames) echo wl1.1 ;;
         wl1.1_bw_enabled) if [ "$CASE" = guest ]; then echo 1; else echo 0; fi ;;
     esac ;;
 wl)
     case "$3" in
-        ap) if [ "$2" = wl1 ] || [ "$CASE" = multi ]; then echo 0; else echo 1; fi ;;
-        bssid) if [ "$CASE" = roam ] && [ -f active ]; then echo 02:11:22:33:44:56; else echo 02:11:22:33:44:55; fi ;;
+        ap)
+            if [ "$2" = wl1 ] || [ "$CASE" = multi ]; then echo 0
+            elif [ "$CASE" = mlo2 ] && [ "$2" = wl0 ]; then echo 0
+            else echo 1; fi ;;
+        bssid)
+            if [ "$CASE" = roam ] && [ -f active ]; then echo 02:11:22:33:44:56
+            elif [ "$CASE" = mlo2 ] && [ "$2" = wl0 ]; then echo 02:11:22:33:44:50
+            else echo 02:11:22:33:44:55; fi ;;
         *) exit 1 ;;
     esac ;;
 ip)
@@ -196,6 +203,15 @@ class Lab(unittest.TestCase):
         self.assertEqual(self.calls().count("qdisc del"), 1)
         self.assertFalse((self.d/"active").exists())
 
+    def test_mlo_multilink(self):
+        # 2-link MLO (mld_enable=1): wl1 forwarding + wl0 non-forwarding aux with distinct BSSID
+        (self.d/"net/wl0/ifindex").parent.mkdir(parents=True, exist_ok=True)
+        (self.d/"net/wl0/ifindex").write_text("6\n")
+        (self.d/"calls").write_text("")
+        out = self.invoke("mlo2", *TRIAL, ok=True)
+        self.assertIn("Trial active", out)
+        self.assertEqual(self.calls().count("qdisc del"), 1)
+
     def start_stalled(self):
         p = subprocess.Popen(["/bin/sh", "trial.sh", *TRIAL], cwd=self.d,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -267,47 +283,83 @@ class Lab(unittest.TestCase):
 
     def interrupts(self, arm=False):
         aff = AFF.read_text()
-        names = ("get_interrupt_nv_name", "get_interrupt_name", "getIntrNum",
-                 "bt10_irq_equal", "setIntrAffinity", "set_xBow_socket_affinity")
+        names = ("get_interrupt_nv_name", "get_interrupt_name", "get_process_name",
+                 "bt10_radio_cpu", "getIntrNum", "bt10_irq_equal",
+                 "setIntrAffinity", "set_xBow_socket_affinity", "extra_cpu_for_xBow")
         script = "\n".join(re.search(r"^"+fn+r"\(\)\s*\{.*?^\}", aff, re.M|re.S).group()
                            for fn in names).replace("/proc/", "./")
         script += r"""
 WL_AFFINITY_MODEL=BT10
 WL_INTF_LIST="0 1 2"
 NUM_PROCESSOR=4
-nvram() { if [ "$2" = xbow2_interrupt_affinity ]; then echo 1; fi; }
-sleep() { echo wait >> calls; echo '124: 1 2 crossbow_socket[1]' >> interrupts; }
-echo 00000002 > irq/123/effective_affinity
+nvram() { :; }
+sleep() { echo wait >> calls; echo ' 37: 0 0 0 100 GICv2 crossbow_socket[1]:37' >> interrupts; }
+
+# Verify 4-core conflict-free CPU index mapping:
+#   wl0/xbow0 -> CPU1 (mask 2)
+#   wl1/xbow1 -> CPU2 (mask 4)
+#   wl2/xbow2 -> CPU0 (mask 1)
+#   xbow3/4   -> CPU3 (mask 8)
+[ "$(bt10_radio_cpu 0)" = 1 ] || exit 10
+[ "$(bt10_radio_cpu 1)" = 2 ] || exit 11
+[ "$(bt10_radio_cpu 2)" = 0 ] || exit 12
+[ "$(bt10_radio_cpu 3)" = 3 ] || exit 13
+[ "$(bt10_radio_cpu 4)" = 3 ] || exit 14
+[ "$(get_process_name dhd-rxf 0)" = "dhd0_rxf" ] || exit 15
+
+# Verify extra_cpu_for_xBow narrowed to pure CPU2 (4) on BT10
+isDHDRadio() { [ "$1" = 0 ] && echo 1 || echo 0; }
+getPidByName() { echo 0; }
+extra_cpu_for_xBow
+[ "$extra_cpu_affinity" = 4 ] && [ "$xbow_fwq_unit" = 1 ] || exit 16
+
+echo 00000002 > irq/36/effective_affinity
+echo 00000004 > irq/37/effective_affinity
+echo 00000001 > irq/38/effective_affinity
+echo 00000008 > irq/39/effective_affinity
+echo 00000008 > irq/40/effective_affinity
 set_xBow_socket_affinity || exit 1
-echo 00000004 > irq/123/effective_affinity
-echo 0000000f > irq/123/smp_affinity
+
+# Verify effective_affinity mismatch triggers rollback
+echo 00000004 > irq/36/effective_affinity
+echo 0000000f > irq/36/smp_affinity
 if set_xBow_socket_affinity; then exit 5; fi
-[ "$(cat irq/123/smp_affinity)" = 0000000f ] || exit 6
-echo 00000002 > irq/123/effective_affinity
+[ "$(cat irq/36/smp_affinity)" = 0000000f ] || exit 6
+echo 00000002 > irq/36/effective_affinity
 set_xBow_socket_affinity || exit 7
+
 bt10_irq_equal 00000a A || exit 8
 if bt10_irq_equal 0 0; then exit 9; fi
-echo '125: 1 2 crossbow_socket[1]' >> interrupts
+
+# Duplicate IRQ match and malformed suffix must still be rejected
+echo ' 41: 0 0 0 100 GICv2 crossbow_socket[1]:41' >> interrupts
 if getIntrNum 'crossbow_socket[1]'; then exit 2; fi
-if getIntrNum 'crossbow_socket[3]'; then exit 3; fi
-echo '128: 0 0 other, crossbow_socket[3]' >> interrupts
-if getIntrNum 'crossbow_socket[3]'; then exit 4; fi
+echo ' 42: 0 0 0 100 GICv2 other, crossbow_socket[4]:42' >> interrupts
+if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
 """
-        for n in (123,124,125):
-            p=self.d/"irq"/str(n)/"smp_affinity"
+        for n in (36, 37, 38, 39, 40):
+            p = self.d / "irq" / str(n) / "smp_affinity"
             p.parent.mkdir(parents=True)
-            p.write_text("f\n")
-        (self.d/"interrupts").write_text("123: 0 0 crossbow_socket[0]\n125: 0 0 crossbow_socket[2]\n"
-                                         "126: 0 0 crossbow_socket0\n127: 0 0 crossbow_socket[3]x\n")
-        cmd=["/bin/sh"]
+            p.write_text("8\n")
+        # Real BCM6766 /proc/interrupts format with :<hwirq> suffix from archer_gpl.c
+        (self.d / "interrupts").write_text(
+            "           CPU0       CPU1       CPU2       CPU3\n"
+            " 36:          0          0          0      12345     GICv2  crossbow_socket[0]:36\n"
+            " 38:          0          0          0      23456     GICv2  crossbow_socket[2]:38\n"
+            " 39:          0          0          0          0     GICv2  crossbow_socket[3]:39\n"
+            " 40:          0          0          0      34567     GICv2  crossbow_socket[4]:40\n"
+            " 45:          0          0          0          1     GICv2  crossbow_socket0:45\n"
+            " 46:          0          0          0          1     GICv2  crossbow_socket[3]x:46\n"
+        )
+        cmd = ["/bin/sh"]
         if arm:
-            cmd=self.arm()+["bash"]
+            cmd = self.arm() + ["bash"]
             self.applets("awk", "[", "echo", "printf")
-        p=subprocess.run(cmd+["-c", script],cwd=self.d,env=self.env,text=True,capture_output=True,timeout=15)
+        p = subprocess.run(cmd + ["-c", script], cwd=self.d, env=self.env, text=True, capture_output=True, timeout=15)
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertEqual(self.calls(), "wait\n")
-        masks=[(self.d/"irq"/str(n)/"smp_affinity").read_text().strip() for n in (123,124,125)]
-        self.assertEqual(masks, ["2","4","f"])
+        masks = [(self.d / "irq" / str(n) / "smp_affinity").read_text().strip() for n in (36, 37, 38, 39, 40)]
+        self.assertEqual(masks, ["2", "4", "1", "8", "8"])
 
     def test_irq(self):
         self.interrupts()

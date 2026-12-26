@@ -2128,6 +2128,181 @@ static void paired_owner(void)
 	puts("PASS .8 membership changes, only verified all-open retirements, fresh votes and partial activity");
 }
 
+static void stage2b_smarthaul(void)
+{
+	struct sh_node *n;
+	json_object *obs, *node, *l0, *l1;
+	int i, prev_calls, hold_ticks[4] = {0}, hold_idx = 0, cur_hold = 0, was_owned = 0;
+
+	/* 1. Real-device 6G clean (-53 dBm, 320 MHz, TXOP=95%, ext_busy=2%) +
+	 *    5G high external busy (-38 dBm, 160 MHz, TXOP=45%, OBSS=35%+NOCTG=10%+NOPKT=10%=55%)
+	 *    300-cycle simulation at real 3s cycle:
+	 *    - Eliminates 15 dBm raw RSSI path-loss bias
+	 *    - Preventively narrows 5G to 0xf0 after min_cnt=3
+	 *    - Exponentially backs off reprobes: 10->20->40->80 ticks (30s->60s->120s->240s) */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = -92;
+	cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 950000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[0].stats->acc_ccastats[CCASTATS_NOCTG] = 0;
+	cca[0].stats->acc_ccastats[CCASTATS_NOPKT] = 0;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 450000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 350000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 100000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 100000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -53;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
+
+	/* Warm baseline + 3 confirmations -> preventive narrowing on 5G */
+	for (i = 0; i < 4; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+	}
+	assert(calls == 1 && last == 1 && n->owned && n->backoff_level == 0);
+	assert(sh_quality(&n->link[0]) > sh_quality(&n->link[1]) + 500);
+	check_message("\"0\":256,\"1\":192");
+
+	/* Run 300 continuous cycles (900s) and verify backoff ladder 10->20->40->80 ticks */
+	was_owned = 1;
+	cur_hold = 0;
+	for (i = 0; i < 300; i++) {
+		prev_calls = calls;
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+		if (calls > prev_calls) {
+			check_message(last == 1 ? "\"0\":256,\"1\":192" : "\"0\":256,\"1\":256");
+			if (last == 3 && was_owned) {
+				if (hold_idx < 4)
+					hold_ticks[hold_idx++] = cur_hold + 1;
+				was_owned = 0;
+				cur_hold = 0;
+			} else if (last == 1) {
+				was_owned = 1;
+				cur_hold = 0;
+			}
+		} else if (was_owned && n->owned && !n->pending) {
+			cur_hold++;
+		}
+	}
+	assert(hold_idx == 4);
+	assert(hold_ticks[0] == 10 && hold_ticks[1] == 20 &&
+	       hold_ticks[2] == 40 && hold_ticks[3] == 80);
+	assert(n->backoff_level == 3 && calls <= 12);
+
+	/* 2. Passive CCA hysteresis early recovery (ext_busy <= 25 && txop >= 65 x2)
+	 *    while restricted at max backoff: 1 clean tick holds, 2nd reopens & resets backoff. */
+	if (!n->owned) {
+		for (i = 0; i < 20 && !n->owned; i++) {
+			stations[1].tx_pkts_retries += 5;
+			dual_step(100);
+		}
+		assert(n->owned && last == 1);
+		check_message("\"0\":256,\"1\":192");
+	}
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 780000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 50000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 0;
+	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 0;
+	/* Let EWMA settle <= 25; verify 1 clean tick does NOT immediately reopen,
+	 * and the 2nd consecutive clean tick DOES reopen and reset backoff_level. */
+	int reopened_early = 0;
+	for (i = 0; i < 8; i++) {
+		prev_calls = calls;
+		dual_step(100);
+		if (calls > prev_calls) {
+			assert(last == 3);
+			check_message("\"0\":256,\"1\":256");
+			reopened_early = 1;
+			break;
+		}
+	}
+	assert(reopened_early && n->backoff_level == 0);
+	dual_step(100);
+	assert(!n->owned && !n->pending);
+
+	/* 3. 6G attenuation -> immediate 1-cycle fail-open to 5G recovery. */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 950000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 400000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 550000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -53;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
+	for (i = 0; i < 4; i++) dual_step(100);
+	assert(calls == 1 && last == 1 && n->owned);
+	check_message("\"0\":256,\"1\":192");
+	/* 6G drops to -82 dBm; must fail open in ONE single cycle! */
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -82;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 850000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 50000;
+	dual_step(100);
+	assert(calls == 2 && last == 3);
+	check_message("\"0\":256,\"1\":256");
+	dual_step(100);
+	assert(!n->owned && !n->pending);
+
+	/* 4. Boundary zero ping-pong: 5G oscillates around 36..44% ext_busy, 52..58% TXOP. */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 950000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	for (i = 0; i < 60; i++) {
+		cca[1].stats->acc_ccastats[CCASTATS_TXOP] = (i % 2 ? 52 : 58) * 10000;
+		cca[1].stats->acc_ccastats[CCASTATS_OBSS] = (i % 2 ? 44 : 36) * 10000;
+		dual_step(100);
+	}
+	assert(calls == 0 && !n->owned);
+
+	/* 5. RTT worsening 2-cycle rollback after preventive 5G narrowing. */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 950000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 450000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 520000;
+	for (i = 0; i < 3; i++) dual_step(100);
+	daemon_sample("d02000000bbaf-02000000cc22-3", 4000, 2000, fake_ms + 1000);
+	dual_step(100);
+	assert(calls == 1 && last == 1 && n->base_rtt == 4000);
+	check_message("\"0\":256,\"1\":192");
+	daemon_sample("d02000000bbaf-02000000cc22-3", 18000, 2000, fake_ms + 1000);
+	dual_step(100);
+	assert(n->slow == 1 && calls == 1);
+	daemon_sample("d02000000bbaf-02000000cc22-3", 19000, 2000, fake_ms + 1000);
+	dual_step(100);
+	assert(calls == 2 && last == 3);
+	check_message("\"0\":256,\"1\":256");
+	unlink(SH_BH_STATUS);
+
+	/* 6. Status JSON preserves bitmaps and emits all 4 *_count fields + ext_busy. */
+	n = pair_on(3, 2);
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 10000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 300000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 100000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 50000;
+	tick();
+	obs = json_object_from_file(SH_STATUS);
+	assert(obs);
+	node = json_object_array_get_idx(sh_get(obs, "nodes"), 0);
+	assert(metric(node, "expected") == 7 && metric(node, "expected_count") == 3);
+	assert(metric(node, "reported_assoc") == 3 && metric(node, "reported_assoc_count") == 2);
+	assert(metric(node, "effective_assoc") == 3 && metric(node, "effective_assoc_count") == 2);
+	assert(metric(node, "effective_active") == 3 && metric(node, "effective_active_count") == 2);
+	l0 = json_object_array_get_idx(sh_get(node, "links"), 0);
+	l1 = json_object_array_get_idx(sh_get(node, "links"), 1);
+	assert(metric(l0, "ext_busy") == 1 && metric(l1, "ext_busy") == 45);
+	json_object_put(obs);
+	unlink(SH_STATUS);
+
+	puts("PASS Stage 2B SmartHaul: 6G-clean+5G-OBSS 300-cycle backoff (30/60/120/240s), passive CCA recovery, 1-cycle 6G fail-open, boundary zero ping-pong, RTT rollback, *_count JSON");
+}
+
 int main(int argc, char **argv)
 {
 	cfgfd = listen_cfg();
@@ -2145,6 +2320,7 @@ int main(int argc, char **argv)
 	load_cases();
 	dual_replay();
 	consistency();
+	stage2b_smarthaul();
 	defaults_and_upgrade(argc > 1 ? argv[1] : "1");
 	rescue();
 	policy();

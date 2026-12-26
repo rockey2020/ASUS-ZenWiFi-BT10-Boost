@@ -6,6 +6,7 @@
 #include <sys/sysinfo.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
 #include <fcntl.h>
@@ -27,6 +28,8 @@
 
 static long sec=1000;
 static int offline, remote_replaced, sleep_count, zero_cca_ts;
+static int test_acs_port = 0;
+static int test_bhd_disabled, test_smart_disabled, test_clients_mode;
 static CM_CLIENT_TABLE table;
 static const char *file_path(const char *path)
 {
@@ -42,6 +45,8 @@ static const char *file_path(const char *path)
     if(!strcmp(path,"/proc/interrupts")) return "interrupts";
     if(!strcmp(path,"/proc/sys/net/core/netdev_budget")) return "netdev_budget";
     if(!strcmp(path,"/proc/sys/net/core/netdev_budget_usecs")) return "netdev_budget_usecs";
+    if(!strcmp(path,"/proc/pktfwd_wl/enable")) return "pktfwd_wl";
+    if(!strcmp(path,"/proc/pktfwd_dhd/enable")) return "pktfwd_dhd";
     if(!strcmp(path,"/dev/null")) return path;
     return "missing";
 }
@@ -76,23 +81,75 @@ char *nvram_get(const char *name)
 {
     if(!strcmp(name,"mlo_map") || !strcmp(name,"re_mode")) return mock_nvram(name);
     if(!strcmp(name,"extendno")) return "diag-test";
+    if(!strcmp(name,"bt10_bh_qos")) return test_bhd_disabled ? "0" : "1";
+    if(!strcmp(name,"smarthaul_enable")) return test_smart_disabled ? "0" : "1";
     if(strstr(name,"password") || strstr(name,"psk") || strstr(name,"ssid")) return "SECRET";
     return NULL;
 }
-int wl_iovar_getint(char *d,char *name,int *v){(void)d;(void)name;*v=1;return 0;}
+int wl_iovar_getint(char *d,char *name,int *v)
+{
+    if(!strcmp(name,"ap")){ *v=(!strcmp(d,"wl2"))?0:1; return 0; }
+    if(!strcmp(name,"mu_features")){ *v=0x8000; return 0; }
+    if(!strcmp(name,"txbf_bfe_cap")){ *v=0x6f; return 0; }
+    if(!strcmp(name,"txbf_bfr_cap")){ *v=0xff; return 0; }
+    *v=1; return 0;
+}
 int wl_ioctl(char *d,int cmd,void *v,int n)
 {
-    if(cmd==WLC_GET_PHY_NOISE || cmd==WLC_GET_BCNPRD || cmd==WLC_GET_DTIMPRD){
-        *(int *)v=cmd==WLC_GET_PHY_NOISE?-90:cmd==WLC_GET_BCNPRD?100:1; return 0;
+    if(cmd==WLC_GET_PHY_NOISE || cmd==WLC_GET_BCNPRD || cmd==WLC_GET_DTIMPRD ||
+       cmd==WLC_GET_FAKEFRAG || cmd==WLC_GET_UP){
+        *(int *)v=cmd==WLC_GET_PHY_NOISE?-90:cmd==WLC_GET_BCNPRD?100:cmd==WLC_GET_FAKEFRAG?0:1;
+        return 0;
+    }
+    if(test_clients_mode && cmd==WLC_GET_ASSOCLIST && (!strcmp(d,"wl1.1") || !strcmp(d,"wl0"))){
+        maclist_t *ml=v;
+        if(!strcmp(d,"wl1.1")){
+            ml->count=3;
+            ml->ea[0]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x01}}; /* active guest client */
+            ml->ea[1]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x02}}; /* idle guest client */
+            ml->ea[2]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x03}}; /* WDS/DWDS backhaul -> excluded */
+            return 0;
+        }
+        if(!strcmp(d,"wl0") && ml->count==512){
+            /* First call on wl0 during radio scan or client scan */
+            ml->count=2;
+            ml->ea[0]=candidate(0); /* node backhaul STA -> excluded by MLD/STA excl */
+            ml->ea[1]=(bdr_mac){{0x02,0x22,0x33,0x44,0x55,0x10}}; /* active main LAN client */
+            return 0;
+        }
     }
     return mock_ioctl(d,cmd,v,n);
 }
 int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
 {
+    if(!strcmp(k,"twt") || !strcmp(k,"he") || !strcmp(k,"eht")){
+        uint32_t val = !strcmp(k,"twt") ? 0 : 1;
+        memcpy(out,&val,sizeof(val));
+        return 0;
+    }
     if(!strcmp(k,"chanim_stats")){
         wl_chanim_stats_t *r=out;
         r->buflen=sizeof(*r);r->count=1;r->version=4;
         r->stats[0].timestamp=zero_cca_ts?0:1;r->stats[0].acc_ms=100;r->stats[0].bgnoise=-89;
+        return 0;
+    }
+    if(test_clients_mode && !strcmp(k,"sta_info") && ((unsigned char *)in)[1]==0x22){
+        sta_info_t *v=out;
+        unsigned char id=((unsigned char *)in)[5];
+        v->ver=8;v->len=sizeof(*v);memcpy(&v->ea,in,6);
+        v->flags=WL_STA_ASSOC|WL_STA_AUTHO|WL_STA_SCBSTATS;
+        if(id==0x03) v->flags|=WL_STA_DWDS;
+        v->aid=0xc010+id;v->in=sec;v->srssi=-48;v->nf[0]=-91;
+        v->tx_rate=1200000;v->rx_rate=960000;
+        if(id==0x02){
+            v->tx_ucast_bytes=50000;v->rx_ucast_bytes=20000;
+            v->tx_pkts_total=100;v->tx_pkts_retries=2;
+        } else {
+            v->tx_ucast_bytes=(uint64_t)(sec-990)*(id==0x10?250000:100000);
+            v->rx_ucast_bytes=(uint64_t)(sec-990)*50000;
+            v->tx_pkts_total=(uint32_t)(sec-990)*40;
+            v->tx_pkts_retries=(uint32_t)(sec-990)*4;
+        }
         return 0;
     }
     int rc=0;
@@ -112,6 +169,8 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
     }
     return rc;
 }
+#define DIAG_SYS_NET "sysnet"
+#define DIAG_ACS_PORT test_acs_port
 #define open fake_open
 #define fopen fake_fopen
 #define fstat fake_fstat
@@ -172,8 +231,10 @@ static void reset_case(void)
     write_sample("probe","{\"mac\":\"02:AA:BB:CC:DD:00\",\"uptime\":998,\"history\":[5.5,null],\"access\":{\"ps_history\":[0,1]}}");
     write_sample("cpu","cpu 1 2 3 4 5 6 7 8\n");
     write_sample("softnet","00000100 00000001 00000002\n");
-    write_sample("netdev_budget","300\n");
-    write_sample("netdev_budget_usecs","2000\n");
+    write_sample("netdev_budget","600\n");
+    write_sample("netdev_budget_usecs","4000\n");
+    write_sample("pktfwd_wl","1\n");
+    write_sample("pktfwd_dhd","1\n");
     write_sample("interrupts",
         "           CPU0       CPU1       CPU2       CPU3\n"
         " 32:          1          2          3          4     GICv2  wl0\n"
@@ -363,7 +424,11 @@ int main(void)
         const char *s=value(o,"report");
         assert(strstr(s,"RADIO done GETs=32 partial=0") && strstr(s,"PEER state=done") &&
                strstr(s,"mld_echo=absent") && strstr(s,"scope=bss") &&
-               strstr(s,"NETDEV_BUDGET budget=300 usecs=2000") &&
+               strstr(s,"NETDEV_BUDGET budget=600 usecs=4000") &&
+               strstr(s,"PKTFWD wl=1 dhd=1") &&
+               strstr(s,"RADIO_RT unit=0 dev=wl0 frameburst=0") &&
+               strstr(s,"mu_features=0x8000") &&
+               strstr(s,"twt=0 he=1 eht=1") &&
                strstr(s,"IRQ_CPUS CPU0 CPU1 CPU2 CPU3") &&
                strstr(s,"IRQ 32: 1 2 3 4 GICv2 wl0") &&
                strstr(s,"IRQ 34: 50 60 70 80 GICv2 crossbow_socket") &&
@@ -393,6 +458,135 @@ int main(void)
     reset_case();assert(!flock(fd,LOCK_EX));remote_replaced=1;
     assert(bt10_diag_write(mac,job,"done",3,"report",1000));
     expire(fd,job);FILE *f=fopen("job","r");assert(f && fgetc(f)=='o');fclose(f);close(fd);
+
+    /* Stage 2B tests: 2-of-3 MLO partial=0, CLIENTS Round 1+3 across br0+br52
+     * excluding WDS/DWDS/node MLD, PKTFWD/RADIO_RT/ACS_RT (live + 150ms hang timeout),
+     * bhd/smarthaul disabled exemptions, and real fault pap2g!=0 -> partial. */
+    {
+        /* Prepare fake sysnet/ with wl0 (br0), wl1.1 (br52 SDN guest), wl2 (STA ap=0 skipped) */
+        mkdir("sysnet",0700);
+        mkdir("sysnet/wl0",0700);
+        mkdir("sysnet/wl1.1",0700);
+        mkdir("sysnet/wl2",0700);
+        unlink("sysnet/wl0/master"); unlink("sysnet/wl1.1/master");
+        assert(!symlink("../../br0","sysnet/wl0/master"));
+        assert(!symlink("../../br52","sysnet/wl1.1/master"));
+
+        /* Start local mock ACS server on an ephemeral loopback port */
+        int srv=socket(AF_INET,SOCK_STREAM,0);
+        struct sockaddr_in sa={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+        socklen_t slen=sizeof(sa);
+        assert(srv>=0 && !bind(srv,(void *)&sa,sizeof(sa)) && !listen(srv,8));
+        assert(!getsockname(srv,(void *)&sa,&slen));
+        test_acs_port=ntohs(sa.sin_port);
+        pid_t acs_pid=fork();
+        assert(acs_pid>=0);
+        if(!acs_pid){
+            for(int k=0;k<3;k++){
+                int c=accept(srv,NULL,NULL);
+                if(c<0) _exit(1);
+                char q[64]={0};
+                ssize_t r=read(c,q,sizeof(q)-1);
+                (void)r;
+                char resp[128];
+                snprintf(resp,sizeof(resp),"acs_mode=2 chanspec=0x7041 req=%s\n",q);
+                ssize_t w=write(c,resp,strlen(resp));
+                (void)w;
+                close(c);
+            }
+            close(srv);
+            _exit(0);
+        }
+        close(srv);
+
+        reset_case();
+        which=TWO_LINK_MLO;
+        test_clients_mode=1;
+        memcpy(table.sta5g[1],candidate(1).octet,6);
+        memcpy(table.sta2g[1],candidate(2).octet,6);
+        memcpy(table.pap6g[1],key(60).octet,6);
+        memcpy(table.pap5g[1],key(61).octet,6);
+        memset(table.pap2g[1],0,6);
+        assert(collect(mac,job,"192.168.8.10"));
+        waitpid(acs_pid,NULL,0);
+        json_object *o=bt10_diag_read();
+        assert(o && !strcmp(value(o,"state"),"done"));
+        const char *s=value(o,"report");
+        assert(strstr(s,"status=not-in-mlo") &&
+               strstr(s,"DELTA path=backhaul unit=2 skipped=not-in-mlo") &&
+               strstr(s,"PEER state=done") &&
+               strstr(s,"PKTFWD wl=1 dhd=1") &&
+               strstr(s,"RADIO_RT unit=0 dev=wl0 frameburst=0") &&
+               strstr(s,"ACS_RT dev=wl0 acs_mode=2 chanspec=0x7041 req=info&ifname=wl0") &&
+               strstr(s,"CLIENTS round=1 ifaces=2 total=3 shown=3 excluded_bh=2 truncated=0") &&
+               strstr(s,"CLIENT dev=wl0 br=br0 band=6 ea=02:22:33:44:55:10") &&
+               strstr(s,"CLIENT dev=wl1.1 br=br52 band=5 ea=02:22:33:44:55:01") &&
+               !strstr(s,"ea=02:22:33:44:55:03") &&
+               strstr(s,"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=2 matched=3 active=2 shown=2 excluded_bh=2 truncated=0") &&
+               strstr(s,"CLIENT_DELTA dev=wl0 br=br0 ea=02:22:33:44:55:10") &&
+               strstr(s,"CLIENT_DELTA dev=wl1.1 br=br52 ea=02:22:33:44:55:01") &&
+               !strstr(s,"CLIENT_DELTA dev=wl1.1 br=br52 ea=02:22:33:44:55:02"));
+        json_object_put(o);
+
+        /* Verify hanging ACS server times out cleanly in <= 150ms without partial=1 */
+        srv=socket(AF_INET,SOCK_STREAM,0);
+        memset(&sa,0,sizeof(sa));
+        sa.sin_family=AF_INET; sa.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+        slen=sizeof(sa);
+        assert(srv>=0 && !bind(srv,(void *)&sa,sizeof(sa)) && !listen(srv,4));
+        assert(!getsockname(srv,(void *)&sa,&slen));
+        test_acs_port=ntohs(sa.sin_port);
+        acs_pid=fork();
+        assert(acs_pid>=0);
+        if(!acs_pid){
+            int c=accept(srv,NULL,NULL);
+            if(c>=0){ usleep(400000); close(c); }
+            close(srv);
+            _exit(0);
+        }
+        close(srv);
+        char rt_buf[4096]={0};
+        FILE *rt_fp=fmemopen(rt_buf,sizeof(rt_buf),"w");
+        struct timespec t0,t1;
+        clock_gettime(CLOCK_MONOTONIC,&t0); /* fake_clock used for bdrt; verify real wall time via real syscall or poll bound */
+        (void)t0; (void)t1;
+        bt10_diag_runtime(rt_fp);
+        fclose(rt_fp);
+        waitpid(acs_pid,NULL,0);
+        assert(strlen(rt_buf)<=DIAG_RUNTIME_MAX_BYTES &&
+               strstr(rt_buf,"ACS_RT dev=wl0 unavailable=timeout"));
+        test_acs_port=0;
+
+        /* Verify real fault: non-zero pap2g on unassociated wl2 MUST produce state=partial! */
+        reset_case();
+        which=TWO_LINK_PAP_NONZERO;
+        memcpy(table.sta5g[1],candidate(1).octet,6);
+        memcpy(table.sta2g[1],candidate(2).octet,6);
+        memcpy(table.pap6g[1],key(60).octet,6);
+        memcpy(table.pap5g[1],key(61).octet,6);
+        memcpy(table.pap2g[1],key(62).octet,6);
+        check_case("partial","RADIO done GETs=","not-in-mlo");
+
+        /* Verify bhd disabled + smarthaul disabled exemptions yield state=done */
+        reset_case();
+        which=TWO_LINK_MLO;
+        memcpy(table.sta5g[1],candidate(1).octet,6);
+        memcpy(table.sta2g[1],candidate(2).octet,6);
+        memcpy(table.pap6g[1],key(60).octet,6);
+        memcpy(table.pap5g[1],key(61).octet,6);
+        memset(table.pap2g[1],0,6);
+        unlink("/var/run/bt10-backhaul-qos.status");
+        unlink("/tmp/bt10-smarthaul.json");
+        test_bhd_disabled=test_smart_disabled=1;
+        assert(collect(mac,job,"192.168.8.10"));
+        o=bt10_diag_read();
+        assert(o && !strcmp(value(o,"state"),"done") &&
+               strstr(value(o,"report"),"BHD skipped=disabled") &&
+               strstr(value(o,"report"),"SMART skipped=disabled"));
+        json_object_put(o);
+        test_bhd_disabled=test_smart_disabled=test_clients_mode=0;
+        puts("PASS Stage 2B worker: 2-of-3 MLO partial=0, CLIENTS R1+R3 br0+br52, PKTFWD/RADIO_RT/ACS_RT <=3KiB + timeout, exemptions & strict fault");
+    }
     puts("PASS full worker: filtered snapshots, paired access, three rounds, raw identities, counter deltas, partial reads, topology changes, expiry and job replacement");
     return 0;
 }

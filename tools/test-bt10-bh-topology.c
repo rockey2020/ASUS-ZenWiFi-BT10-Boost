@@ -5,6 +5,7 @@
 static unsigned fake_index(const char *name) { return 30u + (unsigned)(name[3]-'0'); }
 #define if_nametoindex fake_index
 #define BRIDGE "bridge/"
+#define ROUTE_PATH "route"
 #include "../asuswrt/release/src/router/rc/bt10_bh_topology.c"
 
 static struct survey s;
@@ -19,15 +20,24 @@ static int skip_assoc, auth_count=-1, auth_reads, aux_aid, aux_denied;
 static enum { AUX_NONE, AUX_EXTRA, AUX_SAME, AUX_EA, AUX_AID, AUX_ACTIVE, AUX_ASSOC,
 	      AUX_TID, AUX_FOREIGN, AUX_OTHER, AUX_LIMIT } extra_aux;
 static int count, clients_on_ap, bad_wds, bad_scb, bad_peer, bad_mask, bad_len, bad_info;
-static int fail_bssid=-1, sta_list, frames, retry_count;
+static int fail_bssid=-1, fail_bssid_mask, sta_list, frames, retry_count;
 static int shared_scb_id=-1, scb_id_override[3]={-1,-1,-1}, aux_dup_ea;
 static int ap_iovar_fail, ap_ioctl_val=1, real_scb_err;
+static int wet_val[3], wet_fail;
+static char *nv_cfg_group="testgroup", *nv_ob_auto="0", *nv_x_setting="1", *nv_masterip="192.168.1.1";
+static int aux_bss_mismatch_u=-1, aux_stray_mld_u=-1;
 static mac_t mac(int n) { mac_t a={{2,1,2,3,4,(unsigned char)n}}; return a; }
 
 int wl_iovar_getint(char *dev, char *key, int *value)
 {
 	int u = unit(dev);
-	assert(u >= 0 && u < 3 && !strcmp(key, "ap"));
+	assert(u >= 0 && u < 3);
+	if (!strcmp(key, "wet_enab") || !strcmp(key, "wet")) {
+		if (wet_fail) return -1;
+		*value = wet_val[u];
+		return 0;
+	}
+	assert(!strcmp(key, "ap"));
 	if (ap_iovar_fail) return -1;
 	*value = s.ap[u];
 	return 0;
@@ -39,6 +49,10 @@ char *nvram_get(const char *key)
 	if (!strcmp(key,"mlo_map")) return "wl0";
 	if (!strcmp(key,"mld0_ifnames")) return count==3?"wl2 wl0 wl1":"wl1 wl0";
 	if (!strcmp(key,"mld0_numlinks")) return count==3?"3":"2";
+	if (!strcmp(key,"cfg_group")) return nv_cfg_group;
+	if (!strcmp(key,"bt10_ob_auto")) return nv_ob_auto;
+	if (!strcmp(key,"x_Setting")) return nv_x_setting;
+	if (!strcmp(key,"cfg_masterip")) return nv_masterip;
 	return NULL;
 }
 
@@ -47,7 +61,7 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 	int u = is_wds(dev) ? dev[3]-'0' : unit(dev);
 	assert(u >= 0 && u < 3);
 	switch (op) {
-	case WLC_GET_BSSID: if (u == fail_bssid) return -1; assert(size == 6); memcpy(out,&peers[u],6); break;
+	case WLC_GET_BSSID: if (u == fail_bssid || (fail_bssid_mask & (1 << u))) return -1; assert(size == 6); memcpy(out,&peers[u],6); break;
 	case WLC_GET_INSTANCE: *(int *)out=u; break;
 	case WLC_GET_AP: *(int *)out=ap_ioctl_val; break;
 	case WLC_WDS_GET_REMOTE_HWADDR:
@@ -61,7 +75,7 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 		assert(*(uint32 *)out >= 512);
 		if (absent & (1 << u)) { *(uint32 *)out=0; break; }
 		if (u==1 && skip_assoc) { *(uint32 *)out=0; return skip_assoc<0 ? -1 : 0; }
-		if (u == fail_bssid) {
+		if (u == fail_bssid || (fail_bssid_mask & (1 << u))) {
 			if (sta_list < 0) return -1;
 			*(uint32 *)out=sta_list;
 			break;
@@ -118,7 +132,7 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 		m->ver=WL_MLO_INFO_VER_1;
 		m->enab=m->mlo_active=1;
 		m->num_links=m->no_of_mlo_scb=count;
-		m->self_mld_addr=mac(44+(bad_aux && unit(dev)==1));
+		m->self_mld_addr=mac(44+(bad_aux && unit(dev)==1)+(aux_bss_mismatch_u==unit(dev)?7:0));
 		m->len=offsetof(wl_mlo_info_v1_t,msi)+count*sizeof(*m->msi)-bad_len;
 		assert(m->len < len);
 		for (int i=0;i<count;i++) {
@@ -147,6 +161,16 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 				if (extra_aux==AUX_TID) r->ttlm[0]=0xf0;
 				if (extra_aux==AUX_FOREIGN || extra_aux==AUX_OTHER) r->peer_mld_addr=mac(92);
 			} else if ((omit & (1 << i)) || (split_bss && i!=unit(dev))) memset(r,0,sizeof(*r));
+		}
+		if (aux_stray_mld_u == unit(dev)) {
+			wl_mlo_scb_info_v1_t stray = {0};
+			stray.scb_link_id = unit(dev);
+			stray.ea = peers[unit(dev)];
+			stray.peer_mld_addr = mld;
+			stray.aid = 43;
+			stray.assoc_linkid_bmp = 7;
+			stray.active_link_map = 7;
+			m->msi[0] = stray;
 		}
 		if (aux_dup_ea && unit(dev)==1) {
 			wl_mlo_scb_info_v1_t dup = m->msi[count-1-1];
@@ -614,5 +638,134 @@ int main(void)
 	ap_iovar_fail=0; ap_ioctl_val=1;
 	id_order=split_bss=zero_scb=real_scb_err=0; shared_scb_id=-1;
 	puts("PASS impl103 CAP/RE tri-band scb_link_id=0, RE APSTA ap iovar, WLC_GET_ASSOCLIST>=3076 and guards");
+
+	/* Stage 2B 12-case matrix: CAP/RE x (3-of-3, 2-of-3 with static sta2g +
+	 * pap=0/rssi=0 + RE bss_mismatch, 1-of-3 MLO, wired activePath/FDB,
+	 * onboarding backoff, multi-default-route VPN min-metric + 3-tier peer IP,
+	 * real conflict interceptions). */
+	{
+		/* 1. CAP 2-of-3 MLO with static sta2g placeholder (pap2g=0, rssi2g=0) -> PASS! */
+		init(0, 3); fdb(1, 261);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		{
+			mac_t ap0 = mac(100), ap1 = mac(101);
+			memcpy(table.pap6g[1], &ap0, 6); table.rssi6g[1] = -53;
+			memcpy(table.pap5g[1], &ap1, 6); table.rssi5g[1] = -38;
+			memset(table.pap2g[1], 0, 6);    table.rssi2g[1] = 0;
+			/* table.sta2g[1] stays non-zero static placeholder! */
+		}
+		assert(discover() == 1 && ports[0].down && !strcmp(ports[0].dev, "wds0.1") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+
+		/* 2. CAP real conflict: !unicast(pap2g) && rssi2g != 0 -> MUST reject cfg_conflict! */
+		table.rssi2g[1] = -60;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "cfg_conflict"));
+		table.rssi2g[1] = 0;
+
+		/* 3. CAP real conflict: pap6g != link_addr -> MUST reject cfg_conflict! */
+		table.pap6g[1][5] ^= 0x01;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "cfg_conflict"));
+		table.pap6g[1][5] ^= 0x01;
+
+		/* 4. CAP real conflict: claimed non-member pap2g != 0 while assoc=3 -> cfg_conflict! */
+		{
+			mac_t ap2 = mac(102);
+			memcpy(table.pap2g[1], &ap2, 6);
+			assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "cfg_conflict"));
+			memset(table.pap2g[1], 0, 6);
+		}
+
+		/* 5. CAP 1-of-3 MLO (only 6G associated, pap5g/pap2g=0, rssi=0) -> PASS via min_links=1! */
+		assoc = active = 1; omit = absent = 6;
+		memset(table.pap5g[1], 0, 6); table.rssi5g[1] = 0;
+		assert(discover() == 1 && ports[0].down && ports[0].links == 1 && ports[0].active_mask == 1);
+
+		/* 6. CAP wired activePath==1 -> excluded cleanly. */
+		table.activePath[1] = 1;
+		assert(!discover());
+		table.activePath[1] = 512;
+
+		/* 7. RE 2-of-3 MLO with unassociated wl2 returning bss_mismatch -> PASS! */
+		init(1, 3);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
+		aux_bss_mismatch_u = 2;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+
+		/* 8. RE bss_mismatch aux with STRAY peer_mld row -> MUST reject msi_conflict! */
+		aux_stray_mld_u = 2;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		aux_stray_mld_u = -1;
+		aux_bss_mismatch_u = -1;
+
+		/* 9. RE 1-of-3 MLO (only wl0 associated, wl1/wl2 unassociated STAs) + dynamic primary selection! */
+		assoc = active = 1; omit = absent = 6;
+		s.primary = -1; s.auto_primary = 1;
+		s.ap[0] = s.ap[1] = s.ap[2] = 0;
+		fail_bssid = -1; fail_bssid_mask = 6; sta_list = 0;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 1 && ports[0].active_mask == 1);
+		fail_bssid_mask = 0;
+
+		/* 10. RE wired exclusion (activePath==1 and FDB non-wireless port) -> uplink reason=wired! */
+		init(1, 3);
+		table.activePath[1] = 1;
+		assert(!discover() && observer_count == 1 && !observers[0].down &&
+		       !strcmp(observers[0].observe, "wired"));
+		table.activePath[1] = 512;
+		assert(!mkdir("bridge/brif/eth1", 0700));
+		write_num("bridge/brif/eth1/state", 3);
+		write_num("bridge/brif/eth1/port_no", 5);
+		fdb(0, 5);
+		assert(!discover() && observer_count == 1 && !observers[0].down &&
+		       !strcmp(observers[0].observe, "wired") && !strcmp(observers[0].dev, "eth1"));
+		write_num("bridge/brif/eth1/state", 2);
+
+		/* 11. RE onboarding backoff (bt10_ob_auto=1, x_Setting=0, empty cfg_group) -> uplink reason=onboarding! */
+		nv_ob_auto = "1";
+		assert(!discover() && observer_count == 1 && !observers[0].down &&
+		       !strcmp(observers[0].observe, "onboarding"));
+		nv_ob_auto = "0"; nv_x_setting = "0";
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].observe, "onboarding"));
+		nv_x_setting = "1"; nv_cfg_group = "";
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].observe, "onboarding"));
+		nv_cfg_group = "testgroup";
+
+		/* 12. RE 3-tier peer IP fallback: CM_CLIENT_TABLE -> /proc/net/route min-metric (ignoring VPN) -> cfg_masterip! */
+		init(1, 3);
+		s.gateway = 0;
+		id_order = 1; assoc = active = 7; omit = absent = 0; split_bss = 0;
+		shared_scb_id = -1; zero_scb = 0; real_scb_err = 0;
+		/* Tier 1: CM_CLIENT_TABLE parent IP (192.168.1.1) */
+		assert(discover() == 3 && !strcmp(ports[0].peer, "192.168.1.1"));
+		/* Tier 2: /proc/net/route br0 min-metric (ignores tun0 metric=0 & higher-metric br0) */
+		{
+			FILE *rf = fopen(ROUTE_PATH, "w");
+			assert(rf);
+			fputs("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+			      "tun0\t00000000\t0100080A\t0003\t0\t0\t0\t00000000\n"
+			      "br0\t00000000\tFE01A8C0\t0003\t0\t0\t100\t00000000\n"
+			      "br0\t00000000\t0501A8C0\t0003\t0\t0\t10\t00000000\n", rf);
+			fclose(rf);
+		}
+		s.gateway = 0;
+		assert(resolve(s, NULL, ports, BH_PORTS) == 3 && !strcmp(ports[0].peer, "192.168.1.5"));
+		/* Tier 3: cfg_masterip fallback when route has no br0 default */
+		unlink(ROUTE_PATH);
+		nv_masterip = "192.168.1.9";
+		s.gateway = 0;
+		assert(resolve(s, NULL, ports, BH_PORTS) == 3 && !strcmp(ports[0].peer, "192.168.1.9"));
+		/* Non-LAN cfg_masterip rejected with uplink reason=no_peer_ip */
+		nv_masterip = "8.8.8.8";
+		s.gateway = 0;
+		assert(!resolve(s, NULL, ports, BH_PORTS) && observer_count == 1 &&
+		       !observers[0].down && !strcmp(observers[0].observe, "no_peer_ip"));
+		nv_masterip = "192.168.1.1";
+		id_order = assoc = active = omit = absent = split_bss = 0;
+		puts("PASS Stage 2B 12-case matrix: CAP 2-of-3/1-of-3 static placeholder, conflicts, RE bss_mismatch, wired, onboarding, 3-tier peer IP + VPN route");
+	}
 	return 0;
 }

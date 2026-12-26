@@ -126,6 +126,17 @@ static unsigned burst(unsigned bytes_sec)
 	return ((uint64_t)(bytes_sec / 1000 + 1600) * 15625000U) / bytes_sec;
 }
 
+/* Scale HTB quantum at >= 2 Gbps (3028..4542) to reduce token-loop overhead
+ * on high-throughput Wi-Fi 7 backhauls while keeping fq_codel leaf at 1514. */
+static unsigned htb_quantum(unsigned rate_kbit)
+{
+	if (rate_kbit >= 5000000U)
+		return 4542U;
+	if (rate_kbit >= 2000000U)
+		return 3028U;
+	return QUANTUM;
+}
+
 static int matching_leaf(const struct rtattr *opts)
 {
 	unsigned i, n;
@@ -170,7 +181,8 @@ static int parse(struct view *v, const struct nlmsghdr *h)
 		    t->tcm_parent != TC_H_ROOT || t->tcm_info != (v->leaf ? LEAF_ID : 0) ||
 		    field(opts, TCA_HTB_PARMS, &c, sizeof(c)) ||
 		    !c.rate.rate || c.rate.rate % 125 || c.rate.rate != c.ceil.rate ||
-		    c.level || c.prio || c.quantum != QUANTUM || c.rate.overhead ||
+		    c.level || c.prio || c.quantum != htb_quantum(c.rate.rate / 125) ||
+		    c.rate.overhead ||
 		    c.ceil.overhead || c.rate.mpu || c.ceil.mpu ||
 		    c.buffer != burst(c.rate.rate) || c.cbuffer != c.buffer)
 			return -1;
@@ -358,7 +370,7 @@ static int class_op(unsigned index, unsigned rate, int add)
 	struct tc_htb_opt c = { 0 };
 	/* An explicit quantum overrides the r2q calculation. This leaves a
 	 * per-installation tag in the root, even across a daemon crash. */
-	c.quantum = QUANTUM;
+	c.quantum = htb_quantum(rate);
 	c.rate.rate = c.ceil.rate = rate * 125;
 	c.rate.linklayer = c.ceil.linklayer = TC_LINKLAYER_ETHERNET;
 	c.buffer = c.cbuffer = burst(c.rate.rate);

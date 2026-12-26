@@ -521,20 +521,41 @@ for p in sorted(changed):
     if not is_covered(rel, st):
         uncovered.append(f"  [{st}] {p}")
 
+sysdep_prefix = "asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/"
+sysdep_covered = {"wlan/scripts/wlinc.sh"}
+sysdep_changed = {}
+for st, p in parse_name_status(["diff", "-z", "--name-status", f"{baseline_ver}..HEAD", "--", sysdep_prefix]):
+    sysdep_changed[p] = st
+if source_mode == "worktree":
+    for st, p in parse_name_status(["diff", "-z", "--name-status", "HEAD", "--", sysdep_prefix]):
+        sysdep_changed[p] = st
+    untracked_sd = subprocess.check_output(
+        ["git", "-C", "/work", "ls-files", "-z", "--others", "--exclude-standard", "--", sysdep_prefix]
+    )
+    for p_b in untracked_sd.split(b"\0"):
+        if p_b:
+            sysdep_changed[p_b.decode("utf-8", "surrogateescape")] = "A"
+for p in sorted(sysdep_changed):
+    rel = p[len(sysdep_prefix):]
+    st = sysdep_changed[p]
+    if st == "D" or rel not in sysdep_covered:
+        uncovered.append(f"  [{st}] {p}")
+
 if uncovered:
     sys.stderr.write(
-        f"ERROR: Fast build does not cover {len(uncovered)} router path(s) changed relative to {baseline_ver}.\n"
+        f"ERROR: Fast build does not cover {len(uncovered)} path(s) changed relative to {baseline_ver}.\n"
         f"Refusing to silently drop changes. Update tools/bt10-fast-build.sh or run a full SDK build:\n"
         + "\n".join(uncovered) + "\n"
     )
     sys.exit(1)
 
-print(f"==> [gate] router diff coverage check PASS ({len(changed)} changed paths vs {baseline_ver}, 0 uncovered)")
+print(f"==> [gate] diff coverage check PASS ({len(changed)} router + {len(sysdep_changed)} router-sysdep changed paths vs {baseline_ver}, 0 uncovered)")
 PYEOF
 
 SYNC_PATHS=(
     VERSION
     tools
+    asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh
     asuswrt/release/src/router/shared
     asuswrt/release/src/router/rc
     asuswrt/release/src/router/httpd
@@ -582,6 +603,8 @@ fi
 # Checksum + symlink sync preserves mtimes of unchanged files and in-tree symlinks (e.g. rc/tc_ver.h).
 rsync -rlc "$SRC_SNAP/VERSION" "$SDK_DIR/VERSION"
 rsync -rlc --quiet "$SRC_SNAP/tools/" "$SDK_DIR/tools/"
+rsync -rlc "$SRC_SNAP/asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh" \
+    "$SDK_RT/router-sysdep/wlan/scripts/wlinc.sh"
 for sub in shared rc httpd www singbox adguardhome; do
     rsync -rlc --quiet \
         --exclude='*.o' --exclude='*.d' --exclude='.*.d' --exclude='*.a' --exclude='*.so' \
@@ -656,6 +679,8 @@ install_bin "$SDK_ROUTER/rc/bt10-probe" "usr/sbin/bt10-probe" 0500
 install_bin "$SDK_ROUTER/rc/bt10-core" "usr/sbin/bt10-core" 0500
 install_bin "$SDK_ROUTER/rc/bt10-geo-update" "usr/sbin/bt10-geo-update" 0500
 install -m 0755 "$SRC_SNAP/tools/bt10-backhaul-qos.sh" "$STAGE_ROOTFS/usr/sbin/bt10-backhaul-qos"
+install -m 0755 "$SRC_SNAP/asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh" \
+    "$STAGE_ROOTFS/bin/wlinc.sh"
 
 # Sync bundled sing-box feeds (matches FEEDS_BUILTIN in singbox/geo/store.h)
 sh "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/install.sh" "$STAGE_ROOTFS" >/dev/null
@@ -975,9 +1000,27 @@ PYEOF
     [[ "$(stat -c '%a' "$R/usr/sbin/httpd")" == "500" ]]
     [[ "$(stat -c '%a' "$R/usr/lib/libshared.so")" == "755" ]]
     [[ "$(stat -c '%a' "$R/usr/sbin/bt10-backhaul-qos")" == "755" ]]
+    [[ "$(stat -c '%a' "$R/bin/wlinc.sh")" == "755" ]]
+    cmp -s "$SRC_SNAP/tools/bt10-backhaul-qos.sh" "$R/usr/sbin/bt10-backhaul-qos"
+    cmp -s "$SRC_SNAP/asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh" "$R/bin/wlinc.sh"
+    qemu-arm -L "$R" "$R/bin/busybox" sh -n "$R/usr/sbin/bt10-backhaul-qos"
+    qemu-arm -L "$R" "$R/bin/busybox" sh -n "$R/bin/wlinc.sh"
+    grep -Fq 'bt10_radio_cpu' "$R/bin/wlinc.sh"
+    grep -Fq 'BT10:crossbow_socket\[[0-4]\])' "$R/bin/wlinc.sh"
     for b in bt10-bhd bt10-diag bt10-probe bt10-core bt10-geo-update; do
         [[ "$(stat -c '%a' "$R/usr/sbin/$b")" == "500" ]]
     done
+
+    for sym in /proc/sys/net/core/netdev_budget /proc/sys/net/core/netdev_budget_usecs /proc/sys/net/core/netdev_max_backlog expected_count ext_busy; do
+        grep -Fqa "$sym" "$R/sbin/rc" || { echo "ERROR: Missing '$sym' in unpacked /sbin/rc" >&2; exit 1; }
+    done
+    for sym in BT10_BH_SKIP /proc/pktfwd_dhd/enable /proc/pktfwd_wl/enable "uplink dev="; do
+        grep -Fqa "$sym" "$R/usr/sbin/bt10-bhd" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-bhd" >&2; exit 1; }
+    done
+    for sym in not-in-mlo CLIENTS_DELTA RADIO_RT PKTFWD ACS_RT; do
+        grep -Fqa "$sym" "$R/usr/sbin/bt10-diag" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-diag" >&2; exit 1; }
+    done
+    grep -Fqa "ps_transition" "$R/usr/sbin/bt10-probe" || { echo "ERROR: Missing 'ps_transition' in unpacked /usr/sbin/bt10-probe" >&2; exit 1; }
 
     grep -qa "$EXTENDNO" "$R/usr/lib/libshared.so"
     python3 "$SRC_SNAP/tools/test-bt10-defaults.py" --lib "$R/usr/lib/libshared.so" >/dev/null

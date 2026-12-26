@@ -35,6 +35,7 @@ extern int wl_ioctl(char *,int,void *,int);
 extern int wl_iovar_getint(char *,char *,int *);
 extern int wl_iovar_getbuf(char *,char *,void *,int,void *,int);
 #include "bt10_diag_radio.h"
+#include "bt10_diag_runtime.h"
 
 #ifdef __arm__
 typedef char diag_cfg_abi[sizeof(CM_CLIENT_TABLE)==20348 ? 1 : -1];
@@ -97,7 +98,7 @@ static json_object *read_json(const char *path)
 
 /* Snapshot only the requested entry. Respect cfg_server's POSIX lock. */
 struct target {
-    unsigned char sta[3][6], traffic[6];
+    unsigned char sta[3][6], pap[3][6], traffic[6];
     int path, direct;
     uint32_t ip;
 };
@@ -132,6 +133,9 @@ static int cfg_node(FILE *out,const char *mac,struct target *t)
         memcpy(t->sta[0],c->sta6g[i],6);
         memcpy(t->sta[1],c->sta5g[i],6);
         memcpy(t->sta[2],c->sta2g[i],6);
+        memcpy(t->pap[0],c->pap6g[i],6);
+        memcpy(t->pap[1],c->pap5g[i],6);
+        memcpy(t->pap[2],c->pap2g[i],6);
         memcpy(t->traffic,c->macAddr[i],6);
         fprintf(out,"CFG node=%s traffic=" MAC_FMT " path=%d level=%d direct=%d age_s=%ld cost=%d dwb_band=%d\n",
                 mac,MAC_ARG(t->traffic),t->path,c->level[i],t->direct,
@@ -140,16 +144,40 @@ static int cfg_node(FILE *out,const char *mac,struct target *t)
         size_t len=strnlen(fw,sizeof(c->fwVer[i]));
         if(len && len<sizeof(c->fwVer[i]) && strspn(fw,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_+ ")==len)
             fprintf(out,"CFG node_fw=%s\n",fw);
-        const unsigned char *pap[]={c->pap6g[i],c->pap5g[i],c->pap2g[i]};
         int rssi[]={c->rssi6g[i],c->rssi5g[i],c->rssi2g[i]};
         for(int u=0;u<3;u++)
             fprintf(out,"CFG unit=%d STA=" MAC_FMT " parent=" MAC_FMT " rssi=%d\n",
-                    u,MAC_ARG(t->sta[u]),MAC_ARG(pap[u]),rssi[u]);
+                    u,MAC_ARG(t->sta[u]),MAC_ARG(t->pap[u]),rssi[u]);
     }
     shmdt(c);
 done:
     close(fd);
     return found!=0;
+}
+
+static int bhd_expected_running(void)
+{
+    const char *v=nvram_get("bt10_bh_qos");
+    if(v && *v && strcmp(v,"1")) return 0;
+    v=nvram_get("no_service");
+    if(v && !strcmp(v,"1")) return 0;
+    if(!access("/var/run/bt10-backhaul-qos.paused",F_OK) ||
+       !access("/var/run/bt10-backhaul-qos.suspend",F_OK))
+        return 0;
+    return 1;
+}
+
+static int smarthaul_expected_running(void)
+{
+    const char *v=nvram_get("smarthaul_enable");
+    if(v && *v && strcmp(v,"1")) return 0;
+    v=nvram_get("sh_algo_type");
+    if(v && !strcmp(v,"0")) return 0;
+    v=nvram_get("sh_algo_stop");
+    if(v && *v && strcmp(v,"0")) return 0;
+    v=nvram_get("sh_algo_disable_band");
+    if(v && *v && strcmp(v,"0")) return 0;
+    return 1;
 }
 
 static int read_smart(FILE *out,const char *mac,unsigned char mld[6])
@@ -172,9 +200,12 @@ static int read_smart(FILE *out,const char *mac,unsigned char mld[6])
                 age,json_object_to_json_string_ext(node,JSON_C_TO_STRING_PLAIN));
         if(stamp>0 && age>=0 && age<=30) ok=decode_mac(value(node,"mld"),mld);
         if(!ok) fputs("SMART anchor=unavailable_or_stale\n",out);
+    } else if(!smarthaul_expected_running()){
+        fputs("SMART skipped=disabled\n",out);
+        ok=1;
     } else fputs("SMART selected_node=unavailable_or_ambiguous\n",out);
     if(root) json_object_put(root);
-    return ok;
+    return ok || !smarthaul_expected_running();
 }
 
 /* Retain the whole paired series, including missing replies and pre-send PS.
@@ -217,9 +248,15 @@ static int queues(FILE *out,const char *mac)
         }
     }
     free(text);
-    if(!found) fputs("BHD no_selected_port_or_snapshot\n",out);
+    if(!found){
+        if(!bhd_expected_running()){
+            fputs("BHD skipped=disabled\n",out);
+            return 1;
+        }
+        fputs("BHD no_selected_port_or_snapshot\n",out);
+    }
     long long age=mono_ms()-stamp;
-    return found && age>=0 && age<=6000;
+    return (found && age>=0 && age<=6000) || !bhd_expected_running();
 }
 
 /* Only these knobs influence the measured paths. No dump of NVRAM, logs,
@@ -414,6 +451,7 @@ static void configuration(FILE *out)
         }
     }
     fputc('\n',out);
+    bt10_diag_runtime(out);
 }
 
 struct cpu_sample {
@@ -668,6 +706,7 @@ unavailable:
 
 #include "bt10_diag_peer.h"
 #include "bt10_diag_re.h"
+#include "bt10_diag_clients.h"
 
 /* Some repeaters publish the controller in the shared AiMesh view before
  * cfg_masterip appears. Do not use the default gateway in AP/bridge mode. */
@@ -718,11 +757,71 @@ static int seal_report(FILE *out,char *report,size_t limit)
     return bad;
 }
 
+static unsigned add_excl_mac(unsigned char list[][6],unsigned n,unsigned cap,const unsigned char m[6])
+{
+    bdr_mac tmp;
+    memcpy(tmp.octet,m,6);
+    if(n>=cap || !bdr_valid(&tmp)) return n;
+    for(unsigned i=0;i<n;i++) if(!memcmp(list[i],m,6)) return n;
+    memcpy(list[n],m,6);
+    return n+1;
+}
+
+static unsigned collect_bdr_excl(unsigned char list[][6],unsigned n,unsigned cap)
+{
+    if(bdr_valid(&bdr.mld)) n=add_excl_mac(list,n,cap,bdr.mld.octet);
+    for(int u=0;u<3;u++){
+        if(bdr_valid(&bdr.tab[u].sta.ea)) n=add_excl_mac(list,n,cap,bdr.tab[u].sta.ea.octet);
+        bdr_info *m=bdr.tab[u].m;
+        if(!m) continue;
+        n=add_excl_mac(list,n,cap,m->self_mld_addr.octet);
+        for(int j=0;j<m->num_links;j++)
+            n=add_excl_mac(list,n,cap,m->mli[j].link_addr.octet);
+    }
+    return n;
+}
+
+static unsigned collect_cap_excl(unsigned char list[][6],unsigned cap,const unsigned char mld[6],const struct target *t)
+{
+    unsigned n=0;
+    if(mld) n=add_excl_mac(list,n,cap,mld);
+    if(t){
+        n=add_excl_mac(list,n,cap,t->traffic);
+        for(int u=0;u<3;u++) n=add_excl_mac(list,n,cap,t->sta[u]);
+    }
+    n=collect_bdr_excl(list,n,cap);
+    struct flock lock={.l_type=F_RDLCK,.l_whence=SEEK_SET};
+    struct shmid_ds st;
+    int fd=open("/var/lock/" CFG_FILE_LOCK ".lock",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0) return n;
+    int id=shmget(KEY_SHM_CFG,sizeof(CM_CLIENT_TABLE),0);
+    if(id>=0 && !fcntl(fd,F_SETLK,&lock) && !shmctl(id,IPC_STAT,&st) &&
+       st.shm_segsz==sizeof(CM_CLIENT_TABLE)){
+        CM_CLIENT_TABLE *c=shmat(id,NULL,SHM_RDONLY);
+        if(c!=(void *)-1){
+            if(c->count>=1 && c->count<=CFG_CLIENT_NUM){
+                for(int i=0;i<c->count;i++){
+                    n=add_excl_mac(list,n,cap,c->realMacAddr[i]);
+                    n=add_excl_mac(list,n,cap,c->macAddr[i]);
+                    n=add_excl_mac(list,n,cap,c->sta6g[i]);
+                    n=add_excl_mac(list,n,cap,c->sta5g[i]);
+                    n=add_excl_mac(list,n,cap,c->sta2g[i]);
+                }
+            }
+            shmdt(c);
+        }
+    }
+    close(fd);
+    return n;
+}
+
 /* Run on the authenticated RE, in parallel with the controller rounds. */
 int diag_peer_sample(const char *mac,char *buf)
 {
     FILE *out=fmemopen(buf,DIAG_RE_LIMIT+1,"w");
     struct cpu_sample prev={0};
+    struct bdc_state cli_state={0};
+    unsigned char excl[64][6];
     if(!out) return -1;
     int partial=0;
     fprintf(out,"source=RE node=%s epoch_s=%lld rounds=%d spacing_s=%d tx=upstream\n",
@@ -735,6 +834,13 @@ int diag_peer_sample(const char *mac,char *buf)
         machine(out,&prev);
         for(int u=0;u<3;u++) air(out,u);
         int missing=diag_re_snapshot(out,i);
+        if(i==1 || i==BT10_DIAG_ROUNDS){
+            unsigned n_excl=collect_bdr_excl(excl,0,64);
+            unsigned char self_mac[6];
+            if(decode_mac(mac,self_mac)) n_excl=add_excl_mac(excl,n_excl,64,self_mac);
+            if(i==1) bt10_diag_clients_round1(out,&cli_state,excl,n_excl);
+            else bt10_diag_clients_round3(out,&cli_state,excl,n_excl);
+        }
         fprintf(out,"END RE sample=%d duration_ms=%lld incomplete=%d\n",i,mono_ms()-start,missing);
         partial|=!!missing;
         if(ferror(out)) break;
@@ -746,6 +852,8 @@ static int collect(const char *mac,const char *job,const char *client)
 {
     struct cpu_sample last={0};
     struct delta hist[4]={0};
+    struct bdc_state cli_state={0};
+    unsigned char excl[128][6];
     bdr_mac bound={{0}};
     int partial=0,round=0;
     char *report=calloc(BT10_DIAG_REPORT_MAX+1,1);
@@ -788,13 +896,24 @@ static int collect(const char *mac,const char *job,const char *client)
         for(int u=0;u<3;u++) air(out,u);
         direct_client(out,client,&bound,&hist[3]);
         if(t.direct && t.path==512){
-            missing|=bt10_diag_radio(out,mld,t.sta);
-            for(int u=0;u<3;u++)
+            missing|=bt10_diag_radio_ex(out,mld,t.sta,t.pap);
+            for(int u=0;u<3;u++){
+                if(bdr.not_in_mlo[u]){
+                    memset(&hist[u],0,sizeof(hist[u]));
+                    fprintf(out,"DELTA path=backhaul unit=%d skipped=not-in-mlo\n",u);
+                    continue;
+                }
                 delta(out,"backhaul",u,bdr.tab[u].id,&hist[u],&bdr.tab[u].sta.v);
+            }
         } else {
             memset(hist,0,3*sizeof(*hist));
             fputs("RADIO skipped=no_direct_MLO_path_from_controller\n",out);
             missing=1;
+        }
+        if(i==1 || i==BT10_DIAG_ROUNDS){
+            unsigned n_excl=collect_cap_excl(excl,128,mld,&t);
+            if(i==1) bt10_diag_clients_round1(out,&cli_state,excl,n_excl);
+            else bt10_diag_clients_round3(out,&cli_state,excl,n_excl);
         }
         fprintf(out,"END sample=%d duration_ms=%lld incomplete=%d\n",i,mono_ms()-start,missing);
         partial|=missing;

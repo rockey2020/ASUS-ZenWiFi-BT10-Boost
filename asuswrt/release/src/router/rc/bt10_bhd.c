@@ -17,6 +17,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,6 +29,15 @@
 #define BH_STATE "/var/run/bt10-backhaul-qos"
 #define BH_SYS "/sys/class/net"
 #endif
+#ifndef BH_PKTFWD_DHD
+#define BH_PKTFWD_DHD "/proc/pktfwd_dhd/enable"
+#define BH_PKTFWD_WL "/proc/pktfwd_wl/enable"
+#endif
+#ifndef BH_EBTABLES
+#define BH_EBTABLES "/usr/sbin/ebtables"
+#define BH_FC "/bin/fc"
+#endif
+#define BH_SKIP_CHAIN "BT10_BH_SKIP"
 #define PERIOD 2000
 #define PID_PATH BH_STATE ".auto.pid"
 #define REPORT BH_STATE ".status"
@@ -161,11 +171,211 @@ struct link {
 	struct bh_ctrl ctrl;
 	int64_t last;
 	uint64_t tx, rx, sent;
-	unsigned drops, rate, direct;
+	unsigned drops, rate, direct, flush_grace;
 	int coverage, local_busy;
 	long long tx_bytes, q_bytes, bypass;
 };
 static struct link links[BH_PORTS];
+
+/* Mode B on-demand acceleration coexistence:
+ * - While observing (no link has rate > 0), keep Archer/FlowCache/PKTFWD 100% enabled.
+ * - When congestion shaping activates on <bh_dev>, insert private ebtables nat chain
+ *   BT10_BH_SKIP (-o <bh_dev> -j SKIPLOG, 0 skb->mark bits -> zero sing-box conflict),
+ *   set /proc/pktfwd_{dhd,wl}/enable = 0, and flush FlowCache only for <bh_dev>.
+ * - Self-heal POSTROUTING -> BT10_BH_SKIP if qos.c/lan.c runs ebtables -t nat -F.
+ * - Immediately remove BT10_BH_SKIP and restore pktfwd=1 upon returning to observing,
+ *   withdrawal, daemon exit, or cleanup. */
+static int accel_bypass_active;
+
+static int valid_bh_dev(const char *dev)
+{
+	if (!dev || !*dev || strlen(dev) >= 16) return 0;
+	if (!strncmp(dev, "wl", 2))
+		return dev[2] >= '0' && dev[2] <= '2' && !dev[3];
+	if (!strncmp(dev, "wds", 3)) {
+		const char *p = dev + 3;
+		for (;;) {
+			size_t n = strspn(p, "0123456789");
+			if (!n) return 0;
+			p += n;
+			if (!*p) return 1;
+			if (*p++ != '.') return 0;
+		}
+	}
+	return 0;
+}
+
+#ifndef BH_ACCEL_TEST
+static int exec_tool(char *const argv[])
+{
+	pid_t pid = fork();
+	int status = 0;
+	if (pid < 0) return -1;
+	if (!pid) {
+		int nullfd = open("/dev/null", O_RDWR);
+		if (nullfd >= 0) {
+			dup2(nullfd, STDIN_FILENO);
+			dup2(nullfd, STDOUT_FILENO);
+			dup2(nullfd, STDERR_FILENO);
+			if (nullfd > 2) close(nullfd);
+		}
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR) return -1;
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static int ebt_has_jump(void)
+{
+	int pfd[2], found = 0, status = 0;
+	pid_t pid;
+	char buf[4096];
+	size_t used = 0;
+	if (pipe2(pfd, O_CLOEXEC)) return 0;
+	pid = fork();
+	if (pid < 0) { close(pfd[0]); close(pfd[1]); return 0; }
+	if (!pid) {
+		int nullfd = open("/dev/null", O_RDWR);
+		close(pfd[0]);
+		if (nullfd >= 0) {
+			dup2(nullfd, STDIN_FILENO);
+			dup2(nullfd, STDERR_FILENO);
+			if (nullfd > 2) close(nullfd);
+		}
+		dup2(pfd[1], STDOUT_FILENO);
+		close(pfd[1]);
+		char *argv[] = { BH_EBTABLES, "-t", "nat", "-L", "POSTROUTING", NULL };
+		execv(argv[0], argv);
+		_exit(127);
+	}
+	close(pfd[1]);
+	while (used + 1 < sizeof(buf)) {
+		ssize_t n = read(pfd[0], buf + used, sizeof(buf) - 1 - used);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) break;
+		used += (size_t)n;
+	}
+	close(pfd[0]);
+	buf[used] = 0;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && strstr(buf, "-j " BH_SKIP_CHAIN))
+		found = 1;
+	return found;
+}
+
+static void pktfwd_write(const char *path, int enable)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) return;
+	const char *val = enable ? "1\n" : "0\n";
+	ssize_t wr = write(fd, val, 2);
+	(void)wr;
+	close(fd);
+}
+
+static void pktfwd_set(int enable)
+{
+	pktfwd_write(BH_PKTFWD_DHD, enable);
+	pktfwd_write(BH_PKTFWD_WL, enable);
+}
+
+static void fc_flush_if(const char *dev)
+{
+	if (!valid_bh_dev(dev)) return;
+	char *argv[] = { BH_FC, "flush", "--if", (char *)dev, NULL };
+	exec_tool(argv);
+}
+
+static void ebt_apply_rules(const char *const devs[], int ndev)
+{
+	char *mk[] = { BH_EBTABLES, "-t", "nat", "-N", BH_SKIP_CHAIN, "-P", "RETURN", NULL };
+	char *fl[] = { BH_EBTABLES, "-t", "nat", "-F", BH_SKIP_CHAIN, NULL };
+	char *ins[] = { BH_EBTABLES, "-t", "nat", "-I", "POSTROUTING", "1", "-j", BH_SKIP_CHAIN, NULL };
+	exec_tool(mk);
+	exec_tool(fl);
+	for (int i = 0; i < ndev; i++) {
+		if (!valid_bh_dev(devs[i])) continue;
+		char *add[] = { BH_EBTABLES, "-t", "nat", "-A", BH_SKIP_CHAIN,
+				"-o", (char *)devs[i], "-j", "SKIPLOG", NULL };
+		exec_tool(add);
+	}
+	if (!ebt_has_jump())
+		exec_tool(ins);
+}
+
+static void ebt_teardown(void)
+{
+	char *del[] = { BH_EBTABLES, "-t", "nat", "-D", "POSTROUTING", "-j", BH_SKIP_CHAIN, NULL };
+	char *fl[] = { BH_EBTABLES, "-t", "nat", "-F", BH_SKIP_CHAIN, NULL };
+	char *rm[] = { BH_EBTABLES, "-t", "nat", "-X", BH_SKIP_CHAIN, NULL };
+	for (int i = 0; i < 8; i++)
+		if (exec_tool(del)) break;
+	exec_tool(fl);
+	exec_tool(rm);
+}
+#else
+static int ebt_has_jump(void);
+static void pktfwd_set(int enable);
+static void fc_flush_if(const char *dev);
+static void ebt_apply_rules(const char *const devs[], int ndev);
+static void ebt_teardown(void);
+#endif
+
+static void bh_accel_cleanup(void)
+{
+	ebt_teardown();
+	pktfwd_set(1);
+	accel_bypass_active = 0;
+}
+
+static void bh_accel_sync(const char *flush_dev)
+{
+	const char *devs[BH_PORTS];
+	int ndev = 0;
+	for (int i = 0; i < BH_PORTS; i++) {
+		if (!links[i].rate || !valid_bh_dev(links[i].port.dev)) continue;
+		int dup = 0;
+		for (int j = 0; j < ndev; j++)
+			if (!strcmp(devs[j], links[i].port.dev)) { dup = 1; break; }
+		if (!dup) devs[ndev++] = links[i].port.dev;
+	}
+	if (!ndev) {
+		if (accel_bypass_active)
+			bh_accel_cleanup();
+		return;
+	}
+	ebt_apply_rules(devs, ndev);
+	pktfwd_set(0);
+	accel_bypass_active = 1;
+	if (flush_dev && valid_bh_dev(flush_dev))
+		fc_flush_if(flush_dev);
+}
+
+static void bh_accel_heal(void)
+{
+	const char *devs[BH_PORTS];
+	int ndev = 0;
+	if (!accel_bypass_active) return;
+	for (int i = 0; i < BH_PORTS; i++)
+		if (links[i].rate && valid_bh_dev(links[i].port.dev))
+			devs[ndev++] = links[i].port.dev;
+	if (!ndev) {
+		bh_accel_cleanup();
+		return;
+	}
+	if (ebt_has_jump()) return;
+	/* qos.c / lan.c ran ebtables -t nat -F: re-establish BT10_BH_SKIP,
+	 * flush FlowCache on each active backhaul device, and grant 1 grace window. */
+	ebt_apply_rules(devs, ndev);
+	pktfwd_set(0);
+	for (int i = 0; i < BH_PORTS; i++) {
+		if (!links[i].rate || !valid_bh_dev(links[i].port.dev)) continue;
+		fc_flush_if(links[i].port.dev);
+		links[i].flush_grace = 1;
+	}
+}
 static int same_group(const struct bh_port *a, const struct bh_port *b)
 {
 	return a->down == b->down && a->links == b->links && a->active_mask == b->active_mask &&
@@ -252,8 +462,10 @@ static unsigned speed(uint64_t a, uint64_t b, unsigned ms)
 }
 static int drop(struct link *l)
 {
+	int was_shaped = l->rate != 0;
 	if (l->rate && bh_qdrop(l->port.dev, l->port.index)) return -1;
 	memset(l, 0, sizeof(*l));
+	if (was_shaped) bh_accel_sync(NULL);
 	return 0;
 }
 /* Do not admit two unconfirmed trials on the same RTT observation.
@@ -317,6 +529,18 @@ static const char *measure(struct link *l, int delay, struct bh_sample *s, int64
 	if (bh_qread(p->dev, p->index, &q)) return "conflict";
 	if (q.owned != !!l->rate || q.rate != l->rate) return "owner-changed";
 	if (counters(p, &tx, &rx)) return "interface-changed";
+	if (l->flush_grace && q.owned) {
+		/* One-window grace after Mode B fc flush: rebase both counters so
+		 * already-in-flight hardware flows do not cause a false coverage veto. */
+		l->flush_grace = 0;
+		s->retry = p->retry;
+		s->air_busy = p->air_busy;
+		s->rate = q.rate;
+		s->rtt_us = delay;
+		l->tx = tx; l->rx = rx; l->sent = q.bytes; l->drops = q.drops;
+		l->last = now; l->direct = q.direct;
+		return "warming";
+	}
 	if (l->last) {
 		s->dt_ms = (unsigned)((now-l->last)/1000);
 		s->tx = speed(l->tx, tx, s->dt_ms);
@@ -339,10 +563,11 @@ static const char *measure(struct link *l, int delay, struct bh_sample *s, int64
 				if (l->tx_bytes > 0) {
 					long long pct = l->q_bytes*100/l->tx_bytes;
 					l->coverage = pct > 999 ? 999 : (int)pct;
-					/* Use exact byte deltas, not rounded kbit/s. A real
-					 * flat counter is distinct from noqueue. */
-					l->ctrl.byte_gap |= l->q_bytes*100 < l->tx_bytes*80 ||
-						l->q_bytes*100 > l->tx_bytes*125;
+					/* Enforce strict byte coverage only once HTB is owned;
+					 * during observing, Archer/PKTFWD offload is expected. */
+					if (q.owned)
+						l->ctrl.byte_gap |= l->q_bytes*100 < l->tx_bytes*80 ||
+							l->q_bytes*100 > l->tx_bytes*125;
 				}
 				if (s->tx && s->drops != UINT_MAX)
 					l->local_busy = (uint64_t)s->backlog*8 >= s->tx ||
@@ -371,7 +596,11 @@ static const char *apply(struct link *l, struct bh_sample *s)
 		if (!rate) {
 			if (bh_qdrop(p->dev, p->index)) return "withdraw-failed";
 			l->last = 0;
+			l->flush_grace = 0;
+			l->rate = 0;
+			bh_accel_sync(NULL);
 		} else {
+			int activating = !l->rate;
 			if (!running()) return "apply-failed";
 			if (bh_qset(p->dev, p->index, rate)) {
 				/* One rejected class must not disable unrelated radios.
@@ -380,13 +609,15 @@ static const char *apply(struct link *l, struct bh_sample *s)
 				memset(&l->ctrl, 0, sizeof(l->ctrl));
 				l->ctrl.reason = "queue";
 				l->ctrl.wait_ms = 60000;
-				l->last = l->rate = 0;
+				l->last = l->rate = l->flush_grace = 0;
+				bh_accel_sync(NULL);
 				return "cooldown";
 			}
-			if (!l->rate) {
-				/* Rebase both sides after the root, class and leaf all
-				 * exist. Do not count unaffiliated traffic or transient
-				 * HTB direct packets during installation. */
+			l->rate = rate;
+			if (activating) {
+				/* Activate Mode B bypass (BT10_BH_SKIP + pktfwd=0 + fc flush)
+				 * before rebasing counters, plus 1-window flush_grace. */
+				bh_accel_sync(p->dev);
 				struct bh_qstat q = {0};
 				if (bh_qread(p->dev,p->index,&q) || !q.owned || q.rate != rate ||
 				    counters(p,&l->tx,&l->rx)) {
@@ -394,15 +625,16 @@ static const char *apply(struct link *l, struct bh_sample *s)
 					memset(&l->ctrl,0,sizeof(l->ctrl));
 					l->ctrl.reason = "queue";
 					l->ctrl.wait_ms = 60000;
-					l->last = 0;
+					l->last = l->rate = l->flush_grace = 0;
+					bh_accel_sync(NULL);
 					return "cooldown";
 				}
 				l->sent = q.bytes;
 				l->drops = q.drops;
 				l->direct = q.direct;
+				l->flush_grace = 1;
 			}
 		}
-		l->rate = rate;
 	}
 	if (rate) return l->ctrl.confirmed ? "regulating" : "probing";
 	if (s->rtt_us <= 0) return "missing-rtt";
@@ -482,6 +714,7 @@ static int tick(FILE *out)
 		for (i = 0; i < n; i++) if (same(&l->port, &p[i])) break;
 		if (i == n && drop(l)) return -1;
 	}
+	bh_accel_heal();
 	sample_peers(p, n, delay);
 	now = now_us();
 	for (i = 0; i < n && running(); i++) {
@@ -519,10 +752,17 @@ static int tick(FILE *out)
 		struct bh_sample s = r->s;
 		const char *result = r->result, *reason;
 		if (p[i].observe) {
-			fprintf(out, "node mac=%s reason=%s rtt_us=%d rtt_p95_us=%d rtt_n=%d qos=%d",
-				p[i].group, p[i].observe, delay[i], r->tail, r->samples, qos);
-			if (p[i].detail) fprintf(out, " detail=%s", p[i].detail);
-			fputc('\n',out);
+			if (p[i].down) {
+				fprintf(out, "node mac=%s reason=%s rtt_us=%d rtt_p95_us=%d rtt_n=%d qos=%d",
+					p[i].group, p[i].observe, delay[i], r->tail, r->samples, qos);
+				if (p[i].detail) fprintf(out, " detail=%s", p[i].detail);
+				fputc('\n',out);
+			} else {
+				fprintf(out, "uplink dev=%s reason=%s",
+					p[i].dev[0] ? p[i].dev : "none", p[i].observe);
+				if (p[i].detail) fprintf(out, " detail=%s", p[i].detail);
+				fputc('\n',out);
+			}
 			continue;
 		}
 		if (!l) continue;
@@ -567,6 +807,7 @@ int main(int argc, char **argv)
 	signal(SIGALRM, SIG_DFL);
 	alarm(12);
 	if (!strcmp(argv[1],"cleanup")) {
+		bh_accel_cleanup();
 		if (bh_qcleanup()) return 1;
 		unlink(RECOVERY);
 		unlink(PID_PATH);
@@ -582,6 +823,7 @@ int main(int argc, char **argv)
 	signal(SIGTERM, halt);
 	signal(SIGINT, halt);
 	signal(SIGHUP, halt);
+	bh_accel_cleanup();
 	if (bh_qcleanup()) rc = 1;
 	while (!rc && running()) {
 		int64_t next = now_us() + PERIOD*1000;
@@ -598,6 +840,7 @@ int main(int argc, char **argv)
 		}
 	}
 	alarm(6);
+	bh_accel_cleanup();
 	if (bh_qcleanup()) rc = 1;
 	else unlink(RECOVERY);
 	if (rc) syslog(LOG_WARNING,"bt10-bhd: queue or state error, check wireless egress");

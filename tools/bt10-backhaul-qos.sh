@@ -26,17 +26,38 @@ number() {
 }
 now() { awk '{print int($1)}' /proc/uptime; }
 
-# Only a single unambiguous associated STA forwarding on the LAN bridge.
+# Per-BSS AP mode check: on APSTA radios `wl ap` can return radio-wide 1 even
+# when BSS 0 (wlN) is STA. Try per-BSS `-C 0` and fall back to `wl status`.
+bss_ap_mode() {
+    local mode status
+    mode=$(wl -i "$1" ap -C 0 2>/dev/null) || mode=$(wl -i "$1" ap 2>/dev/null) || return 1
+    case "$mode" in
+        0) echo 0; return 0 ;;
+        1)
+            status=$(wl -i "$1" status 2>/dev/null) || { echo 1; return 0; }
+            case "$status" in
+                *"Mode: Managed"*|"Not associated."|"Not associated. Last associated with "*)
+                    echo 0; return 0 ;;
+            esac
+            echo 1; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Only a single unambiguous forwarding wireless STA on the LAN bridge.
+# Allows multi-link MLO when auxiliary STA radios have distinct BSSIDs and
+# are not independently forwarding on br0.
 role() {
-    local names phy i mode bssid status active=""
+    local names phy i mode bssid status target_bssid="" extra="" mlo_ok=0
     [ "$(nvram get productid)" = BT10 ] && [ "$(nvram get re_mode)" = 1 ] || return 1
     names=$(nvram get sta_ifnames) || return 1
     phy=$(nvram get sta_phy_ifnames) || return 1
     case " $phy " in *" dpsta "*) return 1 ;; *" $dev "*) ;; *) return 1 ;; esac
     [ "$(cat "$net/br0/brif/$dev/state")" = 3 ] || return 1
+    [ "$(nvram get mld_enable 2>/dev/null)" = 1 ] && mlo_ok=1
     for i in $names; do
         valid_if "$i" || return 1
-        mode=$(wl -i "$i" ap) || return 1
+        mode=$(bss_ap_mode "$i") || return 1
         case "$mode" in 1) continue ;; 0) ;; *) return 1 ;; esac
         # wl returns an error for the unassociated standby STAs that are
         # also present in sta_ifnames. Require positive confirmation.
@@ -48,15 +69,30 @@ role() {
                 *) return 1 ;;
             esac
         fi
-        case "$bssid" in 00:00:00:00:00:00) continue ;; esac
+        case "$bssid" in 00:00:00:00:00:00) [ "$i" != "$dev" ] && continue || return 1 ;; esac
         echo "$bssid" | awk -F: '
           NF != 6 || $1 !~ /[02468aAcCeE]$/ {exit 1}
           {for(i=1;i<=6;i++) if ($i !~ /^[0-9a-fA-F][0-9a-fA-F]$/) exit 1}
         ' || return 1
-        [ -z "$active" ] && [ "$i" = "$dev" ] || return 1
-        active=$bssid
+        if [ "$i" = "$dev" ]; then
+            target_bssid=$bssid
+        else
+            # Reject a second forwarding STA or non-MLO multi-radio association.
+            [ "$mlo_ok" = 1 ] || return 1
+            if [ -r "$net/br0/brif/$i/state" ] && [ "$(cat "$net/br0/brif/$i/state")" = 3 ]; then
+                return 1
+            fi
+            case " $extra " in *"=$bssid "*) return 1 ;; esac
+            extra="$extra $i=$bssid"
+        fi
     done
-    [ -n "$active" ] && echo "$active"
+    [ -n "$target_bssid" ] || return 1
+    case " $extra " in *"=$target_bssid "*) return 1 ;; esac
+    if [ -n "$extra" ]; then
+        echo "${dev}=${target_bssid}${extra}"
+    else
+        echo "$target_bssid"
+    fi
 }
 
 # Refuse explicit handles, multi-queue hierarchies, clsact and ingress.

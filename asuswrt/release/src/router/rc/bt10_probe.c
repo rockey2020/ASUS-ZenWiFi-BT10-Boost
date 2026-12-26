@@ -105,8 +105,8 @@ struct access_path {
     char ea[18];
     int unit, ps, apsd, rssi;
     int ap_read, ap_apsd, ap_wmm, bi, dtim, max_us;
-    unsigned char before[COUNT]; /* 0 missing, 1 awake, 2 PS */
-    unsigned samples, ps_samples, aid, age, bss;
+    unsigned char before[COUNT]; /* 0 missing, 1 awake, 2 PS, 3 ps_transition */
+    unsigned samples, ps_samples, ps_transitions, aid, age, bss;
 };
 static struct access_path client;
 static long started;
@@ -222,7 +222,8 @@ static void emit_access(FILE *out,const struct access_path *p)
     double sorted[COUNT];
     unsigned n=0,i;
     fprintf(out,",\"start_uptime\":%ld,\"access\":{\"reason\":\"%s\",\"samples\":%u,"
-            "\"ps_samples\":%u,",started,p->reason?p->reason:"unavailable",p->samples,p->ps_samples);
+            "\"ps_samples\":%u,\"ps_transition\":%u,",started,
+            p->reason?p->reason:"unavailable",p->samples,p->ps_samples,p->ps_transitions);
     if(p->samples) fprintf(out,"\"unit\":%d,\"ps\":%d,\"apsd\":%d,",p->unit,p->ps,p->apsd);
     else fputs("\"unit\":null,\"ps\":null,\"apsd\":null,",out);
     emit_value(out,"bss",p->samples?(int)p->bss:-1);
@@ -248,7 +249,7 @@ static void emit_access(FILE *out,const struct access_path *p)
     fputs(",\"ps_history\":[",out);
     for(i=0;i<s->sent;i++){
         if(i) fputc(',',out);
-        if(p->before[i]) fprintf(out,"%d",p->before[i]-1);
+        if(p->before[i]==1 || p->before[i]==2) fprintf(out,"%d",p->before[i]-1);
         else fputs("null",out);
     }
     fputc(']',out);
@@ -440,6 +441,24 @@ static void finish_access(struct pollfd *f,const char *reason)
     f->fd=-1;
     client.reason=reason;
 }
+static int read_access_ps(const struct access_path *p)
+{
+    char iface[16];
+    unsigned char expected[6];
+    union {sta_info_t sta; unsigned char bytes[2048];} result={0};
+    const sta_info_t *s=&result.sta;
+    unsigned required=WL_STA_ASSOC|WL_STA_AUTHO;
+    if(!p->samples) return -1;
+    for(int i=0;i<6;i++) expected[i]=(unsigned char)strtoul(p->ea+3*i,NULL,16);
+    if(p->bss) snprintf(iface,sizeof(iface),"wl%d.%u",p->unit,p->bss);
+    else snprintf(iface,sizeof(iface),"wl%d",p->unit);
+    if(wl_iovar_getbuf(iface,"sta_info",expected,6,&result,sizeof(result)) ||
+       s->ver!=WL_STA_VER_8 || s->len<offsetof(sta_info_t,tx_pkts_fw_total) ||
+       s->len>sizeof(result) || memcmp(&s->ea,expected,6) ||
+       (s->flags&required)!=required || (s->flags&WL_STA_WDS) ||
+       (s->aid&0x3fff)!=p->aid) return -1;
+    return !!(s->flags&WL_STA_PS);
+}
 /* Absolute deadlines bound drift. Late workers never catch up by sending
  * bursts. A slow station query does not supply a power-state annotation. */
 static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
@@ -476,7 +495,14 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
     run->sent_us[i]=us;
     s->sent++;
     if(us-now<=25000){
-        client.before[i]=client.ps+1;
+        int ps_after=read_access_ps(&client);
+        int64_t after=microseconds();
+        if(ps_after>=0 && ps_after!=client.ps && after>=us && after-us<=25000){
+            client.before[i]=3;
+            client.ps_transitions++;
+        } else {
+            client.before[i]=client.ps+1;
+        }
         if(us-now>client.max_us) client.max_us=us-now;
     }
 }

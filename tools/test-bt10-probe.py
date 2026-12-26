@@ -19,7 +19,7 @@ code = r'''
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <unistd.h>
-static int64_t tick=18000000;
+static int64_t tick=18000000, send_tick=-1;
 static int wire=-1, queued, reads, sent;
 static unsigned char reply[84];
 static int clock_fake(clockid_t which,struct timespec *t) {
@@ -48,7 +48,10 @@ static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
     assert(r>=0);
     events[1].revents=0;
     if(queued && events[1].fd>=0){
-        tick+=sent%2?3120:116912;
+        /* seq 10 (sent==11) simulates an awake->PS transition right at send()
+         * that experienced PS buffering delay (116.912 ms); it must be flagged
+         * as ps_transition and NOT pollute ps_off! */
+        tick+=(sent==11 || sent%2==0)?116912:3120;
         events[1].revents=POLLIN;
         r++;
     }else if(!r) tick+=timeout*1000;
@@ -100,6 +103,7 @@ static ssize_t send_fake(int fd,const void *buf,size_t size,int flags) {
     e.type=0;e.sum=0;e.sum=echo_sum(&e);
     memcpy(reply+20,&e,size);
     queued=sent!=5;
+    send_tick=tick;
     sent++;
     return size;
 }
@@ -146,7 +150,22 @@ int wl_iovar_getbuf(char *dev,char *key,void *in,int len,void *out,int cap)
     sta_info_t *v=out;
     assert(!strcmp(key,"sta_info") && len==6 && cap>=(int)sizeof(*v));
     if(!duplicate && (dev[2]!='0'+unit || (dev[3] ? atoi(dev+4):0)!=bss)) return -1;
-    if(wire>=0){ reads++;psm=sent%2; tick+=sent==4?26000:500; }
+    if(wire>=0){
+        reads++;
+        if(tick!=send_tick){
+            /* Pre-send read (or final identity check at sent==120). */
+            psm=sent%2;
+            tick+=sent==4?26000:500;
+        } else {
+            /* Post-send read_access_ps() right after send() incremented sent.
+             * Inject two edge transitions: seq 10 (0->1) and seq 11 (1->0). */
+            int seq=sent-1;
+            send_tick=-1;
+            if(seq==10) psm=1;
+            else if(seq==11) psm=0;
+            else psm=seq%2;
+        }
+    }
     v->aid=aid; v->in=age;
     v->ver=WL_STA_VER_8;v->len=sizeof(*v);
     memcpy(&v->ea,in,6);
@@ -313,7 +332,7 @@ int main(void) {
     arp("192.168.8.6 0x1 0x2 02:11:22:33:44:55 * br0\n");
     char *args[]={"worker",mac,"192.168.8.5","192.168.8.6",NULL};
     assert(worker(4,args)==0);
-    assert(sent==120 && reads==121);
+    assert(sent==120 && reads==240);
     struct access_run late={.origin=tick-100001};
     struct pollfd f={open("/dev/null",O_RDONLY),POLLIN,0};
     memset(&client,0,sizeof(client));
@@ -354,11 +373,12 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
     assert trial['history'][2:4]==[3.12,None] and trial['received']==1
     assert a['history'][:6]==[3.120,116.912,3.120,116.912,3.120,None]
     assert a['ps_history'][:6]==[0,1,0,1,None,1]
+    assert a['ps_transition']==2 and a['ps_history'][10] is None and a['ps_history'][11] is None
     assert a['ps_max_us']==500 and len(a['ps_history'])==120
     assert (a['ap_apsd'],a['ap_wmm'],a['bi_tu'],a['dtim'],a['bss'])==(1,1,100,1,1)
     assert a['p95_us']==116912 and a['received']==119 and a['sent']==120
-    assert a['ps_on']==dict(sent=60,received=59,over50=59,p95_us=116912)
-    assert a['ps_off']==dict(sent=59,received=59,over50=0,p95_us=3120)
+    assert a['ps_on']==dict(sent=59,received=58,over50=58,p95_us=116912)
+    assert a['ps_off']==dict(sent=58,received=58,over50=0,p95_us=3120)
     assert paired['start_uptime']==18 and paired['history']==[None]*120
     a=paired['access']
     assert a['ps_on']['p95_us'] is None and a['ap_apsd'] is None

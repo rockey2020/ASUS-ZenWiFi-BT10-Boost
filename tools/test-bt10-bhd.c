@@ -11,6 +11,7 @@
 #include <net/if.h>
 #define BH_SYS "net"
 #define BH_STATE "state"
+#define BH_ACCEL_TEST
 static unsigned fake_index(const char *dev);
 #define if_nametoindex fake_index
 #include <sys/socket.h>
@@ -30,6 +31,24 @@ static struct bh_port ports[] = {
 };
 static char *qos_enable="1",*qos_type="1";
 static unsigned reject, nports, step, conflict, drops, sets, changes, bypass;
+static int mock_ebt_jump, mock_ebt_rules, mock_pktfwd=1, mock_fc_flushes, mock_ebt_teardowns;
+static char mock_flushed_dev[16], mock_ebt_devs[BH_PORTS][16];
+static int ebt_has_jump(void) { return mock_ebt_jump; }
+static void pktfwd_set(int enable) { mock_pktfwd = enable; }
+static void fc_flush_if(const char *dev) { mock_fc_flushes++; snprintf(mock_flushed_dev, sizeof(mock_flushed_dev), "%s", dev); }
+static void ebt_apply_rules(const char *const devs[], int ndev)
+{
+	mock_ebt_jump = 1;
+	mock_ebt_rules = ndev;
+	for (int i = 0; i < ndev && i < BH_PORTS; i++)
+		snprintf(mock_ebt_devs[i], sizeof(mock_ebt_devs[i]), "%s", devs[i]);
+}
+static void ebt_teardown(void)
+{
+	mock_ebt_jump = 0;
+	mock_ebt_rules = 0;
+	mock_ebt_teardowns++;
+}
 static uint64_t total[3];
 static struct bh_qstat stats[3];
 static unsigned fake_index(const char *dev)
@@ -205,15 +224,29 @@ static void telemetry(void)
 	assert(!same(&save,&sibling));
 	sibling=save; sibling.station[0][5]=4;
 	assert(!same(&save,&sibling));
+	/* Mode B: observing stage (q.owned==0) stays hardware-accelerated without
+	 * false coverage veto; active shaping (q.owned==1) enforces strict coverage. */
 	for (int i=0;i<3;i++) {
 		struct bh_sample sample={0};
-		stats[0].counted=1;
+		stats[0]=(struct bh_qstat){.owned=1,.counted=1,.rate=40000};
+		l.rate=l.ctrl.target=40000; l.ctrl.confirmed=1; l.ctrl.loaded_us=22000;
 		counter("wl0",'t',(uint64_t)i*2000001);
 		counter("wl0",'r',0);
 		if (i==2) stats[0].bytes=1600000;
-		update(&l,22000,&sample,(int64_t)(i+1)*2000000);
+		measure(&l,22000,&sample,(int64_t)(i+1)*2000000);
 		assert(l.coverage==(i==2?79:i==1?0:-1));
-		if (i) assert(!strcmp(l.ctrl.reason,"coverage") && !l.rate);
+		if (i) assert(l.ctrl.byte_gap==1);
+	}
+	/* Verify observing (q.owned==0) never sets byte_gap even with q_bytes=0. */
+	memset(&l,0,sizeof(l)); l.port=save;
+	memset(stats,0,sizeof(stats));
+	stats[0].counted=1;
+	for (int i=0;i<3;i++) {
+		struct bh_sample sample={0};
+		counter("wl0",'t',(uint64_t)i*2000001);
+		counter("wl0",'r',0);
+		update(&l,22000,&sample,(int64_t)(i+1)*2000000);
+		assert(!l.ctrl.byte_gap && strcmp(l.ctrl.reason?:"","coverage"));
 	}
 	memset(&l,0,sizeof(l)); l.port=save;
 	memset(stats,0,sizeof(stats)); reject=1;
@@ -236,11 +269,12 @@ static void telemetry(void)
 	assert(!l.rate && !strcmp(l.ctrl.reason,"coverage") && l.coverage==100 &&
 	       l.bypass==1 && l.cov.percent==100 && drops==1);
 	drops=0;
-	/* Exercise actual wire format, with a concurrent read-only node. */
+	/* Exercise actual wire format, with a concurrent read-only node and RE uplink observer. */
 	ports[1]=(struct bh_port){.group="02010203041f",.peer="192.168.8.4",.observe="mlo",.detail="scb_peer",.down=1};
+	ports[2]=(struct bh_port){.dev="eth1",.observe="wired",.detail="fdb",.down=0};
 	ports[0].active_mask=3;
 	ports[0].air_us=1800000;
-	nports=2;
+	nports=3;
 	char *buf=NULL;
 	size_t len=0;
 	FILE *f=open_memstream(&buf,&len);
@@ -248,12 +282,14 @@ static void telemetry(void)
 	assert(strstr(buf,"ports=1\nup dev=wl0") && strstr(buf,"coverage_pct=-1 reason=warming active_mask=3"));
 	assert(strstr(buf," air_us=1800000 qos=1 coexist=1 cov30=-1 cov_n=0 share_pct=-1 filled=0 direct=-1\n") && strcspn(strchr(buf, '\n')+1, "\n")<511);
 	assert(strstr(buf,"node mac=02010203041f reason=mlo rtt_us=-1 rtt_p95_us=-1 rtt_n=0 qos=1 detail=scb_peer"));
+	assert(strstr(buf,"uplink dev=eth1 reason=wired detail=fdb\n"));
 	free(buf);
 	ports[0]=save;
 	ports[1]=(struct bh_port){.dev="wl1",.peer="192.168.8.1",.group="parent",.index=2,.links=2,.retry=18};
+	ports[2]=(struct bh_port){.dev="wds0.1",.peer="192.168.8.4",.group="child",.index=3,.down=1,.links=3,.retry=-1,.air_busy=1};
 	memset(links,0,sizeof(links));
 	memset(series,0,sizeof(series));
-	puts("PASS byte-accurate bypass, noqueue, local failure rollback, node-only RTT and P95 isolation");
+	puts("PASS byte-accurate bypass, Mode B observing hw-accel, uplink observer, local failure rollback and P95 isolation");
 }
 int main(int argc,char **argv)
 {
@@ -285,9 +321,18 @@ int main(int argc,char **argv)
 	pkt.sum=checksum(&pkt,sizeof(pkt)); assert(!checksum(&pkt,sizeof(pkt)));
 	pkt.seq++; assert(checksum(&pkt,sizeof(pkt)));
 	nports=3; step=1;
+	mock_ebt_jump=0; mock_ebt_rules=0; mock_pktfwd=1; mock_fc_flushes=0; mock_ebt_teardowns=0;
 	for (int j=0;j<4;j++) window(1,0);
+	/* Observing stage: 100% hardware acceleration kept intact. */
+	assert(!mock_ebt_jump && mock_pktfwd==1 && mock_fc_flushes==0);
 	for (int j=0;j<4;j++) window(0,0);
 	assert(stats[0].owned && !stats[1].owned && stats[2].owned);
+	/* Active shaping triggered Mode B bypass: BT10_BH_SKIP + pktfwd=0 + fc flush! */
+	assert(mock_ebt_jump==1 && mock_ebt_rules==2 && mock_pktfwd==0 && mock_fc_flushes==2);
+	/* Simulate qos.c/lan.c flushing ebtables -t nat -F: bh_accel_heal() restores jump! */
+	mock_ebt_jump=0;
+	bh_accel_heal();
+	assert(mock_ebt_jump==1 && mock_ebt_rules==2 && mock_pktfwd==0);
 	assert(stats[2].rate==7360000 && total[2]>UINT32_MAX);
 	for (int j=0;j<20;j++) window(0,0);
 	assert(sets==3 && changes>0 && !drops && stats[1].owned);
@@ -295,13 +340,15 @@ int main(int argc,char **argv)
 	conflict=2; window(0,0);
 	assert(!stats[1].owned && stats[2].owned);
 	window(0,1); assert(drops==3);
+	/* All links returned to observing: BT10_BH_SKIP removed & pktfwd restored to 1! */
+	assert(!mock_ebt_jump && mock_ebt_rules==0 && mock_pktfwd==1);
 	memset(links,0,sizeof(links)); conflict=bypass=0;
 	for(int j=0;j<24;j++) window(0,0);
-	assert(sets==6);
-	/* Topology withdrawal removes the original queues even without RTT. */
-	nports=0; assert(!tick(stdout)); assert(drops==6);
+	assert(sets==6 && mock_ebt_jump==1 && mock_pktfwd==0);
+	/* Topology withdrawal removes the original queues & restores hw accel even without RTT. */
+	nports=0; assert(!tick(stdout)); assert(drops==6 && !mock_ebt_jump && mock_pktfwd==1);
 	unlink(PID_PATH);
 	assert(!running());
-	puts("PASS CAP/RE MLO independent egress, concurrent directions, 8G airtime admission, cold load, queue conflicts, bypass, missing RTT and link loss");
+	puts("PASS CAP/RE MLO independent egress, Mode B on-demand BT10_BH_SKIP+pktfwd+fc flush+heal, 8G admission, bypass and cleanup");
 	return 0;
 }

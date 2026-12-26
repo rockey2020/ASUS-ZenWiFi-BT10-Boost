@@ -238,6 +238,9 @@ get_process_name()
         dhd)
             echo "dhd${radio}_dpc";
             ;;
+        dhd-rxf)
+            echo "dhd${radio}_rxf";
+            ;;
         wfd)
             echo "wfd${radio}-thrd";
             ;;
@@ -286,12 +289,13 @@ getIntrNum()
 
   # BusyBox [[ does not implement Bash prefix matching. The brackets
   # in a Crossbow socket name are literal. Never guess at shared IRQs.
+  # archer_gpl.c registers IRQ names as crossbow_socket[N]:<hwirq>.
   case "$WL_AFFINITY_MODEL:$int_name" in
-    BT10:crossbow_socket\[[0-3]\])
+    BT10:crossbow_socket\[[0-4]\])
       awk -v name="$int_name" '
         $1 ~ /^[0-9]+:$/ {
           shared = gsub(/,/, " ")
-          for (i = 2; i <= NF; i++) if ($i == name) {
+          for (i = 2; i <= NF; i++) if ($i == name || index($i, name ":") == 1) {
             count++
             irq = $1
             sub(/:$/, "", irq)
@@ -1251,17 +1255,38 @@ set_default_affinity_Archer_NRCPUS4()
     fi
 }
 
+# BT10 4-core conflict-free topology:
+#   CPU0 (1): ENET + wl2 (2.4 GHz) + crossbow_socket[2] + wl2-kthrd / xbow_wlan_2_fwq
+#   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + dhd0_dpc / dhd0_rxf / xbow_wlan_0_fwq
+#   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd / xbow_wlan_1_fwq
+#   CPU3 (8): bcm_archer_us (kernel pinned) + crossbow_socket[4] (GDX) / [3]
+bt10_radio_cpu()
+{
+    if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
+        case "$1" in
+            0) echo 1 ;;
+            1) echo 2 ;;
+            2) echo 0 ;;
+            3|4) echo 3 ;;
+            *) echo $(( ($1 % NUM_PROCESSOR) )) ;;
+        esac
+    else
+        echo $(( ($1 % NUM_PROCESSOR) + 1 ))
+    fi
+}
+
 set_xBow_socket_affinity()
 {
     echo "wlaffinity: delayed affinity operation"
     if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
-        # Each socket registers independently. Keep the original CPU map,
-        # leave configured masks alone and retry only missing IRQs.
+        # Each socket registers independently. Apply the conflict-free BT10
+        # 4-core CPU map, leave configured NVRAM masks alone and retry only
+        # missing radio IRQs before pinning GDX [4] (and unused [3]) to CPU3.
         local pending="$WL_INTF_LIST" retry radio cpu name mask rc elapsed=0 failed=0
         while [ -n "$pending" ]; do
             retry=""
             for radio in $pending; do
-                cpu=$((radio + 1))
+                cpu=$(bt10_radio_cpu "$radio")
                 [ "$cpu" -lt "$NUM_PROCESSOR" ] || continue
                 name=$(get_interrupt_nv_name xbow_socket "$radio")
                 mask=$(nvram kget "$name")
@@ -1275,7 +1300,7 @@ set_xBow_socket_affinity()
                     *) failed=1 ;;
                 esac
             done
-            [ -n "$retry" ] || return "$failed"
+            [ -n "$retry" ] || break
             if [ "$elapsed" -ge 60 ]; then
                 echo "wlaffinity: unresolved Crossbow radios:$retry" >&2
                 return 1
@@ -1284,7 +1309,20 @@ set_xBow_socket_affinity()
             sleep 1 || return 1
             elapsed=$((elapsed + 1))
         done
-        return 0
+        if [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
+            for radio in 3 4; do
+                cpu=$(bt10_radio_cpu "$radio")
+                [ "$cpu" -lt "$NUM_PROCESSOR" ] || continue
+                name=$(get_interrupt_nv_name xbow_socket "$radio")
+                mask=$(nvram kget "$name")
+                [ -z "$mask" ] || continue
+                name=$(get_interrupt_name xbow_socket "$radio")
+                if getIntrNum "$name" >/dev/null 2>&1; then
+                    setIntrAffinity "$name" "$((1 << cpu))" || failed=1
+                fi
+            done
+        fi
+        return "$failed"
     fi
     # wait 60 seconds for bcm_enet to load and run a worklet that makes
     # archer register the crossbow_socket irq with the kernel
@@ -1327,7 +1365,12 @@ extra_cpu_for_xBow()
 {
 	is_dhd_radio=$(isDHDRadio 0)
 
-	if [ $is_dhd_radio -eq 1 ]; then
+	if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ] && [ "$is_dhd_radio" -eq 1 ]; then
+		# Keep 5 GHz xbow_wlan_1_fwq strictly on CPU2 (4) so high-OBSS
+		# 5 GHz bursts never spill into the dedicated 6 GHz CPU1 (2).
+		extra_cpu_affinity=4 # cpu 2 only
+		xbow_fwq_unit=1
+	elif [ $is_dhd_radio -eq 1 ]; then
 		extra_cpu_affinity=6 # cpu 1 + cpu 2
 		xbow_fwq_unit=1
 	else
@@ -1370,7 +1413,7 @@ set_default_affinity_priority_xBow()
     # Affine WiFi Radio interface specific processes and interrupts
     for radio in $WL_INTF_LIST
     do
-        cpu=$((radio%NUM_PROCESSOR + 1))
+        cpu=$(bt10_radio_cpu "$radio")
 
         # /* bind WLAN processes to CPU{x} */
         affinity=$((1 << cpu))
@@ -1384,6 +1427,14 @@ set_default_affinity_priority_xBow()
                 setProcPriority "" $proc_name $proc_pid $priority
             fi
         done
+        if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
+            proc_name=$(get_process_name "dhd-rxf" $radio);
+            proc_pid=$(getPidByName $proc_name);
+            if [ $proc_pid -gt 0 ]; then
+                setProcAffinity "" $proc_name $proc_pid $affinity
+                setProcPriority "" $proc_name $proc_pid $priority
+            fi
+        fi
 
         priority=1
         for ctl_item in $PLTDRV_PROC_CPU_LIST

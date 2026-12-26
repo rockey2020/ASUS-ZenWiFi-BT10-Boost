@@ -79,10 +79,10 @@ EXPECTED = {
     'wl2_nband': '2',
     'wl2_bw': '1',
     'wl2_chanspec': '11',
-    'wl2_dtim': '3',
+    'wl2_dtim': '1',
     'wl2_frameburst': 'off',
     'wl2_wme_apsd': 'off',
-    'wl2_bcn': '200',
+    'wl2_bcn': '100',
     # The Professional page submits both values for each of these controls.
     'wl2_plcphdr': '0',
     'wl2_rateset': 'ofdm',

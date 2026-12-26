@@ -12,6 +12,7 @@
 #define SH_EXHAUST_WARN 5  /* percent of completed unicast frames */
 #define SH_EXHAUST_HIGH 20
 #define SH_RECHECK 20 /* reopen to remeasure the limited path */
+#define SH_RECHECK_MAX 80 /* 240s max reprobe backoff at default 3s cycle */
 #define SH_ALL(n) ((1 << (n)) - 1)
 
 struct sh_config {
@@ -46,7 +47,8 @@ struct sh_sample_counts {
 };
 
 struct sh_link {
-	int id, unit, band, rssi, txop, obss, retry, exhausted, tid;
+	int id, unit, band, rssi, txop, obss, ext_busy_raw, ext_busy, ext_ewma_q8, ext_valid, bgnoise;
+	int retry, exhausted, tid;
 	uint32 successes;
 	unsigned long long traffic;
 	struct sh_counts prev;
@@ -86,6 +88,7 @@ struct sh_node {
 	const char *reason;
 	struct sh_association observed, owner;
 	int limited, reopen, retry_re;
+	int backoff_level, clean_hits, open_healthy, last_limited, reprobe_open;
 	/* requested is a bitmap of unrestricted links. Zero means unknown.
 	 * A successful write is NOT a cfg_client acknowledgement. */
 	int requested, owned, pending, candidate, hits, wait, failures, idle, held;
