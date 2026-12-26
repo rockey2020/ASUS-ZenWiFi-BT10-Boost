@@ -49,7 +49,7 @@ static void dre_radio(FILE *out,struct dre_path *p,int u)
         fprintf(out,"RE_PORT unit=%d band=%s dev=%s skipped=%s sta_ifnames=%d sta_phy_ifnames=%d br0_port=%lld state=%lld forwarding=%d\n",
             u,u==0?"6":u==1?"5":"2.4",dev,skip_reason,listed,phy,port,state,forward);
         fprintf(out,"PARENT unit=%d dev=%s skipped=%s\n",u,dev,skip_reason);
-        if(!strcmp(skip_reason,"radio_disabled")){
+        if(!strcmp(skip_reason,"radio_disabled") || !strcmp(skip_reason,"bss_disabled")){
             if(forward || u==p->primary) bdr.partial=1;
         } else {
             if(forward || listed || u==p->primary) bdr.partial=1;
@@ -184,7 +184,7 @@ static int dre_root_anchor(const struct dre_path *p,const bdr_mac *parent_mld,
     const bdr_row *anchor_row=NULL;
     for(int j=0;j<root->no_of_mlo_scb;j++){
         const bdr_row *r=&root->msi[j];
-        if(bdr_zero(&r->ea) && bdr_zero(&r->peer_mld_addr)) continue;
+        if(bdr_row_zero(r)) continue;
         if(!bdr_eq(&r->peer_mld_addr,parent_mld) &&
            (!bdr_valid(&bdr.tab[au].sta.ea) || !bdr_eq(&r->ea,&bdr.tab[au].sta.ea)))
             continue;
@@ -277,28 +277,32 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
     int uid=has_anchor ? dre_root_link_id(root,u) : -1;
     int is_nonmember=has_anchor && uid>=0 && !(assoc_mask & (1u << uid));
 
-    /* Form 1F-inactive-empty: mlo_active==0 && num_links==0 && no_of_mlo_scb==0 */
-    if(m->mlo_active==0 && m->num_links==0 && m->no_of_mlo_scb==0){
-        p->msi_checked_empty|=1u<<u;
-        if(is_nonmember && !(p->bssid_err&(1u<<u))) bdr.not_in_mlo[u]=1;
-        fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=mlo_inactive_empty\n",u);
-        return 0;
+    /* Form 1F-inactive-empty: when mlo_active==0, ONLY num_links==0 && no_of_mlo_scb==0
+     * is valid; any non-zero num_links or no_of_mlo_scb (even all-zero slots) fails closed. */
+    if(m->mlo_active==0){
+        if(m->num_links==0 && m->no_of_mlo_scb==0){
+            p->msi_checked_empty|=1u<<u;
+            if(is_nonmember && !(p->bssid_err&(1u<<u))) bdr.not_in_mlo[u]=1;
+            fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=mlo_inactive_empty\n",u);
+            return 0;
+        }
+        fprintf(out,"RE_STANDBY unit=%d state=conflict reason=mlo_inactive_with_rows\n",u);
+        return -1;
     }
 
     int hits=0;
     const bdr_row *sole=NULL;
     for(int i=0;i<m->no_of_mlo_scb;i++){
         const bdr_row *r=&m->msi[i];
-        /* Form 1C: unconditionally skip all-zero empty slots */
-        if(bdr_zero(&r->ea) && bdr_zero(&r->peer_mld_addr)) continue;
+        /* Form 1C: strictly skip full 24B all-zero empty slots */
+        if(bdr_row_zero(r)) continue;
         hits++;
         sole=r;
     }
     if(hits==0){
         p->msi_checked_empty|=1u<<u;
         if(is_nonmember && !(p->bssid_err&(1u<<u))) bdr.not_in_mlo[u]=1;
-        fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=%s\n",
-                u,m->mlo_active==0?"mlo_inactive_empty":"no_msi_rows");
+        fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=no_msi_rows\n",u);
         return 0;
     }
     if(hits!=1){
@@ -442,7 +446,7 @@ static void dre_evidence(FILE *out,const struct dre_path *p,int u,unsigned assoc
         if(!m || bdr.not_in_mlo[k]) continue;
         for(int i=0;i<m->no_of_mlo_scb;i++){
             bdr_row *r=&m->msi[i];
-            if(bdr_zero(&r->ea) && bdr_zero(&r->peer_mld_addr)) continue;
+            if(bdr_row_zero(r)) continue;
             int same_group=bdr_valid(&bdr.mld) && bdr_eq(&r->peer_mld_addr,&bdr.mld);
             if(!bdr_eq(&r->ea,&t->sta.ea)){
                 if(same_group && t->id>=0 && r->scb_link_id==(unsigned)t->id){
@@ -631,8 +635,26 @@ static int diag_re_snapshot(FILE *out,int round)
     }
     if(p.primary>=0 && (p.valid&(1u<<p.primary)) && bdr_valid(&bdr.tab[p.primary].sta.v.peer_mld)){
         bdr_mac parent_mld=bdr.tab[p.primary].sta.v.peer_mld;
+        const bdr_info *fb_root=NULL;
+        unsigned fb_assoc=0, nonmember_units=0;
+        if(dre_root_anchor(&p,&parent_mld,&fb_root,&fb_assoc,NULL,NULL,NULL)){
+            for(int u=0;u<3;u++){
+                if(u==p.primary || !(p.eligible&(1u<<u)) || (p.connected&(1u<<u))) continue;
+                int uid=dre_root_link_id(fb_root,u);
+                if(uid>=0 && !(fb_assoc & (1u << uid)))
+                    nonmember_units|=1u<<u;
+            }
+        }
+        /* Phase 1: recover associated member links first so all member p.connected
+         * and p.bssid[] entries are populated before Phase 2 standby checks. */
         for(int u=0;u<3;u++)
-            if(u!=p.primary && (p.eligible&(1u<<u)) && !(p.connected&(1u<<u)))
+            if(u!=p.primary && (p.eligible&(1u<<u)) && !(p.connected&(1u<<u)) &&
+               !(nonmember_units&(1u<<u)))
+                if(dre_msi_fallback(out,&p,u,&parent_mld)<0) bdr.partial=1;
+        /* Phase 2: adjudicate non-member standby radios in order-independent pass. */
+        for(int u=0;u<3;u++)
+            if(u!=p.primary && (p.eligible&(1u<<u)) && !(p.connected&(1u<<u)) &&
+               (nonmember_units&(1u<<u)))
                 if(dre_msi_fallback(out,&p,u,&parent_mld)<0) bdr.partial=1;
     }
     int multi=__builtin_popcount(p.connected)>1;

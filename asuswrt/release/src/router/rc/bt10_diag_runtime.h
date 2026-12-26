@@ -186,6 +186,14 @@ static int bdrt_radio_disabled(unsigned int u)
 	return radio && !strcmp(radio, "0");
 }
 
+static int bdrt_bss_disabled(unsigned int u)
+{
+	char key[24];
+	snprintf(key, sizeof(key), "wl%u_bss_enabled", u);
+	const char *en = nvram_get(key);
+	return en && !strcmp(en, "0");
+}
+
 static int bdrt_iface_is_up(const char *dev) __attribute__((noinline));
 static int bdrt_iface_is_up(const char *dev)
 {
@@ -246,6 +254,8 @@ static int bdrt_radio_ready(unsigned int u, const char *dev)
 {
 	if (bdrt_radio_disabled(u))
 		return 0;
+	if (bdrt_bss_disabled(u))
+		return 0;
 	if (!bdrt_iface_is_up(dev))
 		return 0;
 	return bt10_wl_drvinfo_ok(dev) != 0;
@@ -257,7 +267,7 @@ static int bdrt_select_dev(unsigned u, char qdev[16])
 	snprintf(qdev, 16, "wl%u", u);
 	if (bdrt_radio_disabled(u))
 		return 0;
-	if (bdrt_iface_is_up(qdev))
+	if (!bdrt_bss_disabled(u) && bdrt_iface_is_up(qdev))
 		return bt10_wl_drvinfo_ok(qdev) != 0;
 	for (int b = 1; b <= 15; b++) {
 		char vif[16], br_path[160];

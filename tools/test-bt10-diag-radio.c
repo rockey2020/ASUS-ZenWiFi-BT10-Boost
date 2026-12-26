@@ -26,19 +26,34 @@ enum scenario {
 	OLD_STA,BAD_WINDOW,ETH_ALIAS,ETH_DUP,NO_PEER,STA_FAIL,MAX_CALLS,REAL_IMPL103,
 	TID_DEFAULT,MLD_FAULT_DIFF_EA,
 	TWO_LINK_MLO,TWO_LINK_PAP_NONZERO,TWO_LINK_EIO,TWO_LINK_IN_MASK,
-	TWO_LINK_STRAY_MSI,TWO_LINK_BAD_EA_MSI,TWO_LINK_STRAY_STA,TWO_LINK_MLO_1C,
+	TWO_LINK_STRAY_MSI,TWO_LINK_BAD_EA_MSI,TWO_LINK_STRAY_STA,TWO_LINK_MLO_1C,TWO_LINK_DIRTY_1C,
 	RADIO2_OFF_DOWN,RADIO2_OFF_UP_ADV,RADIO2_OFF_IN_ASSOC,RADIO2_OFF_PAP_NONZERO,
-	IFACE0_DOWN_FALLBACK,IFACE0_DOWN_REQUIRED,IFACE2_DRVINFO_FAIL,ALL_RADIOS_OFF
+	IFACE0_DOWN_FALLBACK,IFACE0_DOWN_REQUIRED,IFACE2_DRVINFO_FAIL,ALL_RADIOS_OFF,
+	P5B_NON_U0_PRIM_S1,P5B_NON_U0_PRIM_S2,P5B_NON_U0_NO_PAP,P5B_DISCONNECTED_ALL,
+	P6B_BSS2_OFF_DOWN,P6B_BSS2_OFF_UP_ADV,P6B_BSS2_OFF_IN_ASSOC
 };
 static enum scenario which;
-static int is_two_link(void) { return which >= TWO_LINK_MLO && which <= TWO_LINK_MLO_1C; }
+static int is_two_link(void) { return which >= TWO_LINK_MLO && which <= TWO_LINK_DIRTY_1C; }
 static int is_radio2_off(void) {
 	return which == RADIO2_OFF_DOWN || which == RADIO2_OFF_UP_ADV ||
 	       which == RADIO2_OFF_IN_ASSOC || which == RADIO2_OFF_PAP_NONZERO ||
 	       which == ALL_RADIOS_OFF;
 }
+static int is_bss2_off(void) {
+	return which == P6B_BSS2_OFF_DOWN || which == P6B_BSS2_OFF_UP_ADV ||
+	       which == P6B_BSS2_OFF_IN_ASSOC;
+}
+static int is_p5b(void) {
+	return which == P5B_NON_U0_PRIM_S1 || which == P5B_NON_U0_PRIM_S2 ||
+	       which == P5B_NON_U0_NO_PAP;
+}
 static int is_iface0_down(void) {
 	return which == IFACE0_DOWN_FALLBACK || which == IFACE0_DOWN_REQUIRED;
+}
+static int active_prim_unit(void) {
+	if (which == P5B_NON_U0_PRIM_S2) return 2;
+	if (is_iface0_down() || which == P5B_NON_U0_PRIM_S1 || which == P5B_NON_U0_NO_PAP) return 1;
+	return 0;
 }
 static unsigned calls,queries[3],sta_reads[3],map_gets;
 #ifdef RADIO_TEST_STANDALONE
@@ -61,7 +76,7 @@ static FILE *radio_test_fopen(const char *path, const char *mode)
 			int u = radio_test_dev_unit(dev);
 			if (u >= 0) {
 				radio_flag_fopen_hits[u]++;
-				assert(!(u == 2 && is_radio2_off()));
+				assert(!(u == 2 && (is_radio2_off() || is_bss2_off())));
 				assert(which != ALL_RADIOS_OFF);
 			}
 		}
@@ -73,7 +88,7 @@ static int radio_test_drvinfo_ok(const char *dev)
 	int u = radio_test_dev_unit(dev);
 	assert(u >= 0);
 	radio_drvinfo_hits[u]++;
-	assert(!(u == 2 && is_radio2_off()));
+	assert(!(u == 2 && (is_radio2_off() || is_bss2_off())));
 	assert(!(u == 0 && is_iface0_down()));
 	assert(which != ALL_RADIOS_OFF);
 	if (which == IFACE2_DRVINFO_FAIL && u == 2) return 0;
@@ -105,6 +120,9 @@ char *nvram_get(const char *name)
 	if (!strcmp(name,"wl0_radio")) return which==ALL_RADIOS_OFF ? "0":"1";
 	if (!strcmp(name,"wl1_radio")) return which==ALL_RADIOS_OFF ? "0":"1";
 	if (!strcmp(name,"wl2_radio")) return is_radio2_off() ? "0":"1";
+	if (!strcmp(name,"wl0_bss_enabled")) return "1";
+	if (!strcmp(name,"wl1_bss_enabled")) return "1";
+	if (!strcmp(name,"wl2_bss_enabled")) return is_bss2_off() ? "0":"1";
 	if (which==ETH_ALIAS || which==ETH_DUP) {
 		if (!strcmp(name,"mlo_map") || !strcmp(name,"wl0_ifname")) return "eth5";
 		if (!strcmp(name,"wl1_ifname")) return which==ETH_DUP ? "eth5":"eth6";
@@ -120,7 +138,7 @@ static int radio_id(char *dev)
 	assert(!strcmp(dev,"wl0") || !strcmp(dev,"wl1") || !strcmp(dev,"wl2"));
 	int u=dev[2]-'0';
 #ifdef RADIO_TEST_STANDALONE
-	assert(!(u==2 && (is_radio2_off() || which==IFACE2_DRVINFO_FAIL)));
+	assert(!(u==2 && (is_radio2_off() || is_bss2_off() || which==IFACE2_DRVINFO_FAIL)));
 	assert(!(u==0 && is_iface0_down()));
 	assert(which!=ALL_RADIOS_OFF);
 	radio_ioctl_hits[u]++;
@@ -134,13 +152,16 @@ int wl_ioctl(char *dev,int cmd,void *buf,int size)
 	int u=radio_id(dev);
 	maclist_t *p=buf;
 	int cap=(size-4)/6;
-	if (is_two_link() || is_radio2_off() || is_iface0_down() || which==IFACE2_DRVINFO_FAIL) {
+	if (is_two_link() || is_radio2_off() || is_bss2_off() || is_iface0_down() ||
+	    is_p5b() || which==P5B_DISCONNECTED_ALL || which==IFACE2_DRVINFO_FAIL) {
 		if (cmd==WLC_GET_ASSOCLIST) {
 			if (size < 3076) { errno = E2BIG; return -E2BIG; }
-			p->count = (is_two_link() && u == 2) ? (which == TWO_LINK_STRAY_STA ? 1 : 0) : 1;
+			if (which==P5B_DISCONNECTED_ALL || (is_p5b() && u == 0)) p->count = 0;
+			else p->count = (is_two_link() && u == 2) ? (which == TWO_LINK_STRAY_STA ? 1 : 0) : 1;
 		} else {
 			assert(cmd==WLC_GET_VAR);
-			p->count = (is_two_link() && u == 2) ? (which == TWO_LINK_STRAY_STA ? 1 : 0) : 1;
+			if (which==P5B_DISCONNECTED_ALL || (is_p5b() && u == 0)) p->count = 0;
+			else p->count = (is_two_link() && u == 2) ? (which == TWO_LINK_STRAY_STA ? 1 : 0) : 1;
 		}
 		if (p->count) p->ea[0] = (u == 2 && which == TWO_LINK_STRAY_STA) ? key(77) : candidate(u);
 		return 0;
@@ -177,6 +198,9 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 	if (!strcmp(name,"sta_info")) {
 		sta_info_t *v=out;
 		assert(size==6 && len==2048 && ++sta_reads[u]<=16);
+		if (which==P5B_DISCONNECTED_ALL || (is_p5b() && u == 0)) {
+			errno = EFAULT; return -EFAULT;
+		}
 		if (is_two_link() && u == 2) {
 			if (which == TWO_LINK_STRAY_STA && !memcmp(input, key(77).octet, 6)) {
 				v->ver=8; v->len=sizeof(*v); memcpy(&v->ea,input,6);
@@ -238,8 +262,12 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		assert(len==16384 && size==8 && hdr[1]==4 && !memcmp((char *)input+4,"\0\0\0\0",4));
 		m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
 		m->self_mld_addr=key(50);
-		if (which==REAL_IMPL103 || is_two_link() || is_radio2_off() || is_iface0_down() || which==IFACE2_DRVINFO_FAIL) {
-			int has_row = !is_two_link() || u < 2 || which == TWO_LINK_STRAY_MSI || which == TWO_LINK_BAD_EA_MSI;
+		if (which==REAL_IMPL103 || is_two_link() || is_radio2_off() || is_bss2_off() ||
+		    is_iface0_down() || is_p5b() || which==P5B_DISCONNECTED_ALL || which==IFACE2_DRVINFO_FAIL) {
+			int has_row = (which == P5B_DISCONNECTED_ALL) ? 0 :
+				is_p5b() ? (u != 0) :
+				(!is_two_link() || u < 2 || which == TWO_LINK_STRAY_MSI ||
+				 which == TWO_LINK_BAD_EA_MSI || which == TWO_LINK_DIRTY_1C);
 			m->no_of_mlo_scb = (which == TWO_LINK_MLO_1C && u == 2) ? 2 : (has_row ? 1 : 0);
 			m->len = offsetof(bdr_info,msi) + m->no_of_mlo_scb * sizeof(bdr_row);
 			for (int i=0;i<3;i++) {
@@ -249,19 +277,25 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 			}
 			if (has_row) {
 				bdr_row *p=&m->msi[0];
+				if (which == TWO_LINK_DIRTY_1C && u == 2) {
+					memset(p,0,sizeof(*p));
+					p->aid=42; p->assoc_linkid_bmp=3; p->scb_link_id=2;
+					return 0;
+				}
 				if (which == TWO_LINK_BAD_EA_MSI && u == 2)
 					memset(&p->ea,0,6); /* malformed !bdr_valid(&p->ea) row hitting bdr.mld */
 				else
 					p->ea=candidate(u);
 				p->peer_mld_addr=mld;
-				p->scb_link_id=is_iface0_down() ? 1 : 0;
+				p->scb_link_id=active_prim_unit();
 				p->aid=0x022b;
 				p->ttlm[0]=p->ttlm[1]=255;
 				p->assoc_linkid_bmp=p->active_link_map=
-					(which == IFACE0_DOWN_FALLBACK) ? 6 :
+					(which == IFACE0_DOWN_FALLBACK || is_p5b()) ? 6 :
 					((is_two_link() && which != TWO_LINK_IN_MASK) ||
 					 which == RADIO2_OFF_DOWN || which == RADIO2_OFF_UP_ADV ||
-					 which == RADIO2_OFF_PAP_NONZERO) ? 3 : 7;
+					 which == RADIO2_OFF_PAP_NONZERO ||
+					 which == P6B_BSS2_OFF_DOWN || which == P6B_BSS2_OFF_UP_ADV) ? 3 : 7;
 			}
 			return 0;
 		}
@@ -296,7 +330,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		bdr_scb *s=out;
 		assert(size==12 && hdr[1]==6 && len==1536);
 		unsigned char *q=input;
-		assert(!q[10] && !q[11] && (q[9]==mld.octet[5] || (q[9]==9 && u==0) || (q[9]==4 && u!=2) || (q[9]==0 && (u!=1 || is_iface0_down()))));
+		assert(!q[10] && !q[11] && (q[9]==mld.octet[5] || (q[9]==9 && u==0) || (q[9]==4 && (u!=2 || is_p5b())) || (q[9]==0 && (u!=1 || is_iface0_down() || is_p5b()))));
 		queries[u]++;
 		if (which==MLD_FAULT_DIFF_EA) {
 			if (u != 0) { errno=EOPNOTSUPP; return -EOPNOTSUPP; }
@@ -307,8 +341,10 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 			s->rssi_perlink[0].rssi_window[0]=-55;
 			return 0;
 		}
-		if (which==REAL_IMPL103 || is_two_link() || is_radio2_off() || is_iface0_down() || which==IFACE2_DRVINFO_FAIL) {
-			int prim = is_iface0_down() ? 1 : 0;
+		if (which==REAL_IMPL103 || is_two_link() || is_radio2_off() || is_bss2_off() ||
+		    is_iface0_down() || is_p5b() || which==P5B_DISCONNECTED_ALL || which==IFACE2_DRVINFO_FAIL) {
+			int prim = active_prim_unit();
+			if (which==P5B_DISCONNECTED_ALL) { errno=EFAULT; return -EFAULT; }
 			if (u != prim) { errno=EOPNOTSUPP; return -EOPNOTSUPP; }
 			if (q[9] != mld.octet[5] && q[9] != candidate(prim).octet[5]) { errno=EFAULT; return -EFAULT; }
 			s->ver=2; s->len=sizeof(*s); s->active_link_bmp=0;
@@ -337,7 +373,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 	}
 	unsigned char expected[44]={1,0,38,0,1,0,14,0,0,8,0,0,2,0xaa,0xbb,0xcc,0xdd,9};
 	expected[17]=mld.octet[5];
-	assert(u==(is_iface0_down()?1:0) && size==44 && len==256 && !memcmp(input,expected,44) && !map_gets++);
+	assert(u==active_prim_unit() && size==44 && len==256 && !memcmp(input,expected,44) && !map_gets++);
 	wl_mlo_t2l_map_iov_t *v=out;
 	v->version=1;
 	if (which==TID_DEFAULT) {
@@ -345,7 +381,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		v->length=WL_MLO_TID_MAP_SIZE(v);
 		return 0;
 	}
-	int bss_tid = which==REAL_IMPL103 || is_two_link() || is_radio2_off() || is_iface0_down() || which==IFACE2_DRVINFO_FAIL;
+	int bss_tid = which==REAL_IMPL103 || is_two_link() || is_radio2_off() || is_bss2_off() ||
+		is_iface0_down() || is_p5b() || which==IFACE2_DRVINFO_FAIL;
 	v->control=bss_tid ? 0x0018 : 0x81c;
 	if (which==TID_FLAGS) v->control|=0x380;
 	if (which==NO_PEER) v->control&=~WL_MLO_TID_MAP_PEER_MASK;
@@ -377,27 +414,35 @@ static char *report_round(enum scenario test,int expected)
 	memset(radio_ioctl_hits,0,sizeof(radio_ioctl_hits));
 	radio_write_flag("wl0", is_iface0_down() ? "0x1002\n" : "0x1003\n");
 	radio_write_flag("wl1", "0x1003\n");
-	radio_write_flag("wl2", test==RADIO2_OFF_DOWN ? "0x1002\n" : "0x1003\n");
+	radio_write_flag("wl2", (test==RADIO2_OFF_DOWN || test==P6B_BSS2_OFF_DOWN) ? "0x1002\n" : "0x1003\n");
 	radio_write_flag("eth5", "0x1003\n");
 #endif
-	if (test!=UNKNOWN && test!=ASSOC && test!=MAX_CALLS && !is_iface0_down()) memcpy(cfg[0],candidate(0).octet,6);
+	if (test!=UNKNOWN && test!=ASSOC && test!=MAX_CALLS && !is_iface0_down() &&
+	    test!=P5B_NON_U0_NO_PAP && test!=P5B_DISCONNECTED_ALL)
+		memcpy(cfg[0],candidate(0).octet,6);
 	if (test==CFG_CONFLICT) memcpy(cfg[1],candidate(1).octet,6);
 	if (test==ASSOC || test==MAX_CALLS) memcpy(m,candidate(0).octet,6);
-	int use_ex = is_two_link() || is_radio2_off() || is_iface0_down() || test==IFACE2_DRVINFO_FAIL;
-	if (is_two_link() || is_radio2_off() || test==IFACE2_DRVINFO_FAIL) {
+	int use_ex = is_two_link() || is_radio2_off() || is_bss2_off() || is_iface0_down() ||
+		test==P5B_NON_U0_PRIM_S1 || test==P5B_NON_U0_PRIM_S2 ||
+		test==P5B_DISCONNECTED_ALL || test==IFACE2_DRVINFO_FAIL;
+	if (is_two_link() || is_radio2_off() || is_bss2_off() || test==IFACE2_DRVINFO_FAIL) {
 		memcpy(cfg[1],candidate(1).octet,6);
 		memcpy(cfg[2],candidate(2).octet,6);
 		memcpy(pap[0],key(60).octet,6);
 		memcpy(pap[1],key(61).octet,6);
 		if (test==TWO_LINK_PAP_NONZERO || test==RADIO2_OFF_PAP_NONZERO || test==IFACE2_DRVINFO_FAIL)
 			memcpy(pap[2],key(62).octet,6);
-	} else if (is_iface0_down()) {
+	} else if (is_iface0_down() || test==P5B_NON_U0_PRIM_S1 || test==P5B_NON_U0_PRIM_S2) {
 		memcpy(m,candidate(0).octet,6);
 		memcpy(cfg[1],candidate(1).octet,6);
 		memcpy(cfg[2],candidate(2).octet,6);
 		if (test==IFACE0_DOWN_REQUIRED) memcpy(pap[0],key(60).octet,6);
 		memcpy(pap[1],key(61).octet,6);
 		memcpy(pap[2],key(62).octet,6);
+	} else if (test==P5B_NON_U0_NO_PAP) {
+		memcpy(m,candidate(0).octet,6);
+		memcpy(cfg[1],candidate(1).octet,6);
+		memcpy(cfg[2],candidate(2).octet,6);
 	}
 	assert(fp);
 	int actual=use_ex ? bt10_diag_radio_ex(fp,m,cfg,pap) : bt10_diag_radio(fp,m,cfg);
@@ -456,6 +501,7 @@ int main(void)
 		{MLD_FAULT_DIFF_EA,1,"SCB u=0 query=02:AA:BB:CC:DD:08 rc=-"},
 		{TWO_LINK_MLO,0,"status=not-in-mlo"},
 		{TWO_LINK_MLO_1C,0,"status=not-in-mlo"},
+		{TWO_LINK_DIRTY_1C,1,"RADIO done GETs="},
 		{TWO_LINK_PAP_NONZERO,1,"RADIO done GETs="},
 		{TWO_LINK_EIO,1,"RADIO done GETs="},
 		{TWO_LINK_IN_MASK,1,"RADIO done GETs="},
@@ -469,7 +515,14 @@ int main(void)
 		{IFACE0_DOWN_FALLBACK,0,"RADIO primary=1 GET-only fallback_from=0"},
 		{IFACE0_DOWN_REQUIRED,1,"RADIO primary=1 GET-only fallback_from=0"},
 		{IFACE2_DRVINFO_FAIL,1,"INFO u=2 dev=wl2 band=2.4 skipped=iface_down"},
-		{ALL_RADIOS_OFF,1,"SCB TID_GET skipped=no-ready-radio"}
+		{ALL_RADIOS_OFF,1,"SCB TID_GET skipped=no-ready-radio"},
+		{P5B_NON_U0_PRIM_S1,0,"RADIO primary=1 GET-only fallback_from=0"},
+		{P5B_NON_U0_PRIM_S2,0,"RADIO primary=2 GET-only fallback_from=1"},
+		{P5B_NON_U0_NO_PAP,1,"RADIO primary=1 GET-only fallback_from=0"},
+		{P5B_DISCONNECTED_ALL,1,"RADIO primary=0 GET-only\n"},
+		{P6B_BSS2_OFF_DOWN,0,"INFO u=2 dev=wl2 band=2.4 skipped=bss_disabled"},
+		{P6B_BSS2_OFF_UP_ADV,0,"INFO u=2 dev=wl2 band=2.4 skipped=bss_disabled"},
+		{P6B_BSS2_OFF_IN_ASSOC,1,"INFO u=2 dev=wl2 band=2.4 skipped=bss_disabled"}
 	};
 	for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++) {
 		s=report_round(cases[i].id,cases[i].partial);
@@ -501,8 +554,28 @@ int main(void)
 			assert(strstr(s,"TID id=2 tid_ul=0xff tid_dl=0xff MSI_rows=0 differing_masks=0 scope=bss"));
 			assert(strstr(s,"RADIO done GETs=") && strstr(s," partial=0\n"));
 		}
-		if (cases[i].id==TWO_LINK_BAD_EA_MSI) assert(!strstr(s,"status=not-in-mlo"));
+		if (cases[i].id==TWO_LINK_BAD_EA_MSI || cases[i].id==TWO_LINK_DIRTY_1C)
+			assert(!strstr(s,"status=not-in-mlo"));
+		if (cases[i].id==P5B_NON_U0_PRIM_S1) {
+			assert(strstr(s,"SELECT u=0 ") && strstr(s,"status=not-in-mlo") &&
+			       strstr(s,"TID_GET u=1 ") && strstr(s," partial=0\n"));
+		}
+		if (cases[i].id==P5B_NON_U0_PRIM_S2) {
+			assert(strstr(s,"SELECT u=0 ") && strstr(s,"status=not-in-mlo") &&
+			       strstr(s,"TID_GET u=2 ") && strstr(s," partial=0\n"));
+		}
+		if (cases[i].id==P5B_NON_U0_NO_PAP) {
+			assert(strstr(s,"TID_GET u=1 ") && strstr(s,"assoc_mask=0x6"));
+		}
 #ifdef RADIO_TEST_STANDALONE
+		if (cases[i].id==P6B_BSS2_OFF_DOWN || cases[i].id==P6B_BSS2_OFF_UP_ADV) {
+			assert(radio_flag_fopen_hits[2]==0 && radio_drvinfo_hits[2]==0 && radio_ioctl_hits[2]==0);
+			assert(strstr(s,"SELECT u=2 ") && strstr(s,"status=bss_disabled") && strstr(s,"partial=0"));
+		}
+		if (cases[i].id==P6B_BSS2_OFF_IN_ASSOC) {
+			assert(radio_flag_fopen_hits[2]==0 && radio_drvinfo_hits[2]==0 && radio_ioctl_hits[2]==0);
+			assert(strstr(s,"partial=1"));
+		}
 		if (cases[i].id==RADIO2_OFF_DOWN || cases[i].id==RADIO2_OFF_UP_ADV) {
 			assert(radio_flag_fopen_hits[2]==0 && radio_drvinfo_hits[2]==0 && radio_ioctl_hits[2]==0);
 			assert(strstr(s,"SELECT u=2 ") && strstr(s,"status=radio_disabled") && strstr(s,"partial=0"));

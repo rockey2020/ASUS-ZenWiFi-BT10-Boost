@@ -31,7 +31,7 @@ typedef struct ether_addr bdr_mac;
 typedef wl_mlo_info_v1_t bdr_info;
 typedef wl_mlo_scb_info_v1_t bdr_row;
 typedef wl_scb_mlo_stats_v2_t bdr_scb;
-_Static_assert(sizeof(bdr_mac)==6 && sizeof(bdr_scb)==184 &&
+_Static_assert(sizeof(bdr_mac)==6 && sizeof(bdr_row)==24 && sizeof(bdr_scb)==184 &&
 	offsetof(bdr_scb,active_link_bmp)==92 && offsetof(bdr_scb,rssi_perlink)==96 &&
 	WL_MLO_CMD_INFO==7 && WL_MLO_CMD_SCB_STATS==8 && WL_MLO_CMD_TID_MAP==1 &&
 	WL_MLO_MAX_TID_MAP_SIZE==38 && sizeof(wl_mlo_t2l_map_t)==3 &&
@@ -102,6 +102,7 @@ static const char *bdr_string(const bdr_mac *a, char out[18])
 static int bdr_eq(const bdr_mac *a,const bdr_mac *b) { return !memcmp(a,b,6); }
 static int bdr_zero(const bdr_mac *a) { static const bdr_mac z; return bdr_eq(a,&z); }
 static int bdr_valid(const bdr_mac *a) { return !(a->octet[0]&1) && !bdr_zero(a); }
+static int bdr_row_zero(const bdr_row *q) { static const bdr_row z; return !memcmp(q,&z,sizeof(*q)); }
 
 static int bdr_local(const bdr_mac *a)
 {
@@ -192,6 +193,12 @@ static int bdr_radio_iface_check(int u, const char *dev, const char **reason_out
 	const char *radio = nvram_get(key);
 	if (radio && !strcmp(radio, "0")) {
 		if (reason_out) *reason_out = "radio_disabled";
+		return 0;
+	}
+	snprintf(key, sizeof(key), "wl%d_bss_enabled", u);
+	const char *bss = nvram_get(key);
+	if (bss && !strcmp(bss, "0")) {
+		if (reason_out) *reason_out = "bss_disabled";
 		return 0;
 	}
 	snprintf(path, sizeof(path), DIAG_SYS_NET "/%.15s/flags", dev);
@@ -341,7 +348,9 @@ static int bdr_has_msi_for_mld(int u)
 	if (!m || !root || !bdr_valid(&bdr.mld)) return 1;
 	for (int j = 0; j < m->no_of_mlo_scb; j++) {
 		bdr_row *p = &m->msi[j];
-		if (bdr_eq(&p->peer_mld_addr, &bdr.mld) ||
+		if (bdr_row_zero(p)) continue;
+		if (!bdr_valid(&p->ea) ||
+		    bdr_eq(&p->peer_mld_addr, &bdr.mld) ||
 		    bdr_eq(&p->ea, &bdr.mld) ||
 		    (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u])))
 			return 1;
@@ -351,7 +360,9 @@ static int bdr_has_msi_for_mld(int u)
 		int pid = bdr.tab[bdr.primary].id;
 		for (int j = 0; j < root->no_of_mlo_scb; j++) {
 			bdr_row *p = &root->msi[j];
-			if (!bdr_valid(&p->ea) && bdr_eq(&p->peer_mld_addr, &bdr.mld))
+			if (bdr_row_zero(p)) continue;
+			if (!bdr_valid(&p->ea) &&
+			    (bdr_eq(&p->peer_mld_addr, &bdr.mld) || bdr_zero(&p->peer_mld_addr)))
 				return 1;
 			if (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u]))
 				return 1;
@@ -362,6 +373,49 @@ static int bdr_has_msi_for_mld(int u)
 		}
 	}
 	return 0;
+}
+
+static int bdr_table_has_peer(int u)
+{
+	bdr_info *m = (u >= 0 && u < 3) ? bdr.tab[u].m : NULL;
+	if (!m) return 0;
+	for (int j = 0; j < m->no_of_mlo_scb; j++) {
+		const bdr_row *p = &m->msi[j];
+		if (bdr_row_zero(p)) continue;
+		if (bdr_valid(&bdr.reported) &&
+		    (bdr_eq(&p->peer_mld_addr, &bdr.reported) || bdr_eq(&p->ea, &bdr.reported)))
+			return 1;
+		if (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u]))
+			return 1;
+	}
+	return 0;
+}
+
+static int bdr_table_peer_scb_unit(int u)
+{
+	bdr_info *m = (u >= 0 && u < 3) ? bdr.tab[u].m : NULL;
+	int found_sid = -1;
+	if (!m) return -1;
+	for (int j = 0; j < m->no_of_mlo_scb; j++) {
+		const bdr_row *p = &m->msi[j];
+		if (bdr_row_zero(p)) continue;
+		int hit = (bdr_valid(&bdr.reported) &&
+			   (bdr_eq(&p->peer_mld_addr, &bdr.reported) || bdr_eq(&p->ea, &bdr.reported))) ||
+			  (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u]));
+		if (!hit) continue;
+		if (p->scb_link_id >= MAX_MLO_LINKS ||
+		    !(p->assoc_linkid_bmp & (1u << p->scb_link_id)))
+			return -1;
+		if (found_sid >= 0 && found_sid != (int)p->scb_link_id)
+			return -1;
+		found_sid = (int)p->scb_link_id;
+	}
+	if (found_sid < 0) return -1;
+	for (int i = 0; i < m->num_links; i++) {
+		if (m->mli[i].link_id == (unsigned)found_sid && m->mli[i].wlc_unit < 3)
+			return (int)m->mli[i].wlc_unit;
+	}
+	return -1;
 }
 
 static void bdr_anchor(const int ready[3], const char *const skip_reason[3])
@@ -496,7 +550,10 @@ static void bdr_discover(int u)
 	 * (e.g., standby 2.4 GHz on a healthy 2-link 6+5 GHz MLO node).
 	 * Never exempt if in assoc_mask, pap[u] is set, I/O error occurred,
 	 * or any stray MSI/associated STA exists for this MLD. */
-	if (!bdr_confirmed(&s->ea) && u!=bdr.primary &&
+	int sta_assoc = !s->rc && bdr_valid(&s->ea) && BDR_HAS(&s->v, peer_mld) &&
+		(s->v.aid & 0x3fff) && bdr_eq(&s->v.peer_mld, &bdr.mld) &&
+		(s->v.flags & WL_STA_ASSOC);
+	if (!sta_assoc && u!=bdr.primary &&
 	    bdr.tab[u].id>=0 && bdr.peer_assoc_mask &&
 	    !(bdr.peer_assoc_mask & (1u << bdr.tab[u].id)) &&
 	    bdr.has_pap && bdr_zero(&bdr.pap[u]) &&
@@ -720,7 +777,7 @@ static void bdr_rows(int table)
 		bdr_eq(&root->self_mld_addr,&m->self_mld_addr)?"same":"different");
 	for (int j=0;j<m->no_of_mlo_scb;j++) {
 		bdr_row *p=&m->msi[j];
-		if (bdr_zero(&p->ea) && bdr_zero(&p->peer_mld_addr)) continue;
+		if (bdr_row_zero(p)) continue;
 		if (!bdr_target(&p->ea) && (!bdr_valid(&bdr.mld) || !bdr_eq(&p->peer_mld_addr,&bdr.mld))) continue;
 		rows++;
 		bdr_put(" MSI table=%d row=%d id=%u EA=%s peer=%s peer_class=%s aid=0x%04x amt=%u mode=%u"
@@ -867,7 +924,7 @@ static void bdr_tid(void)
 			if (bdr.sta_mode && !bdr_valid(&bdr.tab[tab].sta.ea)) continue;
 			for (int j=0;j<m->no_of_mlo_scb;j++) {
 				bdr_row *p=&m->msi[j];
-				if (bdr_zero(&p->ea) && bdr_zero(&p->peer_mld_addr)) continue;
+				if (bdr_row_zero(p)) continue;
 				if (!bdr_target(&p->ea) && !bdr_eq(&p->peer_mld_addr,&bdr.mld)) continue;
 				int own = bdr.tab[tab].id >= 0 && bdr_valid(&bdr.tab[tab].sta.ea) &&
 					bdr_eq(&p->ea, &bdr.tab[tab].sta.ea);
@@ -925,10 +982,32 @@ static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
 		return bdr.partial || ferror(out);
 	}
 	int cfg_primary=bdr.primary;
-	if (!ready[bdr.primary]) {
+	int any_pap=0;
+	if (bdr.has_pap) {
+		for (int u=0;u<3;u++) if (!bdr_zero(&bdr.pap[u])) any_pap=1;
+	}
+	if (!ready[bdr.primary] || (any_pap && bdr_zero(&bdr.pap[bdr.primary]))) {
+		int fb=-1;
 		for (int u=0;u<3;u++) {
-			if (ready[u]) { bdr.primary=u; break; }
+			if (ready[u] && bdr.has_pap && bdr_valid(&bdr.pap[u]) && bdr_valid(&bdr.cfg[u])) {
+				fb=u; break;
+			}
 		}
+		if (fb<0) {
+			for (int u=0;u<3;u++) {
+				if (ready[u] && bdr.has_pap && bdr_valid(&bdr.pap[u])) {
+					fb=u; break;
+				}
+			}
+		}
+		if (fb<0 && !ready[bdr.primary]) {
+			for (int u=0;u<3;u++) {
+				if (ready[u]) { fb=u; break; }
+			}
+		}
+		if (fb>=0) bdr.primary=fb;
+	}
+	if (bdr.primary!=cfg_primary) {
 		bdr_put("RADIO primary=%d GET-only fallback_from=%d\n",bdr.primary,cfg_primary);
 	} else {
 		bdr_put("RADIO primary=%d GET-only\n",bdr.primary);
@@ -937,6 +1016,28 @@ static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
 		if (ready[u]) bdr_table_read(u);
 		else bdr_put("INFO u=%d dev=%s band=%s skipped=%s\n",u,bdr.tab[u].dev,
 			u==0?"6":u==1?"5":"2.4",skip_reason[u]);
+	}
+	if (bdr.tab[bdr.primary].m && !bdr_table_has_peer(bdr.primary) &&
+	    !(bdr.has_pap && !bdr_zero(&bdr.pap[bdr.primary]))) {
+		int fb=-1;
+		for (int u=0;u<3;u++) {
+			if (ready[u] && bdr.tab[u].m && bdr_table_has_peer(u)) {
+				fb=u; break;
+			}
+		}
+		if (fb>=0 && fb!=bdr.primary) {
+			int prev=bdr.primary;
+			bdr.primary=fb;
+			bdr_put("RADIO primary=%d GET-only fallback_from=%d\n",bdr.primary,prev);
+		}
+	}
+	if (bdr.primary!=cfg_primary && bdr.tab[bdr.primary].m && bdr_table_has_peer(bdr.primary)) {
+		int su=bdr_table_peer_scb_unit(bdr.primary);
+		if (su>=0 && su!=bdr.primary && ready[su] && bdr.tab[su].m && bdr_table_has_peer(su)) {
+			int prev=bdr.primary;
+			bdr.primary=su;
+			bdr_put("RADIO primary=%d GET-only fallback_from=%d\n",bdr.primary,prev);
+		}
 	}
 	bdr_anchor(ready,skip_reason);
 	for (int u=0;u<3;u++) {
@@ -952,7 +1053,10 @@ static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
 		if (u==bdr.primary && !bdr.peer_assoc_mask)
 			bdr.peer_assoc_mask=bdr_peer_assoc_mask();
 		bdr_sta_report(u,&bdr.tab[u].sta);
-		if (bdr_confirmed(&bdr.tab[u].sta.ea)) bdr_bs_data(u,&bdr.tab[u].sta.ea);
+		if (!bdr.not_in_mlo[u] && !bdr.tab[u].sta.rc &&
+		    (bdr.tab[u].sta.v.flags & WL_STA_ASSOC) &&
+		    bdr_confirmed(&bdr.tab[u].sta.ea))
+			bdr_bs_data(u,&bdr.tab[u].sta.ea);
 	}
 	if (!bdr.peer_assoc_mask)
 		bdr.peer_assoc_mask=bdr_peer_assoc_mask();

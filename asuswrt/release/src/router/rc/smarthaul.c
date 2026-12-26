@@ -1617,9 +1617,10 @@ static void sh_event(json_object *root)
 	n->report = report;
 }
 
+static void sh_receive(int fd) __attribute__((noinline));
 static void sh_receive(int fd)
 {
-	char buf[4096];
+	static char buf[4096];
 	size_t used = 0;
 	long long end = sh_time() + 150;
 	while (!stopping && used < sizeof(buf)-1 && sh_wait(fd, POLLIN, end)) {

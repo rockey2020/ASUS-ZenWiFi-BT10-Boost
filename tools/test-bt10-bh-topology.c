@@ -1,13 +1,47 @@
 /* Offline impl103, bridge and cfg_server fixtures. No network calls. */
 #include <assert.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <net/if.h>
 static unsigned fake_index(const char *name) { return 30u + (unsigned)(name[3]-'0'); }
+static unsigned bh_flag_fopen_hits[3], bh_drvinfo_hits[3], bh_ioctl_hits[3];
+static int bh_drvinfo_fail_u = -1;
+static int test_bh_drvinfo_ok(const char *dev)
+{
+	assert(!strncmp(dev, "wl", 2) && dev[2] >= '0' && dev[2] <= '2' && !dev[3]);
+	int u = dev[2] - '0';
+	bh_drvinfo_hits[u]++;
+	return u != bh_drvinfo_fail_u;
+}
+static FILE *test_bh_fopen(const char *path, const char *mode)
+{
+	if (!strncmp(path, "sysnet/wl", 9) && path[9] >= '0' && path[9] <= '2' && !strcmp(path + 10, "/flags"))
+		bh_flag_fopen_hits[path[9] - '0']++;
+	return fopen(path, mode);
+}
 #define if_nametoindex fake_index
 #define BRIDGE "bridge/"
 #define ROUTE_PATH "route"
+#define BH_SYS_NET "sysnet"
+#define bt10_wl_drvinfo_ok test_bh_drvinfo_ok
+#define fopen test_bh_fopen
 #define BT10_BHD_TEST 1
 #include "../asuswrt/release/src/router/rc/bt10_bh_topology.c"
+#undef fopen
+
+static void bh_write_flag(const char *dev, const char *val)
+{
+	char d[64], p[80];
+	mkdir("sysnet", 0700);
+	snprintf(d, sizeof(d), "sysnet/%s", dev);
+	mkdir(d, 0700);
+	snprintf(p, sizeof(p), "sysnet/%s/flags", dev);
+	FILE *f = fopen(p, "w");
+	assert(f);
+	fputs(val, f);
+	assert(!fclose(f));
+}
 
 static struct survey s;
 static CM_CLIENT_TABLE table;
@@ -26,12 +60,15 @@ static int shared_scb_id=-1, scb_id_override[3]={-1,-1,-1}, aux_dup_ea;
 static int ap_iovar_fail, ap_ioctl_val=1, real_scb_err;
 static int wet_val[3], wet_fail;
 static char *nv_cfg_group="testgroup", *nv_ob_auto="0", *nv_x_setting="1", *nv_masterip="192.168.1.1";
-static char *nv_sta_phy="wl2 wl1 wl0";
+static char *nv_sta_ifnames="wl2 wl1 wl0", *nv_sta_phy="wl2 wl1 wl0";
+static char *nv_radio[3]={NULL,NULL,NULL}, *nv_bss_en[3]={NULL,NULL,NULL};
+static int bh_ap_survey[3];
 static int aux_bss_mismatch_u=-1, aux_stray_mld_u=-1, aux_stray_mode;
 static int assoc_fail_u=-1;
-static int mlo_map_override=-1, primary_dup_ea;
+static int mlo_map_override=-1, primary_dup_ea, primary_dirty_zero_row;
 static int standby_u=-1, standby_nrows, standby_chspec_drift, standby_mlo_inactive;
 static int standby_bad_self_mld, standby_bad_link_addr, standby_bad_mode, standby_sta_mode;
+static unsigned standby_sta_info_hits;
 static int standby_u2=-1, standby2_nrows, standby2_chspec_drift, standby2_mlo_inactive, standby2_sta_mode;
 static wl_mlo_scb_info_v1_t standby_rows[4], standby2_rows[4];
 static int dual_re_mode;
@@ -42,6 +79,7 @@ int wl_iovar_getint(char *dev, char *key, int *value)
 {
 	int u = unit(dev);
 	assert(u >= 0 && u < 3);
+	bh_ioctl_hits[u]++;
 	if (!strcmp(key, "wet_enab") || !strcmp(key, "wet")) {
 		if (wet_fail) return -1;
 		*value = wet_val[u];
@@ -49,13 +87,19 @@ int wl_iovar_getint(char *dev, char *key, int *value)
 	}
 	assert(!strcmp(key, "ap"));
 	if (ap_iovar_fail) return -1;
-	*value = s.ap[u];
+	*value = bh_ap_survey[u] >= 0 ? bh_ap_survey[u] : s.ap[u];
 	return 0;
 }
 
 char *nvram_get(const char *key)
 {
-	if (!strcmp(key,"sta_ifnames")) return "wl2 wl1 wl0";
+	if (!strcmp(key,"wl0_radio")) return nv_radio[0];
+	if (!strcmp(key,"wl1_radio")) return nv_radio[1];
+	if (!strcmp(key,"wl2_radio")) return nv_radio[2];
+	if (!strcmp(key,"wl0_bss_enabled")) return nv_bss_en[0];
+	if (!strcmp(key,"wl1_bss_enabled")) return nv_bss_en[1];
+	if (!strcmp(key,"wl2_bss_enabled")) return nv_bss_en[2];
+	if (!strcmp(key,"sta_ifnames")) return nv_sta_ifnames;
 	if (!strcmp(key,"sta_phy_ifnames")) return nv_sta_phy;
 	if (!strcmp(key,"mlo_map")) return mlo_map_override==1?"wl1":mlo_map_override==2?"wl2":"wl0";
 	if (!strcmp(key,"mld0_ifnames")) return count==3?"wl2 wl0 wl1":"wl1 wl0";
@@ -71,6 +115,7 @@ int wl_ioctl(char *dev, int op, void *out, int size)
 {
 	int u = is_wds(dev) ? dev[3]-'0' : unit(dev);
 	assert(u >= 0 && u < 3);
+	if (!is_wds(dev)) bh_ioctl_hits[u]++;
 	switch (op) {
 	case WLC_GET_BSSID: if (u == fail_bssid || (fail_bssid_mask & (1 << u))) return -1; assert(size == 6); memcpy(out,&peers[u],6); break;
 	case WLC_GET_INSTANCE: *(int *)out=u; break;
@@ -113,6 +158,10 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 {
 	uint16 hdr[2];
 	int bits = (1<<count)-1;
+	{
+		int iu = unit(dev);
+		if (iu >= 0 && iu < 3) bh_ioctl_hits[iu]++;
+	}
 	if (!strcmp(name,"authe_sta_list")) {
 		assert(in==NULL && size==0 && len>=100);
 		if (unit(dev)!=1) return -1;
@@ -128,6 +177,7 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 		sta_info_t *v=out;
 		int u=unit(dev);
 		if (u==standby_u && standby_sta_mode) {
+			standby_sta_info_hits++;
 			if (standby_sta_mode==1) { errno=EFAULT; return -EFAULT; }
 			if (standby_sta_mode==2) { errno=ENOENT; return -ENOENT; }
 			if (standby_sta_mode==3) { errno=EFAULT; return -1; }
@@ -270,6 +320,12 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 			m->msi[m->no_of_mlo_scb++]=dup;
 			m->len=offsetof(wl_mlo_info_v1_t,msi)+m->no_of_mlo_scb*sizeof(*m->msi);
 		}
+		if (primary_dirty_zero_row && unit(dev)==0) {
+			wl_mlo_scb_info_v1_t dirty={0};
+			dirty.aid=42; dirty.assoc_linkid_bmp=3; dirty.scb_link_id=2;
+			m->msi[m->no_of_mlo_scb++]=dirty;
+			m->len=offsetof(wl_mlo_info_v1_t,msi)+m->no_of_mlo_scb*sizeof(*m->msi);
+		}
 		if (aux_stray_mld_u == unit(dev)) {
 			wl_mlo_scb_info_v1_t stray = {0};
 			stray.scb_link_id = unit(dev);
@@ -348,6 +404,7 @@ static void init(int re, int links)
 	s.lan=0xc0a80101+re; s.mask=0xffffff00; s.gateway=0xc0a80101;
 	count=links; mld=mac(4); clients_on_ap=1;
 	table.count=2;
+	bh_ap_survey[0]=bh_ap_survey[1]=bh_ap_survey[2]=-1;
 	for (int i=0;i<3;i++) {
 		mac_t id=mac(30+i);
 		peers[i]=mac(i+10);
@@ -590,6 +647,9 @@ static void negotiated(void)
 
 int main(void)
 {
+	bh_write_flag("wl0", "0x1003\n");
+	bh_write_flag("wl1", "0x1003\n");
+	bh_write_flag("wl2", "0x1003\n");
 	assert(bt10_mlo_units("wl2 wl0",2)==5 && bt10_mlo_units(" wl1  wl2 ",2)==6);
 	assert(!bt10_mlo_units("wl0 wl0 wl1",2) && !bt10_mlo_units("wl0 wl1.1",2));
 	assert(!bt10_mlo_units(NULL,2) && !bt10_mlo_units("wl2 wl1 wl0",2));
@@ -1357,6 +1417,206 @@ int main(void)
 		id_order = assoc = active = omit = absent = split_bss = zero_scb = real_scb_err = 0;
 		shared_scb_id = -1;
 		puts("PASS asus-2026.14 Stage 2 18-group topology matrix (T01..T12): 1A/1E/1B/1C/1F-chspec/1F-inactive-empty, non-u0 CAP+RE, C1/C2/T05..T10 Fail-Closed, dual-RE & 1-of-3");
+	}
+
+	/* asus-2026.14 Stage R1-BE adversarial regressions:
+	 * PoC A2a/A2b (global_echo), PoC A1a/A1b (24B 1C + mlo_active==0 non-empty),
+	 * PoC A3 (main-table self_mld==0 / anchor issue 0-ioctl fast-fail),
+	 * P6a/P6b/P6c (CAP & RE wl2_radio=0 / wl2_bss_enabled=0 / IFF_UP=0 / drvinfo=0 0-ioctl). */
+	{
+		wl_mlo_scb_info_v1_t row, r0, r1;
+		mac_t ea_sb = mac(70);
+
+		/* PoC A2a/A2b [T1-P1-1]: non-member STA global_echo must verify every row
+		 * belongs to g->mld and uniquely bijects onto primary_reported_map members. */
+		init(1, 3);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+		fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
+		standby_u = 2; standby_sta_mode = 1;
+
+		/* PoC A2a: 2 foreign rows matching nexp==2 -> MUST REJECT (msi_conflict) */
+		memset(standby_rows, 0, sizeof(standby_rows));
+		standby_rows[0].ea = mac(91); standby_rows[0].peer_mld_addr = mac(92);
+		standby_rows[0].aid = 43; standby_rows[0].assoc_linkid_bmp = 3; standby_rows[0].active_link_map = 3;
+		standby_rows[1].ea = mac(93); standby_rows[1].peer_mld_addr = mac(94);
+		standby_rows[1].aid = 43; standby_rows[1].assoc_linkid_bmp = 3; standby_rows[1].active_link_map = 3;
+		standby_nrows = 2;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+
+		/* PoC A2b-1: 1 member row + 1 foreign row -> MUST REJECT (msi_conflict) */
+		memset(&r0, 0, sizeof(r0));
+		r0.ea = peers[0]; r0.peer_mld_addr = mld; r0.aid = 43;
+		r0.scb_link_id = 0; r0.assoc_linkid_bmp = 3; r0.active_link_map = 3;
+		memset(&r1, 0, sizeof(r1));
+		r1.ea = peers[1]; r1.peer_mld_addr = mld; r1.aid = 43;
+		r1.scb_link_id = 0; r1.assoc_linkid_bmp = 3; r1.active_link_map = 3;
+		standby_rows[0] = r0;
+		standby_rows[1] = r1; standby_rows[1].ea = mac(93); standby_rows[1].peer_mld_addr = mac(94);
+		standby_nrows = 2;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+
+		/* PoC A2b-2: 2 duplicate rows both matching peers[0] -> MUST REJECT (msi_conflict) */
+		standby_rows[0] = r0; standby_rows[1] = r0;
+		standby_nrows = 2;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+
+		/* PoC A2b-3: 1 member row + 1 same-MLD unknown EA -> MUST REJECT (msi_conflict) */
+		standby_rows[0] = r0; standby_rows[1] = r1; standby_rows[1].ea = mac(95);
+		standby_nrows = 2;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+
+		/* Positive control: genuine global_echo (exact 2 member rows) -> MUST PASS */
+		split_bss = 0;
+		r0.scb_link_id = 0; r1.scb_link_id = 1; shared_scb_id = -1;
+		standby_rows[0] = r0; standby_rows[1] = r1; standby_nrows = 2;
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		split_bss = 1; shared_scb_id = 0;
+
+		/* PoC A1a [T1-P1-2]: malformed 24B non-zero slot with ea==0 && peer_mld==0 -> msi_conflict (0 sta_info) */
+		memset(standby_rows, 0, sizeof(standby_rows));
+		standby_rows[0].aid = 42; standby_rows[0].assoc_linkid_bmp = 3; standby_rows[0].scb_link_id = 2;
+		standby_nrows = 1;
+		standby_sta_info_hits = 0;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		assert(standby_sta_info_hits == 0);
+		/* Dirty 24B slot in primary table also rejected */
+		standby_u = -1; primary_dirty_zero_row = 1;
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		primary_dirty_zero_row = 0; standby_u = 2;
+
+		/* PoC A1b [T1-P1-2]: mlo_active==0 with num_links!=0 || no_of_mlo_scb!=0 (even 24B-zero row) -> msi_conflict */
+		memset(standby_rows, 0, sizeof(standby_rows));
+		standby_mlo_inactive = 2; standby_nrows = 1; /* mlo_active=0, num_links=0, no_of_mlo_scb=1 (all-zero) */
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_mlo_inactive = 1; standby_nrows = 0; /* mlo_active=0, num_links=3, no_of_mlo_scb=0 */
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_mlo_inactive = 1; standby_nrows = 1; /* mlo_active=0, num_links=3, no_of_mlo_scb=1 (all-zero) */
+		assert(!discover() && observer_count == 1 && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_mlo_inactive = 2; standby_nrows = 0; /* True 1F-inactive-empty -> PASS */
+		assert(discover() == 1 && ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_mlo_inactive = 0;
+
+		/* PoC A3 [T1-P2-1]: m->self_mld_addr==0 / m->mlo_active==0 / g->issue[anchor]!=NULL -> 0 sta_info fast-fail */
+		{
+			union bt10_mlo_buf mbuf;
+			struct bt10_mlo_group grp;
+			char *ifaces[3] = {"wl0", "wl1", "wl2"};
+			memset(&row, 0, sizeof(row));
+			row.ea = ea_sb; row.peer_mld_addr = mld; row.aid = 43;
+			row.scb_link_id = 0; row.assoc_linkid_bmp = 3; row.active_link_map = 3;
+			standby_rows[0] = row; standby_nrows = 1;
+			wl_mlo_info_v1_t *minfo = bt10_mlo_info("wl0", &mbuf);
+			assert(minfo != NULL);
+			/* 1) Main table self_mld_addr == 0 (matching zero aux self_mld_addr) -> 0 sta_info on wl2 */
+			memset(&minfo->self_mld_addr, 0, 6);
+			standby_sta_info_hits = 0;
+			assert(!bt10_mlo_collect_ex(&grp, minfo, "wl0", ifaces, &mld, NULL, 1));
+			assert(standby_sta_info_hits == 0);
+			/* 2) Main table mlo_active == 0 -> 0 sta_info on wl2 */
+			minfo = bt10_mlo_info("wl0", &mbuf);
+			minfo->mlo_active = 0;
+			standby_sta_info_hits = 0;
+			assert(!bt10_mlo_collect_ex(&grp, minfo, "wl0", ifaces, &mld, NULL, 1));
+			assert(standby_sta_info_hits == 0);
+			/* 3) Direct bt10_mlo_local_ex & bt10_mlo_nonmember_sta_row_benign anchor-issue gate */
+			minfo = bt10_mlo_info("wl0", &mbuf);
+			assert(bt10_mlo_local_ex(minfo, minfo, &minfo->mli[2], 1) == 1);
+			minfo->enab = 0;
+			assert(bt10_mlo_local_ex(minfo, minfo, &minfo->mli[2], 1) == 0);
+			minfo->enab = 1;
+			memset(&grp, 0, sizeof(grp));
+			grp.mld = mld; grp.present[0] = 1; grp.peer[0] = r0;
+			grp.issue[0] = "sta_conflict";
+			standby_sta_info_hits = 0;
+			assert(!bt10_mlo_nonmember_sta_row_benign(&grp, minfo, minfo, &minfo->mli[2],
+				0, 3, NULL, ifaces, &row));
+			assert(standby_sta_info_hits == 0);
+		}
+		standby_u = -1; standby_sta_mode = 0; fail_bssid = -1;
+
+		/* P6a/P6b/P6c [DEFECT-3B-01]: CAP & RE 0-ioctl pre-gate via survey_radios() + resolve() */
+		{
+			/* 1) CAP: wl2_radio=0 (DOWN & adv-UP), wl2_bss_enabled=0 (DOWN & adv-UP),
+			 *    wl2 IFF_UP=0, wl2 drvinfo=0 -> 0-ioctl on wl2 & discover()==1 */
+			for (int mode = 0; mode < 6; mode++) {
+				init(0, 3); fdb(1, 261);
+				id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+				shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+				mac_t ap0 = mac(100), ap1 = mac(101);
+				memcpy(table.pap6g[1], &ap0, 6); table.rssi6g[1] = -50;
+				memcpy(table.pap5g[1], &ap1, 6); table.rssi5g[1] = -40;
+				memset(table.pap2g[1], 0, 6);    table.rssi2g[1] = 0;
+				bh_ap_survey[0] = 1; bh_ap_survey[1] = 1; bh_ap_survey[2] = 1;
+				nv_radio[2] = (mode == 0 || mode == 1) ? "0" : "1";
+				nv_bss_en[2] = (mode == 2 || mode == 3) ? "0" : "1";
+				bh_drvinfo_fail_u = (mode == 5) ? 2 : -1;
+				bh_write_flag("wl0", "0x1003\n");
+				bh_write_flag("wl1", "0x1003\n");
+				bh_write_flag("wl2", (mode == 0 || mode == 2 || mode == 4) ? "0x1002\n" : "0x1003\n");
+				memset(bh_flag_fopen_hits, 0, sizeof(bh_flag_fopen_hits));
+				memset(bh_drvinfo_hits, 0, sizeof(bh_drvinfo_hits));
+				memset(bh_ioctl_hits, 0, sizeof(bh_ioctl_hits));
+				survey_radios(&s);
+				assert(s.disabled[2] == 1 && s.ap[2] == -1 && s.ap[0] == 1 && s.ap[1] == 1);
+				assert(discover() == 1 && ports[0].down && !strcmp(ports[0].dev, "wds0.1") &&
+				       ports[0].links == 2 && ports[0].active_mask == 3);
+				assert(bh_ioctl_hits[2] == 0);
+				if (mode <= 3) assert(bh_flag_fopen_hits[2] == 0 && bh_drvinfo_hits[2] == 0);
+				else if (mode == 4) assert(bh_drvinfo_hits[2] == 0);
+				else assert(bh_drvinfo_hits[2] >= 1);
+				/* Fail-Closed if cfg claims disabled wl2 (pap2g!=0) OR assoc includes wl2 (assoc=7) */
+				mac_t ap2 = mac(102);
+				memcpy(table.pap2g[1], &ap2, 6); table.rssi2g[1] = -55;
+				assert(!discover() && bh_ioctl_hits[2] == 0);
+				memset(table.pap2g[1], 0, 6); table.rssi2g[1] = 0;
+				assoc = active = 7;
+				assert(!discover() && bh_ioctl_hits[2] == 0);
+				assoc = active = 3;
+			}
+			/* 2) RE: wl2_radio=0 (UP/DOWN), wl2_bss_enabled=0 (UP/DOWN), wl2 IFF_UP=0,
+			 *    both listed ("wl2 wl1 wl0") AND unlisted ("wl1 wl0") -> 0-ioctl & discover()==1 */
+			for (int listed_wl2 = 0; listed_wl2 < 2; listed_wl2++) {
+				for (int mode = 0; mode < 5; mode++) {
+					init(1, 3);
+					id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+					shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
+					bh_ap_survey[0] = 0; bh_ap_survey[1] = 0; bh_ap_survey[2] = 0;
+					nv_sta_ifnames = listed_wl2 ? "wl2 wl1 wl0" : "wl1 wl0";
+					nv_sta_phy = listed_wl2 ? "wl2 wl1 wl0" : "wl1 wl0";
+					nv_radio[2] = (mode == 0 || mode == 1) ? "0" : "1";
+					nv_bss_en[2] = (mode == 2 || mode == 3) ? "0" : "1";
+					bh_drvinfo_fail_u = -1;
+					bh_write_flag("wl0", "0x1003\n");
+					bh_write_flag("wl1", "0x1003\n");
+					bh_write_flag("wl2", (mode == 0 || mode == 2 || mode == 4) ? "0x1002\n" : "0x1003\n");
+					memset(bh_flag_fopen_hits, 0, sizeof(bh_flag_fopen_hits));
+					memset(bh_drvinfo_hits, 0, sizeof(bh_drvinfo_hits));
+					memset(bh_ioctl_hits, 0, sizeof(bh_ioctl_hits));
+					survey_radios(&s);
+					s.wl[0].idx = 20; s.wl[0].brport = 10;
+					s.wl[1].idx = 0;  s.wl[2].idx = 0;
+					assert(s.disabled[2] == 1 && s.ap[2] == -1 && s.ap[0] == 0 && s.ap[1] == 0);
+					assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+					       ports[0].links == 2 && ports[0].active_mask == 3);
+					assert(bh_ioctl_hits[2] == 0);
+					if (mode <= 3) assert(bh_flag_fopen_hits[2] == 0 && bh_drvinfo_hits[2] == 0);
+					else assert(bh_drvinfo_hits[2] == 0);
+					/* Fail-Closed if disabled wl2 is declared in assoc_linkid_bmp (assoc=7) */
+					assoc = active = 7;
+					assert(!discover() && bh_ioctl_hits[2] == 0);
+					assoc = active = 3;
+				}
+			}
+			nv_radio[0] = nv_radio[1] = nv_radio[2] = NULL;
+			nv_bss_en[0] = nv_bss_en[1] = nv_bss_en[2] = NULL;
+			nv_sta_ifnames = nv_sta_phy = "wl2 wl1 wl0";
+			bh_drvinfo_fail_u = -1;
+			bh_write_flag("wl2", "0x1003\n");
+		}
+		id_order = assoc = active = omit = absent = split_bss = zero_scb = real_scb_err = 0;
+		shared_scb_id = -1;
+		puts("PASS asus-2026.14 Stage R1-BE topology: PoC A2a/A2b global_echo, PoC A1a/A1b 24B 1C + mlo_active=0, PoC A3 0-ioctl fast-fail, P6a/P6b/P6c CAP+RE 0-ioctl pregate");
 	}
 	return 0;
 }

@@ -4,6 +4,9 @@
 #include <sys/wait.h>
 #define SH_STATUS "observations.json"
 #define SH_BH_STATUS "daemon.status"
+#define BH_SYS_NET "sysnet"
+static int test_sh_drvinfo_ok(const char *dev) { (void)dev; return 1; }
+#define bt10_wl_drvinfo_ok test_sh_drvinfo_ok
 static long long fake_ms;
 #define SH_SAMPLE_TIME() fake_ms
 #define SH_SOCKET "local.sock"
@@ -2630,8 +2633,26 @@ static void stage2b_smarthaul(void)
 	puts("PASS Stage 2B SmartHaul: 6G-clean+5G-OBSS 300-cycle backoff (30/60/120/240s), passive CCA recovery, 1-cycle 6G fail-open, boundary zero ping-pong, RTT rollback, *_count JSON");
 }
 
+static void sh_write_flag(const char *dev, const char *val)
+{
+	char d[64], p[80];
+	mkdir("sysnet", 0700);
+	snprintf(d, sizeof(d), "sysnet/%s", dev);
+	mkdir(d, 0700);
+	snprintf(p, sizeof(p), "sysnet/%s/flags", dev);
+	FILE *f = fopen(p, "w");
+	assert(f);
+	fputs(val, f);
+	assert(!fclose(f));
+}
+
 int main(int argc, char **argv)
 {
+	sh_write_flag("wl0", "0x1003\n");
+	sh_write_flag("wl1", "0x1003\n");
+	sh_write_flag("wl2", "0x1003\n");
+	sh_write_flag("wl0.1", "0x1003\n");
+	sh_write_flag("wl1.1", "0x1003\n");
 	cfgfd = listen_cfg();
 	control_channels();
 	paired_cases();

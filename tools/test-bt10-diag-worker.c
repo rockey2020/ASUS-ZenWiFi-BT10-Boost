@@ -916,7 +916,9 @@ int main(void)
         close(count_pipe[1]);
 
         reset_case();
-        test_nv_bss_en[0].dev="wl1"; test_nv_bss_en[0].val="0";
+        test_nv_wl_ifnames="wl0 wl2";
+        test_nv_wl_vifs[0]="wl0.1";
+        test_nv_wl_vifs[1]="wl1.1";
         which=TWO_LINK_MLO;
         test_clients_mode=1;
         memcpy(table.sta5g[1],candidate(1).octet,6);
@@ -1040,7 +1042,9 @@ int main(void)
 
         /* [P2-12] Round 1 > BDC_MAX_SNAP (128) propagates truncated=1 into Round 3 CLIENTS_DELTA! */
         reset_case();
-        test_nv_bss_en[0].dev="wl1"; test_nv_bss_en[0].val="0";
+        test_nv_wl_ifnames="wl0 wl2";
+        test_nv_wl_vifs[0]="wl0.1";
+        test_nv_wl_vifs[1]="wl1.1";
         which=TWO_LINK_MLO;
         memcpy(table.sta5g[1],candidate(1).octet,6);
         memcpy(table.sta2g[1],candidate(2).octet,6);
@@ -1732,12 +1736,155 @@ int main(void)
                                   "bcn_li_dtim=1 bcn_li_bcn=1 pspretend_retry_limit=1 pktc=1 fcache=1\n") &&
                        strstr(rep,"CCA unit=0 ctrl_chanspec=0x0000 stamp=1 acc_ms=100 bgnoise=-89") &&
                        strstr(rep,"AP dev=wl0.1 ") && !strstr(rep,"AP dev=wl0 ") &&
-                       strstr(rep,"INFO u=0 dev=wl0 band=6 skipped=iface_down\n") &&
+                       strstr(rep,"INFO u=0 dev=wl0 band=6 skipped=bss_disabled\n") &&
                        strstr(rep,"INFO u=1 dev=wl1 ") && strstr(rep,"INFO u=2 dev=wl2 ") &&
                        strstr(rep,"TID_GET u=1 ") &&
                        strstr(rep,"DELTA path=backhaul unit=0 skipped=not-in-mlo\n") &&
                        strstr(rep,m==0?"RADIO primary=1 GET-only fallback_from=0\n":"RADIO primary=1 GET-only\n") &&
                        strstr(rep," partial=0\n"));
+                json_object_put(o);
+            }
+            /* Also verify DWB+MLO CAP with adversarial wl0 flags=0x1003 still achieves 0-ioctl via wl0_bss_enabled=0,
+             * and pure IFF_UP=0 (wl0_bss_enabled="1", flags=0x1002) still emits skipped=iface_down. */
+            for(int adv_up=0;adv_up<2;adv_up++){
+                reset_case();
+                which=IFACE0_DOWN_FALLBACK;
+                test_dwb_cap_mlo_mode=1;
+                test_scn5a=2;
+                test_nv_re_mode="0";
+                test_nv_mlo_map="wl0";
+                test_nv_wl_ifnames="wl0 wl1 wl2";
+                test_nv_wl_vifs[0]="wl0.1";
+                test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="1";
+                test_nv_bss_en[0].dev="wl0"; test_nv_bss_en[0].val=adv_up?"0":"1";
+                write_sample("sysnet/wl0/flags",adv_up?"0x1003\n":"0x1002\n");
+                write_sample("sysnet/wl0.1/flags","0x1003\n");
+                write_sample("sysnet/wl1/flags","0x1003\n");
+                write_sample("sysnet/wl2/flags","0x1003\n");
+                memset(table.sta6g[1],0,6);
+                memcpy(table.sta5g[1],candidate(1).octet,6);
+                memcpy(table.sta2g[1],candidate(2).octet,6);
+                memset(table.pap6g[1],0,6);
+                memcpy(table.pap5g[1],key(61).octet,6);
+                memcpy(table.pap2g[1],key(62).octet,6);
+                test_scn5a_blocked_list = wl0_blk;
+                test_drvinfo_blocked_list = wl0_blk;
+                assert(collect(mac,job,"192.168.8.10"));
+                assert(test_scn5a_blocked_hits == 0 && test_drvinfo_blocked_hits == 0);
+                o=bt10_diag_read();
+                assert(o && !strcmp(value(o,"state"),"done"));
+                const char *rep=value(o,"report");
+                assert(strstr(rep,"RADIO_RT unit=0 dev=wl0.1 frameburst=0 ") &&
+                       strstr(rep,adv_up?"INFO u=0 dev=wl0 band=6 skipped=bss_disabled\n":
+                                         "INFO u=0 dev=wl0 band=6 skipped=iface_down\n") &&
+                       strstr(rep," partial=0\n"));
+                json_object_put(o);
+            }
+            /* 3. Stage R1-BE: P6b_Bss2Off_AdvUp (CAP + RE wl2_bss_enabled="0" with adversarial UP flags,
+             *    no wl2.X VIF -> 0 SIOCETHTOOL/SIOCDEVPRIVATE on wl2, state=done, RE_END partial=0)
+             *    AND P5b_NonU0_PrimS1 (CAP mlo_map="wl0", all 3 radios UP, RE on wl1+wl2 -> state=done). */
+            {
+                static const char *const wl2_only_blk[] = {"wl2", NULL};
+                /* CAP P6b_Bss2Off_AdvUp */
+                reset_case();
+                which=P6B_BSS2_OFF_UP_ADV;
+                test_scn5a=0;
+                test_nv_re_mode="0";
+                test_nv_mlo_map="wl0";
+                test_nv_wl_ifnames="wl0 wl1 wl2";
+                test_nv_wl_vifs[0]="wl0.1";
+                test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="1";
+                test_nv_bss_en[0].dev="wl2"; test_nv_bss_en[0].val="0";
+                write_sample("sysnet/wl0/flags","0x1003\n");
+                write_sample("sysnet/wl1/flags","0x1003\n");
+                write_sample("sysnet/wl2/flags","0x1003\n");
+                memcpy(table.sta5g[1],candidate(1).octet,6);
+                memcpy(table.sta2g[1],candidate(2).octet,6);
+                memcpy(table.pap6g[1],key(60).octet,6);
+                memcpy(table.pap5g[1],key(61).octet,6);
+                memset(table.pap2g[1],0,6);
+                test_scn5a_blocked_list = wl2_only_blk;
+                test_drvinfo_blocked_list = wl2_only_blk;
+                assert(collect(mac,job,"192.168.8.10"));
+                assert(test_scn5a_blocked_hits == 0 && test_drvinfo_blocked_hits == 0);
+                o=bt10_diag_read();
+                assert(o && !strcmp(value(o,"state"),"done"));
+                const char *rep=value(o,"report");
+                assert(strstr(rep,"RADIO_RT unit=2 dev=wl2 frameburst=na ") &&
+                       strstr(rep," fcache=na\n") &&
+                       strstr(rep,"INFO u=2 dev=wl2 band=2.4 skipped=bss_disabled\n") &&
+                       strstr(rep,"DELTA path=backhaul unit=2 skipped=not-in-mlo\n") &&
+                       strstr(rep," partial=0\n"));
+                json_object_put(o);
+
+                /* RE P6b_Bss2Off_AdvUp (wl2 listed in sta_ifnames, adversarial UP) */
+                reset_case();
+                test_clients_mode=1;
+                test_re_mlo_mode=1;
+                test_scn5a=0;
+                test_nv_re_mode="1";
+                test_nv_amas_ifname="wl0";
+                test_nv_mlo_map="wl0";
+                test_nv_sta_ifnames="wl0 wl1 wl2";
+                test_nv_sta_phy="wl2 wl1 wl0";
+                test_nv_wl_ifnames="wl0 wl1 wl2";
+                test_nv_wl_vifs[0]="wl0.1";
+                test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="1";
+                test_nv_bss_en[0].dev="wl2"; test_nv_bss_en[0].val="0";
+                test_nv_modes[0].dev="wl0"; test_nv_modes[0].val="wet";
+                test_nv_modes[1].dev="wl1"; test_nv_modes[1].val="wet";
+                test_nv_modes[2].dev="wl2"; test_nv_modes[2].val="wet";
+                test_nv_modes[3].dev="wl0.1"; test_nv_modes[3].val="ap";
+                write_sample("sysnet/wl0/flags","0x1003\n");
+                write_sample("sysnet/wl1/flags","0x1003\n");
+                write_sample("sysnet/wl2/flags","0x1003\n");
+                write_sample("sysnet/re_wl0_port_no","1\n");
+                write_sample("sysnet/re_wl0_state","3\n");
+                write_sample("sysnet/re_wl0_ifindex","10\n");
+                write_sample("qos",
+                    "uptime_ms=1000000 ports=1\n"
+                    "up dev=wl0 links=2 group=u02aabbccdd09-02aabbccdd09-3 state=regulating "
+                    "coverage_pct=85 reason=hold dt_ms=2000 active_mask=3\n");
+                test_scn5a_blocked_list = wl2_only_blk;
+                test_drvinfo_blocked_list = wl2_only_blk;
+                char *rbuf=calloc(1,DIAG_RE_LIMIT+1);
+                assert(rbuf);
+                assert(diag_peer_sample(mac,rbuf)==0);
+                assert(test_scn5a_blocked_hits == 0 && test_drvinfo_blocked_hits == 0);
+                assert(count_prefix(rbuf,"RE_END partial=0")==BT10_DIAG_ROUNDS &&
+                       !strstr(rbuf,"RE_END partial=1") &&
+                       strstr(rbuf,"PARENT unit=2 dev=wl2 skipped=bss_disabled\n") &&
+                       strstr(rbuf,"RADIO_RT unit=2 dev=wl2 frameburst=na "));
+                free(rbuf);
+
+                /* CAP P5b_NonU0_PrimS1: default mlo_map="wl0", all 3 radios UP, RE on wl1+wl2 */
+                reset_case();
+                test_clients_mode=0;
+                which=P5B_NON_U0_PRIM_S1;
+                test_nv_re_mode="0";
+                test_nv_mlo_map="wl0";
+                test_nv_wl_ifnames="wl0 wl1 wl2";
+                test_nv_wl_vifs[0]="wl0.1";
+                test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="1";
+                write_sample("sysnet/wl0/flags","0x1003\n");
+                write_sample("sysnet/wl1/flags","0x1003\n");
+                write_sample("sysnet/wl2/flags","0x1003\n");
+                memcpy(table.sta6g[1],candidate(0).octet,6);
+                memcpy(table.sta5g[1],candidate(1).octet,6);
+                memcpy(table.sta2g[1],candidate(2).octet,6);
+                memset(table.pap6g[1],0,6);
+                memcpy(table.pap5g[1],key(61).octet,6);
+                memcpy(table.pap2g[1],key(62).octet,6);
+                assert(collect(mac,job,"192.168.8.10"));
+                o=bt10_diag_read();
+                assert(o && !strcmp(value(o,"state"),"done"));
+                rep=value(o,"report");
+                assert(strstr(rep,"RADIO primary=1 GET-only fallback_from=0\n") &&
+                       strstr(rep,"SELECT u=0 ") && strstr(rep,"status=not-in-mlo") &&
+                       strstr(rep,"TID_GET u=1 ") &&
+                       strstr(rep,"DELTA path=backhaul unit=0 skipped=not-in-mlo\n") &&
+                       strstr(rep," partial=0\n") &&
+                       !strstr(rep,"incomplete=1"));
                 json_object_put(o);
             }
             test_scn5a_blocked_list = NULL;

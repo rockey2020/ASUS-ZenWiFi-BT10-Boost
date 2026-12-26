@@ -38,6 +38,10 @@ extern char *nvram_get(const char *);
 extern int wl_ioctl(char *, int, void *, int);
 extern int wl_iovar_getint(char *, char *, int *);
 extern int wl_iovar_getbuf(char *, char *, void *, int, void *, int);
+#ifndef bt10_wl_drvinfo_ok
+static int bt10_wl_drvinfo_ok(const char *name) __attribute__((unused));
+static int bt10_wl_drvinfo_ok(const char *name) { (void)name; return 1; }
+#endif
 #endif
 
 #include "bt10_mlo.h"
@@ -63,7 +67,7 @@ struct outlet {
 };
 struct survey {
 	struct outlet wl[RADIOS], wds[BH_PORTS];
-	int n, ap[RADIOS], wet[RADIOS], re, primary, auto_primary;
+	int n, ap[RADIOS], wet[RADIOS], disabled[RADIOS], re, primary, auto_primary;
 	uint32_t lan, mask, gateway; /* host byte order */
 	time_t now;
 };
@@ -316,7 +320,7 @@ static int aggregate(struct survey *s, struct partner *p, int down, int port)
 		if (fb >= 0) map = fb;
 	}
 	p->detail = "no_info";
-	if (map < 0 || !(m = bt10_mlo_info(s->wl[map].dev, &buf))) return 0;
+	if (map < 0 || s->disabled[map] || !(m = bt10_mlo_info(s->wl[map].dev, &buf))) return 0;
 	p->detail = "topology";
 	if (!m->enab || !m->mlo_active || !unicast(&m->self_mld_addr) ||
 	    m->num_links > RADIOS) return 0;
@@ -335,9 +339,18 @@ static int aggregate(struct survey *s, struct partner *p, int down, int port)
 		wl_mlo_link_info_v1_t *l = &m->mli[i];
 		int u = l->wlc_unit;
 		if (u >= RADIOS || l->link_id >= 8 || l->bsscfg_unit ||
-		    !unicast(&l->link_addr) || s->ap[u] != down ||
+		    !unicast(&l->link_addr) ||
 		    l->mode != (down ? WL_MLO_LINK_MODE_AP : WL_MLO_LINK_MODE_STA)) return 0;
-		used |= 1u << u;
+		if (s->disabled[u]) {
+			if (down && (p->cfg_claimed & (1u << u))) {
+				p->detail = "cfg_conflict";
+				return 0;
+			}
+			if (!down && (p->mask & (1u << u))) return 0;
+		} else {
+			if (s->ap[u] != down) return 0;
+			used |= 1u << u;
+		}
 		p->bssid[u] = l->link_addr;
 		if (down && (p->cfg_claimed & (1u << u))) {
 			if (!same(&p->pap[u], &zero) &&
@@ -713,6 +726,13 @@ static int upstream(struct survey *s, const CM_CLIENT_TABLE *t, int self,
 	}
 	for (i = 0; i < RADIOS; i++) {
 		char *dev = s->wl[i].dev;
+		if (s->disabled[i]) {
+			if (s->wl[i].idx || (a >= 0 && i == a && !s->auto_primary)) {
+				add_uplink_observer(dev, "sta_config", "disabled");
+				return 0;
+			}
+			continue;
+		}
 		if (s->ap[i] == 1) continue;
 		if (s->ap[i] || !listed("sta_ifnames", dev) || !listed("sta_phy_ifnames", dev)) {
 			add_uplink_observer(dev, "sta_config", s->ap[i] ? "ap_mode" : "unlisted");
@@ -894,6 +914,7 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 		sta_info_t v = {0};
 		*why = "shared";
 		*detail = "sta_unverified";
+		if (s->disabled[u]) { *detail = "iface_down"; return 0; }
 		if (bt10_mlo_sta(s->wl[u].dev,&p.addr[u],&v) != 1 ||
 		    !(v.aid & 0x3fff) || bt10_sta_mld(&v)) return 0;
 		if (!(v.flags & WL_STA_AUTHO)) { *detail = "sta_unauthorized"; return 0; }
@@ -993,6 +1014,34 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 	return match == 1 && (covered == p.active || (n == 1 && p.active == p.mask)) ? n : 0;
 }
 
+static void survey_radios(struct survey *s)
+{
+	for (int i = 0; i < RADIOS; i++) {
+		struct outlet *o = &s->wl[i];
+		int id = -1;
+		snprintf(o->dev, sizeof(o->dev), "wl%d", i);
+		o->unit = i;
+		s->wet[i] = -1;
+		s->disabled[i] = 0;
+		if (!bt10_mlo_iface_ready(i, o->dev)) {
+			s->disabled[i] = 1;
+			s->ap[i] = -1;
+			forwarding(o);
+			continue;
+		}
+		if (wl_ioctl(o->dev, WLC_GET_INSTANCE, &id, sizeof(id)) || id != i ||
+		    (wl_iovar_getint(o->dev, "ap", &s->ap[i]) &&
+		     wl_ioctl(o->dev, WLC_GET_AP, &s->ap[i], sizeof(int))))
+			s->ap[i] = -1;
+		else if (s->ap[i] == 0) {
+			if (wl_iovar_getint(o->dev, "wet_enab", &s->wet[i]) &&
+			    wl_iovar_getint(o->dev, "wet", &s->wet[i]))
+				s->wet[i] = -1;
+		}
+		forwarding(o);
+	}
+}
+
 static int survey_lan(struct survey *s)
 {
 	struct ifreq req = {.ifr_name = "br0"};
@@ -1011,23 +1060,7 @@ static int survey_lan(struct survey *s)
 	s->primary = unit(nvram_get("amas_ifname"));
 	s->auto_primary = 1;
 	s->gateway = 0;
-	for (int i = 0; i < RADIOS; i++) {
-		struct outlet *o = &s->wl[i];
-		int id = -1;
-		snprintf(o->dev, sizeof(o->dev), "wl%d", i);
-		o->unit = i;
-		s->wet[i] = -1;
-		if (wl_ioctl(o->dev, WLC_GET_INSTANCE, &id, sizeof(id)) || id != i ||
-		    (wl_iovar_getint(o->dev, "ap", &s->ap[i]) &&
-		     wl_ioctl(o->dev, WLC_GET_AP, &s->ap[i], sizeof(int))))
-			s->ap[i] = -1;
-		else if (s->ap[i] == 0) {
-			if (wl_iovar_getint(o->dev, "wet_enab", &s->wet[i]) &&
-			    wl_iovar_getint(o->dev, "wet", &s->wet[i]))
-				s->wet[i] = -1;
-		}
-		forwarding(o);
-	}
+	survey_radios(s);
 	return 1;
 }
 

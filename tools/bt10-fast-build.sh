@@ -1081,11 +1081,13 @@ PYEOF
         exit 1
     }
 
-    # Automated ARMv7 stack-frame hard gate (< 4096 bytes per function) on bt10-diag, bt10-bhd & bt10-probe
+    # Automated ARMv7 stack-frame hard gate (< 4096 bytes per function) on
+    # bt10-diag, bt10-bhd, bt10-probe, and /sbin/rc's smarthaul.o
     python3 - "$OBJDUMP" "$READELF" \
         "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag" \
         "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" \
-        "$SDK_ROUTER/rc/bt10-probe:$R/usr/sbin/bt10-probe" <<'PYEOF'
+        "$SDK_ROUTER/rc/bt10-probe:$R/usr/sbin/bt10-probe" \
+        "$SDK_ROUTER/rc/smarthaul.o:OBJECT:$SDK_ROUTER/rc/rc:$R/sbin/rc" <<'PYEOF'
 import re
 import subprocess
 import sys
@@ -1134,9 +1136,19 @@ def count_reg_bytes(ins: str, ops: str) -> int:
     return total
 
 
-def scan_binary(unstripped: str, stripped: str) -> None:
-    if section_bytes(unstripped, ".text") != section_bytes(stripped, ".text"):
-        raise SystemExit(f"ERROR: .text mismatch between {unstripped} and unpacked {stripped}")
+def scan_binary(spec: str) -> None:
+    parts_spec = spec.split(":")
+    unstripped = parts_spec[0]
+    if len(parts_spec) >= 2 and parts_spec[1] == "OBJECT":
+        label = unstripped
+        if len(parts_spec) == 4:
+            if section_bytes(parts_spec[2], ".text") != section_bytes(parts_spec[3], ".text"):
+                raise SystemExit(f"ERROR: .text mismatch between {parts_spec[2]} and unpacked {parts_spec[3]}")
+    else:
+        stripped = parts_spec[1]
+        label = stripped
+        if section_bytes(unstripped, ".text") != section_bytes(stripped, ".text"):
+            raise SystemExit(f"ERROR: .text mismatch between {unstripped} and unpacked {stripped}")
 
     out = subprocess.check_output([objdump, "-d", unstripped], text=True)
     fn = None
@@ -1148,11 +1160,16 @@ def scan_binary(unstripped: str, stripped: str) -> None:
     reg_vals = {}
     literal_words = {}
 
-    # Pass 1: collect .word literal pool entries for indirect ldr+sub sp
+    # Pass 1: collect .word literal pool entries per function (safe for -ffunction-sections .o)
+    cur_fn = None
     for line in out.splitlines():
+        m = re.match(r"^[0-9a-f]+ <([^>]+)>:$", line)
+        if m:
+            cur_fn = m.group(1)
+            continue
         mw = re.match(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+\.word\s+0x([0-9a-f]+)", line)
-        if mw:
-            literal_words[int(mw.group(1), 16)] = int(mw.group(3), 16)
+        if mw and cur_fn:
+            literal_words[(cur_fn, int(mw.group(1), 16))] = int(mw.group(3), 16)
 
     def finish_fn():
         if not fn:
@@ -1192,7 +1209,7 @@ def scan_binary(unstripped: str, stripped: str) -> None:
                 if m_reg and m_reg.group(1) in reg_vals:
                     amt = reg_vals[m_reg.group(1)]
                 else:
-                    raise SystemExit(f"ERROR: Unresolved dynamic stack allocation in {stripped}:{fn}: {ins} {ops}")
+                    raise SystemExit(f"ERROR: Unresolved dynamic stack allocation in {label}:{fn}: {ins} {ops}")
             if in_prologue:
                 prologue_sub += amt
             total_sub += amt
@@ -1206,27 +1223,34 @@ def scan_binary(unstripped: str, stripped: str) -> None:
             rm = re.match(r"(r\d+|ip), \[pc,.*\];\s*([0-9a-f]+)", ops)
             if rm:
                 addr = int(rm.group(2), 16)
-                if addr in literal_words:
-                    reg_vals[rm.group(1)] = literal_words[addr]
+                if (fn, addr) in literal_words:
+                    reg_vals[rm.group(1)] = literal_words[(fn, addr)]
         elif ins in ("bl", "blx", "b", "bx") or (ins.startswith("add") and ops.startswith("sp, sp,")):
             in_prologue = False
     finish_fn()
 
+    if not frames:
+        raise SystemExit(f"ERROR: No functions found in {label}")
+    if len(parts_spec) >= 2 and parts_spec[1] == "OBJECT" and unstripped.endswith("smarthaul.o"):
+        for req_fn in ("sh_receive", "smarthaul_main"):
+            if req_fn not in frames:
+                raise SystemExit(f"ERROR: Expected symbol '{req_fn}' missing from {label}")
+        print(f"==> [gate] smarthaul.o verified ({len(frames)} funcs, sh_receive={frames['sh_receive']}B)")
+
     top5 = sorted(frames.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
     summary = ", ".join(f"{name}={sz}B" for name, sz in top5)
-    print(f"==> [gate] stack frames {stripped} (limit < {MAX_STACK_BYTES}B): {summary}")
+    print(f"==> [gate] stack frames {label} (limit < {MAX_STACK_BYTES}B, {len(frames)} funcs): {summary}")
     offenders = [(k, v) for k, v in frames.items() if v >= MAX_STACK_BYTES]
     if offenders:
         offenders.sort(key=lambda kv: -kv[1])
         detail = ", ".join(f"{k}={v}B" for k, v in offenders[:10])
         raise SystemExit(
-            f"ERROR: Stack frame gate FAILED for {stripped} (limit < {MAX_STACK_BYTES}B): {detail}"
+            f"ERROR: Stack frame gate FAILED for {label} (limit < {MAX_STACK_BYTES}B): {detail}"
         )
 
 
-for pair in sys.argv[3:]:
-    u, s = pair.split(":", 1)
-    scan_binary(u, s)
+for spec in sys.argv[3:]:
+    scan_binary(spec)
 PYEOF
 
     grep -qa "$EXTENDNO" "$R/usr/lib/libshared.so"
