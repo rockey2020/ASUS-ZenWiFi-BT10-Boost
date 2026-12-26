@@ -1083,13 +1083,13 @@ PYEOF
 
     # Automated ARMv7 stack-frame hard gate (< 4096 bytes per function) on
     # bt10-diag, bt10-bhd, bt10-probe, and /sbin/rc's smarthaul.o.
-    # Unique (section, addr, name) function-instance tracking, objdump -dr
-    # relocation-aware literal-pool/tail-call filtering, real intra-function
-    # CFG worklist max-depth & positive-weight cycle detection, unresolved
-    # indirect-PC constant barrier, NEON :align & comma-less [rX]! writeback
-    # auditing, strict FP-epilogue verification, conservative whitelist
-    # invalidation, ldrd/ldrexd implicit pair clobber, full stm*/vstm*/srs*
-    # sp! decrement accounting, call-clobber, and basic-block merge invalidation.
+    # Unique (section, addr, name) function-instance tracking; objdump -dr/-t/-r
+    # + readelf -S raw section/relocation resolution; Thumb-2/ARM ldr pc,[sp],#imm
+    # return handling; full-function indirect-PC constant barrier; inline .word,
+    # tbb/tbh, add pc,pc, and .rodata/.data indirect-target CFG edges + Fail-Closed
+    # active-frame guard; exact FP algebraic invariant D_new = D_setup - S + K with
+    # zero-exemption fp-clobber audit; positive-whitelist is_mem_unconditional;
+    # and intra-function relocated branch back-edge detection.
     python3 - "$OBJDUMP" "$READELF" \
         "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag" \
         "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" \
@@ -1115,12 +1115,22 @@ POS_IMM_PAT = r"#\+?(0x[0-9a-fA-F]+|\d+)"
 NEG_IMM_PAT = r"#-(0x[0-9a-fA-F]+|\d+)"
 ANY_IMM_PAT = r"#([+-]?(?:0x[0-9a-fA-F]+|\d+))"
 
-RE_RELOC = re.compile(r"^\s*([0-9a-fA-F]+):\s*R_ARM_\S+")
+UNCOND_MEM_WHITELIST = frozenset({
+    "ldr", "ldral", "ldrb", "ldrbal", "ldrh", "ldrhal",
+    "ldrsb", "ldrsbal", "ldrsh", "ldrshal", "ldrd", "ldrdal",
+    "str", "stral", "strb", "strbal", "strh", "strhal",
+    "strd", "strdal", "vldr", "vldral", "vstr", "vstral",
+})
+
+RE_RELOC = re.compile(r"^\s*([0-9a-fA-F]+):\s*(R_ARM_\S+)(?:\s+(\S+))?")
+RE_RELOC_TBL_HDR = re.compile(r"^RELOCATION RECORDS FOR \[([^\]]+)\]:$")
+RE_RELOC_TBL_ROW = re.compile(r"^([0-9a-fA-F]+)\s+(R_ARM_\S+)(?:\s+(\S+))?")
+RE_SYM_EXPR = re.compile(r"^(.+?)(?:([+-])(0x[0-9a-fA-F]+|\d+))?$")
 RE_GP_REG = re.compile(rf"\b({REG_PAT})\b")
 RE_BRANCH = re.compile(rf"^b({COND_PAT})?$")
 RE_BL = re.compile(rf"^bl({COND_PAT})?$")
 RE_BLX = re.compile(rf"^blx({COND_PAT})?$")
-RE_BX = re.compile(rf"^bxj?({COND_PAT})?$")
+RE_BX = re.compile(rf"^(bxj?)({COND_PAT})?$")
 RE_CBZ = re.compile(r"^cbn?z$")
 RE_TB = re.compile(rf"^tb[bh]({COND_PAT})?$")
 RE_RFE = re.compile(rf"^rfe(?:ia|fd|db|ea|ib|fa|da|ed)?({COND_PAT})?$")
@@ -1140,14 +1150,22 @@ RE_VLDM = re.compile(rf"^vldm(?:ia|fd|db|ea|ib|fa|da|ed)?({COND_PAT})?(?:\.(?:32
 RE_VLDM_DEC = re.compile(rf"^vldm(?:db|ea|da|fa)({COND_PAT})?(?:\.(?:32|64))?$")
 RE_SUB = re.compile(rf"^(subw|sub)(s)?({COND_PAT})?$")
 RE_ADD = re.compile(rf"^(addw|add)(s)?({COND_PAT})?$")
+RE_ADR = re.compile(rf"^adr({COND_PAT})?$")
+RE_CMP = re.compile(rf"^cmp({COND_PAT})?$")
 RE_MOV = re.compile(rf"^(movw|movt|mov)(s)?({COND_PAT})?$")
 RE_MVN = re.compile(rf"^mvn(s)?({COND_PAT})?$")
 RE_ORR = re.compile(rf"^orr(s)?({COND_PAT})?$")
 RE_LDR32 = re.compile(rf"^ldr({COND_PAT})?$")
-RE_LDRD_EXD = re.compile(rf"^(?:ldrd|ldrexd)(?:{COND_PAT})?(?:\.[wn])?$")
+RE_LDRD_EXD = re.compile(rf"^(?:ldrd|ldrexd|ldaexd)(?:{COND_PAT})?(?:\.[wn])?$")
 RE_TWO_DST = re.compile(rf"^(?:smull|umull|smlal|umlal|umaal)(s)?({COND_PAT})?$")
 RE_MRRC = re.compile(rf"^mrrc2?({COND_PAT})?$")
 RE_MRC = re.compile(rf"^mrc2?({COND_PAT})?$")
+RE_MCR = re.compile(rf"^mcr2?({COND_PAT})?$")
+RE_MCRR = re.compile(rf"^mcrr2?({COND_PAT})?$")
+RE_MSR = re.compile(rf"^v?msr({COND_PAT})?$")
+RE_VMRS = re.compile(rf"^vmrs({COND_PAT})?$")
+RE_LDC_STC = re.compile(rf"^(?:ldc|stc)(?:2l?|({COND_PAT})?l?)$")
+RE_VLD_VST_N = re.compile(rf"^v(?:ld|st)[1-4](?:{COND_PAT})?(?:\.[a-z0-9]+)*$")
 RE_VMOV = re.compile(rf"^vmov(?:{COND_PAT})?(?:\.[a-z0-9]+)*$")
 RE_NO_WRITE = re.compile(
     rf"^(?:cmp|cmn|tst|teq|nop|dmb|dsb|isb|pld|pldw|pli|bkpt|udf|yield|wfe|wfi|sev|it[te]{{0,3}})({COND_PAT})?$"
@@ -1157,9 +1175,6 @@ RE_STORE = re.compile(
     rf"^(?:str(?:d|b|h|t|bt|ht)?|stm(?:ia|ib|da|db|fd|fa|ed|ea)?)(?:{COND_PAT})?$"
     rf"|^(?:vstr|vstm(?:ia|ib|da|db|fd|fa|ed|ea)?)(?:{COND_PAT})?(?:\.(?:32|64))?$"
 )
-RE_MEM_COND = re.compile(
-    rf"^(?:v?(?:ldr|str)(?:d|s?[bh])?t?){NON_AL_COND_PAT}(?:\.(?:32|64))?$"
-)
 RE_PC_WRITE_COND = re.compile(
     rf"^(?:ldr(?:s?[bh])?t?|mov|mvn|addw?|subw?|adc|sbc|rsb|rsc|and|orr|orn|eor|bic|lsl|lsr|asr|ror|rrx)"
     rf"(?:s?{NON_AL_COND_PAT}|{NON_AL_COND_PAT}s?)$"
@@ -1167,10 +1182,24 @@ RE_PC_WRITE_COND = re.compile(
 RE_LDR_SP_POST_POS = re.compile(
     rf"^({REG_PAT}),\s*\[\s*(?:sp|r13)\s*\]\s*,\s*{POS_IMM_PAT}$"
 )
+RE_LDR_PC_SP_POST_IMM = re.compile(
+    rf"^(?:pc|r15),\s*\[\s*(?:sp|r13)\s*\]\s*,\s*{ANY_IMM_PAT}$"
+)
+RE_LDR_PC_INDEXED = re.compile(rf"^(?:pc|r15),\s*\[\s*(?:pc|r15)\s*,\s*[+-]?{REG_PAT}\b")
+RE_LDR_LR_NON_STACK_IDX = re.compile(
+    rf"^(?:lr|r14),\s*\[\s*(?!(?:sp|r13|fp|r11)\b){REG_PAT}\s*,\s*[+-]?{REG_PAT}\b"
+)
+RE_LDR_LR_STACK = re.compile(r"^(?:lr|r14),\s*\[\s*(?:sp|r13|fp|r11)\b")
+RE_ADD_PC_PC = re.compile(
+    rf"^(?:pc|r15),\s*(?:pc|r15),\s*({NON_SP_REG_PAT})(?:,\s*lsl\s*#(0x[0-9a-fA-F]+|\d+))?$"
+)
+RE_CMP_IMM = re.compile(rf"^({NON_SP_REG_PAT}),\s*{POS_IMM_PAT}$")
+RE_TB_PC = re.compile(r"^\[\s*(?:pc|r15)\s*,")
 
 RE_SP_BANG = re.compile(r"^(?:sp|r13)!(?:\s*,|$)")
-RE_SP_PRE_WB = re.compile(r"\[\s*(?:sp|r13)(?:\s*:\s*\d+)?(?:\s*,\s*([^\]]+))?\s*\]!")
-RE_SP_POST_WB = re.compile(r"\[\s*(?:sp|r13)(?:\s*:\s*\d+)?\s*\]\s*,\s*(.+)$")
+RE_FP_BANG = re.compile(r"^(?:fp|r11)!(?:\s*,|$)")
+RE_SP_PRE_WB = re.compile(r"\[\s*(?:sp|r13)(?:\s*[:@]\s*\d+)?(?:\s*,\s*([^\]]+))?\s*\]!")
+RE_SP_POST_WB = re.compile(r"\[\s*(?:sp|r13)(?:\s*[:@]\s*\d+)?\s*\]\s*,\s*(.+)$")
 RE_PURE_IMM = re.compile(r"^#([+-]?(?:0x[0-9a-fA-F]+|\d+))$")
 
 RE_SUB_SP_IMM = re.compile(rf"^(?:sp|r13),\s*(?:(?:sp|r13),\s*)?{POS_IMM_PAT}$")
@@ -1184,16 +1213,19 @@ RE_MOV_SP_FP = re.compile(r"^(?:sp|r13),\s*(?:fp|r11)$")
 RE_FP_SP_IMM = re.compile(rf"^(?:fp|r11),\s*(?:sp|r13),\s*{POS_IMM_PAT}$")
 RE_FP_SP_ZERO = re.compile(r"^(?:fp|r11),\s*(?:sp|r13),\s*#\+?0$")
 RE_MOV_FP_SP = re.compile(r"^(?:fp|r11),\s*(?:sp|r13)$")
-RE_MOV_IP_SP = re.compile(r"^(?:ip|r12),\s*(?:sp|r13)$")
-RE_FP_IP_IMM = re.compile(rf"^(?:fp|r11),\s*(?:ip|r12),\s*{POS_IMM_PAT}$")
 RE_MOV_PC_LR = re.compile(r"^(?:pc|r15),\s*(?:lr|r14)$")
 
 RE_MOV_IMM = re.compile(rf"^({REG_PAT}),\s*{ANY_IMM_PAT}$")
 RE_ALU_IMM = re.compile(rf"^({REG_PAT}),\s*({REG_PAT}),\s*{ANY_IMM_PAT}$")
+RE_ALU_PC_IMM = re.compile(rf"^({REG_PAT}),\s*(?:pc|r15),\s*{ANY_IMM_PAT}$")
+RE_ADD_PC_REG_3 = re.compile(rf"^({REG_PAT}),\s*(?:pc|r15),\s*({NON_SP_REG_PAT})$")
+RE_ADD_REG_PC_3 = re.compile(rf"^({REG_PAT}),\s*({NON_SP_REG_PAT}),\s*(?:pc|r15)$")
+RE_ADD_REG_PC_2 = re.compile(rf"^({NON_SP_REG_PAT}),\s*(?:pc|r15)$")
 RE_LDR_PC = re.compile(rf"^({REG_PAT}),\s*\[pc(?:,\s*{ANY_IMM_PAT})?\]$")
+RE_LDR_BASE_IMM = re.compile(rf"^({REG_PAT}),\s*\[\s*({NON_SP_REG_PAT}),\s*{POS_IMM_PAT}\s*\]$")
 RE_FIRST_REG = re.compile(rf"^({REG_PAT})(?:!)?(?:\s*,|$)")
-RE_WB_PRE = re.compile(rf"\[\s*({REG_PAT})(?:\s*:\s*\d+)?(?:\s*,[^\]]*)?\s*\]!")
-RE_WB_POST = re.compile(rf"\[\s*({REG_PAT})(?:\s*:\s*\d+)?\s*\]\s*,")
+RE_WB_PRE = re.compile(rf"\[\s*({REG_PAT})(?:\s*[:@]\s*\d+)?(?:\s*,[^\]]*)?\s*\]!")
+RE_WB_POST = re.compile(rf"\[\s*({REG_PAT})(?:\s*[:@]\s*\d+)?\s*\]\s*,")
 
 
 def norm_reg(tok: str) -> str:
@@ -1221,12 +1253,46 @@ def is_uncond(cond: str) -> bool:
     return not cond or cond == "al"
 
 
-def is_mem_conditional(ins: str) -> bool:
-    return bool(RE_MEM_COND.match(ins))
+def is_mem_unconditional(ins: str) -> bool:
+    base = strip_width(ins)
+    base = re.sub(r"\.(?:16|32|64)$", "", base)
+    return base in UNCOND_MEM_WHITELIST
 
 
 def is_pc_write_conditional(ins: str) -> bool:
     return bool(RE_PC_WRITE_COND.match(ins))
+
+
+def is_ldr_pc_sp_post_ret(ins: str, ops: str) -> bool:
+    if not RE_LDR32.match(ins):
+        return False
+    m = RE_LDR_PC_SP_POST_IMM.match(ops)
+    if not m:
+        return False
+    return int(m.group(1), 0) != 0
+
+
+def parse_sym_expr(expr: str) -> tuple[str, int]:
+    if not expr:
+        return ("", 0)
+    m = RE_SYM_EXPR.match(expr)
+    if not m:
+        return (expr, 0)
+    base = m.group(1)
+    if m.group(2) is None:
+        return (base, 0)
+    val = int(m.group(3), 0)
+    return (base, val if m.group(2) == "+" else -val)
+
+
+def find_reloc(sec_reloc_map: dict, addr: int, size: int):
+    if not sec_reloc_map:
+        return None
+    for off in range(max(1, size)):
+        hit = sec_reloc_map.get(addr + off)
+        if hit is not None:
+            return hit
+    return None
 
 
 def has_reloc(sec_relocs: set, addr: int, size: int) -> bool:
@@ -1235,19 +1301,77 @@ def has_reloc(sec_relocs: set, addr: int, size: int) -> bool:
     return any((addr + off) in sec_relocs for off in range(max(1, size)))
 
 
-def section_bytes(elf_path: str, sec_name: str) -> bytes:
+def load_elf_sections(elf_path: str) -> tuple[int, dict]:
+    with open(elf_path, "rb") as f:
+        raw = f.read()
+    e_type = int.from_bytes(raw[16:18], "little") if len(raw) >= 20 else 0
     out = subprocess.check_output([readelf, "-S", "-W", elf_path], text=True)
+    sections = {}
     for line in out.splitlines():
         if "]" not in line:
             continue
         cols = line.split("]", 1)[1].split()
-        if len(cols) >= 6 and cols[0] == sec_name:
-            off = int(cols[3], 16)
-            size = int(cols[4], 16)
-            with open(elf_path, "rb") as f:
-                f.seek(off)
-                return f.read(size)
-    raise RuntimeError(f"Section {sec_name} not found in {elf_path}")
+        if len(cols) < 6 or cols[0] == "Name" or cols[1] == "NULL":
+            continue
+        if not re.fullmatch(r"[0-9a-fA-F]+", cols[2]):
+            continue
+        sec_name = cols[0]
+        sec_type = cols[1]
+        vma = int(cols[2], 16)
+        off = int(cols[3], 16)
+        size = int(cols[4], 16)
+        data = b"" if sec_type == "NOBITS" or size == 0 else raw[off:off + size]
+        sections[sec_name] = (vma, size, sec_type, data)
+    return e_type, sections
+
+
+def section_bytes(elf_path: str, sec_name: str) -> bytes:
+    _, sections = load_elf_sections(elf_path)
+    if sec_name not in sections:
+        raise RuntimeError(f"Section {sec_name} not found in {elf_path}")
+    return sections[sec_name][3]
+
+
+def load_symbols(elf_path: str) -> dict:
+    out = subprocess.check_output([objdump, "-t", elf_path], text=True)
+    syms = {}
+    for line in out.splitlines():
+        if "\t" not in line:
+            continue
+        left, right = line.split("\t", 1)
+        ltoks = left.split()
+        rtoks = right.strip().split()
+        if len(ltoks) < 2 or len(rtoks) < 2:
+            continue
+        if not re.fullmatch(r"[0-9a-fA-F]{8,16}", ltoks[0]):
+            continue
+        val = int(ltoks[0], 16)
+        sec = ltoks[-1]
+        if sec in ("*UND*", "*ABS*", "*COM*"):
+            continue
+        name = rtoks[-1]
+        syms.setdefault(name, []).append((sec, val))
+    return syms
+
+
+def load_all_relocs(elf_path: str) -> dict:
+    out = subprocess.check_output([objdump, "-r", elf_path], text=True)
+    relocs = {}
+    cur_sec = None
+    for line in out.splitlines():
+        mh = RE_RELOC_TBL_HDR.match(line.strip())
+        if mh:
+            cur_sec = mh.group(1)
+            continue
+        if cur_sec is None:
+            continue
+        mr = RE_RELOC_TBL_ROW.match(line.strip())
+        if mr:
+            off = int(mr.group(1), 16)
+            rtype = mr.group(2)
+            sym_expr = mr.group(3) or ""
+            relocs.setdefault(cur_sec, {})[off] = (rtype, sym_expr)
+    return relocs
 
 
 def expand_reg_list(ops: str) -> list[str]:
@@ -1298,50 +1422,102 @@ def count_reg_bytes(ins: str, ops: str) -> int:
     return total
 
 
-def saved_push_bytes(ins: str, ops: str) -> int:
-    if RE_PUSH.match(ins) or RE_VPUSH.match(ins):
-        return count_reg_bytes(ins, ops)
-    if RE_SP_BANG.match(ops):
-        if RE_STM_DEC.match(ins) or RE_VSTM_DEC.match(ins):
-            return count_reg_bytes(ins, ops)
-        if RE_SRS_DEC.match(ins):
-            return 8
-    if RE_STORE.match(ins):
-        m_pre = RE_SP_PRE_WB.search(ops)
-        if m_pre and m_pre.group(1) is not None:
-            m_imm = RE_PURE_IMM.match(m_pre.group(1).strip())
-            if m_imm:
-                val = int(m_imm.group(1), 0)
-                if val < 0:
-                    return -val
-    return 0
+def is_canonical_plt0(sec: str, fn: str, instrs: list) -> bool:
+    if sec != ".plt" or fn != ".plt" or len(instrs) < 4 or len(instrs) > 6:
+        return False
+    seq = [(strip_width(ins_raw), ops) for _, ins_raw, ops, _, _, _ in instrs[:4]]
+    return (
+        seq[0][0] == "push" and seq[0][1] == "{lr}"
+        and seq[1][0] == "ldr" and re.match(r"^lr,\s*\[pc,\s*#4\]$", seq[1][1]) is not None
+        and seq[2][0] == "add" and re.match(r"^lr,\s*pc,\s*lr$", seq[2][1]) is not None
+        and seq[3][0] == "ldr" and re.match(r"^pc,\s*\[lr,\s*#8\]!$", seq[3][1]) is not None
+    )
 
 
-def is_unresolved_indirect_pc_insn(ins: str, ins_raw: str, ops: str) -> bool:
-    if ins.startswith("."):
+def insn_writes_fp(ins: str, ins_raw: str, ops: str) -> bool:
+    if ins_raw.startswith("."):
+        return False
+    if RE_FP_BANG.match(ops):
+        return True
+    for r in RE_WB_PRE.findall(ops):
+        if norm_reg(r) == "r11":
+            return True
+    for r in RE_WB_POST.findall(ops):
+        if norm_reg(r) == "r11":
+            return True
+    if (
+        RE_NO_WRITE.match(ins)
+        or RE_BRANCH.match(ins) or RE_BL.match(ins) or RE_BLX.match(ins)
+        or RE_BX.match(ins) or RE_CBZ.match(ins) or RE_TB.match(ins)
+        or RE_RFE.match(ins) or RE_SVC.match(ins)
+        or RE_PUSH.match(ins) or RE_VPUSH.match(ins) or RE_VPOP.match(ins)
+        or RE_VLDM.match(ins) or RE_STORE.match(ins)
+        or RE_MCR.match(ins) or RE_MCRR.match(ins) or RE_MSR.match(ins)
+        or RE_LDC_STC.match(ins) or RE_VLD_VST_N.match(ins)
+    ):
+        return False
+    if RE_POP.match(ins) or RE_LDM.match(ins):
+        return "r11" in expand_reg_list(ops)
+    pre_mem = ops.split("[", 1)[0]
+    pre_regs = [norm_reg(r) for r in RE_GP_REG.findall(pre_mem)]
+    if RE_MRC.match(ins) or RE_MRRC.match(ins) or RE_VMRS.match(ins):
+        return "r11" in pre_regs
+    if RE_LDRD_EXD.match(ins_raw.lower()):
+        if pre_regs and pre_regs[0].startswith("r") and pre_regs[0][1:].isdigit():
+            rnum = int(pre_regs[0][1:])
+            if rnum % 2 == 0 and rnum + 1 <= 15:
+                pair_reg = f"r{rnum + 1}"
+                if pair_reg not in pre_regs:
+                    pre_regs.append(pair_reg)
+        return "r11" in pre_regs
+    if RE_TWO_DST.match(ins):
+        return "r11" in pre_regs[:2]
+    if RE_VMOV.match(ins):
+        m_dst = RE_FIRST_REG.match(ops)
+        return bool(m_dst and "r11" in pre_regs)
+    m_dst = RE_FIRST_REG.match(ops)
+    return bool(m_dst and norm_reg(m_dst.group(1)) == "r11")
+
+
+def is_non_ret_indirect_pc_insn(ins: str, ins_raw: str, ops: str, lr_from_jt: bool = False) -> bool:
+    if ins_raw.startswith("."):
         return False
     if RE_TB.match(ins) or RE_RFE.match(ins):
         return True
-    if RE_BX.match(ins):
-        return norm_reg(ops.strip()) != "r14"
+    mbx = RE_BX.match(ins)
+    if mbx:
+        if mbx.group(1) != "bx":
+            return True
+        if norm_reg(ops.strip()) != "r14":
+            return True
+        return lr_from_jt
     mldm = RE_LDM.match(ins)
     if mldm:
         regs = expand_reg_list(ops)
-        if "r15" in regs and not re.match(r"^(?:sp|r13)!?(?:\s*,|$)", ops):
+        if "r15" in regs:
+            if RE_SP_BANG.match(ops) and not RE_LDM_DEC.match(ins):
+                return False
             return True
         return False
     if RE_POP.match(ins) or RE_VPOP.match(ins) or RE_VLDM.match(ins):
         return False
     if RE_PUSH.match(ins) or RE_VPUSH.match(ins) or RE_STORE.match(ins):
         return False
-    if RE_BRANCH.match(ins) or RE_BL.match(ins) or RE_BLX.match(ins) or RE_SVC.match(ins) or RE_CBZ.match(ins) or RE_NO_WRITE.match(ins):
+    if (
+        RE_BRANCH.match(ins) or RE_BL.match(ins) or RE_BLX.match(ins)
+        or RE_SVC.match(ins) or RE_CBZ.match(ins) or RE_NO_WRITE.match(ins)
+        or RE_MCR.match(ins) or RE_MCRR.match(ins) or RE_MSR.match(ins)
+        or RE_LDC_STC.match(ins) or RE_VLD_VST_N.match(ins)
+    ):
+        return False
+    if is_ldr_pc_sp_post_ret(ins, ops):
         return False
     m_dst = RE_FIRST_REG.match(ops)
     dst_reg = norm_reg(m_dst.group(1)) if m_dst else None
     if dst_reg == "r15":
         mmov = RE_MOV.match(ins)
         if mmov and mmov.group(1) == "mov" and RE_MOV_PC_LR.match(ops):
-            return False
+            return lr_from_jt
         return True
     pre_mem = ops.split("[", 1)[0]
     pre_regs = [norm_reg(r) for r in RE_GP_REG.findall(pre_mem)]
@@ -1355,9 +1531,39 @@ def is_unresolved_indirect_pc_insn(ins: str, ins_raw: str, ops: str) -> bool:
         return "r15" in pre_regs
     if RE_TWO_DST.match(ins):
         return "r15" in pre_regs[:2]
-    if RE_MRRC.match(ins) or (RE_VMOV.match(ins) and m_dst):
+    if RE_MRRC.match(ins) or RE_MRC.match(ins) or RE_VMRS.match(ins) or (RE_VMOV.match(ins) and m_dst):
         return "r15" in pre_regs
     return False
+
+
+def resolve_word_reloc_to_sec_addr(
+    rtype: str,
+    sym_expr: str,
+    raw_word: int,
+    target_sec: str,
+    sym_table: dict,
+) -> list[int]:
+    if rtype not in (
+        "R_ARM_ABS32", "R_ARM_ABS32_NOI", "R_ARM_TARGET1",
+        "R_ARM_REL32", "R_ARM_REL32_NOI",
+    ):
+        return []
+    base_sym, expr_addend = parse_sym_expr(sym_expr)
+    sym_vals = []
+    if base_sym == target_sec:
+        sym_vals.append(0)
+    for s_sec, s_val in sym_table.get(base_sym, ()):
+        if s_sec == target_sec:
+            sym_vals.append(s_val)
+    if not sym_vals:
+        return []
+    addend = expr_addend if (expr_addend != 0 and raw_word == 0) else to_s32(raw_word)
+    out = []
+    for sv in sym_vals:
+        out.append(((sv + addend) & 0xFFFFFFFF) & ~1)
+        if rtype in ("R_ARM_REL32", "R_ARM_REL32_NOI") and base_sym != target_sec:
+            out.append(sv & ~1)
+    return out
 
 
 def analyze_function(
@@ -1367,285 +1573,775 @@ def analyze_function(
     fn_addr: int,
     instrs: list,
     literal_words: dict,
-    sec_relocs: set,
+    sec_reloc_map: dict,
+    all_relocs: dict,
+    sym_table: dict,
+    sections: dict,
+    data_sections: list,
+    is_et_rel: bool,
 ) -> int:
     n = len(instrs)
     if n == 0:
         return 0
     fn_id = f"{label}:{sec}:{fn}@0x{fn_addr:x}"
-    addr_to_idx = {addr: i for i, (addr, _, _, _, _) in enumerate(instrs)}
-    is_data = [ins_raw.startswith(".") for _, ins_raw, _, _, _ in instrs]
+    fn_start = fn_addr & ~1
+    fn_end = max(addr + insn_size for addr, _, _, _, insn_size, _ in instrs)
+    addr_to_idx = {addr: i for i, (addr, _, _, _, _, _) in enumerate(instrs)}
+    is_data = [ins_raw.startswith(".") for _, ins_raw, _, _, _, _ in instrs]
+    sec_relocs = set(sec_reloc_map.keys()) if sec_reloc_map else set()
+    canonical_plt0 = is_canonical_plt0(sec, fn, instrs)
 
-    branch_targets = set()
-    pc_lit_addrs = set()
-    direct_targets = [[] for _ in range(n)]
-    has_unresolved_indirect_pc = False
+    sec_entry = sections.get(sec)
+    sec_vma = sec_entry[0] if sec_entry else 0
+    sec_bytes = sec_entry[3] if sec_entry else b""
 
-    for i, (addr, ins_raw, ops, comment, insn_size) in enumerate(instrs):
-        ins = strip_width(ins_raw)
+    def is_valid_code_addr(raw_addr: int) -> int | None:
+        cand = raw_addr & ~1
+        if fn_start <= cand < fn_end and cand in addr_to_idx:
+            t_idx = addr_to_idx[cand]
+            if not is_data[t_idx]:
+                return t_idx
+        return None
+
+    # Pass 0a: Resolve Thumb-2 tbb / tbh inline byte/halfword tables FIRST
+    # and mark [table_start, min_target) as data so pseudo-disassembled table
+    # bytes are never misread as instructions.
+    resolved_targets = [set() for _ in range(n)]
+    for i, (addr, ins_raw, ops, _, _, _) in enumerate(instrs):
         if is_data[i]:
             continue
-        if is_unresolved_indirect_pc_insn(ins, ins_raw, ops):
-            has_unresolved_indirect_pc = True
+        ins = strip_width(ins_raw)
+        if RE_TB.match(ins) and RE_TB_PC.match(ops) and sec_bytes:
+            entry_size = 2 if ins.startswith("tbh") else 1
+            table_start = addr + 4
+            min_target = fn_end
+            cur_addr = table_start
+            tb_targets = set()
+            while cur_addr + entry_size <= min_target:
+                off = cur_addr - sec_vma
+                if off < 0 or off + entry_size > len(sec_bytes):
+                    break
+                if entry_size == 1:
+                    val = sec_bytes[off]
+                else:
+                    val = int.from_bytes(sec_bytes[off:off + 2], "little")
+                if val == 0:
+                    # Standard 1-byte alignment pad at end of odd-length tbb table.
+                    if entry_size == 1 and cur_addr + 1 == min_target:
+                        cur_addr += entry_size
+                        break
+                    break
+                target_k = table_start + 2 * val
+                if table_start < target_k < fn_end and target_k in addr_to_idx:
+                    tb_targets.add(addr_to_idx[target_k])
+                    if target_k < min_target:
+                        min_target = target_k
+                    cur_addr += entry_size
+                else:
+                    break
+            if tb_targets and table_start < min_target <= fn_end:
+                for j in range(i + 1, n):
+                    ja = instrs[j][0]
+                    if table_start <= ja < min_target:
+                        is_data[j] = True
+                    elif ja >= min_target:
+                        break
+                resolved_targets[i] = {t for t in tb_targets if not is_data[t]}
+
+    # Pass 0b: Direct branch / cbz resolution (including intra-function relocated
+    # self/local branches in ET_REL), literal pool addresses, ARM add pc, pc,
+    # and single PC-relative literal ldr pc, [pc, #imm].
+    direct_targets = [[] for _ in range(n)]
+    pc_lit_addrs = set()
+
+    def resolve_branch_target(addr: int, ops: str, insn_size: int, is_cbz: bool) -> int | None:
+        if is_cbz:
+            mt = re.search(r",\s*([0-9a-fA-F]+)\b", ops)
+        else:
+            mt = re.match(r"^([0-9a-fA-F]+)\b", ops)
+        disasm_addr = (int(mt.group(1), 16) & ~1) if mt else None
+        rel = find_reloc(sec_reloc_map, addr, insn_size)
+        if rel is None:
+            return is_valid_code_addr(disasm_addr) if disasm_addr is not None else None
+        _, sym_expr = rel
+        base_sym, expr_addend = parse_sym_expr(sym_expr)
+        if not base_sym:
+            return None
+        if base_sym == fn:
+            if disasm_addr is not None:
+                hit = is_valid_code_addr(disasm_addr)
+                if hit is not None:
+                    return hit
+            return is_valid_code_addr(fn_start + expr_addend)
+        if base_sym == sec:
+            return is_valid_code_addr(disasm_addr) if disasm_addr is not None else None
+        for s_sec, s_val in sym_table.get(base_sym, ()):
+            if s_sec == sec and fn_start <= (s_val & ~1) < fn_end:
+                if disasm_addr is not None:
+                    hit = is_valid_code_addr(disasm_addr)
+                    if hit is not None:
+                        return hit
+                return is_valid_code_addr((s_val & ~1) + expr_addend)
+        return None
+
+    for i, (addr, ins_raw, ops, comment, insn_size, is_thumb) in enumerate(instrs):
+        if is_data[i]:
+            continue
+        ins = strip_width(ins_raw)
         if RE_BRANCH.match(ins):
-            if not has_reloc(sec_relocs, addr, insn_size):
-                mt = re.match(r"^([0-9a-fA-F]+)\b", ops)
-                if mt:
-                    taddr = int(mt.group(1), 16)
-                    if taddr in addr_to_idx and not is_data[addr_to_idx[taddr]]:
-                        branch_targets.add(taddr)
-                        direct_targets[i].append(addr_to_idx[taddr])
+            t_idx = resolve_branch_target(addr, ops, insn_size, False)
+            if t_idx is not None:
+                direct_targets[i].append(t_idx)
         elif RE_CBZ.match(ins):
-            if not has_reloc(sec_relocs, addr, insn_size):
-                mt = re.search(r",\s*([0-9a-fA-F]+)\b", ops)
-                if mt:
-                    taddr = int(mt.group(1), 16)
-                    if taddr in addr_to_idx and not is_data[addr_to_idx[taddr]]:
-                        branch_targets.add(taddr)
-                        direct_targets[i].append(addr_to_idx[taddr])
+            t_idx = resolve_branch_target(addr, ops, insn_size, True)
+            if t_idx is not None:
+                direct_targets[i].append(t_idx)
         elif RE_LDR32.match(ins) and RE_LDR_PC.match(ops):
             mc = re.match(r"^\(?(?:0x)?([0-9a-fA-F]+)\b", comment)
             if mc:
-                pc_lit_addrs.add(int(mc.group(1), 16))
+                lit_addr = int(mc.group(1), 16)
+                pc_lit_addrs.add(lit_addr)
+                if norm_reg(RE_LDR_PC.match(ops).group(1)) == "r15":
+                    lit_rel = find_reloc(sec_reloc_map, lit_addr, 4)
+                    if lit_rel is not None and is_et_rel:
+                        raw_w = 0
+                        if sec_bytes and 0 <= (lit_addr - sec_vma) <= len(sec_bytes) - 4:
+                            raw_w = int.from_bytes(sec_bytes[lit_addr - sec_vma:lit_addr - sec_vma + 4], "little")
+                        for cand in resolve_word_reloc_to_sec_addr(lit_rel[0], lit_rel[1], raw_w, sec, sym_table):
+                            t_idx = is_valid_code_addr(cand)
+                            if t_idx is not None:
+                                resolved_targets[i].add(t_idx)
+                    elif (sec, lit_addr) in literal_words:
+                        t_idx = is_valid_code_addr(literal_words[(sec, lit_addr)])
+                        if t_idx is not None:
+                            resolved_targets[i].add(t_idx)
 
-    # Treat non-literal-pool embedded .word targets pointing to instructions
-    # inside this function (e.g., inline switch jump tables) as merge points.
-    inline_jt_targets = set()
-    for addr, ins_raw, ops, _, _ in instrs:
-        if ins_raw.lower() == ".word" and addr not in pc_lit_addrs and not has_reloc(sec_relocs, addr, 4):
-            mw = re.match(r"^(?:0x)?([0-9a-fA-F]+)\b", ops)
-            if mw:
-                val = int(mw.group(1), 16) & 0xFFFFFFFF
-                for cand in (val, val & ~1):
-                    if cand in addr_to_idx and not is_data[addr_to_idx[cand]]:
-                        branch_targets.add(cand)
-                        inline_jt_targets.add(addr_to_idx[cand])
-
-    # Pre-scan FP setup, prologue saved-register push bytes, and FP integrity (R4-F6).
-    fp_setup_indices = set()
-    prologue_pushed_bytes = 0
-    seen_mov_ip_sp = False
-    for i, (addr, ins_raw, ops, _, _) in enumerate(instrs):
-        if is_data[i]:
+    # Resolve ARM add[<cc>] pc, pc, rM[, lsl #shift] inline jump tables.
+    for i, (addr, ins_raw, ops, _, insn_size, is_thumb) in enumerate(instrs):
+        if is_data[i] or is_thumb:
             continue
         ins = strip_width(ins_raw)
-        mmov = RE_MOV.match(ins)
-        if mmov and mmov.group(1) == "mov" and is_uncond(mmov.group(3)) and RE_MOV_IP_SP.match(ops):
-            seen_mov_ip_sp = True
-        fp_imm = None
         madd = RE_ADD.match(ins)
-        msub = RE_SUB.match(ins)
-        if madd and is_uncond(madd.group(3)):
-            m_f = RE_FP_SP_IMM.match(ops)
-            if m_f:
-                fp_imm = int(m_f.group(1), 0)
-        elif msub and is_uncond(msub.group(3)):
-            if RE_FP_SP_ZERO.match(ops):
-                fp_imm = 0
-            elif seen_mov_ip_sp:
-                m_f = RE_FP_IP_IMM.match(ops)
-                if m_f:
-                    fp_imm = int(m_f.group(1), 0)
-        elif mmov and mmov.group(1) == "mov" and is_uncond(mmov.group(3)) and RE_MOV_FP_SP.match(ops):
-            fp_imm = 0
+        if not madd:
+            continue
+        m_apc = RE_ADD_PC_PC.match(ops)
+        if not m_apc:
+            continue
+        idx_reg = norm_reg(m_apc.group(1))
+        shift = int(m_apc.group(2), 0) if m_apc.group(2) else 0
+        stride = 1 << shift
+        pc_val = addr + 8
+        jt_set = set()
+        # Walk consecutive unconditional branch slots starting at pc_val.
+        branch_slot_targets = set()
+        cur_a = pc_val
+        while cur_a in addr_to_idx:
+            s_idx = addr_to_idx[cur_a]
+            if is_data[s_idx] or cur_a in branch_slot_targets:
+                break
+            si = strip_width(instrs[s_idx][1])
+            mbr = RE_BRANCH.match(si)
+            if mbr and is_uncond(mbr.group(1)):
+                jt_set.add(s_idx)
+                for dt in direct_targets[s_idx]:
+                    branch_slot_targets.add(instrs[dt][0])
+                cur_a += stride
+            else:
+                break
+        # Also honor a preceding cmp <idx_reg>, #N bound when all 0..N lie inside function.
+        cmp_bound = None
+        for k in range(i - 1, max(-1, i - 7), -1):
+            if is_data[k]:
+                break
+            ki = strip_width(instrs[k][1])
+            if RE_CMP.match(ki):
+                mcmp = RE_CMP_IMM.match(instrs[k][2])
+                if mcmp and norm_reg(mcmp.group(1)) == idx_reg:
+                    cmp_bound = int(mcmp.group(2), 0)
+                    break
+        if cmp_bound is not None and 0 <= cmp_bound <= 1024 and pc_val + cmp_bound * stride < fn_end:
+            all_ok = True
+            bound_set = set()
+            for k in range(cmp_bound + 1):
+                t_idx = is_valid_code_addr(pc_val + k * stride)
+                if t_idx is None:
+                    all_ok = False
+                    break
+                bound_set.add(t_idx)
+            if all_ok:
+                jt_set |= bound_set
+        if jt_set:
+            resolved_targets[i] |= jt_set
 
-        if fp_imm is not None:
-            pushed_before = 0
-            j = i - 1
-            while j >= 0:
-                ja, jraw, jops, _, _ = instrs[j]
-                if is_data[j]:
-                    break
-                ji = strip_width(jraw)
-                if (
-                    RE_BRANCH.match(ji) or RE_CBZ.match(ji) or RE_BL.match(ji)
-                    or RE_BLX.match(ji) or RE_SVC.match(ji) or RE_BX.match(ji)
-                    or RE_TB.match(ji) or RE_RFE.match(ji)
-                    or RE_POP.match(ji) or RE_VPOP.match(ji)
-                ):
-                    break
-                jm_dst = RE_FIRST_REG.match(jops)
-                if jm_dst and norm_reg(jm_dst.group(1)) == "r13" and not RE_SP_BANG.match(jops):
-                    break
-                pushed_before += saved_push_bytes(ji, jops)
-                if ja in branch_targets:
-                    break
-                j -= 1
-            if pushed_before >= 4 and 0 <= fp_imm <= pushed_before:
-                pushed_after = 0
-                k = i + 1
-                while k < n and not is_data[k]:
-                    ka, kraw, kops, _, _ = instrs[k]
-                    if ka in branch_targets:
-                        break
-                    ki = strip_width(kraw)
-                    pb = saved_push_bytes(ki, kops)
-                    if pb > 0:
-                        pushed_after += pb
-                        k += 1
-                    else:
-                        break
-                fp_setup_indices.add(i)
-                if pushed_before + pushed_after > prologue_pushed_bytes:
-                    prologue_pushed_bytes = pushed_before + pushed_after
+    # Pass 0c: Collect (i) inline_jt_targets and (iii) fn_data_code_targets.
+    inline_jt_targets = set()
+    for addr, ins_raw, ops, _, _, _ in instrs:
+        if ins_raw.lower() != ".word" or addr in pc_lit_addrs:
+            continue
+        rel = find_reloc(sec_reloc_map, addr, 4)
+        mw = re.match(r"^(?:0x)?([0-9a-fA-F]+)\b", ops)
+        raw_w = int(mw.group(1), 16) & 0xFFFFFFFF if mw else 0
+        if rel is not None:
+            if is_et_rel:
+                for cand in resolve_word_reloc_to_sec_addr(rel[0], rel[1], raw_w, sec, sym_table):
+                    t_idx = is_valid_code_addr(cand)
+                    if t_idx is not None:
+                        inline_jt_targets.add(t_idx)
+        elif mw:
+            t_idx = is_valid_code_addr(raw_w)
+            if t_idx is not None:
+                inline_jt_targets.add(t_idx)
 
-    has_fp_setup = bool(fp_setup_indices)
-    fp_clobbered = False
-    if has_fp_setup:
-        for i, (_, ins_raw, ops, _, _) in enumerate(instrs):
-            if is_data[i] or i in fp_setup_indices:
+    fn_data_code_targets = set()
+    if is_et_rel:
+        # In ET_REL (.o), collect every relocation in this function body or any
+        # .rodata*/.data* section whose resolved target lands in (sec, [fn_start, fn_end)).
+        movw_rel_state = {}
+        for i, (addr, ins_raw, ops, _, insn_size, _) in enumerate(instrs):
+            rel = find_reloc(sec_reloc_map, addr, insn_size)
+            if rel is None:
+                continue
+            rtype, sym_expr = rel
+            if ins_raw.lower() == ".word":
+                mw = re.match(r"^(?:0x)?([0-9a-fA-F]+)\b", ops)
+                raw_w = int(mw.group(1), 16) & 0xFFFFFFFF if mw else 0
+                for cand in resolve_word_reloc_to_sec_addr(rtype, sym_expr, raw_w, sec, sym_table):
+                    t_idx = is_valid_code_addr(cand)
+                    if t_idx is not None:
+                        fn_data_code_targets.add(t_idx)
+            elif "MOVW" in rtype or "MOVT" in rtype:
+                ins = strip_width(ins_raw)
+                mmov = RE_MOV.match(ins)
+                m_mi = RE_MOV_IMM.match(ops) if mmov else None
+                if mmov and m_mi:
+                    rd = norm_reg(m_mi.group(1))
+                    imm = int(m_mi.group(2), 0) & 0xFFFF
+                    base_sym, expr_addend = parse_sym_expr(sym_expr)
+                    sym_vals = [0] if base_sym == sec else [
+                        sv for ss, sv in sym_table.get(base_sym, ()) if ss == sec
+                    ]
+                    if sym_vals:
+                        if "MOVW" in rtype:
+                            movw_rel_state[rd] = (base_sym, imm, sym_vals, expr_addend)
+                            for sv in sym_vals:
+                                t_idx = is_valid_code_addr(sv + expr_addend + imm)
+                                if t_idx is not None:
+                                    fn_data_code_targets.add(t_idx)
+                        elif "MOVT" in rtype and rd in movw_rel_state and movw_rel_state[rd][0] == base_sym:
+                            _, lo_imm, _, lo_add = movw_rel_state[rd]
+                            comb = ((imm << 16) | lo_imm) + lo_add
+                            for sv in sym_vals:
+                                t_idx = is_valid_code_addr(sv + comb)
+                                if t_idx is not None:
+                                    fn_data_code_targets.add(t_idx)
+        for dsec_name, dsec_vma, dsec_bytes in data_sections:
+            drel_map = all_relocs.get(dsec_name)
+            if not drel_map:
+                continue
+            for r_off, (rtype, sym_expr) in drel_map.items():
+                off = r_off - dsec_vma
+                if off < 0 or off + 4 > len(dsec_bytes):
+                    continue
+                raw_w = int.from_bytes(dsec_bytes[off:off + 4], "little")
+                for cand in resolve_word_reloc_to_sec_addr(rtype, sym_expr, raw_w, sec, sym_table):
+                    t_idx = is_valid_code_addr(cand)
+                    if t_idx is not None:
+                        fn_data_code_targets.add(t_idx)
+    else:
+        # In linked ELF (ET_EXEC / ET_DYN), extract candidate pointers V referenced
+        # strictly by THIS function (literal pools, movw+movt, adr, add/sub pc, PIC).
+        cand_addrs = set()
+        movw_lo = {}
+        movt_hi = {}
+        ptr_vals = {}
+        lit_load_vals = {}
+
+        def record_ptr(reg: str, val: int) -> None:
+            val = to_u32(val)
+            ptr_vals[reg] = val
+            cand_addrs.add(val)
+
+        for i, (addr, ins_raw, ops, comment, insn_size, is_thumb) in enumerate(instrs):
+            if is_data[i]:
                 continue
             ins = strip_width(ins_raw)
-            if RE_PUSH.match(ins) or RE_VPUSH.match(ins) or RE_BRANCH.match(ins) or RE_BL.match(ins) or RE_BLX.match(ins) or RE_SVC.match(ins) or RE_BX.match(ins) or RE_TB.match(ins) or RE_RFE.match(ins) or RE_CBZ.match(ins) or RE_NO_WRITE.match(ins):
-                continue
-            if RE_POP.match(ins) or RE_VPOP.match(ins) or RE_VLDM.match(ins):
-                continue
-            mldm = RE_LDM.match(ins)
-            if mldm:
-                if RE_SP_BANG.match(ops) and not RE_LDM_DEC.match(ins):
+            mmov = RE_MOV.match(ins)
+            if mmov:
+                opk = mmov.group(1)
+                m_mi = RE_MOV_IMM.match(ops)
+                if m_mi:
+                    rd = norm_reg(m_mi.group(1))
+                    imm = int(m_mi.group(2), 0) & 0xFFFF
+                    if opk == "movw":
+                        movw_lo[rd] = imm
+                        movt_hi.pop(rd, None)
+                        record_ptr(rd, imm)
+                    elif opk == "movt":
+                        movt_hi[rd] = imm
+                        if rd in movw_lo:
+                            record_ptr(rd, (imm << 16) | movw_lo[rd])
+                    else:
+                        movw_lo.pop(rd, None)
+                        movt_hi.pop(rd, None)
+                        ptr_vals.pop(rd, None)
+                        lit_load_vals.pop(rd, None)
                     continue
-                if "r11" in expand_reg_list(ops):
-                    fp_clobbered = True
-                    break
-                if "!" in ops.split(",", 1)[0]:
-                    mfr = RE_FIRST_REG.match(ops)
-                    if mfr and norm_reg(mfr.group(1)) == "r11":
-                        fp_clobbered = True
-                        break
-                continue
-            if RE_STORE.match(ins):
-                for mwb in (RE_WB_PRE.search(ops), RE_WB_POST.search(ops)):
-                    if mwb and norm_reg(mwb.group(1)) == "r11":
-                        fp_clobbered = True
-                        break
-                if fp_clobbered:
-                    break
-                if (ins.startswith("stm") or ins.startswith("vstm")) and "!" in ops.split(",", 1)[0]:
-                    mfr = RE_FIRST_REG.match(ops)
-                    if mfr and norm_reg(mfr.group(1)) == "r11":
-                        fp_clobbered = True
-                        break
+            if RE_ADR.match(ins):
+                m_rd = RE_FIRST_REG.match(ops)
+                mt_adr = re.search(r",\s*(?:0x)?([0-9a-fA-F]+)\b", ops)
+                if m_rd and mt_adr:
+                    record_ptr(norm_reg(m_rd.group(1)), int(mt_adr.group(1), 16))
                 continue
             mldr = RE_LDR32.match(ins)
-            if mldr and RE_LDR_SP_POST_POS.match(ops):
-                m_lr = RE_LDR_SP_POST_POS.match(ops)
-                if norm_reg(m_lr.group(1)) == "r11":
+            if mldr and RE_LDR_PC.match(ops):
+                rd = norm_reg(RE_LDR_PC.match(ops).group(1))
+                mc = re.match(r"^\(?(?:0x)?([0-9a-fA-F]+)\b", comment)
+                if mc:
+                    taddr = int(mc.group(1), 16)
+                    if (sec, taddr) in literal_words:
+                        v = literal_words[(sec, taddr)]
+                        lit_load_vals[rd] = v
+                        record_ptr(rd, v)
+                        continue
+                ptr_vals.pop(rd, None)
+                lit_load_vals.pop(rd, None)
+                continue
+            if mldr and RE_LDR_BASE_IMM.match(ops):
+                m_bi = RE_LDR_BASE_IMM.match(ops)
+                rb = norm_reg(m_bi.group(2))
+                imm = int(m_bi.group(3), 0)
+                if rb in ptr_vals:
+                    cand_addrs.add(to_u32(ptr_vals[rb] + imm))
+            madd = RE_ADD.match(ins)
+            msub = RE_SUB.match(ins)
+            if madd or msub:
+                m_apc = RE_ALU_PC_IMM.match(ops)
+                if m_apc:
+                    rd = norm_reg(m_apc.group(1))
+                    imm = int(m_apc.group(2), 0)
+                    pc_base = ((addr + 4) & ~3) if is_thumb else (addr + 8)
+                    val = pc_base + imm if madd else pc_base - imm
+                    record_ptr(rd, val)
                     continue
-            pre_mem = ops.split("[", 1)[0]
-            pre_regs = [norm_reg(r) for r in RE_GP_REG.findall(pre_mem)]
-            if RE_LDRD_EXD.match(ins_raw.lower()):
-                if pre_regs and pre_regs[0].startswith("r") and pre_regs[0][1:].isdigit():
-                    rnum = int(pre_regs[0][1:])
-                    if rnum % 2 == 0 and rnum + 1 <= 15:
-                        pair_reg = f"r{rnum + 1}"
-                        if pair_reg not in pre_regs:
-                            pre_regs.append(pair_reg)
-                if "r11" in pre_regs:
-                    fp_clobbered = True
+                if madd:
+                    m3a = RE_ADD_PC_REG_3.match(ops)
+                    m3b = RE_ADD_REG_PC_3.match(ops)
+                    m2 = RE_ADD_REG_PC_2.match(ops)
+                    if m3a or m3b or m2:
+                        if m3a:
+                            rd, rn = norm_reg(m3a.group(1)), norm_reg(m3a.group(2))
+                        elif m3b:
+                            rd, rn = norm_reg(m3b.group(1)), norm_reg(m3b.group(2))
+                        else:
+                            rd = rn = norm_reg(m2.group(1))
+                        if rn in lit_load_vals:
+                            off_v = lit_load_vals[rn]
+                            if is_thumb:
+                                cand_addrs.add(to_u32(((addr + 4) & ~3) + off_v))
+                                record_ptr(rd, (addr + 4) + off_v)
+                            else:
+                                record_ptr(rd, (addr + 8) + off_v)
+                            continue
+                m_ai = RE_ALU_IMM.match(ops)
+                if m_ai:
+                    rd, rn = norm_reg(m_ai.group(1)), norm_reg(m_ai.group(2))
+                    imm = int(m_ai.group(3), 0)
+                    if rn in ptr_vals:
+                        record_ptr(rd, ptr_vals[rn] + imm if madd else ptr_vals[rn] - imm)
+                        continue
+            # Also capture any literal-pool-based direct jump target in comment (; (adr ...))
+            if "adr " in comment:
+                mc_a = re.search(r"adr\s+\S+,\s*(?:0x)?([0-9a-fA-F]+)\b", comment)
+                if mc_a:
+                    cand_addrs.add(int(mc_a.group(1), 16))
+            # Clear tracked register on other writes
+            if not (RE_NO_WRITE.match(ins) or RE_BRANCH.match(ins) or RE_STORE.match(ins) or RE_PUSH.match(ins) or RE_VPUSH.match(ins)):
+                m_rd = RE_FIRST_REG.match(ops)
+                if m_rd:
+                    rd = norm_reg(m_rd.group(1))
+                    movw_lo.pop(rd, None)
+                    movt_hi.pop(rd, None)
+                    ptr_vals.pop(rd, None)
+                    lit_load_vals.pop(rd, None)
+
+        # Also include all literal-pool .word values inside this function directly.
+        for lit_a in pc_lit_addrs:
+            if (sec, lit_a) in literal_words:
+                cand_addrs.add(literal_words[(sec, lit_a)])
+
+        # Probe each candidate V against [fn_start, fn_end) and .rodata*/.data*.
+        for v in cand_addrs:
+            t_idx = is_valid_code_addr(v)
+            if t_idx is not None:
+                fn_data_code_targets.add(t_idx)
+            for _, dsec_vma, dsec_bytes in data_sections:
+                if dsec_vma <= v < dsec_vma + len(dsec_bytes):
+                    off = v - dsec_vma
+                    found_abs = 0
+                    cur = off
+                    while cur + 4 <= len(dsec_bytes):
+                        w = int.from_bytes(dsec_bytes[cur:cur + 4], "little")
+                        t_hit = is_valid_code_addr(w)
+                        if t_hit is not None:
+                            fn_data_code_targets.add(t_hit)
+                            found_abs += 1
+                            cur += 4
+                        else:
+                            break
+                    if found_abs == 0:
+                        cur = off
+                        while cur + 4 <= len(dsec_bytes):
+                            w = int.from_bytes(dsec_bytes[cur:cur + 4], "little")
+                            t_hit = is_valid_code_addr((v + to_s32(w)) & 0xFFFFFFFF)
+                            if t_hit is not None:
+                                fn_data_code_targets.add(t_hit)
+                                cur += 4
+                            else:
+                                break
                     break
-            elif RE_TWO_DST.match(ins):
-                if "r11" in pre_regs[:2]:
-                    fp_clobbered = True
-                    break
-            elif RE_MRRC.match(ins) or RE_VMOV.match(ins):
-                if "r11" in pre_regs:
-                    fp_clobbered = True
-                    break
+
+    # Pass 0d: Collect all intra-function target indices & addresses.
+    all_target_indices = set()
+    for i in range(n):
+        for t in direct_targets[i]:
+            all_target_indices.add(t)
+        all_target_indices |= resolved_targets[i]
+    all_target_indices |= inline_jt_targets
+    all_target_indices |= fn_data_code_targets
+    branch_targets = {instrs[t][0] for t in all_target_indices}
+
+    # Pass 0e: Full-function non-return indirect PC pre-scan (constant barrier).
+    non_ret_ind_pc = [False] * n
+    lr_from_jt = False
+    for i, (addr, ins_raw, ops, _, _, _) in enumerate(instrs):
+        if is_data[i]:
+            lr_from_jt = False
+            continue
+        ins = strip_width(ins_raw)
+        if RE_LDR32.match(ins) and RE_LDR_LR_NON_STACK_IDX.match(ops):
+            lr_from_jt = True
+        elif (
+            RE_BL.match(ins) or RE_BLX.match(ins)
+            or (RE_LDR32.match(ins) and RE_LDR_LR_STACK.match(ops))
+            or ((RE_POP.match(ins) or RE_LDM.match(ins)) and "r14" in expand_reg_list(ops))
+        ):
+            lr_from_jt = False
+        if is_non_ret_indirect_pc_insn(ins, ins_raw, ops, lr_from_jt):
+            non_ret_ind_pc[i] = True
+    has_indirect_pc = any(non_ret_ind_pc)
+
+    # Pass 0f: Strict entry-block fp_setup dominance + exact algebraic invariant
+    # D_new = D_setup - S + K + terminal epilogue verification + zero-exemption fp audit.
+    fp_setup_info = None  # (idx_setup, D_setup, S)
+    d_cur = 0
+    for i, (addr, ins_raw, ops, _, _, _) in enumerate(instrs):
+        if is_data[i]:
+            break
+        if i >= 1 and i in all_target_indices:
+            break
+        ins = strip_width(ins_raw)
+        # Check if this instruction is a valid unconditional fp_setup first
+        # (before checking insn_writes_fp).
+        madd_fp = RE_ADD.match(ins)
+        msub_fp = RE_SUB.match(ins)
+        mmov_fp = RE_MOV.match(ins)
+        s_val = None
+        if madd_fp and is_uncond(madd_fp.group(3)):
+            m_f = RE_FP_SP_IMM.match(ops)
+            if m_f:
+                s_val = int(m_f.group(1), 0)
+        elif msub_fp and is_uncond(msub_fp.group(3)) and RE_FP_SP_ZERO.match(ops):
+            s_val = 0
+        elif mmov_fp and mmov_fp.group(1) == "mov" and is_uncond(mmov_fp.group(3)) and RE_MOV_FP_SP.match(ops):
+            s_val = 0
+        if s_val is not None:
+            if 0 <= s_val <= d_cur < MAX_STACK_BYTES:
+                fp_setup_info = (i, d_cur, s_val)
+            break
+
+        # Disallow any control flow, call, return, indirect PC, or fp write before idx_setup.
+        if (
+            non_ret_ind_pc[i]
+            or RE_BRANCH.match(ins) or RE_CBZ.match(ins)
+            or RE_BL.match(ins) or RE_BLX.match(ins) or RE_SVC.match(ins)
+            or RE_BX.match(ins) or RE_TB.match(ins) or RE_RFE.match(ins)
+            or insn_writes_fp(ins, ins_raw, ops)
+            or is_ldr_pc_sp_post_ret(ins, ops)
+        ):
+            break
+
+        # Audit exact unconditional constant stack delta before idx_setup.
+        bad_entry_sp = False
+        m_pre = RE_SP_PRE_WB.search(ops)
+        if m_pre:
+            off_g = m_pre.group(1)
+            m_im = RE_PURE_IMM.match(off_g.strip()) if off_g is not None else None
+            if not m_im or not is_mem_unconditional(ins):
+                bad_entry_sp = True
             else:
-                m_dst = RE_FIRST_REG.match(ops)
-                if m_dst and norm_reg(m_dst.group(1)) == "r11":
-                    fp_clobbered = True
+                ov = int(m_im.group(1), 0)
+                d_cur += -ov
+        m_post = RE_SP_POST_WB.search(ops)
+        if m_post:
+            m_im = RE_PURE_IMM.match(m_post.group(1).strip())
+            if not m_im or not is_mem_unconditional(ins):
+                bad_entry_sp = True
+            else:
+                ov = int(m_im.group(1), 0)
+                d_cur += -ov
+        if bad_entry_sp or d_cur < 0:
+            break
+
+        mpush = RE_PUSH.match(ins)
+        mvpush = RE_VPUSH.match(ins)
+        if mpush or mvpush:
+            cond_g = mpush.group(1) if mpush else mvpush.group(1)
+            if not is_uncond(cond_g):
+                break
+            d_cur += count_reg_bytes(ins, ops)
+            continue
+        mpop = RE_POP.match(ins)
+        mldm = RE_LDM.match(ins)
+        if mpop or mldm:
+            regs = expand_reg_list(ops)
+            if "r15" in regs or "r13" in regs:
+                break
+            if mpop:
+                if not is_uncond(mpop.group(1)):
                     break
-            for mwb in (RE_WB_PRE.search(ops), RE_WB_POST.search(ops)):
-                if mwb and norm_reg(mwb.group(1)) == "r11":
-                    fp_clobbered = True
+                d_cur -= count_reg_bytes(ins, ops)
+            elif RE_SP_BANG.match(ops):
+                if not is_uncond(mldm.group(1)):
                     break
-            if fp_clobbered:
+                if RE_LDM_DEC.match(ins):
+                    d_cur += count_reg_bytes(ins, ops)
+                else:
+                    d_cur -= count_reg_bytes(ins, ops)
+            if d_cur < 0:
+                break
+            continue
+        mvpop = RE_VPOP.match(ins)
+        mvldm = RE_VLDM.match(ins)
+        if mvpop or mvldm:
+            if mvpop:
+                if not is_uncond(mvpop.group(1)):
+                    break
+                d_cur -= count_reg_bytes(ins, ops)
+            elif RE_SP_BANG.match(ops):
+                if not is_uncond(mvldm.group(1)):
+                    break
+                if RE_VLDM_DEC.match(ins):
+                    d_cur += count_reg_bytes(ins, ops)
+                else:
+                    d_cur -= count_reg_bytes(ins, ops)
+            if d_cur < 0:
+                break
+            continue
+        if RE_SP_BANG.match(ops):
+            m_sd = RE_STM_DEC.match(ins)
+            m_vsd = RE_VSTM_DEC.match(ins)
+            m_srs = RE_SRS_DEC.match(ins)
+            if m_sd and is_uncond(m_sd.group(1)):
+                d_cur += count_reg_bytes(ins, ops)
+                continue
+            if m_vsd and is_uncond(m_vsd.group(1)):
+                d_cur += count_reg_bytes(ins, ops)
+                continue
+            if m_srs and is_uncond(m_srs.group(1)):
+                d_cur += 8
+                continue
+            break
+
+        m_dst = RE_FIRST_REG.match(ops)
+        dst_r = norm_reg(m_dst.group(1)) if m_dst else None
+        if dst_r == "r15":
+            break
+        if dst_r == "r13":
+            ms = RE_SUB.match(ins)
+            ma = RE_ADD.match(ins)
+            if ms and is_uncond(ms.group(3)):
+                m_im = RE_SUB_SP_IMM.match(ops)
+                m_ng = RE_SUB_SP_NEG_IMM.match(ops)
+                if m_im:
+                    d_cur += int(m_im.group(1), 0)
+                    continue
+                if m_ng:
+                    d_cur -= int(m_ng.group(1), 0)
+                    if d_cur < 0:
+                        break
+                    continue
+            elif ma and is_uncond(ma.group(3)):
+                m_im = RE_ADD_SP_IMM.match(ops)
+                m_ng = RE_ADD_SP_NEG_IMM.match(ops)
+                if m_im:
+                    d_cur -= int(m_im.group(1), 0)
+                    if d_cur < 0:
+                        break
+                    continue
+                if m_ng:
+                    d_cur += int(m_ng.group(1), 0)
+                    continue
+            break
+        # Reject any implicit multi-dst write to sp before fp_setup
+        pre_mem = ops.split("[", 1)[0]
+        pre_regs = [norm_reg(r) for r in RE_GP_REG.findall(pre_mem)]
+        if RE_LDRD_EXD.match(ins_raw.lower()):
+            if pre_regs and pre_regs[0].startswith("r") and pre_regs[0][1:].isdigit():
+                rnum = int(pre_regs[0][1:])
+                if rnum % 2 == 0 and rnum + 1 <= 15:
+                    pair_reg = f"r{rnum + 1}"
+                    if pair_reg not in pre_regs:
+                        pre_regs.append(pair_reg)
+            if "r13" in pre_regs or "r15" in pre_regs:
+                break
+        elif RE_TWO_DST.match(ins) and ("r13" in pre_regs[:2] or "r15" in pre_regs[:2]):
+            break
+        elif (RE_MRRC.match(ins) or RE_MRC.match(ins) or RE_VMRS.match(ins)) and ("r13" in pre_regs or "r15" in pre_regs):
+            break
+        elif RE_VMOV.match(ins) and m_dst and ("r13" in pre_regs or "r15" in pre_regs):
+            break
+
+    valid_fp_restores = {}  # idx_restore -> (D_new, idx_term)
+    allowed_fp_write_indices = set()
+    if fp_setup_info is not None:
+        idx_setup, d_setup, s_setup = fp_setup_info
+        for idx in range(idx_setup + 1, n):
+            if is_data[idx]:
+                continue
+            ins = strip_width(instrs[idx][1])
+            ops = instrs[idx][2]
+            m_dst = RE_FIRST_REG.match(ops)
+            if not m_dst or norm_reg(m_dst.group(1)) != "r13":
+                continue
+            k_val = None
+            ms = RE_SUB.match(ins)
+            ma = RE_ADD.match(ins)
+            mm = RE_MOV.match(ins)
+            if ms and is_uncond(ms.group(3)):
+                m_fp = RE_SP_FP_IMM.match(ops)
+                if m_fp:
+                    k_val = int(m_fp.group(1), 0)
+            elif ma and is_uncond(ma.group(3)):
+                m_fp = RE_SP_FP_IMM.match(ops)
+                if m_fp and int(m_fp.group(1), 0) == 0:
+                    k_val = 0
+            elif mm and mm.group(1) == "mov" and is_uncond(mm.group(3)) and RE_MOV_SP_FP.match(ops):
+                k_val = 0
+            if k_val is None:
+                continue
+
+            d_new = d_setup - s_setup + k_val
+            if not (0 <= d_new < MAX_STACK_BYTES):
+                continue
+
+            # Verify linear unconditional terminal return / external tail-call
+            # sequence (idx_restore + 1 .. idx_term) with exact E_free == D_new.
+            e_free = 0
+            idx_term = None
+            for k in range(idx + 1, min(n, idx + 17)):
+                if is_data[k] or non_ret_ind_pc[k]:
+                    break
+                _, nins_raw, nops, _, _, _ = instrs[k]
+                ni = strip_width(nins_raw)
+                if ni in ("nop", "nopal"):
+                    continue
+                mvpop = RE_VPOP.match(ni)
+                if mvpop and is_uncond(mvpop.group(1)):
+                    e_free += count_reg_bytes(ni, nops)
+                    continue
+                mvldm = RE_VLDM.match(ni)
+                if mvldm and is_uncond(mvldm.group(1)) and not RE_VLDM_DEC.match(ni) and RE_SP_BANG.match(nops):
+                    e_free += count_reg_bytes(ni, nops)
+                    continue
+                mpop = RE_POP.match(ni)
+                if mpop and is_uncond(mpop.group(1)):
+                    regs = set(expand_reg_list(nops))
+                    if "r13" in regs:
+                        break
+                    e_free += count_reg_bytes(ni, nops)
+                    if "r15" in regs:
+                        idx_term = k
+                        break
+                    continue
+                mldm = RE_LDM.match(ni)
+                if mldm and is_uncond(mldm.group(1)) and not RE_LDM_DEC.match(ni) and RE_SP_BANG.match(nops):
+                    regs = set(expand_reg_list(nops))
+                    if "r13" in regs:
+                        break
+                    e_free += count_reg_bytes(ni, nops)
+                    if "r15" in regs:
+                        idx_term = k
+                        break
+                    continue
+                mldr = RE_LDR32.match(ni)
+                if mldr and is_uncond(mldr.group(1)):
+                    m_lp = RE_LDR_SP_POST_POS.match(nops)
+                    if m_lp:
+                        dst_r = norm_reg(m_lp.group(1))
+                        if dst_r == "r13":
+                            break
+                        e_free += int(m_lp.group(2), 0)
+                        if dst_r == "r15":
+                            idx_term = k
+                            break
+                        continue
+                madd_e = RE_ADD.match(ni)
+                if madd_e and is_uncond(madd_e.group(3)):
+                    m_ai = RE_ADD_SP_IMM.match(nops)
+                    if m_ai:
+                        e_free += int(m_ai.group(1), 0)
+                        continue
+                mbx_e = RE_BX.match(ni)
+                if mbx_e and mbx_e.group(1) == "bx" and is_uncond(mbx_e.group(2)) and norm_reg(nops.strip()) == "r14":
+                    idx_term = k
+                    break
+                mmov_e = RE_MOV.match(ni)
+                if mmov_e and mmov_e.group(1) == "mov" and is_uncond(mmov_e.group(3)) and RE_MOV_PC_LR.match(nops):
+                    idx_term = k
+                    break
+                mbr_e = RE_BRANCH.match(ni)
+                if mbr_e and is_uncond(mbr_e.group(1)) and not direct_targets[k]:
+                    idx_term = k
+                    break
                 break
 
-    def is_fp_epilogue(idx: int, k_val: int) -> bool:
-        if not has_fp_setup or fp_clobbered:
-            return False
-        if k_val < 0 or k_val > prologue_pushed_bytes:
-            return False
-        for k in range(idx + 1, min(n, idx + 8)):
-            kaddr, nins, nops, _, ksize = instrs[k]
-            if is_data[k]:
-                return False
-            ni = strip_width(nins)
-            if ni == "nop" or ni == "nopal":
-                continue
-            mvpop = RE_VPOP.match(ni)
-            if mvpop and is_uncond(mvpop.group(1)):
-                continue
-            mvldm = RE_VLDM.match(ni)
-            if mvldm and is_uncond(mvldm.group(1)) and not RE_VLDM_DEC.match(ni) and RE_SP_BANG.match(nops):
-                continue
-            mpop = RE_POP.match(ni)
-            if mpop and is_uncond(mpop.group(1)):
-                regs = set(expand_reg_list(nops))
-                if "r13" in regs:
-                    return False
-                if "r15" in regs:
-                    return True
-                continue
-            mldm = RE_LDM.match(ni)
-            if mldm and is_uncond(mldm.group(1)) and not RE_LDM_DEC.match(ni) and RE_SP_BANG.match(nops):
-                regs = set(expand_reg_list(nops))
-                if "r13" in regs:
-                    return False
-                if "r15" in regs:
-                    return True
-                continue
-            mldr = RE_LDR32.match(ni)
-            if mldr and is_uncond(mldr.group(1)):
-                m_lp = RE_LDR_SP_POST_POS.match(nops)
-                if m_lp:
-                    dst_r = norm_reg(m_lp.group(1))
-                    if dst_r == "r13":
-                        return False
-                    if dst_r == "r15":
-                        return True
-                    continue
-            madd_e = RE_ADD.match(ni)
-            if madd_e and is_uncond(madd_e.group(3)) and RE_ADD_SP_IMM.match(nops):
-                continue
-            mbx_e = RE_BX.match(ni)
-            if mbx_e and is_uncond(mbx_e.group(1)) and norm_reg(nops.strip()) == "r14":
-                return True
-            mmov_e = RE_MOV.match(ni)
-            if mmov_e and mmov_e.group(1) == "mov" and is_uncond(mmov_e.group(3)) and RE_MOV_PC_LR.match(nops):
-                return True
-            mbr_e = RE_BRANCH.match(ni)
-            if mbr_e and is_uncond(mbr_e.group(1)):
-                if has_reloc(sec_relocs, kaddr, ksize):
-                    return True
-                mt_e = re.match(r"^([0-9a-fA-F]+)\b", nops)
-                if mt_e and int(mt_e.group(1), 16) not in addr_to_idx:
-                    return True
-                return False
-            return False
-        return False
+            if idx_term is not None and e_free == d_new:
+                valid_fp_restores[idx] = (d_new, idx_term)
+                for w_i in range(idx + 1, idx_term + 1):
+                    allowed_fp_write_indices.add(w_i)
 
+        # Zero-exemption FP tamper scan across the entire function:
+        # only idx_setup and verified terminal epilogue windows may write fp/r11.
+        fp_clobbered = False
+        for j in range(n):
+            if is_data[j] or j == idx_setup or j in allowed_fp_write_indices:
+                continue
+            ji = strip_width(instrs[j][1])
+            if insn_writes_fp(ji, instrs[j][1], instrs[j][2]):
+                fp_clobbered = True
+                break
+        if fp_clobbered:
+            valid_fp_restores.clear()
+
+    # Pass 1: Instruction-level stack effect & dynamic SP audit.
     alloc_bytes = [0] * n
     free_bytes = [0] * n
-    fp_restore_k = [None] * n
+    fp_restore_depth = [None] * n
     is_uncond_term = [False] * n
     is_indirect_pc = [False] * n
     is_call = [False] * n
 
     reg_vals = {}
     prev_uncond_jump = False
-    seen_unresolved_indirect_pc = False
 
-    for idx, (addr, ins_raw, ops, comment, insn_size) in enumerate(instrs):
-        if addr in branch_targets or prev_uncond_jump or seen_unresolved_indirect_pc:
+    for idx, (addr, ins_raw, ops, comment, insn_size, _) in enumerate(instrs):
+        if addr in branch_targets or prev_uncond_jump or has_indirect_pc:
             reg_vals.clear()
             prev_uncond_jump = False
 
         ins = strip_width(ins_raw)
 
-        # 0. Embedded data / jump-table directives (.word/.short/.byte/etc.)
+        # 0. Embedded data / jump-table directives (.word/.short/.byte/tbb/tbh table)
         if is_data[idx]:
             is_uncond_term[idx] = True
             reg_vals.clear()
@@ -1653,7 +2349,7 @@ def analyze_function(
             continue
 
         # 1. Unified pre-indexed [sp, ...]! and post-indexed [sp], ... audit
-        #    across ALL memory-access instructions (including NEON :align and [sp]!).
+        #    using positive whitelist is_mem_unconditional(ins) for frees.
         m_sp_pre = RE_SP_PRE_WB.search(ops)
         if m_sp_pre:
             off_group = m_sp_pre.group(1)
@@ -1669,7 +2365,7 @@ def analyze_function(
             off_val = int(m_imm.group(1), 0)
             if off_val < 0:
                 alloc_bytes[idx] += -off_val
-            elif off_val > 0 and not is_mem_conditional(ins):
+            elif off_val > 0 and is_mem_unconditional(ins):
                 free_bytes[idx] += off_val
         m_sp_post = RE_SP_POST_WB.search(ops)
         if m_sp_post:
@@ -1682,7 +2378,7 @@ def analyze_function(
             off_val = int(m_imm.group(1), 0)
             if off_val < 0:
                 alloc_bytes[idx] += -off_val
-            elif off_val > 0 and not is_mem_conditional(ins):
+            elif off_val > 0 and is_mem_unconditional(ins):
                 free_bytes[idx] += off_val
 
         # 2. Stack push / store-multiple / srs to sp!
@@ -1729,11 +2425,8 @@ def analyze_function(
                 if uncond_pop:
                     is_uncond_term[idx] = True
                     prev_uncond_jump = True
-                if mldm and not re.match(r"^(?:sp|r13)!?(?:\s*,|$)", ops):
+                if non_ret_ind_pc[idx]:
                     is_indirect_pc[idx] = True
-                    seen_unresolved_indirect_pc = True
-                elif has_unresolved_indirect_pc:
-                    seen_unresolved_indirect_pc = True
             continue
         mvpop = RE_VPOP.match(ins)
         mvldm = RE_VLDM.match(ins)
@@ -1762,9 +2455,6 @@ def analyze_function(
             is_call[idx] = True
             for r in CALL_CLOBBER:
                 reg_vals.pop(r, None)
-            if has_unresolved_indirect_pc:
-                seen_unresolved_indirect_pc = True
-                reg_vals.clear()
             continue
 
         # 5. Branches, table branches & pure read-only / no-dest whitelist
@@ -1774,27 +2464,20 @@ def analyze_function(
                 is_uncond_term[idx] = True
                 reg_vals.clear()
                 prev_uncond_jump = True
-            if has_unresolved_indirect_pc:
-                seen_unresolved_indirect_pc = True
-                reg_vals.clear()
             continue
         mbx = RE_BX.match(ins)
         if mbx:
             reg_vals.clear()
-            if is_uncond(mbx.group(1)):
+            if is_uncond(mbx.group(2)):
                 is_uncond_term[idx] = True
                 prev_uncond_jump = True
-            if norm_reg(ops.strip()) != "r14":
+            if non_ret_ind_pc[idx]:
                 is_indirect_pc[idx] = True
-                seen_unresolved_indirect_pc = True
-            elif has_unresolved_indirect_pc:
-                seen_unresolved_indirect_pc = True
             continue
         mtb = RE_TB.match(ins)
         if mtb:
             reg_vals.clear()
             is_indirect_pc[idx] = True
-            seen_unresolved_indirect_pc = True
             if is_uncond(mtb.group(1)):
                 is_uncond_term[idx] = True
                 prev_uncond_jump = True
@@ -1803,25 +2486,22 @@ def analyze_function(
         if mrfe:
             reg_vals.clear()
             is_indirect_pc[idx] = True
-            seen_unresolved_indirect_pc = True
             if is_uncond(mrfe.group(1)):
                 is_uncond_term[idx] = True
                 prev_uncond_jump = True
             continue
-        if RE_CBZ.match(ins):
-            if has_unresolved_indirect_pc:
-                seen_unresolved_indirect_pc = True
-                reg_vals.clear()
-            continue
-        if RE_NO_WRITE.match(ins):
+        if RE_CBZ.match(ins) or RE_NO_WRITE.match(ins):
             continue
 
-        # 6. Pure stores (sp writebacks already audited in step 1 & 2; only
-        #    invalidate non-sp base register writeback here).
-        if RE_STORE.match(ins):
-            for mwb in (RE_WB_PRE.search(ops), RE_WB_POST.search(ops)):
-                if mwb:
-                    reg_vals.pop(norm_reg(mwb.group(1)), None)
+        # 6. Pure stores & non-GP-writing coprocessor/NEON instructions
+        if (
+            RE_STORE.match(ins) or RE_MCR.match(ins) or RE_MCRR.match(ins)
+            or RE_MSR.match(ins) or RE_LDC_STC.match(ins) or RE_VLD_VST_N.match(ins)
+        ):
+            for r in RE_WB_PRE.findall(ops):
+                reg_vals.pop(norm_reg(r), None)
+            for r in RE_WB_POST.findall(ops):
+                reg_vals.pop(norm_reg(r), None)
             if (ins.startswith("stm") or ins.startswith("vstm")) and "!" in ops.split(",", 1)[0]:
                 mfr = RE_FIRST_REG.match(ops)
                 if mfr:
@@ -1847,18 +2527,15 @@ def analyze_function(
                 m_reg = RE_SUB_SP_REG.match(ops)
                 if m_reg:
                     rsrc = norm_reg(m_reg.group(1))
-                    if not seen_unresolved_indirect_pc and rsrc in reg_vals and to_s32(reg_vals[rsrc]) > 0:
+                    if not has_indirect_pc and rsrc in reg_vals and to_s32(reg_vals[rsrc]) > 0:
                         alloc_bytes[idx] += to_s32(reg_vals[rsrc])
                         continue
                     raise SystemExit(
                         f"ERROR: Dynamic stack allocation (VLA/alloca) in {fn_id}: {ins_raw} {ops}"
                     )
-                m_fp = RE_SP_FP_IMM.match(ops)
-                if m_fp and is_uncond(msub.group(3)):
-                    k_val = int(m_fp.group(1), 0)
-                    if is_fp_epilogue(idx, k_val):
-                        fp_restore_k[idx] = k_val
-                        continue
+                if idx in valid_fp_restores:
+                    fp_restore_depth[idx] = valid_fp_restores[idx][0]
+                    continue
                 raise SystemExit(
                     f"ERROR: Dynamic stack allocation in {fn_id}: {ins_raw} {ops}"
                 )
@@ -1877,7 +2554,7 @@ def analyze_function(
                 m_reg = RE_ADD_SP_REG.match(ops)
                 if m_reg:
                     rsrc = norm_reg(m_reg.group(1))
-                    if not seen_unresolved_indirect_pc and rsrc in reg_vals:
+                    if not has_indirect_pc and rsrc in reg_vals:
                         sval = to_s32(reg_vals[rsrc])
                         if sval < 0:
                             alloc_bytes[idx] += -sval
@@ -1887,12 +2564,9 @@ def analyze_function(
                     raise SystemExit(
                         f"ERROR: Dynamic stack adjustment in {fn_id}: {ins_raw} {ops}"
                     )
-                m_fp = RE_SP_FP_IMM.match(ops)
-                if m_fp and is_uncond(madd.group(3)):
-                    k_val = int(m_fp.group(1), 0)
-                    if k_val == 0 and is_fp_epilogue(idx, 0):
-                        fp_restore_k[idx] = 0
-                        continue
+                if idx in valid_fp_restores:
+                    fp_restore_depth[idx] = valid_fp_restores[idx][0]
+                    continue
                 raise SystemExit(
                     f"ERROR: Dynamic stack adjustment in {fn_id}: {ins_raw} {ops}"
                 )
@@ -1903,9 +2577,9 @@ def analyze_function(
                 and mmov.group(1) == "mov"
                 and is_uncond(mmov.group(3))
                 and RE_MOV_SP_FP.match(ops)
-                and is_fp_epilogue(idx, 0)
+                and idx in valid_fp_restores
             ):
-                fp_restore_k[idx] = 0
+                fp_restore_depth[idx] = valid_fp_restores[idx][0]
                 continue
 
             raise SystemExit(
@@ -1914,22 +2588,23 @@ def analyze_function(
 
         if dst_reg == "r15":
             reg_vals.clear()
+            if is_ldr_pc_sp_post_ret(ins, ops):
+                m_lp = RE_LDR32.match(ins)
+                if is_uncond(m_lp.group(1)):
+                    is_uncond_term[idx] = True
+                    prev_uncond_jump = True
+                continue
             uncond_pc = not is_pc_write_conditional(ins)
             if uncond_pc:
                 is_uncond_term[idx] = True
                 prev_uncond_jump = True
-            mmov_pc = RE_MOV.match(ins)
-            is_ret_mov = bool(mmov_pc and mmov_pc.group(1) == "mov" and RE_MOV_PC_LR.match(ops))
-            if not is_ret_mov:
+            if non_ret_ind_pc[idx]:
                 is_indirect_pc[idx] = True
-                seen_unresolved_indirect_pc = True
-            elif has_unresolved_indirect_pc:
-                seen_unresolved_indirect_pc = True
             continue
 
         # 8. Pure-constant construction whitelist (unconditional, non-relocated,
-        #    and strictly barred once any unresolved indirect PC write is active).
-        if not seen_unresolved_indirect_pc and not has_reloc(sec_relocs, addr, insn_size):
+        #    and strictly disabled across the entire function when has_indirect_pc).
+        if not has_indirect_pc and not has_reloc(sec_relocs, addr, insn_size):
             mmov = RE_MOV.match(ins)
             if mmov and is_uncond(mmov.group(3)):
                 op_kind = mmov.group(1)
@@ -1989,10 +2664,7 @@ def analyze_function(
                     reg_vals.pop(rd, None)
                     continue
 
-        # 9. Conservative whitelist invalidation catch-all:
-        #    Clear every GP register appearing before '[' (plus implicit r(2k+1)
-        #    for binutils 2.36 single-operand ldrd/ldrexd shorthand and any
-        #    non-sp base writeback register including NEON [rX :align]!).
+        # 9. Conservative whitelist invalidation catch-all
         pre_mem = ops.split("[", 1)[0]
         pre_regs = [norm_reg(r) for r in RE_GP_REG.findall(pre_mem)]
 
@@ -2012,8 +2684,7 @@ def analyze_function(
             if "r15" in pre_regs:
                 reg_vals.clear()
                 is_indirect_pc[idx] = True
-                seen_unresolved_indirect_pc = True
-                if not is_mem_conditional(ins):
+                if is_mem_unconditional(ins):
                     is_uncond_term[idx] = True
                     prev_uncond_jump = True
         elif RE_TWO_DST.match(ins):
@@ -2024,7 +2695,6 @@ def analyze_function(
             if "r15" in pre_regs[:2]:
                 reg_vals.clear()
                 is_indirect_pc[idx] = True
-                seen_unresolved_indirect_pc = True
                 m2 = RE_TWO_DST.match(ins)
                 if is_uncond(m2.group(2)):
                     is_uncond_term[idx] = True
@@ -2037,16 +2707,22 @@ def analyze_function(
             if "r15" in pre_regs:
                 reg_vals.clear()
                 is_indirect_pc[idx] = True
-                seen_unresolved_indirect_pc = True
                 mmr = RE_MRRC.match(ins)
                 if is_uncond(mmr.group(1)):
                     is_uncond_term[idx] = True
                     prev_uncond_jump = True
-        elif RE_MRC.match(ins):
+        elif RE_MRC.match(ins) or RE_VMRS.match(ins):
             if "r13" in pre_regs[:1]:
                 raise SystemExit(
                     f"ERROR: Dynamic stack pointer write in {fn_id}: {ins_raw} {ops}"
                 )
+            if "r15" in pre_regs[:1]:
+                reg_vals.clear()
+                is_indirect_pc[idx] = True
+                mc_m = RE_MRC.match(ins) or RE_VMRS.match(ins)
+                if is_uncond(mc_m.group(1)):
+                    is_uncond_term[idx] = True
+                    prev_uncond_jump = True
         elif RE_VMOV.match(ins) and m_dst:
             if "r13" in pre_regs:
                 raise SystemExit(
@@ -2055,19 +2731,22 @@ def analyze_function(
             if "r15" in pre_regs:
                 reg_vals.clear()
                 is_indirect_pc[idx] = True
-                seen_unresolved_indirect_pc = True
                 is_uncond_term[idx] = True
                 prev_uncond_jump = True
 
         for r in pre_regs:
             reg_vals.pop(r, None)
 
-        for mwb in (RE_WB_PRE.search(ops), RE_WB_POST.search(ops)):
-            if mwb:
-                reg_vals.pop(norm_reg(mwb.group(1)), None)
+        for r in RE_WB_PRE.findall(ops):
+            reg_vals.pop(norm_reg(r), None)
+        for r in RE_WB_POST.findall(ops):
+            reg_vals.pop(norm_reg(r), None)
 
-    # Pass 2: Real intra-function CFG construction + Worklist max stack-depth
-    # propagation & positive-weight cycle detection (R4-F2).
+    # Pass 2: Full intra-function CFG construction (unconditional edges for
+    # all resolved indirect targets regardless of visit order) + Worklist
+    # max stack-depth propagation, positive-weight cycle detection, and
+    # Fail-Closed guard on unresolved indirect PC with active non-zero frame.
+    ind_targets = [set() for _ in range(n)]
     succs = [[] for _ in range(n)]
     for i in range(n):
         if is_data[i]:
@@ -2077,6 +2756,24 @@ def analyze_function(
             if t not in seen_s:
                 succs[i].append(t)
                 seen_s.add(t)
+        if is_indirect_pc[i]:
+            ins_i = strip_width(instrs[i][1])
+            ops_i = instrs[i][2]
+            if resolved_targets[i]:
+                t_set = resolved_targets[i]
+            elif RE_LDR32.match(ins_i) and RE_LDR_PC_INDEXED.match(ops_i):
+                t_set = inline_jt_targets
+            elif RE_LDR32.match(ins_i) and RE_LDR_PC.match(ops_i):
+                t_set = set()
+            else:
+                t_set = inline_jt_targets | fn_data_code_targets
+            ind_targets[i] = t_set
+            for t in sorted(t_set):
+                if t == i and alloc_bytes[i] == 0 and free_bytes[i] == 0:
+                    continue
+                if t not in seen_s:
+                    succs[i].append(t)
+                    seen_s.add(t)
         if not is_uncond_term[i] and i + 1 < n and not is_data[i + 1]:
             if (i + 1) not in seen_s:
                 succs[i].append(i + 1)
@@ -2086,12 +2783,12 @@ def analyze_function(
         if (
             is_data[i]
             or free_bytes[i] > 0
-            or fp_restore_k[i] is not None
+            or fp_restore_depth[i] is not None
             or is_call[i]
             or is_indirect_pc[i]
             or is_uncond_term[i]
             or bool(direct_targets[i])
-            or (i > 0 and instrs[i][0] in branch_targets)
+            or (i > 0 and i in all_target_indices)
         ):
             break
         entry_prologue_depth += alloc_bytes[i]
@@ -2102,8 +2799,8 @@ def analyze_function(
     max_peak = 0
 
     def out_depth_at(u: int) -> int:
-        if fp_restore_k[u] is not None:
-            return fp_restore_k[u]
+        if fp_restore_depth[u] is not None:
+            return fp_restore_depth[u]
         return max(0, depth_in[u] + alloc_bytes[u] - free_bytes[u])
 
     def run_worklist(seeds: list[tuple[int, int]]) -> None:
@@ -2122,7 +2819,10 @@ def analyze_function(
             u = q.popleft()
             in_q[u] = False
             d_in = depth_in[u]
-            peak = d_in + alloc_bytes[u]
+            if fp_restore_depth[u] is not None:
+                peak = max(d_in, fp_restore_depth[u])
+            else:
+                peak = d_in + alloc_bytes[u]
             if peak >= MAX_STACK_BYTES:
                 raise SystemExit(
                     f"ERROR: Stack frame gate FAILED (>= {MAX_STACK_BYTES}B) in {fn_id}: "
@@ -2131,6 +2831,12 @@ def analyze_function(
             if peak > max_peak:
                 max_peak = peak
             d_out = out_depth_at(u)
+            if is_indirect_pc[u] and not ind_targets[u] and not canonical_plt0:
+                if d_out > 0 or alloc_bytes[u] > 0:
+                    raise SystemExit(
+                        f"ERROR: Unresolved indirect PC jump with active non-zero stack frame "
+                        f"({d_out}B) in {fn_id} at 0x{instrs[u][0]:x} ({instrs[u][1]} {instrs[u][2]})"
+                    )
             for v in succs[u]:
                 if d_out > depth_in[v]:
                     depth_in[v] = d_out
@@ -2148,27 +2854,31 @@ def analyze_function(
     if not is_data[0]:
         run_worklist([(0, 0)])
 
-    # Propagate into any isolated/unvisited code components (e.g. .rodata
-    # indirect jump-table targets) seeded at prologue / indirect-jump depth.
+    # Sweep any remaining isolated/unvisited code components so dead/cold blocks
+    # cannot hide >=4096B frames or back-edges into unresolved indirect jumps.
     while True:
         unvisited = [i for i in range(n) if not is_data[i] and depth_in[i] < 0]
         if not unvisited:
             break
         unvisited_set = set(unvisited)
-        reachable_ind = [u for u in range(n) if is_indirect_pc[u] and depth_in[u] >= 0]
+        unresolved_ind = [
+            u for u in range(n)
+            if is_indirect_pc[u] and not ind_targets[u] and not canonical_plt0 and depth_in[u] >= 0
+        ]
         seed_depth = entry_prologue_depth
-        if reachable_ind:
-            seed_depth = max(seed_depth, max(out_depth_at(u) for u in reachable_ind))
+        if unresolved_ind:
+            seed_depth = max(seed_depth, max(out_depth_at(u) for u in unresolved_ind))
         entries = [
             i for i in unvisited
             if (i - 1) not in unvisited_set
             or i not in succs[i - 1]
             or i in inline_jt_targets
+            or i in fn_data_code_targets
         ]
         if not entries:
             entries = [unvisited[0]]
-        if reachable_ind:
-            for u in reachable_ind:
+        if unresolved_ind:
+            for u in unresolved_ind:
                 s_set = set(succs[u])
                 for e in entries:
                     if e != u and e not in s_set:
@@ -2193,6 +2903,19 @@ def scan_binary(spec: str) -> int:
         if section_bytes(unstripped, ".text") != section_bytes(stripped, ".text"):
             raise SystemExit(f"ERROR: .text mismatch between {unstripped} and unpacked {stripped}")
 
+    e_type, sections = load_elf_sections(unstripped)
+    is_et_rel = (e_type == 1)
+    sym_table = load_symbols(unstripped)
+    all_relocs = load_all_relocs(unstripped)
+    data_sections = [
+        (sname, svma, sdata)
+        for sname, (svma, ssize, stype, sdata) in sections.items()
+        if stype != "NOBITS" and ssize > 0 and (
+            sname == ".rodata" or sname.startswith(".rodata.")
+            or sname == ".data" or sname.startswith(".data.")
+        )
+    ]
+
     out = subprocess.check_output([objdump, "-dr", unstripped], text=True)
     cur_sec = ".text"
     cur_fn = None
@@ -2200,7 +2923,7 @@ def scan_binary(spec: str) -> int:
     funcs = []
     cur_instrs = []
     raw_literal_words = {}
-    reloc_addrs = {}
+    disasm_relocs = {}
 
     for line in out.splitlines():
         msec = re.match(r"^Disassembly of section ([^:]+):$", line)
@@ -2221,7 +2944,9 @@ def scan_binary(spec: str) -> int:
             continue
         mrel = RE_RELOC.match(line)
         if mrel:
-            reloc_addrs.setdefault(cur_sec, set()).add(int(mrel.group(1), 16))
+            disasm_relocs.setdefault(cur_sec, {})[int(mrel.group(1), 16)] = (
+                mrel.group(2), mrel.group(3) or ""
+            )
             continue
         if cur_fn is None:
             continue
@@ -2232,8 +2957,9 @@ def scan_binary(spec: str) -> int:
         if not re.fullmatch(r"[0-9a-fA-F]+", addr_tok):
             continue
         addr = int(addr_tok, 16)
-        hex_toks = parts[1].split()
-        insn_size = sum(len(t) // 2 for t in hex_toks if re.fullmatch(r"[0-9a-fA-F]+", t))
+        hex_toks = [t for t in parts[1].split() if re.fullmatch(r"[0-9a-fA-F]+", t)]
+        insn_size = sum(len(t) // 2 for t in hex_toks)
+        is_thumb = (len(hex_toks) == 2) or (len(hex_toks) == 1 and len(hex_toks[0]) == 4)
         ins = parts[2].strip()
         if insn_size == 0:
             insn_size = 4 if ins == ".word" else (2 if ins == ".short" else (1 if ins == ".byte" else 4))
@@ -2253,16 +2979,20 @@ def scan_binary(spec: str) -> int:
                 val = int(mw.group(1), 16) & 0xFFFFFFFF
                 if val != 0:
                     raw_literal_words[(cur_sec, addr)] = val
-        cur_instrs.append((addr, ins, ops, comment, insn_size))
+        cur_instrs.append((addr, ins, ops, comment, insn_size, is_thumb))
 
     if cur_fn is not None:
         funcs.append((cur_sec, cur_fn_addr, cur_fn, cur_instrs))
 
+    # Merge objdump -dr relocations into all_relocs so both code & data relocs are complete.
+    for rsec, rmap in disasm_relocs.items():
+        all_relocs.setdefault(rsec, {}).update(rmap)
+
     # Exclude any .word literal-pool entry overlapping a relocation in its section (R4-F3).
     literal_words = {}
     for (sec, addr), val in raw_literal_words.items():
-        sec_relocs = reloc_addrs.get(sec)
-        if sec_relocs and any((addr + off) in sec_relocs for off in range(4)):
+        sec_rmap = all_relocs.get(sec)
+        if sec_rmap and any((addr + off) in sec_rmap for off in range(4)):
             continue
         literal_words[(sec, addr)] = val
 
@@ -2270,8 +3000,11 @@ def scan_binary(spec: str) -> int:
     results = []
     frames = {}
     for sec, fn_addr, fn, instrs in funcs:
-        sec_relocs = reloc_addrs.get(sec, set())
-        sz = analyze_function(label, fn, sec, fn_addr, instrs, literal_words, sec_relocs)
+        sec_rmap = all_relocs.get(sec, {})
+        sz = analyze_function(
+            label, fn, sec, fn_addr, instrs, literal_words, sec_rmap,
+            all_relocs, sym_table, sections, data_sections, is_et_rel,
+        )
         key = (sec, fn_addr, fn)
         frames[key] = sz
         results.append((sec, fn_addr, fn, sz))
