@@ -255,7 +255,8 @@ static inline int bt10_sta_mld(const sta_info_t *v)
 	       bt10_mac(&v->peer_mld);
 }
 
-static inline int bt10_mlo_sta_unassoc_ok(const char *ifname, const struct ether_addr *ea)
+static inline int bt10_mlo_sta_unassoc_ok_ex(const char *ifname, const struct ether_addr *ea,
+					     int require_zero_mld)
 {
 	static union { sta_info_t v; char data[2048]; } b;
 	char dev[16];
@@ -276,9 +277,19 @@ static inline int bt10_mlo_sta_unassoc_ok(const char *ifname, const struct ether
 	    b.v.len >= offsetof(sta_info_t, ea) + sizeof(b.v.ea) &&
 	    b.v.len <= sizeof(b) &&
 	    bt10_eq(&b.v.ea, &addr) &&
-	    !(b.v.flags & WL_STA_ASSOC))
+	    !(b.v.flags & WL_STA_ASSOC)) {
+		if (require_zero_mld &&
+		    b.v.len >= offsetof(sta_info_t, peer_mld) + sizeof(b.v.peer_mld) &&
+		    !bt10_zero_ea(&b.v.peer_mld))
+			return 0;
 		return 1;
+	}
 	return 0;
+}
+
+static inline int bt10_mlo_sta_unassoc_ok(const char *ifname, const struct ether_addr *ea)
+{
+	return bt10_mlo_sta_unassoc_ok_ex(ifname, ea, 0);
 }
 
 static inline int bt10_mlo_local_ex(wl_mlo_info_v1_t *m, wl_mlo_info_v1_t *aux,
@@ -681,8 +692,12 @@ static inline int bt10_mlo_consistent(const struct bt10_mlo_group *g,
 	return 1;
 }
 
-/* Strict Fail-Closed exemption predicate for a single benign pre-allocated
- * unassociated standby STA SCB on impl103 (Branch A: 1A/1E, Branch B: 1B).
+/* Strict Fail-Closed exemption predicate for a single benign pre-allocated or
+ * teardown-inactive unassociated standby STA SCB on impl103:
+ *   Branch A (prealloc_mld_scb, 1A/1E): peer_mld == g->mld, non-colliding EA
+ *   Branch B (zero_init_scb / teardown_inactive, 1B / wsec_key stub): all 8
+ *     MLD metadata fields strictly zero + legal 14-bit STA AID (0..2007, high
+ *     2 bits zero); allows q->ea == g->mld or member BSSID.
  * Never exempts AP mode, non-matching self_mld/MLI, multi-row tables,
  * aid14/link_id/assoc mismatches, or any associated/unverified sta_info. */
 static inline int bt10_mlo_nonmember_sta_row_benign(
@@ -696,12 +711,15 @@ static inline int bt10_mlo_nonmember_sta_row_benign(
 	char **dev,
 	const wl_mlo_scb_info_v1_t *q)
 {
-	unsigned s_star;
-	int branch_a, branch_b, k;
+	unsigned s_star, nl;
+	int branch_a = 0, branch_b, member_ea_hit = 0, k;
 	/* P1: strictly non-member STA radio with valid associated anchor */
-	if (!g || !m || !aux || !l || !dev || !q || anchor < 0 || g->issue[anchor] || !g->present[anchor])
+	if (!g || !m || !aux || !l || !dev || !q ||
+	    anchor < 0 || anchor >= BT10_MLO_MAX ||
+	    g->issue[anchor] || !g->present[anchor])
 		return 0;
-	if (l->mode != WL_MLO_LINK_MODE_STA || l->bsscfg_unit != 0)
+	if (l->mode != WL_MLO_LINK_MODE_STA || l->bsscfg_unit != 0 ||
+	    l->wlc_unit >= BT10_MLO_MAX || l->link_id >= 8)
 		return 0;
 	if (!assoc_mask || (assoc_mask & (1u << l->link_id)))
 		return 0;
@@ -713,33 +731,44 @@ static inline int bt10_mlo_nonmember_sta_row_benign(
 	/* P2: hard-locked local MLD identity (chspec drift allowed only here) */
 	if (!bt10_mlo_local_ex(m, aux, l, 1))
 		return 0;
-	/* P3: legal unicast EA distinct from self, MLD and all member EAs */
-	if (!bt10_mac(&q->ea) || bt10_mlo_self(m, &q->ea) || bt10_mlo_self(aux, &q->ea) ||
-	    bt10_eq(&q->ea, &g->mld))
+	/* P3-common: legal unicast EA distinct from local self/link addresses */
+	if (!bt10_mac(&q->ea) || bt10_mlo_self(m, &q->ea) || bt10_mlo_self(aux, &q->ea))
 		return 0;
-	for (k = 0; k < m->num_links; k++) {
-		if ((g->present[k] || g->verified[k]) && bt10_mac(&g->peer[k].ea) &&
-		    bt10_eq(&q->ea, &g->peer[k].ea))
-			return 0;
-		if (known && bt10_mac(&known[m->mli[k].wlc_unit]) &&
-		    bt10_eq(&q->ea, &known[m->mli[k].wlc_unit]))
-			return 0;
-	}
-	/* Branch A (1A / 1E) vs Branch B (1B) mutually exclusive signatures */
-	branch_a = bt10_eq(&q->peer_mld_addr, &g->mld) &&
-		(q->assoc_linkid_bmp == 0 || q->assoc_linkid_bmp == assoc_mask) &&
-		!(q->assoc_linkid_bmp & (1u << l->link_id)) &&
-		(q->active_link_map == 0 || q->active_link_map == g->peer[anchor].active_link_map) &&
-		!(q->active_link_map & (1u << l->link_id)) &&
-		(q->scb_link_id == s_star || (q->assoc_linkid_bmp == 0 && q->scb_link_id == 0)) &&
-		(((q->aid & 0x3fff) == 0) || (((q->aid ^ g->peer[anchor].aid) & 0x3fff) == 0));
+	/* Branch B (zero_init_scb / teardown_inactive): all 8 MLD metadata fields
+	 * zero + legal IEEE 802.11 14-bit STA AID (0..2007, high 2 bits zero). */
 	branch_b = bt10_zero_ea(&q->peer_mld_addr) &&
-		q->aid == 0 && q->assoc_linkid_bmp == 0 &&
-		q->active_link_map == 0 && q->scb_link_id == 0;
+		q->scb_link_id == 0 && q->assoc_linkid_bmp == 0 &&
+		q->active_link_map == 0 && q->mode == 0 &&
+		q->eml_bitmap == 0 && q->tid_map == 0 &&
+		q->ttlm[0] == 0 && q->ttlm[1] == 0 &&
+		(q->aid & 0xc000u) == 0 && (q->aid & 0x3fffu) <= 2007u;
+	/* Branch A (prealloc_mld_scb, 1A / 1E): retains strict EA non-collision */
+	if (!branch_b) {
+		member_ea_hit = bt10_eq(&q->ea, &g->mld);
+		nl = m->num_links <= BT10_MLO_MAX ? m->num_links : BT10_MLO_MAX;
+		for (k = 0; !member_ea_hit && k < (int)nl; k++) {
+			unsigned ku = m->mli[k].wlc_unit;
+			if ((g->present[k] || g->verified[k]) && bt10_mac(&g->peer[k].ea) &&
+			    bt10_eq(&q->ea, &g->peer[k].ea))
+				member_ea_hit = 1;
+			else if (known && ku < BT10_MLO_MAX && bt10_mac(&known[ku]) &&
+				 bt10_eq(&q->ea, &known[ku]))
+				member_ea_hit = 1;
+		}
+		if (member_ea_hit)
+			return 0;
+		branch_a = bt10_eq(&q->peer_mld_addr, &g->mld) &&
+			(q->assoc_linkid_bmp == 0 || q->assoc_linkid_bmp == assoc_mask) &&
+			!(q->assoc_linkid_bmp & (1u << l->link_id)) &&
+			(q->active_link_map == 0 || q->active_link_map == g->peer[anchor].active_link_map) &&
+			!(q->active_link_map & (1u << l->link_id)) &&
+			(q->scb_link_id == s_star || (q->assoc_linkid_bmp == 0 && q->scb_link_id == 0)) &&
+			(((q->aid & 0x3fff) == 0) || (((q->aid ^ g->peer[anchor].aid) & 0x3fff) == 0));
+	}
 	if (!branch_a && !branch_b)
 		return 0;
 	/* P6: independent read-only sta_info check ONLY after P1..P5 pass */
-	return bt10_mlo_sta_unassoc_ok(dev[l->wlc_unit], &q->ea);
+	return bt10_mlo_sta_unassoc_ok_ex(dev[l->wlc_unit], &q->ea, branch_b ? 1 : 0);
 }
 
 /* Exactly one anchor is supplied: a reported MLD/EA or known EAs by unit.

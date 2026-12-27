@@ -27,6 +27,7 @@ enum scenario {
 	TID_DEFAULT,MLD_FAULT_DIFF_EA,
 	TWO_LINK_MLO,TWO_LINK_PAP_NONZERO,TWO_LINK_EIO,TWO_LINK_IN_MASK,
 	TWO_LINK_STRAY_MSI,TWO_LINK_BAD_EA_MSI,TWO_LINK_STRAY_STA,TWO_LINK_MLO_1C,TWO_LINK_DIRTY_1C,
+	CAP_AP_ZOMBIE_ROW_FAIL_CLOSED,
 	RADIO2_OFF_DOWN,RADIO2_OFF_UP_ADV,RADIO2_OFF_IN_ASSOC,RADIO2_OFF_PAP_NONZERO,
 	IFACE0_DOWN_FALLBACK,IFACE0_DOWN_REQUIRED,IFACE2_DRVINFO_FAIL,ALL_RADIOS_OFF,
 	P5B_NON_U0_PRIM_S1,P5B_NON_U0_PRIM_S2,P5B_NON_U0_NO_PAP,P5B_DISCONNECTED_ALL,
@@ -34,7 +35,7 @@ enum scenario {
 	D3_4_EMPTY_CFG_ALIAS_01,D3_4_EMPTY_CFG_ALIAS_12,D3_4_EMPTY_CFG_ALIAS_02
 };
 static enum scenario which;
-static int is_two_link(void) { return which >= TWO_LINK_MLO && which <= TWO_LINK_DIRTY_1C; }
+static int is_two_link(void) { return which >= TWO_LINK_MLO && which <= CAP_AP_ZOMBIE_ROW_FAIL_CLOSED; }
 static int is_d3_4(void) {
 	return which >= D3_4_EMPTY_CFG_ALIAS_01 && which <= D3_4_EMPTY_CFG_ALIAS_02;
 }
@@ -282,7 +283,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 				is_p5b() ? (u != 0) :
 				is_d3_4() ? (u != d3_4_unassoc_unit()) :
 				(!is_two_link() || u < 2 || which == TWO_LINK_STRAY_MSI ||
-				 which == TWO_LINK_BAD_EA_MSI || which == TWO_LINK_DIRTY_1C);
+				 which == TWO_LINK_BAD_EA_MSI || which == TWO_LINK_DIRTY_1C ||
+				 which == CAP_AP_ZOMBIE_ROW_FAIL_CLOSED);
 			m->no_of_mlo_scb = (which == TWO_LINK_MLO_1C && u == 2) ? 2 : (has_row ? 1 : 0);
 			m->len = offsetof(bdr_info,msi) + m->no_of_mlo_scb * sizeof(bdr_row);
 			for (int i=0;i<3;i++) {
@@ -292,6 +294,11 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 			}
 			if (has_row) {
 				bdr_row *p=&m->msi[0];
+				if (which == CAP_AP_ZOMBIE_ROW_FAIL_CLOSED && u == 2) {
+					memset(p,0,sizeof(*p));
+					p->ea=mld; p->aid=0x022c; p->amt_idx=27;
+					return 0;
+				}
 				if (which == TWO_LINK_DIRTY_1C && u == 2) {
 					memset(p,0,sizeof(*p));
 					p->aid=42; p->assoc_linkid_bmp=3; p->scb_link_id=2;
@@ -525,6 +532,7 @@ int main(void)
 		{TWO_LINK_MLO,0,"status=not-in-mlo"},
 		{TWO_LINK_MLO_1C,0,"status=not-in-mlo"},
 		{TWO_LINK_DIRTY_1C,1,"RADIO done GETs="},
+		{CAP_AP_ZOMBIE_ROW_FAIL_CLOSED,1,"RADIO done GETs="},
 		{TWO_LINK_PAP_NONZERO,1,"RADIO done GETs="},
 		{TWO_LINK_EIO,1,"RADIO done GETs="},
 		{TWO_LINK_IN_MASK,1,"RADIO done GETs="},
@@ -580,8 +588,13 @@ int main(void)
 			assert(strstr(s,"TID id=2 tid_ul=0xff tid_dl=0xff MSI_rows=0 differing_masks=0 scope=bss"));
 			assert(strstr(s,"RADIO done GETs=") && strstr(s," partial=0\n"));
 		}
-		if (cases[i].id==TWO_LINK_BAD_EA_MSI || cases[i].id==TWO_LINK_DIRTY_1C)
-			assert(!strstr(s,"status=not-in-mlo"));
+		if (cases[i].id==TWO_LINK_BAD_EA_MSI || cases[i].id==TWO_LINK_DIRTY_1C ||
+		    cases[i].id==CAP_AP_ZOMBIE_ROW_FAIL_CLOSED) {
+			assert(!strstr(s,"status=not-in-mlo") && !strstr(s,"STANDBY table=2"));
+			if (cases[i].id==CAP_AP_ZOMBIE_ROW_FAIL_CLOSED)
+				assert(strstr(s,"MSI table=2 row=0 ") && strstr(s,"aid=0x022c amt=27 ") &&
+				       strstr(s," partial=1\n"));
+		}
 		if (cases[i].id==P5B_NON_U0_PRIM_S1) {
 			assert(strstr(s,"SELECT u=0 ") && strstr(s,"status=not-in-mlo") &&
 			       strstr(s,"TID_GET u=1 ") && strstr(s," partial=0\n"));

@@ -355,8 +355,10 @@ static unsigned bdr_peer_assoc_mask(void)
 
 static int bdr_has_msi_for_mld(int u)
 {
+	if (u < 0 || u >= 3) return 1;
+	int prim = (bdr.primary >= 0 && bdr.primary < 3) ? bdr.primary : -1;
 	bdr_info *m = bdr.tab[u].m;
-	bdr_info *root = bdr.primary >= 0 ? bdr.tab[bdr.primary].m : NULL;
+	bdr_info *root = prim >= 0 ? bdr.tab[prim].m : NULL;
 	if (!m || !root || !bdr_valid(&bdr.mld)) return 1;
 	for (int j = 0; j < m->no_of_mlo_scb; j++) {
 		bdr_row *p = &m->msi[j];
@@ -364,6 +366,7 @@ static int bdr_has_msi_for_mld(int u)
 		if (!bdr_valid(&p->ea) ||
 		    bdr_eq(&p->peer_mld_addr, &bdr.mld) ||
 		    bdr_eq(&p->ea, &bdr.mld) ||
+		    bdr_target(&p->ea) ||
 		    (bdr_valid(&bdr.cfg[u]) && bdr_eq(&p->ea, &bdr.cfg[u])))
 			return 1;
 	}
@@ -803,8 +806,11 @@ static int bdr_primary_scb_id(void)
 
 static void bdr_rows(int table)
 {
-	bdr_info *m=bdr.tab[table].m,*root=bdr.tab[bdr.primary].m;
+	if (table < 0 || table >= 3) return;
+	int prim = (bdr.primary >= 0 && bdr.primary < 3) ? bdr.primary : -1;
+	bdr_info *m=bdr.tab[table].m,*root=prim>=0?bdr.tab[prim].m:NULL;
 	int hits[3]={0},rows=0,primary_id=bdr_primary_scb_id();
+	int standby=bdr.not_in_mlo[table]!=0;
 	if (!m) return;
 	bdr_put("TABLE u=%d primary_self=%s\n",table,!root ||
 		!bdr_valid(&root->self_mld_addr) || !bdr_valid(&m->self_mld_addr)?"unknown":
@@ -819,6 +825,10 @@ static void bdr_rows(int table)
 			table,j,p->scb_link_id,BDR_STR(&p->ea),BDR_STR(&p->peer_mld_addr),
 			bdr_kind(&p->peer_mld_addr),p->aid,p->amt_idx,p->mode,p->assoc_linkid_bmp,p->active_link_map,
 			p->eml_bitmap,p->tid_map,p->ttlm[EHT_TID_MAP_DIR_UPLINK],p->ttlm[EHT_TID_MAP_DIR_DNLINK]);
+		if (standby) {
+			bdr_put(" STANDBY table=%d row=%d status=not_in_mlo\n",table,j);
+			continue;
+		}
 		for (int u=0;u<3;u++) {
 			struct bdr_table *t=&bdr.tab[u];
 			if (!bdr_valid(&t->sta.ea) || !bdr_eq(&t->sta.ea,&p->ea)) continue;

@@ -196,6 +196,15 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 				if (aux_pair==2) response->msi[1].ttlm[0]=SH_LIMIT;
 				if (aux_pair==3) response->msi[0].active_link_map=7;
 				if (aux_pair==4) response->msi[1].peer_mld_addr.octet[5]++;
+				if (aux_pair==5 || aux_pair==6) {
+					/* CAP_AP_ZOMBIE_ROW_FAIL_CLOSED: Report C teardown_inactive stub on CAP AP wl2 */
+					response->no_of_mlo_scb=1;
+					memset(&response->msi[0],0,sizeof(response->msi[0]));
+					response->msi[0].ea=(aux_pair==5)?stats.mld_addr:stations[1].ea;
+					response->msi[0].aid=0x022c;
+					response->msi[0].amt_idx=27;
+					response->len=offsetof(wl_mlo_info_v1_t,msi)+sizeof(*response->msi);
+				}
 			}
 			if (triage) {
 				response->no_of_mlo_scb=1;
@@ -2046,7 +2055,7 @@ static void paired_proofs(void)
 		repeat(5);
 		assert(!n->control && !calls && !n->owned && peer_calls==5);
 	}
-	for (int i=1;i<=4;i++) {
+	for (int i=1;i<=6;i++) {
 		n=pair_on(3,2);
 		aux_pair=i;
 		repeat(2);

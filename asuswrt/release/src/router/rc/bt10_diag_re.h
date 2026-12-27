@@ -258,6 +258,7 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
 static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *parent_mld)
 {
     static struct bdr_station s;
+    if(u<0 || u>=3) return -1;
     struct bdr_table *t=&bdr.tab[u];
     bdr_info *m=(void *)t->raw.bytes;
     int rc=bdr_mlo(u,NULL,m,sizeof(t->raw)), err=errno;
@@ -334,29 +335,39 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
             fprintf(out,"RE_STANDBY unit=%d state=conflict reason=local_mld_mismatch\n",u);
             return -1;
         }
-        if(!bdr_valid(&sole->ea) || bdr_local(&sole->ea) || bdr_eq(&sole->ea,parent_mld)){
+        if(!bdr_valid(&sole->ea) || bdr_local(&sole->ea)){
             fprintf(out,"RE_STANDBY unit=%d state=conflict reason=invalid_or_local_ea\n",u);
             return -1;
         }
-        for(int k=0;k<3;k++){
-            if((p->connected&(1u<<k)) && bdr_valid(&p->bssid[k]) && bdr_eq(&sole->ea,&p->bssid[k])){
-                fprintf(out,"RE_STANDBY unit=%d state=conflict reason=member_ea_collision\n",u);
+        int branch_b = bdr_zero(&sole->peer_mld_addr) &&
+            sole->scb_link_id==0 && sole->assoc_linkid_bmp==0 &&
+            sole->active_link_map==0 && sole->mode==0 &&
+            sole->eml_bitmap==0 && sole->tid_map==0 &&
+            sole->ttlm[0]==0 && sole->ttlm[1]==0 &&
+            (sole->aid & 0xc000u)==0 && (sole->aid & 0x3fffu)<=2007u;
+        int branch_a = 0;
+        if(!branch_b){
+            if(bdr_eq(&sole->ea,parent_mld)){
+                fprintf(out,"RE_STANDBY unit=%d state=conflict reason=parent_mld_ea_collision\n",u);
                 return -1;
             }
-        }
-        int branch_a = bdr_eq(&sole->peer_mld_addr,parent_mld) &&
-            (sole->assoc_linkid_bmp==0 || sole->assoc_linkid_bmp==assoc_mask) &&
-            !(sole->assoc_linkid_bmp & (1u << uid)) &&
-            (sole->active_link_map==0 || sole->active_link_map==active_anchor) &&
-            !(sole->active_link_map & (1u << uid)) &&
-            (sole->scb_link_id==s_star || (sole->assoc_linkid_bmp==0 && sole->scb_link_id==0)) &&
-            (((sole->aid & 0x3fff)==0) || (((sole->aid ^ aid_anchor) & 0x3fff)==0));
-        int branch_b = bdr_zero(&sole->peer_mld_addr) &&
-            sole->aid==0 && sole->assoc_linkid_bmp==0 &&
-            sole->active_link_map==0 && sole->scb_link_id==0;
-        if(!branch_a && !branch_b){
-            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=row_signature_mismatch\n",u);
-            return -1;
+            for(int k=0;k<3;k++){
+                if((p->connected&(1u<<k)) && bdr_valid(&p->bssid[k]) && bdr_eq(&sole->ea,&p->bssid[k])){
+                    fprintf(out,"RE_STANDBY unit=%d state=conflict reason=member_ea_collision\n",u);
+                    return -1;
+                }
+            }
+            branch_a = bdr_eq(&sole->peer_mld_addr,parent_mld) &&
+                (sole->assoc_linkid_bmp==0 || sole->assoc_linkid_bmp==assoc_mask) &&
+                !(sole->assoc_linkid_bmp & (1u << uid)) &&
+                (sole->active_link_map==0 || sole->active_link_map==active_anchor) &&
+                !(sole->active_link_map & (1u << uid)) &&
+                (sole->scb_link_id==s_star || (sole->assoc_linkid_bmp==0 && sole->scb_link_id==0)) &&
+                (((sole->aid & 0x3fff)==0) || (((sole->aid ^ aid_anchor) & 0x3fff)==0));
+            if(!branch_a){
+                fprintf(out,"RE_STANDBY unit=%d state=conflict reason=row_signature_mismatch\n",u);
+                return -1;
+            }
         }
         memset(&s,0,sizeof(s));
         if(bdr_station_read(u,&sole->ea,"MSI",&s)){
@@ -366,7 +377,9 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
         int unassoc = bdr_not_found(s.rc,s.err) ||
             (s.rc==0 && s.version==WL_STA_VER_8 &&
              s.length>=offsetof(sta_info_t,ea)+sizeof(s.v.ea) && s.length<=2048 &&
-             bdr_eq(&s.v.ea,&sole->ea) && !(s.v.flags & WL_STA_ASSOC));
+             bdr_eq(&s.v.ea,&sole->ea) && !(s.v.flags & WL_STA_ASSOC) &&
+             (!branch_b || s.v.len<offsetof(sta_info_t,peer_mld)+sizeof(s.v.peer_mld) ||
+              bdr_zero(&s.v.peer_mld)));
         if(!unassoc){
             fprintf(out,"RE_STANDBY unit=%d state=conflict reason=sta_unverified\n",u);
             return -1;
@@ -374,7 +387,7 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
         p->msi_checked_empty|=1u<<u;
         bdr.not_in_mlo[u]=1;
         fprintf(out,"RE_STANDBY unit=%d state=benign_unassoc reason=%s\n",
-                u,branch_a?"prealloc_mld_scb":"zero_init_scb");
+                u,branch_a?"prealloc_mld_scb":(sole->aid==0?"zero_init_scb":"teardown_inactive"));
         return 0;
     }
 

@@ -48,7 +48,7 @@ enum test {
     T04_NON_U0_S1,T04_NON_U0_S2,
     T06_SELF_MLD_TAMPER,T06_INACTIVE_WITH_ROW,T06_FOREIGN_M,
     T06_MCAST_EA,T06_LOCAL_EA,T06_PARENT_MLD_EA,
-    T07_AID14_MISMATCH,T07_1B_NONZERO_AID,
+    T07_AID14_MISMATCH,T07_1B_AID_HIGHBITS,T07_1B_AID_OOB,
     T08_WRONG_SID2,T08_ASSOC_SELF_BIT,T08_ACTIVE_SELF_BIT,
     T09_STA_ASSOC_SET,T09_STA_EIO,T09_STA_GENERIC_NEG1,
     T10_TWO_NONZERO_ROWS,T10_CROSS_RADIO_EA_C2,
@@ -56,6 +56,14 @@ enum test {
     T13_T14_TID_ISOLATION,
     T15_EVIDENCE_C1,T15_EVIDENCE_C2,T15_EVIDENCE_C3,T15_EVIDENCE_C4,
     T15_EVIDENCE_C5_AID,T15_EVIDENCE_C5_ASSOC,
+    /* asus-2026.15 Stage 2 Report C golden + teardown_inactive adversarial matrix */
+    REPORT_C_GOLDEN_RE,REPORT_C_GOLDEN_EFAULT,REPORT_C_MEMBER1_EA,
+    REPORT_C_PREV_2G_EA,REPORT_C_NON_U0_S1_TEARDOWN,
+    TEARDOWN_TTLM_NONZERO,TEARDOWN_MODE_NONZERO,TEARDOWN_EML_NONZERO,
+    TEARDOWN_TID_MAP_NONZERO,TEARDOWN_SID_NONZERO,
+    TEARDOWN_LOCAL_EA,TEARDOWN_MCAST_EA,TEARDOWN_ZERO_EA,
+    TEARDOWN_TWO_ROWS,
+    TEARDOWN_STA_ASSOC,TEARDOWN_STA_NONZERO_MLD,TEARDOWN_STA_EIO,
     /* asus-2026.14 Stage R1-BE regressions */
     POC_B1A_DIRTY_1C,POC_B1B_INACTIVE_ZERO_ROW,POC_B1B_INACTIVE_LINKS_NONZERO,
     POC_B2_C2_BEFORE_MEMBER_FALLBACK,POC_B2_CLEAN_MEMBER_FALLBACK,
@@ -77,8 +85,15 @@ static int is_r5_scn(void) {
 static int is_mli2_healthy_scn(void) {
     return scenario == HEALTHY_2OF3_MLI2_RADIO2_OFF || scenario == HEALTHY_2OF3_MLI2_BSS2_OFF;
 }
+static int is_report_c_scn(void) {
+    return scenario >= REPORT_C_GOLDEN_RE && scenario <= TEARDOWN_STA_EIO;
+}
+static int is_report_c_mac_scn(void) {
+    return scenario >= REPORT_C_GOLDEN_RE && scenario <= REPORT_C_PREV_2G_EA;
+}
 static int is_t04_scn(void) {
     return scenario == T04_NON_U0_S1 || scenario == T04_NON_U0_S2 ||
+           scenario == REPORT_C_NON_U0_S1_TEARDOWN ||
            scenario == POC_B2_C2_BEFORE_MEMBER_FALLBACK ||
            scenario == POC_B2_CLEAN_MEMBER_FALLBACK;
 }
@@ -190,6 +205,16 @@ static bdr_mac addr(int id)
     bdr_mac a={{2,3,4,5,6,(uint8_t)id}};
     return a;
 }
+static bdr_mac rc_mac(uint8_t last_byte)
+{
+    bdr_mac a={{0x02,0xaa,0xbb,0xcc,0x95,last_byte}};
+    return a;
+}
+static bdr_mac re_peer_mac(int u)
+{
+    if(is_report_c_mac_scn()) return rc_mac(u==0?0x18:u==1?0x14:0x10);
+    return addr(16+u);
+}
 static int unit_of(const char *dev)
 {
     assert(!strncmp(dev,"wl",2) && dev[2]>='0' && dev[2]<='2' && !dev[3]);
@@ -257,6 +282,7 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
             scenario==TWO_LINK_ZERO_PEER_OTHER_EA_MSI_RE) && u==2) return -1;
         if((scenario==MSI_FALLBACK || scenario==MSI_FALLBACK_LOCAL) && u==1) return -1;
         if(scenario==INVALID_BSSID && u==1){ memset(buf,0xff,6);return 0; }
+        if(is_report_c_mac_scn()){ *(bdr_mac *)buf=re_peer_mac(u); return 0; }
         *(bdr_mac *)buf=addr(scenario==UNSTABLE && u==1 && bssid_count[u]>1?88:16+u);
         return 0;
     case WLC_GET_ASSOCLIST:
@@ -287,6 +313,12 @@ int wl_ioctl(char *dev,int cmd,void *buf,int len)
         *(int *)buf=2400;
         return 0;
     case WLC_GET_RSSI:
+        if(is_report_c_mac_scn()){
+            bdr_mac exp=re_peer_mac(u);
+            assert(!memcmp(&((scb_val_t *)buf)->ea,&exp,6));
+            ((scb_val_t *)buf)->val=u==0?-55:-38;
+            return 0;
+        }
         assert(((scb_val_t *)buf)->ea.octet[5]==(scenario==MSI_FALLBACK_LOCAL && u==1 ? 66 : 16+u));
         ((scb_val_t *)buf)->val=-47;
         return 0;
@@ -314,33 +346,52 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
             (scenario==T12_RE_1OF3_DEGRADED && (u==1 || u==2)) ||
             (!is_t04_scn() && scenario!=T12_RE_1OF3_DEGRADED && u==2))){
             assert(size==6);
-            int expected_id = (scenario==T12_RE_1OF3_DEGRADED && u==1) ? 27 : 28;
-            assert(((unsigned char *)req)[5]==expected_id);
+            bdr_mac exp_ea;
+            if(is_report_c_mac_scn()){
+                exp_ea = scenario==REPORT_C_MEMBER1_EA ? rc_mac(0x14) :
+                         scenario==REPORT_C_PREV_2G_EA ? rc_mac(0x10) : rc_mac(0x18);
+            } else if(scenario==REPORT_C_NON_U0_S1_TEARDOWN){
+                exp_ea = addr(17);
+            } else if(scenario>=TEARDOWN_TTLM_NONZERO && scenario<=TEARDOWN_STA_EIO){
+                exp_ea = addr(16);
+            } else {
+                int expected_id = (scenario==T12_RE_1OF3_DEGRADED && u==1) ? 27 : 28;
+                exp_ea = addr(expected_id);
+            }
+            assert(!memcmp(req,&exp_ea,6));
             sta_gets++;
-            if(scenario==T09_STA_EIO){ errno=EIO; return -EIO; }
+            if(scenario==T09_STA_EIO || scenario==TEARDOWN_STA_EIO){ errno=EIO; return -EIO; }
             if(scenario==T09_STA_GENERIC_NEG1){ errno=0; return -1; }
-            if(scenario==T09_STA_ASSOC_SET){
+            if(scenario==T09_STA_ASSOC_SET || scenario==TEARDOWN_STA_ASSOC){
                 v->ver=8; v->len=sizeof(*v); v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
-                v->aid=0xc02a; v->in=seconds; v->ea=addr(expected_id); v->peer_mld=addr(16);
+                v->aid=0xc02a; v->in=seconds; v->ea=exp_ea; v->peer_mld=addr(16);
                 return 0;
             }
-            if(scenario==T01_STANDBY_V8_UNASSOC){
-                v->ver=8; v->len=sizeof(*v); v->flags=0; v->ea=addr(expected_id);
+            if(scenario==TEARDOWN_STA_NONZERO_MLD){
+                v->ver=8; v->len=sizeof(*v); v->flags=0; v->ea=exp_ea; v->peer_mld=addr(16);
+                return 0;
+            }
+            if(scenario==T01_STANDBY_V8_UNASSOC || scenario==REPORT_C_GOLDEN_RE ||
+               scenario==REPORT_C_MEMBER1_EA || scenario==REPORT_C_PREV_2G_EA ||
+               scenario==REPORT_C_NON_U0_S1_TEARDOWN){
+                v->ver=8; v->len=sizeof(*v); v->flags=0; v->ea=exp_ea;
                 return 0;
             }
             if(scenario==T01_STANDBY_ENOENT){ errno=ENOENT; return -ENOENT; }
             errno=EFAULT; return -EFAULT;
         }
-        int want=(scenario==MSI_FALLBACK_LOCAL && u==1) ? 66 : 16+u;
-        assert(size==6 && ((unsigned char *)req)[5]==want);
+        bdr_mac want_ea = is_report_c_mac_scn() ? re_peer_mac(u) :
+                          addr((scenario==MSI_FALLBACK_LOCAL && u==1) ? 66 : 16+u);
+        assert(size==6 && !memcmp(req,&want_ea,6));
         if(u==2 && (scenario==ZERO_BSSID_STA_FAIL || scenario==ASSOC_EMPTY_STA_FAIL))
             return -1;
         sta_gets++;
         v->ver=8;v->len=sizeof(*v);v->flags=WL_STA_ASSOC|WL_STA_SCBSTATS;
-        v->aid=0xc02a;v->in=seconds;
-        v->ea=addr(want);
+        v->aid=is_report_c_mac_scn()?0x022d:0xc02a;v->in=seconds;
+        v->ea=want_ea;
         if(is_real_apsta()){
-            v->peer_mld=is_t04_scn() ? addr(17) : addr(16);
+            v->peer_mld=is_report_c_mac_scn() ? rc_mac(0x18) :
+                        is_t04_scn() ? addr(17) : addr(16);
             if(!u) v->rspec_map_aap[0]=EHT_RSPEC(11,2)|WL_RSPEC_BW_160MHZ|
                 EHT_GI_TO_RSPEC(WL_RSPEC_EHT_2x_LTF_GI_0_8us);
         }
@@ -363,7 +414,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         assert(size==4 && len==8192 && *(uint32_t *)req==SCB_BS_DATA_FLAG_NO_RESET);
         h->structure_version=SCB_BS_DATA_STRUCT_VERSION;
         h->structure_count=1;
-        h->structure_record[0].station_address=addr(16+u);
+        h->structure_record[0].station_address=re_peer_mac(u);
         c.throughput=4567890;c.acked=300;c.retry=12;c.airtime=80000;
         c.time_delta=1000000;c.txbw=3;c.txmcs=11;c.txnss=2;
         memcpy(&h->structure_record[0].station_counters,&c,sizeof(c));
@@ -378,19 +429,21 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         if(scenario==PARTIAL_INFO && u==2) return -1;
         if(scenario==ZERO_BSSID_MLO_FAIL && u==2) return -1;
         if(is_s14_scn()){
-            bdr_mac pmld = is_t04_scn() ? addr(17) : addr(16);
+            bdr_mac pmld = is_report_c_mac_scn() ? rc_mac(0x18) :
+                           is_t04_scn() ? addr(17) : addr(16);
             unsigned amap = is_t04_scn() ? 6 : scenario==T12_RE_1OF3_DEGRADED ? 1 : is_t15_scn() ? 7 : 3;
             unsigned sstar = (scenario==T04_NON_U0_S1 ||
+                              scenario==REPORT_C_NON_U0_S1_TEARDOWN ||
                               scenario==POC_B2_C2_BEFORE_MEMBER_FALLBACK ||
                               scenario==POC_B2_CLEAN_MEMBER_FALLBACK) ? 1 :
                              scenario==T04_NON_U0_S2 ? 2 : 0;
             int sb_u = is_t04_scn() ? 0 : 2;
             m->ver=1; m->num_links=3; m->enab=m->mlo_active=1;
-            m->self_mld_addr=addr(64);
+            m->self_mld_addr=is_report_c_mac_scn() ? rc_mac(0x09) : addr(64);
             for(int i=0;i<3;i++){
                 m->mli[i].wlc_unit=i; m->mli[i].link_id=i;
                 m->mli[i].mode=WL_MLO_LINK_MODE_STA;
-                m->mli[i].link_addr=addr(65+i);
+                m->mli[i].link_addr=is_report_c_mac_scn() ? rc_mac(i==0?0x09:i==1?0x04:0x00) : addr(65+i);
                 m->mli[i].chspec=i==0?0x7041:i==1?0xeb32:0x100b;
             }
             if(is_t15_scn()){
@@ -453,8 +506,28 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
                 if(scenario==T06_INACTIVE_WITH_ROW) m->mlo_active=0;
                 int idx = (scenario==T02_CHSPEC_1A_1C || scenario==T02_CHSPEC_1B_1C) ? 1 : 0;
                 m->no_of_mlo_scb = (scenario==T02_CHSPEC_1A_1C || scenario==T02_CHSPEC_1B_1C) ? 3 :
-                                   (scenario==T10_TWO_NONZERO_ROWS) ? 2 : 1;
+                                   (scenario==T10_TWO_NONZERO_ROWS || scenario==TEARDOWN_TWO_ROWS) ? 2 : 1;
                 bdr_row *s=&m->msi[idx];
+                if(is_report_c_scn()){
+                    memset(s,0,sizeof(*s));
+                    s->ea = scenario==REPORT_C_MEMBER1_EA ? rc_mac(0x14) :
+                            scenario==REPORT_C_PREV_2G_EA ? rc_mac(0x10) : pmld;
+                    s->aid = 0x022c;
+                    s->amt_idx = 27;
+                    if(scenario==TEARDOWN_TTLM_NONZERO) s->ttlm[0]=0xff;
+                    else if(scenario==TEARDOWN_MODE_NONZERO) s->mode=1;
+                    else if(scenario==TEARDOWN_EML_NONZERO) s->eml_bitmap=1;
+                    else if(scenario==TEARDOWN_TID_MAP_NONZERO) s->tid_map=1;
+                    else if(scenario==TEARDOWN_SID_NONZERO) s->scb_link_id=1;
+                    else if(scenario==TEARDOWN_LOCAL_EA) s->ea=addr(67);
+                    else if(scenario==TEARDOWN_MCAST_EA) s->ea=(bdr_mac){{0x01,0x00,0x5e,0x00,0x00,0x01}};
+                    else if(scenario==TEARDOWN_ZERO_EA) memset(&s->ea,0,6);
+                    else if(scenario==TEARDOWN_TWO_ROWS){
+                        m->msi[1]=*s; m->msi[1].ea=addr(29);
+                    }
+                    m->len=offsetof(bdr_info,msi)+m->no_of_mlo_scb*sizeof(bdr_row);
+                    return 0;
+                }
                 s->ea=addr(28); s->peer_mld_addr=pmld; s->aid=42;
                 s->scb_link_id=sstar; s->assoc_linkid_bmp=amap; s->active_link_map=amap;
                 s->ttlm[0]=s->ttlm[1]=(scenario==T13_T14_TID_ISOLATION)?0:255;
@@ -468,7 +541,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
                 else if(scenario==T06_LOCAL_EA){ s->ea=addr(67); }
                 else if(scenario==T06_PARENT_MLD_EA){ s->ea=pmld; }
                 else if(scenario==T07_AID14_MISMATCH){ s->aid=43; }
-                else if(scenario==T07_1B_NONZERO_AID){ memset(s,0,sizeof(*s)); s->ea=addr(28); s->aid=42; }
+                else if(scenario==T07_1B_AID_HIGHBITS){ memset(s,0,sizeof(*s)); s->ea=addr(28); s->aid=0xc22c; }
+                else if(scenario==T07_1B_AID_OOB){ memset(s,0,sizeof(*s)); s->ea=addr(28); s->aid=2008; }
                 else if(scenario==T08_WRONG_SID2){ s->scb_link_id=2; }
                 else if(scenario==T08_ASSOC_SELF_BIT){ s->assoc_linkid_bmp=7; }
                 else if(scenario==T08_ACTIVE_SELF_BIT){ s->active_link_map=7; }
@@ -480,7 +554,9 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
             }
             m->no_of_mlo_scb=1;
             bdr_row *s=&m->msi[0];
-            s->ea=addr(16+u); s->peer_mld_addr=pmld; s->aid=42;
+            s->ea=re_peer_mac(u); s->peer_mld_addr=pmld;
+            s->aid=is_report_c_mac_scn()?0x022d:42;
+            s->amt_idx=is_report_c_mac_scn()?26:0;
             s->scb_link_id=sstar; s->assoc_linkid_bmp=s->active_link_map=amap;
             s->ttlm[0]=s->ttlm[1]=255;
             m->len=offsetof(bdr_info,msi)+sizeof(bdr_row);
@@ -579,7 +655,7 @@ int wl_iovar_getbuf(char *dev,char *name,void *req,int size,void *out,int len)
         if(is_real_apsta()){
             if(scenario==STA_UNSUP){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
             int prim_u = is_t04_scn() ? 1 : 0;
-            unsigned prim_x = is_t04_scn() ? 17 : 16;
+            unsigned prim_x = is_report_c_mac_scn() ? 0x18 : is_t04_scn() ? 17 : 16;
             if(u!=prim_u){ errno=EOPNOTSUPP; return -EOPNOTSUPP; }
             if(x!=prim_x){ errno=EFAULT; return -EFAULT; }
             s->ver=2;s->len=sizeof(*s);
@@ -630,6 +706,14 @@ static void queue(void)
         if(scenario==UPLINK_WIRED) fputs("uplink dev=eth1 reason=wired detail=fdb\n",f);
         else if(scenario==UPLINK_ONBOARDING) fputs("uplink dev=none reason=onboarding detail=cfg_group_or_setup\n",f);
         else fputs("uplink dev=wl0 reason=mlo detail=msi_conflict\n",f);
+        assert(!fclose(f) && !chmod("queue",0600));
+        return;
+    }
+    if(is_report_c_mac_scn()){
+        fprintf(f,"uptime_ms=%ld ports=1\n",(seconds-1)*1000);
+        fputs("up dev=wl0 links=2 group=u02aabbcc9518-02aabbcc9518-3 state=regulating "
+            "coverage_pct=85 reason=hold dt_ms=2000 q_bytes=123 tx_bytes=144 rtt_us=2000 "
+            "active_mask=3 cov30=84 cov_n=8 share_pct=25 filled=0 direct=0 token=SECRET\n",f);
         assert(!fclose(f) && !chmod("queue",0600));
         return;
     }
@@ -823,8 +907,69 @@ int main(void)
     for(enum test sc=T06_SELF_MLD_TAMPER; sc<=T10_CROSS_RADIO_EA_C2; sc++){
         sample(sc,1,1,"RE_END partial=1");
         assert(strstr(report,"RE_STANDBY unit=2 state=conflict"));
+        if(sc==T06_PARENT_MLD_EA)
+            assert(strstr(report,"RE_STANDBY unit=2 state=conflict reason=parent_mld_ea_collision"));
         if(sc < T09_STA_ASSOC_SET || sc > T09_STA_GENERIC_NEG1)
             assert(sta_gets==2);
+    }
+
+    /* asus-2026.15 Stage 2: Report C golden snapshot (positive 4+1) & teardown_inactive
+     * red-team negatives (12 new + 2 rebaselined T07_1B_AID_HIGHBITS / T07_1B_AID_OOB above). */
+    for(int r=1;r<=3;r++){
+        sample(REPORT_C_GOLDEN_RE,r,0,"RE_END partial=0");
+        assert(sta_gets==3 &&
+               strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=teardown_inactive") &&
+               strstr(report,"RE_MSI unit=0 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=1") &&
+               strstr(report,"RE_MSI unit=1 EA_rows=1 duplicate_in_table=0 other_id=1 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=0") &&
+               strstr(report," MSI table=2 row=0 id=0 EA=02:AA:BB:CC:95:18 peer=00:00:00:00:00:00 peer_class=zero aid=0x022c amt=27 mode=0 assoc=0x00 active=0x00 eml=0x0 tid_map=0x00 tid_ul=0x00 tid_dl=0x00") &&
+               strstr(report," STANDBY table=2 row=0 status=not_in_mlo\n") &&
+               strstr(report," MSI table=2 target_rows=1 hits_u0_u1_u2=0/0/0\n") &&
+               !strstr(report,"MATCH target=u0 table=2") &&
+               strstr(report,"RE_BHD age_ms=") &&
+               strstr(report," total_ports=1 direction=up\n") &&
+               strstr(report,"RE_BHD selected_units=0x1 rejected_up=0\n") &&
+               strstr(report,"TID id=2 tid_ul=0xff tid_dl=0xff MSI_rows=0 differing_masks=0 scope=bss"));
+    }
+    sample(REPORT_C_GOLDEN_EFAULT,1,0,"RE_END partial=0");
+    assert(sta_gets==3 &&
+           strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=teardown_inactive") &&
+           strstr(report," STANDBY table=2 row=0 status=not_in_mlo\n") &&
+           strstr(report," MSI table=2 target_rows=1 hits_u0_u1_u2=0/0/0\n") &&
+           !strstr(report,"MATCH target=u0 table=2"));
+    sample(REPORT_C_MEMBER1_EA,1,0,"RE_END partial=0");
+    assert(sta_gets==3 &&
+           strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=teardown_inactive") &&
+           strstr(report," MSI table=2 row=0 id=0 EA=02:AA:BB:CC:95:14 peer=00:00:00:00:00:00 peer_class=zero aid=0x022c amt=27 ") &&
+           strstr(report," STANDBY table=2 row=0 status=not_in_mlo\n") &&
+           strstr(report," MSI table=2 target_rows=1 hits_u0_u1_u2=0/0/0\n") &&
+           !strstr(report,"MATCH target=u1 table=2"));
+    sample(REPORT_C_PREV_2G_EA,1,0,"RE_END partial=0");
+    assert(sta_gets==3 &&
+           strstr(report,"RE_STANDBY unit=2 state=benign_unassoc reason=teardown_inactive") &&
+           strstr(report," MSI table=2 target_rows=0 hits_u0_u1_u2=0/0/0\n"));
+    sample(REPORT_C_NON_U0_S1_TEARDOWN,1,0,"RE_END partial=0");
+    assert(sta_gets==3 &&
+           strstr(report,"RE_STANDBY unit=0 state=benign_unassoc reason=teardown_inactive") &&
+           strstr(report,"RE_MSI unit=1 EA_rows=1 duplicate_in_table=0 other_id=0 primary_id_hits=1 peer_not_parent_MLD=0 aid14_mismatch=0 same_group_and_id_other_EA=0 sibling_primary_id_rows=1") &&
+           strstr(report," STANDBY table=0 row=0 status=not_in_mlo\n") &&
+           strstr(report," MSI table=0 target_rows=1 hits_u0_u1_u2=0/0/0\n") &&
+           !strstr(report,"MATCH target=u1 table=0") &&
+           strstr(report,"RE_BHD selected_units=0x2"));
+    for(enum test sc=TEARDOWN_TTLM_NONZERO; sc<=TEARDOWN_STA_EIO; sc++){
+        sample(sc,1,1,"RE_END partial=1");
+        assert(strstr(report,"RE_STANDBY unit=2 state=conflict"));
+        assert(!strstr(report,"STANDBY table=2"));
+        if(sc < TEARDOWN_STA_ASSOC){
+            assert(sta_gets==2);
+            if(sc==TEARDOWN_LOCAL_EA || sc==TEARDOWN_MCAST_EA || sc==TEARDOWN_ZERO_EA)
+                assert(strstr(report,"reason=invalid_or_local_ea"));
+            else if(sc==TEARDOWN_TWO_ROWS)
+                assert(strstr(report,"reason=multiple_msi_rows"));
+            else
+                assert(strstr(report,"reason=parent_mld_ea_collision"));
+        } else {
+            assert(sta_gets==3);
+        }
     }
 
     /* T12: RE 1-of-3 single-link degradation with both wl1 & wl2 standby */

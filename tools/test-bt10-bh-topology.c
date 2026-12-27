@@ -188,7 +188,9 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 			memcpy(&v->ea,in,6);
 			if (standby_sta_mode==9) v->ea.octet[5]^=0x55;
 			v->flags=(standby_sta_mode==5)?(WL_STA_ASSOC|WL_STA_SCBSTATS):0;
-			v->aid=43; v->in=(uint32)s.now; v->peer_mld=mld;
+			v->aid=43; v->in=(uint32)s.now;
+			if (standby_sta_mode==5 || standby_sta_mode==10) v->peer_mld=mld;
+			else memset(&v->peer_mld,0,6);
 			return 0;
 		}
 		if (u==standby_u2 && standby2_sta_mode) {
@@ -1288,17 +1290,22 @@ int main(void)
 		standby_rows[0].ea = ea_standby; /* Form 1B on AP mode wl2 */
 		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
 
-		/* T07: Non-zero aid14 mismatch (555 != 554 -> 44 != 43) and Form 1B non-zero aid */
+		/* T07: Non-zero aid14 mismatch (44 != 43) and Branch B invalid AID (high bits / > 2007) */
 		init(1, 3);
 		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
 		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = peers[0];
 		fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
 		standby_u = 2; standby_sta_mode = 1; standby_nrows = 1;
 		standby_rows[0] = row; standby_rows[0].aid = 44; /* 44 != 43 */
-		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
 		memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
-		standby_rows[0].ea = ea_standby; standby_rows[0].aid = 43; /* Form 1B with non-zero aid */
-		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict"));
+		standby_rows[0].ea = ea_standby; standby_rows[0].aid = 0xc22c; /* Branch B high 2 bits set */
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0].aid = 2008; /* Branch B aid > 2007 OOB */
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
 
 		/* T08: Usurping non-primary scb_link_id=2 or assoc/active containing own bit */
 		standby_rows[0] = row; standby_rows[0].scb_link_id = 2;
@@ -1617,6 +1624,149 @@ int main(void)
 		id_order = assoc = active = omit = absent = split_bss = zero_scb = real_scb_err = 0;
 		shared_scb_id = -1;
 		puts("PASS asus-2026.14 Stage R1-BE topology: PoC A2a/A2b global_echo, PoC A1a/A1b 24B 1C + mlo_active=0, PoC A3 0-ioctl fast-fail, P6a/P6b/P6c CAP+RE 0-ioctl pregate");
+	}
+
+	/* asus-2026.15 Stage 2: Report C teardown_inactive positive (3) + adversarial
+	 * Fail-Closed negatives (14+ including CAP AP mode & 0-ioctl structural rejects). */
+	{
+		wl_mlo_scb_info_v1_t td;
+		mac_t rc_mld = {{0x02, 0xaa, 0xbb, 0xcc, 0x95, 0x18}};
+		mac_t rc_l1  = {{0x02, 0xaa, 0xbb, 0xcc, 0x95, 0x14}};
+		mac_t rc_l2  = {{0x02, 0xaa, 0xbb, 0xcc, 0x95, 0x10}};
+
+		/* T15_REPORT_C_GOLDEN_RE: RE 2-of-3 (wl0+wl1) + wl2 wsec_key/teardown stub
+		 * (EA=parent_mld, peer=0, aid=0x022c, amt=27, all 8 MLD fields 0). */
+		init(1, 3);
+		peers[0] = rc_mld; peers[1] = rc_l1; peers[2] = rc_l2;
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = rc_mld;
+		fail_bssid = 2; sta_list = 0; s.wl[1].idx = 0; s.wl[2].idx = 0;
+		standby_u = 2; standby_nrows = 1;
+		memset(&td, 0, sizeof(td));
+		td.ea = rc_mld; td.aid = 0x022c; td.amt_idx = 27;
+		standby_rows[0] = td;
+		/* Both v8 unassoc (peer_mld=0) and -EFAULT / -ENOENT succeed! */
+		standby_sta_mode = 4;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_sta_mode = 1;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_sta_mode = 2;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+
+		/* T15_REPORT_C_MEMBER1_EA: teardown row with member 1 EA or previous 2.4G BSSID */
+		standby_rows[0] = td; standby_rows[0].ea = rc_l1;
+		standby_sta_mode = 4;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_rows[0].ea = rc_l2;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+
+		/* Negatives on Report C teardown row: all structural rejects MUST have standby_sta_info_hits == 0 */
+		standby_sta_mode = 4;
+		/* 1-2: invalid AID high bits (0xc22c) & OOB (2008) */
+		standby_rows[0] = td; standby_rows[0].aid = 0xc22c;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].aid = 2008;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		/* 3-9: ttlm[0]/ttlm[1]/mode/eml/tid_map/scb_link_id/assoc/active non-zero */
+		standby_rows[0] = td; standby_rows[0].ttlm[0] = 0xff;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].ttlm[1] = 0xff;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].mode = 1;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].eml_bitmap = 1;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].tid_map = 1;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].scb_link_id = 1;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].assoc_linkid_bmp = 3;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].active_link_map = 3;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		/* 10-12: self/local/mcast/zero EA */
+		standby_rows[0] = td; standby_rows[0].ea = mac(44); /* self_mld */
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].ea = mac(102); /* local link_addr */
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].ea = (mac_t){{0x01, 0x00, 0x5e, 0x00, 0x00, 0x01}};
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; memset(&standby_rows[0].ea, 0, 6);
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		/* 13: two teardown rows */
+		standby_rows[0] = td; standby_rows[1] = td; standby_rows[1].ea = rc_l1;
+		standby_nrows = 2;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_nrows = 1;
+		/* 14-16: sta_info WL_STA_ASSOC=1, -EIO, and v8 unassoc with non-zero peer_mld */
+		standby_rows[0] = td;
+		standby_sta_mode = 5; standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 1);
+		standby_sta_mode = 6; standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 1);
+		standby_sta_mode = 10; standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 1);
+
+		/* T15_REPORT_C_NON_U0_PRIMARY: wl1+wl2 online, wl0 standby with teardown row */
+		init(1, 3);
+		id_order = 1; assoc = active = 6; omit = absent = 1; split_bss = 1;
+		shared_scb_id = 1; zero_scb = 1; real_scb_err = 1; mld = peers[1];
+		mlo_map_override = 1; s.primary = 1; fail_bssid = 0; sta_list = 0;
+		s.wl[0].idx = 0; s.wl[2].idx = 0;
+		standby_u = 0; standby_nrows = 1;
+		memset(&standby_rows[0], 0, sizeof(standby_rows[0]));
+		standby_rows[0].ea = mld; standby_rows[0].aid = 0x022c; standby_rows[0].amt_idx = 27;
+		standby_sta_mode = 4;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl1") &&
+		       ports[0].links == 2 && ports[0].active_mask == 6);
+		standby_sta_mode = 1;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl1") &&
+		       ports[0].links == 2 && ports[0].active_mask == 6);
+		mlo_map_override = -1;
+
+		/* CAP AP mode: identical Report C teardown row on wl2 MUST Fail-Closed (0 standby sta_info)! */
+		init(0, 3); fdb(1, 261);
+		peers[0] = rc_mld; peers[1] = rc_l1; peers[2] = rc_l2;
+		memcpy(table.sta6g[1], &peers[0], 6);
+		memcpy(table.sta5g[1], &peers[1], 6);
+		memset(table.sta2g[1], 0, 6);
+		id_order = 1; assoc = active = 3; omit = absent = 4; split_bss = 1;
+		shared_scb_id = 0; zero_scb = 1; real_scb_err = 1; mld = rc_mld;
+		fail_bssid = -1; standby_u = 2; standby_nrows = 1; standby_sta_mode = 4;
+		standby_rows[0] = td; /* EA = rc_mld */
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0].ea = rc_l1; /* EA = member 1 */
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0].ea = mac(70); /* EA = other unicast */
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+
+		standby_u = -1; standby_sta_mode = 0; fail_bssid = -1;
+		id_order = assoc = active = omit = absent = split_bss = zero_scb = real_scb_err = 0;
+		shared_scb_id = -1;
+		puts("PASS asus-2026.15 Stage 2 Report C topology: teardown_inactive golden/member1/non-u0 + 16 Fail-Closed negatives + CAP AP strict rejection");
 	}
 	return 0;
 }
