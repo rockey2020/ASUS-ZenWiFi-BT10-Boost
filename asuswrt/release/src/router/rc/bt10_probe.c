@@ -397,6 +397,8 @@ static void read_ap(struct access_path *p)
     }
     if(p->bss) snprintf(iface,sizeof(iface),"wl%d.%u",p->unit,p->bss);
     else snprintf(iface,sizeof(iface),"wl%d",p->unit);
+    if(!probe_band_iface_ready(iface,p->unit,(int)p->bss))
+        return;
     v=ap_value(iface,"wme_apsd",0,1);
     if(v>=0) p->ap_apsd=v;
     v=ap_value(iface,"wme_bss_disable",0,1);

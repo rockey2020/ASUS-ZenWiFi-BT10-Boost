@@ -13,7 +13,14 @@ code = r'''
 #define BT10_PROBE_FILE "probe"
 #define BT10_PROBE_ARP "arp"
 #define BT10_PROBE_BRIF "brif/"
+#define BT10_PROBE_SYSNET "sysnet/"
+#include <stdarg.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <net/if.h>
+#include <linux/types.h>
+#include <linux/sockios.h>
+#include <linux/ethtool.h>
 #include <poll.h>
 #include <time.h>
 #include <arpa/inet.h>
@@ -21,7 +28,7 @@ code = r'''
 #include <fcntl.h>
 #include <unistd.h>
 static int64_t tick=18000000, send_tick=-1, last_wire_send_us=-1, min_send_gap_us=0x7fffffff;
-static int wire=-1, queued, reads, sent_calls;
+static int wire=-1, last_dgram_fd=-1, queued, reads, sent_calls;
 static int drop_seq=5, active_scn=0, inject_eintr_done=0, fake_soerr=0;
 static unsigned char reply[84];
 static const unsigned char client_ea[6]={0x02,0x11,0x22,0x33,0x44,0x55};
@@ -32,6 +39,8 @@ static int clock_fake(clockid_t which,struct timespec *t) {
     return 0;
 }
 static int socket_fake(int family,int kind,int proto) {
+    if(family==AF_INET && kind==(SOCK_DGRAM|SOCK_CLOEXEC) && proto==0)
+        return last_dgram_fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
     assert(family==AF_INET && kind==(SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC) && proto==IPPROTO_ICMP);
     return wire=open("/dev/null",O_RDONLY|O_CLOEXEC);
 }
@@ -56,6 +65,7 @@ static int duplicate, unit=1, authorized=1, psm=1, bss=1, aid=11, age=100;
 static int unsupported, force_sta_fail;
 static const char *nv_radio[3]={"1","1","1"};
 static const char *nv_prim_bss_en[3]={"1","1","1"};
+static const char *nv_wl0_1_bss_en="1";
 static const char *nv_wl0_2_bss_en="0";
 static const char *nv_wl_mode[3]={"ap","ap","ap"};
 static const char *nv_re_mode="0";
@@ -63,11 +73,28 @@ static const char *nv_sta_phy="wl2 wl1 wl0";
 static const char *nv_sta_ifnames="";
 static const char *blocked_wl_prefix=NULL;
 static const char *blocked_wl_exact=NULL;
-static unsigned blocked_wl_hits=0;
-static void check_wl_blocked(const char *dev) {
-    if(blocked_wl_exact && !strcmp(dev,blocked_wl_exact)) blocked_wl_hits++;
-    if(blocked_wl_prefix && !strncmp(dev,blocked_wl_prefix,strlen(blocked_wl_prefix))) blocked_wl_hits++;
+static unsigned blocked_ethtool_hits=0;
+static unsigned blocked_devpriv_hits=0;
+static unsigned wl01_ethtool_hits=0;
+static unsigned wl01_devpriv_hits=0;
+static unsigned last_read_ap_slot_disable_fired=0;
+static int dev_is_blocked(const char *dev) {
+    if(blocked_wl_exact && !strcmp(dev,blocked_wl_exact)) return 1;
+    if(blocked_wl_prefix && !strncmp(dev,blocked_wl_prefix,strlen(blocked_wl_prefix))) return 1;
+    return 0;
 }
+static void record_wl_ioctl(const char *dev, unsigned long req) {
+    if(!strcmp(dev,"wl0.1")) {
+        if(req==SIOCETHTOOL) wl01_ethtool_hits++;
+        else if(req==SIOCDEVPRIVATE) wl01_devpriv_hits++;
+    }
+    if(dev_is_blocked(dev)) {
+        if(req==SIOCETHTOOL) blocked_ethtool_hits++;
+        else if(req==SIOCDEVPRIVATE) blocked_devpriv_hits++;
+    }
+}
+static int ioctl_fake(int fd, unsigned long req, ...);
+static unsigned current_client_slot(void);
 static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
     assert(n==2 && timeout>=0 && timeout<=1000);
     int r=poll(events,1,events[0].fd<0?0:5);
@@ -127,6 +154,43 @@ static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
             tick+=700000;
             active_scn=190;
         }
+        if(active_scn==20 && sent_calls==20 && !queued) {
+            /* [R2-A-P2-1] Mid-run wl0_radio="0" disable (IFF_UP + br0/brif retained) -> tx_sent>0 "done" finalize. */
+            assert(wl01_ethtool_hits>0 && wl01_devpriv_hits>0);
+            nv_radio[0]="0";
+            blocked_wl_prefix="wl0"; blocked_wl_exact=NULL;
+            blocked_ethtool_hits=0; blocked_devpriv_hits=0;
+            last_read_ap_slot_disable_fired=1;
+            active_scn=200;
+        }
+        if(active_scn==21 && sent_calls==20 && !queued) {
+            /* [R2-A-P2-1] Mid-run wl0.1_bss_enabled="0" disable (IFF_UP + br0/brif retained) -> tx_sent>0 "done" finalize. */
+            assert(wl01_ethtool_hits>0 && wl01_devpriv_hits>0);
+            nv_wl0_1_bss_en="0";
+            blocked_wl_prefix=NULL; blocked_wl_exact="wl0.1";
+            blocked_ethtool_hits=0; blocked_devpriv_hits=0;
+            last_read_ap_slot_disable_fired=1;
+            active_scn=210;
+        }
+        if(active_scn==22 && current_client_slot()==10 && !queued) {
+            /* [R2-A-P2-1] Mid-run wl0_radio="0" disable -> tx_sent==0 "error" finalize (step_access path). */
+            assert(wl01_ethtool_hits>0 && wl01_devpriv_hits>0);
+            nv_radio[0]="0";
+            blocked_wl_prefix="wl0"; blocked_wl_exact=NULL;
+            blocked_ethtool_hits=0; blocked_devpriv_hits=0;
+            last_read_ap_slot_disable_fired=1;
+            active_scn=220;
+        }
+        if(active_scn==23 && events[0].fd<0 && !queued) {
+            /* [R2-A-P2-1] Mid-run wl0.1_bss_enabled="0" disable + 135s stall -> tx_sent==0 "error" finalize (main path). */
+            assert(wl01_ethtool_hits>0 && wl01_devpriv_hits>0);
+            nv_wl0_1_bss_en="0";
+            blocked_wl_prefix=NULL; blocked_wl_exact="wl0.1";
+            blocked_ethtool_hits=0; blocked_devpriv_hits=0;
+            last_read_ap_slot_disable_fired=1;
+            tick+=135000000;
+            active_scn=230;
+        }
     }
     return r;
 }
@@ -145,10 +209,11 @@ static ssize_t send_fake(int fd,const void *buf,size_t size,int flags);
 #define poll(f,n,m) poll_fake(f,n,m)
 #define recv recv_fake
 #define send send_fake
-#define BT10_WL_TEST_STUBS 1
+#define ioctl ioctl_fake
 #define main worker
 #include "rc/bt10_probe.c"
 #undef main
+#undef ioctl
 #undef clock_gettime
 #undef socket
 #undef setsockopt
@@ -157,8 +222,8 @@ static ssize_t send_fake(int fd,const void *buf,size_t size,int flags);
 #undef poll
 #undef recv
 #undef send
-int wl_iovar_getint(char *dev,char *name,int *v){
-    check_wl_blocked(dev);
+static unsigned current_client_slot(void) { return client.slot; }
+static int mock_wl_iovar_getint(const char *dev,const char *name,int *v){
     if(!strcmp(name,"ap")){
         *v=(!strcmp(dev,"wl0.1") || !strcmp(dev,"wl1.1") || !strcmp(dev,"wl1.2") || !strcmp(dev,"wl2.1"))?1:0;
         return 0;
@@ -167,8 +232,7 @@ int wl_iovar_getint(char *dev,char *name,int *v){
     *v=unsupported?3:!strcmp(name,"wme_apsd");
     return 0;
 }
-int wl_ioctl(char *dev,int cmd,void *v,int len){
-    check_wl_blocked(dev);
+static int mock_wl_ioctl(const char *dev,int cmd,void *v,int len){
     if(cmd==WLC_GET_UP){
         assert(len==4);
         *(int *)v=1;
@@ -196,6 +260,72 @@ int wl_ioctl(char *dev,int cmd,void *v,int len){
     *(int *)v=cmd==WLC_GET_BCNPRD?100:1;
     return unsupported?-1:0;
 }
+static int mock_wl_iovar_getbuf(const char *dev,const char *key,const void *in,int len,void *out,int cap);
+static int ioctl_fake(int fd, unsigned long req, ...) {
+    va_list ap;
+    va_start(ap, req);
+    struct ifreq *ifr=va_arg(ap, struct ifreq *);
+    va_end(ap);
+    assert(fd>=0 && fd==last_dgram_fd && ifr && ifr->ifr_name[0]);
+    record_wl_ioctl(ifr->ifr_name, req);
+    if(req==SIOCETHTOOL) {
+        struct ethtool_drvinfo *info=(struct ethtool_drvinfo *)ifr->ifr_data;
+        assert(info && info->cmd==ETHTOOL_GDRVINFO);
+        strcpy(info->driver, "wl0");
+        return 0;
+    }
+    assert(req==SIOCDEVPRIVATE);
+    struct bt10_wl_ioc_req *wreq=(struct bt10_wl_ioc_req *)ifr->ifr_data;
+    assert(wreq && wreq->ioc.set==0);
+    assert(wreq->driver_pad[0]==0 && wreq->driver_pad[1]==0);
+    if(wreq->ioc.cmd==WLC_GET_VAR) {
+        assert(wreq->ioc.buf && wreq->ioc.len>0);
+        char key[32];
+        size_t klen=strnlen((const char *)wreq->ioc.buf, sizeof(key)-1);
+        assert(klen>0 && klen<sizeof(key)-1 && ((const char *)wreq->ioc.buf)[klen]=='\0');
+        memcpy(key, wreq->ioc.buf, klen+1);
+        if(!strcmp(key,"bss")) {
+            int32_t idx=0, bss_up=0;
+            assert(wreq->ioc.len>=8);
+            memcpy(&idx, (const char *)wreq->ioc.buf + klen + 1, sizeof(idx));
+            assert(idx==-1);
+            bss_up=(!strcmp(ifr->ifr_name,"wl0.1") || !strcmp(ifr->ifr_name,"wl1.1") ||
+                    !strcmp(ifr->ifr_name,"wl1.2") || !strcmp(ifr->ifr_name,"wl2.1")) ? 1 : 0;
+            memcpy(wreq->ioc.buf, &bss_up, sizeof(bss_up));
+            return 0;
+        }
+        if(!strcmp(key,"ap") || !strcmp(key,"wme_apsd") || !strcmp(key,"wme_bss_disable")) {
+            int v=0;
+            int rc=mock_wl_iovar_getint(ifr->ifr_name, key, &v);
+            if(rc) { errno=EOPNOTSUPP; return -1; }
+            assert(wreq->ioc.len>=sizeof(v));
+            memcpy(wreq->ioc.buf, &v, sizeof(v));
+            return 0;
+        }
+        if(!strcmp(key,"sta_info")) {
+            unsigned char mac_in[6];
+            assert(wreq->ioc.len >= klen + 1 + 6);
+            memcpy(mac_in, (const char *)wreq->ioc.buf + klen + 1, 6);
+            int rc=mock_wl_iovar_getbuf(ifr->ifr_name, key, mac_in, 6, wreq->ioc.buf, (int)wreq->ioc.len);
+            if(rc) { errno=ENODEV; return -1; }
+            return 0;
+        }
+        if(!strcmp(key,"chanim_stats")) {
+            wl_chanim_stats_t req_copy;
+            assert(wreq->ioc.len >= klen + 1 + offsetof(wl_chanim_stats_t, stats));
+            memcpy(&req_copy, (const char *)wreq->ioc.buf + klen + 1, offsetof(wl_chanim_stats_t, stats));
+            int rc=mock_wl_iovar_getbuf(ifr->ifr_name, key, &req_copy,
+                                        (int)offsetof(wl_chanim_stats_t, stats),
+                                        wreq->ioc.buf, (int)wreq->ioc.len);
+            if(rc) { errno=ENODEV; return -1; }
+            return 0;
+        }
+        assert(0 && "unexpected WLC_GET_VAR iovar");
+    }
+    int rc=mock_wl_ioctl(ifr->ifr_name, (int)wreq->ioc.cmd, wreq->ioc.buf, (int)wreq->ioc.len);
+    if(rc) { errno=EOPNOTSUPP; return -1; }
+    return 0;
+}
 static ssize_t send_fake(int fd,const void *buf,size_t size,int flags) {
     struct access_echo e;
     assert(fd==wire && size==sizeof(e) && size==64 && flags==0 && !queued);
@@ -210,7 +340,9 @@ static ssize_t send_fake(int fd,const void *buf,size_t size,int flags) {
         return -1;
     }
     if(active_scn==8 && seq==16){ errno=EHOSTUNREACH; active_scn=80; return -1; }
-    if(active_scn==16 || (active_scn==17 && seq==0)){ errno=EAGAIN; return -1; }
+    if(active_scn==16 || (active_scn==17 && seq==0) ||
+       active_scn==22 || active_scn==220 ||
+       ((active_scn==23 || active_scn==230) && seq==0)){ errno=EAGAIN; return -1; }
     if(last_wire_send_us>=0){
         int64_t g=tick-last_wire_send_us;
         if(g<min_send_gap_us) min_send_gap_us=g;
@@ -274,7 +406,8 @@ char *nvram_get(const char *name) {
     if(!strcmp(name,"wl0_mode")) return (char *)nv_wl_mode[0];
     if(!strcmp(name,"wl1_mode")) return (char *)nv_wl_mode[1];
     if(!strcmp(name,"wl2_mode")) return (char *)nv_wl_mode[2];
-    if(!strcmp(name,"wl0.1_bss_enabled") || !strcmp(name,"wl1.1_bss_enabled") ||
+    if(!strcmp(name,"wl0.1_bss_enabled")) return (char *)nv_wl0_1_bss_en;
+    if(!strcmp(name,"wl1.1_bss_enabled") ||
        !strcmp(name,"wl1.2_bss_enabled") || !strcmp(name,"wl2.1_bss_enabled"))
         return "1";
     if(!strcmp(name,"wl0.2_bss_enabled")) return (char *)nv_wl0_2_bss_en;
@@ -284,9 +417,8 @@ char *nvram_get(const char *name) {
         return "ap";
     return NULL;
 }
-int wl_iovar_getbuf(char *dev,char *key,void *in,int len,void *out,int cap)
+static int mock_wl_iovar_getbuf(const char *dev,const char *key,const void *in,int len,void *out,int cap)
 {
-    check_wl_blocked(dev);
     if(!strcmp(key,"chanim_stats")){
         wl_chanim_stats_t *r=out;
         assert(cap>=(int)sizeof(*r));
@@ -444,11 +576,31 @@ static void run_scenario(const char *tag, int scn, int init_unit)
     active_scn=scn; drop_seq=-1;
     unit=init_unit; bss=1; aid=11; age=100; psm=0; authorized=1; duplicate=0;
     unsupported=0; force_sta_fail=0;
+    nv_radio[0]="1"; nv_radio[1]="1"; nv_radio[2]="1";
+    nv_wl0_1_bss_en="1"; nv_wl0_2_bss_en="0";
+    blocked_wl_prefix=NULL; blocked_wl_exact=NULL;
+    blocked_ethtool_hits=0; blocked_devpriv_hits=0;
+    wl01_ethtool_hits=0; wl01_devpriv_hits=0;
+    last_read_ap_slot_disable_fired=0;
     arp("192.168.8.6 0x1 0x2 02:11:22:33:44:55 * br0\n");
     assert(worker(4,args)==0);
     if(scn==4) assert(min_send_gap_us>=900000);
+    if(scn>=20 && scn<=23) {
+        assert(last_read_ap_slot_disable_fired==1);
+        assert(blocked_ethtool_hits==0 && blocked_devpriv_hits==0);
+    }
+    nv_radio[0]="1"; nv_wl0_1_bss_en="1";
+    blocked_wl_prefix=NULL; blocked_wl_exact=NULL;
     snprintf(outpath,sizeof(outpath),"scn_%s.json",tag);
     assert(rename("probe",outpath)==0);
+}
+static void mk_sysnet_up(const char *dev) {
+    char p[64];
+    snprintf(p,sizeof(p),"sysnet/%s",dev);
+    assert(!mkdir(p,0700));
+    snprintf(p,sizeof(p),"sysnet/%s/flags",dev);
+    FILE *f=fopen(p,"w");
+    assert(f && fputs("0x1003\n",f)>=0 && !fclose(f));
 }
 int main(void) {
     struct sample s={0};
@@ -474,35 +626,58 @@ int main(void) {
     assert(!mkdir("brif",0700) && !mkdir("brif/wl0",0700) && !mkdir("brif/wl0.2",0700)
            && !mkdir("brif/wl1",0700) && !mkdir("brif/wl1.1",0700)
            && !mkdir("brif/wl0.1",0700) && !mkdir("brif/wl1.2",0700) && !mkdir("brif/wl2.1",0700));
-    /* [P1-3] Complete Layer 1 NVRAM gate: disabled radio/BSS or RE STA primary
-     * with lingering br0 membership must trigger strictly 0 wl ioctls. */
+    assert(!mkdir("sysnet",0700));
+    mk_sysnet_up("wl0"); mk_sysnet_up("wl0.1"); mk_sysnet_up("wl0.2");
+    mk_sysnet_up("wl1"); mk_sysnet_up("wl1.1"); mk_sysnet_up("wl1.2");
+    mk_sysnet_up("wl2.1");
+    /* [P1-3 + R2-A-P2-1] Complete 4-layer gate: disabled radio/BSS or RE STA primary
+     * with lingering IFF_UP + br0 membership must trigger strictly 0 SIOCETHTOOL and
+     * 0 SIOCDEVPRIVATE ioctls across probe_band_iface_ready/probe_query_sta/read_ap/probe_band_scan. */
     {
         struct sta_snapshot snap_tmp={0};
         struct probe_band_snap bsnap_tmp;
+        struct access_path ap_tmp={0};
+        ap_tmp.unit=0; ap_tmp.bss=1;
+        read_ap(&ap_tmp);
+        assert(ap_tmp.ap_read==1 && ap_tmp.ap_apsd==1 && ap_tmp.ap_wmm==1 && ap_tmp.bi==100 && ap_tmp.dtim==1);
+
         nv_radio[0]="0";
-        blocked_wl_prefix="wl0"; blocked_wl_exact=NULL; blocked_wl_hits=0;
+        blocked_wl_prefix="wl0"; blocked_wl_exact=NULL;
+        blocked_ethtool_hits=0; blocked_devpriv_hits=0;
         assert(!probe_band_iface_ready("wl0",0,0));
         assert(!probe_band_iface_ready("wl0.1",0,1));
         assert(!probe_band_iface_ready("wl0.2",0,2));
         assert(!probe_query_sta(0,0,client_ea,&snap_tmp));
         assert(!probe_query_sta(0,1,client_ea,&snap_tmp));
         assert(!probe_query_sta(0,2,client_ea,&snap_tmp));
+        read_ap(&ap_tmp);
+        assert(ap_tmp.ap_read==1 && ap_tmp.ap_apsd==1 && ap_tmp.ap_wmm==1 && ap_tmp.bi==100 && ap_tmp.dtim==1);
         assert(probe_band_scan(&bsnap_tmp)==1);
-        assert(blocked_wl_hits==0);
+        assert(blocked_ethtool_hits==0 && blocked_devpriv_hits==0);
         nv_radio[0]="1";
 
+        nv_wl0_1_bss_en="0";
+        blocked_wl_prefix=NULL; blocked_wl_exact="wl0.1";
+        blocked_ethtool_hits=0; blocked_devpriv_hits=0;
+        read_ap(&ap_tmp);
+        assert(ap_tmp.ap_read==1 && ap_tmp.ap_apsd==1 && ap_tmp.ap_wmm==1 && ap_tmp.bi==100 && ap_tmp.dtim==1);
+        assert(blocked_ethtool_hits==0 && blocked_devpriv_hits==0);
+        nv_wl0_1_bss_en="1";
+
         nv_wl0_2_bss_en="0";
-        blocked_wl_prefix=NULL; blocked_wl_exact="wl0.2"; blocked_wl_hits=0;
+        blocked_wl_prefix=NULL; blocked_wl_exact="wl0.2";
+        blocked_ethtool_hits=0; blocked_devpriv_hits=0;
         assert(!probe_band_iface_ready("wl0.2",0,2));
         assert(!probe_query_sta(0,2,client_ea,&snap_tmp));
         assert(probe_band_scan(&bsnap_tmp)==1);
-        assert(blocked_wl_hits==0);
+        assert(blocked_ethtool_hits==0 && blocked_devpriv_hits==0);
 
         nv_re_mode="1"; nv_wl_mode[1]="";
-        blocked_wl_exact="wl1"; blocked_wl_hits=0;
+        blocked_wl_exact="wl1";
+        blocked_ethtool_hits=0; blocked_devpriv_hits=0;
         assert(!probe_band_iface_ready("wl1",1,0));
         assert(!probe_query_sta(1,0,client_ea,&snap_tmp));
-        assert(blocked_wl_hits==0);
+        assert(blocked_ethtool_hits==0 && blocked_devpriv_hits==0);
         nv_re_mode="0"; nv_wl_mode[1]="ap";
         blocked_wl_exact=NULL; blocked_wl_prefix=NULL;
     }
@@ -596,6 +771,11 @@ int main(void) {
     run_scenario("all_skip_stall", 17, 1);
     run_scenario("arp_conflict", 18, 1);
     run_scenario("early_late_700ms", 19, 1);
+    /* [R2-A-P2-1] Mid-run radio/BSS disable (IFF_UP + br0/brif retained) -> 0 SIOCETHTOOL & 0 SIOCDEVPRIVATE through finalize + sticky AP metadata */
+    run_scenario("mid_disable_radio_done", 20, 0);
+    run_scenario("mid_disable_bss_done", 21, 0);
+    run_scenario("mid_disable_radio_zero_tx_error", 22, 0);
+    run_scenario("mid_disable_bss_zero_tx_stall_error", 23, 0);
     /* [P2-6] emit_bands reconnect counter rollback + single-core softdrops_cpu rollback -> zero underflow */
     {
         struct sample s_rb={0};
@@ -781,10 +961,34 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
     s19=load_scn('early_late_700ms'); assert_done_invariants(s19)
     assert s19['err_late']==1 and s19['skipped']==1 and s19['skipped_seq']==[30] and s19['tx_sent']==119
     assert s19['samples']==121 and s19['ps_max_us']<500000 and s19['max_late_us']>=700000
+    # 20-21. [R2-A-P2-1] Mid-run wl0_radio="0" / wl0.1_bss_enabled="0" disable (IFF_UP + br0/brif retained)
+    # through 120s tx_sent>0 -> "done" finalize: 0 SIOCETHTOOL & 0 SIOCDEVPRIVATE, sticky T=0 AP metadata preserved.
+    for tag in ('mid_disable_radio_done', 'mid_disable_bss_done'):
+        sd=json.loads((pathlib.Path(tmp)/f'scn_{tag}.json').read_text())
+        sx=sd['access']
+        assert_done_invariants(sx)
+        assert sx['unit']==0 and sx['bss']==1 and sx['roam_count']==0
+        assert sx['tx_sent']==120 and sx['skipped']==0 and sx['err_ioctl']>=100
+        assert all(sx['ps_history'][k] is None for k in range(20, 120))
+        assert (sx['ap_apsd'],sx['ap_wmm'],sx['bi_tu'],sx['dtim'])==(1,1,100,1)
+        assert sd['bands'][0]['sta']==0 and sd['bands'][0]['txop_pct'] is None
+    # 22-23. [R2-A-P2-1] Mid-run wl0_radio="0" / wl0.1_bss_enabled="0" disable through tx_sent==0 -> "error" finalize
+    # (both step_access and main 130s fallback paths): 0 SIOCETHTOOL & 0 SIOCDEVPRIVATE, sticky T=0 AP metadata preserved.
+    for tag in ('mid_disable_radio_zero_tx_error', 'mid_disable_bss_zero_tx_stall_error'):
+        sd=json.loads((pathlib.Path(tmp)/f'scn_{tag}.json').read_text())
+        sx=sd['access']
+        assert sx['reason']=='error' and sx['unit']==0 and sx['bss']==1 and sx['roam_count']==0
+        assert sx['sent']==120 and sx['tx_sent']==0 and sx['skipped']==120 and sx['received']==0
+        assert sx['skipped_seq']==list(range(120))
+        assert sx['history']==[None]*120 and sx['ps_history']==[None]*120 and sx['ps_max_us'] is None
+        assert (sx['ap_apsd'],sx['ap_wmm'],sx['bi_tu'],sx['dtim'])==(1,1,100,1)
+        assert sd['bands'][0]['sta']==0 and sd['bands'][0]['txop_pct'] is None
+    assert load_scn('mid_disable_radio_zero_tx_error')['err_send']==120
+    assert load_scn('mid_disable_bss_zero_tx_stall_error')['max_late_us']>=133000000
     # [P2-6] emit_bands reconnect counter rollback + single-core softdrops_cpu rollback -> zero underflow
     rb=json.loads((pathlib.Path(tmp)/'scn_rollback.json').read_text())
     assert rb['softdrops']==8 and rb['squeeze_cpu']==[1,3] and 'softdrops_cpu' not in rb
     assert len(rb['bands'])==3
     for u in range(3):
         assert (rb['bands'][u]['tx_ok'],rb['bands'][u]['tx_ret'],rb['bands'][u]['tx_exh'])==(0,0,0)
-    print("PASS pre-send PS cohorts, BSS readback, ICMP validation, Stage 2+R1-BE 19-scenario fault suite (skipped_seq, P1-1..3, P2-2..3, P2-6 rollback zero-underflow), softdrops_cpu, 15 CAP requests and status")
+    print("PASS pre-send PS cohorts, BSS readback, ICMP validation, Stage 2+R1-BE+R2-BE 23-scenario fault suite (skipped_seq, P1-1..3, P2-2..3, P2-6 rollback zero-underflow, R2-A-P2-1 real bt10_wl_abi SIOCETHTOOL/SIOCDEVPRIVATE 0-ioctl mid-disable done+error finalize), softdrops_cpu, 15 CAP requests and status")
