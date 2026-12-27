@@ -1097,15 +1097,17 @@ PYEOF
     #   non-data nodes 0..n-1.
     # - Item 6: Pass 0f exact CFG dominators (idx_setup in dom[idx_restore])
     #   for GCC shrink-wrapped d == 0 early-exit prefixes.
-    # - Item 7: Expanded NORETURN_SYMS + whole-ELF noreturn/returning callee
-    #   fixpoint + GCC (.comment) shrink-wrapped noreturn cold-stub detection.
+    # - Item 7 (R10-BE): Explicit NORETURN_SYMS + whole-ELF noreturn/returning
+    #   fixpoint (GCC shrink-wrap noreturn layout heuristic removed).
     python3 - "$OBJDUMP" "$READELF" \
         "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag" \
         "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" \
         "$SDK_ROUTER/rc/bt10-probe:$R/usr/sbin/bt10-probe" \
         "$SDK_ROUTER/rc/smarthaul.o:OBJECT:$SDK_ROUTER/rc/rc:$R/sbin/rc" <<'PYEOF'
 from collections import deque
+import heapq
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -1118,9 +1120,16 @@ MAX_LATTICE_SET = 4
 MAX_STACK_PTR_SET = 4
 MAX_INT_BOUND = 65536
 INF_BOUND = 0x7FFFFFFF
+NEG_INF_BOUND = -0x80000000
+
+
+def is_finite_ib(ib) -> bool:
+    return ib is not None and ib[0] != NEG_INF_BOUND and ib[1] != INF_BOUND
 MAX_SLOT_BOUNDS = 24
+MAX_SP_SLOTS = 96
 MAX_OUTER_RESTARTS = 32
 AMBIGUOUS_DEPTH = -2
+SP_ESC_NONE = (False, False, False, -1)
 
 NORETURN_SYMS = frozenset({
     "abort", "exit", "_exit", "_Exit", "quick_exit",
@@ -1131,8 +1140,51 @@ NORETURN_SYMS = frozenset({
     "pthread_exit", "thrd_exit",
     "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid",
     "_Unwind_Resume",
-    "panic", "die", "fatal", "fatal_error", "bug", "unreachable",
+    "panic", "die", "fatal", "fatal_error", "my_fatal", "bug", "unreachable",
 })
+READONLY_LIBC_SYMS = frozenset({
+    "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp",
+    "memcmp", "strchr", "strrchr", "strstr", "strspn", "strcspn", "strpbrk",
+    "atoi", "atol", "atoll", "access", "fileno", "feof", "ferror", "isatty",
+    "getpid", "getppid", "getuid", "geteuid", "clock", "difftime",
+    "open", "open64", "close", "unlink", "mkdir", "chmod", "fchmod", "opendir", "readdir", "readdir64", "closedir", "fopen", "fdopen", "fclose", "free", "shmdt", "shmat", "shmget",
+    "malloc", "calloc", "fflush", "fsync", "fdatasync", "fputs", "puts", "putchar", "fputc", "fwrite", "perror",
+    "sleep", "usleep", "__errno_location", "if_nametoindex", "send", "sendto", "sendmsg", "memchr", "raise",
+    "socket", "bind", "listen", "connect", "setsockopt", "write", "rename", "umask", "flock", "fork", "dup2", "execv", "execve", "execvp",
+    "sysconf", "pthread_mutex_lock", "pthread_mutex_unlock",
+    "__popcountsi2", "__popcountdi2", "__clzsi2", "__ctzsi2",
+    "__divsi3", "__udivsi3", "__modsi3", "__umodsi3",
+    "__aeabi_idiv", "__aeabi_uidiv", "__aeabi_idivmod", "__aeabi_uidivmod",
+    "__aeabi_ldivmod", "__aeabi_uldivmod",
+    "__aeabi_dadd", "__aeabi_dsub", "__aeabi_dmul", "__aeabi_ddiv",
+    "__aeabi_fadd", "__aeabi_fsub", "__aeabi_fmul", "__aeabi_fdiv",
+    "__aeabi_d2iz", "__aeabi_d2uiz", "__aeabi_i2d", "__aeabi_ui2d",
+    "__aeabi_f2d", "__aeabi_d2f",
+    "__aeabi_dcmplt", "__aeabi_dcmpgt", "__aeabi_dcmple", "__aeabi_dcmpge", "__aeabi_dcmpeq",
+    "__ctype_b_loc", "__ctype_toupper_loc", "__ctype_tolower_loc",
+})
+NONNEG_WRITE_LIBC_SYMS = frozenset({
+    "memset", "memcpy", "memmove", "strcpy", "strncpy", "strcat", "strncat",
+    "snprintf", "vsnprintf", "sprintf", "vsprintf", "fgets", "fread", "read",
+    "recv", "recvfrom", "ioctl", "inet_ntop", "inet_pton", "clock_gettime",
+    "gettimeofday", "time", "stat", "fstat", "lstat", "shmctl", "sscanf",
+    "__isoc99_sscanf", "fscanf", "__isoc99_fscanf", "strtol", "strtoul", "strtoll", "strtoull", "strtod", "readlink", "fprintf", "printf",
+    "vfprintf", "vprintf", "__errno_location", "socket", "connect", "bind",
+    "setsockopt", "getsockopt", "poll", "select", "usleep", "nanosleep",
+    "sysinfo", "uname", "localtime_r", "gmtime_r", "getrusage", "fcntl",
+    "pipe", "pipe2", "waitpid", "mkstemp", "accept", "sigemptyset", "sigfillset", "sigaddset", "sigdelset", "sigaction",
+})
+DIRECT_NONNEG_LIBC_MASK = {
+    "sysinfo": 1, "uname": 1, "time": 1, "gettimeofday": 3,
+    "clock_gettime": 2, "stat": 2, "fstat": 2, "lstat": 2,
+    "getrusage": 2, "localtime_r": 2, "gmtime_r": 2,
+    "fcntl": 4, "shmctl": 4, "inet_pton": 4, "inet_ntop": 4,
+    "fgets": 1, "fread": 1, "read": 2, "recv": 2, "mkstemp": 1, "poll": 1, "accept": 6,
+    "sigemptyset": 1, "sigfillset": 1, "sigaddset": 1, "sigdelset": 1, "sigaction": 4,
+    "strcpy": 1, "strncpy": 1, "strcat": 1, "strncat": 1,
+    "strtol": 2, "strtoul": 2, "strtoll": 2, "strtoull": 2, "strtod": 2, "readlink": 2,
+    "pipe": 1, "pipe2": 1, "waitpid": 2,
+}
 ELF_META_SECS = frozenset({
     ".interp", ".hash", ".gnu.hash", ".dynsym", ".dynstr",
     ".gnu.version", ".gnu.version_d", ".gnu.version_r",
@@ -1207,11 +1259,18 @@ RE_MOV = re.compile(rf"^(movw|movt|mov)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
 RE_MVN = re.compile(rf"^(mvn)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
 RE_ORR = re.compile(rf"^(orr)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
 RE_BIC = re.compile(rf"^(bic)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
+RE_EOR = re.compile(rf"^(eor)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
 RE_AND = re.compile(rf"^(and)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
 RE_LSL = re.compile(rf"^(lsl)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
 RE_LSR = re.compile(rf"^(lsr)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
 RE_ASR = re.compile(rf"^(asr)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
 RE_RSB = re.compile(rf"^(rsb)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
+RE_MUL = re.compile(rf"^(mul)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
+RE_MLA = re.compile(rf"^(mla)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$")
+RE_MLS = re.compile(rf"^mls({COND_PAT})?$")
+RE_USAT = re.compile(rf"^usat({COND_PAT})?$")
+RE_SSAT = re.compile(rf"^ssat({COND_PAT})?$")
+RE_SAT_OPS = re.compile(rf"^({REG_PAT}),\s*{POS_IMM_PAT},\s*({NON_SP_REG_PAT})(?:\s*,.*)?$")
 RE_UXTB = re.compile(rf"^uxtb({COND_PAT})?$")
 RE_UXTH = re.compile(rf"^uxth({COND_PAT})?$")
 RE_UBFX = re.compile(rf"^ubfx({COND_PAT})?$")
@@ -1219,8 +1278,10 @@ RE_LDR32 = re.compile(rf"^ldr({COND_PAT})?$")
 RE_LDRB = re.compile(rf"^(?:ldrb|ldrbt|ldrexb|ldaexb|ldab)({COND_PAT})?$")
 RE_LDRH = re.compile(rf"^(?:ldrh|ldrht|ldrexh|ldaexh|ldah)({COND_PAT})?$")
 RE_STR32 = re.compile(rf"^str({COND_PAT})?$")
+RE_STRD = re.compile(rf"^strd({COND_PAT})?$")
 RE_STREX = re.compile(rf"^(?:strex|stlex)[bdh]?({COND_PAT})?$")
 RE_CALL_SYM = re.compile(r"<([^>@+\s]+)")
+RE_CALL_SYM_FULL = re.compile(r"<([^>\s]+)>?")
 RE_LDRD_EXD = re.compile(rf"^(?:ldrd|ldrexd|ldaexd)(?:{COND_PAT})?(?:\.[wn])?$")
 RE_TWO_DST = re.compile(
     rf"^(smull|umull|smlaldx|smlald|smlsldx|smlsld|smlalbb|smlalbt|smlaltb|smlaltt|smlal|umlal|umaal)(?:(s)({COND_PAT})?|({COND_PAT})(s)?)?$"
@@ -1564,10 +1625,14 @@ def is_arm_mapping_symbol(name: str) -> bool:
     return name in ("$a", "$t", "$d") or name.startswith(("$a.", "$t.", "$d."))
 
 
-def load_symbols(elf_path: str) -> tuple[dict, dict]:
+def load_symbols(elf_path: str) -> tuple[dict, dict, set, set]:
     out = subprocess.check_output([objdump, "-t", elf_path], text=True)
     syms = {}
     sec_sym_ranges = {}
+    local_funcs = set()
+    non_local_funcs = set()
+    local_objs = set()
+    non_local_objs = set()
     for line in out.splitlines():
         if "\t" not in line:
             continue
@@ -1586,12 +1651,23 @@ def load_symbols(elf_path: str) -> tuple[dict, dict]:
         name = rtoks[-1]
         if is_arm_mapping_symbol(name):
             continue
+        flags_t = ltoks[1:-1]
+        if "F" in flags_t:
+            if "l" in flags_t and "g" not in flags_t and "w" not in flags_t:
+                local_funcs.add(name)
+            else:
+                non_local_funcs.add(name)
+        elif "O" in flags_t:
+            if "l" in flags_t and "g" not in flags_t and "w" not in flags_t:
+                local_objs.add(name)
+            else:
+                non_local_objs.add(name)
         syms.setdefault(name, []).append((sec, val))
         if name != sec:
             sec_sym_ranges.setdefault(sec, []).append((val, sym_size, name))
     for s_list in sec_sym_ranges.values():
         s_list.sort(key=lambda item: (item[0], -item[1]))
-    return syms, sec_sym_ranges
+    return syms, sec_sym_ranges, (local_funcs - non_local_funcs), (local_objs - non_local_objs)
 
 
 def load_all_relocs(elf_path: str) -> dict:
@@ -1808,7 +1884,7 @@ def insn_modifies_flags(ins: str, ins_raw: str, ops: str) -> bool:
 
 
 def get_insn_cond(ins: str) -> str:
-    for rx in (RE_SUB, RE_ADD, RE_MOV, RE_MVN, RE_ORR, RE_BIC, RE_AND, RE_LSL, RE_LSR, RE_ASR, RE_RSB, RE_TWO_DST):
+    for rx in (RE_SUB, RE_ADD, RE_MOV, RE_MVN, RE_ORR, RE_BIC, RE_EOR, RE_AND, RE_LSL, RE_LSR, RE_ASR, RE_RSB, RE_MUL, RE_MLA, RE_TWO_DST):
         m = rx.match(ins)
         if m:
             return alu_cond(m)
@@ -1818,8 +1894,8 @@ def get_insn_cond(ins: str) -> str:
         (RE_STM_DEC, 1), (RE_STM_INC, 1), (RE_VSTM_DEC, 1), (RE_VSTM_INC, 1),
         (RE_SRS_DEC, 1), (RE_SRS_INC, 1), (RE_LDM, 1), (RE_VLDM, 1),
         (RE_ADR, 1), (RE_CMP, 1), (RE_CMN, 1), (RE_TST, 1), (RE_UBFX, 1),
-        (RE_UXTB, 1), (RE_UXTH, 1),
-        (RE_LDR32, 1), (RE_LDRB, 1), (RE_LDRH, 1), (RE_STR32, 1), (RE_STREX, 1),
+        (RE_UXTB, 1), (RE_UXTH, 1), (RE_USAT, 1), (RE_SSAT, 1), (RE_MLS, 1),
+        (RE_LDR32, 1), (RE_LDRB, 1), (RE_LDRH, 1), (RE_STR32, 1), (RE_STRD, 1), (RE_STREX, 1),
         (RE_MRRC, 1), (RE_MRC, 1), (RE_MCR, 1), (RE_MCRR, 1), (RE_MSR, 1),
         (RE_VMRS, 1), (RE_SVC, 1),
     ):
@@ -2082,6 +2158,7 @@ TOP_SET = frozenset({None})
 VAL_UNRES = RegVal(has_unresolved=True)
 VAL_ENTRY_LR = RegVal(has_entry_lr=True)
 VAL_RESTORED_LR = RegVal(has_restored_lr=True)
+_VAL_CACHE = {}
 
 
 def set_elems(s: frozenset) -> frozenset:
@@ -2114,6 +2191,8 @@ def join_int_bounds(
     lo = min(a[0], b[0])
     hi = max(a[1], b[1])
     if a[1] == INF_BOUND or b[1] == INF_BOUND:
+        if a[0] == NEG_INF_BOUND or b[0] == NEG_INF_BOUND:
+            return None
         if widen_lo is not None and lo < a[0]:
             snapped = None
             for t in widen_lo:
@@ -2125,6 +2204,19 @@ def join_int_bounds(
             lo = snapped
         if 0 <= lo <= MAX_INT_BOUND:
             return (lo, INF_BOUND)
+        return None
+    if a[0] == NEG_INF_BOUND or b[0] == NEG_INF_BOUND:
+        if widen_hi is not None and hi > a[1]:
+            snapped = None
+            for t in widen_hi:
+                if t >= hi:
+                    snapped = t
+                    break
+            if snapped is None:
+                return None
+            hi = snapped
+        if -MAX_INT_BOUND <= hi <= MAX_INT_BOUND:
+            return (NEG_INF_BOUND, hi)
         return None
     if widen_hi is not None and hi > a[1]:
         snapped = None
@@ -2210,7 +2302,8 @@ def make_val(
         int_bounds, int_scale = bounds_from_const_vals(const_vals, False)
     if int_bounds is not None:
         is_inf_hi = (int_bounds[1] == INF_BOUND and 0 <= int_bounds[0] <= MAX_INT_BOUND)
-        if not is_inf_hi and (int_bounds[0] < -MAX_INT_BOUND or int_bounds[1] > MAX_INT_BOUND or int_bounds[0] > int_bounds[1]):
+        is_inf_lo = (int_bounds[0] == NEG_INF_BOUND and -MAX_INT_BOUND <= int_bounds[1] <= MAX_INT_BOUND)
+        if not is_inf_hi and not is_inf_lo and (int_bounds[0] < -MAX_INT_BOUND or int_bounds[1] > MAX_INT_BOUND or int_bounds[0] > int_bounds[1]):
             int_bounds = None
             int_scale = 1
         else:
@@ -2221,7 +2314,7 @@ def make_val(
                 is_nonneg = True
             if int_bounds[0] > 0 or int_bounds[1] < 0:
                 is_nonzero = True
-            if is_inf_hi or int_scale not in (1, 2, 4, 8, 16) or (int_bounds[0] % int_scale) != 0 or (int_bounds[1] % int_scale) != 0:
+            if is_inf_hi or is_inf_lo or int_scale not in (1, 2, 4, 8, 16) or (int_bounds[0] % int_scale) != 0 or (int_bounds[1] % int_scale) != 0:
                 int_scale = 1
     else:
         int_scale = 1
@@ -2251,7 +2344,16 @@ def make_val(
         and slot_origin is None and pred_bounds is None and not is_data_ptr
     ):
         return VAL_RESTORED_LR
-    return RegVal(
+    _vk = (
+        has_unresolved, has_entry_lr, has_restored_lr, code_ptrs, const_vals,
+        reloc_refs, bounded_table_slices, pic_offs, stack_ptrs, stack_bounds,
+        is_unbounded_stack_ptr, int_bounds, int_scale, is_nonneg, is_nonzero,
+        slot_origin, pred_bounds, is_data_ptr,
+    )
+    _hit = _VAL_CACHE.get(_vk)
+    if _hit is not None:
+        return _hit
+    _obj = RegVal(
         has_unresolved=has_unresolved,
         has_entry_lr=has_entry_lr,
         has_restored_lr=has_restored_lr,
@@ -2271,6 +2373,9 @@ def make_val(
         pred_bounds=pred_bounds,
         is_data_ptr=is_data_ptr,
     )
+    if len(_VAL_CACHE) < 32768:
+        _VAL_CACHE[_vk] = _obj
+    return _obj
 
 
 def val_eq(a: RegVal, b: RegVal) -> bool:
@@ -2423,6 +2528,60 @@ def join_state(
     return tuple(out), True
 
 
+def _zrange_sub(z_ivs: tuple, kill_ivs) -> tuple:
+    if not z_ivs or not kill_ivs:
+        return z_ivs
+    cur = list(z_ivs)
+    for klo, khi in kill_ivs:
+        if klo >= khi:
+            continue
+        nxt = []
+        for a, b in cur:
+            if khi <= a or klo >= b:
+                nxt.append((a, b))
+            else:
+                if a < klo:
+                    nxt.append((a, klo))
+                if khi < b:
+                    nxt.append((khi, b))
+        cur = nxt
+        if not cur:
+            break
+    return tuple(cur[:16])
+
+
+def _zrange_add(z_ivs: tuple, lo: int, hi: int) -> tuple:
+    if lo >= hi:
+        return z_ivs
+    s = sorted(list(z_ivs) + [(lo, hi)])
+    out = [s[0]]
+    for a, b in s[1:]:
+        if a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return tuple(out[:16])
+
+
+def _zrange_inter(za: tuple, zb: tuple) -> tuple:
+    if not za or not zb:
+        return ()
+    out = []
+    for a1, b1 in za:
+        for a2, b2 in zb:
+            lo, hi = max(a1, a2), min(b1, b2)
+            if lo < hi:
+                out.append((lo, hi))
+    return tuple(out[:16])
+
+
+def _zrange_covers(z_ivs: tuple, lo: int, hi: int) -> bool:
+    for a, b in z_ivs:
+        if a <= lo and hi <= b:
+            return True
+    return False
+
+
 def join_slot_bounds(
     old_slots: dict | None,
     new_slots: dict,
@@ -2430,31 +2589,108 @@ def join_slot_bounds(
     widen_lo: tuple[int, ...] | None = None,
 ) -> tuple[dict, bool]:
     if old_slots is None:
-        return dict(new_slots), True
-    if not old_slots:
+        return new_slots, True
+    if old_slots is new_slots or not old_slots:
         return old_slots, False
-    out = {}
-    changed = False
-    for sd, (ib_a, nn_a, sc_a) in old_slots.items():
+    out = None
+    for sd, ent_a in old_slots.items():
         ent_b = new_slots.get(sd)
         if ent_b is None:
-            changed = True
+            if out is None:
+                out = dict(old_slots)
+            out.pop(sd, None)
             continue
-        ib_b, nn_b, sc_b = ent_b
+        if ent_b == ent_a:
+            continue
+        if sd == "Z":
+            ent_j = _zrange_inter(ent_a, ent_b)
+            if not ent_j:
+                if out is None:
+                    out = dict(old_slots)
+                out.pop("Z", None)
+            elif ent_j != ent_a:
+                if out is None:
+                    out = dict(old_slots)
+                out["Z"] = ent_j
+            continue
+        ib_a, nn_a, sc_a, nsp_a = ent_a
+        ib_b, nn_b, sc_b, nsp_b = ent_b
         ib = join_int_bounds(ib_a, ib_b, widen_hi, widen_lo)
         nn = nn_a and nn_b
-        sc = min(sc_a, sc_b) if ib is not None else 1
+        nsp = nsp_a and nsp_b
+        sc = (sc_a if sc_a <= sc_b else sc_b) if ib is not None else 1
         if ib is not None and ((ib[0] % sc) != 0 or (ib[1] % sc) != 0):
             sc = 1
-        if ib is None and not nn:
-            changed = True
+        if ib is None and not nn and not nsp:
+            if out is None:
+                out = dict(old_slots)
+            out.pop(sd, None)
             continue
-        if (ib, nn, sc) != (ib_a, nn_a, sc_a):
-            changed = True
-        out[sd] = (ib, nn, sc)
-    if not changed and len(out) == len(old_slots):
+        ent_j = (ib, nn, sc, nsp)
+        if ent_j != ent_a:
+            if out is None:
+                out = dict(old_slots)
+            out[sd] = ent_j
+    if out is None:
         return old_slots, False
     return out, True
+
+
+def join_sp_slots(
+    old_sp: dict | None,
+    new_sp: dict,
+    is_back: bool = False,
+) -> tuple[dict, bool, bool]:
+    # Sound UNION-join for stack-pointer slot provenance (absent = bottom, None = UNBOUNDED top).
+    # Returns (merged_dict, changed, overflowed_cap).
+    if old_sp is None:
+        if len(new_sp) > MAX_SP_SLOTS:
+            return {}, True, True
+        return (dict(new_sp) if new_sp else {}), True, False
+    if old_sp is new_sp or not new_sp:
+        return old_sp, False, False
+    changed = False
+    out = None
+    for sd, rng_b in new_sp.items():
+        if sd not in old_sp:
+            if out is None:
+                out = dict(old_sp)
+            out[sd] = rng_b
+            changed = True
+        else:
+            rng_a = old_sp[sd]
+            if rng_a is None or rng_a == rng_b:
+                continue
+            if rng_b is None:
+                merged = None
+            else:
+                mlo = min(rng_a[0], rng_b[0])
+                mhi = max(rng_a[1], rng_b[1])
+                if is_back and (mlo, mhi) != rng_a and rng_a[0] != rng_a[1]:
+                    merged = None
+                elif mlo < -MAX_INT_BOUND or mhi > MAX_INT_BOUND:
+                    merged = None
+                else:
+                    merged = (mlo, mhi)
+            if merged != rng_a:
+                if out is None:
+                    out = dict(old_sp)
+                out[sd] = merged
+                changed = True
+    if not changed:
+        return old_sp, False, False
+    if len(out) > MAX_SP_SLOTS:
+        return {}, True, True
+    return out, True, False
+
+
+def join_sp_esc(a: tuple, b: tuple) -> tuple[tuple, bool]:
+    if a is b:
+        return a, False
+    res = (a[0] or b[0], a[1] or b[1], a[2] or b[2], a[3] if a[3] >= b[3] else b[3])
+    if res == a:
+        return a, False
+    return res, True
 
 
 def join_depth(d_old: int | None, d_new: int) -> tuple[int, bool]:
@@ -2482,13 +2718,29 @@ def analyze_function(
     e_type: int,
     confirmed_noreturn_syms: frozenset = NORETURN_SYMS,
     confirmed_returning_syms: frozenset = EMPTY_FS,
-    is_gcc_compiled: bool = False,
+    confirmed_readonly_syms: frozenset = READONLY_LIBC_SYMS,
+    confirmed_nonneg_write_syms: frozenset = NONNEG_WRITE_LIBC_SYMS,
+    confirmed_nocapture_syms: frozenset = NONNEG_WRITE_LIBC_SYMS | READONLY_LIBC_SYMS,
+    confirmed_direct_nonneg_mask: dict | None = None,
+    confirmed_deep_nocapture_mask: dict | None = None,
+    callee_live_args: dict | None = None,
+    arg_write_summary: dict | None = None,
+    bounded_counter_outparams: dict | None = None,
     callee_clobbered_saved: dict | None = None,
     any_local_clobbered: frozenset = EMPTY_FS,
     addr_to_fn_name: dict | None = None,
     clobbered_saved_out: set | None = None,
     callee_preserved_scratch: dict | None = None,
+    callee_live_cs_slots: dict | None = None,
+    own_frame_overflow_out: list | None = None,
+    entry_reg_vals: dict | None = None,
+    entry_slot_bounds: dict | None = None,
+    record_call_sites: list | None = None,
+    observed_calls_out: dict | None = None,
+    verified_aeabi_divmod_syms: frozenset = frozenset({"__aeabi_uidivmod", "__aeabi_idivmod"}),
 ) -> int:
+    if len(_VAL_CACHE) > 24576:
+        _VAL_CACHE.clear()
     is_et_rel = (e_type == 1)
     n = len(instrs)
     if n == 0:
@@ -2529,6 +2781,8 @@ def analyze_function(
         return None, None
 
     def find_data_sec_for_vma(vma_addr: int) -> str | None:
+        if is_et_rel:
+            return None
         for sname, svma, sbytes in data_sections:
             if svma <= vma_addr < svma + len(sbytes):
                 return sname
@@ -3242,7 +3496,7 @@ def analyze_function(
             continue
         if RE_BL.match(ins) or (RE_BLX.match(ins) and not RE_REG_ONLY.match(ops.strip())):
             t_idx = resolve_branch_target(addr, ops, insn_size, False)
-            if t_idx is not None:
+            if t_idx is not None and t_idx > 0:
                 direct_targets[i].append(t_idx)
                 local_bl_indices.add(i)
             continue
@@ -3566,13 +3820,18 @@ def analyze_function(
         sym_name = None
         rel = find_reloc(sec_reloc_map, c_addr, c_size)
         if rel is not None:
-            sym_name, _ = parse_sym_expr(rel[1])
+            sym_name, expr_add = parse_sym_expr(rel[1])
+            if expr_add != 0:
+                return None
             if "@" in sym_name:
                 sym_name = sym_name.split("@", 1)[0]
         else:
-            msym = RE_CALL_SYM.search(c_ops)
-            if msym:
-                sym_name = msym.group(1).strip()
+            mfull = RE_CALL_SYM_FULL.search(c_ops)
+            if mfull:
+                raw_s = mfull.group(1).strip()
+                if "+" in raw_s or "-" in raw_s:
+                    return None
+                sym_name = raw_s.split("@", 1)[0]
         return sym_name or None
 
     def is_external_noreturn_call(c_idx: int, c_addr: int, c_ops: str, c_size: int) -> bool:
@@ -3643,12 +3902,13 @@ def analyze_function(
     # clean_fp_bases is STRICTLY equal to verified_fp_depths keys and gated by
     # idx_setup in dom[u]!
     # -----------------------------------------------------------------------
-    def run_pass_0f(forbidden_targets: set[int], banned_fp_regs: set[str], cfg_succs: list):
+    def run_pass_0f(forbidden_targets: set[int], banned_fp_regs: set[str], cfg_succs: list, defer_unreach_dom: bool = False):
         v_fp_restores = {}        # idx_restore -> (D_new, idx_term, fp_reg)
         v_fp_depths = {}          # fp_reg -> (D_setup - S)
         v_fp_setups = {}          # fp_reg -> idx_setup
         v_fp_ind_tail_terms = {}  # idx_term -> (tail_reg, fp_reg)
         v_fp_windows = []         # (fp_reg, idx_setup, idx_restore_start, idx_term)
+        v_fp_pop_dom_checks = []  # (fp_reg, idx_setup, k_pop)
         v_fp_adj_overrides = {}   # u_idx -> {fp_reg: adjusted_depth}
         dom_0f, _reach_0f = compute_dominators(n, cfg_succs, is_data, 0)
 
@@ -3839,16 +4099,19 @@ def analyze_function(
             cand_restores = {}
             cand_ind_tails = {}
             cand_windows = []
+            cand_pop_dom_checks = []
             cand_adj_overrides = {}
             allowed_fp_write_indices = set()
 
             # Allow standalone unconditional terminal pop/ldmia {..., fp_reg, pc}
-            # ONLY when dominated by idx_setup.
+            # ONLY when dominated by idx_setup (or deferred for statically unreachable
+            # -fPIC jump-table targets, strictly enforced after Pass 2A convergence!).
             for k_pop in range(idx_setup + 1, n):
                 if is_data[k_pop]:
                     continue
                 if ((dom_0f[k_pop] >> idx_setup) & 1) == 0:
-                    continue
+                    if not (defer_unreach_dom and dom_0f[k_pop] == 0):
+                        continue
                 ki = strip_width(instrs[k_pop][1])
                 kops = instrs[k_pop][2]
                 mp = RE_POP.match(ki)
@@ -3859,6 +4122,8 @@ def analyze_function(
                     rset = set(expand_reg_list(kops))
                     if "r15" in rset and fp_reg in rset and "r13" not in rset:
                         allowed_fp_write_indices.add(k_pop)
+                        if dom_0f[k_pop] == 0:
+                            cand_pop_dom_checks.append((fp_reg, idx_setup, k_pop))
 
             for idx in range(idx_setup + 1, n):
                 if is_data[idx]:
@@ -3928,9 +4193,12 @@ def analyze_function(
                 if d_new is None or not (0 <= d_new < MAX_STACK_BYTES):
                     continue
 
-                # Item 6: Strict CFG Dominator proof idx_setup in dom[idx_restore_start]!
+                # Item 6 / FP-2: Strict CFG Dominator proof idx_setup in dom[idx_restore_start]!
+                # Defer only when dom_0f[idx_restore_start] == 0 (unreachable behind unresolved
+                # -fPIC jump table) during initial Pass 0f; strictly enforced post-Pass-2A!
                 if ((dom_0f[idx_restore_start] >> idx_setup) & 1) == 0:
-                    continue
+                    if not (defer_unreach_dom and dom_0f[idx_restore_start] == 0):
+                        continue
 
                 # Linear unconditional terminal epilogue (idx + 1 .. idx_term) with E_free == D_new.
                 e_free = 0
@@ -4074,6 +4342,8 @@ def analyze_function(
             if not fp_clobbered:
                 v_fp_depths[fp_reg] = d_setup - s_setup
                 v_fp_setups[fp_reg] = idx_setup
+                if cand_pop_dom_checks:
+                    v_fp_pop_dom_checks.extend(cand_pop_dom_checks)
                 if cand_restores:
                     v_fp_restores.update(cand_restores)
                     v_fp_ind_tail_terms.update(cand_ind_tails)
@@ -4081,7 +4351,7 @@ def analyze_function(
                     for w_i, ov_map in cand_adj_overrides.items():
                         v_fp_adj_overrides.setdefault(w_i, {}).update(ov_map)
 
-        return v_fp_restores, v_fp_depths, v_fp_setups, v_fp_ind_tail_terms, v_fp_windows, v_fp_adj_overrides, dom_0f
+        return v_fp_restores, v_fp_depths, v_fp_setups, v_fp_ind_tail_terms, v_fp_windows, v_fp_pop_dom_checks, v_fp_adj_overrides, dom_0f
 
     banned_fp_regs = set()
     static_succs_0f = build_static_succs()
@@ -4091,9 +4361,10 @@ def analyze_function(
         verified_fp_setups,
         fp_ind_tail_terms,
         fp_epilogue_windows,
+        fp_pop_dom_checks,
         fp_adj_overrides,
         cur_dom_masks,
-    ) = run_pass_0f(base_target_indices, banned_fp_regs, static_succs_0f)
+    ) = run_pass_0f(base_target_indices, banned_fp_regs, static_succs_0f, defer_unreach_dom=True)
 
     # -----------------------------------------------------------------------
     # Pass 1: Instruction-level stack effect & dynamic SP audit.
@@ -4173,7 +4444,9 @@ def analyze_function(
                 alloc_bytes[idx] += 8
                 continue
             if RE_STM_INC.match(ins) or RE_VSTM_INC.match(ins) or RE_SRS_INC.match(ins):
-                continue
+                raise SystemExit(
+                    f"ERROR: Unsupported upward stack store-writeback in {fn_id}: {ins_raw} {ops}"
+                )
 
         # 3. Stack pop / load-multiple (any base)
         mpop = RE_POP.match(ins)
@@ -4569,124 +4842,29 @@ def analyze_function(
         for r in RE_WB_POST.findall(ops):
             reg_vals.pop(norm_reg(r), None)
 
-    # -----------------------------------------------------------------------
-    # Post-Pass-1 Item 7: GCC (.comment) shrink-wrapped noreturn cold-stub
-    # detection (revoked if Pass 2A discovers any fn_addr_taken_targets).
-    # -----------------------------------------------------------------------
-    gcc_shrinkwrap_noreturn = set()
-    if is_gcc_compiled:
-        def _is_lr_save_insn(k_i: int) -> bool:
-            _, k_raw, k_ops, _, _, _ = instrs[k_i]
-            ki = strip_width(k_raw)
-            if (RE_PUSH.match(ki) or (RE_STM_DEC.match(ki) and RE_SP_BANG.match(k_ops))) and "r14" in expand_reg_list(k_ops):
-                return True
-            if RE_STR32.match(ki):
-                kmo = parse_mem_op(k_ops)
-                if kmo and kmo["pre_regs"] == ["r14"] and (kmo["base"] == "r13" or kmo["base"] in verified_fp_depths):
-                    return True
-            return False
-
-        for cand_u in range(n):
-            if (
-                is_data[cand_u] or not is_call[cand_u] or is_noreturn_call[cand_u]
-                or cand_u in local_bl_indices or reg_blx_target[cand_u] is not None
-            ):
-                continue
-            c_addr, c_raw, c_ops, _, c_sz, _ = instrs[cand_u]
-            c_ins = strip_width(c_raw)
-            mbl_c = RE_BL.match(c_ins)
-            if not (mbl_c and is_uncond(mbl_c.group(1))):
-                continue
-            ext_sym = get_external_call_sym(cand_u, c_addr, c_ops, c_sz)
-            if not ext_sym or ext_sym in confirmed_returning_syms:
-                continue
-            if cand_u + 1 >= n or is_data[cand_u + 1] or (cand_u + 1) not in base_target_indices:
-                continue
-            # Static BFS from 0 WITHOUT edge cand_u -> cand_u + 1
-            seen_states = [set() for _ in range(n)]
-            bfs_q = deque()
-            if not is_data[0]:
-                seen_states[0].add((0, False))
-                bfs_q.append((0, 0, False))
-            depths_at_u = []
-            hot_depths_next = []
-            while bfs_q:
-                cu, cd, clr = bfs_q.popleft()
-                if cu == cand_u:
-                    depths_at_u.append((cd, clr))
-                    continue
-                if cu == cand_u + 1:
-                    hot_depths_next.append(cd)
-                n_clr = clr or _is_lr_save_insn(cu)
-                if fp_restore_depth[cu] is not None:
-                    nd = fp_restore_depth[cu]
-                else:
-                    nd = max(0, cd + alloc_bytes[cu] - free_bytes[cu])
-                nxt_nodes = list(direct_targets[cu]) + list(resolved_targets[cu])
-                if not is_uncond_term[cu] and cu + 1 < n and not is_data[cu + 1]:
-                    nxt_nodes.append(cu + 1)
-                for nv in nxt_nodes:
-                    if 0 <= nv < n and not is_data[nv] and len(seen_states[nv]) < 8:
-                        st_k = (nd, n_clr)
-                        if st_k not in seen_states[nv]:
-                            seen_states[nv].add(st_k)
-                            bfs_q.append((nv, nd, n_clr))
-            if not depths_at_u or not hot_depths_next:
-                continue
-            min_d_u = min(d for d, _ in depths_at_u)
-            if min_d_u <= 0 or not all(clr for _, clr in depths_at_u):
-                continue
-            min_hot_d = min(hot_depths_next)
-            if min_hot_d >= min_d_u:
-                continue
-            # Verify hot path from cand_u + 1 reaches an immediate return/external tail-call
-            # with zero stack release (free_bytes == 0, fp_restore_depth is None, no pop/ldm sp!).
-            hot_ret_ok = False
-            hq = deque([cand_u + 1])
-            hseen = {cand_u + 1}
-            hsteps = 0
-            while hq and hsteps < 32:
-                hsteps += 1
-                hu = hq.popleft()
-                if hu == cand_u or is_data[hu]:
-                    continue
-                if free_bytes[hu] > 0 or fp_restore_depth[hu] is not None or is_stack_pop_ret[hu]:
-                    continue
-                _, h_raw, h_ops, _, _, _ = instrs[hu]
-                hi = strip_width(h_raw)
-                if is_lr_jump[hu]:
-                    hot_ret_ok = True
-                    break
-                mbr_h = RE_BRANCH.match(hi)
-                if mbr_h and is_uncond(mbr_h.group(1)) and not direct_targets[hu]:
-                    hot_ret_ok = True
-                    break
-                if alloc_bytes[hu] > 0:
-                    continue
-                for hv in direct_targets[hu]:
-                    if hv not in hseen and not is_data[hv]:
-                        hseen.add(hv)
-                        hq.append(hv)
-                if not is_uncond_term[hu] and hu + 1 < n and not is_data[hu + 1] and (hu + 1) not in hseen:
-                    hseen.add(hu + 1)
-                    hq.append(hu + 1)
-            if hot_ret_ok:
-                gcc_shrinkwrap_noreturn.add(cand_u)
-                is_noreturn_call[cand_u] = True
-                is_uncond_term[cand_u] = True
-
-    # Refresh static CFG & dominators after Pass 1 / shrink-wrap noreturn detection
+    # Refresh static CFG & dominators after Pass 1 (FN-1: gcc_shrinkwrap_noreturn removed).
     cur_cfg_succs = build_static_succs(uncond_term_override=is_uncond_term)
     cur_dom_masks, _ = compute_dominators(n, cur_cfg_succs, is_data, 0)
 
     # -----------------------------------------------------------------------
     # Pass 2A: Coupled Abstract-Interpretation Lattice (r0..r12, lr) + local
-    # scalar slot_bounds + CFG Fixed Point with outer restart for LR-slot
-    # poisoning, writable .data* mutation, and guard/FP dominance invalidation.
+    # scalar slot_bounds + stack-pointer slot provenance + CFG Fixed Point.
     # -----------------------------------------------------------------------
     parsed_insns = []
+    insn_is_store = [False] * n
+    insn_mod_flags = [False] * n
+    insn_op_kind = [0] * n
+    # Op kinds for O(1) dispatch in apply_transfer (eliminates millions of regex matches):
+    # 1:NOP/BR/CBZ/BX/TB/RFE/PUSH/VPUSH/VPOP, 2:CALL/SVC, 3:STREX, 4:STORE, 5:POP/LDM,
+    # 6:MOV, 7:MVN, 8:ADR, 9:LDRB/LDRH, 10:AND, 11:UBFX, 12:UXTB/UXTH, 13:SHIFT,
+    # 14:CLZ, 15:RSB, 16:ORR/BIC, 17:EOR, 18:USAT/SSAT, 19:ADD/SUB, 20:LDR32,
+    # 21:LDRD, 22:VLDM, 23:VLD_VST_N, 24:VMOV, 25:MLS, 0:OTHER
     hi_thresh_set = {0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65535}
     lo_thresh_set = {0, -1, -4, -16, -64, -256, -1024, -4096, -16384, -65536}
+    node_hi_thresh = [None] * n
+    is_cond_br_or_ret = [False] * n
+    is_cbz_u = [False] * n
+    fn_loads_lr_from_stack = False
     for i, (addr, ins_raw, ops, comment, insn_size, is_thumb) in enumerate(instrs):
         ins = strip_width(ins_raw)
         cond_s = "" if is_data[i] else get_insn_cond(ins)
@@ -4694,16 +4872,95 @@ def analyze_function(
         mo = None if is_data[i] else parse_mem_op(ops)
         parsed_insns.append((addr, ins_raw, ins, ops, comment, insn_size, is_thumb, cond_s, wregs, mo))
         if not is_data[i]:
+            if (RE_BRANCH.match(ins) or RE_BX.match(ins) or is_stack_pop_ret[i]) and not is_uncond(cond_s):
+                is_cond_br_or_ret[i] = True
+            elif RE_CBZ.match(ins):
+                is_cbz_u[i] = True
+            if "r14" in wregs and (RE_POP.match(ins) or RE_LDM.match(ins) or RE_LDR32.match(ins) or RE_LDRD_EXD.match(ins_raw.lower())):
+                fn_loads_lr_from_stack = True
+            insn_mod_flags[i] = insn_modifies_flags(ins, ins_raw, ops)
+            if (
+                RE_PUSH.match(ins) or RE_VPUSH.match(ins)
+                or RE_STORE.match(ins) or RE_STREX.match(ins)
+                or RE_SRS_DEC.match(ins) or RE_SRS_INC.match(ins)
+                or RE_VST_N.match(ins)
+            ):
+                insn_is_store[i] = True
+            if (
+                RE_BRANCH.match(ins) or RE_CBZ.match(ins) or RE_NO_WRITE.match(ins)
+                or RE_BX.match(ins) or RE_TB.match(ins) or RE_RFE.match(ins)
+                or RE_PUSH.match(ins) or RE_VPUSH.match(ins) or RE_VPOP.match(ins)
+            ):
+                insn_op_kind[i] = 1
+            elif RE_BL.match(ins) or RE_BLX.match(ins) or RE_SVC.match(ins):
+                insn_op_kind[i] = 2
+            elif RE_STREX.match(ins):
+                insn_op_kind[i] = 3
+            elif RE_STORE.match(ins):
+                insn_op_kind[i] = 4
+            elif RE_POP.match(ins) or RE_LDM.match(ins):
+                insn_op_kind[i] = 5
+            elif RE_MOV.match(ins):
+                insn_op_kind[i] = 6
+            elif RE_MVN.match(ins):
+                insn_op_kind[i] = 7
+            elif RE_ADR.match(ins):
+                insn_op_kind[i] = 8
+            elif RE_LDRB.match(ins) or RE_LDRH.match(ins):
+                insn_op_kind[i] = 9
+            elif RE_AND.match(ins):
+                insn_op_kind[i] = 10
+            elif RE_UBFX.match(ins):
+                insn_op_kind[i] = 11
+            elif RE_UXTB.match(ins) or RE_UXTH.match(ins):
+                insn_op_kind[i] = 12
+            elif RE_LSL.match(ins) or RE_LSR.match(ins) or RE_ASR.match(ins):
+                insn_op_kind[i] = 13
+            elif RE_CLZ.match(ins):
+                insn_op_kind[i] = 14
+            elif RE_RSB.match(ins):
+                insn_op_kind[i] = 15
+            elif RE_ORR.match(ins) or RE_BIC.match(ins):
+                insn_op_kind[i] = 16
+            elif RE_EOR.match(ins):
+                insn_op_kind[i] = 17
+            elif RE_USAT.match(ins) or RE_SSAT.match(ins):
+                insn_op_kind[i] = 18
+            elif RE_ADD.match(ins) or RE_SUB.match(ins):
+                insn_op_kind[i] = 19
+            elif RE_LDR32.match(ins):
+                insn_op_kind[i] = 20
+            elif RE_LDRD_EXD.match(ins_raw.lower()):
+                insn_op_kind[i] = 21
+            elif RE_VLDM.match(ins):
+                insn_op_kind[i] = 22
+            elif RE_VLD_VST_N.match(ins):
+                insn_op_kind[i] = 23
+            elif RE_VMOV.match(ins):
+                insn_op_kind[i] = 24
+            elif RE_MLS.match(ins):
+                insn_op_kind[i] = 25
+            elif RE_MUL.match(ins):
+                insn_op_kind[i] = 26
+            elif RE_MLA.match(ins):
+                insn_op_kind[i] = 27
             if RE_CMP.match(ins):
                 mc_t = RE_CMP_IMM.match(ops)
                 if mc_t:
                     cv_t = int(mc_t.group(2), 0)
                     if 0 <= cv_t <= 4096:
                         hi_thresh_set.add(cv_t)
+                        _nt = [cv_t]
                         if cv_t > 0:
                             hi_thresh_set.add(cv_t - 1)
-                        hi_thresh_set.add(cv_t + 1)
-            elif RE_MOV.match(ins):
+                            _nt.append(cv_t - 1)
+                        if cv_t >= 2 and n <= 400:
+                            hi_thresh_set.add(cv_t - 2)
+                        if cv_t <= 64 or n <= 400:
+                            hi_thresh_set.add(cv_t + 1)
+                            _nt.append(cv_t + 1)
+                        node_hi_thresh[i] = tuple(_nt)
+            elif n <= 400 and RE_MOV.match(ins):
                 mm_t = RE_MOV_IMM.match(ops)
                 if mm_t:
                     cv_t = int(mm_t.group(2), 0)
@@ -4716,20 +4973,33 @@ def analyze_function(
                 if ms_t:
                     cv_t = int(ms_t.group(3), 0)
                     if 0 <= cv_t <= 4096:
-                        hi_thresh_set.add(cv_t)
-                        if cv_t > 0:
-                            hi_thresh_set.add(cv_t - 1)
+                        if n <= 400:
+                            hi_thresh_set.add(cv_t)
+                            if cv_t > 0:
+                                hi_thresh_set.add(cv_t - 1)
+                        node_hi_thresh[i] = (cv_t, cv_t - 1) if cv_t > 0 else (cv_t,)
     widen_hi_thresh = tuple(sorted(hi_thresh_set))
     widen_lo_thresh = tuple(sorted(lo_thresh_set, reverse=True))
 
     _callee_clob_map = callee_clobbered_saved or {}
     _callee_pres_scratch = callee_preserved_scratch or {}
+    _callee_pres_by_name = {}
+    _callee_ind_jmp_syms = set()
+    if _callee_pres_scratch:
+        for _k_ps, _v_ps in _callee_pres_scratch.items():
+            if _k_ps[0] == "__IND_JMP__":
+                _callee_ind_jmp_syms.add(_k_ps[1])
+                continue
+            if addr_to_fn_name:
+                _nm_ps = addr_to_fn_name.get(_k_ps)
+                if _nm_ps:
+                    _callee_pres_by_name[_nm_ps] = _callee_pres_by_name.get(_nm_ps, EMPTY_FS) | _v_ps
     _addr_to_fn = addr_to_fn_name or {}
 
     def get_callee_preserved_scratch_at(u_idx: int) -> frozenset:
         # GCC -fipa-ra exact scratch preservation for direct non-relocated PC-relative
-        # calls to proven leaf functions in the same linked binary (no interposition possible).
-        if is_et_rel or not _callee_pres_scratch or u_idx in local_bl_indices or reg_blx_target[u_idx] is not None:
+        # calls to proven leaf functions in the same section (no interposition possible).
+        if not _callee_pres_scratch or u_idx in local_bl_indices or reg_blx_target[u_idx] is not None:
             return EMPTY_FS
         a_u, _, i_u, o_u, _, sz_u, _, _, _, _ = parsed_insns[u_idx]
         if not RE_BL.match(i_u):
@@ -4969,12 +5239,15 @@ def analyze_function(
             return None
         topo_pos = {node: idx_c for idx_c, node in enumerate(topo)}
 
-        # Precompute per-node call clobber sets inside lset
+        # Precompute per-node call clobber sets inside lset (FP-4c: deduct verified leaf preserved_scratch)
         node_call_clob = {}
         for k in lset:
             _, _, ki_c, _, _, _, _, _, _, _ = parsed_insns[k]
             if RE_BL.match(ki_c) or RE_BLX.match(ki_c):
-                node_call_clob[k] = set(CALL_CLOBBER) | set(get_callee_clobbered_at(k))
+                node_call_clob[k] = (
+                    (set(CALL_CLOBBER) - set(get_callee_preserved_scratch_at(k)))
+                    | set(get_callee_clobbered_at(k))
+                )
             else:
                 node_call_clob[k] = set()
 
@@ -5323,17 +5596,73 @@ def analyze_function(
                 off_after[k_c] = om
 
             bt_dst_steps = [off_after[bt].get(r_dst_car) for bt in back_tails]
-            if bt_dst_steps and all(s is not None and s > 0 for s in bt_dst_steps) and len(set(bt_dst_steps)) == 1 and wr_off_lo is not None:
+            if (
+                bt_dst_steps
+                and all(s is not None and s != 0 and abs(s) <= 1024 for s in bt_dst_steps)
+                and len(set(bt_dst_steps)) == 1
+                and wr_off_lo is not None
+            ):
                 step_dst = bt_dst_steps[0]
             else:
                 r_dst_car = None
 
-        # --- Case 2: Loop-local `[sp + const + r_idx << sh]` store (e.g., `collect`, `air`) ---
+        # --- Case 2: Loop-local `[sp + const + r_idx << sh]` store (e.g., `collect`, `air`, Thumb IT `min_fill_idx`) ---
         local_idx_info = None  # (base_d_min, base_d_max, r_idx, idx_shift, add_k, disp_u, neg_idx)
         if reg_idx_spec is not None:
             local_idx_info = reg_idx_spec
         elif r_dst_car is None and not is_stm and mo_u is not None and mo_u["off_kind"] == "imm" and mo_u["wb_kind"] is None:
             # Trace backward in DAG straight-line block from u_idx to find `add rb, r_sp, r_idx[, lsl #sh]`
+            store_cond = parsed_insns[u_idx][7]
+
+            def _resolve_same_pred_sp_base(from_k: int, r_sp_cand: str):
+                rv_c = val_in_arr[from_k][REG_IDX[r_sp_cand]] if (val_in_arr[from_k] is not None and r_sp_cand in REG_IDX) else None
+                if rv_c is not None and not rv_c.is_unbounded_stack_ptr:
+                    if rv_c.stack_bounds is not None:
+                        return rv_c.stack_bounds
+                    if rv_c.stack_ptrs is not TOP_SET and rv_c.stack_ptrs:
+                        return (min(rv_c.stack_ptrs), max(rv_c.stack_ptrs))
+                if not is_uncond(store_cond):
+                    c_p2 = from_k
+                    for _ in range(6):
+                        ps_p2 = in_preds_dag[c_p2]
+                        if len(ps_p2) != 1:
+                            break
+                        p2 = ps_p2[0]
+                        _, _, pi2, po2, _, _, _, pc2, pw2, _ = parsed_insns[p2]
+                        if RE_IT.match(pi2):
+                            c_p2 = p2
+                            continue
+                        if insn_mod_flags[p2]:
+                            break
+                        if r_sp_cand in pw2:
+                            if is_uncond(pc2) or pc2 == store_cond:
+                                d_p2 = depths_in[p2]
+                                fp_p2 = fp_depths_at(p2)
+                                ma2 = RE_ADD.match(pi2)
+                                ms2 = RE_SUB.match(pi2) if not ma2 else None
+                                mm2 = RE_MOV.match(pi2) if (not ma2 and not ms2) else None
+                                if ma2 or ms2:
+                                    m3_2 = RE_ALU_IMM.match(po2)
+                                    if m3_2 and norm_reg(m3_2.group(1)) == r_sp_cand:
+                                        src2 = norm_reg(m3_2.group(2))
+                                        im2 = to_s32(int(m3_2.group(3), 0))
+                                        dl2 = im2 if ma2 else -im2
+                                        if src2 == "r13" and d_p2 is not None and d_p2 != AMBIGUOUS_DEPTH:
+                                            return (d_p2 - dl2, d_p2 - dl2)
+                                        if src2 in fp_p2:
+                                            return (fp_p2[src2] - dl2, fp_p2[src2] - dl2)
+                                elif mm2 and mm2.group(1) == "mov":
+                                    mr2 = RE_MOV_REG.match(po2)
+                                    if mr2 and norm_reg(mr2.group(1)) == r_sp_cand:
+                                        src2 = norm_reg(mr2.group(2))
+                                        if src2 == "r13" and d_p2 is not None and d_p2 != AMBIGUOUS_DEPTH:
+                                            return (d_p2, d_p2)
+                                        if src2 in fp_p2:
+                                            return (fp_p2[src2], fp_p2[src2])
+                            break
+                        c_p2 = p2
+                return None
+
             cur_w = u_idx
             for _ in range(12):
                 ps_w = in_preds_dag[cur_w]
@@ -5341,8 +5670,14 @@ def analyze_function(
                     break
                 prev_w = ps_w[0]
                 _, _, ki_w, kops_w, _, _, _, kcond_w, kw_w, _ = parsed_insns[prev_w]
+                if RE_IT.match(ki_w):
+                    cur_w = prev_w
+                    continue
+                if not is_uncond(store_cond) and insn_mod_flags[prev_w]:
+                    break
                 if rb in kw_w:
-                    if is_uncond(kcond_w) and RE_ADD.match(ki_w):
+                    cond_ok_w = is_uncond(kcond_w) or (not is_uncond(store_cond) and kcond_w == store_cond)
+                    if cond_ok_w and RE_ADD.match(ki_w):
                         mr3_w = RE_ADD_REG_3.match(kops_w)
                         if mr3_w and norm_reg(mr3_w.group(1)) == rb:
                             ra_w, rb_w, sh_s_w = norm_reg(mr3_w.group(2)), norm_reg(mr3_w.group(3)), mr3_w.group(4)
@@ -5351,14 +5686,13 @@ def analyze_function(
                                 msh_w = RE_SHIFT_IMM.match(sh_s_w.strip().lower())
                                 sh_amt_w = int(msh_w.group(2), 0) if (msh_w and msh_w.group(1) == "lsl" and 0 <= int(msh_w.group(2), 0) <= 4) else None
                             if sh_amt_w is not None and val_in_arr[prev_w] is not None and ra_w in REG_IDX and rb_w in REG_IDX:
-                                rv_a = val_in_arr[prev_w][REG_IDX[ra_w]]
-                                rv_b = val_in_arr[prev_w][REG_IDX[rb_w]]
-                                if not rv_a.is_unbounded_stack_ptr and rv_a.stack_ptrs is not TOP_SET and len(rv_a.stack_ptrs) == 1:
-                                    d_sp_w = next(iter(rv_a.stack_ptrs))
-                                    local_idx_info = (d_sp_w, d_sp_w, rb_w, sh_amt_w, prev_w, mo_u["disp"], False)
-                                elif sh_amt_w == 0 and not rv_b.is_unbounded_stack_ptr and rv_b.stack_ptrs is not TOP_SET and len(rv_b.stack_ptrs) == 1:
-                                    d_sp_w = next(iter(rv_b.stack_ptrs))
-                                    local_idx_info = (d_sp_w, d_sp_w, ra_w, 0, prev_w, mo_u["disp"], False)
+                                rng_a = _resolve_same_pred_sp_base(prev_w, ra_w)
+                                if rng_a is not None:
+                                    local_idx_info = (rng_a[0], rng_a[1], rb_w, sh_amt_w, prev_w, mo_u["disp"], False)
+                                elif sh_amt_w == 0:
+                                    rng_b = _resolve_same_pred_sp_base(prev_w, rb_w)
+                                    if rng_b is not None:
+                                        local_idx_info = (rng_b[0], rng_b[1], ra_w, 0, prev_w, mo_u["disp"], False)
                     break
                 cur_w = prev_w
 
@@ -5388,6 +5722,7 @@ def analyze_function(
 
         best_M = None
         best_exit_br = None
+        best_u_before_exit = False
         for k_br in topo:
             if not br_controls_all_backedges(k_br):
                 continue
@@ -5441,48 +5776,77 @@ def analyze_function(
             _, _, ci, cops, _, _, _, _, _, _ = parsed_insns[k_cmp]
 
             def record_M(m_val: int) -> None:
-                nonlocal best_M, best_exit_br
+                nonlocal best_M, best_exit_br, best_u_before_exit
+                if u_before_exit and m_val < 1:
+                    m_val = 1
                 if 0 <= m_val <= 1024:
                     if best_M is None or m_val < best_M:
                         best_M = m_val
                         best_exit_br = (k_br, out_succs)
+                        best_u_before_exit = u_before_exit
 
-            # --- Proof Mode 2: Countdown subs rCnt, rCnt, #dec (or sub + cmp #0 / cbnz) ---
+            # --- Proof Mode 2: Countdown subs rCnt, rCnt, #dec (or sub + cmp #0 / cmn #1 / cbnz) ---
             r_cnt_cd = None
+            is_subs_flags = False
+            is_cmn_1 = False
             if cbz_reg is not None and cbz_reg in REG_IDX and stay_cond == "ne":
                 r_cnt_cd = cbz_reg
             elif RE_SUB.match(ci) and alu_sets_flags(RE_SUB.match(ci)):
                 m_rd_c = RE_FIRST_REG.match(cops)
                 if m_rd_c:
                     r_cnt_cd = norm_reg(m_rd_c.group(1))
+                    is_subs_flags = True
             elif RE_CMP.match(ci):
                 mc0 = RE_CMP_IMM.match(cops)
                 if mc0 and int(mc0.group(2), 0) == 0:
                     r_cnt_cd = norm_reg(mc0.group(1))
-            if r_cnt_cd is not None and r_cnt_cd in REG_IDX and stay_cond in ("ne", "gt", "hi", "ge", "pl"):
+            elif RE_CMN.match(ci):
+                mc1 = RE_CMP_IMM.match(cops)
+                if mc1 and int(mc1.group(2), 0) == 1:
+                    r_cnt_cd = norm_reg(mc1.group(1))
+                    is_cmn_1 = True
+            if r_cnt_cd is not None and r_cnt_cd in REG_IDX and (stay_cond in ("ne", "gt", "hi", "ge", "pl") or (is_subs_flags and stay_cond in ("cs", "hs"))):
                 lin_cd = analyze_reg_linear_step(r_cnt_cd, k_cmp)
                 pib_cd = pre_int_bounds(r_cnt_cd) if lin_cd is not None else None
                 if lin_cd is not None and pib_cd is not None:
                     st_tot, d_bef = lin_cd
                     # For subs rCnt, rCnt, #dec, k_cmp itself applies st_tot to rCnt!
-                    d_at_cmp = st_tot if (RE_SUB.match(ci) and alu_sets_flags(RE_SUB.match(ci))) else d_bef
+                    d_at_cmp = st_tot if is_subs_flags else d_bef
                     c_lo, c_hi, c_sc = pib_cd
                     if st_tot < 0 and 0 <= c_lo <= c_hi <= 4096:
                         dec = -st_tot
-                        if d_at_cmp == st_tot and u_before_exit:
+                        exact_div = (dec == 1) or (c_lo == c_hi and (c_lo % dec) == 0) or ((c_sc % dec) == 0)
+                        if is_cmn_1:
+                            # cmn rCnt, #1  <==>  cmp rCnt, #-1 (exit when rCnt == -1)
+                            if dec == 1 and stay_cond in ("ne", "gt"):
+                                if d_at_cmp == -1 and u_before_exit:
+                                    record_M(c_hi + 1)
+                                elif d_at_cmp == 0 and not u_before_exit:
+                                    record_M(c_hi + 1)
+                        elif d_at_cmp == st_tot and u_before_exit:
                             if stay_cond == "ne":
-                                if c_lo >= 1 and (dec == 1 or (c_sc % dec) == 0):
+                                if c_lo >= 1 and exact_div:
                                     record_M(c_hi // dec)
-                            elif stay_cond in ("gt", "hi"):
+                            elif stay_cond == "gt":
                                 record_M((c_hi + dec - 1) // dec)
-                            elif stay_cond in ("ge", "pl"):
+                            elif stay_cond == "hi":
+                                # FN-7: ARM `subs` borrow (C=0) prevents unsigned underflow;
+                                # `sub #dec; cmp #0; bhi` underflows to 0xFFFFFFFD unless exact multiple & c_lo >= 1!
+                                if is_subs_flags:
+                                    record_M((c_hi + dec - 1) // dec)
+                                elif c_lo >= 1 and exact_div:
+                                    record_M(c_hi // dec)
+                            elif stay_cond in ("ge", "pl") or (is_subs_flags and stay_cond in ("cs", "hs")):
                                 record_M((c_hi // dec) + 1)
                         elif d_at_cmp == 0 and not u_before_exit:
                             if stay_cond == "ne":
-                                if dec == 1 or (c_sc % dec) == 0:
+                                if exact_div:
                                     record_M(c_hi // dec)
-                            elif stay_cond in ("gt", "hi"):
+                            elif stay_cond == "gt":
                                 record_M((c_hi + dec - 1) // dec)
+                            elif stay_cond == "hi":
+                                if exact_div:
+                                    record_M(c_hi // dec)
 
             # --- Modes 1, 3, 4: cmp rA, rB or cmp rA, #imm ---
             if RE_CMP.match(ci):
@@ -5558,19 +5922,41 @@ def analyze_function(
                                     end_hi = ehi if end_hi is None else max(end_hi, ehi)
                                 if ok_end and end_lo is not None:
                                     d_cmp = off_before[k_cmp][op_left]
-                                    dist_min = d0_min - end_hi
-                                    dist_max = d0_max - end_lo
-                                    if eff_c in ("lo", "cc") and ((u_before_exit and d_cmp == step_dst) or (not u_before_exit and d_cmp == 0)):
-                                        if dist_max <= 0:
-                                            record_M(1 if u_before_exit else 0)
-                                        else:
-                                            record_M((dist_max + step_dst - 1) // step_dst)
-                                    elif eff_c == "ne" and dist_min >= 0 and dist_max <= 4096:
-                                        if d0_min == d0_max and end_lo == end_hi and (dist_max % step_dst) == 0:
-                                            if not u_before_exit and d_cmp == 0:
-                                                record_M(dist_max // step_dst)
-                                            elif u_before_exit and d_cmp == step_dst and dist_min >= step_dst:
-                                                record_M(dist_max // step_dst)
+                                    if step_dst > 0:
+                                        dist_min = d0_min - end_hi
+                                        dist_max = d0_max - end_lo
+                                        if eff_c in ("lo", "cc") and ((u_before_exit and d_cmp == step_dst) or (not u_before_exit and d_cmp == 0)):
+                                            if dist_max <= 0:
+                                                record_M(1 if u_before_exit else 0)
+                                            else:
+                                                record_M((dist_max + step_dst - 1) // step_dst)
+                                        elif eff_c == "ne" and dist_min >= 0 and dist_max <= 4096:
+                                            if d0_min == d0_max and end_lo == end_hi and (dist_max % step_dst) == 0:
+                                                if not u_before_exit and d_cmp == 0:
+                                                    record_M(dist_max // step_dst)
+                                                elif u_before_exit and d_cmp == step_dst and dist_min >= step_dst:
+                                                    record_M(dist_max // step_dst)
+                                    else:
+                                        # FP-4a: Downward pointer induction (step_dst < 0, moving toward lower addr = larger depth)
+                                        step_abs = -step_dst
+                                        dist_min = end_lo - d0_max
+                                        dist_max = end_hi - d0_min
+                                        if eff_c == "hi" and ((u_before_exit and d_cmp == step_dst) or (not u_before_exit and d_cmp == 0)):
+                                            if dist_max <= 0:
+                                                record_M(1 if u_before_exit else 0)
+                                            else:
+                                                record_M((dist_max + step_abs - 1) // step_abs)
+                                        elif eff_c in ("hs", "cs") and ((u_before_exit and d_cmp == step_dst) or (not u_before_exit and d_cmp == 0)):
+                                            if dist_max < 0:
+                                                record_M(1 if u_before_exit else 0)
+                                            else:
+                                                record_M((dist_max // step_abs) + 1)
+                                        elif eff_c == "ne" and dist_min >= 0 and dist_max <= 4096:
+                                            if d0_min == d0_max and end_lo == end_hi and (dist_max % step_abs) == 0:
+                                                if not u_before_exit and d_cmp == 0:
+                                                    record_M(dist_max // step_abs)
+                                                elif u_before_exit and d_cmp == step_dst and dist_min >= step_abs:
+                                                    record_M(dist_max // step_abs)
 
                             # Mode 3: Count-up integer counter op_left vs bounded invariant op_right
                             lin_3 = analyze_reg_linear_step(op_left, k_cmp)
@@ -5612,6 +5998,8 @@ def analyze_function(
 
         if best_M is None:
             return None
+        if best_u_before_exit and best_M < 1:
+            best_M = 1
         if best_M == 0:
             return []
 
@@ -5621,21 +6009,34 @@ def analyze_function(
                 k_eb, out_vs = best_exit_br
                 om_eb = off_after.get(k_eb, {})
                 for r_out, off_eb in om_eb.items():
-                    if r_out in REG_IDX and off_eb >= 0:
-                        lo_ex = d0_min - ((best_M - 1) * step_dst + off_eb)
-                        hi_ex = d0_max
-                        for ev_out in out_vs:
-                            key_ex = (k_eb, ev_out, r_out)
-                            prev_ex = exit_bounds_out.get(key_ex)
-                            if prev_ex is None:
-                                exit_bounds_out[key_ex] = (hdr, tuple(sorted(back_tails)), lo_ex, hi_ex)
-                            else:
-                                exit_bounds_out[key_ex] = (
-                                    hdr, tuple(sorted(back_tails)),
-                                    min(prev_ex[2], lo_ex), max(prev_ex[3], hi_ex),
-                                )
-            wr_min = d0_min - ((best_M - 1) * step_dst + wr_off_hi)
-            wr_max = d0_max - wr_off_lo
+                    if r_out in REG_IDX:
+                        if step_dst > 0 and off_eb >= 0:
+                            lo_ex = d0_min - ((best_M - 1) * step_dst + off_eb)
+                            hi_ex = d0_max
+                        elif step_dst < 0:
+                            lo_ex = d0_min - max(0, off_eb)
+                            hi_ex = d0_max - ((best_M - 1) * step_dst + min(0, off_eb))
+                        else:
+                            continue
+                        if -MAX_INT_BOUND <= lo_ex <= hi_ex <= MAX_INT_BOUND:
+                            for ev_out in out_vs:
+                                key_ex = (k_eb, ev_out, r_out)
+                                prev_ex = exit_bounds_out.get(key_ex)
+                                if prev_ex is None:
+                                    exit_bounds_out[key_ex] = (hdr, tuple(sorted(back_tails)), lo_ex, hi_ex)
+                                else:
+                                    exit_bounds_out[key_ex] = (
+                                        hdr, tuple(sorted(back_tails)),
+                                        min(prev_ex[2], lo_ex), max(prev_ex[3], hi_ex),
+                                    )
+            if step_dst > 0:
+                wr_min = d0_min - ((best_M - 1) * step_dst + wr_off_hi)
+                wr_max = d0_max - wr_off_lo
+            else:
+                wr_min = d0_min - wr_off_hi
+                wr_max = d0_max - ((best_M - 1) * step_dst + wr_off_lo)
+                if wr_max > MAX_INT_BOUND:
+                    return None
             return [(wr_min, wr_max)]
 
         # Case 2: Loop-local `[sp_const + r_idx << sh]` or register-indexed `[rBase, r_idx, lsl #sh]` store
@@ -5785,7 +6186,9 @@ def analyze_function(
                         return intervals
                 return None
         if (RE_STORE.match(ins) or RE_STREX.match(ins)) and mo is not None:
-            if ins.startswith(("strb", "strbt", "strexb", "stlexb", "stlb")):
+            if RE_STR32.match(ins):
+                w_bytes = 4
+            elif ins.startswith(("strb", "strbt", "strexb", "stlexb", "stlb")):
                 w_bytes = 1
             elif ins.startswith(("strh", "strht", "strexh", "stlexh", "stlh")):
                 w_bytes = 2
@@ -5869,7 +6272,7 @@ def analyze_function(
                                     eff_ib = (nlo, nhi) if nlo <= nhi else (0, g_hi)
                                 else:
                                     eff_ib = (0, g_hi)
-                    if sp_set and eff_ib is not None and eff_ib[1] <= MAX_INT_BOUND and idx_scale is not None:
+                    if sp_set and is_finite_ib(eff_ib) and eff_ib[1] <= MAX_INT_BOUND and idx_scale is not None:
                         ib_lo, ib_hi = eff_ib
                         off_lo = ib_lo * idx_scale
                         off_hi = ib_hi * idx_scale
@@ -5882,7 +6285,7 @@ def analyze_function(
                                 lo = dp - off_hi - w_bytes
                             intervals.append((lo, hi))
                         return intervals
-                    if sp_bounds is not None and eff_ib is not None and eff_ib[1] <= MAX_INT_BOUND and idx_scale is not None:
+                    if sp_bounds is not None and is_finite_ib(eff_ib) and eff_ib[1] <= MAX_INT_BOUND and idx_scale is not None:
                         ib_lo, ib_hi = eff_ib
                         off_lo = ib_lo * idx_scale
                         off_hi = ib_hi * idx_scale
@@ -5969,80 +6372,229 @@ def analyze_function(
                     return fp_depths[rb] - mo["disp"], 0
         return None, 0
 
-    entry_state = tuple(
-        VAL_ENTRY_LR if r == "r14" else VAL_UNRES
-        for r in TRACKED_REGS
+    def _make_entry_reg(r_name: str) -> RegVal:
+        if r_name == "r14":
+            return VAL_ENTRY_LR
+        if entry_reg_vals and r_name in ("r0", "r1", "r2", "r3"):
+            rk = int(r_name[1])
+            ent = entry_reg_vals.get(rk)
+            if ent is not None:
+                ib_e, cv_e = ent
+                if cv_e:
+                    cv_fs = frozenset(cv_e)
+                    is_dp_e = all(find_data_sec_for_vma(v_c) is not None for v_c in cv_fs)
+                    ib_c, sc_c = bounds_from_const_vals(cv_fs, False)
+                    if ib_e is not None:
+                        ib_c = ib_e
+                    return make_val(
+                        has_unresolved=False,
+                        const_vals=cv_fs,
+                        int_bounds=ib_c,
+                        int_scale=sc_c,
+                        is_nonneg=(ib_c is not None and ib_c[0] >= 0),
+                        is_data_ptr=is_dp_e,
+                    )
+                if ib_e is not None:
+                    return make_val(
+                        has_unresolved=True,
+                        int_bounds=ib_e,
+                        is_nonneg=(ib_e[0] >= 0),
+                    )
+        return VAL_UNRES
+
+    entry_state = tuple(_make_entry_reg(r) for r in TRACKED_REGS)
+    entry_slots = (
+        {sd_e: (ib_e if sd_e == "Z" else (ib_e, ib_e[0] >= 0, 1, True)) for sd_e, ib_e in entry_slot_bounds.items()}
+        if entry_slot_bounds else {}
     )
 
     known_D_lr = None
+    if n > 0 and not is_data[0] and is_uncond(parsed_insns[0][7]) and insn_is_store[0]:
+        _d0_lr = compute_lr_save_slot(parsed_insns[0][2], parsed_insns[0][3], parsed_insns[0][9], 0, {}, entry_state)
+        if _d0_lr is not None:
+            known_D_lr = _d0_lr
     poisoned_lr = False
     mutated_tables = set()
     ro_guard_invalid = set()
     cmp_ref_invalid = set()  # (win_start, branch_idx)
     proved_loop_exit_bounds = {}  # (k_br, exit_v, r_out) -> (hdr, back_tails, d_lo, d_hi)
-    proved_loop_header_bounds = {}  # (hdr, r_reg) -> (back_tails_tuple, kind_str, lo_v, hi_v)
+    proved_loop_header_bounds = {}  # (hdr, r_reg | ("SPSLOT", sd)) -> (back_tails_tuple, kind_str, lo_v, hi_v)
+    proved_static_field_bounds = {}  # u_ldr -> (lo_v, hi_v) for zero-init guarded static field counters
+    proved_guarded_slot_loads = {}  # u_ldr -> (lo_v, hi_v) for zero-init guarded upward spilled counters
+    proved_strcpy_lens = {}  # u_call -> max bytes (K + 1) written by dominating strlen-guarded strcpy
+    guarded_slot_meta = {}  # (hdr, sd) -> (body_frozenset, u_inc, frozenset_u_lds)
+    rejected_guarded_slots = set()  # (hdr, sd) invalidated by post-convergence audit -> never re-add
+    hdr_lim_meta = {}  # (hdr, r_ind) -> (body_frozenset, lim_sds_frozenset, comp_keys_frozenset)
+    rejected_hdr_lims = set()  # (hdr, r_ind) invalidated by post-convergence audit -> never re-add
+    spslot_meta = {}  # (hdr, sd) -> (body_frozenset, exact_write_sites_frozenset, aux_invar_sds_frozenset)
+    rejected_spslots = set()  # (hdr, sd) invalidated by post-convergence store/call audit -> never re-add
     call_clobbered_fp_regs = set()
     restart_needed = True
 
-    # Identify entry-pushed callee-saved register slots for AAPCS slot-integrity feedback
-    entry_cs_push_indices = set()
-    entry_cs_slots = {}  # reg -> depth_from_sp_entry
-    _cs_d = 0
-    for _ci in range(n):
-        if is_data[_ci]:
-            break
-        _, _, _cins, _cops, _, _, _, _ccond, _cw, _cmo = parsed_insns[_ci]
-        if _ci > 0 and _ci in base_target_indices:
-            break
-        if (RE_PUSH.match(_cins) or (RE_STM_DEC.match(_cins) and RE_SP_BANG.match(_cops))) and is_uncond(_ccond):
-            _rs = sorted_gp_reg_list(_cops)
-            _kt = len(_rs)
-            _has_cs = any(_rn in CALLEE_SAVED_REGS for _rn in _rs)
-            if _has_cs:
-                entry_cs_push_indices.add(_ci)
-                for _pos, _rn in enumerate(_rs):
-                    if _rn in CALLEE_SAVED_REGS and _rn not in entry_cs_slots:
-                        _sd = _cs_d + 4 * (_kt - 1 - _pos) if RE_STM_DA.match(_cins) else _cs_d + 4 * (_kt - _pos)
-                        if _sd >= 4:
-                            entry_cs_slots[_rn] = _sd
-                break
-            # Allow variadic `push {r0, r1, r2, r3}` before `push {r4.., lr}`
-            _cs_d += alloc_bytes[_ci]
-            continue
-        if (
-            is_uncond(_ccond) and RE_STR32.match(_cins) and _cmo is not None
-            and _cmo["base"] == "r13" and _cmo["wb_kind"] == "pre_imm" and _cmo["disp"] < 0
-            and len(_cmo["pre_regs"]) == 1 and _cmo["pre_regs"][0] in CALLEE_SAVED_REGS
-        ):
-            _rn = _cmo["pre_regs"][0]
-            _sd = _cs_d + (-_cmo["disp"])
-            if _sd >= 4:
-                entry_cs_push_indices.add(_ci)
-                entry_cs_slots[_rn] = _sd
-            break
-        if (
-            RE_BL.match(_cins) or RE_BLX.match(_cins)
-            or RE_TB.match(_cins) or RE_RFE.match(_cins) or alloc_bytes[_ci] != 0 or free_bytes[_ci] != 0
-        ):
-            break
-        if RE_BX.match(_cins):
-            if is_uncond(_ccond):
-                break
-            # Allow conditional early-exit `bxeq lr`
-            continue
-        if RE_BRANCH.match(_cins) or RE_CBZ.match(_cins):
-            if RE_BRANCH.match(_cins) and is_uncond(_ccond):
-                break
-            if any(t <= _ci for t in direct_targets[_ci]):
-                break
-        if _cw & CALLEE_SAVED_REGS:
-            break
+    # Full-path live callee-saved slot map from analyze_elf_callee_clobbers (FN-3)
+    fn_live_cs_slots = (callee_live_cs_slots or {}).get((sec, fn_start), {})
+
+    # -----------------------------------------------------------------------
+    # Sound Function-Level Fast-Path (0 FN guarantee):
+    # Qualifies ONLY when: no indirect PC, no FP-based frame, no local_bl,
+    # zero GPR ever receives a pointer derived from SP (r13), every SP memory
+    # op has constant immediate offset, static CFG has unique exact depth at
+    # every reachable node with zero cold blocks, and LR + all live callee-saved
+    # slots are verified directly against every SP-based store. Any edge case
+    # falls straight through to full Pass 2A + Pass 2B!
+    # -----------------------------------------------------------------------
+    if (
+        not record_call_sites
+        and not canonical_plt and not has_indirect_pc and not verified_fp_depths
+        and not local_bl_indices and not is_data[0]
+        and not any(
+            malformed_indirect_jt[i] or is_inline_jt[i]
+            or non_lr_reg_jump[i] is not None or non_inline_ldr_pc[i] is not None
+            or other_indirect_pc[i] or reg_blx_target[i] is not None
+            or fp_restore_depth[i] is not None
+            for i in range(n)
+        )
+    ):
+        _fp_ok = True
+        _has_lr_jmp = False
+        for _fi in range(n):
+            if is_data[_fi]:
+                continue
+            if is_lr_jump[_fi]:
+                _has_lr_jmp = True
+            _, _, _fins, _fops, _, _, _, _, _fw, _fmo = parsed_insns[_fi]
+            _fk = insn_op_kind[_fi]
+            if _fk in (1, 2):
+                continue
+            if _fk == 5 and (RE_POP.match(_fins) or RE_SP_BANG.match(_fops)):
+                continue
+            if _fk == 22 and RE_SP_BANG.match(_fops):
+                continue
+            if _fk == 4 and RE_SP_BANG.match(_fops):
+                continue
+            if _fmo is not None and _fk in (3, 4, 9, 20, 21) or (
+                _fmo is not None and _fins.startswith(("ldrsb", "ldrsh", "vldr", "vstr"))
+            ):
+                if _fmo["base"] == "r13" or _fmo["idx_reg"] == "r13" or "r13" in _fmo["pre_regs"]:
+                    if _fmo["base"] != "r13" or _fmo["off_kind"] != "imm" or _fmo["idx_reg"] is not None or "r13" in _fmo["pre_regs"]:
+                        _fp_ok = False
+                        break
+                continue
+            if "sp" in _fops or "r13" in _fops:
+                if any(norm_reg(r) == "r13" for r in RE_GP_REG.findall(_fops)):
+                    if not (_fw == frozenset({"r13"}) and (alloc_bytes[_fi] > 0 or free_bytes[_fi] > 0)):
+                        _fp_ok = False
+                        break
+        # Non-leaf functions with bx lr fall through to full Pass 2A for exact LR tracking
+        if _fp_ok and fn_has_call_or_lr_touch and _has_lr_jmp:
+            _fp_ok = False
+        if _fp_ok:
+            _fd_in = [-1] * n
+            _fd_in[0] = 0
+            _fq = deque([0])
+            _fmax = 0
+            while _fq and _fp_ok:
+                _fu = _fq.popleft()
+                _fd = _fd_in[_fu]
+                _fpk = _fd + alloc_bytes[_fu]
+                if _fpk >= MAX_STACK_BYTES:
+                    raise SystemExit(
+                        f"ERROR: Stack frame gate FAILED (>= {MAX_STACK_BYTES}B) in {fn_id}: "
+                        f"depth {_fpk}B at 0x{instrs[_fu][0]:x} ({instrs[_fu][1]} {instrs[_fu][2]})"
+                    )
+                if _fpk > _fmax:
+                    _fmax = _fpk
+                _fd_out = max(0, _fd + alloc_bytes[_fu] - free_bytes[_fu])
+                for _fv in cur_cfg_succs[_fu]:
+                    if _fd_in[_fv] < 0:
+                        _fd_in[_fv] = _fd_out
+                        _fq.append(_fv)
+                    elif _fd_in[_fv] != _fd_out:
+                        _fp_ok = False
+                        break
+            if _fp_ok and any(_fd_in[i] < 0 for i in range(n) if not is_data[i]):
+                _fp_ok = False
+        if _fp_ok:
+            _fast_D_lr = None
+            _fast_lr_u = None
+            if fn_has_call_or_lr_touch:
+                # Find unique unconditional entry-prologue LR save before any branch/call/LR-write
+                for _fi in range(n):
+                    if is_data[_fi] or (_fi > 0 and _fi in base_target_indices):
+                        break
+                    _, _, _fins, _fops, _, _, _, _fcond, _fw, _fmo = parsed_insns[_fi]
+                    if is_uncond(_fcond):
+                        _sl = compute_lr_save_slot(_fins, _fops, _fmo, _fd_in[_fi], {}, st_in=None)
+                        if _sl is not None:
+                            _fast_D_lr = _sl
+                            _fast_lr_u = _fi
+                            break
+                    if (
+                        is_call[_fi] or bool(direct_targets[_fi]) or is_uncond_term[_fi]
+                        or "r14" in _fw
+                    ):
+                        break
+            _fast_cs_clob = set()
+            for _fi in range(n):
+                if is_data[_fi]:
+                    continue
+                _, _, _fins, _fops, _, _, _, _, _, _fmo = parsed_insns[_fi]
+                if insn_is_store[_fi]:
+                    if _fi != _fast_lr_u and compute_lr_save_slot(_fins, _fops, _fmo, _fd_in[_fi], {}, st_in=None) is not None:
+                        _fp_ok = False
+                        break
+                    _ivs = store_stack_interval(_fi, _fins, _fops, _fmo, _fd_in[_fi], {}, None, loop_ctx=None)
+                    if _ivs is None:
+                        _fp_ok = False
+                        break
+                    if _fast_D_lr is not None and _fi != _fast_lr_u:
+                        if any(_lo < _fast_D_lr and _hi > _fast_D_lr - 4 for _lo, _hi in _ivs):
+                            _fp_ok = False
+                            break
+                    if own_frame_overflow_out is not None and any(_lo < 0 for _lo, _ in _ivs):
+                        if not own_frame_overflow_out:
+                            own_frame_overflow_out.append(True)
+                    if clobbered_saved_out is not None and _fi in fn_live_cs_slots:
+                        for _rcs, _sds in fn_live_cs_slots[_fi].items():
+                            if any(_lo < _dcs and _hi > _dcs - 4 for _dcs in _sds for _lo, _hi in _ivs):
+                                _fast_cs_clob.add(_rcs)
+                if is_stack_pop_ret[_fi]:
+                    if _fast_D_lr is None:
+                        _fp_ok = False
+                        break
+                    _d_pc, _rpb = compute_stack_load_slot(_fins, _fops, _fmo, "r15", _fd_in[_fi], {})
+                    if _d_pc != _fast_D_lr or (_fd_in[_fi] + alloc_bytes[_fi] - _rpb) != 0:
+                        _fp_ok = False
+                        break
+                if is_lr_jump[_fi]:
+                    _dout_l = max(0, _fd_in[_fi] + alloc_bytes[_fi] - free_bytes[_fi])
+                    if _dout_l != 0 or alloc_bytes[_fi] > 0:
+                        _fp_ok = False
+                        break
+                if (
+                    RE_BRANCH.match(_fins) and not direct_targets[_fi]
+                    and (_fd_in[_fi] != 0 or alloc_bytes[_fi] > 0)
+                ):
+                    _fp_ok = False
+                    break
+                if (
+                    _fi == n - 1 and not is_uncond_term[_fi]
+                    and max(0, _fd_in[_fi] + alloc_bytes[_fi] - free_bytes[_fi]) != 0
+                ):
+                    _fp_ok = False
+                    break
+            if _fp_ok:
+                if clobbered_saved_out is not None and _fast_cs_clob:
+                    clobbered_saved_out.update(_fast_cs_clob)
+                return _fmax
 
     # Outer restart loop (strictly bounded and monotone; Fail-Closed if exhausted).
     for _outer_iter in range(MAX_OUTER_RESTARTS):
         val_in = [None] * n
         slot_in = [None] * n
+        sp_slot_in = [None] * n
         escaped_in = [False] * n
+        sp_esc_in = [SP_ESC_NONE] * n
         depths_in = [None] * n
         in_local_subframe = [False] * n
         reachable = [False] * n
@@ -6322,7 +6874,7 @@ def analyze_function(
             steps = 0
             while k >= 0 and steps < 16:
                 steps += 1
-                if is_data[k]:
+                if is_data[k] or (k + 1) in base_target_indices:
                     return None
                 _, k_raw, ki, k_ops, _, _, _, k_cond, _, _ = parsed_insns[k]
                 if RE_IT.match(ki):
@@ -6359,7 +6911,7 @@ def analyze_function(
                         p_st = 0
                         while p >= 0 and p_st < 8:
                             p_st += 1
-                            if is_data[p]:
+                            if is_data[p] or (p + 1) in base_target_indices:
                                 break
                             _, p_raw, pi, p_ops, _, _, _, p_cond, p_wregs, _ = parsed_insns[p]
                             if RE_IT.match(pi):
@@ -6436,7 +6988,7 @@ def analyze_function(
                         p_stu = 0
                         while p_u >= 0 and p_stu < 8:
                             p_stu += 1
-                            if is_data[p_u]:
+                            if is_data[p_u] or (p_u + 1) in base_target_indices:
                                 break
                             _, pu_raw, pu_i, pu_ops, _, _, _, pu_cond, pu_wr, _ = parsed_insns[p_u]
                             if RE_IT.match(pu_i):
@@ -6456,7 +7008,7 @@ def analyze_function(
                             if r_xu in pu_wr:
                                 break
                             p_u -= 1
-                        if k1_u is not None and k_bound is not None and (k1_u, win_end) not in cmp_ref_invalid:
+                        if k1_u is not None and k_bound is not None and (k1_u, win_end) not in cmp_ref_invalid and not any(_kb in base_target_indices for _kb in range(k1_u + 1, win_end + 1)):
                             side_u2 = None
                             hi_u2 = None
                             if k2_cond == "ls":
@@ -6495,7 +7047,7 @@ def analyze_function(
                         p_sts = 0
                         while p_s2 >= 0 and p_sts < 8:
                             p_sts += 1
-                            if is_data[p_s2]:
+                            if is_data[p_s2] or (p_s2 + 1) in base_target_indices:
                                 break
                             _, ps_raw, ps_i, ps_ops, _, _, _, ps_cond, _, _ = parsed_insns[p_s2]
                             if RE_IT.match(ps_i):
@@ -6520,7 +7072,6 @@ def analyze_function(
                         if k1_s is not None and (k1_s, win_end) not in cmp_ref_invalid:
                             side_s3 = None
                             hi_b3 = None
-                            hi_a3 = k1_lim if k2_cond == "le" else (k1_lim - 1)
                             if k2_cond == "le":
                                 if br_cond == "le":
                                     side_s3, hi_b3 = "taken", k2_lim
@@ -6535,20 +7086,61 @@ def analyze_function(
                                     side_s3, hi_b3 = "taken", k2_lim - 1
                                 elif br_cond == "ge":
                                     side_s3, hi_b3 = "fallthrough", k2_lim - 1
-                            if side_s3 is not None and hi_b3 is not None and hi_b3 >= 0 and hi_a3 >= 0:
+                            if side_s3 is not None and hi_b3 is not None and hi_b3 >= 0:
                                 if st_k2[REG_IDX[r_sb]].is_nonneg:
                                     al_b3 = _forward_live_aliases(k2, ref_idx, r_sb)
                                     if al_b3:
                                         for rb3 in al_b3:
                                             actions.append((side_s3, rb3, "bounds", (0, hi_b3)))
-                                if val_in[k1_s] is not None and val_in[k1_s][REG_IDX[r_sa]].is_nonneg:
-                                    al_a3 = _forward_live_aliases(k1_s, ref_idx, r_sa)
-                                    if al_a3:
-                                        for ra3 in al_a3:
-                                            actions.append((side_s3, ra3, "bounds", (0, hi_a3)))
                                 if actions:
                                     cmp_ref_windows.add((k1_s, win_end))
                                     return (k1_s, actions)
+                return None
+
+            # Pattern A4: ARM `cmp rA, #0; cmpne rB, #imm` -> when branch outcome requires Z==0
+            # (i.e. `gt` = taken of bgt or fallthrough of ble, or `ne`/`hi`), rA==0 is impossible
+            # (cmp rA, #0 with rA==0 leaves Z=1 so cmpne is skipped and gt/ne/hi is FALSE!).
+            # Hence cmpne rB, #imm MUST have executed and satisfied that exact condition!
+            if mcmp2 and k2_cond == "ne" and br_cond in ("le", "gt", "eq", "ne"):
+                mci_n2 = RE_CMP_ANY_IMM.match(k2_ops)
+                if mci_n2:
+                    r_nb = norm_reg(mci_n2.group(1))
+                    n2_imm = int(mci_n2.group(2), 0)
+                    if r_nb in REG_IDX and -4096 <= n2_imm <= 4096:
+                        k1_n = None
+                        p_n2 = k2 - 1
+                        p_stn = 0
+                        while p_n2 >= 0 and p_stn < 6:
+                            p_stn += 1
+                            if is_data[p_n2] or (p_n2 + 1) in base_target_indices:
+                                break
+                            _, pn_raw, pn_i, pn_ops, _, _, _, pn_cond, _, _ = parsed_insns[p_n2]
+                            if RE_IT.match(pn_i):
+                                p_n2 -= 1
+                                continue
+                            if (
+                                RE_BRANCH.match(pn_i) or RE_CBZ.match(pn_i) or RE_BX.match(pn_i)
+                                or RE_TB.match(pn_i) or RE_RFE.match(pn_i) or RE_BL.match(pn_i)
+                                or RE_BLX.match(pn_i) or RE_SVC.match(pn_i)
+                            ):
+                                break
+                            if insn_modifies_flags(pn_i, pn_raw, pn_ops):
+                                if is_uncond(pn_cond) and RE_CMP.match(pn_i):
+                                    mci_n1 = RE_CMP_ANY_IMM.match(pn_ops)
+                                    if mci_n1 and int(mci_n1.group(2), 0) == 0:
+                                        k1_n = p_n2
+                                break
+                            p_n2 -= 1
+                        if k1_n is not None and (k1_n, win_end) not in cmp_ref_invalid:
+                            gt_side = "fallthrough" if br_cond == "le" else ("taken" if br_cond == "gt" else None)
+                            if gt_side is not None and n2_imm >= -1:
+                                sk_n = br_cond if gt_side == "fallthrough" else INVERT_COND.get(br_cond)
+                                al_nb = _forward_live_aliases(k2, ref_idx, r_nb, skip_cond=sk_n)
+                                if al_nb:
+                                    for rnb in al_nb:
+                                        actions.append((gt_side, rnb, "bounds", (n2_imm + 1, INF_BOUND)))
+                                    cmp_ref_windows.add((k1_n, win_end))
+                                    return (k1_n, actions)
                 return None
 
             if not is_uncond(k2_cond):
@@ -6696,10 +7288,29 @@ def analyze_function(
                 if msub_z or madd_z:
                     mz3 = RE_ALU_IMM.match(k2_ops)
                     mz2 = RE_MOV_IMM.match(k2_ops) if not mz3 else None
-                    if mz3 and int(mz3.group(3), 0) == 0:
-                        rd_z, rs_z, full_signed_z = norm_reg(mz3.group(1)), norm_reg(mz3.group(2)), True
-                    elif mz2 and int(mz2.group(2), 0) == 0:
-                        rd_z, rs_z, full_signed_z = norm_reg(mz2.group(1)), norm_reg(mz2.group(1)), True
+                    _imm_z = int(mz3.group(3), 0) if mz3 else (int(mz2.group(2), 0) if mz2 else None)
+                    if _imm_z == 0:
+                        rd_z = norm_reg(mz3.group(1)) if mz3 else norm_reg(mz2.group(1))
+                        rs_z = norm_reg(mz3.group(2)) if mz3 else rd_z
+                        full_signed_z = True
+                    elif msub_z and _imm_z is not None and 1 <= _imm_z <= 64 and br_cond in ("cs", "hs", "cc", "lo"):
+                        _rd_sc = norm_reg(mz3.group(1)) if mz3 else norm_reg(mz2.group(1))
+                        _rs_sc = norm_reg(mz3.group(2)) if mz3 else _rd_sc
+                        if _rd_sc in REG_IDX and _rs_sc in REG_IDX and st_k2[REG_IDX[_rs_sc]].is_nonneg:
+                            _al_sc = set(_forward_live_aliases(k2, ref_idx, _rd_sc) or ())
+                            if _al_sc:
+                                _cs_side = "taken" if br_cond in ("cs", "hs") else "fallthrough"
+                                _cc_side = "fallthrough" if br_cond in ("cs", "hs") else "taken"
+                                _ib_sc = st_k2[REG_IDX[_rs_sc]].int_bounds
+                                _hi_sc = _ib_sc[1] if (_ib_sc is not None and _ib_sc[1] <= MAX_INT_BOUND) else None
+                                for _ra_sc in _al_sc:
+                                    if _hi_sc is not None and _hi_sc >= _imm_z:
+                                        actions.append((_cs_side, _ra_sc, "bounds", (0, _hi_sc - _imm_z)))
+                                    else:
+                                        actions.append((_cs_side, _ra_sc, "nonneg", None))
+                                    actions.append((_cc_side, _ra_sc, "bounds", (-_imm_z, -1)))
+                                cmp_ref_windows.add((k2, win_end))
+                                return (k2, actions)
                 elif mmov_z:
                     mzr = RE_MOV_REG.match(k2_ops)
                     if mzr:
@@ -6755,14 +7366,14 @@ def analyze_function(
                     r_g = r_a
 
             if r_g is not None and imm_v is not None:
-                if r_g not in REG_IDX or (win_start, win_end) in cmp_ref_invalid:
+                if r_g not in REG_IDX or (win_start, win_end) in cmp_ref_invalid or any(_kb in base_target_indices for _kb in range(win_start + 1, win_end + 1)):
                     return None
-                # Also collect any straight-line pre-cmp alias `mov rA, r_g` / `mov r_g, rA` (up to 4 insns before k2)
+                # Also collect any straight-line pre-cmp alias `mov rA, r_g` / `mov r_g, rA` (up to 8 insns before k2)
                 seed_regs_g = [r_g]
                 p_al = k2 - 1
                 wr_al = set()
-                for _ in range(4):
-                    if p_al < 0 or is_data[p_al]:
+                for _ in range(8):
+                    if p_al < 0 or is_data[p_al] or (p_al + 1) in base_target_indices:
                         break
                     _, pa_raw, pa_i, pa_ops, _, _, _, pa_cond, pa_wr, _ = parsed_insns[p_al]
                     if RE_IT.match(pa_i):
@@ -6986,16 +7597,21 @@ def analyze_function(
                         for ra in aliases_fall:
                             actions.append(("fallthrough", ra, "bounds", (imm_v, INF_BOUND)))
 
-                # Signed upper-bound comparisons: ONLY when rv_g.is_nonneg is ALREADY proven!
-                if 0 <= imm_v <= 4096 and rv_g.is_nonneg:
-                    if br_cond in ("le", "lt", "gt", "ge"):
-                        side_s = "taken" if br_cond in ("le", "lt") else "fallthrough"
-                        max_s = imm_v if br_cond in ("le", "gt") else (imm_v - 1)
+                # Signed upper-bound comparisons: exact (0, max_s) when is_nonneg is ALREADY proven,
+                # or (NEG_INF_BOUND, max_s) (keeping is_nonneg=False!) so subsequent `bic r, r, r, asr #31`
+                # or `cmp r, #0; bge` narrows cleanly to (0, max_s) without losing upper bound!
+                if 0 <= imm_v <= 4096 and br_cond in ("le", "lt", "gt", "ge"):
+                    side_s = "taken" if br_cond in ("le", "lt") else "fallthrough"
+                    max_s = imm_v if br_cond in ("le", "gt") else (imm_v - 1)
+                    if rv_g.is_nonneg:
                         if max_s < 0:
                             actions.append((side_s, None, "dead", None))
                         else:
                             for ra in _side_aliases(side_s):
                                 actions.append((side_s, ra, "bounds", (0, max_s)))
+                    else:
+                        for ra in _side_aliases(side_s):
+                            actions.append((side_s, ra, "bounds", (NEG_INF_BOUND, max_s)))
 
                 # Equality / disequality with constant immediate (-MAX_INT_BOUND <= imm_v <= MAX_INT_BOUND)
                 if imm_v != 0 and -MAX_INT_BOUND <= imm_v <= MAX_INT_BOUND and br_cond in ("eq", "ne"):
@@ -7099,16 +7715,18 @@ def analyze_function(
                 s_ib = (lo_p, hi_p)
                 s_nn = (lo_p >= 0)
                 s_sc = 1
+                s_nsp = False
                 if cur_ent is not None:
-                    c_ib, c_nn, c_sc = cur_ent
+                    c_ib, c_nn, c_sc, c_nsp = cur_ent
                     s_nn = s_nn or c_nn
+                    s_nsp = c_nsp
                     if c_ib is not None:
                         nlo = max(c_ib[0], lo_p)
                         nhi = min(c_ib[1], hi_p)
                         s_ib = (nlo, nhi) if nlo <= nhi else (lo_p, hi_p)
-                    if s_ib[1] != INF_BOUND and (s_ib[0] % c_sc) == 0 and (s_ib[1] % c_sc) == 0:
+                    if is_finite_ib(s_ib) and (s_ib[0] % c_sc) == 0 and (s_ib[1] % c_sc) == 0:
                         s_sc = c_sc
-                new_ent = (s_ib, s_nn, s_sc)
+                new_ent = (s_ib, s_nn, s_sc, s_nsp)
                 if cur_ent != new_ent and (len(slots) < MAX_SLOT_BOUNDS or sd_s in slots):
                     slots_res = dict(slots)
                     slots_res[sd_s] = new_ent
@@ -7137,7 +7755,7 @@ def analyze_function(
                     new_nn = True
                 if new_ib[0] > 0 or new_ib[1] < 0:
                     new_nz = True
-                if new_ib[1] == INF_BOUND or (new_ib[0] % new_sc) != 0 or (new_ib[1] % new_sc) != 0:
+                if not is_finite_ib(new_ib) or (new_ib[0] % new_sc) != 0 or (new_ib[1] % new_sc) != 0:
                     new_sc = 1
             elif kind == "nonneg":
                 new_nn = True
@@ -7145,7 +7763,7 @@ def analyze_function(
                     nlo = max(0, new_ib[0])
                     if nlo <= new_ib[1]:
                         new_ib = (nlo, new_ib[1])
-                        if new_ib[1] == INF_BOUND or (new_ib[0] % new_sc) != 0:
+                        if not is_finite_ib(new_ib) or (new_ib[0] % new_sc) != 0:
                             new_sc = 1
             elif kind == "nonzero":
                 if new_ib == (0, 0) and (old_rv.slot_origin is not None or in_loop):
@@ -7156,7 +7774,7 @@ def analyze_function(
                     new_sc = 1
             elif kind == "neq_const":
                 c_neq = payload
-                if new_ib is not None and new_ib[1] != INF_BOUND:
+                if is_finite_ib(new_ib):
                     if new_ib[1] == c_neq and new_ib[0] < c_neq:
                         new_ib = (new_ib[0], c_neq - 1)
                         new_sc = 1
@@ -7205,9 +7823,11 @@ def analyze_function(
                 s_ib = new_ib
                 s_nn = new_nn
                 s_sc = new_sc
+                s_nsp = False
                 if cur_ent is not None:
-                    c_ib, c_nn, c_sc = cur_ent
+                    c_ib, c_nn, c_sc, c_nsp = cur_ent
                     s_nn = s_nn or c_nn
+                    s_nsp = c_nsp
                     if c_ib is not None and s_ib is not None:
                         nlo = max(c_ib[0], s_ib[0])
                         nhi = min(c_ib[1], s_ib[1])
@@ -7216,22 +7836,468 @@ def analyze_function(
                         s_ib = c_ib
                         if s_nn and s_ib[0] < 0 and 0 <= s_ib[1]:
                             s_ib = (0, s_ib[1])
-                    if s_ib is not None and (s_ib[1] == INF_BOUND or (s_ib[0] % s_sc) != 0 or (s_ib[1] % s_sc) != 0):
+                    if s_ib is not None and (not is_finite_ib(s_ib) or (s_ib[0] % s_sc) != 0 or (s_ib[1] % s_sc) != 0):
                         s_sc = 1
                 if s_ib is not None and s_ib[0] >= 0:
                     s_nn = True
-                new_ent = (s_ib, s_nn, s_sc)
+                new_ent = (s_ib, s_nn, s_sc, s_nsp)
                 if cur_ent != new_ent and (len(slots) < MAX_SLOT_BOUNDS or sd in slots):
                     slots_res = dict(slots)
                     slots_res[sd] = new_ent
             return st_res, slots_res, False
 
-        def apply_transfer(u: int, st_in: tuple, slots_in: dict, esc_in: bool, d_in: int, sub_in: bool, force_uncond: bool = False):
+        def _rv_sp_rng(rv_x: RegVal):
+            if rv_x.is_unbounded_stack_ptr:
+                return None
+            if rv_x.stack_bounds is not None:
+                return rv_x.stack_bounds
+            if rv_x.stack_ptrs is not TOP_SET and rv_x.stack_ptrs:
+                return (min(rv_x.stack_ptrs), max(rv_x.stack_ptrs))
+            return None
+
+        def _read_rodata_cstr(rv_p: RegVal) -> str | None:
+            # Read exact NUL-terminated RO string when rv_p points to a single constant RO-data address.
+            if rv_p.has_unresolved:
+                return None
+            sec_s, off_s = None, None
+            if rv_p.const_vals is not TOP_SET and len(rv_p.const_vals) == 1:
+                va = next(iter(rv_p.const_vals))
+                ds = find_data_sec_for_vma(va)
+                if ds is not None and is_ro_data_sec(ds) and not is_writable_sec(ds):
+                    dvma, dbytes = data_sec_map[ds]
+                    sec_s, off_s = ds, va - dvma
+            elif is_et_rel and rv_p.reloc_refs is not TOP_SET and len(rv_p.reloc_refs) == 1:
+                rf = next(iter(rv_p.reloc_refs))
+                if rf[0] == "SYM" and rf[1] in data_sec_map and is_ro_data_sec(rf[1]) and not is_writable_sec(rf[1]):
+                    dvma, dbytes = data_sec_map[rf[1]]
+                    sec_s, off_s = rf[1], rf[2] - dvma
+            if sec_s is None or off_s is None or off_s < 0:
+                return None
+            _, dbytes = data_sec_map[sec_s]
+            if off_s >= len(dbytes):
+                return None
+            nul = dbytes.find(b"\x00", off_s, min(len(dbytes), off_s + 256))
+            if nul < 0:
+                return None
+            try:
+                return dbytes[off_s:nul].decode("ascii")
+            except UnicodeDecodeError:
+                return None
+
+        def _parse_scanf_scalar_outputs(fmt_s: str):
+            # Returns list of max-write byte sizes for output pointers (0..2 args in r2..r3) iff fmt_s
+            # writes ONLY fixed-size scalars (<= 8B) or explicit-width %<W>s/%<W>c/%<W>[...] (W <= 4096)
+            # and contains NO %n, NO %p, NO unbounded %s/%[, NO %m/%l string allocation. Fail-closed otherwise!
+            out_sizes = []
+            idx_f = 0
+            nf = len(fmt_s)
+            while idx_f < nf:
+                if fmt_s[idx_f] != "%":
+                    idx_f += 1
+                    continue
+                idx_f += 1
+                if idx_f < nf and fmt_s[idx_f] == "%":
+                    idx_f += 1
+                    continue
+                suppressed = False
+                if idx_f < nf and fmt_s[idx_f] == "*":
+                    suppressed = True
+                    idx_f += 1
+                w_start = idx_f
+                while idx_f < nf and fmt_s[idx_f].isdigit():
+                    idx_f += 1
+                w_str = fmt_s[w_start:idx_f]
+                mod_str = ""
+                if idx_f + 1 < nf and fmt_s[idx_f:idx_f + 2] in ("hh", "ll"):
+                    mod_str = fmt_s[idx_f:idx_f + 2]
+                    idx_f += 2
+                elif idx_f < nf and fmt_s[idx_f] in "hlLjzt":
+                    mod_str = fmt_s[idx_f]
+                    idx_f += 1
+                if idx_f >= nf:
+                    return None
+                conv = fmt_s[idx_f]
+                idx_f += 1
+                if conv in "diuoxXfFeEgGaA":
+                    if not suppressed:
+                        out_sizes.append(16 if mod_str == "L" else 8)
+                elif conv == "s":
+                    if mod_str:
+                        return None
+                    if not suppressed:
+                        if not w_str:
+                            return None
+                        w_val = int(w_str)
+                        if not (1 <= w_val <= 4096):
+                            return None
+                        out_sizes.append(w_val + 1)
+                elif conv == "c":
+                    if mod_str:
+                        return None
+                    if not suppressed:
+                        w_val = int(w_str) if w_str else 1
+                        if not (1 <= w_val <= 4096):
+                            return None
+                        out_sizes.append(w_val)
+                elif conv == "[":
+                    if mod_str:
+                        return None
+                    if idx_f < nf and fmt_s[idx_f] == "^":
+                        idx_f += 1
+                    if idx_f < nf and fmt_s[idx_f] == "]":
+                        idx_f += 1
+                    close_b = fmt_s.find("]", idx_f)
+                    if close_b < 0:
+                        return None
+                    idx_f = close_b + 1
+                    if not suppressed:
+                        if not w_str:
+                            return None
+                        w_val = int(w_str)
+                        if not (1 <= w_val <= 4096):
+                            return None
+                        out_sizes.append(w_val + 1)
+                else:
+                    return None
+            return out_sizes if len(out_sizes) <= 2 else None
+
+        def _sp_fields_from_rng(sp_rng):
+            if sp_rng is None:
+                return TOP_SET, None, True
+            if sp_rng[0] == sp_rng[1]:
+                return frozenset({sp_rng[0]}), None, False
+            return TOP_SET, sp_rng, False
+
+        def _load_sp_from_stack_rng(lo_d, hi_d, sp_sl: dict, sp_es: tuple):
+            # FN-6: Sound range-overlap lookup into sp_slots_in.
+            # Reads from stack region (lo_d - 4, hi_d] can ONLY load a spilled stack pointer
+            # from slots overlapping that region (unless sp_all is set or range is unbounded).
+            if sp_es[1]:
+                return TOP_SET, None, True
+            if lo_d is None or hi_d is None:
+                return (TOP_SET, None, True) if sp_sl else (EMPTY_FS, None, False)
+            if not sp_sl:
+                return EMPTY_FS, None, False
+            comb = None
+            hit = False
+            for sd_k, rng_k in sp_sl.items():
+                if lo_d - 4 < sd_k and sd_k - 4 < hi_d:
+                    if not hit:
+                        comb = rng_k
+                        hit = True
+                    elif comb is None or rng_k is None:
+                        comb = None
+                        break
+                    else:
+                        comb = (min(comb[0], rng_k[0]), max(comb[1], rng_k[1]))
+            if not hit:
+                return EMPTY_FS, None, False
+            return _sp_fields_from_rng(comb)
+
+        def _shift_sp_val(rv_b: RegVal, delta_b: int) -> RegVal:
+            if not rv_b.is_stack_ptr():
+                return VAL_UNRES
+            if rv_b.is_unbounded_stack_ptr:
+                return make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+            if rv_b.stack_bounds is not None:
+                return make_val(
+                    has_unresolved=True,
+                    stack_ptrs=TOP_SET,
+                    stack_bounds=(rv_b.stack_bounds[0] - delta_b, rv_b.stack_bounds[1] - delta_b),
+                )
+            return make_val(
+                has_unresolved=True,
+                stack_ptrs=frozenset(dp - delta_b for dp in set_elems(rv_b.stack_ptrs)),
+            )
+
+        def _prove_magic_mod(u_idx: int, mode: str, r_x_arg: str, r_b_arg: str, extra_arg):
+            # FP-4d: Exact Granlund-Montgomery constant-divisor remainder proof!
+            # Mathematically verifies 0 <= M*D - 2^(32+S) and (M*D - 2^(32+S))*max_x < 2^(32+S)
+            # across straight-line basic block from `umull`/`smull` to `sub`/`mls`.
+            k_mul = None
+            is_smull = False
+            k_p = u_idx - 1
+            for _ in range(18):
+                if k_p < 0 or is_data[k_p]:
+                    return None
+                _, _, pi, po, _, _, _, pc, _, _ = parsed_insns[k_p]
+                if RE_IT.match(pi):
+                    k_p -= 1
+                    continue
+                if (
+                    RE_BRANCH.match(pi) or RE_CBZ.match(pi) or RE_BX.match(pi)
+                    or RE_TB.match(pi) or RE_RFE.match(pi) or RE_BL.match(pi)
+                    or RE_BLX.match(pi) or RE_SVC.match(pi)
+                ):
+                    return None
+                mtw = RE_TWO_DST.match(pi)
+                if mtw and mtw.group(1) in ("umull", "smull") and is_uncond(pc):
+                    k_mul = k_p
+                    is_smull = (mtw.group(1) == "smull")
+                    break
+                k_p -= 1
+            if k_mul is None or val_in[k_mul] is None:
+                return None
+            # Parse umull/smull rLo, rHi, rRn, rRm
+            mp_m = [norm_reg(t.strip()) for t in parsed_insns[k_mul][3].split(",")]
+            if len(mp_m) != 4 or any(r not in REG_IDX for r in mp_m):
+                return None
+            r_lo_m, r_hi_m, r_n_m, r_m_m = mp_m
+            st_km = val_in[k_mul]
+            vn_m, vm_m = st_km[REG_IDX[r_n_m]], st_km[REG_IDX[r_m_m]]
+            cn_m = set_elems(vn_m.const_vals) if not vn_m.has_unresolved else EMPTY_FS
+            cm_m = set_elems(vm_m.const_vals) if not vm_m.has_unresolved else EMPTY_FS
+            m_lo = None
+            r_orig = None
+            if len(cn_m) == 1 and len(cm_m) != 1:
+                m_lo = next(iter(cn_m)) & 0xFFFFFFFF
+                r_orig = r_m_m
+            elif len(cm_m) == 1 and len(cn_m) != 1:
+                m_lo = next(iter(cm_m)) & 0xFFFFFFFF
+                r_orig = r_n_m
+            elif len(cn_m) == 1 and len(cm_m) == 1:
+                if r_m_m == r_x_arg and r_n_m != r_x_arg:
+                    m_lo = next(iter(cn_m)) & 0xFFFFFFFF
+                    r_orig = r_m_m
+                elif r_n_m == r_x_arg and r_m_m != r_x_arg:
+                    m_lo = next(iter(cm_m)) & 0xFFFFFFFF
+                    r_orig = r_n_m
+                else:
+                    return None
+            else:
+                return None
+            if is_smull:
+                if not st_km[REG_IDX[r_orig]].is_nonneg:
+                    return None
+                if m_lo >= 0x80000000:
+                    return None
+            # Collect pre-mul straight-line aliases of r_orig (e.g., `mov r2, r0` before `umull r1, r3, r3, r0`)
+            win_s_m = k_mul
+            x_aliases = {r_orig}
+            p_al = k_mul - 1
+            wr_al = set()
+            for _ in range(6):
+                if p_al < 0 or is_data[p_al]:
+                    break
+                _, _, pa_i, pa_o, _, _, _, pa_c, pa_w, _ = parsed_insns[p_al]
+                if (
+                    RE_BRANCH.match(pa_i) or RE_CBZ.match(pa_i) or RE_BX.match(pa_i)
+                    or RE_TB.match(pa_i) or RE_RFE.match(pa_i) or RE_BL.match(pa_i)
+                    or RE_BLX.match(pa_i) or RE_SVC.match(pa_i)
+                ):
+                    break
+                mm_a = RE_MOV.match(pa_i)
+                if mm_a and mm_a.group(1) == "mov" and is_uncond(pa_c):
+                    mr_a = RE_MOV_REG.match(pa_o)
+                    if mr_a:
+                        da, sa = norm_reg(mr_a.group(1)), norm_reg(mr_a.group(2))
+                        if sa in x_aliases and da in REG_IDX and da not in wr_al:
+                            x_aliases.add(da)
+                            win_s_m = min(win_s_m, p_al)
+                        elif da in x_aliases and sa in REG_IDX and sa not in wr_al and da not in wr_al:
+                            x_aliases.add(sa)
+                            win_s_m = min(win_s_m, p_al)
+                wr_al |= pa_w
+                p_al -= 1
+            if (win_s_m, u_idx) in cmp_ref_invalid:
+                return None
+            env = {rx: ("X",) for rx in x_aliases}
+            env[r_hi_m] = ("H", m_lo, 0)
+            env.pop(r_lo_m, None)
+            if r_lo_m == r_hi_m:
+                return None
+
+            def _as_q(e_item):
+                if e_item is None:
+                    return None
+                if e_item[0] == "Q":
+                    return e_item
+                if e_item[0] == "H":
+                    return ("Q", e_item[1], e_item[2], 1)
+                return None
+
+            def _const_at(idx_j: int, r_nm: str):
+                if val_in[idx_j] is None or r_nm not in REG_IDX:
+                    return None
+                rv_c = val_in[idx_j][REG_IDX[r_nm]]
+                if not rv_c.has_unresolved:
+                    cv_c = set_elems(rv_c.const_vals)
+                    if len(cv_c) == 1:
+                        return to_s32(next(iter(cv_c)))
+                return None
+
+            for j in range(k_mul + 1, u_idx):
+                if is_data[j]:
+                    return None
+                _, _, ji, jo, _, _, _, jc, jw, _ = parsed_insns[j]
+                if not jw:
+                    continue
+                if not is_uncond(jc):
+                    for w in jw:
+                        env.pop(w, None)
+                    continue
+                ok_j = False
+                mm_j = RE_MOV.match(ji)
+                if mm_j and mm_j.group(1) == "mov":
+                    mr_j = RE_MOV_REG.match(jo)
+                    mrs_j = RE_MOV_REG_SHIFT.match(jo) if not mr_j else None
+                    if mr_j:
+                        dj, sj = norm_reg(mr_j.group(1)), norm_reg(mr_j.group(2))
+                        if sj in env:
+                            env[dj] = env[sj]
+                        else:
+                            env.pop(dj, None)
+                        ok_j = True
+                    elif mrs_j:
+                        dj, sj, shk, shv = norm_reg(mrs_j.group(1)), norm_reg(mrs_j.group(2)), mrs_j.group(3).lower(), int(mrs_j.group(4), 0)
+                        es = env.get(sj)
+                        if shk == "lsr" and es is not None and es[0] == "H" and 0 <= shv <= 31:
+                            env[dj] = ("H", es[1], es[2] + shv)
+                            ok_j = True
+                        elif shk == "lsr" and es is not None and es[0] == "XM" and shv == 1:
+                            env[dj] = ("XM1", es[1])
+                            ok_j = True
+                        elif shk == "asr" and is_smull and es is not None and es[0] == "H" and 0 <= shv <= 31:
+                            env[dj] = ("H", es[1], es[2] + shv)
+                            ok_j = True
+                        elif shk == "asr" and is_smull and es == ("X",) and shv == 31:
+                            env[dj] = ("C", 0)
+                            ok_j = True
+                        elif shk == "lsl" and 0 <= shv <= 12:
+                            qs = _as_q(es)
+                            if qs is not None:
+                                env[dj] = ("Q", qs[1], qs[2], qs[3] << shv)
+                                ok_j = True
+                elif RE_LSL.match(ji) or RE_LSR.match(ji) or RE_ASR.match(ji):
+                    ml3 = RE_ALU_IMM.match(jo)
+                    ml2 = RE_MOV_IMM.match(jo) if not ml3 else None
+                    if ml3 or ml2:
+                        dj = norm_reg((ml3 or ml2).group(1))
+                        sj = norm_reg(ml3.group(2)) if ml3 else dj
+                        shv = int(ml3.group(3) if ml3 else ml2.group(2), 0)
+                        es = env.get(sj)
+                        if RE_LSR.match(ji) and es is not None and es[0] == "H" and 0 <= shv <= 31:
+                            env[dj] = ("H", es[1], es[2] + shv)
+                            ok_j = True
+                        elif RE_LSR.match(ji) and es is not None and es[0] == "XM" and shv == 1:
+                            env[dj] = ("XM1", es[1])
+                            ok_j = True
+                        elif RE_ASR.match(ji) and is_smull and es is not None and es[0] == "H" and 0 <= shv <= 31:
+                            env[dj] = ("H", es[1], es[2] + shv)
+                            ok_j = True
+                        elif RE_ASR.match(ji) and is_smull and es == ("X",) and shv == 31:
+                            env[dj] = ("C", 0)
+                            ok_j = True
+                        elif RE_LSL.match(ji) and 0 <= shv <= 12:
+                            qs = _as_q(es)
+                            if qs is not None:
+                                env[dj] = ("Q", qs[1], qs[2], qs[3] << shv)
+                                ok_j = True
+                elif RE_ADD.match(ji) or RE_SUB.match(ji):
+                    is_a_j = bool(RE_ADD.match(ji))
+                    m3_j = RE_ADD_REG_3.match(jo)
+                    m2_j = RE_ADD_REG_2.match(jo) if not m3_j else None
+                    if m3_j or m2_j:
+                        dj = norm_reg((m3_j or m2_j).group(1))
+                        ra_j = norm_reg(m3_j.group(2)) if m3_j else dj
+                        rb_j = norm_reg(m3_j.group(3)) if m3_j else norm_reg(m2_j.group(2))
+                        sh_s_j = m3_j.group(4) if m3_j else None
+                        sh_j = 0
+                        if sh_s_j is not None:
+                            msj = RE_SHIFT_IMM.match(sh_s_j.strip().lower())
+                            sh_j = int(msj.group(2), 0) if (msj and msj.group(1) == "lsl" and 0 <= int(msj.group(2), 0) <= 12) else None
+                        if sh_j is not None:
+                            ea, eb = env.get(ra_j), env.get(rb_j)
+                            if not is_a_j and sh_j == 0 and ea == ("X",) and eb is not None and eb[0] == "H" and eb[2] == 0:
+                                env[dj] = ("XM", eb[1])
+                                ok_j = True
+                            elif not is_a_j and sh_j == 0 and ea is not None and ea[0] == "H" and eb == ("C", 0):
+                                env[dj] = ea
+                                ok_j = True
+                            elif is_a_j and sh_j == 0 and (
+                                (ea is not None and ea[0] == "H" and ea[2] == 0 and eb is not None and eb[0] == "XM1" and ea[1] == eb[1])
+                                or (eb is not None and eb[0] == "H" and eb[2] == 0 and ea is not None and ea[0] == "XM1" and eb[1] == ea[1])
+                            ):
+                                m_b = ea[1]
+                                env[dj] = ("H", (1 << 32) + m_b, 1)
+                                ok_j = True
+                            else:
+                                qa, qb = _as_q(ea), _as_q(eb)
+                                if qa is not None and qb is not None and qa[1] == qb[1] and qa[2] == qb[2]:
+                                    nk = qa[3] + (qb[3] << sh_j) if is_a_j else qa[3] - (qb[3] << sh_j)
+                                    if -MAX_INT_BOUND <= nk <= MAX_INT_BOUND:
+                                        env[dj] = ("Q", qa[1], qa[2], nk)
+                                        ok_j = True
+                elif RE_MUL.match(ji):
+                    m3_j = RE_ADD_REG_3.match(jo)
+                    m2_j = RE_ADD_REG_2.match(jo) if not m3_j else None
+                    if (m3_j and m3_j.group(4) is None) or m2_j:
+                        dj = norm_reg((m3_j or m2_j).group(1))
+                        ra_j = norm_reg(m3_j.group(2)) if m3_j else dj
+                        rb_j = norm_reg(m3_j.group(3)) if m3_j else norm_reg(m2_j.group(2))
+                        qa, qb = _as_q(env.get(ra_j)), _as_q(env.get(rb_j))
+                        ca, cb = _const_at(j, ra_j), _const_at(j, rb_j)
+                        if qa is not None and cb is not None and 1 <= cb <= MAX_INT_BOUND:
+                            env[dj] = ("Q", qa[1], qa[2], qa[3] * cb)
+                            ok_j = True
+                        elif qb is not None and ca is not None and 1 <= ca <= MAX_INT_BOUND:
+                            env[dj] = ("Q", qb[1], qb[2], qb[3] * ca)
+                            ok_j = True
+                if not ok_j:
+                    for w in jw:
+                        env.pop(w, None)
+
+            if env.get(r_x_arg) != ("X",):
+                return None
+            q_fin = None
+            div_d = None
+            if mode == "sub":
+                q_fin = _as_q(env.get(r_b_arg))
+                if q_fin is not None and extra_arg is not None:
+                    div_d = q_fin[3] << extra_arg
+            elif mode == "mls":
+                r_q_m, r_d_m = r_b_arg, extra_arg
+                qq, qd = _as_q(env.get(r_q_m)), _as_q(env.get(r_d_m))
+                cq, cd = _const_at(u_idx, r_q_m), _const_at(u_idx, r_d_m)
+                if qq is not None and cd is not None:
+                    q_fin, div_d = qq, qq[3] * cd
+                elif qd is not None and cq is not None:
+                    q_fin, div_d = qd, qd[3] * cq
+            if q_fin is None or div_d is None or not (1 <= div_d <= MAX_INT_BOUND):
+                return None
+            m_eff, s_eff = q_fin[1], q_fin[2]
+            if not (0 <= s_eff <= 31):
+                return None
+            k_pow = 1 << (32 + s_eff)
+            err_e = m_eff * div_d - k_pow
+            max_x = 0x7FFFFFFF if is_smull else 0xFFFFFFFF
+            if err_e >= 0 and err_e * max_x < k_pow:
+                if any(_kw_m in base_target_indices for _kw_m in range(win_s_m + 1, u_idx + 1)):
+                    return None
+                cmp_ref_windows.add((win_s_m, u_idx))
+                return (0, div_d - 1)
+            return None
+
+        def apply_transfer(
+            u: int,
+            st_in: tuple,
+            slots_in: dict,
+            sp_slots_in: dict,
+            esc_in: bool,
+            sp_esc_in: tuple,
+            d_in: int,
+            sub_in: bool,
+            force_uncond: bool = False,
+            in_sim: bool = False,
+        ):
             addr, ins_raw, ins, ops, comment, insn_size, is_thumb, cond_s, wregs, mo = parsed_insns[u]
+            op_k = insn_op_kind[u]
             cond_exec = False if force_uncond else (not is_uncond(cond_s))
             fp_d_u = fp_depths_at(u)
             slots_out = slots_in
+            sp_slots_out = sp_slots_in
             esc_out = esc_in
+            sp_esc_out = sp_esc_in
 
             # Outgoing stack depth on fallthrough/normal successor
             if fp_restore_depth[u] is not None:
@@ -7241,8 +8307,70 @@ def analyze_function(
             else:
                 d_out = max(0, d_in + alloc_bytes[u] - free_bytes[u])
 
+            def _ret(st_val, is_tuple: bool = False):
+                nonlocal slots_out, sp_slots_out, sp_esc_out
+                st_r = st_val if is_tuple else tuple(st_val)
+                if cond_exec:
+                    if st_r is not st_in:
+                        st_r, _ = join_state(st_in, st_r)
+                    if slots_out is not slots_in:
+                        slots_out, _ = join_slot_bounds(slots_in, slots_out)
+                    if sp_slots_out is not sp_slots_in:
+                        sp_slots_out, _, _ov = join_sp_slots(sp_slots_in, sp_slots_out, False)
+                        if _ov:
+                            sp_esc_out = (True, True, sp_esc_out[2], MAX_INT_BOUND)
+                    if sp_esc_out is not sp_esc_in:
+                        sp_esc_out, _ = join_sp_esc(sp_esc_in, sp_esc_out)
+                return st_r, slots_out, sp_slots_out, esc_out, sp_esc_out, d_out
+
+            # FP-3a: Straight-line conditional predicate shadow state across multi-insn predicated runs
+            # (e.g. `movwls; movtls; addls` or `addge; movlt`) within a single flag-invariant window.
+            if cond_exec and not in_sim and cond_s in INVERT_COND and op_k not in (1, 2):
+                inv_c_u = INVERT_COND[cond_s]
+                has_prior_pred = False
+                k_ck = u - 1
+                for _ in range(20):
+                    if k_ck < 0 or is_data[k_ck]:
+                        break
+                    ok_ck = insn_op_kind[k_ck]
+                    _, _, ki_ck, _, _, _, _, kc_ck, _, _ = parsed_insns[k_ck]
+                    if RE_IT.match(ki_ck):
+                        k_ck -= 1
+                        continue
+                    if ok_ck in (1, 2) and (RE_BRANCH.match(ki_ck) or RE_CBZ.match(ki_ck) or RE_BX.match(ki_ck) or RE_TB.match(ki_ck) or RE_RFE.match(ki_ck) or ok_ck == 2):
+                        break
+                    if is_stack_pop_ret[k_ck]:
+                        break
+                    if insn_mod_flags[k_ck]:
+                        break
+                    if kc_ck == cond_s:
+                        has_prior_pred = True
+                        break
+                    k_ck -= 1
+                if has_prior_pred:
+                    sim_t = simulate_predicated_window(u, cond_s)
+                    sim_f = simulate_predicated_window(u, inv_c_u)
+                    if sim_t is not None and sim_f is not None:
+                        if sim_t == "DEAD":
+                            if sim_f == "DEAD":
+                                return st_in, slots_in, sp_slots_in, esc_in, sp_esc_in, d_out
+                            return sim_f[0], sim_f[1], sim_f[2], sim_f[3], sim_f[4], d_out
+                        post_t = apply_transfer(
+                            u, sim_t[0], sim_t[1], sim_t[2], sim_t[3], sim_t[4], sim_t[5], sub_in,
+                            force_uncond=True, in_sim=True,
+                        )
+                        if sim_f == "DEAD":
+                            return post_t[0], post_t[1], post_t[2], post_t[3], post_t[4], d_out
+                        st_j, _ = join_state(sim_f[0], post_t[0])
+                        sl_j, _ = join_slot_bounds(sim_f[1], post_t[1])
+                        sp_j, _, ov_j = join_sp_slots(sim_f[2], post_t[2], False)
+                        se_j, _ = join_sp_esc(sim_f[4], post_t[4])
+                        if ov_j:
+                            se_j = (True, True, se_j[2], MAX_INT_BOUND)
+                        return st_j, sl_j, sp_j, (sim_f[3] or post_t[3]), se_j, d_out
+
             # Record pure ENTRY_CALLER_LR save candidates (including GPR-copied entry LR!)
-            if not cond_exec and not sub_in:
+            if insn_is_store[u] and not cond_exec and not sub_in:
                 save_slot = compute_lr_save_slot(ins, ops, mo, d_in, fp_d_u, st_in=st_in)
                 if save_slot is not None:
                     caller_lr_saves[u] = save_slot
@@ -7250,14 +8378,9 @@ def analyze_function(
             out_l = list(st_in)
             st_modified = False
 
-            # Track CODE_PTR spills, stack-pointer escapes, and local scalar slot_bounds updates
-            is_any_store = bool(
-                RE_PUSH.match(ins) or RE_VPUSH.match(ins)
-                or RE_STORE.match(ins) or RE_STREX.match(ins)
-                or RE_SRS_DEC.match(ins) or RE_SRS_INC.match(ins)
-                or RE_VST_N.match(ins)
-            )
-            if is_any_store:
+            # Track CODE_PTR spills, stack-pointer slot provenance/escapes (FN-6), and scalar slot_bounds
+            if insn_is_store[u]:
+                sp_stored_regs = []
                 if RE_PUSH.match(ins) or (RE_STM_DEC.match(ins) and RE_SP_BANG.match(ops)):
                     rs = sorted_gp_reg_list(ops)
                     k_tot = len(rs)
@@ -7265,29 +8388,47 @@ def analyze_function(
                         if rn in REG_IDX:
                             rv_rn = st_in[REG_IDX[rn]]
                             if rv_rn.is_stack_ptr():
-                                esc_out = True
+                                sp_stored_regs.append(rn)
                             if rv_rn.code_ptrs:
                                 fn_escaped_or_gpr_code_targets.update(rv_rn.code_ptrs)
                                 fn_mem_escaped_code_targets.update(rv_rn.code_ptrs)
                                 if d_in != AMBIGUOUS_DEPTH:
                                     sd = d_in + 4 * (k_tot - 1 - pos_r) if RE_STM_DA.match(ins) else d_in + 4 * (k_tot - pos_r)
                                     stack_code_ptrs.setdefault(sd, set()).update(rv_rn.code_ptrs)
+                    if d_in != AMBIGUOUS_DEPTH:
+                        if sp_stored_regs or (not cond_exec and sp_slots_out):
+                            sp_new_d = dict(sp_slots_out)
+                            for pos_r, rn in enumerate(rs):
+                                sd = d_in + 4 * (k_tot - 1 - pos_r) if RE_STM_DA.match(ins) else d_in + 4 * (k_tot - pos_r)
+                                if rn in REG_IDX and st_in[REG_IDX[rn]].is_stack_ptr():
+                                    sp_new_d[sd] = _rv_sp_rng(st_in[REG_IDX[rn]])
+                                elif not cond_exec:
+                                    sp_new_d.pop(sd, None)
+                            if len(sp_new_d) > MAX_SP_SLOTS:
+                                sp_slots_out = {}
+                                esc_out = True
+                                sp_esc_out = (True, True, sp_esc_out[2], MAX_INT_BOUND)
+                            else:
+                                sp_slots_out = sp_new_d
+                    elif sp_stored_regs:
+                        esc_out = True
+                        sp_esc_out = (True, True, sp_esc_out[2], MAX_INT_BOUND)
                 elif RE_STM_DEC.match(ins) or RE_STM_INC.match(ins):
                     for rn in expand_reg_list(ops):
                         if rn in REG_IDX:
                             rv_rn = st_in[REG_IDX[rn]]
                             if rv_rn.is_stack_ptr():
-                                esc_out = True
+                                sp_stored_regs.append(rn)
                             if rv_rn.code_ptrs:
                                 fn_escaped_or_gpr_code_targets.update(rv_rn.code_ptrs)
                                 fn_mem_escaped_code_targets.update(rv_rn.code_ptrs)
-                elif (RE_STORE.match(ins) or RE_STREX.match(ins)) and mo is not None:
-                    st_vals = mo["pre_regs"][1:] if RE_STREX.match(ins) else mo["pre_regs"]
+                elif (op_k == 4 or op_k == 3) and mo is not None:
+                    st_vals = mo["pre_regs"][1:] if op_k == 3 else mo["pre_regs"]
                     for rval in st_vals:
                         if rval in REG_IDX:
                             rv_rn = st_in[REG_IDX[rval]]
                             if rv_rn.is_stack_ptr():
-                                esc_out = True
+                                sp_stored_regs.append(rval)
                             if rv_rn.code_ptrs:
                                 fn_escaped_or_gpr_code_targets.update(rv_rn.code_ptrs)
                                 fn_mem_escaped_code_targets.update(rv_rn.code_ptrs)
@@ -7309,53 +8450,173 @@ def analyze_function(
                             if sd is not None and st_in[REG_IDX[rval]].code_ptrs:
                                 stack_code_ptrs.setdefault(sd, set()).update(st_in[REG_IDX[rval]].code_ptrs)
 
-                # Sound slot_bounds invalidation / update for all stack stores
+                # Sound slot_bounds & slot_stack_ptr updates for all stack/non-stack stores
                 ivs_s = store_stack_interval(u, ins, ops, mo, d_in, fp_d_u, st_in, loop_ctx=None)
-                if ivs_s is None and cond_exec and not force_uncond:
+                if ivs_s is None and cond_exec and not force_uncond and not in_sim:
                     ivs_s = eval_predicated_store_interval(u, ins, ops, mo, d_in, fp_d_u, loop_ctx=None)
                 if ivs_s is None:
                     slots_out = {}
                     _clear_slot_origins(out_l, None)
+                    if sp_slots_out:
+                        sp_slots_out = {sd_k: None for sd_k in sp_slots_out}
                     st_modified = True
+                    if sp_stored_regs:
+                        esc_out = True
+                        sp_esc_out = (True, True, sp_esc_out[2], MAX_INT_BOUND)
                 elif ivs_s:
                     if slots_out:
-                        new_sl = {
-                            sd_k: ent_k for sd_k, ent_k in slots_out.items()
-                            if not any(lo_w < sd_k and hi_w > sd_k - 4 for lo_w, hi_w in ivs_s)
-                        }
-                        if len(new_sl) != len(slots_out):
+                        new_sl = {}
+                        sl_ch_w = False
+                        for sd_k, ent_k in slots_out.items():
+                            if sd_k == "Z":
+                                nz_k = _zrange_sub(ent_k, ivs_s)
+                                if nz_k:
+                                    new_sl["Z"] = nz_k
+                                if nz_k != ent_k:
+                                    sl_ch_w = True
+                            elif any(lo_w < sd_k and hi_w > sd_k - 4 for lo_w, hi_w in ivs_s):
+                                sl_ch_w = True
+                            else:
+                                new_sl[sd_k] = ent_k
+                        if sl_ch_w:
                             slots_out = new_sl
                     _clear_slot_origins(out_l, ivs_s)
                     st_modified = True
-                    # Update exact scalar 32-bit stack slot bound on unconditional str rS, [sp/fp, #imm]
+                    # Exact 32-bit stack store: update scalar slot_bounds AND slot_stack_ptr (FN-6)
                     if (
-                        not cond_exec and RE_STR32.match(ins) and mo is not None
+                        RE_STR32.match(ins) and mo is not None
                         and mo["off_kind"] == "imm" and len(mo["pre_regs"]) == 1
-                        and mo["pre_regs"][0] in REG_IDX and len(ivs_s) == 1
+                        and mo["pre_regs"][0] in REG_IDX
+                        and len(ivs_s) == 1 and (ivs_s[0][1] - ivs_s[0][0]) == 4
                     ):
                         sd_exact = ivs_s[0][1]
-                        rv_st = st_in[REG_IDX[mo["pre_regs"][0]]]
-                        if rv_st.int_bounds is not None or rv_st.is_nonneg:
-                            if len(slots_out) < MAX_SLOT_BOUNDS or sd_exact in slots_out:
-                                slots_out = dict(slots_out)
-                                slots_out[sd_exact] = (rv_st.int_bounds, rv_st.is_nonneg, rv_st.int_scale)
-                if cond_exec and slots_out is not slots_in:
-                    slots_out, _ = join_slot_bounds(slots_in, slots_out)
+                        r_st_nm = mo["pre_regs"][0]
+                        rv_st = st_in[REG_IDX[r_st_nm]]
+                        if not cond_exec:
+                            non_sp_st = not rv_st.is_stack_ptr()
+                            if rv_st.int_bounds is not None or rv_st.is_nonneg or (non_sp_st and sp_esc_out[1]):
+                                if len(slots_out) < MAX_SLOT_BOUNDS or sd_exact in slots_out:
+                                    slots_out = dict(slots_out)
+                                    slots_out[sd_exact] = (rv_st.int_bounds, rv_st.is_nonneg, rv_st.int_scale, non_sp_st)
+                            if rv_st.slot_origin is None:
+                                out_l[REG_IDX[r_st_nm]] = make_val(
+                                    has_unresolved=rv_st.has_unresolved,
+                                    has_entry_lr=rv_st.has_entry_lr,
+                                    has_restored_lr=rv_st.has_restored_lr,
+                                    code_ptrs=rv_st.code_ptrs,
+                                    const_vals=rv_st.const_vals,
+                                    reloc_refs=rv_st.reloc_refs,
+                                    bounded_table_slices=rv_st.bounded_table_slices,
+                                    pic_offs=rv_st.pic_offs,
+                                    stack_ptrs=rv_st.stack_ptrs,
+                                    stack_bounds=rv_st.stack_bounds,
+                                    is_unbounded_stack_ptr=rv_st.is_unbounded_stack_ptr,
+                                    int_bounds=rv_st.int_bounds,
+                                    int_scale=rv_st.int_scale,
+                                    is_nonneg=rv_st.is_nonneg,
+                                    is_nonzero=rv_st.is_nonzero,
+                                    slot_origin=sd_exact,
+                                    pred_bounds=rv_st.pred_bounds,
+                                    is_data_ptr=rv_st.is_data_ptr,
+                                )
+                                st_modified = True
+                        if rv_st.is_stack_ptr():
+                            sp_new_d = dict(sp_slots_out)
+                            sp_new_d[sd_exact] = _rv_sp_rng(rv_st)
+                            if len(sp_new_d) > MAX_SP_SLOTS:
+                                sp_slots_out = {}
+                                sp_esc_out = (True, True, sp_esc_out[2], MAX_INT_BOUND)
+                            else:
+                                sp_slots_out = sp_new_d
+                        elif not cond_exec and sd_exact in sp_slots_out:
+                            sp_new_d = dict(sp_slots_out)
+                            sp_new_d.pop(sd_exact, None)
+                            sp_slots_out = sp_new_d
+                    elif (
+                        RE_STRD.match(ins) and mo is not None
+                        and mo["off_kind"] == "imm" and len(mo["pre_regs"]) >= 2
+                        and len(ivs_s) == 1 and (ivs_s[0][1] - ivs_s[0][0]) == 8
+                    ):
+                        sd_top = ivs_s[0][1]
+                        r_lo_s, r_hi_s = mo["pre_regs"][0], mo["pre_regs"][1]
+                        if sp_stored_regs or (not cond_exec and (sd_top in sp_slots_out or (sd_top - 4) in sp_slots_out)):
+                            sp_new_d = dict(sp_slots_out)
+                            for sd_i, r_i in ((sd_top, r_lo_s), (sd_top - 4, r_hi_s)):
+                                if r_i in REG_IDX and st_in[REG_IDX[r_i]].is_stack_ptr():
+                                    sp_new_d[sd_i] = _rv_sp_rng(st_in[REG_IDX[r_i]])
+                                elif not cond_exec:
+                                    sp_new_d.pop(sd_i, None)
+                            if len(sp_new_d) > MAX_SP_SLOTS:
+                                sp_slots_out = {}
+                                sp_esc_out = (True, True, sp_esc_out[2], MAX_INT_BOUND)
+                            else:
+                                sp_slots_out = sp_new_d
+                    elif sp_stored_regs and not (RE_PUSH.match(ins) or (RE_STM_DEC.match(ins) and RE_SP_BANG.match(ops))):
+                        # Multi-slot or indexed stack store of a stack pointer: taint all overlapped 4B slots
+                        if (RE_STR32.match(ins) or RE_STRD.match(ins) or RE_STM_DEC.match(ins) or RE_STM_INC.match(ins)) and all(
+                            hi_w - lo_w <= 128 for lo_w, hi_w in ivs_s
+                        ):
+                            rng_comb = None
+                            first_rng = True
+                            for r_sp_s in sp_stored_regs:
+                                rr_s = _rv_sp_rng(st_in[REG_IDX[r_sp_s]])
+                                if first_rng:
+                                    rng_comb = rr_s
+                                    first_rng = False
+                                elif rng_comb is None or rr_s is None:
+                                    rng_comb = None
+                                else:
+                                    rng_comb = (min(rng_comb[0], rr_s[0]), max(rng_comb[1], rr_s[1]))
+                            sp_new_d = dict(sp_slots_out)
+                            for lo_w, hi_w in ivs_s:
+                                sd_cur = ((lo_w // 4) + 1) * 4
+                                sd_end = (((hi_w - 1) // 4) + 1) * 4
+                                while sd_cur <= sd_end:
+                                    if sd_cur in sp_new_d:
+                                        old_r = sp_new_d[sd_cur]
+                                        if old_r is None or rng_comb is None:
+                                            sp_new_d[sd_cur] = None
+                                        else:
+                                            sp_new_d[sd_cur] = (min(old_r[0], rng_comb[0]), max(old_r[1], rng_comb[1]))
+                                    else:
+                                        sp_new_d[sd_cur] = rng_comb
+                                    sd_cur += 4
+                            if len(sp_new_d) > MAX_SP_SLOTS:
+                                sp_slots_out = {}
+                                sp_esc_out = (True, True, sp_esc_out[2], MAX_INT_BOUND)
+                            else:
+                                sp_slots_out = sp_new_d
+                        else:
+                            sp_esc_out = (True, True, sp_esc_out[2], MAX_INT_BOUND)
+                elif sp_stored_regs:
+                    # Non-stack store of a stack pointer -> TRUE ESCAPE (FN-6: esc_unknown = True!)
+                    # Static ELF sections (.data/.bss/.rodata) are strictly disjoint from stack; only unknown
+                    # bases when a stack address previously escaped may alias a local stack slot (sp_all = True).
+                    rb_esc = mo["base"] if mo is not None else (norm_reg(RE_FIRST_REG.match(ops).group(1)) if RE_FIRST_REG.match(ops) else None)
+                    is_static_base = False
+                    if rb_esc in REG_IDX:
+                        rv_be = st_in[REG_IDX[rb_esc]]
+                        if not rv_be.has_unresolved and not rv_be.is_stack_ptr():
+                            if rv_be.const_vals is not TOP_SET and rv_be.const_vals and all(
+                                any(svma <= v_be < svma + ssize for svma, ssize, _, sfl, _ in sections.values() if "A" in sfl and ssize > 0)
+                                for v_be in rv_be.const_vals
+                            ):
+                                is_static_base = True
+                            elif is_et_rel and rv_be.reloc_refs is not TOP_SET and rv_be.reloc_refs and all(
+                                rf[0] == "SYM" and rf[1] in sections for rf in rv_be.reloc_refs
+                            ):
+                                is_static_base = True
+                    may_alias_stk = esc_in and not is_static_base
+                    esc_out = True
+                    sp_esc_out = (True, sp_esc_out[1] or may_alias_stk, sp_esc_out[2], MAX_INT_BOUND)
 
             # Fast path for pure no-write / branches / push / vpush / vpop
-            if (
-                RE_BRANCH.match(ins) or RE_CBZ.match(ins) or RE_NO_WRITE.match(ins)
-                or RE_BX.match(ins) or RE_TB.match(ins) or RE_RFE.match(ins)
-                or RE_PUSH.match(ins) or RE_VPUSH.match(ins) or RE_VPOP.match(ins)
-            ):
-                st_ret = tuple(out_l) if st_modified else st_in
-                if cond_exec and st_modified:
-                    st_ret, _ = join_state(st_in, st_ret)
-                return st_ret, slots_out, esc_out, d_out
+            if op_k == 1:
+                return _ret(out_l if st_modified else st_in, is_tuple=not st_modified)
 
-            if RE_BL.match(ins) or RE_BLX.match(ins) or RE_SVC.match(ins):
+            if op_k == 2:
                 if is_noreturn_call[u]:
-                    return st_in, slots_in, esc_in, d_out
+                    return st_in, slots_in, sp_slots_in, esc_in, sp_esc_in, d_out
                 is_pure_local_call = (u in local_bl_indices)
                 if not is_pure_local_call and reg_blx_target[u] is not None:
                     treg_c, _ = reg_blx_target[u]
@@ -7367,97 +8628,607 @@ def analyze_function(
                         rv_a = st_in[REG_IDX[r_arg]]
                         if rv_a.code_ptrs:
                             fn_escaped_or_gpr_code_targets.update(rv_a.code_ptrs)
-                        if rv_a.is_stack_ptr():
-                            esc_out = True
                 extra_clob = EMPTY_FS if is_pure_local_call else get_callee_clobbered_at(u)
                 pres_scr = EMPTY_FS if is_pure_local_call else get_callee_preserved_scratch_at(u)
                 if extra_clob:
                     for fpr_c in fp_d_u:
                         if fpr_c in extra_clob:
                             call_clobbered_fp_regs.add(fpr_c)
+                call_sym_d = None
+                if not is_pure_local_call and (RE_BL.match(ins) or RE_BLX.match(ins)):
+                    call_sym_d = get_external_call_sym(u, addr, ops, insn_size)
                 all_clob_call = (set(CALL_CLOBBER) - set(pres_scr)) | set(extra_clob)
                 _clear_pred_for_written(out_l, all_clob_call)
                 for r_c in CALL_CLOBBER_NO_LR:
                     if r_c not in pres_scr:
-                        out_l[REG_IDX[r_c]] = VAL_UNRES
+                        # Soundness across calls not proved to preserve r_c:
+                        # - r1..r3, r12 are not single-word pointer return regs; if one held a stack
+                        #   pointer before the call, the callee (e.g. indirect callback `bx r0`) may
+                        #   leave it intact or alias our stack, so retain is_unbounded_stack_ptr=True.
+                        # - For r0, retain is_unbounded_stack_ptr=True for indirect calls (`call_sym_d
+                        #   is None`), local callees (`confirmed_returning_syms`), or -fipa-ra candidates.
+                        if st_in[REG_IDX[r_c]].is_stack_ptr() and (
+                            r_c in _callee_pres_by_name.get(call_sym_d, EMPTY_FS)
+                            or call_sym_d is None
+                            or call_sym_d in _callee_ind_jmp_syms
+                        ):
+                            out_l[REG_IDX[r_c]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        else:
+                            out_l[REG_IDX[r_c]] = VAL_UNRES
                 for r_ec in extra_clob:
                     if r_ec in REG_IDX:
-                        out_l[REG_IDX[r_ec]] = VAL_UNRES
+                        out_l[REG_IDX[r_ec]] = (
+                            make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                            if (st_in[REG_IDX[r_ec]].is_stack_ptr() or esc_in)
+                            else VAL_UNRES
+                        )
+                # FP-4d: ARM EABI __aeabi_uidivmod / __aeabi_idivmod remainder bounds in r1
+                if call_sym_d is not None:
+                    if call_sym_d in ("memset", "memcpy", "memmove") and call_sym_d not in confirmed_returning_syms:
+                        # Standard C89/C99/POSIX: memset/memcpy/memmove ALWAYS return their 1st argument (r0).
+                        out_l[0] = st_in[0]
+                    if call_sym_d in verified_aeabi_divmod_syms:
+                        rv_div = st_in[1]
+                        if (
+                            rv_div.int_bounds is not None
+                            and 1 <= rv_div.int_bounds[0] <= rv_div.int_bounds[1] <= MAX_INT_BOUND
+                        ):
+                            m_div = rv_div.int_bounds[1]
+                            if call_sym_d == "__aeabi_uidivmod" or st_in[0].is_nonneg:
+                                out_l[1] = make_val(
+                                    has_unresolved=True,
+                                    int_bounds=(0, m_div - 1),
+                                    is_nonneg=True,
+                                )
+                            else:
+                                out_l[1] = make_val(
+                                    has_unresolved=True,
+                                    int_bounds=(-(m_div - 1), m_div - 1),
+                                )
                 if RE_BL.match(ins) or RE_BLX.match(ins):
                     if is_pure_local_call:
                         ret_idx = (u + 1) if (u + 1 < n and not is_data[u + 1]) else None
                         out_l[13] = make_val(code_ptrs=frozenset({ret_idx})) if ret_idx is not None else VAL_UNRES
                     else:
                         out_l[13] = VAL_UNRES
-                if is_pure_local_call or esc_out:
-                    slots_out = {}
-                    _clear_slot_origins(out_l, None)
-                st_res = tuple(out_l)
-                if cond_exec:
-                    st_res, _ = join_state(st_in, st_res)
-                    slots_out, _ = join_slot_bounds(slots_in, slots_out)
-                return st_res, slots_out, esc_out, d_out
+                # Sound side-effect pruning on scalar slot_bounds across calls:
+                # Preserve disjoint slots across proven read-only libc/local calls, no-%n printf/fprintf,
+                # constant-scalar-format sscanf, bounded memset, and positive-offset-write callees!
+                call_arg_max_d = -1
+                if not is_pure_local_call:
+                    _live_m = (callee_live_args.get(call_sym_d, 0x1F) if (callee_live_args and call_sym_d) else 0x1F)
+                    for _ia, r_arg in enumerate(("r0", "r1", "r2", "r3")):
+                        if not ((_live_m >> _ia) & 1):
+                            continue
+                        rv_a = st_in[REG_IDX[r_arg]]
+                        if rv_a.is_stack_ptr():
+                            a_rng_e = _rv_sp_rng(rv_a)
+                            d_hi_e = a_rng_e[1] if a_rng_e is not None else MAX_INT_BOUND
+                            if d_hi_e > call_arg_max_d:
+                                call_arg_max_d = d_hi_e
+                    if sp_slots_out and ((_live_m >> 4) & 1):
+                        for sd_oa, rng_oa in sp_slots_out.items():
+                            if d_in == AMBIGUOUS_DEPTH or sd_oa > d_in - 64:
+                                d_hi_oa = rng_oa[1] if rng_oa is not None else MAX_INT_BOUND
+                                if d_hi_oa > call_arg_max_d:
+                                    call_arg_max_d = d_hi_oa
+                if is_pure_local_call or esc_out or sp_esc_out[0] or sp_esc_out[1] or call_arg_max_d >= 0:
+                    call_wipe_all = True
+                    call_kill_ivs = None
+                    no_capture_call = False
+                    _z_add_after = None
+                    _z_copy_after = None
+                    _bc_set_after = None
+                    if not is_pure_local_call and call_sym_d:
+                        is_ext_libc = (call_sym_d not in confirmed_returning_syms)
+                        if call_sym_d in confirmed_readonly_syms:
+                            call_wipe_all = False
+                            no_capture_call = True
+                        elif is_ext_libc and call_sym_d in ("fprintf", "printf", "vfprintf", "vprintf", "syslog"):
+                            fmt_r = 1 if call_sym_d in ("fprintf", "vfprintf", "syslog") else 0
+                            fmt_s = _read_rodata_cstr(st_in[fmt_r])
+                            if fmt_s is not None and not re.search(
+                                r"%(?:\d+\$)?[#0\- +'I]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|L|j|z|t)?n", fmt_s
+                            ):
+                                call_wipe_all = False
+                                no_capture_call = True
+                        elif is_ext_libc and call_sym_d in ("sscanf", "__isoc99_sscanf"):
+                            fmt_s = _read_rodata_cstr(st_in[1])
+                            out_szs = _parse_scanf_scalar_outputs(fmt_s) if fmt_s is not None else None
+                            if out_szs is not None:
+                                ivs_sc = []
+                                sc_ok = True
+                                for a_off, sz_a in enumerate(out_szs):
+                                    rv_a = st_in[2 + a_off]
+                                    if rv_a.is_stack_ptr():
+                                        a_rng = _rv_sp_rng(rv_a)
+                                        if a_rng is None:
+                                            sc_ok = False
+                                            break
+                                        ivs_sc.append((a_rng[0] - sz_a, a_rng[1]))
+                                if sc_ok:
+                                    call_wipe_all = False
+                                    call_kill_ivs = ivs_sc
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d == "memset":
+                            # memset only writes byte c into [r0, r0+r2); never reads globals or copies pointers.
+                            rv_dst, rv_val, rv_sz = st_in[0], st_in[1], st_in[2]
+                            if not rv_dst.is_stack_ptr():
+                                call_wipe_all = False
+                                no_capture_call = True
+                            else:
+                                d_rng_m = _rv_sp_rng(rv_dst)
+                                if (
+                                    d_rng_m is not None and rv_sz.int_bounds is not None
+                                    and 0 <= rv_sz.int_bounds[0] <= rv_sz.int_bounds[1] <= 4096
+                                ):
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(d_rng_m[0] - rv_sz.int_bounds[1], d_rng_m[1])]
+                                    no_capture_call = True
+                                    if not cond_exec and d_rng_m[0] == d_rng_m[1] and rv_val.int_bounds == (0, 0) and rv_sz.int_bounds[0] == rv_sz.int_bounds[1] and rv_sz.int_bounds[0] > 0:
+                                        _z_add_after = (d_rng_m[0] - rv_sz.int_bounds[0], d_rng_m[0])
+                        elif is_ext_libc and call_sym_d in ("memcpy", "memmove") and not sp_esc_in[0]:
+                            rv_dst, rv_src, rv_sz = st_in[0], st_in[1], st_in[2]
+                            src_may_have_sp = rv_src.is_stack_ptr() and (bool(sp_slots_out) or sp_esc_in[1])
+                            if not rv_dst.is_stack_ptr():
+                                call_wipe_all = False
+                                if not src_may_have_sp:
+                                    no_capture_call = True
+                            elif not src_may_have_sp:
+                                d_rng_m = _rv_sp_rng(rv_dst)
+                                if (
+                                    d_rng_m is not None and rv_sz.int_bounds is not None
+                                    and 0 <= rv_sz.int_bounds[0] <= rv_sz.int_bounds[1] <= 4096
+                                ):
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(d_rng_m[0] - rv_sz.int_bounds[1], d_rng_m[1])]
+                                    no_capture_call = True
+                                    if not cond_exec and d_rng_m[0] == d_rng_m[1] and rv_src.is_stack_ptr() and rv_sz.int_bounds[0] == rv_sz.int_bounds[1] and rv_sz.int_bounds[0] > 0:
+                                        s_rng_m = _rv_sp_rng(rv_src)
+                                        if s_rng_m is not None and s_rng_m[0] == s_rng_m[1]:
+                                            _z_copy_after = (d_rng_m[0], s_rng_m[0], rv_sz.int_bounds[0])
+                        elif is_ext_libc and call_sym_d == "fcntl" and not sp_esc_in[0]:
+                            # POSIX fcntl(fd, F_SETLK=6 / F_SETLKW=7, &flock): read-only; F_GETLK=5 writes <= 32B
+                            _fc_cmd = st_in[1].int_bounds
+                            if _fc_cmd in ((6, 6), (7, 7)):
+                                call_wipe_all = False
+                                no_capture_call = True
+                            elif _fc_cmd == (5, 5) and st_in[2].is_stack_ptr():
+                                _fr2 = _rv_sp_rng(st_in[2])
+                                if _fr2 is not None:
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(_fr2[0] - 32, _fr2[1])]
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d in ("sigemptyset", "sigfillset", "sigaddset", "sigdelset") and not sp_esc_in[0]:
+                            # POSIX sigset_t helpers: write only [r0, r0 + 128), never capture pointer
+                            if not st_in[0].is_stack_ptr():
+                                call_wipe_all = False
+                                no_capture_call = True
+                            else:
+                                _sr0 = _rv_sp_rng(st_in[0])
+                                if _sr0 is not None:
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(_sr0[0] - 128, _sr0[1])]
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d == "sigaction" and not sp_esc_in[0]:
+                            # POSIX sigaction(sig, act, oldact): kernel copies act by value, writes only oldact (<= 160B)
+                            if not st_in[2].is_stack_ptr():
+                                call_wipe_all = False
+                                no_capture_call = True
+                            else:
+                                _sr2 = _rv_sp_rng(st_in[2])
+                                if _sr2 is not None:
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(_sr2[0] - 160, _sr2[1])]
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d == "shmctl" and not sp_esc_in[0]:
+                            # Linux ARM32 IPC_STAT=2 writes struct shmid_ds (84B <= 128B) into r2
+                            if st_in[1].int_bounds == (2, 2) and st_in[2].is_stack_ptr():
+                                _sr2 = _rv_sp_rng(st_in[2])
+                                if _sr2 is not None:
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(_sr2[0] - 128, _sr2[1])]
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d == "qsort" and not sp_esc_in[0]:
+                            rv_q0, rv_q3 = st_in[0], st_in[3]
+                            _cmp_ro = False
+                            if not rv_q3.has_unresolved and rv_q3.const_vals is not TOP_SET and rv_q3.const_vals and len(rv_q3.const_vals) == 1:
+                                _cmp_nm = (addr_to_fn_name or {}).get((sec, next(iter(rv_q3.const_vals)) & ~1))
+                                if _cmp_nm and _cmp_nm in confirmed_readonly_syms:
+                                    _cmp_ro = True
+                            if _cmp_ro and rv_q0.is_stack_ptr():
+                                _qr0 = _rv_sp_rng(rv_q0)
+                                if _qr0 is not None and not any(sd_s <= _qr0[1] for sd_s in sp_slots_out):
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(-MAX_INT_BOUND, _qr0[1])]
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d == "poll" and not sp_esc_in[0]:
+                            # POSIX poll(fds, nfds, timeout): writes only [fds, fds + 8 * nfds), never captures pointers
+                            if not st_in[0].is_stack_ptr():
+                                call_wipe_all = False
+                                no_capture_call = True
+                            else:
+                                _pr0 = _rv_sp_rng(st_in[0])
+                                _pib = st_in[1].int_bounds
+                                if _pr0 is not None and _pib is not None and 0 <= _pib[0] <= _pib[1] <= 512:
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(_pr0[0] - 8 * _pib[1], _pr0[1])]
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d in ("read", "recv") and not sp_esc_in[0]:
+                            # POSIX read(fd, buf, count) / recv(fd, buf, len, flags): writes only [buf, buf + len)
+                            if not st_in[1].is_stack_ptr():
+                                call_wipe_all = False
+                                no_capture_call = True
+                            else:
+                                _rr1 = _rv_sp_rng(st_in[1])
+                                _rib = st_in[2].int_bounds
+                                if _rr1 is not None and _rib is not None and 0 <= _rib[0] <= _rib[1] <= 4096:
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(_rr1[0] - _rib[1], _rr1[1])]
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d == "inet_ntop" and not sp_esc_in[0]:
+                            # POSIX inet_ntop(af, src, dst, size): writes only [dst, dst + size)
+                            rv_d_in, rv_sz_in = st_in[2], st_in[3]
+                            if not rv_d_in.is_stack_ptr():
+                                call_wipe_all = False
+                                no_capture_call = True
+                            else:
+                                _dr_in = _rv_sp_rng(rv_d_in)
+                                if _dr_in is not None and rv_sz_in.int_bounds is not None and 0 <= rv_sz_in.int_bounds[0] <= rv_sz_in.int_bounds[1] <= 4096:
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(_dr_in[0] - rv_sz_in.int_bounds[1], _dr_in[1])]
+                                    no_capture_call = True
+                        elif is_ext_libc and call_sym_d in ("snprintf", "vsnprintf") and not sp_esc_in[0]:
+                            # ISO C99 snprintf(dst, size, fmt, ...): with rodata fmt lacking %n, writes only [dst, dst + size)
+                            fmt_sn = _read_rodata_cstr(st_in[2])
+                            if fmt_sn is not None and not re.search(
+                                r"%(?:\d+\$)?[#0\- +'I]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|L|j|z|t)?n", fmt_sn
+                            ):
+                                rv_d_sn, rv_sz_sn = st_in[0], st_in[1]
+                                if not rv_d_sn.is_stack_ptr():
+                                    call_wipe_all = False
+                                    no_capture_call = True
+                                else:
+                                    _dr_sn = _rv_sp_rng(rv_d_sn)
+                                    if _dr_sn is not None and rv_sz_sn.int_bounds is not None and 0 <= rv_sz_sn.int_bounds[0] <= rv_sz_sn.int_bounds[1] <= 4096:
+                                        call_wipe_all = False
+                                        call_kill_ivs = [(_dr_sn[0] - rv_sz_sn.int_bounds[1], _dr_sn[1])]
+                                        no_capture_call = True
+                        elif is_ext_libc and call_sym_d == "strcpy" and not sp_esc_in[0] and u in proved_strcpy_lens:
+                            rv_dst_st = st_in[0]
+                            if not rv_dst_st.is_stack_ptr():
+                                call_wipe_all = False
+                                no_capture_call = True
+                            else:
+                                _dr_st = _rv_sp_rng(rv_dst_st)
+                                if _dr_st is not None:
+                                    call_wipe_all = False
+                                    call_kill_ivs = [(_dr_st[0] - proved_strcpy_lens[u], _dr_st[1])]
+                                    no_capture_call = True
+                        elif (
+                            bounded_counter_outparams is not None and call_sym_d in bounded_counter_outparams
+                            and arg_write_summary is not None and call_sym_d in arg_write_summary
+                            and not esc_in and not sp_esc_in[0]
+                            and not any(sd_s <= call_arg_max_d for sd_s in sp_slots_out)
+                        ):
+                            _ak_bc, _cap_bc, _nnm_bc = bounded_counter_outparams[call_sym_d]
+                            _aw_bc, _, _esc_bc, _ = arg_write_summary[call_sym_d]
+                            _rvc_bc = st_in[_ak_bc]
+                            _rgc_bc = _rv_sp_rng(_rvc_bc) if _rvc_bc.is_stack_ptr() else None
+                            _bc_ok = (_esc_bc == 0 and _rgc_bc is not None and _rgc_bc[0] == _rgc_bc[1])
+                            _sd_cnt_bc = _rgc_bc[0] if _bc_ok else None
+                            _cur_ib_bc = None
+                            if _bc_ok:
+                                _ent_bc = slots_out.get(_sd_cnt_bc)
+                                if _ent_bc is not None and _ent_bc[0] is not None:
+                                    _cur_ib_bc = _ent_bc[0]
+                                elif "Z" in slots_out and _zrange_covers(slots_out["Z"], _sd_cnt_bc - 4, _sd_cnt_bc):
+                                    _cur_ib_bc = (0, 0)
+                                if _cur_ib_bc is None or not (0 <= _cur_ib_bc[0] <= _cur_ib_bc[1] <= _cap_bc):
+                                    _bc_ok = False
+                            _bc_ivs = []
+                            if _bc_ok:
+                                for _aj_bc in range(4):
+                                    if _aj_bc == _ak_bc or not ((_live_m >> _aj_bc) & 1):
+                                        continue
+                                    if not st_in[_aj_bc].is_stack_ptr():
+                                        continue
+                                    _ef_bc = _aw_bc[_aj_bc]
+                                    if _ef_bc is None:
+                                        continue
+                                    _rgj_bc = _rv_sp_rng(st_in[_aj_bc])
+                                    if _rgj_bc is None:
+                                        _bc_ok = False
+                                        break
+                                    if isinstance(_ef_bc, tuple) and _ef_bc[0] == "OFFS":
+                                        for _ol_b, _oh_b in _ef_bc[1]:
+                                            _lo_b, _hi_b = _rgj_bc[0] - _oh_b, _rgj_bc[1] - _ol_b
+                                            if _lo_b < _sd_cnt_bc and _hi_b > _sd_cnt_bc - 4:
+                                                _bc_ok = False
+                                                break
+                                            _bc_ivs.append((_lo_b, _hi_b))
+                                    elif _ef_bc == "NONNEG" or ((_nnm_bc >> _aj_bc) & 1):
+                                        if _rgj_bc[1] > _sd_cnt_bc - 4:
+                                            _bc_ok = False
+                                            break
+                                        _bc_ivs.append((-MAX_INT_BOUND, _rgj_bc[1]))
+                                    else:
+                                        _bc_ok = False
+                                        break
+                                    if not _bc_ok:
+                                        break
+                                if _bc_ok and ((_live_m >> 4) & 1) and sp_slots_out and (d_in == AMBIGUOUS_DEPTH or any(sd_s > d_in - 64 for sd_s in sp_slots_out)):
+                                    if any(_aw_bc[_k_ba] is not None for _k_ba in range(4, 9)):
+                                        _bc_ok = False
+                            if _bc_ok:
+                                call_wipe_all = False
+                                call_kill_ivs = _bc_ivs if _bc_ivs else None
+                                no_capture_call = True
+                                _bc_set_after = (_sd_cnt_bc, (0, max(_cur_ib_bc[1], _cap_bc)))
+                        elif (
+                            arg_write_summary is not None and call_sym_d in arg_write_summary
+                            and not esc_in and not sp_esc_in[0]
+                        ):
+                            _aw_s, _gw_s, _esc_s, _rd_s = arg_write_summary[call_sym_d]
+                            # Check stack-pointer slot disjointness:
+                            # (1) Pure zero-write / zero-global-write / zero-escape callee cannot write or capture
+                            #     any caller stack pointer even if a struct arg contains stack pointers;
+                            # (2) Otherwise, every live stack-pointer arg's read window [lo - rd_hi, hi] must be
+                            #     disjoint from sp_slots_out (or conservative sd_s <= hi when rd_hi is None).
+                            _pure_ro_cal = (all(_e is None for _e in _aw_s) and _gw_s is None and _esc_s == 0)
+                            _sp_disj_aw = True
+                            if sp_slots_out and not _pure_ro_cal:
+                                for _ak_d in range(4):
+                                    if not ((_live_m >> _ak_d) & 1) or not st_in[_ak_d].is_stack_ptr():
+                                        continue
+                                    _rg_d = _rv_sp_rng(st_in[_ak_d])
+                                    _rh_d = _rd_s[_ak_d]
+                                    if _rg_d is None:
+                                        _sp_disj_aw = False
+                                        break
+                                    if _rh_d is None:
+                                        if any(sd_s <= _rg_d[1] for sd_s in sp_slots_out):
+                                            _sp_disj_aw = False
+                                            break
+                                    elif _rh_d > 0:
+                                        if any(_rg_d[0] - _rh_d < sd_s and sd_s - 4 < _rg_d[1] for sd_s in sp_slots_out):
+                                            _sp_disj_aw = False
+                                            break
+                                if _sp_disj_aw and ((_live_m >> 4) & 1):
+                                    if d_in == AMBIGUOUS_DEPTH:
+                                        _sp_disj_aw = False
+                                    else:
+                                        for _sd_sa, _rg_sa in sp_slots_out.items():
+                                            if _sd_sa <= d_in - 64:
+                                                continue
+                                            _off_sa = d_in - _sd_sa
+                                            _ak_sa = (4 + (_off_sa // 4)) if _off_sa in (0, 4, 8, 12) else 8
+                                            _rh_sa = _rd_s[_ak_sa]
+                                            if _rg_sa is None:
+                                                _sp_disj_aw = False
+                                                break
+                                            if _rh_sa is None:
+                                                if any(sd_s <= _rg_sa[1] for sd_s in sp_slots_out):
+                                                    _sp_disj_aw = False
+                                                    break
+                                            elif _rh_sa > 0:
+                                                if any(_rg_sa[0] - _rh_sa < sd_s and sd_s - 4 < _rg_sa[1] for sd_s in sp_slots_out):
+                                                    _sp_disj_aw = False
+                                                    break
+                            _aw_ok = _sp_disj_aw
+                            _aw_nc_ok = _sp_disj_aw
+                            _aw_ivs = []
+                            for _ak_s in range(4):
+                                if not _aw_ok:
+                                    break
+                                if not ((_live_m >> _ak_s) & 1):
+                                    continue
+                                _rva_s = st_in[_ak_s]
+                                if not _rva_s.is_stack_ptr():
+                                    continue
+                                if (_esc_s >> _ak_s) & 1:
+                                    _aw_nc_ok = False
+                                _ef_s = _aw_s[_ak_s]
+                                if _ef_s is None:
+                                    continue
+                                _rng_s = _rv_sp_rng(_rva_s)
+                                if _rng_s is None or _ef_s == "ANY":
+                                    _aw_ok = False
+                                    break
+                                if _ef_s == "NONNEG":
+                                    _aw_ivs.append((-MAX_INT_BOUND, _rng_s[1]))
+                                elif _ef_s[0] == "OFFS":
+                                    for _olo_s, _ohi_s in _ef_s[1]:
+                                        _aw_ivs.append((_rng_s[0] - _ohi_s, _rng_s[1] - _olo_s))
+                                elif _ef_s[0] == "LEN_ARG":
+                                    _lk_s = _ef_s[1]
+                                    _lib_s = st_in[_lk_s].int_bounds if _lk_s < 4 else None
+                                    if _lib_s is not None and 0 <= _lib_s[0] <= _lib_s[1] <= 4096:
+                                        _aw_ivs.append((_rng_s[0] - _lib_s[1], _rng_s[1]))
+                                    else:
+                                        _aw_ok = False
+                                        break
+                                else:
+                                    _aw_ok = False
+                                    break
+                            if _aw_ok and ((_live_m >> 4) & 1) and sp_slots_out:
+                                if d_in == AMBIGUOUS_DEPTH:
+                                    if any(_aw_s[_k_sa] is not None for _k_sa in range(4, 9)):
+                                        _aw_ok = False
+                                    if (_esc_s >> 4) != 0:
+                                        _aw_nc_ok = False
+                                else:
+                                    for _sd_sa, _rg_sa in sp_slots_out.items():
+                                        if _sd_sa <= d_in - 64:
+                                            continue
+                                        _off_sa = d_in - _sd_sa
+                                        _ak_sa = (4 + (_off_sa // 4)) if _off_sa in (0, 4, 8, 12) else 8
+                                        if (_esc_s >> _ak_sa) & 1:
+                                            _aw_nc_ok = False
+                                        _ef_sa = _aw_s[_ak_sa]
+                                        if _ef_sa is None:
+                                            continue
+                                        if _rg_sa is None or _ef_sa == "ANY" or _ef_sa[0] != "OFFS":
+                                            _aw_ok = False
+                                            break
+                                        for _olo_s, _ohi_s in _ef_sa[1]:
+                                            _aw_ivs.append((_rg_sa[0] - _ohi_s, _rg_sa[1] - _olo_s))
+                            if _aw_ok:
+                                call_wipe_all = False
+                                call_kill_ivs = _aw_ivs if _aw_ivs else None
+                                if _aw_nc_ok:
+                                    no_capture_call = True
+                        if not no_capture_call and call_arg_max_d >= 0:
+                            _sp_arg_m = 0
+                            for _ia_s in range(4):
+                                if ((_live_m >> _ia_s) & 1) and st_in[_ia_s].is_stack_ptr():
+                                    _sp_arg_m |= (1 << _ia_s)
+                            if ((_live_m >> 4) & 1) and sp_slots_out and (d_in == AMBIGUOUS_DEPTH or any(sd_s > d_in - 64 for sd_s in sp_slots_out)):
+                                _sp_arg_m |= 0x10
+                            _deep_nc_ok = False
+                            if (
+                                confirmed_deep_nocapture_mask is not None
+                                and call_sym_d in confirmed_deep_nocapture_mask
+                                and not sp_esc_in[0]
+                            ):
+                                _dc_ent = confirmed_deep_nocapture_mask[call_sym_d]
+                                _dc_m, _dc_sc = _dc_ent if isinstance(_dc_ent, tuple) else (_dc_ent, None)
+                                if (_dc_m & _sp_arg_m) == 0:
+                                    _sc_disj = True
+                                    if _dc_sc and sp_slots_out:
+                                        for _ak_c, _mrd_c in _dc_sc.items():
+                                            if (_sp_arg_m >> _ak_c) & 1:
+                                                _rng_ak = _rv_sp_rng(st_in[_ak_c])
+                                                if _rng_ak is None or any(_rng_ak[0] - _mrd_c < sd_s and sd_s - 4 < _rng_ak[1] for sd_s in sp_slots_out):
+                                                    _sc_disj = False
+                                                    break
+                                    _deep_nc_ok = _sc_disj
+                            if _deep_nc_ok or (
+                                call_sym_d in confirmed_nocapture_syms
+                                and not sp_esc_in[0]
+                                and not any(sd_s <= call_arg_max_d for sd_s in sp_slots_out)
+                            ):
+                                no_capture_call = True
+                            else:
+                                esc_out = True
+                                if call_arg_max_d > sp_esc_out[3]:
+                                    sp_esc_out = (sp_esc_out[0], sp_esc_out[1], sp_esc_out[2], call_arg_max_d)
+                        eff_max_d_call = max(sp_esc_out[3], call_arg_max_d)
+                        if (
+                            call_wipe_all and call_sym_d in confirmed_nonneg_write_syms
+                            and not sp_esc_out[0] and eff_max_d_call < MAX_INT_BOUND
+                        ):
+                            call_wipe_all = False
+                            if eff_max_d_call >= 0:
+                                call_kill_ivs = [(-MAX_INT_BOUND, eff_max_d_call)]
+                        elif (
+                            call_wipe_all and confirmed_direct_nonneg_mask is not None
+                            and call_sym_d in confirmed_direct_nonneg_mask
+                        ):
+                            _dw_m = confirmed_direct_nonneg_mask[call_sym_d]
+                            _dw_max = -1
+                            for _di in range(4):
+                                if not ((_dw_m >> _di) & 1):
+                                    continue
+                                _rv_da = st_in[_di]
+                                if _rv_da.is_stack_ptr():
+                                    _dr_da = _rv_sp_rng(_rv_da)
+                                    _dh_da = _dr_da[1] if _dr_da is not None else MAX_INT_BOUND
+                                    if _dh_da > _dw_max:
+                                        _dw_max = _dh_da
+                            if _dw_max < MAX_INT_BOUND:
+                                call_wipe_all = False
+                                if _dw_max >= 0:
+                                    call_kill_ivs = [(-MAX_INT_BOUND, _dw_max)]
+                    elif not is_pure_local_call and call_arg_max_d >= 0:
+                        esc_out = True
+                        if call_arg_max_d > sp_esc_out[3]:
+                            sp_esc_out = (sp_esc_out[0], sp_esc_out[1], sp_esc_out[2], call_arg_max_d)
+                    if call_wipe_all:
+                        slots_out = {}
+                        _clear_slot_origins(out_l, None)
+                        if sp_slots_out:
+                            sp_slots_out = {sd_k: None for sd_k in sp_slots_out}
+                    elif call_kill_ivs:
+                        _prev_z = slots_out.get("Z", ()) if slots_out else ()
+                        if slots_out:
+                            new_sl_c = {}
+                            for sd_k, ent_k in slots_out.items():
+                                if sd_k == "Z":
+                                    nz_c = _zrange_sub(ent_k, call_kill_ivs)
+                                    if nz_c:
+                                        new_sl_c["Z"] = nz_c
+                                elif not any(lo_w < sd_k and hi_w > sd_k - 4 for lo_w, hi_w in call_kill_ivs):
+                                    new_sl_c[sd_k] = ent_k
+                            slots_out = new_sl_c
+                        if _z_add_after is not None:
+                            slots_out = dict(slots_out)
+                            slots_out["Z"] = _zrange_add(slots_out.get("Z", ()), _z_add_after[0], _z_add_after[1])
+                        elif _z_copy_after is not None and _prev_z:
+                            _dd_z, _ds_z, _sz_z = _z_copy_after
+                            _ov_z = _zrange_inter(_prev_z, ((_ds_z - _sz_z, _ds_z),))
+                            if _ov_z:
+                                _sh_z = _dd_z - _ds_z
+                                _cur_z = slots_out.get("Z", ())
+                                for _za, _zb in _ov_z:
+                                    _cur_z = _zrange_add(_cur_z, _za + _sh_z, _zb + _sh_z)
+                                slots_out = dict(slots_out)
+                                slots_out["Z"] = _cur_z
+                        if sp_slots_out:
+                            new_sps_c = {}
+                            for sd_k, rng_k in sp_slots_out.items():
+                                if any(lo_w < sd_k and hi_w > sd_k - 4 for lo_w, hi_w in call_kill_ivs):
+                                    new_sps_c[sd_k] = None
+                                else:
+                                    new_sps_c[sd_k] = rng_k
+                            sp_slots_out = new_sps_c
+                        _clear_slot_origins(out_l, call_kill_ivs)
+                    if _bc_set_after is not None:
+                        slots_out = dict(slots_out)
+                        slots_out[_bc_set_after[0]] = (_bc_set_after[1], True, 1, True)
+                        _clear_slot_origins(out_l, [(_bc_set_after[0] - 4, _bc_set_after[0])])
+                return _ret(out_l)
+
+            # FN-6: Track GP stack pointer moved into VFP register via `vmov sN/dN, rPtr`
+            if op_k == 24 and not wregs:
+                for rg_v in RE_GP_REG.findall(ops):
+                    rn_v = norm_reg(rg_v)
+                    if rn_v == "r13" or rn_v in fp_d_u or (rn_v in REG_IDX and st_in[REG_IDX[rn_v]].is_stack_ptr()):
+                        sp_esc_out = (sp_esc_out[0], sp_esc_out[1], True, sp_esc_out[3])
+                        break
+                return _ret(out_l if st_modified else st_in, is_tuple=not st_modified)
 
             if not wregs:
-                st_ret = tuple(out_l) if st_modified else st_in
-                if cond_exec and st_modified:
-                    st_ret, _ = join_state(st_in, st_ret)
-                return st_ret, slots_out, esc_out, d_out
+                return _ret(out_l if st_modified else st_in, is_tuple=not st_modified)
 
             _clear_pred_for_written(out_l, wregs)
 
             # strex*/stlex* writes status into Rd -> VAL_UNRES
-            if RE_STREX.match(ins):
+            if op_k == 3:
                 m_rd = RE_FIRST_REG.match(ops)
                 if m_rd:
                     rd_ex = norm_reg(m_rd.group(1))
                     if rd_ex in REG_IDX:
                         out_l[REG_IDX[rd_ex]] = VAL_UNRES
-                st_res = tuple(out_l)
-                if cond_exec:
-                    st_res, _ = join_state(st_in, st_res)
-                return st_res, slots_out, esc_out, d_out
+                return _ret(out_l)
 
             # Preserve/shift stack pointers across store writeback (str [rB],#imm / stmia rB!)
-            if RE_STORE.match(ins):
+            if op_k == 4:
                 if (RE_STM_DEC.match(ins) or RE_STM_INC.match(ins) or RE_VSTM_DEC.match(ins) or RE_VSTM_INC.match(ins)) and "!" in ops.split(",", 1)[0]:
                     mfr = RE_FIRST_REG.match(ops)
                     if mfr:
                         rb = norm_reg(mfr.group(1))
                         if rb in REG_IDX:
-                            rv_b = st_in[REG_IDX[rb]]
                             sz_s = count_reg_bytes(ins, ops)
                             delta_s = -sz_s if (RE_STM_DEC.match(ins) or RE_VSTM_DEC.match(ins)) else sz_s
-                            if rv_b.is_stack_ptr():
-                                if rv_b.is_unbounded_stack_ptr:
-                                    out_l[REG_IDX[rb]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
-                                elif rv_b.stack_bounds is not None:
-                                    out_l[REG_IDX[rb]] = make_val(
-                                        has_unresolved=True,
-                                        stack_ptrs=TOP_SET,
-                                        stack_bounds=(rv_b.stack_bounds[0] - delta_s, rv_b.stack_bounds[1] - delta_s),
-                                    )
-                                else:
-                                    new_sp = frozenset(dp - delta_s for dp in set_elems(rv_b.stack_ptrs))
-                                    out_l[REG_IDX[rb]] = make_val(has_unresolved=True, stack_ptrs=new_sp)
-                            else:
-                                out_l[REG_IDX[rb]] = VAL_UNRES
+                            out_l[REG_IDX[rb]] = _shift_sp_val(st_in[REG_IDX[rb]], delta_s)
                 elif mo is not None and mo["wb_kind"] is not None:
                     rb = mo["base"]
                     if rb in REG_IDX:
                         rv_b = st_in[REG_IDX[rb]]
                         if rv_b.is_stack_ptr():
                             if mo["wb_kind"] in ("pre_imm", "post_imm") and not rv_b.is_unbounded_stack_ptr:
-                                wb_d = mo["wb_imm"]
-                                if rv_b.stack_bounds is not None:
-                                    out_l[REG_IDX[rb]] = make_val(
-                                        has_unresolved=True,
-                                        stack_ptrs=TOP_SET,
-                                        stack_bounds=(rv_b.stack_bounds[0] - wb_d, rv_b.stack_bounds[1] - wb_d),
-                                    )
-                                else:
-                                    new_sp = frozenset(dp - wb_d for dp in set_elems(rv_b.stack_ptrs))
-                                    out_l[REG_IDX[rb]] = make_val(has_unresolved=True, stack_ptrs=new_sp)
+                                out_l[REG_IDX[rb]] = _shift_sp_val(rv_b, mo["wb_imm"])
                             else:
                                 out_l[REG_IDX[rb]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
                         else:
@@ -7466,20 +9237,54 @@ def analyze_function(
                     for wr in wregs:
                         if wr in REG_IDX:
                             out_l[REG_IDX[wr]] = VAL_UNRES
-                st_res = tuple(out_l)
-                if cond_exec:
-                    st_res, _ = join_state(st_in, st_res)
-                return st_res, slots_out, esc_out, d_out
+                return _ret(out_l)
 
-            # Handle POP / LDM
-            mpop = RE_POP.match(ins)
-            mldm = RE_LDM.match(ins)
-            if mpop or mldm:
+            # Handle POP / LDM (FN-6: restore sp_slots AND preserve ldmia rB! stack ptr writeback!)
+            if op_k == 5:
+                mpop = RE_POP.match(ins)
+                mldm = RE_LDM.match(ins) if not mpop else None
                 is_sp_pop = bool(mpop) or (RE_SP_BANG.match(ops) and not RE_LDM_DEC.match(ins))
                 regs_s = sorted_gp_reg_list(ops)
+                ldm_base_r = None
+                ldm_exact_d = None
+                ldm_base_rng = None
+                ldm_base_is_sp = False
+                if mldm:
+                    mfr_l = RE_FIRST_REG.match(ops)
+                    if mfr_l:
+                        ldm_base_r = norm_reg(mfr_l.group(1))
+                        if ldm_base_r == "r13" and d_in != AMBIGUOUS_DEPTH:
+                            ldm_exact_d = d_in
+                            ldm_base_rng = (d_in, d_in)
+                            ldm_base_is_sp = True
+                        elif ldm_base_r in fp_d_u:
+                            ldm_exact_d = fp_d_u[ldm_base_r]
+                            ldm_base_rng = (ldm_exact_d, ldm_exact_d)
+                            ldm_base_is_sp = True
+                        elif ldm_base_r in REG_IDX and st_in[REG_IDX[ldm_base_r]].is_stack_ptr():
+                            ldm_base_is_sp = True
+                            rv_lb = st_in[REG_IDX[ldm_base_r]]
+                            ldm_base_rng = _rv_sp_rng(rv_lb)
+                            if ldm_base_rng is not None and ldm_base_rng[0] == ldm_base_rng[1]:
+                                ldm_exact_d = ldm_base_rng[0]
+                k_ldm = len(regs_s)
                 for pos_r, rn in enumerate(regs_s):
                     if rn not in REG_IDX:
                         continue
+                    slot_d_r = None
+                    slot_rng_r = None
+                    if is_sp_pop and d_in != AMBIGUOUS_DEPTH:
+                        slot_d_r = d_in - 4 * (pos_r + 1) if RE_LDM_IB.match(ins) else d_in - 4 * pos_r
+                        slot_rng_r = (slot_d_r, slot_d_r)
+                    elif ldm_base_rng is not None:
+                        if RE_LDM_DEC.match(ins):
+                            off_ld = 4 * (k_ldm - 1 - pos_r) if ins.startswith(("ldmda", "ldmfa")) else 4 * (k_ldm - pos_r)
+                            slot_rng_r = (ldm_base_rng[0] + off_ld, ldm_base_rng[1] + off_ld)
+                        else:
+                            off_ld = 4 * (pos_r + 1) if RE_LDM_IB.match(ins) else 4 * pos_r
+                            slot_rng_r = (ldm_base_rng[0] - off_ld, ldm_base_rng[1] - off_ld)
+                        if slot_rng_r[0] == slot_rng_r[1]:
+                            slot_d_r = slot_rng_r[0]
                     if rn == "r14" and is_sp_pop:
                         slot_d, _ = compute_stack_load_slot(ins, ops, mo, "r14", d_in, fp_d_u)
                         if (
@@ -7487,29 +9292,31 @@ def analyze_function(
                             and slot_d is not None and slot_d == known_D_lr
                         ):
                             out_l[13] = VAL_RESTORED_LR
-                        else:
-                            sp_c = frozenset(stack_code_ptrs.get(slot_d, ())) if slot_d is not None else EMPTY_FS
-                            out_l[13] = make_val(has_unresolved=True, code_ptrs=sp_c)
-                    elif is_sp_pop and d_in != AMBIGUOUS_DEPTH:
-                        slot_d = d_in - 4 * (pos_r + 1) if RE_LDM_IB.match(ins) else d_in - 4 * pos_r
-                        sp_c = frozenset(stack_code_ptrs.get(slot_d, ()))
-                        out_l[REG_IDX[rn]] = make_val(has_unresolved=True, code_ptrs=sp_c)
-                    else:
-                        out_l[REG_IDX[rn]] = VAL_UNRES
-                if mldm and "!" in ops.split(",", 1)[0]:
-                    mfr = RE_FIRST_REG.match(ops)
-                    if mfr:
-                        rb = norm_reg(mfr.group(1))
-                        if rb in REG_IDX:
-                            out_l[REG_IDX[rb]] = VAL_UNRES
-                st_res = tuple(out_l)
-                if cond_exec:
-                    st_res, _ = join_state(st_in, st_res)
-                return st_res, slots_out, esc_out, d_out
+                            continue
+                    sp_c = frozenset(stack_code_ptrs.get(slot_d_r, ())) if slot_d_r is not None else EMPTY_FS
+                    ld_sp, ld_sb, ld_unb = EMPTY_FS, None, False
+                    if slot_rng_r is not None:
+                        ld_sp, ld_sb, ld_unb = _load_sp_from_stack_rng(slot_rng_r[0], slot_rng_r[1], sp_slots_in, sp_esc_in)
+                    elif ldm_base_is_sp:
+                        ld_sp, ld_sb, ld_unb = _load_sp_from_stack_rng(None, None, sp_slots_in, sp_esc_in)
+                    elif sp_esc_in[0]:
+                        ld_unb = True
+                    out_l[REG_IDX[rn]] = make_val(
+                        has_unresolved=True,
+                        code_ptrs=sp_c,
+                        stack_ptrs=ld_sp,
+                        stack_bounds=ld_sb,
+                        is_unbounded_stack_ptr=ld_unb,
+                    )
+                if mldm and "!" in ops.split(",", 1)[0] and ldm_base_r in REG_IDX and ldm_base_r not in regs_s:
+                    sz_l = count_reg_bytes(ins, ops)
+                    delta_l = -sz_l if RE_LDM_DEC.match(ins) else sz_l
+                    out_l[REG_IDX[ldm_base_r]] = _shift_sp_val(st_in[REG_IDX[ldm_base_r]], delta_l)
+                return _ret(out_l)
 
             # Handle MOV / MOVW / MOVT (including shifted mov, conditional clamp, and boolean predicate pair!)
-            mmov = RE_MOV.match(ins)
-            if mmov:
+            if op_k == 6:
+                mmov = RE_MOV.match(ins)
                 opk = mmov.group(1)
 
                 def _finish_cond_mov_rd(rd_m: str, val_taken_m: RegVal, cref_u_m, imm_const_m: int | None = None):
@@ -7525,7 +9332,7 @@ def analyze_function(
                         written_between = set()
                         while p_m >= 0 and steps_m < 5:
                             steps_m += 1
-                            if is_data[p_m]:
+                            if is_data[p_m] or (p_m + 1) in base_target_indices:
                                 break
                             _, pm_raw, pm_i, pm_ops, _, _, _, pm_cond, pm_wr, _ = parsed_insns[p_m]
                             if RE_IT.match(pm_i):
@@ -7769,7 +9576,7 @@ def analyze_function(
                                                     is_nonneg=True,
                                                     pred_bounds=p_bound,
                                                 )
-                                                return tuple(out_l), slots_out, esc_out, d_out
+                                                return tuple(out_l), slots_out, sp_slots_out, esc_out, sp_esc_out, d_out
                             c_v = frozenset({to_u32(imm)})
                             c_p, bad_m = classify_const_vals(c_v)
                             ib_cm, sc_cm = bounds_from_const_vals(c_v, False)
@@ -7786,12 +9593,9 @@ def analyze_function(
                             )
                             if cond_exec:
                                 cref_u_im = find_cmp_cond_refinement(u, cond_s)
-                                return _finish_cond_mov_rd(rd, new_imm_v, cref_u_im, imm_const_m=to_u32(imm)), slots_out, esc_out, d_out
+                                return _finish_cond_mov_rd(rd, new_imm_v, cref_u_im, imm_const_m=to_u32(imm)), slots_out, sp_slots_out, esc_out, sp_esc_out, d_out
                             out_l[REG_IDX[rd]] = new_imm_v
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
                 m_mr = RE_MOV_REG.match(ops)
                 if m_mr and opk == "mov":
@@ -7858,22 +9662,22 @@ def analyze_function(
                         else:
                             val_rg = VAL_UNRES
                         if cond_exec:
-                            return _finish_cond_mov_rd(rd, val_rg, cref_u_rg), slots_out, esc_out, d_out
+                            return _finish_cond_mov_rd(rd, val_rg, cref_u_rg), slots_out, sp_slots_out, esc_out, sp_esc_out, d_out
                         out_l[REG_IDX[rd]] = val_rg
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
                 m_mrs = RE_MOV_REG_SHIFT.match(ops)
                 if m_mrs and opk == "mov":
                     rd, rn, sh_k, sh_s = norm_reg(m_mrs.group(1)), norm_reg(m_mrs.group(2)), m_mrs.group(3).lower(), int(m_mrs.group(4), 0)
                     if rd in REG_IDX and rn in REG_IDX:
                         rv_n = st_in[REG_IDX[rn]]
+                        if rv_n.is_stack_ptr():
+                            out_l[REG_IDX[rd]] = rv_n if sh_s == 0 else make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                            return _ret(out_l)
                         rv_cv = set_elems(rv_n.const_vals)
                         new_ib = None
                         new_sc = 1
-                        if sh_k == "lsl" and 0 <= sh_s <= 4 and rv_n.int_bounds is not None:
+                        if sh_k == "lsl" and 0 <= sh_s <= 4 and is_finite_ib(rv_n.int_bounds):
                             slo, shi = rv_n.int_bounds[0] << sh_s, rv_n.int_bounds[1] << sh_s
                             if -MAX_INT_BOUND <= slo <= shi <= MAX_INT_BOUND:
                                 new_ib = (slo, shi)
@@ -7903,14 +9707,48 @@ def analyze_function(
                                 int_scale=new_sc,
                             )
                         else:
-                            out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=new_ib, int_scale=new_sc)
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                            out_l[REG_IDX[rd]] = make_val(
+                                has_unresolved=True,
+                                int_bounds=new_ib,
+                                int_scale=new_sc,
+                                is_nonneg=(new_ib is not None and new_ib[0] >= 0) or (sh_k == "lsr" and sh_s >= 1),
+                            )
+                    return _ret(out_l)
+
+            # Handle MVN (#imm constant e.g. `mvn r1, #0` -> -1, or reg with stack-ptr propagation)
+            if op_k == 7:
+                m_mni = RE_MOV_IMM.match(ops)
+                m_mnr = RE_MOV_REG.match(ops) if not m_mni else None
+                if m_mni:
+                    rd = norm_reg(m_mni.group(1))
+                    if rd in REG_IDX:
+                        val_mv = to_u32(~int(m_mni.group(2), 0))
+                        c_v = frozenset({val_mv})
+                        c_p, bad_m = classify_const_vals(c_v)
+                        ib_mv, sc_mv = bounds_from_const_vals(c_v, False)
+                        if not (is_et_rel and fn_start < 0x100):
+                            fn_addr_taken_targets.update(c_p)
+                            fn_escaped_or_gpr_code_targets.update(c_p)
+                        out_l[REG_IDX[rd]] = make_val(
+                            has_unresolved=bad_m,
+                            code_ptrs=frozenset(c_p),
+                            const_vals=c_v,
+                            int_bounds=ib_mv,
+                            int_scale=sc_mv,
+                            is_data_ptr=(find_data_sec_for_vma(val_mv) is not None),
+                        )
+                    return _ret(out_l)
+                if m_mnr:
+                    rd, rn = norm_reg(m_mnr.group(1)), norm_reg(m_mnr.group(2))
+                    if rd in REG_IDX:
+                        if rn == "r13" or rn in fp_d_u or (rn in REG_IDX and st_in[REG_IDX[rn]].is_stack_ptr()):
+                            out_l[REG_IDX[rd]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        else:
+                            out_l[REG_IDX[rd]] = VAL_UNRES
+                    return _ret(out_l)
 
             # Handle ADR
-            if RE_ADR.match(ins):
+            if op_k == 8:
                 m_rd = RE_FIRST_REG.match(ops)
                 mt_adr = re.search(r",\s*(?:0x)?([0-9a-fA-F]+)\b", ops)
                 if m_rd and mt_adr:
@@ -7930,15 +9768,11 @@ def analyze_function(
                                 const_vals=frozenset({t_addr}),
                                 is_data_ptr=(find_data_sec_for_vma(t_addr) is not None),
                             )
-                st_res = tuple(out_l)
-                if cond_exec:
-                    st_res, _ = join_state(st_in, st_res)
-                return st_res, slots_out, esc_out, d_out
+                return _ret(out_l)
 
             # Handle zero-extending loads LDRB / LDRH (Item 3a)
-            mldrb = RE_LDRB.match(ins)
-            mldrh = RE_LDRH.match(ins)
-            if (mldrb or mldrh) and mo is not None and len(mo["pre_regs"]) == 1:
+            if op_k == 9 and mo is not None and len(mo["pre_regs"]) == 1:
+                mldrb = RE_LDRB.match(ins)
                 rd = mo["pre_regs"][0]
                 rb = mo["base"]
                 if rd in REG_IDX:
@@ -7946,31 +9780,13 @@ def analyze_function(
                     out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=(0, hi_z), is_nonneg=True)
                 if mo["wb_kind"] is not None and rb in REG_IDX and rb != rd:
                     if mo["wb_kind"] in ("pre_imm", "post_imm"):
-                        rv_b = st_in[REG_IDX[rb]]
-                        wb_d = mo["wb_imm"]
-                        if rv_b.is_stack_ptr() and not rv_b.is_unbounded_stack_ptr:
-                            if rv_b.stack_bounds is not None:
-                                out_l[REG_IDX[rb]] = make_val(
-                                    has_unresolved=True, stack_ptrs=TOP_SET,
-                                    stack_bounds=(rv_b.stack_bounds[0] - wb_d, rv_b.stack_bounds[1] - wb_d),
-                                )
-                            else:
-                                out_l[REG_IDX[rb]] = make_val(
-                                    has_unresolved=True,
-                                    stack_ptrs=frozenset(dp - wb_d for dp in set_elems(rv_b.stack_ptrs)),
-                                )
-                        else:
-                            out_l[REG_IDX[rb]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=rv_b.is_stack_ptr())
+                        out_l[REG_IDX[rb]] = _shift_sp_val(st_in[REG_IDX[rb]], mo["wb_imm"])
                     else:
                         out_l[REG_IDX[rb]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=st_in[REG_IDX[rb]].is_stack_ptr())
-                st_res = tuple(out_l)
-                if cond_exec:
-                    st_res, _ = join_state(st_in, st_res)
-                return st_res, slots_out, esc_out, d_out
+                return _ret(out_l)
 
-            # Handle AND #mask / UBFX / UXTB / UXTH / LSL / LSR / ASR / RSB (Item 3a)
-            mand = RE_AND.match(ins)
-            if mand:
+            # Handle AND #mask / UBFX / UXTB / UXTH / LSL / LSR / ASR / CLZ / RSB
+            if op_k == 10:
                 m_a3 = RE_AND_IMM_3.match(ops)
                 m_a2 = RE_AND_IMM_2.match(ops)
                 if m_a3 or m_a2:
@@ -7978,24 +9794,25 @@ def analyze_function(
                     rn_and = norm_reg(ops.split(",", 2)[1].strip()) if m_a3 else rd
                     mask = int(m_a3.group(2) if m_a3 else m_a2.group(2), 0)
                     if rd in REG_IDX:
-                        ib = (0, mask) if 0 <= mask <= MAX_INT_BOUND else None
-                        kept_pb = None
-                        if rn_and in REG_IDX and (mask & 1) != 0:
-                            src_pb = st_in[REG_IDX[rn_and]].pred_bounds
-                            if _pred_all_nz_true(src_pb) and not _pred_uses_reg(src_pb, {rd}):
-                                kept_pb = src_pb
-                        out_l[REG_IDX[rd]] = make_val(
-                            has_unresolved=True,
-                            int_bounds=ib,
-                            is_nonneg=(mask >= 0 and (mask & 0x80000000) == 0),
-                            pred_bounds=kept_pb,
-                        )
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                        rv_an = st_in[REG_IDX[rn_and]] if rn_and in REG_IDX else None
+                        if rv_an is not None and rv_an.is_stack_ptr() and (mask < 0 or mask > MAX_INT_BOUND):
+                            out_l[REG_IDX[rd]] = rv_an if (mask & 0xFFFFFFFF) == 0xFFFFFFFF else make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        else:
+                            ib = (0, mask) if 0 <= mask <= MAX_INT_BOUND else None
+                            kept_pb = None
+                            if rv_an is not None and (mask & 1) != 0:
+                                src_pb = rv_an.pred_bounds
+                                if _pred_all_nz_true(src_pb) and not _pred_uses_reg(src_pb, {rd}):
+                                    kept_pb = src_pb
+                            out_l[REG_IDX[rd]] = make_val(
+                                has_unresolved=True,
+                                int_bounds=ib,
+                                is_nonneg=(mask >= 0 and (mask & 0x80000000) == 0),
+                                pred_bounds=kept_pb,
+                            )
+                    return _ret(out_l)
 
-            if RE_UBFX.match(ins):
+            if op_k == 11:
                 mu = RE_UBFX_OPS.match(ops)
                 if mu:
                     rd = norm_reg(mu.group(1))
@@ -8003,27 +9820,21 @@ def analyze_function(
                     if rd in REG_IDX:
                         ib = (0, (1 << width) - 1) if 1 <= width <= 16 else None
                         out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=ib, is_nonneg=(width <= 31))
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
-            if RE_UXTB.match(ins) or RE_UXTH.match(ins):
+            if op_k == 12:
                 m_rd = RE_FIRST_REG.match(ops)
                 if m_rd:
                     rd = norm_reg(m_rd.group(1))
                     if rd in REG_IDX:
                         hi_u = 255 if RE_UXTB.match(ins) else 65535
                         out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=(0, hi_u), is_nonneg=True)
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
-            mlsl = RE_LSL.match(ins)
-            mlsr = RE_LSR.match(ins)
-            masr = RE_ASR.match(ins)
-            if mlsl or mlsr or masr:
+            if op_k == 13:
+                mlsl = RE_LSL.match(ins)
+                mlsr = RE_LSR.match(ins) if not mlsl else None
+                masr = RE_ASR.match(ins) if (not mlsl and not mlsr) else None
                 m_l3 = RE_ALU_IMM.match(ops)
                 m_l2 = RE_MOV_IMM.match(ops)
                 if m_l3 or m_l2:
@@ -8032,10 +9843,13 @@ def analyze_function(
                     sh = int(m_l3.group(3) if m_l3 else m_l2.group(2), 0)
                     if rd in REG_IDX and rn in REG_IDX:
                         rv_n = st_in[REG_IDX[rn]]
+                        if rv_n.is_stack_ptr():
+                            out_l[REG_IDX[rd]] = rv_n if sh == 0 else make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                            return _ret(out_l)
                         rv_cv = set_elems(rv_n.const_vals)
                         new_ib = None
                         new_sc = 1
-                        if mlsl and rv_n.int_bounds is not None and 0 <= sh <= 4:
+                        if mlsl and is_finite_ib(rv_n.int_bounds) and 0 <= sh <= 4:
                             slo, shi = rv_n.int_bounds[0] << sh, rv_n.int_bounds[1] << sh
                             if -MAX_INT_BOUND <= slo <= shi <= MAX_INT_BOUND:
                                 new_ib = (slo, shi)
@@ -8071,12 +9885,9 @@ def analyze_function(
                                 int_scale=new_sc,
                                 is_nonneg=(new_ib is not None and new_ib[0] >= 0) or (bool(mlsr) and sh >= 1),
                             )
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
-            if RE_CLZ.match(ins):
+            if op_k == 14:
                 m_clz = RE_MOV_REG.match(ops)
                 if m_clz:
                     rd = norm_reg(m_clz.group(1))
@@ -8086,32 +9897,29 @@ def analyze_function(
                             int_bounds=(0, 32),
                             is_nonneg=True,
                         )
-                st_res = tuple(out_l)
-                if cond_exec:
-                    st_res, _ = join_state(st_in, st_res)
-                return st_res, slots_out, esc_out, d_out
+                return _ret(out_l)
 
-            if RE_RSB.match(ins):
+            if op_k == 15:
                 m_ai3 = RE_ALU_IMM.match(ops)
                 if m_ai3:
-                    rd, rn, imm_r = norm_reg(m_ai3.group(1)), norm_reg(m_ai3.group(2)), int(m_ai3.group(3), 0)
+                    rd, rn, imm_r = norm_reg(m_ai3.group(1)), norm_reg(m_ai3.group(2)), to_s32(int(m_ai3.group(3), 0))
                     if rd in REG_IDX and rn in REG_IDX:
                         rv_n = st_in[REG_IDX[rn]]
-                        new_ib = None
-                        if rv_n.int_bounds is not None:
-                            rlo, rhi = imm_r - rv_n.int_bounds[1], imm_r - rv_n.int_bounds[0]
-                            if -MAX_INT_BOUND <= rlo <= rhi <= MAX_INT_BOUND:
-                                new_ib = (rlo, rhi)
-                        out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=new_ib)
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                        if rv_n.is_stack_ptr():
+                            out_l[REG_IDX[rd]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        else:
+                            new_ib = None
+                            if is_finite_ib(rv_n.int_bounds):
+                                rlo, rhi = imm_r - rv_n.int_bounds[1], imm_r - rv_n.int_bounds[0]
+                                if -0x80000000 <= rlo and rhi <= 0x7FFFFFFF and -MAX_INT_BOUND <= rlo <= rhi <= MAX_INT_BOUND:
+                                    new_ib = (rlo, rhi)
+                            out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=new_ib)
+                    return _ret(out_l)
 
-            # Handle ORR / BIC #imm (Thumb-2 #1 interworking + Item 4 code-addr validation)
-            morr = RE_ORR.match(ins)
-            mbic = RE_BIC.match(ins)
-            if morr or mbic:
+            # Handle ORR / BIC (FP-1 `bic rD, rS, rS, asr #31`, FN-6 stack-ptr identity/propagation, Item 4)
+            if op_k == 16:
+                morr = RE_ORR.match(ins)
+                mbic = RE_BIC.match(ins) if not morr else None
                 m_ai3 = RE_ALU_IMM.match(ops)
                 m_ai2 = RE_MOV_IMM.match(ops)
                 if m_ai3 or m_ai2:
@@ -8120,8 +9928,13 @@ def analyze_function(
                     imm = int(m_ai3.group(3) if m_ai3 else m_ai2.group(2), 0)
                     if rd in REG_IDX and rn in REG_IDX:
                         rv = st_in[REG_IDX[rn]]
+                        if rv.is_stack_ptr():
+                            out_l[REG_IDX[rd]] = rv if imm == 0 else make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                            return _ret(out_l)
                         rv_cv = set_elems(rv.const_vals)
-                        if imm == 1 and rv.code_ptrs:
+                        if imm == 0:
+                            out_l[REG_IDX[rd]] = rv
+                        elif imm == 1 and rv.code_ptrs:
                             new_cv = TOP_SET if rv.const_vals is TOP_SET else frozenset((v | 1) if morr else (v & ~1) for v in rv_cv)
                             out_l[REG_IDX[rd]] = make_val(
                                 has_unresolved=rv.has_unresolved,
@@ -8148,43 +9961,180 @@ def analyze_function(
                             out_l[REG_IDX[rd]] = make_val(has_unresolved=True, pred_bounds=rv.pred_bounds)
                         else:
                             out_l[REG_IDX[rd]] = VAL_UNRES
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
-                if morr:
-                    m_or3 = RE_ADD_REG_3.match(ops)
-                    m_or2 = RE_ADD_REG_2.match(ops) if not m_or3 else None
-                    if m_or3 or m_or2:
-                        if m_or3:
-                            rd, ra_o, rb_o, sh_o = norm_reg(m_or3.group(1)), norm_reg(m_or3.group(2)), norm_reg(m_or3.group(3)), m_or3.group(4)
-                        else:
-                            rd = ra_o = norm_reg(m_or2.group(1))
-                            rb_o, sh_o = norm_reg(m_or2.group(2)), None
-                        if rd in REG_IDX:
+                        if cond_exec and morr and rd == rn and imm != 0 and cond_s in INVERT_COND:
+                            joined_or = join_val(st_in[REG_IDX[rd]], out_l[REG_IDX[rd]])
+                            cref_or = find_cmp_cond_refinement(u, cond_s)
+                            extra_or = None
+                            if cref_or is not None:
+                                for side_o, ra_o, kd_o, pay_o in cref_or[1]:
+                                    if side_o != "fallthrough" or ra_o == rd or ra_o not in REG_IDX:
+                                        continue
+                                    if kd_o == "bounds" and pay_o is not None:
+                                        extra_or = (ra_o, pay_o[0], pay_o[1], False)
+                                        break
+                                    if kd_o == "neq_const" and pay_o is not None:
+                                        ib_ao = st_in[REG_IDX[ra_o]].int_bounds
+                                        if ib_ao is not None:
+                                            if ib_ao[1] == pay_o and ib_ao[0] < pay_o:
+                                                extra_or = (ra_o, ib_ao[0], pay_o - 1, False)
+                                                break
+                                            if ib_ao[0] == pay_o and ib_ao[1] > pay_o:
+                                                extra_or = (ra_o, pay_o + 1, ib_ao[1], False)
+                                                break
+                            if extra_or is not None:
+                                prev_pb_o = joined_or.pred_bounds
+                                if prev_pb_o is not None and not _pred_uses_reg(prev_pb_o, {rd}) and all(c[0] not in ("REL_NN_LT", "REL_NN_LE") and c[3] is False for c in _pred_clauses(prev_pb_o)):
+                                    comb_pb_o = ("AND", *_pred_clauses(prev_pb_o), extra_or)
+                                else:
+                                    comb_pb_o = extra_or
+                                joined_or = make_val(
+                                    has_unresolved=joined_or.has_unresolved,
+                                    has_entry_lr=joined_or.has_entry_lr,
+                                    has_restored_lr=joined_or.has_restored_lr,
+                                    code_ptrs=joined_or.code_ptrs,
+                                    const_vals=joined_or.const_vals,
+                                    reloc_refs=joined_or.reloc_refs,
+                                    bounded_table_slices=joined_or.bounded_table_slices,
+                                    pic_offs=joined_or.pic_offs,
+                                    stack_ptrs=joined_or.stack_ptrs,
+                                    stack_bounds=joined_or.stack_bounds,
+                                    is_unbounded_stack_ptr=joined_or.is_unbounded_stack_ptr,
+                                    int_bounds=joined_or.int_bounds,
+                                    int_scale=joined_or.int_scale,
+                                    is_nonneg=joined_or.is_nonneg,
+                                    is_nonzero=joined_or.is_nonzero,
+                                    slot_origin=joined_or.slot_origin,
+                                    pred_bounds=comb_pb_o,
+                                    is_data_ptr=joined_or.is_data_ptr,
+                                )
+                            out_l[REG_IDX[rd]] = joined_or
+                            return tuple(out_l), slots_out, sp_slots_out, esc_out, sp_esc_out, d_out
+                    return _ret(out_l)
+                m_or3 = RE_ADD_REG_3.match(ops)
+                m_or2 = RE_ADD_REG_2.match(ops) if not m_or3 else None
+                if m_or3 or m_or2:
+                    if m_or3:
+                        rd, ra_o, rb_o, sh_o = norm_reg(m_or3.group(1)), norm_reg(m_or3.group(2)), norm_reg(m_or3.group(3)), m_or3.group(4)
+                    else:
+                        rd = ra_o = norm_reg(m_or2.group(1))
+                        rb_o, sh_o = norm_reg(m_or2.group(2)), None
+                    if rd in REG_IDX:
+                        va_o = st_in[REG_IDX[ra_o]] if ra_o in REG_IDX else VAL_UNRES
+                        vb_o = st_in[REG_IDX[rb_o]] if rb_o in REG_IDX else VAL_UNRES
+                        a_is_sp = (ra_o == "r13") or (ra_o in fp_d_u) or va_o.is_stack_ptr()
+                        b_is_sp = (rb_o == "r13") or (rb_o in fp_d_u) or vb_o.is_stack_ptr()
+                        if a_is_sp or b_is_sp:
+                            if morr and sh_o is None and ra_o == rb_o and ra_o in REG_IDX:
+                                out_l[REG_IDX[rd]] = va_o
+                            elif morr and sh_o is None and a_is_sp and not b_is_sp and not vb_o.has_unresolved and set_elems(vb_o.const_vals) == frozenset({0}) and ra_o in REG_IDX:
+                                out_l[REG_IDX[rd]] = va_o
+                            elif morr and sh_o is None and b_is_sp and not a_is_sp and not va_o.has_unresolved and set_elems(va_o.const_vals) == frozenset({0}) and rb_o in REG_IDX:
+                                out_l[REG_IDX[rd]] = vb_o
+                            elif mbic and sh_o is None and a_is_sp and not b_is_sp and not vb_o.has_unresolved and set_elems(vb_o.const_vals) == frozenset({0}) and ra_o in REG_IDX:
+                                out_l[REG_IDX[rd]] = va_o
+                            else:
+                                out_l[REG_IDX[rd]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                            return _ret(out_l)
+                        # FP-1: GCC 10.3 branchless max(rS, 0): `bic[s][.w] rD, rS, rS, asr #31`
+                        if mbic and ra_o == rb_o and sh_o is not None:
+                            m_sh_b = RE_SHIFT_IMM.match(sh_o.strip().lower())
+                            if m_sh_b and m_sh_b.group(1) == "asr" and int(m_sh_b.group(2), 0) == 31:
+                                if va_o.int_bounds is not None:
+                                    slo_b, shi_b = va_o.int_bounds
+                                    if shi_b == INF_BOUND:
+                                        nb_b = (max(0, slo_b), INF_BOUND)
+                                    else:
+                                        nb_b = (max(0, slo_b), max(0, shi_b))
+                                else:
+                                    nb_b = (0, INF_BOUND)
+                                out_l[REG_IDX[rd]] = make_val(
+                                    has_unresolved=True,
+                                    int_bounds=nb_b,
+                                    is_nonneg=True,
+                                )
+                                return _ret(out_l)
+                        if morr:
                             prop_pb = None
                             if ra_o in REG_IDX:
-                                pba = st_in[REG_IDX[ra_o]].pred_bounds
+                                pba = va_o.pred_bounds
                                 if pba is not None and not _pred_uses_reg(pba, {rd}) and all(c[0] not in ("REL_NN_LT", "REL_NN_LE") and c[3] is False for c in _pred_clauses(pba)):
                                     prop_pb = pba
                             if prop_pb is None and sh_o is None and rb_o in REG_IDX:
-                                pbb = st_in[REG_IDX[rb_o]].pred_bounds
+                                pbb = vb_o.pred_bounds
                                 if pbb is not None and not _pred_uses_reg(pbb, {rd}) and all(c[0] not in ("REL_NN_LT", "REL_NN_LE") and c[3] is False for c in _pred_clauses(pbb)):
                                     prop_pb = pbb
                             if prop_pb is not None:
                                 out_l[REG_IDX[rd]] = make_val(has_unresolved=True, pred_bounds=prop_pb)
                             else:
                                 out_l[REG_IDX[rd]] = VAL_UNRES
-                        st_res = tuple(out_l)
-                        if cond_exec:
-                            st_res, _ = join_state(st_in, st_res)
-                        return st_res, slots_out, esc_out, d_out
+                        else:
+                            out_l[REG_IDX[rd]] = VAL_UNRES
+                    return _ret(out_l)
+
+            # Handle EOR (FN-6: `eor #0` identity, `eor r, r` -> 0, else stack-ptr propagation)
+            if op_k == 17:
+                m_e3 = RE_ALU_IMM.match(ops)
+                m_e2 = RE_MOV_IMM.match(ops) if not m_e3 else None
+                if m_e3 or m_e2:
+                    rd = norm_reg((m_e3 or m_e2).group(1))
+                    rn = norm_reg(m_e3.group(2)) if m_e3 else rd
+                    imm_e = int(m_e3.group(3) if m_e3 else m_e2.group(2), 0)
+                    if rd in REG_IDX and rn in REG_IDX:
+                        rv_e = st_in[REG_IDX[rn]]
+                        if imm_e == 0:
+                            out_l[REG_IDX[rd]] = rv_e
+                        elif rv_e.is_stack_ptr():
+                            out_l[REG_IDX[rd]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        else:
+                            out_l[REG_IDX[rd]] = VAL_UNRES
+                    return _ret(out_l)
+                m_er3 = RE_ADD_REG_3.match(ops)
+                m_er2 = RE_ADD_REG_2.match(ops) if not m_er3 else None
+                if m_er3 or m_er2:
+                    if m_er3:
+                        rd, ra_e, rb_e, sh_e = norm_reg(m_er3.group(1)), norm_reg(m_er3.group(2)), norm_reg(m_er3.group(3)), m_er3.group(4)
+                    else:
+                        rd = ra_e = norm_reg(m_er2.group(1))
+                        rb_e, sh_e = norm_reg(m_er2.group(2)), None
+                    if rd in REG_IDX:
+                        if ra_e == rb_e and sh_e is None:
+                            out_l[REG_IDX[rd]] = make_val(const_vals=frozenset({0}), int_bounds=(0, 0), int_scale=16, is_nonneg=True)
+                        elif (
+                            ra_e == "r13" or ra_e in fp_d_u or (ra_e in REG_IDX and st_in[REG_IDX[ra_e]].is_stack_ptr())
+                            or rb_e == "r13" or rb_e in fp_d_u or (rb_e in REG_IDX and st_in[REG_IDX[rb_e]].is_stack_ptr())
+                        ):
+                            out_l[REG_IDX[rd]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        else:
+                            out_l[REG_IDX[rd]] = VAL_UNRES
+                    return _ret(out_l)
+
+            # Handle USAT / SSAT (FP-1: GCC ARMv7 unsigned/signed saturation clamp!)
+            if op_k == 18:
+                m_sat = RE_SAT_OPS.match(ops)
+                if m_sat:
+                    rd = norm_reg(m_sat.group(1))
+                    sat_b = int(m_sat.group(2), 0)
+                    rs_s = norm_reg(m_sat.group(3))
+                    if rd in REG_IDX:
+                        if rs_s in REG_IDX and st_in[REG_IDX[rs_s]].is_stack_ptr():
+                            out_l[REG_IDX[rd]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        elif RE_USAT.match(ins):
+                            if 0 <= sat_b <= 16:
+                                out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=(0, (1 << sat_b) - 1), is_nonneg=True)
+                            elif 17 <= sat_b <= 31:
+                                out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=(0, INF_BOUND), is_nonneg=True)
+                            else:
+                                out_l[REG_IDX[rd]] = VAL_UNRES
+                        else:
+                            if 1 <= sat_b <= 16:
+                                out_l[REG_IDX[rd]] = make_val(has_unresolved=True, int_bounds=(-(1 << (sat_b - 1)), (1 << (sat_b - 1)) - 1))
+                            else:
+                                out_l[REG_IDX[rd]] = VAL_UNRES
+                    return _ret(out_l)
 
             # Handle ADD / SUB
-            madd = RE_ADD.match(ins)
-            msub = RE_SUB.match(ins)
-            if madd or msub:
-                is_add_op = bool(madd)
+            if op_k == 19:
+                is_add_op = ins.startswith("add")
                 # (a) add/sub rDst, pc, #imm
                 m_apc = RE_ALU_PC_IMM.match(ops)
                 if m_apc:
@@ -8202,10 +10152,7 @@ def analyze_function(
                             const_vals=frozenset({val_a}),
                             is_data_ptr=(find_data_sec_for_vma(val_a) is not None),
                         )
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
                 # (b) PIC add rDst, pc, rOff / add rDst, rOff, pc / Thumb add rOff, pc
                 if is_add_op:
@@ -8297,10 +10244,7 @@ def analyze_function(
                                 reloc_refs=frozenset(r_r),
                                 is_data_ptr=is_dp,
                             )
-                        st_res = tuple(out_l)
-                        if cond_exec:
-                            st_res, _ = join_state(st_in, st_res)
-                        return st_res, slots_out, esc_out, d_out
+                        return _ret(out_l)
 
                 # (c) add/sub rDst, rSrc, #imm (or 2-op adds/subs rDst, #imm)
                 m_ai3 = RE_ALU_IMM.match(ops)
@@ -8308,9 +10252,7 @@ def analyze_function(
                 if m_ai3 or m_ai2:
                     rd = norm_reg((m_ai3 or m_ai2).group(1))
                     rn = norm_reg(m_ai3.group(2)) if m_ai3 else rd
-                    imm = int(m_ai3.group(3) if m_ai3 else m_ai2.group(2), 0)
-                    if 0xFFFFF000 <= imm <= 0xFFFFFFFF:
-                        imm -= 0x100000000
+                    imm = to_s32(int(m_ai3.group(3) if m_ai3 else m_ai2.group(2), 0))
                     delta = imm if is_add_op else -imm
                     if rd in REG_IDX:
                         if rn == "r13":
@@ -8349,14 +10291,24 @@ def analyze_function(
                                 new_sb = (rv.stack_bounds[0] - delta, rv.stack_bounds[1] - delta) if rv.stack_bounds is not None else None
                                 new_ib = None
                                 new_sc = 1
+                                # FN-4: Prevent 32-bit signed overflow/underflow wraparound on INF_BOUND / NEG_INF_BOUND!
                                 if rv.int_bounds is not None:
                                     if rv.int_bounds[1] == INF_BOUND:
-                                        nlo = rv.int_bounds[0] + delta
-                                        if 0 <= nlo <= MAX_INT_BOUND:
-                                            new_ib = (nlo, INF_BOUND)
+                                        if delta <= 0:
+                                            nlo = rv.int_bounds[0] + delta
+                                            if 0 <= nlo <= MAX_INT_BOUND and (INF_BOUND + delta) >= nlo:
+                                                new_ib = (nlo, INF_BOUND)
+                                    elif rv.int_bounds[0] == NEG_INF_BOUND:
+                                        if delta >= 0:
+                                            nhi = rv.int_bounds[1] + delta
+                                            if -MAX_INT_BOUND <= nhi <= MAX_INT_BOUND:
+                                                new_ib = (NEG_INF_BOUND, nhi)
                                     else:
                                         nlo, nhi = rv.int_bounds[0] + delta, rv.int_bounds[1] + delta
-                                        if -MAX_INT_BOUND <= nlo <= nhi <= MAX_INT_BOUND:
+                                        if (
+                                            -0x80000000 <= nlo and nhi <= 0x7FFFFFFF
+                                            and -MAX_INT_BOUND <= nlo <= nhi <= MAX_INT_BOUND
+                                        ):
                                             new_ib = (nlo, nhi)
                                             new_sc = min(rv.int_scale, pow2_div(delta))
                                 # Item 4: Validate shifted const_vals against [fn_start, fn_end)
@@ -8392,10 +10344,7 @@ def analyze_function(
                                 )
                         else:
                             out_l[REG_IDX[rd]] = VAL_UNRES
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
                 # (d) add/sub rDst, rA, rB[, shift] (or 2-op add rA, rB)
                 m_r3 = RE_ADD_REG_3.match(ops)
@@ -8561,7 +10510,7 @@ def analyze_function(
                                             d_step = to_s32(oc) << sh_lsl_amt
                                             new_sp.add(dp - d_step if is_add_op else dp + d_step)
                                     out_l[REG_IDX[rd]] = make_val(has_unresolved=True, stack_ptrs=frozenset(new_sp))
-                                elif sp_rng is not None and eff_off_ib is not None and eff_off_ib[1] <= MAX_INT_BOUND and sh_lsl_amt is not None:
+                                elif sp_rng is not None and is_finite_ib(eff_off_ib) and eff_off_ib[1] <= MAX_INT_BOUND and sh_lsl_amt is not None:
                                     ib_lo, ib_hi = eff_off_ib
                                     o_lo, o_hi = ib_lo << sh_lsl_amt, ib_hi << sh_lsl_amt
                                     if is_add_op:
@@ -8618,23 +10567,31 @@ def analyze_function(
                                                 out_l[REG_IDX[rd]] = make_val(bounded_table_slices=sl_set)
                                                 made_slice = True
                             if not made_slice:
-                                # Pure integer interval add/sub OR Fail-Closed data-ptr propagation
+                                # Pure integer interval add/sub (FN-4: reject INF_BOUND!) OR magic-mod proof OR data-ptr propagation
                                 new_ib = None
                                 new_sc = 1
                                 if (
-                                    va.int_bounds is not None and vb.int_bounds is not None
+                                    is_finite_ib(va.int_bounds) and is_finite_ib(vb.int_bounds)
                                     and sh_lsl_amt is not None and not va.is_data_ptr and not vb.is_data_ptr
                                 ):
                                     alo, ahi = va.int_bounds
                                     blo, bhi = vb.int_bounds[0] << sh_lsl_amt, vb.int_bounds[1] << sh_lsl_amt
                                     nlo, nhi = (alo + blo, ahi + bhi) if is_add_op else (alo - bhi, ahi - blo)
-                                    if -MAX_INT_BOUND <= nlo <= nhi <= MAX_INT_BOUND:
+                                    if -0x80000000 <= nlo and nhi <= 0x7FFFFFFF and -MAX_INT_BOUND <= nlo <= nhi <= MAX_INT_BOUND:
                                         new_ib = (nlo, nhi)
                                         new_sc = min(va.int_scale, min(16, vb.int_scale << sh_lsl_amt))
                                 dp_flag = (
                                     va.is_data_ptr or vb.is_data_ptr
                                     or bool(extract_any_data_refs(va)) or bool(extract_any_data_refs(vb))
                                 )
+                                if (
+                                    new_ib is None and not is_add_op
+                                    and sh_lsl_amt is not None and not in_sim
+                                ):
+                                    mm_ib = _prove_magic_mod(u, "sub", ra, rb, sh_lsl_amt)
+                                    if mm_ib is not None:
+                                        new_ib = mm_ib
+                                        dp_flag = False
                                 out_l[REG_IDX[rd]] = make_val(
                                     has_unresolved=True,
                                     int_bounds=new_ib,
@@ -8674,14 +10631,10 @@ def analyze_function(
                                 out_l[REG_IDX[rd]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
                         else:
                             out_l[REG_IDX[rd]] = VAL_UNRES
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
-            # Handle 32-bit LDR
-            mldr = RE_LDR32.match(ins)
-            if mldr and mo is not None and len(mo["pre_regs"]) == 1:
+            # Handle 32-bit LDR (FN-6: restore slot_stack_ptr + propagate esc_unknown!)
+            if op_k == 20 and mo is not None and len(mo["pre_regs"]) == 1:
                 rd = mo["pre_regs"][0]
                 rb = mo["base"]
                 # (a) PC-relative literal pool load
@@ -8788,10 +10741,7 @@ def analyze_function(
                                     )
                             else:
                                 out_l[REG_IDX[rd]] = VAL_UNRES
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
                 # (b) LR restore from SP or verified clean_fp_bases
                 if rd == "r14" and (rb == "r13" or rb in fp_d_u):
@@ -8803,12 +10753,30 @@ def analyze_function(
                         out_l[13] = VAL_RESTORED_LR
                     else:
                         sp_c = frozenset(stack_code_ptrs.get(slot_d, ())) if slot_d is not None else EMPTY_FS
-                        s_ib, s_nn, s_sc = None, False, 1
+                        s_ib, s_nn, s_sc, s_nsp = None, False, 1, False
                         if slot_d is not None and slot_d in slots_in:
-                            s_ib, s_nn, s_sc = slots_in[slot_d]
+                            s_ib, s_nn, s_sc, s_nsp = slots_in[slot_d]
+                        elif slot_d is not None and "Z" in slots_in and _zrange_covers(slots_in["Z"], slot_d - 4, slot_d):
+                            s_ib, s_nn, s_sc, s_nsp = (0, 0), True, 16, True
+                        gsl_ib = proved_guarded_slot_loads.get(u)
+                        if gsl_ib is not None:
+                            s_ib, s_nn, s_sc, s_nsp = gsl_ib, (gsl_ib[0] >= 0), 1, True
+                        ld_sp, ld_sb, ld_unb = EMPTY_FS, None, False
+                        if slot_d is not None and slot_d in sp_slots_in:
+                            ld_sp, ld_sb, ld_unb = _sp_fields_from_rng(sp_slots_in[slot_d])
+                        elif (
+                            slot_d is not None and s_nsp
+                            and not any(slot_d - 4 < sd_k and sd_k - 4 < slot_d for sd_k in sp_slots_in)
+                        ):
+                            ld_unb = False
+                        elif sp_esc_in[1] or (slot_d is None and (sp_slots_in or sp_esc_in[0])):
+                            ld_unb = True
                         out_l[13] = make_val(
                             has_unresolved=True,
                             code_ptrs=sp_c,
+                            stack_ptrs=ld_sp,
+                            stack_bounds=ld_sb,
+                            is_unbounded_stack_ptr=ld_unb,
                             int_bounds=s_ib,
                             int_scale=s_sc,
                             is_nonneg=s_nn,
@@ -8816,20 +10784,32 @@ def analyze_function(
                         )
                     if mo["wb_kind"] is not None and rb in REG_IDX:
                         out_l[REG_IDX[rb]] = VAL_UNRES
-                    st_res = tuple(out_l)
-                    if cond_exec:
-                        st_res, _ = join_state(st_in, st_res)
-                    return st_res, slots_out, esc_out, d_out
+                    return _ret(out_l)
 
                 # (c) General 32-bit load [rBase, ...]
                 if rd in REG_IDX:
                     if rb == "r13" or rb in fp_d_u:
-                        # Item 3(b): Load local scalar stack slot bounds + record slot_origin
+                        # Item 3(b) + FN-6: Load local scalar stack slot bounds & stack-pointer slot provenance
                         slot_d, _ = compute_stack_load_slot(ins, ops, mo, rd, d_in, fp_d_u)
                         sp_c = frozenset(stack_code_ptrs.get(slot_d, ())) if slot_d is not None else EMPTY_FS
-                        s_ib, s_nn, s_sc = None, False, 1
+                        s_ib, s_nn, s_sc, s_nsp = None, False, 1, False
                         if slot_d is not None and slot_d in slots_in:
-                            s_ib, s_nn, s_sc = slots_in[slot_d]
+                            s_ib, s_nn, s_sc, s_nsp = slots_in[slot_d]
+                        elif slot_d is not None and "Z" in slots_in and _zrange_covers(slots_in["Z"], slot_d - 4, slot_d):
+                            s_ib, s_nn, s_sc, s_nsp = (0, 0), True, 16, True
+                        gsl_ib = proved_guarded_slot_loads.get(u)
+                        if gsl_ib is not None:
+                            s_ib, s_nn, s_sc, s_nsp = gsl_ib, (gsl_ib[0] >= 0), 1, True
+                        ld_sp, ld_sb, ld_unb = EMPTY_FS, None, False
+                        if slot_d is not None and slot_d in sp_slots_in:
+                            ld_sp, ld_sb, ld_unb = _sp_fields_from_rng(sp_slots_in[slot_d])
+                        elif (
+                            slot_d is not None and s_nsp
+                            and not any(slot_d - 4 < sd_k and sd_k - 4 < slot_d for sd_k in sp_slots_in)
+                        ):
+                            ld_unb = False
+                        elif sp_esc_in[1] or (slot_d is None and (sp_slots_in or sp_esc_in[0])):
+                            ld_unb = True
                         is_lr_slot_rd = (
                             known_D_lr is not None and not sub_in
                             and slot_d is not None and slot_d == known_D_lr
@@ -8838,6 +10818,9 @@ def analyze_function(
                             has_unresolved=True,
                             has_restored_lr=is_lr_slot_rd,
                             code_ptrs=sp_c,
+                            stack_ptrs=ld_sp,
+                            stack_bounds=ld_sb,
+                            is_unbounded_stack_ptr=ld_unb,
                             int_bounds=s_ib,
                             int_scale=s_sc,
                             is_nonneg=s_nn,
@@ -8854,7 +10837,7 @@ def analyze_function(
                         rv_idx_rr = set_elems(rv_idx.reloc_refs) if rv_idx is not None else EMPTY_FS
                         rv_idx_cv = set_elems(rv_idx.const_vals) if rv_idx is not None else EMPTY_FS
 
-                        # (c0) Exact-depth stack-pointer scalar slot reload (e.g. Thumb -O0 `add r3, r7, #408; sub r3, #396; ldr r3, [r3, #0]`)
+                        # (c0) Exact-depth stack-pointer slot reload (scalar bounds + FN-6 stack-pointer provenance)
                         if (
                             mo["off_kind"] == "imm" and rv_b.is_stack_ptr()
                             and not rv_b.is_unbounded_stack_ptr and rv_b.stack_bounds is None
@@ -8862,12 +10845,22 @@ def analyze_function(
                         ):
                             slot_d_sp = next(iter(rv_b.stack_ptrs)) - load_disp
                             sp_c = frozenset(stack_code_ptrs.get(slot_d_sp, ()))
-                            s_ib, s_nn, s_sc = None, False, 1
+                            s_ib, s_nn, s_sc, s_nsp = None, False, 1, False
                             if slot_d_sp in slots_in:
-                                s_ib, s_nn, s_sc = slots_in[slot_d_sp]
+                                s_ib, s_nn, s_sc, s_nsp = slots_in[slot_d_sp]
+                            ld_sp, ld_sb, ld_unb = EMPTY_FS, None, False
+                            if slot_d_sp in sp_slots_in:
+                                ld_sp, ld_sb, ld_unb = _sp_fields_from_rng(sp_slots_in[slot_d_sp])
+                            elif s_nsp and not any(slot_d_sp - 4 < sd_k and sd_k - 4 < slot_d_sp for sd_k in sp_slots_in):
+                                ld_unb = False
+                            elif sp_esc_in[1]:
+                                ld_unb = True
                             out_l[REG_IDX[rd]] = make_val(
                                 has_unresolved=True,
                                 code_ptrs=sp_c,
+                                stack_ptrs=ld_sp,
+                                stack_bounds=ld_sb,
+                                is_unbounded_stack_ptr=ld_unb,
                                 int_bounds=s_ib,
                                 int_scale=s_sc,
                                 is_nonneg=s_nn,
@@ -8983,11 +10976,17 @@ def analyze_function(
                                         c_p.add(ti)
                             fn_addr_taken_targets.update(c_p)
                             fn_escaped_or_gpr_code_targets.update(c_p)
+                            # FN-6: Writable/unknown load when stack ptr escaped -> is_unbounded_stack_ptr
+                            ld_unb_c2 = bool(sp_esc_in[0] and unres_f)
+                            sf_ib_c2 = proved_static_field_bounds.get(u)
                             out_l[REG_IDX[rd]] = make_val(
                                 has_unresolved=unres_f,
                                 code_ptrs=frozenset(c_p),
                                 const_vals=frozenset(c_v),
                                 pic_offs=frozenset(p_o),
+                                is_unbounded_stack_ptr=ld_unb_c2,
+                                int_bounds=sf_ib_c2,
+                                is_nonneg=(sf_ib_c2 is not None and sf_ib_c2[0] >= 0),
                                 is_data_ptr=any(find_data_sec_for_vma(v) is not None for v in c_v),
                             )
                         # (c3) Exact scalar load in .o: ldr rDst, [rBase, #disp] where rBase is ("SYM", dsec, off)
@@ -8999,15 +10998,18 @@ def analyze_function(
                             r_r = set()
                             p_o = set()
                             unres_f = rv_b.has_unresolved
+                            is_wr_c3 = False
                             for rf in rv_b_rr:
                                 if rf[0] == "SYM" and rf[1] in data_sec_map:
                                     dsec, ev = rf[1], rf[2] + load_disp
                                     if is_writable_sec(dsec) or not is_ro_data_sec(dsec):
                                         unres_f = True
+                                        is_wr_c3 = True
                                     bounds = get_table_bounds(dsec, ev)
                                     sym_k = (dsec, bounds[2], bounds[3]) if bounds else None
                                     if sym_k in mutated_tables:
                                         unres_f = True
+                                        is_wr_c3 = True
                                     drel_map = all_relocs.get(dsec, {})
                                     r_hit = drel_map.get(ev)
                                     if r_hit is not None:
@@ -9037,6 +11039,7 @@ def analyze_function(
                                         unres_f = True
                                 else:
                                     unres_f = True
+                                    is_wr_c3 = True
                             fn_addr_taken_targets.update(c_p)
                             fn_escaped_or_gpr_code_targets.update(c_p)
                             out_l[REG_IDX[rd]] = make_val(
@@ -9044,6 +11047,7 @@ def analyze_function(
                                 code_ptrs=frozenset(c_p),
                                 reloc_refs=frozenset(r_r),
                                 pic_offs=frozenset(p_o),
+                                is_unbounded_stack_ptr=bool(sp_esc_in[0] and is_wr_c3),
                                 is_data_ptr=bool(r_r),
                             )
                         # (c4) Indexed or bounded_table_slices load (Case A1 / A2 only!)
@@ -9051,13 +11055,44 @@ def analyze_function(
                             t_abs, t_po, unres_f = eval_data_table_load(
                                 u, rv_b, mo, st_in, cond_s, is_thumb
                             )
+                            ld_sp_c4, ld_sb_c4, ld_unb_c4 = EMPTY_FS, None, False
+                            if unres_f:
+                                if rv_b.is_stack_ptr():
+                                    b_rng_c4 = _rv_sp_rng(rv_b)
+                                    if b_rng_c4 is not None and mo["off_kind"] == "imm":
+                                        ld_sp_c4, ld_sb_c4, ld_unb_c4 = _load_sp_from_stack_rng(
+                                            b_rng_c4[0] - load_disp, b_rng_c4[1] - load_disp, sp_slots_in, sp_esc_in
+                                        )
+                                    elif b_rng_c4 is not None and mo["off_kind"] == "reg" and mo["idx_reg"] in REG_IDX:
+                                        rv_i4 = st_in[REG_IDX[mo["idx_reg"]]]
+                                        sh_i4 = (0 if not mo["shifted"] else (mo["shift_imm"] if mo["shift_kind"] == "lsl" else None))
+                                        if sh_i4 is not None and 0 <= sh_i4 <= 4 and is_finite_ib(rv_i4.int_bounds):
+                                            o_lo4 = rv_i4.int_bounds[0] << sh_i4
+                                            o_hi4 = rv_i4.int_bounds[1] << sh_i4
+                                            if mo["neg_idx"]:
+                                                ld_sp_c4, ld_sb_c4, ld_unb_c4 = _load_sp_from_stack_rng(
+                                                    b_rng_c4[0] + o_lo4, b_rng_c4[1] + o_hi4, sp_slots_in, sp_esc_in
+                                                )
+                                            else:
+                                                ld_sp_c4, ld_sb_c4, ld_unb_c4 = _load_sp_from_stack_rng(
+                                                    b_rng_c4[0] - o_hi4, b_rng_c4[1] - o_lo4, sp_slots_in, sp_esc_in
+                                                )
+                                        else:
+                                            ld_sp_c4, ld_sb_c4, ld_unb_c4 = _load_sp_from_stack_rng(None, None, sp_slots_in, sp_esc_in)
+                                    else:
+                                        ld_sp_c4, ld_sb_c4, ld_unb_c4 = _load_sp_from_stack_rng(None, None, sp_slots_in, sp_esc_in)
+                                elif sp_esc_in[0]:
+                                    ld_unb_c4 = True
                             out_l[REG_IDX[rd]] = make_val(
                                 has_unresolved=unres_f,
                                 code_ptrs=t_abs,
                                 pic_offs=t_po,
+                                stack_ptrs=ld_sp_c4,
+                                stack_bounds=ld_sb_c4,
+                                is_unbounded_stack_ptr=ld_unb_c4,
                             )
                     else:
-                        out_l[REG_IDX[rd]] = VAL_UNRES
+                        out_l[REG_IDX[rd]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=bool(sp_esc_in[0]))
                 if mo["wb_kind"] is not None and rb in REG_IDX and rb != rd:
                     if mo["wb_kind"] in ("pre_imm", "post_imm"):
                         rv_b = st_in[REG_IDX[rb]]
@@ -9081,36 +11116,254 @@ def analyze_function(
                         )
                     else:
                         out_l[REG_IDX[rb]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=st_in[REG_IDX[rb]].is_stack_ptr())
-                st_res = tuple(out_l)
-                if cond_exec:
-                    st_res, _ = join_state(st_in, st_res)
-                return st_res, slots_out, esc_out, d_out
+                return _ret(out_l)
 
-            # Default catch-all for any other GP-writing instruction (ldrd/mul/smlald/vmov/...)
+            # FN-6: Handle LDRD / LDREXD (restore stack-ptr slots + preserve writeback base!)
+            if op_k == 21 and mo is not None:
+                dst_pair = ldrd_dst_regs(mo["pre_regs"])
+                rb = mo["base"]
+                ea_d = 0 if mo["wb_kind"] in ("post_imm", "post_reg") else mo["disp"]
+                exact_base_d = None
+                base_rng_d = None
+                base_is_sp = False
+                if rb == "r13":
+                    base_is_sp = True
+                    if d_in != AMBIGUOUS_DEPTH and mo["off_kind"] == "imm":
+                        exact_base_d = d_in
+                        base_rng_d = (d_in, d_in)
+                elif rb in fp_d_u:
+                    base_is_sp = True
+                    if mo["off_kind"] == "imm":
+                        exact_base_d = fp_d_u[rb]
+                        base_rng_d = (exact_base_d, exact_base_d)
+                elif rb in REG_IDX and st_in[REG_IDX[rb]].is_stack_ptr():
+                    base_is_sp = True
+                    rv_b = st_in[REG_IDX[rb]]
+                    if mo["off_kind"] == "imm":
+                        base_rng_d = _rv_sp_rng(rv_b)
+                        if base_rng_d is not None and base_rng_d[0] == base_rng_d[1]:
+                            exact_base_d = base_rng_d[0]
+                for idx_p, rd_p in enumerate(dst_pair):
+                    if rd_p not in REG_IDX:
+                        continue
+                    if exact_base_d is not None:
+                        sd_p = exact_base_d - ea_d - 4 * idx_p
+                        sp_c = frozenset(stack_code_ptrs.get(sd_p, ()))
+                        s_ib, s_nn, s_sc, s_nsp = slots_in[sd_p] if sd_p in slots_in else (None, False, 1, False)
+                        if sd_p in sp_slots_in:
+                            ld_sp, ld_sb, ld_unb = _sp_fields_from_rng(sp_slots_in[sd_p])
+                        elif s_nsp and not any(sd_p - 4 < sd_k and sd_k - 4 < sd_p for sd_k in sp_slots_in):
+                            ld_sp, ld_sb, ld_unb = EMPTY_FS, None, False
+                        else:
+                            ld_sp, ld_sb, ld_unb = _load_sp_from_stack_rng(sd_p, sd_p, sp_slots_in, sp_esc_in)
+                        out_l[REG_IDX[rd_p]] = make_val(
+                            has_unresolved=True,
+                            code_ptrs=sp_c,
+                            stack_ptrs=ld_sp,
+                            stack_bounds=ld_sb,
+                            is_unbounded_stack_ptr=ld_unb,
+                            int_bounds=s_ib,
+                            int_scale=s_sc,
+                            is_nonneg=s_nn,
+                            slot_origin=sd_p if not cond_exec else None,
+                        )
+                    elif base_rng_d is not None:
+                        ld_sp, ld_sb, ld_unb = _load_sp_from_stack_rng(
+                            base_rng_d[0] - ea_d - 4 * idx_p, base_rng_d[1] - ea_d - 4 * idx_p, sp_slots_in, sp_esc_in
+                        )
+                        out_l[REG_IDX[rd_p]] = make_val(
+                            has_unresolved=True, stack_ptrs=ld_sp, stack_bounds=ld_sb, is_unbounded_stack_ptr=ld_unb
+                        )
+                    else:
+                        ld_unb = bool((base_is_sp and (sp_slots_in or sp_esc_in[1])) or (not base_is_sp and sp_esc_in[0]))
+                        out_l[REG_IDX[rd_p]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=ld_unb)
+                if mo["wb_kind"] is not None and rb in REG_IDX and rb not in dst_pair:
+                    if mo["wb_kind"] in ("pre_imm", "post_imm"):
+                        out_l[REG_IDX[rb]] = _shift_sp_val(st_in[REG_IDX[rb]], mo["wb_imm"])
+                    else:
+                        out_l[REG_IDX[rb]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=st_in[REG_IDX[rb]].is_stack_ptr())
+                return _ret(out_l)
+
+            # FN-6: Handle VLDM writeback (`vldmia rB!, {d0..}`)
+            if op_k == 22:
+                if "!" in ops.split(",", 1)[0]:
+                    mfr_v = RE_FIRST_REG.match(ops)
+                    if mfr_v:
+                        rb_v = norm_reg(mfr_v.group(1))
+                        if rb_v in REG_IDX:
+                            sz_v = count_reg_bytes(ins, ops)
+                            delta_v = -sz_v if RE_VLDM_DEC.match(ins) else sz_v
+                            out_l[REG_IDX[rb_v]] = _shift_sp_val(st_in[REG_IDX[rb_v]], delta_v)
+                return _ret(out_l)
+
+            # FN-6: Handle VLD1..4 / VST1..4 writeback (`vld1.8 {d0}, [rB]!` / `vst1.8 {d0}, [rB], rM`)
+            if op_k == 23:
+                for wr in wregs:
+                    if wr in REG_IDX:
+                        out_l[REG_IDX[wr]] = make_val(
+                            has_unresolved=True,
+                            is_unbounded_stack_ptr=st_in[REG_IDX[wr]].is_stack_ptr(),
+                        )
+                return _ret(out_l)
+
+            # FN-6: Handle VMOV writing GP regs (propagate VFP stack-pointer taint!)
+            if op_k == 24:
+                for wr in wregs:
+                    if wr in REG_IDX:
+                        out_l[REG_IDX[wr]] = make_val(
+                            has_unresolved=True,
+                            is_unbounded_stack_ptr=bool(sp_esc_in[2]),
+                        )
+                return _ret(out_l)
+
+            # FP-4d: Handle MLS (`mls rRem, rQ, rD, rX`) for Granlund-Montgomery constant-divisor mod
+            if op_k == 25:
+                mp_mls = [norm_reg(t.strip()) for t in ops.split(",")]
+                if len(mp_mls) == 4 and all(r in REG_IDX for r in mp_mls):
+                    rd_m, rq_m, rdiv_m, rx_m = mp_mls
+                    src_has_sp = any(st_in[REG_IDX[r]].is_stack_ptr() for r in (rq_m, rdiv_m, rx_m))
+                    if src_has_sp:
+                        out_l[REG_IDX[rd_m]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                    else:
+                        mm_ib = _prove_magic_mod(u, "mls", rx_m, rq_m, rdiv_m) if not in_sim else None
+                        out_l[REG_IDX[rd_m]] = make_val(has_unresolved=True, int_bounds=mm_ib)
+                    return _ret(out_l)
+
+            # Sound MUL (`mul rD, rN, rM` / 2-op `mul rD, rM`) with 32-bit signed overflow guard
+            if op_k == 26:
+                mp_mul = [norm_reg(t.strip()) for t in ops.split(",")]
+                if len(mp_mul) in (2, 3) and all(r in REG_IDX for r in mp_mul):
+                    rd_mu = mp_mul[0]
+                    rn_mu = mp_mul[1] if len(mp_mul) == 3 else rd_mu
+                    rm_mu = mp_mul[2] if len(mp_mul) == 3 else mp_mul[1]
+                    vn_mu, vm_mu = st_in[REG_IDX[rn_mu]], st_in[REG_IDX[rm_mu]]
+                    if vn_mu.is_stack_ptr() or vm_mu.is_stack_ptr() or rn_mu in fp_d_u or rm_mu in fp_d_u:
+                        out_l[REG_IDX[rd_mu]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                    else:
+                        ib_n, ib_m = vn_mu.int_bounds, vm_mu.int_bounds
+                        new_ib_mu = None
+                        new_nn_mu = False
+                        if is_finite_ib(ib_n) and is_finite_ib(ib_m):
+                            ps_mu = (ib_n[0] * ib_m[0], ib_n[0] * ib_m[1], ib_n[1] * ib_m[0], ib_n[1] * ib_m[1])
+                            lo_mu, hi_mu = min(ps_mu), max(ps_mu)
+                            if -0x80000000 <= lo_mu and hi_mu <= 0x7FFFFFFF:
+                                new_nn_mu = (lo_mu >= 0)
+                                if -MAX_INT_BOUND <= lo_mu <= hi_mu <= MAX_INT_BOUND:
+                                    new_ib_mu = (lo_mu, hi_mu)
+                        out_l[REG_IDX[rd_mu]] = make_val(
+                            has_unresolved=True, int_bounds=new_ib_mu, is_nonneg=new_nn_mu
+                        )
+                    return _ret(out_l)
+
+            # Sound MLA (`mla rD, rN, rM, rA` = rN*rM + rA) for non-pow2 struct-array indexing!
+            if op_k == 27:
+                mp_mla = [norm_reg(t.strip()) for t in ops.split(",")]
+                if len(mp_mla) == 4 and all(r in REG_IDX for r in mp_mla):
+                    rd_ml, rn_ml, rm_ml, ra_ml = mp_mla
+                    vn_ml = st_in[REG_IDX[rn_ml]]
+                    vm_ml = st_in[REG_IDX[rm_ml]]
+                    va_ml = st_in[REG_IDX[ra_ml]]
+                    if ra_ml in fp_d_u and not va_ml.is_stack_ptr():
+                        va_ml = make_val(has_unresolved=True, stack_ptrs=frozenset({fp_d_u[ra_ml]}))
+                    if vn_ml.is_stack_ptr() or vm_ml.is_stack_ptr() or rn_ml in fp_d_u or rm_ml in fp_d_u:
+                        out_l[REG_IDX[rd_ml]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                    else:
+                        prod_rng = None
+                        ib_n, ib_m = vn_ml.int_bounds, vm_ml.int_bounds
+                        if is_finite_ib(ib_n) and is_finite_ib(ib_m):
+                            ps_ml = (ib_n[0] * ib_m[0], ib_n[0] * ib_m[1], ib_n[1] * ib_m[0], ib_n[1] * ib_m[1])
+                            lo_p, hi_p = min(ps_ml), max(ps_ml)
+                            if -0x80000000 <= lo_p and hi_p <= 0x7FFFFFFF:
+                                prod_rng = (lo_p, hi_p)
+                        if va_ml.is_stack_ptr():
+                            ra_rng = _rv_sp_rng(va_ml)
+                            if ra_rng is not None and prod_rng is not None:
+                                n_lo = ra_rng[0] - prod_rng[1]
+                                n_hi = ra_rng[1] - prod_rng[0]
+                                if -MAX_INT_BOUND <= n_lo <= n_hi <= MAX_INT_BOUND:
+                                    sp_ml, sb_ml, unb_ml = _sp_fields_from_rng((n_lo, n_hi))
+                                    out_l[REG_IDX[rd_ml]] = make_val(
+                                        has_unresolved=True, stack_ptrs=sp_ml, stack_bounds=sb_ml, is_unbounded_stack_ptr=unb_ml
+                                    )
+                                    return _ret(out_l)
+                            out_l[REG_IDX[rd_ml]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        else:
+                            new_ib_ml = None
+                            new_nn_ml = False
+                            ib_a = va_ml.int_bounds
+                            if prod_rng is not None and is_finite_ib(ib_a):
+                                lo_ml = prod_rng[0] + ib_a[0]
+                                hi_ml = prod_rng[1] + ib_a[1]
+                                if -0x80000000 <= lo_ml and hi_ml <= 0x7FFFFFFF:
+                                    new_nn_ml = (lo_ml >= 0)
+                                    if -MAX_INT_BOUND <= lo_ml <= hi_ml <= MAX_INT_BOUND:
+                                        new_ib_ml = (lo_ml, hi_ml)
+                            out_l[REG_IDX[rd_ml]] = make_val(
+                                has_unresolved=True, int_bounds=new_ib_ml, is_nonneg=new_nn_ml
+                            )
+                    return _ret(out_l)
+
+            # Default catch-all for any other GP-writing instruction (FN-6: propagate is_stack_ptr!)
+            if ins.startswith(("ldrsb", "ldrsh")) and mo is not None and len(mo["pre_regs"]) == 1:
+                rd_s = mo["pre_regs"][0]
+                rb_s = mo["base"]
+                if rd_s in REG_IDX:
+                    lo_s, hi_s = (-128, 127) if ins.startswith("ldrsb") else (-32768, 32767)
+                    out_l[REG_IDX[rd_s]] = make_val(has_unresolved=True, int_bounds=(lo_s, hi_s))
+                if mo["wb_kind"] is not None and rb_s in REG_IDX and rb_s != rd_s:
+                    if mo["wb_kind"] in ("pre_imm", "post_imm"):
+                        out_l[REG_IDX[rb_s]] = _shift_sp_val(st_in[REG_IDX[rb_s]], mo["wb_imm"])
+                    else:
+                        out_l[REG_IDX[rb_s]] = make_val(has_unresolved=True, is_unbounded_stack_ptr=st_in[REG_IDX[rb_s]].is_stack_ptr())
+                return _ret(out_l)
+
+            # Determine read GP registers for conservative stack-pointer propagation (FN-6)
+            if "[" in ops:
+                _read_src = [norm_reg(r) for r in RE_GP_REG.findall(ops[ops.find("["):])]
+            else:
+                _op_parts = [p.strip() for p in ops.split(",")]
+                _is_two_dst_op = bool(RE_TWO_DST.match(ins))
+                _is_unary_or_3op = ins.startswith((
+                    "rev", "rbit", "sxt", "uxt", "mul", "sdiv", "udiv", "adc", "sbc", "rsc",
+                    "orn", "mla", "smmul", "sbfx", "smull", "umull",
+                ))
+                if _is_two_dst_op and len(_op_parts) >= 4 and ins.startswith(("smull", "umull")):
+                    _read_src = [norm_reg(r) for r in RE_GP_REG.findall(",".join(_op_parts[2:]))]
+                elif len(_op_parts) >= 3 and _is_unary_or_3op:
+                    _read_src = [norm_reg(r) for r in RE_GP_REG.findall(",".join(_op_parts[1:]))]
+                elif len(_op_parts) == 2 and ins.startswith(("rev", "rbit", "sxt", "uxt")):
+                    _read_src = [norm_reg(r) for r in RE_GP_REG.findall(_op_parts[1])]
+                else:
+                    _read_src = [norm_reg(r) for r in RE_GP_REG.findall(ops)]
+            _src_has_sp = any(
+                r == "r13" or r in fp_d_u or (r in REG_IDX and st_in[REG_IDX[r]].is_stack_ptr())
+                for r in _read_src
+            )
             for wr in wregs:
                 if wr in REG_IDX:
-                    out_l[REG_IDX[wr]] = VAL_UNRES
-            st_res = tuple(out_l)
-            if cond_exec:
-                st_res, _ = join_state(st_in, st_res)
-            return st_res, slots_out, esc_out, d_out
+                    out_l[REG_IDX[wr]] = (
+                        make_val(has_unresolved=True, is_unbounded_stack_ptr=True)
+                        if _src_has_sp
+                        else VAL_UNRES
+                    )
+            return _ret(out_l)
 
-        def eval_predicated_store_interval(u_idx: int, ins_u: str, ops_u: str, mo_u, d_in: int, fp_d_u: dict, loop_ctx=None):
-            # Pure sound Predicated Block Refinement for conditional ARM/Thumb-2 stores (str<cc>/stm<cc>/vstr<cc>):
-            # Locate the controlling flag-setter `cmp_k` within <= 12 straight-line insns (no branches/calls/flag-mods),
-            # register (win_start, u_idx) in cmp_ref_windows (single-entry dominance enforced!), refine state at
-            # cmp_k + 1 by `cond_u`, forward-simulate cmp_k + 1 .. u_idx - 1 assuming `cond_u` is TRUE,
-            # and evaluate store_stack_interval at u_idx on the resulting exact predicated state.
-            cond_u = parsed_insns[u_idx][7]
-            if is_uncond(cond_u) or cond_u not in INVERT_COND:
+        def simulate_predicated_window(u_idx: int, target_cc: str, require_refinement: bool = False):
+            # FP-3a: Pure sound single-entry predicated basic-block forward simulation.
+            # Walks back <= 24 straight-line insns to the controlling flag-setter `cmp_k`,
+            # registers (win_start, u_idx) in cmp_ref_windows (strictly single-entry!),
+            # refines state at cmp_k + 1 by `target_cc`, and forward-simulates cmp_k + 1 .. u_idx - 1
+            # skipping `inv_cc` and force-executing `target_cc` + unconditional insns.
+            # Returns (st_sim, slots_sim, sp_slots_sim, esc_sim, sp_esc_sim, d_sim), "DEAD", or None.
+            if is_uncond(target_cc) or target_cc not in INVERT_COND:
                 return None
-            inv_u = INVERT_COND[cond_u]
+            inv_cc = INVERT_COND[target_cc]
             cmp_k = None
             k_p = u_idx - 1
             st_p = 0
-            while k_p >= 0 and st_p < 14:
+            while k_p >= 0 and st_p < 24:
                 st_p += 1
-                if is_data[k_p]:
+                if is_data[k_p] or (k_p + 1) in base_target_indices:
                     return None
                 _, kp_raw, kp_i, kp_ops, _, _, _, kp_cond, _, _ = parsed_insns[k_p]
                 if RE_IT.match(kp_i):
@@ -9119,53 +11372,69 @@ def analyze_function(
                 if (
                     RE_BRANCH.match(kp_i) or RE_CBZ.match(kp_i) or RE_BX.match(kp_i)
                     or RE_TB.match(kp_i) or RE_RFE.match(kp_i) or RE_BL.match(kp_i)
-                    or RE_BLX.match(kp_i) or RE_SVC.match(kp_i)
+                    or RE_BLX.match(kp_i) or RE_SVC.match(kp_i) or is_stack_pop_ret[k_p]
                 ):
                     return None
-                if insn_modifies_flags(kp_i, kp_raw, kp_ops):
+                if insn_mod_flags[k_p]:
                     cmp_k = k_p
                     break
-                if not is_uncond(kp_cond) and kp_cond != cond_u and kp_cond != inv_u:
-                    return None
                 k_p -= 1
             if cmp_k is None or cmp_k + 1 > u_idx or val_in[cmp_k + 1] is None:
                 return None
             if (cmp_k, u_idx) in cmp_ref_invalid:
                 return None
-            cref_ps = find_cmp_cond_refinement(cmp_k + 1, cond_u, reg_window_end=u_idx)
+            cref_ps = find_cmp_cond_refinement(cmp_k + 1, target_cc, reg_window_end=u_idx)
             if cref_ps is None:
-                return None
-            ws_ps, acts_ps = cref_ps
+                if require_refinement:
+                    return None
+                ws_ps = cmp_k
+                acts_ps = ()
+            else:
+                ws_ps, acts_ps = cref_ps
             if (ws_ps, u_idx) in cmp_ref_invalid:
                 return None
+            cmp_ref_windows.add((ws_ps, u_idx))
             st_sim = val_in[cmp_k + 1]
             slots_sim = dict(slot_in[cmp_k + 1]) if slot_in[cmp_k + 1] is not None else {}
+            sp_slots_sim = dict(sp_slot_in[cmp_k + 1]) if sp_slot_in[cmp_k + 1] is not None else {}
             esc_sim = escaped_in[cmp_k + 1]
+            sp_esc_sim = sp_esc_in[cmp_k + 1]
             d_sim = depths_in[cmp_k + 1]
             sub_sim = in_local_subframe[cmp_k + 1]
             for sa_ps, ra_ps, ka_ps, pa_ps in acts_ps:
                 if sa_ps == "taken":
                     st_sim, slots_sim, is_dead_ps = apply_refinement_action(st_sim, slots_sim, ra_ps, ka_ps, pa_ps)
                     if is_dead_ps:
-                        return []
+                        return "DEAD"
             for j_p in range(cmp_k + 1, u_idx):
                 if is_data[j_p]:
                     return None
                 _, _, jp_i, _, _, _, _, jp_cond, _, _ = parsed_insns[j_p]
                 if RE_IT.match(jp_i):
                     continue
-                if jp_cond == inv_u:
+                if jp_cond == inv_cc:
                     continue
-                if not is_uncond(jp_cond) and jp_cond != cond_u:
-                    return None
-                st_sim, slots_sim, esc_sim, d_sim = apply_transfer(
-                    j_p, st_sim, slots_sim, esc_sim, d_sim, sub_sim, force_uncond=True
+                force_j = is_uncond(jp_cond) or (jp_cond == target_cc)
+                st_sim, slots_sim, sp_slots_sim, esc_sim, sp_esc_sim, d_sim = apply_transfer(
+                    j_p, st_sim, slots_sim, sp_slots_sim, esc_sim, sp_esc_sim, d_sim, sub_sim,
+                    force_uncond=force_j, in_sim=True,
                 )
+            return st_sim, slots_sim, sp_slots_sim, esc_sim, sp_esc_sim, d_sim
+
+        def eval_predicated_store_interval(u_idx: int, ins_u: str, ops_u: str, mo_u, d_in: int, fp_d_u: dict, loop_ctx=None):
+            cond_u = parsed_insns[u_idx][7]
+            sim_res = simulate_predicated_window(u_idx, cond_u, require_refinement=False)
+            if sim_res is None:
+                return None
+            if sim_res == "DEAD":
+                return []
+            st_sim, _, _, _, _, d_sim = sim_res
             return store_stack_interval(u_idx, ins_u, ops_u, mo_u, d_sim, fp_d_u, st_sim, loop_ctx=loop_ctx)
 
         # Identify nodes participating in any static CFG cycle via O(V+E) iterative Tarjan SCC
         # (for monotone iter-0 dead-edge pruning of loop guards; acyclic functions have in_cycle_mask == 0).
         in_cycle_mask = 0
+        scc_hi_thresh = [None] * n
         tj_idx = [-1] * n
         tj_low = [0] * n
         tj_on = [False] * n
@@ -9206,112 +11475,124 @@ def analyze_function(
                             scc_nodes.append(z_cy)
                             if z_cy == v_cy:
                                 break
-                        if len(scc_nodes) > 1:
+                        if len(scc_nodes) > 1 or ((in_cycle_mask >> v_cy) & 1):
+                            _s_th = {0, 1}
                             for z_cy in scc_nodes:
                                 in_cycle_mask |= (1 << z_cy)
+                                _nt_z = node_hi_thresh[z_cy]
+                                if _nt_z is not None:
+                                    _s_th.update(_nt_z)
+                            _s_th_t = (0, 1) if (len(scc_nodes) > 400 and len(_s_th) > 24) else tuple(sorted(_s_th))
+                            for z_cy in scc_nodes:
+                                scc_hi_thresh[z_cy] = _s_th_t
                     if call_st:
                         p_cy = call_st[-1][0]
                         if tj_low[v_cy] < tj_low[p_cy]:
                             tj_low[p_cy] = tj_low[v_cy]
 
-        def compute_branch_states(u: int, st_u: tuple, slots_u: dict, esc_u: bool, d_u: int, sub_u: bool):
-            st_out, slots_out, esc_out, d_out = apply_transfer(u, st_u, slots_u, esc_u, d_u, sub_u)
-            st_taken, slots_taken = st_out, slots_out
-            st_fall, slots_fall = st_out, slots_out
+        cmp_ref_cache = {}
+        pred_before_br_cache = {}
+
+        def compute_branch_states(
+            u: int, st_u: tuple, slots_u: dict, sp_slots_u: dict,
+            esc_u: bool, sp_esc_u: tuple, d_u: int, sub_u: bool
+        ):
+            st_out, slots_out, sp_slots_out, esc_out, sp_esc_out, d_out = apply_transfer(
+                u, st_u, slots_u, sp_slots_u, esc_u, sp_esc_u, d_u, sub_u
+            )
+            st_taken, slots_taken, sp_slots_taken, sp_esc_taken = st_out, slots_out, sp_slots_out, sp_esc_out
+            st_fall, slots_fall, sp_slots_fall, sp_esc_fall = st_out, slots_out, sp_slots_out, sp_esc_out
             dead_taken, dead_fall = False, False
             live_dead_t, live_dead_f = False, False
+            if not is_cond_br_or_ret[u] and not is_cbz_u[u]:
+                return (
+                    st_out, slots_out, sp_slots_out,
+                    st_taken, slots_taken, sp_slots_taken, sp_esc_taken,
+                    st_fall, slots_fall, sp_slots_fall, sp_esc_fall,
+                    esc_out, sp_esc_out, d_out, dead_taken, dead_fall, live_dead_t, live_dead_f,
+                )
             u_in_loop = (in_cycle_mask != 0) and (
                 ((in_cycle_mask >> u) & 1) != 0
                 or any(0 <= t_cy < n and ((in_cycle_mask >> t_cy) & 1) != 0 for t_cy in direct_targets[u])
             )
             _, _, ins_u_w, ops_u_w, _, _, _, cond_u_w, _, _ = parsed_insns[u]
-            if (RE_BRANCH.match(ins_u_w) or RE_BX.match(ins_u_w)) and not is_uncond(cond_u_w):
-                # Predicated insns immediately preceding `b<cc>`:
-                # (1) `mov<cc> rD, rS` definitely executed on the TAKEN edge;
-                # (2) any `<op><cc>` writing rW did NOT execute on the FALLTHROUGH edge (~cc),
-                #     so rW keeps its pre-<op> value;
-                # (3) `mov<~cc> rD, #imm` definitely executed on the FALLTHROUGH edge (~cc)!
-                if RE_BRANCH.match(ins_u_w) and u >= 1:
-                    inv_u_w = INVERT_COND.get(cond_u_w)
-                    k_pm = u - 1
-                    steps_pm = 0
-                    wr_after_pm = set()
-                    while k_pm >= 0 and steps_pm < 4:
-                        steps_pm += 1
-                        if is_data[k_pm]:
-                            break
-                        _, kpm_raw, kpm_i, kpm_ops, _, _, _, kpm_cond, kpm_wr, _ = parsed_insns[k_pm]
-                        if RE_IT.match(kpm_i):
-                            k_pm -= 1
-                            continue
-                        if (
-                            RE_BRANCH.match(kpm_i) or RE_CBZ.match(kpm_i) or RE_BX.match(kpm_i)
-                            or RE_TB.match(kpm_i) or RE_RFE.match(kpm_i) or RE_BL.match(kpm_i)
-                            or RE_BLX.match(kpm_i) or RE_SVC.match(kpm_i)
-                            or insn_modifies_flags(kpm_i, kpm_raw, kpm_ops)
-                        ):
-                            break
-                        if kpm_cond == cond_u_w and (k_pm, u) not in cmp_ref_invalid and val_in[k_pm] is not None:
-                            mm_pm = RE_MOV.match(kpm_i)
-                            if mm_pm and mm_pm.group(1) == "mov":
-                                mr_pm = RE_MOV_REG.match(kpm_ops)
-                                if mr_pm:
-                                    rd_pm, rs_pm = norm_reg(mr_pm.group(1)), norm_reg(mr_pm.group(2))
-                                    if rd_pm in REG_IDX and rs_pm in REG_IDX and rd_pm not in wr_after_pm:
-                                        cmp_ref_windows.add((k_pm, u))
-                                        st_tl = list(st_taken)
-                                        st_tl[REG_IDX[rd_pm]] = val_in[k_pm][REG_IDX[rs_pm]]
-                                        st_taken = tuple(st_tl)
-                            # On fallthrough (~cond_u_w), kpm did NOT execute -> restore unwritten kpm_wr regs
-                            rst_regs = [rw_p for rw_p in kpm_wr if rw_p in REG_IDX and rw_p not in wr_after_pm]
-                            if rst_regs:
-                                cmp_ref_windows.add((k_pm, u))
-                                st_fl = list(st_fall)
-                                for rw_p in rst_regs:
-                                    st_fl[REG_IDX[rw_p]] = val_in[k_pm][REG_IDX[rw_p]]
-                                st_fall = tuple(st_fl)
-                        elif inv_u_w is not None and kpm_cond == inv_u_w and (k_pm, u) not in cmp_ref_invalid:
-                            mm_pm = RE_MOV.match(kpm_i)
-                            if mm_pm and mm_pm.group(1) == "mov":
-                                mi_pm = RE_MOV_IMM.match(kpm_ops)
-                                if mi_pm:
-                                    rd_pm = norm_reg(mi_pm.group(1))
-                                    if rd_pm in REG_IDX and rd_pm not in wr_after_pm:
-                                        imm_pm = to_u32(int(mi_pm.group(2), 0))
-                                        cp_pm, bad_pm = classify_const_vals({imm_pm})
-                                        ib_pm, sc_pm = bounds_from_const_vals(frozenset({imm_pm}), False)
-                                        cmp_ref_windows.add((k_pm, u))
-                                        st_fl = list(st_fall)
-                                        st_fl[REG_IDX[rd_pm]] = make_val(
-                                            has_unresolved=bad_pm,
-                                            code_ptrs=frozenset(cp_pm),
-                                            const_vals=frozenset({imm_pm}),
-                                            int_bounds=ib_pm,
-                                            int_scale=sc_pm,
-                                            is_data_ptr=(find_data_sec_for_vma(imm_pm) is not None),
-                                        )
-                                        st_fall = tuple(st_fl)
-                        wr_after_pm |= kpm_wr
-                        k_pm -= 1
-                ref_res = find_cmp_cond_refinement(u, cond_u_w)
-                if ref_res is not None:
-                    _ws, ref_list = ref_res
-                    for ref_side, ref_reg, ref_kind, ref_pay in ref_list:
-                        if ref_reg in REG_IDX:
-                            rv_chk_l = st_out[REG_IDX[ref_reg]]
-                            if (ref_kind == "bounds" and ref_pay == (0, 0) and rv_chk_l.is_nonzero) or (
-                                ref_kind == "nonzero" and rv_chk_l.int_bounds == (0, 0)
+            is_cond_ret_u = (is_stack_pop_ret[u] or is_lr_jump[u]) and not is_uncond(cond_u_w)
+            if is_cond_br_or_ret[u]:
+                # On conditional return (e.g. `pophi {r4, pc}` / `bxhi lr`), fallthrough did NOT execute u!
+                if is_cond_ret_u:
+                    st_fall, slots_fall, sp_slots_fall, sp_esc_fall = st_u, slots_u, sp_slots_u, sp_esc_u
+                # FP-3a: If predicated insns preceded `b<cc>` / `pop<cc>` in the same cmp window,
+                # simulate exact taken (`cond_u_w`) and fallthrough (`inv_u_w`) shadow states!
+                used_sim_br = False
+                inv_u_w = INVERT_COND.get(cond_u_w)
+                if inv_u_w is not None and u >= 1:
+                    has_pred_before_br = pred_before_br_cache.get(u)
+                    if has_pred_before_br is None:
+                        has_pred_before_br = False
+                        k_pb = u - 1
+                        for _ in range(16):
+                            if k_pb < 0 or is_data[k_pb]:
+                                break
+                            _, _, kpi_b, _, _, _, _, kpc_b, _, _ = parsed_insns[k_pb]
+                            if RE_IT.match(kpi_b):
+                                k_pb -= 1
+                                continue
+                            if (
+                                RE_BRANCH.match(kpi_b) or RE_CBZ.match(kpi_b) or RE_BX.match(kpi_b)
+                                or RE_TB.match(kpi_b) or RE_RFE.match(kpi_b) or RE_BL.match(kpi_b)
+                                or RE_BLX.match(kpi_b) or RE_SVC.match(kpi_b) or is_stack_pop_ret[k_pb]
+                                or insn_mod_flags[k_pb]
                             ):
-                                if ref_side == "taken":
-                                    live_dead_t = True
-                                else:
-                                    live_dead_f = True
-                        if ref_side == "taken":
-                            st_taken, slots_taken, dt_f = apply_refinement_action(st_taken, slots_taken, ref_reg, ref_kind, ref_pay, in_loop=u_in_loop)
-                            dead_taken = dead_taken or dt_f
+                                break
+                            if not is_uncond(kpc_b):
+                                has_pred_before_br = True
+                                break
+                            k_pb -= 1
+                        pred_before_br_cache[u] = has_pred_before_br
+                    if has_pred_before_br:
+                        sim_t_b = simulate_predicated_window(u, cond_u_w, require_refinement=False)
+                        sim_f_b = simulate_predicated_window(u, inv_u_w, require_refinement=False)
+                        if sim_t_b is not None and sim_f_b is not None:
+                            used_sim_br = True
+                            if sim_t_b == "DEAD":
+                                dead_taken = True
+                                live_dead_t = True
+                            else:
+                                st_taken, slots_taken, sp_slots_taken, _, sp_esc_taken, _ = sim_t_b
+                            if sim_f_b == "DEAD":
+                                dead_fall = True
+                                live_dead_f = True
+                            else:
+                                st_fall, slots_fall, sp_slots_fall, _, sp_esc_fall, _ = sim_f_b
+                if not used_sim_br:
+                    _cr_ent = cmp_ref_cache.get(u)
+                    if _cr_ent is not None and all(val_in[_k_s] is _v_s for _k_s, _v_s in _cr_ent[0]):
+                        ref_res = _cr_ent[1]
+                    else:
+                        ref_res = find_cmp_cond_refinement(u, cond_u_w)
+                        if ref_res is not None:
+                            _ws_c = ref_res[0]
+                            cmp_ref_cache[u] = (tuple((_k_s, val_in[_k_s]) for _k_s in range(_ws_c, u)), ref_res)
                         else:
-                            st_fall, slots_fall, df_f = apply_refinement_action(st_fall, slots_fall, ref_reg, ref_kind, ref_pay, in_loop=u_in_loop)
-                            dead_fall = dead_fall or df_f
+                            cmp_ref_cache.pop(u, None)
+                    if ref_res is not None:
+                        _ws, ref_list = ref_res
+                        for ref_side, ref_reg, ref_kind, ref_pay in ref_list:
+                            if ref_reg in REG_IDX:
+                                rv_chk_l = st_u[REG_IDX[ref_reg]] if is_cond_ret_u else st_out[REG_IDX[ref_reg]]
+                                if (ref_kind == "bounds" and ref_pay == (0, 0) and rv_chk_l.is_nonzero) or (
+                                    ref_kind == "nonzero" and rv_chk_l.int_bounds == (0, 0)
+                                ):
+                                    if ref_side == "taken":
+                                        live_dead_t = True
+                                    else:
+                                        live_dead_f = True
+                            if ref_side == "taken":
+                                st_taken, slots_taken, dt_f = apply_refinement_action(st_taken, slots_taken, ref_reg, ref_kind, ref_pay, in_loop=u_in_loop)
+                                dead_taken = dead_taken or dt_f
+                            else:
+                                st_fall, slots_fall, df_f = apply_refinement_action(st_fall, slots_fall, ref_reg, ref_kind, ref_pay, in_loop=u_in_loop)
+                                dead_fall = dead_fall or df_f
             elif RE_CBZ.match(ins_u_w):
                 m_cr = RE_FIRST_REG.match(ops_u_w)
                 if m_cr:
@@ -9375,21 +11656,59 @@ def analyze_function(
                                             dead_taken = True
                                         else:
                                             dead_fall = True
-            return st_out, slots_out, st_taken, slots_taken, st_fall, slots_fall, esc_out, d_out, dead_taken, dead_fall, live_dead_t, live_dead_f
+            return (
+                st_out, slots_out, sp_slots_out,
+                st_taken, slots_taken, sp_slots_taken, sp_esc_taken,
+                st_fall, slots_fall, sp_slots_fall, sp_esc_fall,
+                esc_out, sp_esc_out, d_out, dead_taken, dead_fall, live_dead_t, live_dead_f,
+            )
 
-        # Inner monotone worklist from entry idx = 0 (unified fixpoint + back-edge threshold widening)
-        wq = deque()
+        # Compute RPO rank for cur_cfg_succs so inner worklist visits upstream nodes before merges (5x-10x faster!)
+        rpo_rank = [n + i for i in range(n)]
+        if not is_data[0]:
+            _rpo_vis = [False] * n
+            _rpo_post = []
+            _rpo_stk = [(0, 0)]
+            _rpo_vis[0] = True
+            while _rpo_stk:
+                _ru, _rei = _rpo_stk[-1]
+                _rsc = cur_cfg_succs[_ru]
+                if _rei < len(_rsc):
+                    _rpo_stk[-1] = (_ru, _rei + 1)
+                    _rw = _rsc[_rei]
+                    if 0 <= _rw < n and not is_data[_rw] and not _rpo_vis[_rw]:
+                        _rpo_vis[_rw] = True
+                        _rpo_stk.append((_rw, 0))
+                else:
+                    _rpo_stk.pop()
+                    _rpo_post.append(_ru)
+            for _rk, _ru in enumerate(reversed(_rpo_post)):
+                rpo_rank[_ru] = _rk
+
+        # Inner monotone RPO-ordered worklist from entry idx = 0 (unified fixpoint + back-edge threshold widening)
+        wq = []
         in_wq = [False] * n
+        back_hits = [0] * n
         visited_unres_blx = set()
         visited_unres_reg_jump = set()
 
-        def enqueue_edge(u_from: int, v: int, st_v: tuple, slots_v: dict, esc_v: bool, d_v: int, sub_v: bool) -> None:
+        def enqueue_edge(
+            u_from: int, v: int, st_v: tuple, slots_v: dict, sp_slots_v: dict,
+            esc_v: bool, sp_esc_v: tuple, d_v: int, sub_v: bool
+        ) -> None:
             if v < 0 or v >= n or is_data[v]:
                 return
             if proved_loop_header_bounds:
                 st_l_hb = None
+                sp_l_hb = None
                 for (h_hb, r_hb), (_bts_hb, kd_hb, lo_hb, hi_hb) in proved_loop_header_bounds.items():
-                    if h_hb == v and r_hb in REG_IDX:
+                    if h_hb != v:
+                        continue
+                    if kd_hb == "SPSLOT" and isinstance(r_hb, tuple) and len(r_hb) == 2 and r_hb[0] == "SPSLOT":
+                        if sp_l_hb is None:
+                            sp_l_hb = dict(sp_slots_v)
+                        sp_l_hb[r_hb[1]] = (lo_hb, hi_hb)
+                    elif r_hb in REG_IDX:
                         if st_l_hb is None:
                             st_l_hb = list(st_v)
                         if kd_hb == "INT":
@@ -9406,6 +11725,8 @@ def analyze_function(
                             )
                 if st_l_hb is not None:
                     st_v = tuple(st_l_hb)
+                if sp_l_hb is not None:
+                    sp_slots_v = sp_l_hb
             if u_from >= 0 and proved_loop_exit_bounds:
                 st_l_ex = None
                 for key_eb, (_h_eb, _bt_eb, lo_eb, hi_eb) in proved_loop_exit_bounds.items():
@@ -9425,14 +11746,26 @@ def analyze_function(
                         k_eb, ev_eb, r_eb = key_eb
                         if k_eb == u_from and ev_eb == v and r_eb in REG_IDX:
                             rv_eb = st_v[REG_IDX[r_eb]]
-                            if rv_eb.is_stack_ptr() and (rv_eb.is_unbounded_stack_ptr or rv_eb.stack_bounds is None):
-                                if st_l_ex is None:
-                                    st_l_ex = list(st_v)
-                                st_l_ex[REG_IDX[r_eb]] = make_val(
-                                    has_unresolved=True,
-                                    stack_ptrs=TOP_SET,
-                                    stack_bounds=(lo_eb, hi_eb),
-                                )
+                            if rv_eb.is_stack_ptr():
+                                if rv_eb.is_unbounded_stack_ptr or rv_eb.stack_bounds is None:
+                                    if st_l_ex is None:
+                                        st_l_ex = list(st_v)
+                                    st_l_ex[REG_IDX[r_eb]] = make_val(
+                                        has_unresolved=True,
+                                        stack_ptrs=TOP_SET,
+                                        stack_bounds=(lo_eb, hi_eb),
+                                    )
+                                elif lo_eb > rv_eb.stack_bounds[0] or hi_eb < rv_eb.stack_bounds[1]:
+                                    _nlo_eb = max(lo_eb, rv_eb.stack_bounds[0])
+                                    _nhi_eb = min(hi_eb, rv_eb.stack_bounds[1])
+                                    if _nlo_eb <= _nhi_eb:
+                                        if st_l_ex is None:
+                                            st_l_ex = list(st_v)
+                                        st_l_ex[REG_IDX[r_eb]] = make_val(
+                                            has_unresolved=True,
+                                            stack_ptrs=TOP_SET,
+                                            stack_bounds=(_nlo_eb, _nhi_eb),
+                                        )
                 if st_l_ex is not None:
                     st_v = tuple(st_l_ex)
             changed = False
@@ -9440,8 +11773,17 @@ def analyze_function(
                 reachable[v] = True
                 changed = True
             is_back = (u_from >= 0 and (((cur_dom_masks[u_from] >> v) & 1) != 0 or v <= u_from))
-            wh = widen_hi_thresh if is_back else None
-            wl = widen_lo_thresh if is_back else None
+            if is_back and val_in[v] is not None:
+                if n <= 400 and back_hits[v] == 0:
+                    back_hits[v] = 1
+                    wh = None
+                    wl = None
+                else:
+                    wh = (scc_hi_thresh[v] if scc_hi_thresh[v] is not None else ()) if n > 400 else widen_hi_thresh
+                    wl = (0, -1) if n > 400 else widen_lo_thresh
+            else:
+                wh = None
+                wl = None
             new_st, st_chg = join_state(val_in[v], st_v, wh, wl)
             if st_chg:
                 val_in[v] = new_st
@@ -9449,6 +11791,15 @@ def analyze_function(
             new_sl, sl_chg = join_slot_bounds(slot_in[v], slots_v, wh, wl)
             if sl_chg:
                 slot_in[v] = new_sl
+                changed = True
+            new_sp, sp_chg, sp_ov = join_sp_slots(sp_slot_in[v], sp_slots_v, is_back)
+            if sp_chg:
+                sp_slot_in[v] = new_sp
+                changed = True
+            eff_sp_esc = (True, True, sp_esc_v[2], MAX_INT_BOUND) if sp_ov else sp_esc_v
+            new_se, se_chg = join_sp_esc(sp_esc_in[v], eff_sp_esc)
+            if se_chg:
+                sp_esc_in[v] = new_se
                 changed = True
             if esc_v and not escaped_in[v]:
                 escaped_in[v] = True
@@ -9461,38 +11812,45 @@ def analyze_function(
                 in_local_subframe[v] = True
                 changed = True
             if changed and not in_wq[v]:
-                wq.append(v)
+                heapq.heappush(wq, (rpo_rank[v], v))
                 in_wq[v] = True
 
         if not is_data[0]:
-            enqueue_edge(-1, 0, entry_state, {}, False, 0, False)
+            enqueue_edge(-1, 0, entry_state, entry_slots, {}, False, SP_ESC_NONE, 0, False)
 
         live_succs = [set() for _ in range(n)]
         while wq:
-            u = wq.popleft()
+            _, u = heapq.heappop(wq)
             in_wq[u] = False
             st_u = val_in[u]
             slots_u = slot_in[u]
+            sp_slots_u = sp_slot_in[u]
             esc_u = escaped_in[u]
+            sp_esc_u = sp_esc_in[u]
             d_u = depths_in[u]
             sub_u = in_local_subframe[u]
 
             prev_at_len = len(fn_addr_taken_targets)
             prev_esc_len = len(fn_escaped_or_gpr_code_targets)
-            st_out, slots_out, st_taken, slots_taken, st_fall, slots_fall, esc_out, d_out, dead_taken, dead_fall, cbz_dead_t, cbz_dead_f = compute_branch_states(
-                u, st_u, slots_u, esc_u, d_u, sub_u
+            (
+                st_out, slots_out, sp_slots_out,
+                st_taken, slots_taken, sp_slots_taken, sp_esc_taken,
+                st_fall, slots_fall, sp_slots_fall, sp_esc_fall,
+                esc_out, sp_esc_out, d_out, dead_taken, dead_fall, cbz_dead_t, cbz_dead_f,
+            ) = compute_branch_states(
+                u, st_u, slots_u, sp_slots_u, esc_u, sp_esc_u, d_u, sub_u
             )
 
             # Unified main-worklist fixpoint wakeup when target sets grow
             if len(fn_addr_taken_targets) > prev_at_len:
                 for b_u in visited_unres_blx:
                     if not in_wq[b_u]:
-                        wq.append(b_u)
+                        heapq.heappush(wq, (rpo_rank[b_u], b_u))
                         in_wq[b_u] = True
             if len(fn_escaped_or_gpr_code_targets) > prev_esc_len:
                 for j_u in visited_unres_reg_jump:
                     if not in_wq[j_u]:
-                        wq.append(j_u)
+                        heapq.heappush(wq, (rpo_rank[j_u], j_u))
                         in_wq[j_u] = True
 
             # 1. Direct targets (branches, cbz, local_bl)
@@ -9505,21 +11863,21 @@ def analyze_function(
                 for t in direct_targets[u]:
                     dyn_succs[u].add(t)
                     live_succs[u].add(t)
-                    enqueue_edge(u, t, call_st, {}, True, d_out, True)
+                    enqueue_edge(u, t, call_st, {}, sp_slots_u, True, sp_esc_u, d_out, True)
             else:
                 for t in direct_targets[u]:
                     dyn_succs[u].add(t)
                     if not dead_taken and not cbz_dead_t:
                         live_succs[u].add(t)
                     if not dead_taken:
-                        enqueue_edge(u, t, st_taken, slots_taken, esc_out, d_out, sub_u)
+                        enqueue_edge(u, t, st_taken, slots_taken, sp_slots_taken, esc_out, sp_esc_taken, d_out, sub_u)
 
             # 2. Resolved inline jump-table targets (Pass 0a/0b)
             if resolved_targets[u]:
                 for t in resolved_targets[u]:
                     dyn_succs[u].add(t)
                     live_succs[u].add(t)
-                    enqueue_edge(u, t, st_out, slots_out, esc_out, d_out, sub_u)
+                    enqueue_edge(u, t, st_out, slots_out, sp_slots_out, esc_out, sp_esc_out, d_out, sub_u)
 
             # 3. Indirect register call blx[<cc>] rT (unified fixpoint)
             if reg_blx_target[u] is not None:
@@ -9539,7 +11897,7 @@ def analyze_function(
                     for t in intra_t:
                         blx_resolved_edges[u].add(t)
                         dyn_succs[u].add(t)
-                        enqueue_edge(u, t, call_st, {}, True, d_out, True)
+                        enqueue_edge(u, t, call_st, {}, sp_slots_u, True, sp_esc_u, d_out, True)
 
             # 4. bx[<cc>] lr / mov[<cc>] pc, lr
             if is_lr_jump[u]:
@@ -9548,35 +11906,51 @@ def analyze_function(
                     if t == u and alloc_bytes[u] == 0 and free_bytes[u] == 0:
                         continue
                     dyn_succs[u].add(t)
-                    enqueue_edge(u, t, st_out, slots_out, esc_out, d_out, False)
+                    enqueue_edge(u, t, st_out, slots_out, sp_slots_out, esc_out, sp_esc_out, d_out, False)
 
-            # 5. bx[<cc>] rT / mov[<cc>] pc, rT (rT != lr)
+            # 5. bx[<cc>] rT / mov[<cc>] pc, rT (rT != lr) (FP-3a: predicated shadow state!)
             if non_lr_reg_jump[u] is not None:
-                treg, _ = non_lr_reg_jump[u]
-                rv_t = st_u[REG_IDX[treg]] if treg in REG_IDX else VAL_UNRES
-                jump_ts = set(rv_t.code_ptrs)
-                if rv_t.has_unresolved:
-                    visited_unres_reg_jump.add(u)
-                    if fn_escaped_or_gpr_code_targets:
-                        jump_ts |= fn_escaped_or_gpr_code_targets
-                for t in jump_ts:
-                    if t == u and alloc_bytes[u] == 0 and free_bytes[u] == 0:
-                        continue
-                    dyn_succs[u].add(t)
-                    enqueue_edge(u, t, st_out, slots_out, esc_out, d_out, sub_u)
+                treg, is_c_rj = non_lr_reg_jump[u]
+                st_rj, sl_rj, sps_rj, se_rj = st_u, slots_out, sp_slots_out, sp_esc_out
+                if is_c_rj:
+                    sim_rj = simulate_predicated_window(u, parsed_insns[u][7])
+                    if sim_rj == "DEAD":
+                        st_rj = None
+                    elif sim_rj is not None:
+                        st_rj, sl_rj, sps_rj, _, se_rj, _ = sim_rj
+                if st_rj is not None:
+                    rv_t = st_rj[REG_IDX[treg]] if treg in REG_IDX else VAL_UNRES
+                    jump_ts = set(rv_t.code_ptrs)
+                    if rv_t.has_unresolved:
+                        visited_unres_reg_jump.add(u)
+                        if fn_escaped_or_gpr_code_targets:
+                            jump_ts |= fn_escaped_or_gpr_code_targets
+                    for t in jump_ts:
+                        if t == u and alloc_bytes[u] == 0 and free_bytes[u] == 0:
+                            continue
+                        dyn_succs[u].add(t)
+                        enqueue_edge(u, t, st_rj if is_c_rj else st_out, sl_rj, sps_rj, esc_out, se_rj, d_out, sub_u)
 
-            # 6. Non-inline ldr[<cc>][.w] pc, [rBase, ...]
+            # 6. Non-inline ldr[<cc>][.w] pc, [rBase, ...] (FP-3a: predicated shadow state!)
             if non_inline_ldr_pc[u] is not None and not canonical_plt:
-                mo_u, _ = non_inline_ldr_pc[u]
+                mo_u, is_c_lp = non_inline_ldr_pc[u]
                 rb_u = mo_u["base"]
-                rv_b = st_u[REG_IDX[rb_u]] if rb_u in REG_IDX else VAL_UNRES
                 _, _, _, _, _, _, is_thumb_u, cond_u_l, _, _ = parsed_insns[u]
-                t_set, _ = eval_ldr_pc_base(u, rv_b, mo_u, st_u, cond_u_l, is_thumb_u)
-                for t in t_set:
-                    if t == u and alloc_bytes[u] == 0 and free_bytes[u] == 0:
-                        continue
-                    dyn_succs[u].add(t)
-                    enqueue_edge(u, t, st_out, slots_out, esc_out, d_out, sub_u)
+                st_lp, sl_lp, sps_lp, se_lp = st_u, slots_out, sp_slots_out, sp_esc_out
+                if is_c_lp:
+                    sim_lp = simulate_predicated_window(u, cond_u_l)
+                    if sim_lp == "DEAD":
+                        st_lp = None
+                    elif sim_lp is not None:
+                        st_lp, sl_lp, sps_lp, _, se_lp, _ = sim_lp
+                if st_lp is not None:
+                    rv_b = st_lp[REG_IDX[rb_u]] if rb_u in REG_IDX else VAL_UNRES
+                    t_set, _ = eval_ldr_pc_base(u, rv_b, mo_u, st_lp, cond_u_l, is_thumb_u)
+                    for t in t_set:
+                        if t == u and alloc_bytes[u] == 0 and free_bytes[u] == 0:
+                            continue
+                        dyn_succs[u].add(t)
+                        enqueue_edge(u, t, st_lp if is_c_lp else st_out, sl_lp, sps_lp, esc_out, se_lp, d_out, sub_u)
 
             # 7. PIC add pc, rBase, rOff (if non-inline)
             if other_indirect_pc[u]:
@@ -9613,7 +11987,7 @@ def analyze_function(
                                                 resolved_po |= scan_pic_table_with_anchor(dsec, ss_s, ss_e, anc)
                                     for t in resolved_po:
                                         dyn_succs[u].add(t)
-                                        enqueue_edge(u, t, st_out, slots_out, esc_out, d_out, sub_u)
+                                        enqueue_edge(u, t, st_out, slots_out, sp_slots_out, esc_out, sp_esc_out, d_out, sub_u)
                                     if all_po_ok and resolved_po:
                                         pic_add_pc_resolved[u] = True
 
@@ -9623,7 +11997,7 @@ def analyze_function(
                 if not dead_fall and not cbz_dead_f:
                     live_succs[u].add(u + 1)
                 if not dead_fall:
-                    enqueue_edge(u, u + 1, st_fall, slots_fall, esc_out, d_out, sub_u)
+                    enqueue_edge(u, u + 1, st_fall, slots_fall, sp_slots_fall, esc_out, sp_esc_fall, d_out, sub_u)
 
         # --- Post-inner convergence checks for outer restart ---
         restart_needed = False
@@ -9633,18 +12007,85 @@ def analyze_function(
         conv_cfg_dom, _ = compute_dominators(n, conv_cfg_succs, is_data, 0)
         lp_cfg_succs = [sorted(live_succs[i]) if live_succs[i] else sorted(dyn_succs[i]) for i in range(n)]
         lp_cfg_dom, _ = compute_dominators(n, lp_cfg_succs, is_data, 0)
+        rev_succs_lp = [[] for _ in range(n)]
+        for u_rp in range(n):
+            if reachable[u_rp] and not is_data[u_rp]:
+                for v_rp in lp_cfg_succs[u_rp]:
+                    if 0 <= v_rp < n and not is_data[v_rp]:
+                        rev_succs_lp[v_rp].append(u_rp)
+        # Compute sound dominating strlen-bounded strcpy lengths on converged live CFG
+        new_strcpy_lens = {}
+        for _u_st in range(n):
+            if not reachable[_u_st] or is_data[_u_st] or _u_st in local_bl_indices:
+                continue
+            _ast, _, _ist, _ost, _, _szst, _, _, _, _ = parsed_insns[_u_st]
+            if not (RE_BL.match(_ist) or RE_BLX.match(_ist)):
+                continue
+            if get_external_call_sym(_u_st, _ast, _ost, _szst) != "strcpy" or "strcpy" in confirmed_returning_syms:
+                continue
+            _rsrc_st = None
+            for _kb_st in (_u_st - 1, _u_st - 2):
+                if _kb_st >= 0 and RE_MOV.match(parsed_insns[_kb_st][2]) and RE_MOV.match(parsed_insns[_kb_st][2]).group(1) == "mov":
+                    _mm_st = RE_MOV_REG.match(parsed_insns[_kb_st][3])
+                    if _mm_st and norm_reg(_mm_st.group(1)) == "r1":
+                        _rsrc_st = norm_reg(_mm_st.group(2))
+                        break
+            if _rsrc_st not in REG_IDX or _rsrc_st in CALL_CLOBBER_NO_LR:
+                continue
+            for _usl in range(n):
+                if _usl == _u_st or ((lp_cfg_dom[_u_st] >> _usl) & 1) == 0 or _usl < 1 or _usl + 2 >= n:
+                    continue
+                _asl, _, _isl, _osl, _, _szsl, _, _, _, _ = parsed_insns[_usl]
+                if not (RE_BL.match(_isl) and get_external_call_sym(_usl, _asl, _osl, _szsl) == "strlen" and "strlen" not in confirmed_returning_syms):
+                    continue
+                _mm_p = RE_MOV_REG.match(parsed_insns[_usl - 1][3]) if (RE_MOV.match(parsed_insns[_usl - 1][2]) and RE_MOV.match(parsed_insns[_usl - 1][2]).group(1) == "mov") else None
+                if not (_mm_p and norm_reg(_mm_p.group(1)) == "r0" and norm_reg(_mm_p.group(2)) == _rsrc_st):
+                    continue
+                _ic_s, _oc_s, _cc_s = parsed_insns[_usl + 1][2], parsed_insns[_usl + 1][3], parsed_insns[_usl + 1][7]
+                _ib_s, _cb_s = parsed_insns[_usl + 2][2], parsed_insns[_usl + 2][7]
+                _mc_s = RE_CMP_ANY_IMM.match(_oc_s) if (RE_CMP.match(_ic_s) and is_uncond(_cc_s)) else None
+                if (
+                    _mc_s and norm_reg(_mc_s.group(1)) == "r0" and 0 <= int(_mc_s.group(2), 0) <= 1024
+                    and RE_BRANCH.match(_ib_s) and _cb_s == "hi"
+                    and ((lp_cfg_dom[_u_st] >> (_usl + 3)) & 1) != 0
+                ):
+                    _dq_sl = deque(rev_succs_lp[_u_st])
+                    _seen_sl = {_u_st}
+                    _sl_clean = True
+                    while _dq_sl:
+                        _xsl = _dq_sl.popleft()
+                        if _xsl == _usl + 2 or _xsl in _seen_sl or not reachable[_xsl] or is_data[_xsl]:
+                            continue
+                        _seen_sl.add(_xsl)
+                        _ax_s, _, _ix_s, _ox_s, _, _szx_s, _, _, _wrx_s, _ = parsed_insns[_xsl]
+                        if _rsrc_st in _wrx_s or insn_is_store[_xsl]:
+                            _sl_clean = False
+                            break
+                        if RE_BL.match(_ix_s) or RE_BLX.match(_ix_s) or RE_SVC.match(_ix_s):
+                            if get_external_call_sym(_xsl, _ax_s, _ox_s, _szx_s) not in confirmed_readonly_syms:
+                                _sl_clean = False
+                                break
+                        for _ysl in rev_succs_lp[_xsl]:
+                            if _ysl not in _seen_sl:
+                                _dq_sl.append(_ysl)
+                    if _sl_clean:
+                        new_strcpy_lens[_u_st] = int(_mc_s.group(2), 0) + 1
+                        break
+        if new_strcpy_lens != proved_strcpy_lens:
+            proved_strcpy_lens.clear()
+            proved_strcpy_lens.update(new_strcpy_lens)
+            if record_call_sites or saw_lr_poison if "saw_lr_poison" in locals() else True:
+                restart_needed = True
+
+        prev_dom_masks = cur_dom_masks
         if conv_cfg_dom != cur_dom_masks:
             cur_dom_masks = conv_cfg_dom
-
-        # (0) Item 7 safety lock: revoke GCC shrink-wrap noreturn if fn_addr_taken_targets non-empty
-        if gcc_shrinkwrap_noreturn and fn_addr_taken_targets:
-            for nu in gcc_shrinkwrap_noreturn:
-                is_noreturn_call[nu] = False
-                is_uncond_term[nu] = False
-            gcc_shrinkwrap_noreturn.clear()
-            cur_cfg_succs = build_static_succs(uncond_term_override=is_uncond_term)
-            cur_dom_masks, _ = compute_dominators(n, cur_cfg_succs, is_data, 0)
-            restart_needed = True
+            # FP-2: If newly resolved indirect branches (e.g. -fPIC jump table) made FP-dominated
+            # nodes reachable for the first time, rerun Pass 2A so fp_depths_at() covers them.
+            if verified_fp_depths and any(
+                (prev_dom_masks[u_d] == 0) != (conv_cfg_dom[u_d] == 0) for u_d in range(n)
+            ):
+                restart_needed = True
 
         # Invalidate any proved_loop_exit_bounds / proved_loop_header_bounds whose loop dominator relation broke
         if proved_loop_exit_bounds:
@@ -9670,7 +12111,7 @@ def analyze_function(
         save_slots = set(caller_lr_saves.values())
         new_D_lr = known_D_lr
         new_poisoned_lr = poisoned_lr
-        if len(save_slots) > 1:
+        if len(save_slots) > 1 or (not save_slots and known_D_lr is not None):
             new_D_lr = None
             new_poisoned_lr = True
         elif len(save_slots) == 1:
@@ -9682,8 +12123,14 @@ def analyze_function(
                 new_poisoned_lr = True
 
         def _edge_state_for_loop(p_u: int, tgt_v: int) -> tuple:
-            st_o, _slo, st_t, _slt, st_f, _slf, _eo, _do, _dt, _df, _lt, _lf = compute_branch_states(
-                p_u, val_in[p_u], slot_in[p_u], escaped_in[p_u], depths_in[p_u], in_local_subframe[p_u]
+            (
+                st_o, _slo, _spo,
+                st_t, _slt, _spt, _set,
+                st_f, _slf, _spf, _sef,
+                _eo, _seo, _do, _dt, _df, _lt, _lf,
+            ) = compute_branch_states(
+                p_u, val_in[p_u], slot_in[p_u], sp_slot_in[p_u],
+                escaped_in[p_u], sp_esc_in[p_u], depths_in[p_u], in_local_subframe[p_u],
             )
             if tgt_v in direct_targets[p_u]:
                 return st_t
@@ -9691,21 +12138,303 @@ def analyze_function(
                 return st_f
             return st_o
 
+        def _edge_full_for_loop(p_u: int, tgt_v: int):
+            (
+                st_o, sl_o, sp_o,
+                st_t, sl_t, sp_t, _set,
+                st_f, sl_f, sp_f, _sef,
+                _eo, _seo, _do, _dt, _df, _lt, _lf,
+            ) = compute_branch_states(
+                p_u, val_in[p_u], slot_in[p_u], sp_slot_in[p_u],
+                escaped_in[p_u], sp_esc_in[p_u], depths_in[p_u], in_local_subframe[p_u],
+            )
+            if tgt_v in direct_targets[p_u]:
+                return st_t, sl_t, sp_t
+            if tgt_v == p_u + 1 and not is_uncond_term[p_u]:
+                return st_f, sl_f, sp_f
+            return st_o, sl_o, sp_o
+
+        def _call_may_clobber_slot(u_c: int, sd_chk: int) -> bool:
+            if not reachable[u_c] or val_in[u_c] is None:
+                return False
+            if u_c in local_bl_indices:
+                return True
+            addr_c, _, ins_c, ops_c, _, sz_c, _, _, _, _ = parsed_insns[u_c]
+            if not (RE_BL.match(ins_c) or RE_BLX.match(ins_c)):
+                return True
+            csym_c = get_external_call_sym(u_c, addr_c, ops_c, sz_c)
+            if not csym_c:
+                return True
+            if csym_c in confirmed_readonly_syms:
+                return False
+            st_c = val_in[u_c]
+            sp_c = sp_slot_in[u_c] or {}
+            se_c = sp_esc_in[u_c]
+            d_c = depths_in[u_c]
+            is_ext_c = (csym_c not in confirmed_returning_syms)
+            if is_ext_c and csym_c == "memset":
+                rv_d0, rv_sz0 = st_c[0], st_c[2]
+                if not rv_d0.is_stack_ptr():
+                    return False
+                dr_0 = _rv_sp_rng(rv_d0)
+                if dr_0 is not None and rv_sz0.int_bounds is not None and 0 <= rv_sz0.int_bounds[0] <= rv_sz0.int_bounds[1] <= 4096:
+                    lo_m, hi_m = dr_0[0] - rv_sz0.int_bounds[1], dr_0[1]
+                    return bool(lo_m < sd_chk and hi_m > sd_chk - 4)
+                return True
+            if is_ext_c and csym_c in ("memcpy", "memmove") and not se_c[0]:
+                rv_d0, rv_s0, rv_sz0 = st_c[0], st_c[1], st_c[2]
+                if not rv_d0.is_stack_ptr():
+                    return False
+                if not (rv_s0.is_stack_ptr() and (bool(sp_c) or se_c[1])):
+                    dr_0 = _rv_sp_rng(rv_d0)
+                    if dr_0 is not None and rv_sz0.int_bounds is not None and 0 <= rv_sz0.int_bounds[0] <= rv_sz0.int_bounds[1] <= 4096:
+                        lo_m, hi_m = dr_0[0] - rv_sz0.int_bounds[1], dr_0[1]
+                        return bool(lo_m < sd_chk and hi_m > sd_chk - 4)
+                return True
+            if is_ext_c and csym_c == "strcpy" and not se_c[0]:
+                rv_d0 = st_c[0]
+                if not rv_d0.is_stack_ptr():
+                    return False
+                dr_0 = _rv_sp_rng(rv_d0)
+                if dr_0 is not None and u_c in proved_strcpy_lens:
+                    _k_len = proved_strcpy_lens[u_c]
+                    lo_m, hi_m = dr_0[0] - _k_len, dr_0[1]
+                    return bool(lo_m < sd_chk and hi_m > sd_chk - 4)
+                if dr_0 is not None and sd_chk <= 0 and known_D_lr is not None and dr_0[0] > known_D_lr:
+                    return False
+            if (
+                arg_write_summary is not None and csym_c in arg_write_summary
+                and not escaped_in[u_c] and not se_c[0]
+            ):
+                _aw_c, _, _, _ = arg_write_summary[csym_c]
+                _lm_ac = callee_live_args.get(csym_c, 0x1F) if callee_live_args else 0x1F
+                _ac_ok = True
+                _ac_hit = False
+                for _ak_c in range(4):
+                    if not ((_lm_ac >> _ak_c) & 1) or not st_c[_ak_c].is_stack_ptr():
+                        continue
+                    _ef_c = _aw_c[_ak_c]
+                    if _ef_c is None:
+                        continue
+                    _rg_c = _rv_sp_rng(st_c[_ak_c])
+                    if _rg_c is None or _ef_c == "ANY":
+                        _ac_ok = False
+                        break
+                    if _ef_c == "NONNEG":
+                        if _rg_c[1] > sd_chk - 4:
+                            _ac_hit = True
+                    elif _ef_c[0] == "OFFS":
+                        for _ol_c, _oh_c in _ef_c[1]:
+                            if (_rg_c[0] - _oh_c) < sd_chk and (_rg_c[1] - _ol_c) > sd_chk - 4:
+                                _ac_hit = True
+                    elif _ef_c[0] == "LEN_ARG":
+                        _lk_c = _ef_c[1]
+                        _lb_c = st_c[_lk_c].int_bounds if _lk_c < 4 else None
+                        if _lb_c is not None and 0 <= _lb_c[0] <= _lb_c[1] <= 4096:
+                            if (_rg_c[0] - _lb_c[1]) < sd_chk and _rg_c[1] > sd_chk - 4:
+                                _ac_hit = True
+                        else:
+                            _ac_ok = False
+                            break
+                    else:
+                        _ac_ok = False
+                        break
+                if _ac_ok and ((_lm_ac >> 4) & 1) and sp_c:
+                    if d_c == AMBIGUOUS_DEPTH:
+                        if any(_aw_c[_k_ca] is not None for _k_ca in range(4, 9)):
+                            _ac_ok = False
+                    else:
+                        for _sd_ca, _rg_ca in sp_c.items():
+                            if _sd_ca <= d_c - 64:
+                                continue
+                            _off_ca = d_c - _sd_ca
+                            _ak_ca = (4 + (_off_ca // 4)) if _off_ca in (0, 4, 8, 12) else 8
+                            _ef_ca = _aw_c[_ak_ca]
+                            if _ef_ca is None:
+                                continue
+                            if _rg_ca is None or _ef_ca == "ANY" or _ef_ca[0] != "OFFS":
+                                _ac_ok = False
+                                break
+                            for _ol_c, _oh_c in _ef_ca[1]:
+                                if (_rg_ca[0] - _oh_c) < sd_chk and (_rg_ca[1] - _ol_c) > sd_chk - 4:
+                                    _ac_hit = True
+                if _ac_ok:
+                    return _ac_hit
+            if is_ext_c and csym_c in ("fprintf", "printf", "vfprintf", "vprintf", "syslog"):
+                fmt_r = 1 if csym_c in ("fprintf", "vfprintf", "syslog") else 0
+                fmt_s = _read_rodata_cstr(st_c[fmt_r])
+                if fmt_s is not None and not re.search(
+                    r"%(?:\d+\$)?[#0\- +'I]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|L|j|z|t)?n", fmt_s
+                ):
+                    return False
+            lm_c = callee_live_args.get(csym_c, 0x1F) if callee_live_args else 0x1F
+            c_max_d = -1
+            for _ia in range(4):
+                if not ((lm_c >> _ia) & 1):
+                    continue
+                if st_c[_ia].is_stack_ptr():
+                    _r_ia = _rv_sp_rng(st_c[_ia])
+                    _dh_ia = _r_ia[1] if _r_ia is not None else MAX_INT_BOUND
+                    if _dh_ia > c_max_d:
+                        c_max_d = _dh_ia
+            if sp_c and ((lm_c >> 4) & 1):
+                for _sd_o, _rg_o in sp_c.items():
+                    if d_c == AMBIGUOUS_DEPTH or _sd_o > d_c - 64:
+                        _dh_o = _rg_o[1] if _rg_o is not None else MAX_INT_BOUND
+                        if _dh_o > c_max_d:
+                            c_max_d = _dh_o
+            if not escaped_in[u_c] and not se_c[0] and not se_c[1] and c_max_d < 0:
+                return False
+            eff_d_c = max(se_c[3], c_max_d)
+            if csym_c in confirmed_nonneg_write_syms and not se_c[0] and eff_d_c <= sd_chk - 4:
+                return False
+            if confirmed_direct_nonneg_mask is not None and csym_c in confirmed_direct_nonneg_mask:
+                _dm_c = confirmed_direct_nonneg_mask[csym_c]
+                _dw_c = -1
+                for _di in range(4):
+                    if not ((_dm_c >> _di) & 1):
+                        continue
+                    if st_c[_di].is_stack_ptr():
+                        _r_di = _rv_sp_rng(st_c[_di])
+                        _dh_di = _r_di[1] if _r_di is not None else MAX_INT_BOUND
+                        if _dh_di > _dw_c:
+                            _dw_c = _dh_di
+                if _dw_c <= sd_chk - 4:
+                    return False
+            return True
+
+        # Assume-guarantee post-convergence audit for every SPSLOT in proved_loop_header_bounds:
+        # Verify on the converged state that NO other store and NO call in body_lp can overwrite
+        # sd_sp (or any auxiliary loop-invariant end-bound slot). Any violation fails closed & restarts!
+        if proved_loop_header_bounds and spslot_meta:
+            bad_sps = []
+            for k_hb, (_bts_hb, kd_hb, _lo_hb, _hi_hb) in proved_loop_header_bounds.items():
+                if kd_hb != "SPSLOT":
+                    continue
+                h_sp, (_, sd_sp) = k_hb
+                meta_sp = spslot_meta.get((h_sp, sd_sp))
+                if meta_sp is None:
+                    bad_sps.append((k_hb, h_sp, sd_sp))
+                    continue
+                if len(meta_sp) == 3:
+                    body_sp, wr_sites_sp, aux_sds_sp = meta_sp
+                    aux_wr_map = {}
+                else:
+                    body_sp, wr_sites_sp, aux_sds_sp, aux_wr_map = meta_sp
+                check_sds = (sd_sp,) + tuple(aux_sds_sp)
+                sp_valid = True
+                for u_b in body_sp:
+                    if not reachable[u_b] or is_data[u_b]:
+                        continue
+                    _, _, ins_b, ops_b, _, _, _, cond_b, _, mo_b = parsed_insns[u_b]
+                    if RE_BL.match(ins_b) or RE_BLX.match(ins_b) or RE_SVC.match(ins_b):
+                        if any(_call_may_clobber_slot(u_b, s_c) for s_c in check_sds):
+                            sp_valid = False
+                            break
+                    elif insn_is_store[u_b]:
+                        ivs_b = store_stack_interval(u_b, ins_b, ops_b, mo_b, depths_in[u_b], fp_depths_at(u_b), val_in[u_b], loop_ctx=None)
+                        if ivs_b is None and not is_uncond(cond_b):
+                            ivs_b = eval_predicated_store_interval(u_b, ins_b, ops_b, mo_b, depths_in[u_b], fp_depths_at(u_b), loop_ctx=None)
+                        if ivs_b is None:
+                            sp_valid = False
+                            break
+                        for s_c in check_sds:
+                            if s_c == sd_sp and u_b in wr_sites_sp:
+                                continue
+                            if s_c in aux_wr_map and u_b in aux_wr_map[s_c]:
+                                continue
+                            if any(lo_b < s_c and hi_b > s_c - 4 for lo_b, hi_b in ivs_b):
+                                sp_valid = False
+                                break
+                        if not sp_valid:
+                            break
+                if not sp_valid:
+                    bad_sps.append((k_hb, h_sp, sd_sp))
+            if bad_sps:
+                for k_hb, h_sp, sd_sp in bad_sps:
+                    proved_loop_header_bounds.pop(k_hb, None)
+                    spslot_meta.pop((h_sp, sd_sp), None)
+                    rejected_spslots.add((h_sp, sd_sp))
+                restart_needed = True
+
+        # Assume-guarantee post-convergence audit for every guarded upward spilled counter:
+        # Verify on the converged state that EVERY reachable store != u_inc in body_gs has resolved ivs
+        # strictly disjoint from (sd_gs - 4, sd_gs], and EVERY call cannot clobber sd_gs.
+        if proved_guarded_slot_loads and guarded_slot_meta:
+            bad_gs = []
+            for (h_gs, sd_gs), (body_gs, u_inc_gs, u_lds_gs) in list(guarded_slot_meta.items()):
+                gs_valid = True
+                for u_b in body_gs:
+                    if not reachable[u_b] or is_data[u_b] or u_b == u_inc_gs:
+                        continue
+                    _, _, ins_b, ops_b, _, _, _, cond_b, _, mo_b = parsed_insns[u_b]
+                    if RE_BL.match(ins_b) or RE_BLX.match(ins_b) or RE_SVC.match(ins_b):
+                        if _call_may_clobber_slot(u_b, sd_gs):
+                            gs_valid = False
+                            break
+                    elif insn_is_store[u_b]:
+                        ivs_b = store_stack_interval(u_b, ins_b, ops_b, mo_b, depths_in[u_b], fp_depths_at(u_b), val_in[u_b], loop_ctx=None)
+                        if ivs_b is None and not is_uncond(cond_b):
+                            ivs_b = eval_predicated_store_interval(u_b, ins_b, ops_b, mo_b, depths_in[u_b], fp_depths_at(u_b), loop_ctx=None)
+                        if ivs_b is None or any(lo_b < sd_gs and hi_b > sd_gs - 4 for lo_b, hi_b in ivs_b):
+                            gs_valid = False
+                            break
+                if not gs_valid:
+                    bad_gs.append((h_gs, sd_gs, u_lds_gs))
+            if bad_gs:
+                for h_gs, sd_gs, u_lds_gs in bad_gs:
+                    for u_ld_g in u_lds_gs:
+                        proved_guarded_slot_loads.pop(u_ld_g, None)
+                    guarded_slot_meta.pop((h_gs, sd_gs), None)
+                    rejected_guarded_slots.add((h_gs, sd_gs))
+                restart_needed = True
+
+        # Assume-guarantee post-convergence audit for Theorem A spilled loop-limit slots:
+        # Verify on converged state that EVERY reachable store and call in body_hl is disjoint from lim_sds.
+        if proved_loop_header_bounds and hdr_lim_meta:
+            bad_hl = []
+            for (h_hl, r_hl), (body_hl, lim_sds_hl, comp_ks_hl) in list(hdr_lim_meta.items()):
+                hl_valid = True
+                for u_b in body_hl:
+                    if not reachable[u_b] or is_data[u_b]:
+                        continue
+                    _, _, ins_b, ops_b, _, _, _, cond_b, _, mo_b = parsed_insns[u_b]
+                    if RE_BL.match(ins_b) or RE_BLX.match(ins_b) or RE_SVC.match(ins_b):
+                        if any(_call_may_clobber_slot(u_b, s_l) for s_l in lim_sds_hl):
+                            hl_valid = False
+                            break
+                    elif insn_is_store[u_b]:
+                        ivs_b = store_stack_interval(u_b, ins_b, ops_b, mo_b, depths_in[u_b], fp_depths_at(u_b), val_in[u_b], loop_ctx=None)
+                        if ivs_b is None and not is_uncond(cond_b):
+                            ivs_b = eval_predicated_store_interval(u_b, ins_b, ops_b, mo_b, depths_in[u_b], fp_depths_at(u_b), loop_ctx=None)
+                        if ivs_b is None or any(lo_b < s_l and hi_b > s_l - 4 for s_l in lim_sds_hl for lo_b, hi_b in ivs_b):
+                            hl_valid = False
+                            break
+                if not hl_valid:
+                    bad_hl.append((h_hl, r_hl, comp_ks_hl))
+            if bad_hl:
+                for h_hl, r_hl, comp_ks_hl in bad_hl:
+                    proved_loop_header_bounds.pop((h_hl, r_hl), None)
+                    for ck_hl in comp_ks_hl:
+                        proved_loop_header_bounds.pop(ck_hl, None)
+                    hdr_lim_meta.pop((h_hl, r_hl), None)
+                    rejected_hdr_lims.add((h_hl, r_hl))
+                restart_needed = True
+
         new_exit_bounds = {}
         loop_ctx_now = (val_in, _edge_state_for_loop, conv_cfg_succs, conv_cfg_dom, new_exit_bounds)
         saw_lr_poison = False
         iter_clobbered_saved = set()
-        if (new_D_lr is not None and not new_poisoned_lr) or (clobbered_saved_out is not None and entry_cs_slots):
+        if own_frame_overflow_out is not None:
+            own_frame_overflow_out.clear()
+        if (new_D_lr is not None and not new_poisoned_lr) or (clobbered_saved_out is not None and fn_live_cs_slots) or (own_frame_overflow_out is not None):
             for u in range(n):
-                if not reachable[u] or is_data[u]:
+                if not reachable[u] or is_data[u] or not insn_is_store[u]:
                     continue
                 _, _, ins_u, ops_u, _, _, _, cond_u_s, _, mo_u = parsed_insns[u]
-                if not (
-                    RE_PUSH.match(ins_u) or RE_VPUSH.match(ins_u)
-                    or RE_STORE.match(ins_u) or RE_STREX.match(ins_u)
-                    or RE_SRS_DEC.match(ins_u) or RE_SRS_INC.match(ins_u)
-                    or RE_VST_N.match(ins_u)
-                ):
+                live_cs_u = fn_live_cs_slots.get(u) if clobbered_saved_out is not None else None
+                need_lr_u = (new_D_lr is not None and not new_poisoned_lr and u not in caller_lr_saves)
+                if not need_lr_u and not live_cs_u and own_frame_overflow_out is None:
                     continue
                 ivs = store_stack_interval(
                     u, ins_u, ops_u, mo_u, depths_in[u], fp_depths_at(u),
@@ -9715,7 +12444,10 @@ def analyze_function(
                     ivs = eval_predicated_store_interval(
                         u, ins_u, ops_u, mo_u, depths_in[u], fp_depths_at(u), loop_ctx=loop_ctx_now
                     )
-                if new_D_lr is not None and not new_poisoned_lr and u not in caller_lr_saves:
+                if own_frame_overflow_out is not None and (ivs is None or any(lo_iv < 0 for lo_iv, _ in ivs)):
+                    if not own_frame_overflow_out:
+                        own_frame_overflow_out.append(True)
+                if need_lr_u:
                     if ivs is None:
                         saw_lr_poison = True
                     else:
@@ -9723,13 +12455,47 @@ def analyze_function(
                             if lo_iv < new_D_lr and hi_iv > new_D_lr - 4:
                                 saw_lr_poison = True
                                 break
-                if clobbered_saved_out is not None and entry_cs_slots and u not in entry_cs_push_indices:
+                if live_cs_u:
                     if ivs is None:
-                        iter_clobbered_saved.update(entry_cs_slots.keys())
+                        iter_clobbered_saved.update(live_cs_u.keys())
                     else:
-                        for r_cs, d_cs in entry_cs_slots.items():
-                            if any(lo_iv < d_cs and hi_iv > d_cs - 4 for lo_iv, hi_iv in ivs):
+                        for r_cs, d_cs_set in live_cs_u.items():
+                            if any(lo_iv < d_cs and hi_iv > d_cs - 4 for d_cs in d_cs_set for lo_iv, hi_iv in ivs):
                                 iter_clobbered_saved.add(r_cs)
+
+        if own_frame_overflow_out is not None and not own_frame_overflow_out:
+            for u_ov in range(n):
+                if not reachable[u_ov] or is_data[u_ov] or val_in[u_ov] is None:
+                    continue
+                addr_ov, _, ins_ov, ops_ov, _, sz_ov, _, _, _, _ = parsed_insns[u_ov]
+                if (RE_BL.match(ins_ov) or RE_BLX.match(ins_ov)) and u_ov not in local_bl_indices:
+                    if get_external_call_sym(u_ov, addr_ov, ops_ov, sz_ov) == "inet_pton":
+                        rv_ip2 = val_in[u_ov][2]
+                        if rv_ip2.is_stack_ptr():
+                            rng_ip2 = _rv_sp_rng(rv_ip2)
+                            if rng_ip2 is None or rng_ip2[0] < 16:
+                                own_frame_overflow_out.append(True)
+                                break
+
+        # Only run expensive loop-induction / static-field / guarded-slot refinement passes when
+        # needed to resolve an actual LR/callee-saved poison, own-frame overflow, or indirect PC!
+        _need_loop_refine = (
+            saw_lr_poison
+            or bool(iter_clobbered_saved)
+            or bool(own_frame_overflow_out)
+            or any(
+                reachable[u_r] and (
+                    malformed_indirect_jt[u_r]
+                    or (is_inline_jt[u_r] and not resolved_targets[u_r])
+                    or (other_indirect_pc[u_r] and not pic_add_pc_resolved[u_r])
+                    or (non_lr_reg_jump[u_r] is not None and not dyn_succs[u_r])
+                    or (non_inline_ldr_pc[u_r] is not None and not dyn_succs[u_r])
+                )
+                for u_r in range(n)
+            )
+        )
+        if not _need_loop_refine:
+            new_exit_bounds.clear()
 
         # Pure Sound Counted / Countdown Natural Loop Header Induction Prover
         # Proves exact header bounds for:
@@ -9737,20 +12503,16 @@ def analyze_function(
         #   (B) Downward countdown loops (`step == -1`, finite non-neg start, zero-exit dominating all back-edges),
         # plus companion stack-pointer induction registers advancing by constant byte delta per back-edge.
         new_hdr_bounds = {}
-        rev_succs_lp = [[] for _ in range(n)]
-        for u_rp in range(n):
-            if reachable[u_rp] and not is_data[u_rp]:
-                for v_rp in lp_cfg_succs[u_rp]:
-                    if 0 <= v_rp < n and not is_data[v_rp]:
-                        rev_succs_lp[v_rp].append(u_rp)
         hdr_to_backs = {}
-        for bt_lp in range(n):
-            if not reachable[bt_lp] or is_data[bt_lp]:
-                continue
-            for v_lp in lp_cfg_succs[bt_lp]:
-                if ((lp_cfg_dom[bt_lp] >> v_lp) & 1) != 0:
-                    hdr_to_backs.setdefault(v_lp, []).append(bt_lp)
+        if _need_loop_refine:
+            for bt_lp in range(n):
+                if not reachable[bt_lp] or is_data[bt_lp]:
+                    continue
+                for v_lp in lp_cfg_succs[bt_lp]:
+                    if ((lp_cfg_dom[bt_lp] >> v_lp) & 1) != 0:
+                        hdr_to_backs.setdefault(v_lp, []).append(bt_lp)
 
+        cand_loops_lp = []
         for hdr_lp, b_edges_lp in hdr_to_backs.items():
             b_edges_t = tuple(sorted(set(b_edges_lp)))
             # Build natural loop body L
@@ -9758,7 +12520,7 @@ def analyze_function(
             stk_lp = list(b_edges_t)
             for b_x in stk_lp:
                 body_lp.add(b_x)
-            while stk_lp and len(body_lp) <= 256:
+            while stk_lp and len(body_lp) <= 1024:
                 cur_x = stk_lp.pop()
                 if cur_x == hdr_lp:
                     continue
@@ -9766,7 +12528,7 @@ def analyze_function(
                     if pr_x not in body_lp:
                         body_lp.add(pr_x)
                         stk_lp.append(pr_x)
-            if len(body_lp) > 256:
+            if len(body_lp) > 1024:
                 continue
             # Strict single-entry check: no reachable external node enters L - {hdr_lp}
             single_entry_lp = True
@@ -9781,21 +12543,32 @@ def analyze_function(
             pre_preds_lp = [pr_x for pr_x in rev_succs_lp[hdr_lp] if pr_x not in body_lp]
             if not pre_preds_lp:
                 continue
-            pre_states_lp = [_edge_state_for_loop(pr_x, hdr_lp) for pr_x in pre_preds_lp]
+            cand_loops_lp.append((hdr_lp, b_edges_t, body_lp, pre_preds_lp))
+
+        # FP-4b: Solve natural loops outer-to-inner (largest body first) for nested 2D/3D stack arrays.
+        cand_loops_lp.sort(key=lambda it_lp: (-len(it_lp[2]), it_lp[0]))
+        for hdr_lp, b_edges_t, body_lp, pre_preds_lp in cand_loops_lp:
+            _pre_full_lp = [_edge_full_for_loop(pr_x, hdr_lp) for pr_x in pre_preds_lp]
+            pre_states_lp = [pf[0] for pf in _pre_full_lp]
+            pre_slots_lp = [pf[1] for pf in _pre_full_lp]
+            pre_sp_slots_lp = [pf[2] for pf in _pre_full_lp]
 
             # Collect all registers written/clobbered anywhere in body_lp
+            # FP-4c: Deduct verified leaf preserved_scratch (with FN-2 strict exclusion).
             body_written_lp = set()
             for nd_x in body_lp:
                 _, _, ins_nx, _, _, _, _, _, wr_nx, _ = parsed_insns[nd_x]
                 body_written_lp |= wr_nx
                 if RE_BL.match(ins_nx) or RE_BLX.match(ins_nx) or RE_SVC.match(ins_nx):
                     if nd_x not in local_bl_indices:
-                        body_written_lp.update(CALL_CLOBBER)
+                        body_written_lp.update(set(CALL_CLOBBER) - get_callee_preserved_scratch_at(nd_x))
                         body_written_lp.update(get_callee_clobbered_at(nd_x))
 
-            def _symbolic_delta_in_loop(seed_reg: str):
-                # Track exact symbolic offset from seed_reg@hdr_lp across all paths in body_lp (not crossing back-edges to hdr_lp)
-                # Returns (delta_in_map, back_delta_map) where back_delta_map[bt] is exact int delta on bt -> hdr_lp (or None on conflict).
+            def _symbolic_delta_in_loop(seed_reg, track_slot_wr: set | None = None):
+                # Track exact symbolic offset from seed_reg@hdr_lp across all paths in body_lp (not crossing back-edges to hdr_lp).
+                # seed_reg may be a register name (str) OR ("SLOT", sd_seed) for spilled stack-pointer/counter slots!
+                is_slot_seed = isinstance(seed_reg, tuple) and len(seed_reg) == 2 and seed_reg[0] == "SLOT"
+                sd_seed = seed_reg[1] if is_slot_seed else None
                 sym_in = {hdr_lp: {seed_reg: 0}}
                 dq_s = deque([hdr_lp])
                 back_deltas = {}
@@ -9807,16 +12580,55 @@ def analyze_function(
                     out_env = dict(env)
                     if RE_BL.match(ins_s) or RE_BLX.match(ins_s) or RE_SVC.match(ins_s):
                         if u_s not in local_bl_indices:
-                            clob_s = set(CALL_CLOBBER) | set(get_callee_clobbered_at(u_s))
+                            clob_s = (set(CALL_CLOBBER) - get_callee_preserved_scratch_at(u_s)) | set(get_callee_clobbered_at(u_s))
                             for rc_s in clob_s:
                                 out_env.pop(rc_s, None)
                         else:
                             out_env.clear()
+                    elif is_slot_seed and insn_is_store[u_s]:
+                        # Check exact SP/FP immediate store to sd_seed
+                        if (
+                            RE_STR32.match(ins_s) and mo_s is not None and mo_s["off_kind"] == "imm"
+                            and len(mo_s["pre_regs"]) == 1 and mo_s["pre_regs"][0] in REG_IDX
+                            and mo_s["wb_kind"] is None and depths_in[u_s] != AMBIGUOUS_DEPTH
+                        ):
+                            fp_du_s = fp_depths_at(u_s)
+                            sd_wr = None
+                            if mo_s["base"] == "r13":
+                                sd_wr = depths_in[u_s] - mo_s["disp"]
+                            elif mo_s["base"] in fp_du_s:
+                                sd_wr = fp_du_s[mo_s["base"]] - mo_s["disp"]
+                            if sd_wr is not None and sd_wr - 4 < sd_seed and sd_seed - 4 < sd_wr:
+                                if sd_wr == sd_seed and unc_s and mo_s["pre_regs"][0] in env:
+                                    out_env[seed_reg] = env[mo_s["pre_regs"][0]]
+                                    if track_slot_wr is not None:
+                                        track_slot_wr.add(u_s)
+                                else:
+                                    out_env.pop(seed_reg, None)
+                        elif mo_s is not None and (mo_s["base"] == "r13" or mo_s["base"] in fp_depths_at(u_s)):
+                            ivs_chk = store_stack_interval(u_s, ins_s, ops_s, mo_s, depths_in[u_s], fp_depths_at(u_s), val_in[u_s], loop_ctx=None)
+                            if ivs_chk is None or any(lo_c < sd_seed and hi_c > sd_seed - 4 for lo_c, hi_c in ivs_chk):
+                                out_env.pop(seed_reg, None)
+                        if wr_s:
+                            for w_k in wr_s:
+                                out_env.pop(w_k, None)
                     elif wr_s:
                         handled_s = False
                         if unc_s:
-                            ma_s = RE_ADD.match(ins_s)
-                            ms_s = RE_SUB.match(ins_s) if not ma_s else None
+                            if is_slot_seed and RE_LDR32.match(ins_s) and mo_s is not None and mo_s["off_kind"] == "imm" and mo_s["wb_kind"] is None and len(mo_s["pre_regs"]) == 1:
+                                rd_ls = mo_s["pre_regs"][0]
+                                if rd_ls in REG_IDX and depths_in[u_s] != AMBIGUOUS_DEPTH:
+                                    fp_du_s = fp_depths_at(u_s)
+                                    sd_ld = None
+                                    if mo_s["base"] == "r13":
+                                        sd_ld = depths_in[u_s] - mo_s["disp"]
+                                    elif mo_s["base"] in fp_du_s:
+                                        sd_ld = fp_du_s[mo_s["base"]] - mo_s["disp"]
+                                    if sd_ld == sd_seed and seed_reg in env:
+                                        out_env[rd_ls] = env[seed_reg]
+                                        handled_s = True
+                            ma_s = RE_ADD.match(ins_s) if not handled_s else None
+                            ms_s = RE_SUB.match(ins_s) if (not handled_s and not ma_s) else None
                             if ma_s or ms_s:
                                 m3_s = RE_ALU_IMM.match(ops_s)
                                 m2_s = RE_MOV_IMM.match(ops_s) if not m3_s else None
@@ -9839,14 +12651,23 @@ def analyze_function(
                                     if rn_s in env:
                                         out_env[rd_s] = env[rn_s]
                                         handled_s = True
-                            if not handled_s and (RE_STORE.match(ins_s) or RE_LDR32.match(ins_s)):
-                                if (RE_STM_DEC.match(ins_s) or RE_STM_INC.match(ins_s) or RE_VSTM_DEC.match(ins_s) or RE_VSTM_INC.match(ins_s)) and "!" in ops_s.split(",", 1)[0]:
+                            if not handled_s and (RE_STORE.match(ins_s) or RE_LDR32.match(ins_s) or RE_LDM.match(ins_s)):
+                                if (
+                                    RE_STM_DEC.match(ins_s) or RE_STM_INC.match(ins_s)
+                                    or RE_VSTM_DEC.match(ins_s) or RE_VSTM_INC.match(ins_s)
+                                    or RE_LDM.match(ins_s)
+                                ) and "!" in ops_s.split(",", 1)[0]:
                                     mfr_s = RE_FIRST_REG.match(ops_s)
                                     if mfr_s:
                                         rb_s = norm_reg(mfr_s.group(1))
-                                        if rb_s in env:
+                                        is_ldm_s = bool(RE_LDM.match(ins_s))
+                                        if rb_s in env and (not is_ldm_s or rb_s not in expand_reg_list(ops_s)):
+                                            if is_ldm_s:
+                                                for w_k in wr_s:
+                                                    out_env.pop(w_k, None)
                                             sz_st = count_reg_bytes(ins_s, ops_s)
-                                            dv_st = -sz_st if (RE_STM_DEC.match(ins_s) or RE_VSTM_DEC.match(ins_s)) else sz_st
+                                            is_dec_s = bool(RE_STM_DEC.match(ins_s) or RE_VSTM_DEC.match(ins_s) or RE_LDM_DEC.match(ins_s))
+                                            dv_st = -sz_st if is_dec_s else sz_st
                                             out_env[rb_s] = env[rb_s] + dv_st
                                             handled_s = True
                                 elif mo_s is not None and mo_s["wb_kind"] in ("pre_imm", "post_imm"):
@@ -9859,10 +12680,55 @@ def analyze_function(
                         if not handled_s:
                             for w_k in wr_s:
                                 out_env.pop(w_k, None)
+                    # FP-4b: Equality propagation across `cmp rA, rB; bne` fallthrough / `beq` taken
+                    # (handles ARM -O2 nested 2D loop outer row advance `add r1, r3, #32` after `cmp r3, r1; bne`).
+                    eq_pair_s = None
+                    if RE_BRANCH.match(ins_s) and cond_s_l in ("ne", "eq"):
+                        k_eq = u_s - 1
+                        wr_since_eq = set()
+                        for _ in range(8):
+                            if k_eq < 0 or is_data[k_eq] or k_eq not in body_lp:
+                                break
+                            if any(pr_m != k_eq for pr_m in rev_succs_lp[k_eq + 1]):
+                                break
+                            _, _, ke_i, ke_ops, _, _, _, ke_c, ke_wr, _ = parsed_insns[k_eq]
+                            if RE_IT.match(ke_i):
+                                k_eq -= 1
+                                continue
+                            if (
+                                RE_BRANCH.match(ke_i) or RE_CBZ.match(ke_i) or RE_BX.match(ke_i)
+                                or RE_TB.match(ke_i) or RE_RFE.match(ke_i) or RE_BL.match(ke_i)
+                                or RE_BLX.match(ke_i) or RE_SVC.match(ke_i)
+                            ):
+                                break
+                            if insn_mod_flags[k_eq]:
+                                if is_uncond(ke_c) and RE_CMP.match(ke_i):
+                                    m_eqr = RE_CMP_REG.match(ke_ops)
+                                    if m_eqr:
+                                        ea_r, eb_r = norm_reg(m_eqr.group(1)), norm_reg(m_eqr.group(2))
+                                        if ea_r in REG_IDX and eb_r in REG_IDX and ea_r != eb_r and ea_r not in wr_since_eq and eb_r not in wr_since_eq:
+                                            eq_pair_s = (ea_r, eb_r)
+                                break
+                            wr_since_eq |= ke_wr
+                            k_eq -= 1
                     for v_s in lp_cfg_succs[u_s]:
+                        edge_env = out_env
+                        if eq_pair_s is not None:
+                            is_eq_edge = (
+                                (cond_s_l == "ne" and v_s == u_s + 1 and v_s not in direct_targets[u_s])
+                                or (cond_s_l == "eq" and v_s in direct_targets[u_s] and v_s != u_s + 1)
+                            )
+                            if is_eq_edge:
+                                ea_r, eb_r = eq_pair_s
+                                if ea_r in out_env and eb_r not in out_env:
+                                    edge_env = dict(out_env)
+                                    edge_env[eb_r] = out_env[ea_r]
+                                elif eb_r in out_env and ea_r not in out_env:
+                                    edge_env = dict(out_env)
+                                    edge_env[ea_r] = out_env[eb_r]
                         if v_s == hdr_lp:
                             if u_s in b_edges_t:
-                                dv_b = out_env.get(seed_reg)
+                                dv_b = edge_env.get(seed_reg)
                                 if dv_b is None:
                                     return None, None
                                 if u_s in back_deltas and back_deltas[u_s] != dv_b:
@@ -9872,11 +12738,11 @@ def analyze_function(
                         if v_s not in body_lp:
                             continue
                         if v_s not in sym_in:
-                            sym_in[v_s] = dict(out_env)
+                            sym_in[v_s] = dict(edge_env)
                             dq_s.append(v_s)
                         else:
                             old_e = sym_in[v_s]
-                            inter_e = {k_e: val_e for k_e, val_e in old_e.items() if out_env.get(k_e) == val_e}
+                            inter_e = {k_e: val_e for k_e, val_e in old_e.items() if edge_env.get(k_e) == val_e}
                             if inter_e != old_e:
                                 sym_in[v_s] = inter_e
                                 dq_s.append(v_s)
@@ -9884,7 +12750,15 @@ def analyze_function(
                     return None, None
                 return sym_in, back_deltas
 
-            def _record_companion_sps(max_iters_lp: int, skip_r: str, active_bts: set[int] | None = None) -> None:
+            def _record_companion_sps(
+                max_iters_lp: int,
+                skip_r: str,
+                active_bts: set[int] | None = None,
+                aux_invar_sds: tuple[int, ...] = (),
+                cut_edges_map: dict | None = None,
+                sym_in_ind: dict | None = None,
+                ind_in_lo: int = 0,
+            ) -> None:
                 if max_iters_lp < 0 or max_iters_lp > 4096:
                     return
                 for r_sp in REG_IDX:
@@ -9935,6 +12809,489 @@ def analyze_function(
                         prev_sp = new_hdr_bounds.get(key_sp)
                         if prev_sp is None or (sb_hi - sb_lo) < (prev_sp[3] - prev_sp[2]):
                             new_hdr_bounds[key_sp] = (b_edges_t, "SP", sb_lo, sb_hi)
+                        # On pre-test continuing edges (u_ct -> v_ct) before either r_ind or r_sp
+                        # has been stepped in the current iteration, r_ind <= cut_hi - 1 strictly!
+                        if cut_edges_map and sym_in_ind:
+                            for (u_ct_c, v_ct_c), c_hi_c in cut_edges_map.items():
+                                c_it_c = c_hi_c - 1 - ind_in_lo
+                                if (
+                                    0 <= c_it_c < max_iters_lp
+                                    and sym_in_ind.get(u_ct_c, {}).get(skip_r) == 0
+                                    and _si_p.get(u_ct_c, {}).get(r_sp) == 0
+                                ):
+                                    if p_step > 0:
+                                        csb_lo, csb_hi = p_lo_all - c_it_c * p_step, p_hi_all
+                                    else:
+                                        csb_lo, csb_hi = p_lo_all, p_hi_all + c_it_c * (-p_step)
+                                    if -MAX_INT_BOUND <= csb_lo <= csb_hi <= MAX_INT_BOUND:
+                                        _k_ceb = (u_ct_c, v_ct_c, r_sp)
+                                        _old_ceb = new_exit_bounds.get(_k_ceb)
+                                        if _old_ceb is None or (csb_hi - csb_lo) < (_old_ceb[3] - _old_ceb[2]):
+                                            new_exit_bounds[_k_ceb] = (hdr_lp, b_edges_t, csb_lo, csb_hi)
+                # Companion spilled stack pointers (SPSLOT): sd_sp present with bounded range on ALL preheader edges
+                cand_sds = set(pre_sp_slots_lp[0].keys()) if pre_sp_slots_lp else set()
+                for _psp in pre_sp_slots_lp[1:]:
+                    cand_sds &= set(_psp.keys())
+                for sd_sp in sorted(cand_sds):
+                    if (hdr_lp, sd_sp) in rejected_spslots:
+                        continue
+                    p_lo_all, p_hi_all = None, None
+                    sp_ok = True
+                    for _psp in pre_sp_slots_lp:
+                        _rg = _psp.get(sd_sp)
+                        if _rg is None:
+                            sp_ok = False
+                            break
+                        p_lo_all = _rg[0] if p_lo_all is None else min(p_lo_all, _rg[0])
+                        p_hi_all = _rg[1] if p_hi_all is None else max(p_hi_all, _rg[1])
+                    if not sp_ok or p_lo_all is None:
+                        continue
+                    wr_sites_s = set()
+                    _si_p, bd_p = _symbolic_delta_in_loop(("SLOT", sd_sp), track_slot_wr=wr_sites_s)
+                    if bd_p is None or not wr_sites_s:
+                        continue
+                    if active_bts is not None:
+                        if any(bd_p[bt_k] != 0 for bt_k in b_edges_t if bt_k not in active_bts):
+                            continue
+                        p_steps = {bd_p[bt_k] for bt_k in active_bts}
+                    else:
+                        p_steps = set(bd_p.values())
+                    if len(p_steps) != 1:
+                        continue
+                    p_step = next(iter(p_steps))
+                    if p_step == 0 or abs(p_step) > 256:
+                        continue
+                    if p_step > 0:
+                        sb_lo = p_lo_all - max_iters_lp * p_step
+                        sb_hi = p_hi_all
+                    else:
+                        sb_lo = p_lo_all
+                        sb_hi = p_hi_all + max_iters_lp * (-p_step)
+                    if -MAX_INT_BOUND <= sb_lo <= sb_hi <= MAX_INT_BOUND:
+                        key_sp = (hdr_lp, ("SPSLOT", sd_sp))
+                        prev_sp = new_hdr_bounds.get(key_sp)
+                        if prev_sp is None or (sb_hi - sb_lo) < (prev_sp[3] - prev_sp[2]):
+                            new_hdr_bounds[key_sp] = (b_edges_t, "SPSLOT", sb_lo, sb_hi)
+                            spslot_meta[(hdr_lp, sd_sp)] = (frozenset(body_lp), frozenset(wr_sites_s), frozenset(aux_invar_sds))
+
+            # Theorem A-slot-diff-guard: Top-tested spilled-counter loop `ldr rA,[sp,#end]; ldr rB,[sp,#k];
+            # cmp rA,rB; bgt body` with `k += 1`, companion SPSLOT `p = sp + base + step*used` stepped by `+step`,
+            # and dominating preheader guard `used + (end - start) <= cap <= C_hi` with proven `used >= 0`.
+            # By algebra `0 <= used + t <= C_hi - 1` -> `p` depth stays strictly in `[d_base - step*(C_hi - 1), d_base]`.
+            if len(pre_preds_lp) == 1 and depths_in[hdr_lp] != AMBIGUOUS_DEPTH and hdr_lp + 3 < n:
+                _d_h = depths_in[hdr_lp]
+                _i0, _o0, _c0, _m0 = parsed_insns[hdr_lp][2], parsed_insns[hdr_lp][3], parsed_insns[hdr_lp][7], parsed_insns[hdr_lp][9]
+                _i1, _o1, _c1, _m1 = parsed_insns[hdr_lp + 1][2], parsed_insns[hdr_lp + 1][3], parsed_insns[hdr_lp + 1][7], parsed_insns[hdr_lp + 1][9]
+                _i2, _o2, _c2 = parsed_insns[hdr_lp + 2][2], parsed_insns[hdr_lp + 2][3], parsed_insns[hdr_lp + 2][7]
+                _i3, _c3 = parsed_insns[hdr_lp + 3][2], parsed_insns[hdr_lp + 3][7]
+                if (
+                    RE_LDR32.match(_i0) and is_uncond(_c0) and _m0 and _m0["base"] == "r13" and _m0["off_kind"] == "imm" and _m0["wb_kind"] is None
+                    and RE_LDR32.match(_i1) and is_uncond(_c1) and _m1 and _m1["base"] == "r13" and _m1["off_kind"] == "imm" and _m1["wb_kind"] is None
+                    and RE_CMP.match(_i2) and is_uncond(_c2) and RE_CMP_REG.match(_o2)
+                    and RE_BRANCH.match(_i3) and _c3 in ("gt", "lt")
+                    and any(t_g in body_lp for t_g in direct_targets[hdr_lp + 3])
+                    and (hdr_lp + 4) not in body_lp
+                ):
+                    _ra_h, _rb_h = _m0["pre_regs"][0], _m1["pre_regs"][0]
+                    _sd_0, _sd_1 = _d_h - _m0["disp"], _d_h - _m1["disp"]
+                    _mc_h = RE_CMP_REG.match(_o2)
+                    _ca_h, _cb_h = norm_reg(_mc_h.group(1)), norm_reg(_mc_h.group(2))
+                    _sd_end_h, _sd_k_h = None, None
+                    if _c3 == "gt" and _ca_h == _ra_h and _cb_h == _rb_h:
+                        _sd_end_h, _sd_k_h = _sd_0, _sd_1
+                    elif _c3 == "gt" and _ca_h == _rb_h and _cb_h == _ra_h:
+                        _sd_end_h, _sd_k_h = _sd_1, _sd_0
+                    elif _c3 == "lt" and _ca_h == _rb_h and _cb_h == _ra_h:
+                        _sd_end_h, _sd_k_h = _sd_0, _sd_1
+                    elif _c3 == "lt" and _ca_h == _ra_h and _cb_h == _rb_h:
+                        _sd_end_h, _sd_k_h = _sd_1, _sd_0
+                    if _sd_end_h is not None and _sd_k_h is not None:
+                        _wr_k_h = set()
+                        _, _bd_k_h = _symbolic_delta_in_loop(("SLOT", _sd_k_h), track_slot_wr=_wr_k_h)
+                        if _bd_k_h is not None and _wr_k_h and set(_bd_k_h.values()) == {1}:
+                            # Walk straight-line preheader back to find k=start, sp_slot=sp+base+step*used, and guard used+end-start<=cap
+                            _u_pre_end = pre_preds_lp[0]
+                            _sd_start_h = None
+                            _sp_init_info = None  # (sd_sp, d_base, step_sp, sd_used)
+                            _guard_cap_hi = None
+                            _guard_sd_used = None
+                            _pre_win = []
+                            _kp = _u_pre_end
+                            for _ in range(42):
+                                if _kp < 0 or is_data[_kp] or depths_in[_kp] != _d_h:
+                                    break
+                                _pre_win.append(_kp)
+                                if _kp > 0 and any(pr_w != _kp - 1 for pr_w in rev_succs_lp[_kp] if reachable[pr_w]):
+                                    break
+                                _kp -= 1
+                                if _kp >= 0:
+                                    _kpi = parsed_insns[_kp][2]
+                                    _kpc = parsed_insns[_kp][7]
+                                    if RE_BL.match(_kpi) or RE_BLX.match(_kpi) or RE_SVC.match(_kpi) or RE_BX.match(_kpi) or RE_BRANCH.match(_kpi):
+                                        break
+                            _pre_win.reverse()
+                            # Locate `ldr r, [sp, #start]; str r, [sp, #k]`
+                            for _idx_w in range(len(_pre_win) - 1):
+                                _u_a, _u_b = _pre_win[_idx_w], _pre_win[_idx_w + 1]
+                                _ia, _ca, _ma = parsed_insns[_u_a][2], parsed_insns[_u_a][7], parsed_insns[_u_a][9]
+                                _ib, _cb, _mb = parsed_insns[_u_b][2], parsed_insns[_u_b][7], parsed_insns[_u_b][9]
+                                if (
+                                    RE_LDR32.match(_ia) and is_uncond(_ca) and _ma and _ma["base"] == "r13" and _ma["off_kind"] == "imm" and _ma["wb_kind"] is None
+                                    and RE_STR32.match(_ib) and is_uncond(_cb) and _mb and _mb["base"] == "r13" and _mb["off_kind"] == "imm" and _mb["wb_kind"] is None
+                                    and _d_h - _mb["disp"] == _sd_k_h and _ma["pre_regs"] == _mb["pre_regs"]
+                                ):
+                                    _sd_start_h = _d_h - _ma["disp"]
+                            # Locate `ldr rU, [sp, #used]; ...; mov rS, #step; ...; add rB, sp, #base; mla rP, rS, rU, rB; str rP, [sp, #sp_slot]`
+                            _reg_slot_src = {}
+                            _reg_imm_val = {}
+                            _reg_sp_base = {}
+                            _reg_mla_sp = {}
+                            for _u_w in _pre_win:
+                                _iw, _ow, _cw, _wrw, _mw = parsed_insns[_u_w][2], parsed_insns[_u_w][3], parsed_insns[_u_w][7], parsed_insns[_u_w][8], parsed_insns[_u_w][9]
+                                if not is_uncond(_cw):
+                                    continue
+                                if RE_LDR32.match(_iw) and _mw and _mw["base"] == "r13" and _mw["off_kind"] == "imm" and _mw["wb_kind"] is None:
+                                    _rd_w = _mw["pre_regs"][0]
+                                    _reg_slot_src[_rd_w] = _d_h - _mw["disp"]
+                                    _reg_imm_val.pop(_rd_w, None)
+                                    _reg_sp_base.pop(_rd_w, None)
+                                    _reg_mla_sp.pop(_rd_w, None)
+                                elif RE_MOV.match(_iw) and RE_MOV.match(_iw).group(1) in ("mov", "movw") and RE_MOV_IMM.match(_ow):
+                                    _miw = RE_MOV_IMM.match(_ow)
+                                    _rd_w = norm_reg(_miw.group(1))
+                                    _reg_imm_val[_rd_w] = int(_miw.group(2), 0)
+                                    _reg_slot_src.pop(_rd_w, None)
+                                    _reg_sp_base.pop(_rd_w, None)
+                                    _reg_mla_sp.pop(_rd_w, None)
+                                elif RE_ADD.match(_iw) and RE_ALU_IMM.match(_ow):
+                                    _maw = RE_ALU_IMM.match(_ow)
+                                    _rd_w, _rn_w, _im_w = norm_reg(_maw.group(1)), norm_reg(_maw.group(2)), int(_maw.group(3), 0)
+                                    if _rn_w == "r13" and _im_w >= 0:
+                                        _reg_sp_base[_rd_w] = _d_h - _im_w
+                                    else:
+                                        _reg_sp_base.pop(_rd_w, None)
+                                    _reg_slot_src.pop(_rd_w, None)
+                                    _reg_imm_val.pop(_rd_w, None)
+                                    _reg_mla_sp.pop(_rd_w, None)
+                                elif RE_MLA.match(_iw):
+                                    _pmw = [norm_reg(t.strip()) for t in _ow.split(",")]
+                                    if len(_pmw) == 4 and _pmw[3] in _reg_sp_base:
+                                        _stp_w, _usd_w = None, None
+                                        if _pmw[1] in _reg_imm_val and _pmw[2] in _reg_slot_src:
+                                            _stp_w, _usd_w = _reg_imm_val[_pmw[1]], _reg_slot_src[_pmw[2]]
+                                        elif _pmw[2] in _reg_imm_val and _pmw[1] in _reg_slot_src:
+                                            _stp_w, _usd_w = _reg_imm_val[_pmw[2]], _reg_slot_src[_pmw[1]]
+                                        if _stp_w is not None and 0 < _stp_w <= 256:
+                                            _reg_mla_sp[_pmw[0]] = (_reg_sp_base[_pmw[3]], _stp_w, _usd_w)
+                                elif RE_STR32.match(_iw) and _mw and _mw["base"] == "r13" and _mw["off_kind"] == "imm" and _mw["wb_kind"] is None:
+                                    _rv_w = _mw["pre_regs"][0]
+                                    if _rv_w in _reg_mla_sp:
+                                        _db_w, _stp_w, _usd_w = _reg_mla_sp[_rv_w]
+                                        _sp_init_info = (_d_h - _mw["disp"], _db_w, _stp_w, _usd_w)
+                                else:
+                                    for _r_cl in _wrw:
+                                        _reg_slot_src.pop(_r_cl, None)
+                                        _reg_imm_val.pop(_r_cl, None)
+                                        _reg_sp_base.pop(_r_cl, None)
+                                        _reg_mla_sp.pop(_r_cl, None)
+                            # Check dominating guard `used + end - start <= cap <= C_hi` right before _pre_win[0]
+                            if _sd_start_h is not None and _sp_init_info is not None:
+                                _sd_sp_h, _d_base_h, _step_h, _sd_used_h = _sp_init_info
+                                _u_gb = _pre_win[0] - 1
+                                if _u_gb >= 6 and depths_in[_u_gb] == _d_h and RE_BRANCH.match(parsed_insns[_u_gb][2]) and parsed_insns[_u_gb][7] == "gt":
+                                    # Scan `ldr end; ldr used; add; ldr start; sub; ldr cap; cmp sum, cap; bgt`
+                                    _g_lin = {}  # reg -> dict[sd -> coeff]
+                                    _g_cap_hi_cand = None
+                                    _sd_cap_h = None
+                                    for _ug in range(max(0, _u_gb - 10), _u_gb):
+                                        if is_data[_ug] or depths_in[_ug] != _d_h:
+                                            _g_lin.clear()
+                                            continue
+                                        _ig, _og, _cg, _wrg, _mg = parsed_insns[_ug][2], parsed_insns[_ug][3], parsed_insns[_ug][7], parsed_insns[_ug][8], parsed_insns[_ug][9]
+                                        if not is_uncond(_cg):
+                                            _g_lin.clear()
+                                            continue
+                                        if RE_LDR32.match(_ig) and _mg and _mg["base"] == "r13" and _mg["off_kind"] == "imm" and _mg["wb_kind"] is None:
+                                            _sdg = _d_h - _mg["disp"]
+                                            _g_lin[_mg["pre_regs"][0]] = {_sdg: 1}
+                                        elif (RE_ADD.match(_ig) or RE_SUB.match(_ig)) and RE_ADD_REG_3.match(_og):
+                                            _m3g = RE_ADD_REG_3.match(_og)
+                                            if _m3g.group(4) is None:
+                                                _dg, _ag, _bg = norm_reg(_m3g.group(1)), norm_reg(_m3g.group(2)), norm_reg(_m3g.group(3))
+                                                if _ag in _g_lin and _bg in _g_lin:
+                                                    _nl = dict(_g_lin[_ag])
+                                                    _sgn = 1 if RE_ADD.match(_ig) else -1
+                                                    for _sk, _sv in _g_lin[_bg].items():
+                                                        _nv = _nl.get(_sk, 0) + _sgn * _sv
+                                                        if _nv == 0:
+                                                            _nl.pop(_sk, None)
+                                                        else:
+                                                            _nl[_sk] = _nv
+                                                    _g_lin[_dg] = _nl
+                                                else:
+                                                    _g_lin.pop(_dg, None)
+                                        elif RE_CMP.match(_ig) and RE_CMP_REG.match(_og) and _ug == _u_gb - 1:
+                                            _mcg = RE_CMP_REG.match(_og)
+                                            _c1g, _c2g = norm_reg(_mcg.group(1)), norm_reg(_mcg.group(2))
+                                            _want_lin = {_sd_used_h: 1, _sd_end_h: 1, _sd_start_h: -1}
+                                            if _g_lin.get(_c1g) == _want_lin and _c2g in REG_IDX:
+                                                _rv_cg = val_in[_ug][REG_IDX[_c2g]]
+                                                if _rv_cg.int_bounds is not None and 1 <= _rv_cg.int_bounds[1] <= 4096:
+                                                    _g_cap_hi_cand = _rv_cg.int_bounds[1]
+                                                elif _g_lin.get(_c2g) and len(_g_lin[_c2g]) == 1:
+                                                    _sd_c0, _cf_c0 = next(iter(_g_lin[_c2g].items()))
+                                                    if _cf_c0 == 1 and entry_slot_bounds and _sd_c0 in entry_slot_bounds and _sd_c0 != "Z":
+                                                        _eb_c0 = entry_slot_bounds[_sd_c0]
+                                                        if 1 <= _eb_c0[1] <= 4096:
+                                                            _g_cap_hi_cand = _eb_c0[1]
+                                                            _sd_cap_h = _sd_c0
+                                        else:
+                                            for _rgc in _wrg:
+                                                _g_lin.pop(_rgc, None)
+                                    if _g_cap_hi_cand is not None and (_hdr_ok_sp := ((hdr_lp, _sd_sp_h) not in rejected_spslots)):
+                                        # Verify Abelian Modular Invariant: 0 <= used <= start < end <= n <= 0x7FFFFFFF
+                                        # => true integer (used + end - start) lies in [1, 0x7FFFFFFF] => ZERO 32-bit signed overflow!
+                                        def _slot_invar_outside_body(sd_chk_o: int, allow_wr_set: set | None = None) -> bool:
+                                            for _uo in range(n):
+                                                if not reachable[_uo] or is_data[_uo] or _uo in body_lp:
+                                                    continue
+                                                if allow_wr_set and _uo in allow_wr_set:
+                                                    continue
+                                                _io, _oo, _co, _mo = parsed_insns[_uo][2], parsed_insns[_uo][3], parsed_insns[_uo][7], parsed_insns[_uo][9]
+                                                if RE_BL.match(_io) or RE_BLX.match(_io) or RE_SVC.match(_io):
+                                                    if _call_may_clobber_slot(_uo, sd_chk_o):
+                                                        return False
+                                                elif insn_is_store[_uo]:
+                                                    _ivso = store_stack_interval(_uo, _io, _oo, _mo, depths_in[_uo], fp_depths_at(_uo), val_in[_uo], loop_ctx=None)
+                                                    if _ivso is None and not is_uncond(_co):
+                                                        _ivso = eval_predicated_store_interval(_uo, _io, _oo, _mo, depths_in[_uo], fp_depths_at(_uo), loop_ctx=None)
+                                                    if _ivso is None or any(_lo_o < sd_chk_o and _hi_o > sd_chk_o - 4 for _lo_o, _hi_o in _ivso):
+                                                        return False
+                                            return True
+
+                                        _inv_ok_h = True
+                                        if _sd_cap_h is not None and not _slot_invar_outside_body(_sd_cap_h):
+                                            _inv_ok_h = False
+                                        # (A) Verify sd_used: zero-init dominating _u_gb, sole increment dominated by _u_gb+1
+                                        #     and falling straight-line into `start = end`
+                                        _used_nn_ok = _inv_ok_h
+                                        _u_used_zero = None
+                                        _used_inc_sites = []
+                                        if _used_nn_ok:
+                                            for _u_all in range(n):
+                                                if not reachable[_u_all] or is_data[_u_all] or _u_all in body_lp:
+                                                    continue
+                                                _ia_u, _oa_u, _ca_u, _ma_u = parsed_insns[_u_all][2], parsed_insns[_u_all][3], parsed_insns[_u_all][7], parsed_insns[_u_all][9]
+                                                if RE_BL.match(_ia_u) or RE_BLX.match(_ia_u) or RE_SVC.match(_ia_u):
+                                                    if _call_may_clobber_slot(_u_all, _sd_used_h):
+                                                        _used_nn_ok = False
+                                                        break
+                                                elif insn_is_store[_u_all]:
+                                                    _ivs_u = store_stack_interval(_u_all, _ia_u, _oa_u, _ma_u, depths_in[_u_all], fp_depths_at(_u_all), val_in[_u_all], loop_ctx=None)
+                                                    if _ivs_u is None and not is_uncond(_ca_u):
+                                                        _ivs_u = eval_predicated_store_interval(_u_all, _ia_u, _oa_u, _ma_u, depths_in[_u_all], fp_depths_at(_u_all), loop_ctx=None)
+                                                    if _ivs_u is None:
+                                                        _used_nn_ok = False
+                                                        break
+                                                    elif any(_lo_u < _sd_used_h and _hi_u > _sd_used_h - 4 for _lo_u, _hi_u in _ivs_u):
+                                                        if RE_STR32.match(_ia_u) and is_uncond(_ca_u) and _ma_u and _ma_u["base"] == "r13" and _ma_u["off_kind"] == "imm" and depths_in[_u_all] - _ma_u["disp"] == _sd_used_h:
+                                                            _rv_u = val_in[_u_all][REG_IDX[_ma_u["pre_regs"][0]]]
+                                                            if _rv_u.int_bounds == (0, 0):
+                                                                if ((lp_cfg_dom[_u_gb] >> _u_all) & 1) != 0:
+                                                                    _u_used_zero = _u_all
+                                                                continue
+                                                            _inc_ok = False
+                                                            if _u_all >= 3 and ((lp_cfg_dom[_u_all] >> (_u_gb + 1)) & 1) != 0 and RE_ADD.match(parsed_insns[_u_all - 1][2]) and is_uncond(parsed_insns[_u_all - 1][7]):
+                                                                _m3_u = RE_ADD_REG_3.match(parsed_insns[_u_all - 1][3])
+                                                                if _m3_u and _m3_u.group(4) is None and norm_reg(_m3_u.group(1)) == _ma_u["pre_regs"][0]:
+                                                                    _ra_u, _rb_u = norm_reg(_m3_u.group(2)), norm_reg(_m3_u.group(3))
+                                                                    _old_ok, _del_ok = False, False
+                                                                    for _ku in range(max(0, _u_all - 6), _u_all - 1):
+                                                                        _iku, _oku, _mku = parsed_insns[_ku][2], parsed_insns[_ku][3], parsed_insns[_ku][9]
+                                                                        if RE_LDR32.match(_iku) and _mku and _mku["base"] == "r13" and _mku["off_kind"] == "imm" and depths_in[_ku] - _mku["disp"] == _sd_used_h and _mku["pre_regs"][0] == _ra_u:
+                                                                            _old_ok = True
+                                                                        if _ku == _u_all - 2 and RE_MOV.match(_iku) and parsed_insns[_ku][7] == "gt" and RE_MOV_IMM.match(_oku):
+                                                                            _miu = RE_MOV_IMM.match(_oku)
+                                                                            if norm_reg(_miu.group(1)) == _rb_u and int(_miu.group(2), 0) == 0:
+                                                                                for _ks2 in range(max(0, _ku - 4), _ku):
+                                                                                    if RE_SUB.match(parsed_insns[_ks2][2]) and parsed_insns[_ks2][7] == "le":
+                                                                                        _ms2 = RE_ADD_REG_3.match(parsed_insns[_ks2][3])
+                                                                                        if _ms2 and norm_reg(_ms2.group(1)) == _rb_u and _ks2 >= 1 and RE_CMP.match(parsed_insns[_ks2 - 1][2]) and RE_CMP_REG.match(parsed_insns[_ks2 - 1][3]):
+                                                                                            _mc2 = RE_CMP_REG.match(parsed_insns[_ks2 - 1][3])
+                                                                                            if norm_reg(_mc2.group(1)) == norm_reg(_ms2.group(3)) and norm_reg(_mc2.group(2)) == norm_reg(_ms2.group(2)):
+                                                                                                _del_ok = True
+                                                                    _inc_ok = _old_ok and _del_ok
+                                                            if _inc_ok:
+                                                                _used_inc_sites.append(_u_all)
+                                                                continue
+                                                        _used_nn_ok = False
+                                                        break
+                                        # (B) Verify sd_start: zero-init dominating _u_gb, all other writes outside body_lp are `start = end`,
+                                        #     and every _u_all in _used_inc_sites immediately falls through to `start = end`
+                                        _start_ok_h = _used_nn_ok and (_u_used_zero is not None)
+                                        _u_start_zero = None
+                                        _start_assign_end_at = set()
+                                        if _start_ok_h:
+                                            for _us in range(n):
+                                                if not reachable[_us] or is_data[_us] or _us in body_lp:
+                                                    continue
+                                                _is_s, _os_s, _cs_s, _ms_s = parsed_insns[_us][2], parsed_insns[_us][3], parsed_insns[_us][7], parsed_insns[_us][9]
+                                                if RE_BL.match(_is_s) or RE_BLX.match(_is_s) or RE_SVC.match(_is_s):
+                                                    if _call_may_clobber_slot(_us, _sd_start_h):
+                                                        _start_ok_h = False
+                                                        break
+                                                elif insn_is_store[_us]:
+                                                    _ivss = store_stack_interval(_us, _is_s, _os_s, _ms_s, depths_in[_us], fp_depths_at(_us), val_in[_us], loop_ctx=None)
+                                                    if _ivss is None and not is_uncond(_cs_s):
+                                                        _ivss = eval_predicated_store_interval(_us, _is_s, _os_s, _ms_s, depths_in[_us], fp_depths_at(_us), loop_ctx=None)
+                                                    if _ivss is None:
+                                                        _start_ok_h = False
+                                                        break
+                                                    if any(_lo_s < _sd_start_h and _hi_s > _sd_start_h - 4 for _lo_s, _hi_s in _ivss):
+                                                        if RE_STR32.match(_is_s) and is_uncond(_cs_s) and _ms_s and _ms_s["base"] == "r13" and _ms_s["off_kind"] == "imm" and depths_in[_us] - _ms_s["disp"] == _sd_start_h:
+                                                            _r_st_s = _ms_s["pre_regs"][0]
+                                                            if val_in[_us][REG_IDX[_r_st_s]].int_bounds == (0, 0):
+                                                                if ((lp_cfg_dom[_u_gb] >> _us) & 1) != 0:
+                                                                    _u_start_zero = _us
+                                                                continue
+                                                            if _us >= 1:
+                                                                _il_p, _, _cl_p, _ml_p = parsed_insns[_us - 1][2], parsed_insns[_us - 1][3], parsed_insns[_us - 1][7], parsed_insns[_us - 1][9]
+                                                                if RE_LDR32.match(_il_p) and is_uncond(_cl_p) and _ml_p and _ml_p["base"] == "r13" and _ml_p["off_kind"] == "imm" and depths_in[_us - 1] - _ml_p["disp"] == _sd_end_h and _ml_p["pre_regs"][0] == _r_st_s:
+                                                                    _start_assign_end_at.add(_us - 1)
+                                                                    continue
+                                                        _start_ok_h = False
+                                                        break
+                                        if _start_ok_h:
+                                            if _u_start_zero is None or any((_ui + 1) not in _start_assign_end_at for _ui in _used_inc_sites):
+                                                _start_ok_h = False
+                                        # (C) Verify sd_end: every write outside body_lp is either `end = start + 1` (guarded by start < n)
+                                        #     or `end = end + 1` (guarded by end != n) on the same read-only limit slot _sd_n_h!
+                                        _end_ok_h = _start_ok_h
+                                        _sd_n_h = None
+                                        _end_init_dom = False
+                                        if _end_ok_h:
+                                            for _ue in range(n):
+                                                if not reachable[_ue] or is_data[_ue] or _ue in body_lp:
+                                                    continue
+                                                _ie_s, _oe_s, _ce_s, _me_s = parsed_insns[_ue][2], parsed_insns[_ue][3], parsed_insns[_ue][7], parsed_insns[_ue][9]
+                                                if RE_BL.match(_ie_s) or RE_BLX.match(_ie_s) or RE_SVC.match(_ie_s):
+                                                    if _call_may_clobber_slot(_ue, _sd_end_h):
+                                                        _end_ok_h = False
+                                                        break
+                                                elif insn_is_store[_ue]:
+                                                    _ivse = store_stack_interval(_ue, _ie_s, _oe_s, _me_s, depths_in[_ue], fp_depths_at(_ue), val_in[_ue], loop_ctx=None)
+                                                    if _ivse is None and not is_uncond(_ce_s):
+                                                        _ivse = eval_predicated_store_interval(_ue, _ie_s, _oe_s, _me_s, depths_in[_ue], fp_depths_at(_ue), loop_ctx=None)
+                                                    if _ivse is None:
+                                                        _end_ok_h = False
+                                                        break
+                                                    if any(_lo_e < _sd_end_h and _hi_e > _sd_end_h - 4 for _lo_e, _hi_e in _ivse):
+                                                        _ew_ok = False
+                                                        if RE_STR32.match(_ie_s) and is_uncond(_ce_s) and _me_s and _me_s["base"] == "r13" and _me_s["off_kind"] == "imm" and depths_in[_ue] - _me_s["disp"] == _sd_end_h:
+                                                            _r_en = _me_s["pre_regs"][0]
+                                                            # Match `ldr rOld, [sp, #src]; ...; add r_en, rOld, #1; str r_en, [sp, #end]`
+                                                            _src_sd_e = None
+                                                            if _ue >= 2 and RE_ADD.match(parsed_insns[_ue - 1][2]) and is_uncond(parsed_insns[_ue - 1][7]):
+                                                                _mae = RE_ALU_IMM.match(parsed_insns[_ue - 1][3])
+                                                                if _mae and norm_reg(_mae.group(1)) == _r_en and int(_mae.group(3), 0) == 1:
+                                                                    _r_eo = norm_reg(_mae.group(2))
+                                                                    for _ke in range(_ue - 2, max(-1, _ue - 6), -1):
+                                                                        _ike, _, _cke, _wrke, _mke = parsed_insns[_ke][2], parsed_insns[_ke][3], parsed_insns[_ke][7], parsed_insns[_ke][8], parsed_insns[_ke][9]
+                                                                        if RE_LDR32.match(_ike) and is_uncond(_cke) and _mke and _mke["base"] == "r13" and _mke["off_kind"] == "imm" and _mke["pre_regs"][0] == _r_eo:
+                                                                            _src_sd_e = depths_in[_ke] - _mke["disp"]
+                                                                            break
+                                                                        if _r_eo in _wrke:
+                                                                            break
+                                                            if _src_sd_e in (_sd_start_h, _sd_end_h):
+                                                                # Find dominating guard `ldr rA,[sp,#src]; ldr rB,[sp,#n]; cmp rA,rB; blt/beq`
+                                                                for _ugn in range(n):
+                                                                    if _ugn == _ue or _ugn < 3 or ((lp_cfg_dom[_ue] >> _ugn) & 1) == 0 or is_data[_ugn]:
+                                                                        continue
+                                                                    _ibn, _cbn = parsed_insns[_ugn][2], parsed_insns[_ugn][7]
+                                                                    if not RE_BRANCH.match(_ibn) or is_uncond(_cbn):
+                                                                        continue
+                                                                    _ic_n, _oc_n, _cc_n = parsed_insns[_ugn - 1][2], parsed_insns[_ugn - 1][3], parsed_insns[_ugn - 1][7]
+                                                                    if not (RE_CMP.match(_ic_n) and is_uncond(_cc_n) and RE_CMP_REG.match(_oc_n)):
+                                                                        continue
+                                                                    _mcn = RE_CMP_REG.match(_oc_n)
+                                                                    _r1n, _r2n = norm_reg(_mcn.group(1)), norm_reg(_mcn.group(2))
+                                                                    _m0n, _m1n = parsed_insns[_ugn - 3][9], parsed_insns[_ugn - 2][9]
+                                                                    if not (
+                                                                        RE_LDR32.match(parsed_insns[_ugn - 3][2]) and _m0n and _m0n["base"] == "r13" and _m0n["off_kind"] == "imm"
+                                                                        and RE_LDR32.match(parsed_insns[_ugn - 2][2]) and _m1n and _m1n["base"] == "r13" and _m1n["off_kind"] == "imm"
+                                                                    ):
+                                                                        continue
+                                                                    _rmap_n = {_m0n["pre_regs"][0]: depths_in[_ugn - 3] - _m0n["disp"], _m1n["pre_regs"][0]: depths_in[_ugn - 2] - _m1n["disp"]}
+                                                                    if _r1n not in _rmap_n or _r2n not in _rmap_n or _rmap_n[_r1n] != _src_sd_e:
+                                                                        continue
+                                                                    _cand_n = _rmap_n[_r2n]
+                                                                    # Check branch direction guarantees src < n (for start) or src != n (for end)
+                                                                    _tgts_n = direct_targets[_ugn]
+                                                                    if len(_tgts_n) != 1:
+                                                                        continue
+                                                                    _tn = next(iter(_tgts_n))
+                                                                    _dir_ok = False
+                                                                    if _src_sd_e == _sd_start_h and _cbn == "lt" and ((lp_cfg_dom[_ue] >> _tn) & 1) != 0:
+                                                                        _dir_ok = True
+                                                                    elif _src_sd_e == _sd_end_h and _cbn == "eq" and ((lp_cfg_dom[_ue] >> (_ugn + 1)) & 1) != 0:
+                                                                        # Verify every cycle containing _ue passes through _ugn
+                                                                        _vq_e = deque([_ue])
+                                                                        _vs_e = {_ue}
+                                                                        _cyc_ok = True
+                                                                        while _vq_e:
+                                                                            _xe = _vq_e.popleft()
+                                                                            for _ye in lp_cfg_succs[_xe]:
+                                                                                if _ye == _ue:
+                                                                                    _cyc_ok = False
+                                                                                    break
+                                                                                if _ye != _ugn and _ye not in _vs_e and not is_data[_ye]:
+                                                                                    _vs_e.add(_ye)
+                                                                                    _vq_e.append(_ye)
+                                                                            if not _cyc_ok:
+                                                                                break
+                                                                        _dir_ok = _cyc_ok
+                                                                    if _dir_ok:
+                                                                        if _sd_n_h is None or _sd_n_h == _cand_n:
+                                                                            _sd_n_h = _cand_n
+                                                                            _ew_ok = True
+                                                                            if _src_sd_e == _sd_start_h and ((lp_cfg_dom[_u_gb] >> _ue) & 1) != 0:
+                                                                                _end_init_dom = True
+                                                                            break
+                                                        if not _ew_ok:
+                                                            _end_ok_h = False
+                                                            break
+                                        if _end_ok_h and _sd_n_h is not None and _end_init_dom:
+                                            # Verify _sd_n_h has a single entry spill store dominating _u_gb and is otherwise unmodified
+                                            _n_wr_sites = set()
+                                            for _un in range(n):
+                                                if not reachable[_un] or is_data[_un] or _un in body_lp:
+                                                    continue
+                                                _in_u, _on_u, _cn_u, _mn_u = parsed_insns[_un][2], parsed_insns[_un][3], parsed_insns[_un][7], parsed_insns[_un][9]
+                                                if insn_is_store[_un] and RE_STR32.match(_in_u) and is_uncond(_cn_u) and _mn_u and _mn_u["base"] == "r13" and _mn_u["off_kind"] == "imm" and depths_in[_un] - _mn_u["disp"] == _sd_n_h and ((lp_cfg_dom[_u_gb] >> _un) & 1) != 0:
+                                                    _n_wr_sites.add(_un)
+                                            if not _n_wr_sites or not _slot_invar_outside_body(_sd_n_h, allow_wr_set=_n_wr_sites):
+                                                _end_ok_h = False
+                                        else:
+                                            _end_ok_h = False
+                                        if _end_ok_h:
+                                            _wr_sp_h = set()
+                                            _, _bd_sp_h = _symbolic_delta_in_loop(("SLOT", _sd_sp_h), track_slot_wr=_wr_sp_h)
+                                            if _bd_sp_h is not None and _wr_sp_h and set(_bd_sp_h.values()) == {_step_h}:
+                                                _sb_lo_h = _d_base_h - _step_h * (_g_cap_hi_cand - 1)
+                                                _sb_hi_h = _d_base_h
+                                                if -MAX_INT_BOUND <= _sb_lo_h <= _sb_hi_h <= MAX_INT_BOUND:
+                                                    _key_sp_h = (hdr_lp, ("SPSLOT", _sd_sp_h))
+                                                    _prev_sp_h = new_hdr_bounds.get(_key_sp_h)
+                                                    if _prev_sp_h is None or (_sb_hi_h - _sb_lo_h) < (_prev_sp_h[3] - _prev_sp_h[2]):
+                                                        new_hdr_bounds[_key_sp_h] = (b_edges_t, "SPSLOT", _sb_lo_h, _sb_hi_h)
+                                                        _aux_h = [_sd_end_h, _sd_k_h, _sd_used_h, _sd_start_h, _sd_n_h]
+                                                        if _sd_cap_h is not None:
+                                                            _aux_h.append(_sd_cap_h)
+                                                        spslot_meta[(hdr_lp, _sd_sp_h)] = (
+                                                            frozenset(body_lp), frozenset(_wr_sp_h),
+                                                            frozenset(_aux_h),
+                                                            {_sd_k_h: frozenset(_wr_k_h)},
+                                                        )
 
             # Check each modified register in body_lp as candidate induction counter (Theorem A, A-diff, & Theorem B)
             for r_ind in REG_IDX:
@@ -10003,6 +13360,18 @@ def analyze_function(
                             break
                         pre_u0 = pre_preds_lp[0]
                         pre_edge_st = pre_states_lp[0]
+                        # Direct exact stack-pointer difference: both r_ind and r_end_d are exact stack ptrs
+                        rng_i_d = _rv_sp_rng(pre_edge_st[REG_IDX[r_ind]])
+                        rng_e_d = _rv_sp_rng(pre_edge_st[REG_IDX[r_end_d]])
+                        if (
+                            rng_i_d is not None and rng_e_d is not None
+                            and rng_i_d[0] == rng_i_d[1] and rng_e_d[0] == rng_e_d[1]
+                        ):
+                            diff_sp = rng_i_d[0] - rng_e_d[0]
+                            if step_i <= diff_sp <= 4096 and (diff_sp % step_i) == 0:
+                                bt_b = (diff_sp // step_i) - 1
+                                max_diff_backs = bt_b if max_diff_backs is None else max(max_diff_backs, bt_b)
+                                continue
                         pre_br_cond = None
                         _, _, pu0_i, _, _, _, _, pu0_c, _, _ = parsed_insns[pre_u0]
                         if RE_BRANCH.match(pu0_i) and not is_uncond(pu0_c):
@@ -10015,6 +13384,7 @@ def analyze_function(
                         c_lo_d, c_hi_d = 0, 0
                         k_ph = pre_u0 - 1 if pre_br_cond is not None else pre_u0
                         flags_clean_ph = True
+                        written_after_ph = set()
 
                         def _add_term(d_map: dict, rg: str, coef: int) -> None:
                             nv_c = d_map.get(rg, 0) + coef
@@ -10038,9 +13408,10 @@ def analyze_function(
                             if RE_BL.match(pi_h) or RE_BLX.match(pi_h):
                                 if k_ph in local_bl_indices:
                                     break
-                                clob_ph = set(CALL_CLOBBER) | set(get_callee_clobbered_at(k_ph))
+                                clob_ph = (set(CALL_CLOBBER) - get_callee_preserved_scratch_at(k_ph)) | set(get_callee_clobbered_at(k_ph))
                                 if any(r_ld in clob_ph for r_ld in lin_diff):
                                     break
+                                written_after_ph |= clob_ph
                                 flags_clean_ph = False
                                 if k_ph > 0 and any(pr_m != k_ph - 1 for pr_m in rev_succs_lp[k_ph]):
                                     break
@@ -10092,9 +13463,19 @@ def analyze_function(
                                             else:
                                                 sh_ok_h = False
                                         if sh_ok_h and r1_h in REG_IDX and r2_h in REG_IDX:
-                                            st_cnt_h = pre_edge_st if (pre_br_cond is not None and flags_clean_ph) else val_in[k_ph]
-                                            ib2 = st_cnt_h[REG_IDX[r2_h]].int_bounds if st_cnt_h is not None else None
-                                            ib1 = st_cnt_h[REG_IDX[r1_h]].int_bounds if (sh_h == 0 and st_cnt_h is not None) else None
+                                            # FN-8: Only read pre_edge_st for an operand if it was NOT written at or after k_ph!
+                                            can_pe_r2 = (
+                                                pre_br_cond is not None and flags_clean_ph
+                                                and r2_h not in written_after_ph and r2_h not in pw_h
+                                            )
+                                            can_pe_r1 = (
+                                                pre_br_cond is not None and flags_clean_ph
+                                                and r1_h not in written_after_ph and r1_h not in pw_h
+                                            )
+                                            st_r2_h = pre_edge_st if can_pe_r2 else val_in[k_ph]
+                                            st_r1_h = pre_edge_st if can_pe_r1 else val_in[k_ph]
+                                            ib2 = st_r2_h[REG_IDX[r2_h]].int_bounds if st_r2_h is not None else None
+                                            ib1 = st_r1_h[REG_IDX[r1_h]].int_bounds if (sh_h == 0 and st_r1_h is not None) else None
                                             if (
                                                 cf_h * sgn_op == 1 and (1 << sh_h) == step_i
                                                 and ib2 is not None and 1 <= ib2[0] <= ib2[1] <= 4096 and (ib2[1] << sh_h) <= 4096
@@ -10122,6 +13503,7 @@ def analyze_function(
                                                 rewritten = True
                                 if not rewritten:
                                     break
+                            written_after_ph |= pw_h
                             if insn_modifies_flags(pi_h, ph_raw, po_h):
                                 flags_clean_ph = False
                             if not lin_diff:
@@ -10141,6 +13523,109 @@ def analyze_function(
                             break
                     if diff_ok and max_diff_backs is not None:
                         _record_companion_sps(max_diff_backs, "")
+
+                # Theorem A-diff (top-tested spilled-end MLA): `ldr rEnd, [sp, #off]; cmp rEnd, r_ind; beq exit`
+                # at hdr_lp dominating all back-edges, where `[sp, #off]` is initialized at a dominating
+                # `mla rEnd, rStride(=step_i), rCount(in [0,K]), r_ind; str rEnd, [sp, #off]` with neither
+                # r_ind nor `[sp, #off]` modified between def and hdr_lp, and `[sp, #off]` invariant in body_lp!
+                if not is_zero_one_up and 1 <= step_i <= 512 and depths_in[hdr_lp] != AMBIGUOUS_DEPTH:
+                    # Check hdr_lp..hdr_lp+2 pattern: ldr rE, [sp, #off]; cmp rE, r_ind; beq exit_out
+                    if hdr_lp + 2 < n and not is_data[hdr_lp] and not is_data[hdr_lp + 1] and not is_data[hdr_lp + 2]:
+                        _, _, h0_i, h0_o, _, _, _, h0_c, _, h0_mo = parsed_insns[hdr_lp]
+                        _, _, h1_i, h1_o, _, _, _, h1_c, _, _ = parsed_insns[hdr_lp + 1]
+                        _, _, h2_i, h2_o, _, _, _, h2_c, _, _ = parsed_insns[hdr_lp + 2]
+                        if (
+                            is_uncond(h0_c) and RE_LDR32.match(h0_i) and h0_mo is not None
+                            and h0_mo["base"] == "r13" and h0_mo["off_kind"] == "imm" and h0_mo["wb_kind"] is None
+                            and len(h0_mo["pre_regs"]) == 1 and h0_mo["pre_regs"][0] in REG_IDX
+                            and is_uncond(h1_c) and RE_CMP.match(h1_i)
+                            and RE_BRANCH.match(h2_i) and h2_c == "eq"
+                            and direct_targets[hdr_lp + 2] and all(t_e not in body_lp for t_e in direct_targets[hdr_lp + 2])
+                            and all(((lp_cfg_dom[bt_e] >> (hdr_lp + 2)) & 1) != 0 for bt_e in b_edges_t)
+                        ):
+                            r_end_top = h0_mo["pre_regs"][0]
+                            sd_end_top = depths_in[hdr_lp] - h0_mo["disp"]
+                            mcr_t = RE_CMP_REG.match(h1_o)
+                            if mcr_t and {norm_reg(mcr_t.group(1)), norm_reg(mcr_t.group(2))} == {r_end_top, r_ind} and sym_in_i.get(hdr_lp + 1, {}).get(r_ind) == 0:
+                                # Find unique dominating `mla rT, rS, rN, r_ind; str rT, [sp, #disp]` before hdr_lp
+                                for u_def in range(n):
+                                    if not reachable[u_def] or is_data[u_def] or u_def in body_lp or u_def + 1 >= n:
+                                        continue
+                                    if ((lp_cfg_dom[hdr_lp] >> (u_def + 1)) & 1) == 0:
+                                        continue
+                                    _, _, d0_i, d0_o, _, _, _, d0_c, _, _ = parsed_insns[u_def]
+                                    _, _, d1_i, d1_o, _, _, _, d1_c, _, d1_mo = parsed_insns[u_def + 1]
+                                    if not (
+                                        is_uncond(d0_c) and d0_i == "mla" and is_uncond(d1_c)
+                                        and RE_STR32.match(d1_i) and d1_mo is not None
+                                        and d1_mo["base"] == "r13" and d1_mo["off_kind"] == "imm" and d1_mo["wb_kind"] is None
+                                        and len(d1_mo["pre_regs"]) == 1 and depths_in[u_def + 1] != AMBIGUOUS_DEPTH
+                                        and depths_in[u_def + 1] - d1_mo["disp"] == sd_end_top
+                                    ):
+                                        continue
+                                    mla_ps = [norm_reg(tk.strip()) for tk in d0_o.split(",")]
+                                    if len(mla_ps) != 4 or mla_ps[0] != d1_mo["pre_regs"][0] or mla_ps[3] != r_ind:
+                                        continue
+                                    if val_in[u_def] is None:
+                                        continue
+                                    r_m1, r_m2 = mla_ps[1], mla_ps[2]
+                                    if r_m1 not in REG_IDX or r_m2 not in REG_IDX:
+                                        continue
+                                    v_m1, v_m2 = val_in[u_def][REG_IDX[r_m1]], val_in[u_def][REG_IDX[r_m2]]
+                                    cnt_hi_t = None
+                                    for va_m, vb_m in ((v_m1, v_m2), (v_m2, v_m1)):
+                                        if va_m.int_bounds == (step_i, step_i) and vb_m.int_bounds is not None and 0 <= vb_m.int_bounds[0] <= vb_m.int_bounds[1] <= 4096:
+                                            cnt_hi_t = vb_m.int_bounds[1]
+                                            break
+                                    if cnt_hi_t is None:
+                                        continue
+                                    # Verify ALL nodes on paths from (u_def + 1) to pre_preds_lp (not entering body_lp)
+                                    # neither write r_ind nor overwrite sd_end_top (checked soundly against stores & calls!)
+                                    mid_vis = set()
+                                    mid_dq = deque([p_x for p_x in pre_preds_lp])
+                                    mid_ok = True
+                                    while mid_dq and mid_ok:
+                                        mc = mid_dq.popleft()
+                                        if mc == u_def + 1 or mc in mid_vis:
+                                            continue
+                                        if mc in body_lp or ((lp_cfg_dom[mc] >> (u_def + 1)) & 1) == 0:
+                                            mid_ok = False
+                                            break
+                                        mid_vis.add(mc)
+                                        _, _, mi_i, mi_o, _, _, _, mi_c, mi_wr, mi_mo = parsed_insns[mc]
+                                        if r_ind in mi_wr:
+                                            mid_ok = False
+                                            break
+                                        if RE_BL.match(mi_i) or RE_BLX.match(mi_i) or RE_SVC.match(mi_i):
+                                            if mc in local_bl_indices:
+                                                mid_ok = False
+                                                break
+                                            clob_m = (set(CALL_CLOBBER) - get_callee_preserved_scratch_at(mc)) | set(get_callee_clobbered_at(mc))
+                                            if r_ind in clob_m or _call_may_clobber_slot(mc, sd_end_top):
+                                                mid_ok = False
+                                                break
+                                        elif insn_is_store[mc]:
+                                            ivs_m = store_stack_interval(mc, mi_i, mi_o, mi_mo, depths_in[mc], fp_depths_at(mc), val_in[mc], loop_ctx=None)
+                                            if ivs_m is None or any(lo_m < sd_end_top and hi_m > sd_end_top - 4 for lo_m, hi_m in ivs_m):
+                                                mid_ok = False
+                                                break
+                                        for pr_m in rev_succs_lp[mc]:
+                                            if pr_m not in mid_vis:
+                                                mid_dq.append(pr_m)
+                                    if mid_ok:
+                                        # Verify no direct SP/FP store inside body_lp overwrites sd_end_top
+                                        body_end_ok = True
+                                        for nb_e in body_lp:
+                                            if insn_is_store[nb_e]:
+                                                _, _, nb_i, nb_o, _, _, _, _, _, nb_mo = parsed_insns[nb_e]
+                                                if nb_mo is not None and (nb_mo["base"] == "r13" or nb_mo["base"] in fp_depths_at(nb_e)):
+                                                    ivs_ne = store_stack_interval(nb_e, nb_i, nb_o, nb_mo, depths_in[nb_e], fp_depths_at(nb_e), val_in[nb_e], loop_ctx=None)
+                                                    if ivs_ne is None or any(lo_n < sd_end_top and hi_n > sd_end_top - 4 for lo_n, hi_n in ivs_ne):
+                                                        body_end_ok = False
+                                                        break
+                                        if body_end_ok:
+                                            _record_companion_sps(max(0, cnt_hi_t - 1), "", aux_invar_sds=(sd_end_top,))
+                                            break
 
                 # Preheader int_bounds of r_ind (for Theorem A & Theorem B)
                 in_lo, in_hi = None, None
@@ -10189,6 +13674,7 @@ def analyze_function(
                                         if rg_p not in tgt_e:
                                             tgt_e[rg_p] = dv_p + c_off
 
+                    _used_lim_sds_i = set()
                     def _eval_up_cmp(cmp_node: int, cont_cond: str):
                         # Evaluate cmp_node where continuing the loop requires `cont_cond` to hold
                         # (e.g. `ne`, `lo`/`cc`, `ls`, `lt`, `le`), returning upper bound on r_ind@hdr_lp or None.
@@ -10240,6 +13726,60 @@ def analyze_function(
                                         return b_hi_l - 1 + (1 - d_c1)
                                     if eff_c in ("ls", "le"):
                                         return b_hi_l + (1 - d_c1)
+                            elif (
+                                r_lim is not None and cmp_node >= 1 and (cmp_node - 1) in body_lp
+                                and (hdr_lp, r_ind) not in rejected_hdr_lims
+                                and not any(pr_l != cmp_node - 1 for pr_l in rev_succs_lp[cmp_node] if reachable[pr_l])
+                            ):
+                                _ul_l = cmp_node - 1
+                                _, _, _il_l, _, _, _, _, _cl_l, _, _ml_l = parsed_insns[_ul_l]
+                                if (
+                                    RE_LDR32.match(_il_l) and is_uncond(_cl_l) and _ml_l and _ml_l["base"] == "r13"
+                                    and _ml_l["off_kind"] == "imm" and _ml_l["wb_kind"] is None
+                                    and _ml_l["pre_regs"][0] == r_lim and depths_in[_ul_l] != AMBIGUOUS_DEPTH
+                                ):
+                                    _sd_l = depths_in[_ul_l] - _ml_l["disp"]
+                                    _b_lo_s, _b_hi_s = None, None
+                                    _pre_ok_l = True
+                                    for _psl_l in pre_slots_lp:
+                                        _en_l = _psl_l.get(_sd_l)
+                                        if _en_l is not None and _en_l[0] is not None and 0 <= _en_l[0][0] <= _en_l[0][1] <= 4096:
+                                            _b_lo_s = _en_l[0][0] if _b_lo_s is None else min(_b_lo_s, _en_l[0][0])
+                                            _b_hi_s = _en_l[0][1] if _b_hi_s is None else max(_b_hi_s, _en_l[0][1])
+                                        else:
+                                            _pre_ok_l = False
+                                            break
+                                    if _pre_ok_l and _b_lo_s is not None:
+                                        _clob_l = False
+                                        for _ub_l in body_lp:
+                                            if not reachable[_ub_l] or is_data[_ub_l]:
+                                                continue
+                                            _, _, _ib_l, _ob_l, _, _, _, _cb_l, _, _mb_l = parsed_insns[_ub_l]
+                                            if RE_BL.match(_ib_l) or RE_BLX.match(_ib_l) or RE_SVC.match(_ib_l):
+                                                # Assume-guarantee: if preheader has clean sp_esc[0]==False and loop-body call was
+                                                # circularly tainted by an unbounded loop pointer on Pass 1, defer to strict L12221 audit.
+                                                if not (sp_esc_in[_ub_l][0] and not any(sp_esc_in[_pu][0] for _pu in pre_preds_lp)):
+                                                    if _call_may_clobber_slot(_ub_l, _sd_l):
+                                                        _clob_l = True
+                                                        break
+                                            elif insn_is_store[_ub_l]:
+                                                _ivs_l = store_stack_interval(_ub_l, _ib_l, _ob_l, _mb_l, depths_in[_ub_l], fp_depths_at(_ub_l), val_in[_ub_l], loop_ctx=None)
+                                                if _ivs_l is None and not is_uncond(_cb_l):
+                                                    _ivs_l = eval_predicated_store_interval(_ub_l, _ib_l, _ob_l, _mb_l, depths_in[_ub_l], fp_depths_at(_ub_l), loop_ctx=None)
+                                                if _ivs_l is not None and any(_lo_l < _sd_l and _hi_l > _sd_l - 4 for _lo_l, _hi_l in _ivs_l):
+                                                    _clob_l = True
+                                                    break
+                                        if not _clob_l:
+                                            _res_l = None
+                                            if eff_c == "ne" and in_hi + d_c1 <= _b_lo_s:
+                                                _res_l = _b_hi_s - d_c1
+                                            elif eff_c in ("lo", "cc", "lt"):
+                                                _res_l = _b_hi_s - 1 + (1 - d_c1)
+                                            elif eff_c in ("ls", "le"):
+                                                _res_l = _b_hi_s + (1 - d_c1)
+                                            if _res_l is not None:
+                                                _used_lim_sds_i.add(_sd_l)
+                                                return _res_l
                         return None
 
                     def _find_ctrl_cmp(br_node: int):
@@ -10267,6 +13807,7 @@ def analyze_function(
 
                     max_hdr_hi = None
                     all_bt_ok = True
+                    all_cut_edges_i = {}
                     inc_bts = {bt_k for bt_k in b_edges_t if bd_i[bt_k] == 1}
                     for bt_x in b_edges_t:
                         if bd_i[bt_x] == 0:
@@ -10349,6 +13890,8 @@ def analyze_function(
                                             dq_cut.append(v_ct)
                                 if bt_x not in vis_cut and used_hi is not None:
                                     bt_hi = used_hi
+                                    for _ek_c, _ev_c in cut_edges.items():
+                                        all_cut_edges_i[_ek_c] = max(all_cut_edges_i.get(_ek_c, _ev_c), _ev_c)
                         if bt_hi is None or bt_hi < in_lo:
                             all_bt_ok = False
                             break
@@ -10356,36 +13899,61 @@ def analyze_function(
                     if all_bt_ok and max_hdr_hi is not None:
                         hdr_hi_f = max(in_hi, max_hdr_hi)
                         if 0 <= in_lo <= hdr_hi_f <= 4096:
+                            _keys_before_hl = set(new_hdr_bounds.keys())
                             new_hdr_bounds[(hdr_lp, r_ind)] = (b_edges_t, "INT", in_lo, hdr_hi_f)
-                            _record_companion_sps(hdr_hi_f - in_lo, r_ind, active_bts=inc_bts if is_zero_one_up else None)
+                            if all_cut_edges_i and not _used_lim_sds_i:
+                                for (_u_ce, _v_ce), _chi_ce in all_cut_edges_i.items():
+                                    if sym_in_i.get(_u_ce, {}).get(r_ind) == 0 and in_lo <= _chi_ce - 1 < hdr_hi_f:
+                                        _k_ice = ("INT", _u_ce, _v_ce, r_ind)
+                                        _old_ice = new_exit_bounds.get(_k_ice)
+                                        if _old_ice is None or (_chi_ce - 1 - in_lo) < (_old_ice[3] - _old_ice[2]):
+                                            new_exit_bounds[_k_ice] = (hdr_lp, b_edges_t, in_lo, _chi_ce - 1)
+                            _record_companion_sps(
+                                hdr_hi_f - in_lo, r_ind,
+                                active_bts=inc_bts if is_zero_one_up else None,
+                                cut_edges_map=all_cut_edges_i if (all_cut_edges_i and not _used_lim_sds_i) else None,
+                                sym_in_ind=sym_in_i,
+                                ind_in_lo=in_lo,
+                            )
+                            if _used_lim_sds_i:
+                                _comp_added_hl = set(new_hdr_bounds.keys()) - _keys_before_hl - {(hdr_lp, r_ind)}
+                                hdr_lim_meta[(hdr_lp, r_ind)] = (
+                                    frozenset(body_lp), frozenset(_used_lim_sds_i), frozenset(_comp_added_hl)
+                                )
 
                 # Theorem B: Downward countdown loop (step == -1, exits on r_ind == 0 dominating all back-edges;
-                # also accepts post-decrement delta == -1 at zero-check when preheader in_lo >= 1)
+                # also accepts post-decrement delta == -1 at zero-check when preheader in_lo >= 1,
+                # or post-decrement exit at r_ind == -1 via `cmn r_ind, #1` / `subs #1; bmi/bpl` when in_lo >= 0)
                 elif step_i == -1:
                     has_zero_exit = False
                     max_dn_backs = in_hi
+                    hdr_dn_lo = 0
                     for chk_u in body_lp:
                         if not all(((lp_cfg_dom[bt_x] >> chk_u) & 1) != 0 for bt_x in b_edges_t):
                             continue
                         d_chk = sym_in_i.get(chk_u, {}).get(r_ind)
                         if d_chk not in (0, -1):
                             continue
-                        if d_chk == -1 and in_lo < 1:
-                            continue
                         _, _, ch_ins, ch_ops, _, _, _, ch_cond, _, _ = parsed_insns[chk_u]
                         if RE_CBZ.match(ch_ins) and ch_ins.startswith("cbz"):
+                            if d_chk == -1 and in_lo < 1:
+                                continue
                             mc_z = RE_FIRST_REG.match(ch_ops)
                             if mc_z and norm_reg(mc_z.group(1)) == r_ind and any(t_z not in body_lp for t_z in direct_targets[chk_u]):
                                 has_zero_exit = True
                                 max_dn_backs = (in_hi - 1) if d_chk == -1 else in_hi
+                                hdr_dn_lo = 1 if d_chk == -1 else 0
                                 break
-                        elif RE_BRANCH.match(ch_ins) and ch_cond in ("eq", "ne"):
+                        elif RE_BRANCH.match(ch_ins) and ch_cond in ("eq", "ne", "mi", "pl", "lt", "ge"):
+                            is_eq_chk = ch_cond in ("eq", "ne")
+                            is_neg_chk = ch_cond in ("mi", "pl", "lt", "ge")
                             z_exits = (
-                                (ch_cond == "eq" and any(t_z not in body_lp for t_z in direct_targets[chk_u]))
-                                or (ch_cond == "ne" and (chk_u + 1) not in body_lp)
+                                (ch_cond in ("eq", "mi", "lt") and any(t_z not in body_lp for t_z in direct_targets[chk_u]))
+                                or (ch_cond in ("ne", "pl", "ge") and (chk_u + 1) not in body_lp)
                             )
                             if z_exits:
                                 k_cz = chk_u - 1
+                                hit_m1_exit = False
                                 for _ in range(8):
                                     if k_cz < 0 or is_data[k_cz] or k_cz not in body_lp:
                                         break
@@ -10401,77 +13969,110 @@ def analyze_function(
                                         break
                                     if insn_modifies_flags(kz_i, kz_raw, kz_ops):
                                         if is_uncond(kz_cond) and not any(any(pr_m != km - 1 for pr_m in rev_succs_lp[km]) for km in range(k_cz + 1, chk_u + 1)):
-                                            if RE_CMP.match(kz_i):
-                                                mc0_z = RE_CMP_ANY_IMM.match(kz_ops)
-                                                if mc0_z and norm_reg(mc0_z.group(1)) == r_ind and int(mc0_z.group(2), 0) == 0:
+                                            if is_eq_chk and d_chk == -1 and RE_CMN.match(kz_i):
+                                                # FP-4a: `sub r_ind, #1; cmn r_ind, #1; beq/bne` exits when r_ind == -1 (r_ind@hdr == 0)
+                                                mcm_z = RE_CMP_ANY_IMM.match(kz_ops)
+                                                if mcm_z and norm_reg(mcm_z.group(1)) == r_ind and int(mcm_z.group(2), 0) == 1:
                                                     has_zero_exit = True
-                                                elif mc0_z and int(mc0_z.group(2), 0) == 0 and norm_reg(mc0_z.group(1)) in REG_IDX:
-                                                    # Compound zero-flag: `subs rF, r_ind, #0; [movne rF, #1]; [mov<c> rF, #0]; cmp rF, #0; bne`
-                                                    # Whenever r_ind == 0, rF is set to 0 and never made non-zero => loop exits!
-                                                    rf_z = norm_reg(mc0_z.group(1))
-                                                    kf_z = k_cz - 1
-                                                    for _ in range(8):
-                                                        if kf_z < 0 or is_data[kf_z] or kf_z not in body_lp:
-                                                            break
-                                                        if any(pr_m != kf_z for pr_m in rev_succs_lp[kf_z + 1]):
-                                                            break
-                                                        _, _, kfi, kfops, _, _, _, kfc, kfwr, _ = parsed_insns[kf_z]
-                                                        if RE_IT.match(kfi):
-                                                            kf_z -= 1
-                                                            continue
-                                                        if (
-                                                            RE_BRANCH.match(kfi) or RE_CBZ.match(kfi) or RE_BX.match(kfi)
-                                                            or RE_TB.match(kfi) or RE_RFE.match(kfi) or RE_BL.match(kfi)
-                                                            or RE_BLX.match(kfi) or RE_SVC.match(kfi)
-                                                        ):
-                                                            break
-                                                        if rf_z in kfwr:
-                                                            msub_f = RE_SUB.match(kfi)
-                                                            if is_uncond(kfc) and msub_f and alu_sets_flags(msub_f):
-                                                                mf3 = RE_ALU_IMM.match(kfops)
-                                                                if mf3 and norm_reg(mf3.group(1)) == rf_z and norm_reg(mf3.group(2)) == r_ind and int(mf3.group(3), 0) == 0:
-                                                                    if sym_in_i.get(kf_z, {}).get(r_ind) == d_chk:
-                                                                        has_zero_exit = True
+                                                    hit_m1_exit = True
+                                            elif is_eq_chk and d_chk == -1 and RE_ADD.match(kz_i) and alu_sets_flags(RE_ADD.match(kz_i)):
+                                                # FP-4a: Thumb-2 `subs r_ind, #1; adds rTmp, r_ind, #1; beq/bne` exits when r_ind == -1
+                                                mad_z = RE_ALU_IMM.match(kz_ops)
+                                                if mad_z and norm_reg(mad_z.group(2)) == r_ind and int(mad_z.group(3), 0) == 1:
+                                                    has_zero_exit = True
+                                                    hit_m1_exit = True
+                                            elif is_neg_chk and d_chk == -1:
+                                                # FP-4a: `subs r_ind, #1; bpl/bmi` or `cmp r_ind, #0; bge/blt` exits when r_ind == -1
+                                                if RE_CMP.match(kz_i):
+                                                    mc0_n = RE_CMP_ANY_IMM.match(kz_ops)
+                                                    if mc0_n and norm_reg(mc0_n.group(1)) == r_ind and int(mc0_n.group(2), 0) == 0:
+                                                        has_zero_exit = True
+                                                        hit_m1_exit = True
+                                                elif RE_SUB.match(kz_i) and alu_sets_flags(RE_SUB.match(kz_i)):
+                                                    ms_n3 = RE_ALU_IMM.match(kz_ops)
+                                                    ms_n2 = RE_MOV_IMM.match(kz_ops) if not ms_n3 else None
+                                                    if (ms_n3 and norm_reg(ms_n3.group(1)) == r_ind and norm_reg(ms_n3.group(2)) == r_ind and int(ms_n3.group(3), 0) == 1) or (
+                                                        ms_n2 and norm_reg(ms_n2.group(1)) == r_ind and int(ms_n2.group(2), 0) == 1
+                                                    ):
+                                                        has_zero_exit = True
+                                                        hit_m1_exit = True
+                                            elif is_eq_chk and not (d_chk == -1 and in_lo < 1):
+                                                if RE_CMP.match(kz_i):
+                                                    mc0_z = RE_CMP_ANY_IMM.match(kz_ops)
+                                                    if mc0_z and norm_reg(mc0_z.group(1)) == r_ind and int(mc0_z.group(2), 0) == 0:
+                                                        has_zero_exit = True
+                                                    elif mc0_z and int(mc0_z.group(2), 0) == 0 and norm_reg(mc0_z.group(1)) in REG_IDX:
+                                                        # Compound zero-flag: `subs rF, r_ind, #0; [movne rF, #1]; [mov<c> rF, #0]; cmp rF, #0; bne`
+                                                        # Whenever r_ind == 0, rF is set to 0 and never made non-zero => loop exits!
+                                                        rf_z = norm_reg(mc0_z.group(1))
+                                                        kf_z = k_cz - 1
+                                                        for _ in range(8):
+                                                            if kf_z < 0 or is_data[kf_z] or kf_z not in body_lp:
                                                                 break
-                                                            mm_f = RE_MOV.match(kfi)
-                                                            mi_f = RE_MOV_IMM.match(kfops) if (mm_f and mm_f.group(1) == "mov") else None
-                                                            if mi_f and norm_reg(mi_f.group(1)) == rf_z:
-                                                                iv_f = int(mi_f.group(2), 0)
-                                                                if not is_uncond(kfc) and iv_f == 0:
-                                                                    kf_z -= 1
-                                                                    continue
-                                                                if kfc == "ne" and iv_f == 1:
-                                                                    # Allowed ONLY if immediately preceded by `subs rf_z, r_ind, #0` (which sets Z=1 on r_ind==0)
-                                                                    kp_f = kf_z - 1
-                                                                    if kp_f >= 0 and not is_data[kp_f] and kp_f in body_lp and not any(pr_m != kp_f for pr_m in rev_succs_lp[kf_z]):
-                                                                        _, _, kpi, kpops, _, _, _, kpc, _, _ = parsed_insns[kp_f]
-                                                                        ms_p = RE_SUB.match(kpi)
-                                                                        mp3 = RE_ALU_IMM.match(kpops) if (is_uncond(kpc) and ms_p and alu_sets_flags(ms_p)) else None
-                                                                        if mp3 and norm_reg(mp3.group(1)) == rf_z and norm_reg(mp3.group(2)) == r_ind and int(mp3.group(3), 0) == 0:
-                                                                            if sym_in_i.get(kp_f, {}).get(r_ind) == d_chk:
-                                                                                has_zero_exit = True
+                                                            if any(pr_m != kf_z for pr_m in rev_succs_lp[kf_z + 1]):
+                                                                break
+                                                            _, _, kfi, kfops, _, _, _, kfc, kfwr, _ = parsed_insns[kf_z]
+                                                            if RE_IT.match(kfi):
+                                                                kf_z -= 1
+                                                                continue
+                                                            if (
+                                                                RE_BRANCH.match(kfi) or RE_CBZ.match(kfi) or RE_BX.match(kfi)
+                                                                or RE_TB.match(kfi) or RE_RFE.match(kfi) or RE_BL.match(kfi)
+                                                                or RE_BLX.match(kfi) or RE_SVC.match(kfi)
+                                                            ):
+                                                                break
+                                                            if rf_z in kfwr:
+                                                                msub_f = RE_SUB.match(kfi)
+                                                                if is_uncond(kfc) and msub_f and alu_sets_flags(msub_f):
+                                                                    mf3 = RE_ALU_IMM.match(kfops)
+                                                                    if mf3 and norm_reg(mf3.group(1)) == rf_z and norm_reg(mf3.group(2)) == r_ind and int(mf3.group(3), 0) == 0:
+                                                                        if sym_in_i.get(kf_z, {}).get(r_ind) == d_chk:
+                                                                            has_zero_exit = True
                                                                     break
-                                                            break
-                                                        kf_z -= 1
-                                            elif RE_TST.match(kz_i):
-                                                mt0_z = RE_CMP_REG.match(kz_ops)
-                                                if mt0_z and norm_reg(mt0_z.group(1)) == r_ind and norm_reg(mt0_z.group(2)) == r_ind:
-                                                    has_zero_exit = True
-                                            elif RE_SUB.match(kz_i) and alu_sets_flags(RE_SUB.match(kz_i)):
-                                                # `subs r_ind, r_ind, #1; bne` where r_ind was decremented at kz_i itself
-                                                ms_z3 = RE_ALU_IMM.match(kz_ops)
-                                                ms_z2 = RE_MOV_IMM.match(kz_ops) if not ms_z3 else None
-                                                if (ms_z3 and norm_reg(ms_z3.group(1)) == r_ind and norm_reg(ms_z3.group(2)) == r_ind and int(ms_z3.group(3), 0) == 1) or (
-                                                    ms_z2 and norm_reg(ms_z2.group(1)) == r_ind and int(ms_z2.group(2), 0) == 1
-                                                ):
-                                                    has_zero_exit = True
+                                                                mm_f = RE_MOV.match(kfi)
+                                                                mi_f = RE_MOV_IMM.match(kfops) if (mm_f and mm_f.group(1) == "mov") else None
+                                                                if mi_f and norm_reg(mi_f.group(1)) == rf_z:
+                                                                    iv_f = int(mi_f.group(2), 0)
+                                                                    if not is_uncond(kfc) and iv_f == 0:
+                                                                        kf_z -= 1
+                                                                        continue
+                                                                    if kfc == "ne" and iv_f == 1:
+                                                                        # Allowed ONLY if immediately preceded by `subs rf_z, r_ind, #0` (which sets Z=1 on r_ind==0)
+                                                                        kp_f = kf_z - 1
+                                                                        if kp_f >= 0 and not is_data[kp_f] and kp_f in body_lp and not any(pr_m != kp_f for pr_m in rev_succs_lp[kf_z]):
+                                                                            _, _, kpi, kpops, _, _, _, kpc, _, _ = parsed_insns[kp_f]
+                                                                            ms_p = RE_SUB.match(kpi)
+                                                                            mp3 = RE_ALU_IMM.match(kpops) if (is_uncond(kpc) and ms_p and alu_sets_flags(ms_p)) else None
+                                                                            if mp3 and norm_reg(mp3.group(1)) == rf_z and norm_reg(mp3.group(2)) == r_ind and int(mp3.group(3), 0) == 0:
+                                                                                if sym_in_i.get(kp_f, {}).get(r_ind) == d_chk:
+                                                                                    has_zero_exit = True
+                                                                        break
+                                                                break
+                                                            kf_z -= 1
+                                                elif RE_TST.match(kz_i):
+                                                    mt0_z = RE_CMP_REG.match(kz_ops)
+                                                    if mt0_z and norm_reg(mt0_z.group(1)) == r_ind and norm_reg(mt0_z.group(2)) == r_ind:
+                                                        has_zero_exit = True
+                                                elif RE_SUB.match(kz_i) and alu_sets_flags(RE_SUB.match(kz_i)):
+                                                    # `subs r_ind, r_ind, #1; bne` where r_ind was decremented at kz_i itself
+                                                    ms_z3 = RE_ALU_IMM.match(kz_ops)
+                                                    ms_z2 = RE_MOV_IMM.match(kz_ops) if not ms_z3 else None
+                                                    if (ms_z3 and norm_reg(ms_z3.group(1)) == r_ind and norm_reg(ms_z3.group(2)) == r_ind and int(ms_z3.group(3), 0) == 1) or (
+                                                        ms_z2 and norm_reg(ms_z2.group(1)) == r_ind and int(ms_z2.group(2), 0) == 1
+                                                    ):
+                                                        has_zero_exit = True
                                         break
                                     k_cz -= 1
                                 if has_zero_exit:
-                                    max_dn_backs = (in_hi - 1) if d_chk == -1 else in_hi
+                                    if hit_m1_exit:
+                                        max_dn_backs = in_hi
+                                        hdr_dn_lo = 0
+                                    else:
+                                        max_dn_backs = (in_hi - 1) if d_chk == -1 else in_hi
+                                        hdr_dn_lo = 1 if d_chk == -1 else 0
                                     break
                     if has_zero_exit:
-                        new_hdr_bounds[(hdr_lp, r_ind)] = (b_edges_t, "INT", 1 if d_chk == -1 else 0, in_hi)
+                        new_hdr_bounds[(hdr_lp, r_ind)] = (b_edges_t, "INT", hdr_dn_lo, in_hi)
                         _record_companion_sps(max_dn_backs, r_ind)
 
         hb_grew = False
@@ -10498,15 +14099,752 @@ def analyze_function(
                 if merged_eb != old_eb:
                     proved_loop_exit_bounds[k_eb] = merged_eb
                     eb_grew = True
-        if eb_grew or hb_grew:
+        # Sound Static-Address Bounded Field Counter Prover (only on demand when saw_lr_poison):
+        # Proves `[rBase + off] in [0, K]` when dominated by `memset(rBase, 0, sz)` (covering off..off+3),
+        # every reachable store/call after memset is proven disjoint from `{a + off | a in rBase.const_vals}`,
+        # and the sole overlapping write is `rOld + 1` guarded by dominating `rOld != K`.
+        sf_grew = False
+        if saw_lr_poison and not is_et_rel and not eb_grew and not hb_grew and arg_write_summary is not None:
+            _ms_cands = []
+            for _um in range(n):
+                if not reachable[_um] or is_data[_um] or val_in[_um] is None or _um in local_bl_indices:
+                    continue
+                _am, _, _im, _om, _, _szm, _, _, _, _ = parsed_insns[_um]
+                if not (RE_BL.match(_im) or RE_BLX.match(_im)):
+                    continue
+                if get_external_call_sym(_um, _am, _om, _szm) != "memset" or "memset" in confirmed_returning_syms:
+                    continue
+                _rv0, _rv1, _rv2 = val_in[_um][0], val_in[_um][1], val_in[_um][2]
+                if (
+                    not _rv0.has_unresolved and not _rv0.is_stack_ptr()
+                    and _rv0.const_vals is not TOP_SET and _rv0.const_vals and len(_rv0.const_vals) <= 4
+                    and _rv1.int_bounds == (0, 0)
+                    and _rv2.int_bounds is not None and _rv2.int_bounds[0] == _rv2.int_bounds[1]
+                    and 4 <= _rv2.int_bounds[0] <= 4096
+                ):
+                    _ms_cands.append((_um, frozenset(_rv0.const_vals), _rv2.int_bounds[0]))
+
+            if _ms_cands:
+                # Build compact forward static-VMA interval-set pass for disjointness auditing
+                def _vma_merge(ivs_l):
+                    if not ivs_l:
+                        return ()
+                    s_v = sorted(ivs_l)
+                    o_v = [s_v[0]]
+                    for a_v, b_v in s_v[1:]:
+                        if a_v <= o_v[-1][1]:
+                            o_v[-1] = (o_v[-1][0], max(o_v[-1][1], b_v))
+                        else:
+                            o_v.append((a_v, b_v))
+                    return tuple(o_v)
+
+                def _vma_join(a, b):
+                    if a == b:
+                        return a
+                    if a is None:
+                        return b
+                    if b is None:
+                        return a
+                    if a == "TOP" or b == "TOP":
+                        return "TOP"
+                    if isinstance(a, tuple) and isinstance(b, tuple):
+                        if a and a[0] == "INT" and b and b[0] == "INT":
+                            return ("INT", min(a[1], b[1]), max(a[2], b[2]))
+                        if a and a[0] != "INT" and b and b[0] != "INT":
+                            m_v = _vma_merge(list(a) + list(b))
+                            return m_v if len(m_v) <= 6 else "TOP"
+                    return "TOP"
+
+                def _vma_shift(v, dlo: int, dhi: int):
+                    if not isinstance(v, tuple) or not v:
+                        return "TOP"
+                    if v[0] == "INT":
+                        nl, nh = v[1] + dlo, v[2] + dhi
+                        return ("INT", nl, nh) if (-0x80000000 <= nl and nh <= 0x7FFFFFFF) else "TOP"
+                    out_v = []
+                    for a_v, b_v in v:
+                        nl, nh = a_v + dlo, b_v + dhi
+                        if nl < 0 or nh > 0xFFFFFFFF:
+                            return "TOP"
+                        out_v.append((nl, nh))
+                    return _vma_merge(out_v)
+
+                def _rodata_u32_range(v_ivs):
+                    if not isinstance(v_ivs, tuple) or not v_ivs or v_ivs[0] == "INT":
+                        return None
+                    lo_w, hi_w = None, None
+                    cnt_w = 0
+                    for a_v, b_v in v_ivs:
+                        if b_v - a_v > 128 or (a_v & 3) != 0:
+                            return None
+                        for ea_w in range(a_v, b_v + 1, 4):
+                            cnt_w += 1
+                            if cnt_w > 32:
+                                return None
+                            sec_w, val_w = read_loaded_u32(ea_w)
+                            if sec_w is None or val_w is None or is_writable_sec(sec_w) or not is_ro_data_sec(sec_w):
+                                return None
+                            sv_w = to_s32(val_w)
+                            lo_w = sv_w if lo_w is None else min(lo_w, sv_w)
+                            hi_w = sv_w if hi_w is None else max(hi_w, sv_w)
+                    return ("INT", lo_w, hi_w) if lo_w is not None else None
+
+                _vma_r = [None] * n
+                _vma_sl = [None] * n
+                _init_vr = ["TOP"] * 14
+                for _k_e in range(4):
+                    _rve = val_in[0][_k_e]
+                    if not _rve.has_unresolved and not _rve.is_stack_ptr() and _rve.const_vals is not TOP_SET and _rve.const_vals and len(_rve.const_vals) <= 4:
+                        _init_vr[_k_e] = _vma_merge([(x, x) for x in _rve.const_vals])
+                    elif is_finite_ib(_rve.int_bounds):
+                        _init_vr[_k_e] = ("INT", _rve.int_bounds[0], _rve.int_bounds[1])
+                _vma_r[0] = tuple(_init_vr)
+                _vma_sl[0] = {}
+                # Map verified bounded loop back-edges from proved_loop_header_bounds -> max back-edge count
+                _vma_be_cap = {}
+                for (_hk_v, _rk_hv), (_bes_v, _kd_hv, _lo_hv, _hi_hv) in proved_loop_header_bounds.items():
+                    if _kd_hv == "INT" and 0 <= _hi_hv - _lo_hv <= 32:
+                        _mc_v = _hi_hv - _lo_hv
+                        for _be_v in _bes_v:
+                            _prev_mc = _vma_be_cap.get((_be_v, _hk_v))
+                            if _prev_mc is None or _mc_v < _prev_mc:
+                                _vma_be_cap[(_be_v, _hk_v)] = _mc_v
+                _vma_be_hits = {}
+                _vq = deque([0])
+                _vst = 0
+                while _vq and _vst < n * 24 + 1024:
+                    _vst += 1
+                    _vu = _vq.popleft()
+                    if not reachable[_vu] or is_data[_vu] or val_in[_vu] is None:
+                        continue
+                    _vr = list(_vma_r[_vu])
+                    _vsl = dict(_vma_sl[_vu])
+                    _va, _, _vi, _vo, _, _vsz, _, _vc, _vwr, _vmo = parsed_insns[_vu]
+                    _vdu = depths_in[_vu]
+                    # Refresh any register whose exact const_vals or stack_ptr is already known in val_in[_vu]
+                    for _rk_v in range(14):
+                        _rv_k = val_in[_vu][_rk_v]
+                        if _rv_k.is_stack_ptr():
+                            _vr[_rk_v] = "STACK"
+                        elif not _rv_k.has_unresolved and _rv_k.const_vals is not TOP_SET and _rv_k.const_vals and len(_rv_k.const_vals) <= 4:
+                            _vr[_rk_v] = _vma_merge([(x, x) for x in _rv_k.const_vals])
+                        elif _vr[_rk_v] == "TOP" and is_finite_ib(_rv_k.int_bounds):
+                            _vr[_rk_v] = ("INT", _rv_k.int_bounds[0], _rv_k.int_bounds[1])
+                    if RE_BL.match(_vi) or RE_BLX.match(_vi) or RE_SVC.match(_vi):
+                        _cs_v = get_external_call_sym(_vu, _va, _vo, _vsz) if _vu not in local_bl_indices else None
+                        if _cs_v == "__errno_location":
+                            _vr[0] = "ERRNO"
+                        elif _cs_v in ("memset", "memcpy", "memmove") and _cs_v not in confirmed_returning_syms:
+                            pass
+                        else:
+                            _vr[0] = "TOP"
+                        for _rk_c in (1, 2, 3, 12, 13):
+                            _vr[_rk_c] = "TOP"
+                        if _cs_v not in confirmed_readonly_syms and _cs_v not in ("memset", "memcpy", "memmove"):
+                            _vsl = {sk: sv for sk, sv in _vsl.items()}
+                    else:
+                        if RE_STR32.match(_vi) and is_uncond(_vc) and _vmo and _vmo["base"] == "r13" and _vmo["off_kind"] == "imm" and _vdu != AMBIGUOUS_DEPTH:
+                            _sd_v = _vdu - (0 if _vmo["wb_kind"] == "post_imm" else _vmo["disp"])
+                            _rs_v = _vmo["pre_regs"][0]
+                            if _rs_v in REG_IDX:
+                                _vsl[_sd_v] = _vr[REG_IDX[_rs_v]]
+                        _nvr = list(_vr)
+                        if RE_MOV.match(_vi) and RE_MOV.match(_vi).group(1) == "mov" and RE_MOV_REG.match(_vo):
+                            _mr_v = RE_MOV_REG.match(_vo)
+                            _dv, _sv = norm_reg(_mr_v.group(1)), norm_reg(_mr_v.group(2))
+                            if _dv in REG_IDX:
+                                _nvr[REG_IDX[_dv]] = "STACK" if _sv == "r13" else (_vr[REG_IDX[_sv]] if _sv in REG_IDX else "TOP")
+                        elif (RE_ADD.match(_vi) or RE_SUB.match(_vi)):
+                            _is_av = bool(RE_ADD.match(_vi))
+                            _m3_v = RE_ALU_IMM.match(_vo)
+                            _m2_v = RE_MOV_IMM.match(_vo) if not _m3_v else None
+                            _mr3_v = RE_ADD_REG_3.match(_vo) if not (_m3_v or _m2_v) else None
+                            if _m3_v or _m2_v:
+                                _dv = norm_reg((_m3_v or _m2_v).group(1))
+                                _sv = norm_reg(_m3_v.group(2)) if _m3_v else _dv
+                                _iv = int(_m3_v.group(3) if _m3_v else _m2_v.group(2), 0)
+                                _dlv = _iv if _is_av else -_iv
+                                if _dv in REG_IDX:
+                                    _nvr[REG_IDX[_dv]] = "STACK" if _sv == "r13" else (_vma_shift(_vr[REG_IDX[_sv]], _dlv, _dlv) if _sv in REG_IDX else "TOP")
+                            elif _mr3_v and _mr3_v.group(4) is None:
+                                _dv, _av, _bv = norm_reg(_mr3_v.group(1)), norm_reg(_mr3_v.group(2)), norm_reg(_mr3_v.group(3))
+                                if _dv in REG_IDX and _av in REG_IDX and _bv in REG_IDX:
+                                    _va_e, _vb_e = _vr[REG_IDX[_av]], _vr[REG_IDX[_bv]]
+                                    _iba = (_va_e[1], _va_e[2]) if (isinstance(_va_e, tuple) and _va_e and _va_e[0] == "INT") else val_in[_vu][REG_IDX[_av]].int_bounds
+                                    _ibb = (_vb_e[1], _vb_e[2]) if (isinstance(_vb_e, tuple) and _vb_e and _vb_e[0] == "INT") else val_in[_vu][REG_IDX[_bv]].int_bounds
+                                    if isinstance(_va_e, tuple) and _va_e and _va_e[0] != "INT" and is_finite_ib(_ibb):
+                                        _nvr[REG_IDX[_dv]] = _vma_shift(_va_e, _ibb[0], _ibb[1]) if _is_av else _vma_shift(_va_e, -_ibb[1], -_ibb[0])
+                                    elif _is_av and isinstance(_vb_e, tuple) and _vb_e and _vb_e[0] != "INT" and is_finite_ib(_iba):
+                                        _nvr[REG_IDX[_dv]] = _vma_shift(_vb_e, _iba[0], _iba[1])
+                                    elif is_finite_ib(_iba) and is_finite_ib(_ibb):
+                                        _nl_a = (_iba[0] + _ibb[0]) if _is_av else (_iba[0] - _ibb[1])
+                                        _nh_a = (_iba[1] + _ibb[1]) if _is_av else (_iba[1] - _ibb[0])
+                                        _nvr[REG_IDX[_dv]] = ("INT", _nl_a, _nh_a) if (-0x80000000 <= _nl_a and _nh_a <= 0x7FFFFFFF) else "TOP"
+                                    else:
+                                        _nvr[REG_IDX[_dv]] = "TOP"
+                            else:
+                                for _rw_v in _vwr:
+                                    if _rw_v in REG_IDX:
+                                        _nvr[REG_IDX[_rw_v]] = "TOP"
+                        elif RE_MUL.match(_vi):
+                            _pm_v = [norm_reg(t.strip()) for t in _vo.split(",")]
+                            if len(_pm_v) in (2, 3) and all(r in REG_IDX for r in _pm_v):
+                                _dv = _pm_v[0]
+                                _nv = _pm_v[1] if len(_pm_v) == 3 else _dv
+                                _mv = _pm_v[2] if len(_pm_v) == 3 else _pm_v[1]
+                                _ibn = (_vr[REG_IDX[_nv]][1], _vr[REG_IDX[_nv]][2]) if (isinstance(_vr[REG_IDX[_nv]], tuple) and _vr[REG_IDX[_nv]] and _vr[REG_IDX[_nv]][0] == "INT") else val_in[_vu][REG_IDX[_nv]].int_bounds
+                                _ibm = (_vr[REG_IDX[_mv]][1], _vr[REG_IDX[_mv]][2]) if (isinstance(_vr[REG_IDX[_mv]], tuple) and _vr[REG_IDX[_mv]] and _vr[REG_IDX[_mv]][0] == "INT") else val_in[_vu][REG_IDX[_mv]].int_bounds
+                                if is_finite_ib(_ibn) and is_finite_ib(_ibm):
+                                    _ps_v = (_ibn[0] * _ibm[0], _ibn[0] * _ibm[1], _ibn[1] * _ibm[0], _ibn[1] * _ibm[1])
+                                    _lo_p, _hi_p = min(_ps_v), max(_ps_v)
+                                    _nvr[REG_IDX[_dv]] = ("INT", _lo_p, _hi_p) if (-0x80000000 <= _lo_p and _hi_p <= 0x7FFFFFFF) else "TOP"
+                                else:
+                                    _nvr[REG_IDX[_dv]] = "TOP"
+                        elif RE_MLA.match(_vi):
+                            _pm_v = [norm_reg(t.strip()) for t in _vo.split(",")]
+                            if len(_pm_v) == 4 and all(r in REG_IDX for r in _pm_v):
+                                _dv, _nv, _mv, _av = _pm_v
+                                _ibn = (_vr[REG_IDX[_nv]][1], _vr[REG_IDX[_nv]][2]) if (isinstance(_vr[REG_IDX[_nv]], tuple) and _vr[REG_IDX[_nv]] and _vr[REG_IDX[_nv]][0] == "INT") else val_in[_vu][REG_IDX[_nv]].int_bounds
+                                _ibm = (_vr[REG_IDX[_mv]][1], _vr[REG_IDX[_mv]][2]) if (isinstance(_vr[REG_IDX[_mv]], tuple) and _vr[REG_IDX[_mv]] and _vr[REG_IDX[_mv]][0] == "INT") else val_in[_vu][REG_IDX[_mv]].int_bounds
+                                _va_e = _vr[REG_IDX[_av]]
+                                if isinstance(_va_e, tuple) and _va_e and is_finite_ib(_ibn) and is_finite_ib(_ibm):
+                                    _ps_v = (_ibn[0] * _ibm[0], _ibn[0] * _ibm[1], _ibn[1] * _ibm[0], _ibn[1] * _ibm[1])
+                                    _nvr[REG_IDX[_dv]] = _vma_shift(_va_e, min(_ps_v), max(_ps_v))
+                                else:
+                                    _nvr[REG_IDX[_dv]] = "TOP"
+                        elif RE_LDR32.match(_vi) and _vmo and len(_vmo["pre_regs"]) == 1:
+                            _dv, _bv = _vmo["pre_regs"][0], _vmo["base"]
+                            if _dv in REG_IDX:
+                                if _bv == "r13" and _vmo["off_kind"] == "imm" and _vdu != AMBIGUOUS_DEPTH:
+                                    _sd_v = _vdu - (0 if _vmo["wb_kind"] == "post_imm" else _vmo["disp"])
+                                    _nvr[REG_IDX[_dv]] = _vsl.get(_sd_v, "TOP")
+                                elif _bv in REG_IDX and _vmo["off_kind"] == "imm" and isinstance(_vr[REG_IDX[_bv]], tuple):
+                                    _ld_d = 0 if _vmo["wb_kind"] == "post_imm" else _vmo["disp"]
+                                    _ro_r = _rodata_u32_range(_vma_shift(_vr[REG_IDX[_bv]], _ld_d, _ld_d))
+                                    _nvr[REG_IDX[_dv]] = _ro_r if _ro_r is not None else "TOP"
+                                else:
+                                    _nvr[REG_IDX[_dv]] = "TOP"
+                            if _vmo["wb_kind"] in ("pre_imm", "post_imm") and _bv in REG_IDX and _bv != _dv:
+                                _nvr[REG_IDX[_bv]] = _vma_shift(_vr[REG_IDX[_bv]], _vmo["wb_imm"], _vmo["wb_imm"])
+                        else:
+                            for _rw_v in _vwr:
+                                if _rw_v in REG_IDX:
+                                    _nvr[REG_IDX[_rw_v]] = "TOP"
+                        _vr = _nvr if is_uncond(_vc) else [_vma_join(_vr[k], _nvr[k]) for k in range(14)]
+                    _vrt = tuple(_vr)
+                    for _vv in lp_cfg_succs[_vu]:
+                        if not reachable[_vv] or is_data[_vv]:
+                            continue
+                        _edge_vrt = _vrt
+                        _edge_vsl = _vsl
+                        if (_vu, _vv) in _vma_be_cap and _vma_r[_vv] is not None:
+                            _mc_e = _vma_be_cap[(_vu, _vv)]
+                            _ent_r, _ent_sl = _vma_be_hits.setdefault(_vv, (_vma_r[_vv], dict(_vma_sl[_vv] or {})))
+
+                            def _widen_be(_v_ent, _v_cur, _v_back):
+                                if _v_ent == _v_back:
+                                    return _v_back
+                                if (
+                                    isinstance(_v_ent, tuple) and _v_ent and _v_ent[0] != "INT"
+                                    and isinstance(_v_cur, tuple) and _v_cur and _v_cur[0] != "INT"
+                                    and isinstance(_v_back, tuple) and _v_back and _v_back[0] != "INT"
+                                    and len(_v_ent) == len(_v_cur) == len(_v_back)
+                                ):
+                                    _ds_lo = [(_v_back[i][0] - _v_cur[i][0]) for i in range(len(_v_ent))]
+                                    _ds_hi = [(_v_back[i][1] - _v_cur[i][1]) for i in range(len(_v_ent))]
+                                    if len(set(_ds_lo)) == 1 and len(set(_ds_hi)) == 1:
+                                        _sl_w, _sh_w = _ds_lo[0], _ds_hi[0]
+                                        if -4096 <= _sl_w <= _sh_w <= 4096:
+                                            _wide = _vma_shift(_v_ent, min(0, _mc_e * _sl_w), max(0, _mc_e * _sh_w))
+                                            if _v_cur == _wide:
+                                                return _v_cur
+                                            return _wide
+                                return _v_back
+
+                            _cl_e = list(_edge_vrt)
+                            for _rk_e in range(14):
+                                _cl_e[_rk_e] = _widen_be(_ent_r[_rk_e], _vma_r[_vv][_rk_e], _edge_vrt[_rk_e])
+                            _edge_vrt = tuple(_cl_e)
+                            _cl_sl = dict(_edge_vsl)
+                            for _sk_e, _sv_e in _ent_sl.items():
+                                if _sk_e in _cl_sl:
+                                    _cl_sl[_sk_e] = _widen_be(_sv_e, (_vma_sl[_vv] or {}).get(_sk_e), _cl_sl[_sk_e])
+                            _edge_vsl = _cl_sl
+                        if _vma_r[_vv] is None:
+                            _vma_r[_vv] = _edge_vrt
+                            _vma_sl[_vv] = dict(_edge_vsl)
+                            _vq.append(_vv)
+                        else:
+                            _jr = tuple(_vma_join(_vma_r[_vv][k], _edge_vrt[k]) for k in range(14))
+                            _jsl = dict(_vma_sl[_vv])
+                            _sl_ch = False
+                            for _sk_v in list(_jsl.keys()):
+                                if _sk_v not in _edge_vsl:
+                                    del _jsl[_sk_v]
+                                    _sl_ch = True
+                                else:
+                                    _jv = _vma_join(_jsl[_sk_v], _edge_vsl[_sk_v])
+                                    if _jv != _jsl[_sk_v]:
+                                        _jsl[_sk_v] = _jv
+                                        _sl_ch = True
+                            if _jr != _vma_r[_vv] or _sl_ch:
+                                _vma_r[_vv] = _jr
+                                _vma_sl[_vv] = _jsl
+                                _vq.append(_vv)
+
+                for _u_ms, _s_addrs, _sz_ms in _ms_cands:
+                    # Collect all nodes reachable after _u_ms
+                    _after_ms = set()
+                    _dq_m = deque(lp_cfg_succs[_u_ms])
+                    while _dq_m:
+                        _xm = _dq_m.popleft()
+                        if _xm in _after_ms or not reachable[_xm] or is_data[_xm]:
+                            continue
+                        _after_ms.add(_xm)
+                        for _ym in lp_cfg_succs[_xm]:
+                            if _ym not in _after_ms:
+                                _dq_m.append(_ym)
+                    # Find candidate counter increment stores `[rBase_in_S, #off]` where rNew = rOld + 1
+                    _cand_offs = {}  # off -> (u_inc, K_cap)
+                    for _ui in _after_ms:
+                        if not insn_is_store[_ui] or ((lp_cfg_dom[_ui] >> _u_ms) & 1) == 0:
+                            continue
+                        _, _, _ii, _oi, _, _, _, _ci, _, _mi = parsed_insns[_ui]
+                        if not (RE_STR32.match(_ii) and is_uncond(_ci) and _mi and _mi["off_kind"] == "imm" and _mi["wb_kind"] is None):
+                            continue
+                        _rbi = _mi["base"]
+                        _offi = _mi["disp"]
+                        if _rbi not in REG_IDX or not (0 <= _offi <= _sz_ms - 4):
+                            continue
+                        _rvbi = val_in[_ui][REG_IDX[_rbi]]
+                        if _rvbi.has_unresolved or _rvbi.const_vals != _s_addrs:
+                            continue
+                        _rnew = _mi["pre_regs"][0]
+                        # Trace straight-line back up to 4 insns for `add rNew, rOld, #1`
+                        _rold = None
+                        for _ka in range(_ui - 1, max(-1, _ui - 5), -1):
+                            if _ka not in _after_ms or any(pr != _ka for pr in rev_succs_lp[_ka + 1]):
+                                break
+                            _, _, _ika, _oka, _, _, _cka, _wrka, _ = parsed_insns[_ka][0:1] + (None,) + parsed_insns[_ka][2:4] + (None, None) + parsed_insns[_ka][7:9] + (None,)
+                            if _rnew in _wrka:
+                                if is_uncond(_cka) and RE_ADD.match(_ika):
+                                    _ma3 = RE_ALU_IMM.match(_oka)
+                                    if _ma3 and norm_reg(_ma3.group(1)) == _rnew and int(_ma3.group(3), 0) == 1:
+                                        _rold = norm_reg(_ma3.group(2))
+                                break
+                        if _rold is None or _rold not in REG_IDX:
+                            continue
+                        # Find dominating guard `cmp rOld, #K` + exit branch (direct beq OR `orreq rF,rF,#1; cmp rF,#0; bne`)
+                        _k_cap = None
+                        for _ug in _after_ms:
+                            if ((lp_cfg_dom[_ui] >> _ug) & 1) == 0 or _ug == _ui or _ug < 1:
+                                continue
+                            _, _, _ig, _og, _, _, _, _cg, _, _ = parsed_insns[_ug]
+                            if not RE_BRANCH.match(_ig) or _cg not in ("eq", "ne"):
+                                continue
+                            if _ug + 1 >= n or ((lp_cfg_dom[_ui] >> (_ug + 1)) & 1) == 0:
+                                continue
+                            if _cg == "eq" and RE_CMP.match(parsed_insns[_ug - 1][2]) and is_uncond(parsed_insns[_ug - 1][7]):
+                                _mcg = RE_CMP_ANY_IMM.match(parsed_insns[_ug - 1][3])
+                                if _mcg and norm_reg(_mcg.group(1)) == _rold and 1 <= int(_mcg.group(2), 0) <= 4096:
+                                    _k_cap = int(_mcg.group(2), 0)
+                                    break
+                            elif _cg == "ne" and _ug >= 3:
+                                _ic1, _oc1, _cc1 = parsed_insns[_ug - 1][2], parsed_insns[_ug - 1][3], parsed_insns[_ug - 1][7]
+                                _ic2, _oc2, _cc2 = parsed_insns[_ug - 2][2], parsed_insns[_ug - 2][3], parsed_insns[_ug - 2][7]
+                                _ic3, _oc3, _cc3 = parsed_insns[_ug - 3][2], parsed_insns[_ug - 3][3], parsed_insns[_ug - 3][7]
+                                _mc1 = RE_CMP_ANY_IMM.match(_oc1) if (RE_CMP.match(_ic1) and is_uncond(_cc1)) else None
+                                _mo2 = RE_ALU_IMM.match(_oc2) if (RE_ORR.match(_ic2) and _cc2 == "eq") else None
+                                _mc3 = RE_CMP_ANY_IMM.match(_oc3) if (RE_CMP.match(_ic3) and is_uncond(_cc3)) else None
+                                if (
+                                    _mc1 and int(_mc1.group(2), 0) == 0
+                                    and _mo2 and norm_reg(_mo2.group(1)) == norm_reg(_mc1.group(1))
+                                    and norm_reg(_mo2.group(2)) == norm_reg(_mc1.group(1))
+                                    and int(_mo2.group(3), 0) != 0
+                                    and _mc3 and norm_reg(_mc3.group(1)) == _rold
+                                    and 1 <= int(_mc3.group(2), 0) <= 4096
+                                ):
+                                    if all(not any(pr != kk - 1 for pr in rev_succs_lp[kk]) for kk in (_ug - 2, _ug - 1, _ug)):
+                                        _k_cap = int(_mc3.group(2), 0)
+                                        break
+                        if _k_cap is None:
+                            continue
+                        # Verify rOld was loaded from `[rB_S, #_offi]` and never overwritten before _ui
+                        _ld_ok = False
+                        for _ul in _after_ms:
+                            if ((lp_cfg_dom[_ui] >> _ul) & 1) == 0 or _ul >= _ui:
+                                continue
+                            _, _, _il, _ol, _, _, _, _cl, _, _ml = parsed_insns[_ul]
+                            if RE_LDR32.match(_il) and is_uncond(_cl) and _ml and _ml["off_kind"] == "imm" and _ml["wb_kind"] is None and _ml["pre_regs"][0] == _rold and _ml["disp"] == _offi:
+                                _rbl = _ml["base"]
+                                if _rbl in REG_IDX and not val_in[_ul][REG_IDX[_rbl]].has_unresolved and val_in[_ul][REG_IDX[_rbl]].const_vals == _s_addrs:
+                                    # Check no node on any path from _ul to _ui writes _rold (backward BFS from _ui stopping at _ul)
+                                    _rold_dirty = False
+                                    _dq_r = deque(rev_succs_lp[_ui])
+                                    _seen_r = {_ui}
+                                    while _dq_r:
+                                        _xr = _dq_r.popleft()
+                                        if _xr == _ul or _xr in _seen_r or not reachable[_xr] or is_data[_xr]:
+                                            continue
+                                        _seen_r.add(_xr)
+                                        if _rold in parsed_insns[_xr][8] or (RE_BL.match(parsed_insns[_xr][2]) and _rold in CALL_CLOBBER_NO_LR):
+                                            _rold_dirty = True
+                                            break
+                                        for _yr in rev_succs_lp[_xr]:
+                                            if _yr not in _seen_r:
+                                                _dq_r.append(_yr)
+                                    if not _rold_dirty:
+                                        _ld_ok = True
+                                        break
+                        if _ld_ok and _offi not in _cand_offs:
+                            _cand_offs[_offi] = (_ui, _k_cap)
+
+                    # Audit each candidate offset for complete write-disjointness after _u_ms
+                    for _off_c, (_u_inc_c, _k_cap_c) in _cand_offs.items():
+                        _tgts = tuple(sorted(_a + _off_c for _a in _s_addrs))
+
+                        def _ivs_disj(_ivs_t) -> bool:
+                            if _ivs_t in ("STACK", "ERRNO"):
+                                return True
+                            if not isinstance(_ivs_t, tuple):
+                                return False
+                            for _vl, _vh in _ivs_t:
+                                for _ta in _tgts:
+                                    if _vl < _ta + 4 and _vh > _ta:
+                                        return False
+                            return True
+
+                        _all_disj = True
+                        for _ux in _after_ms:
+                            if _ux == _u_inc_c or _ux == _u_ms:
+                                continue
+                            _ax, _, _ix, _ox, _, _szx, _, _cx, _, _mx = parsed_insns[_ux]
+                            if insn_is_store[_ux]:
+                                if _mx and _mx["base"] == "r13":
+                                    continue
+                                _rb_x = _mx["base"] if _mx else (norm_reg(RE_FIRST_REG.match(_ox).group(1)) if RE_FIRST_REG.match(_ox) else None)
+                                if _rb_x == "r13" or (_rb_x in REG_IDX and val_in[_ux][REG_IDX[_rb_x]].is_stack_ptr()):
+                                    continue
+                                if _vma_r[_ux] is None or _rb_x not in REG_IDX:
+                                    _all_disj = False
+                                    break
+                                _bv_x = _vma_r[_ux][REG_IDX[_rb_x]]
+                                if _bv_x in ("STACK", "ERRNO"):
+                                    continue
+                                if not isinstance(_bv_x, tuple) or _mx is None:
+                                    _all_disj = False
+                                    break
+                                _wsz_x = 8 if (RE_STRD.match(_ix) or _ix.startswith("vstr")) else (1 if _ix.startswith("strb") else (2 if _ix.startswith("strh") else 4))
+                                if _mx["off_kind"] == "imm":
+                                    _dx = 0 if _mx["wb_kind"] == "post_imm" else _mx["disp"]
+                                    _wivs = _vma_shift(_bv_x, _dx, _dx + _wsz_x)
+                                elif _mx["off_kind"] == "reg" and _mx["idx_reg"] in REG_IDX:
+                                    _ibi_x = val_in[_ux][REG_IDX[_mx["idx_reg"]]].int_bounds
+                                    _sh_x = 0 if not _mx["shifted"] else (_mx["shift_imm"] if _mx["shift_kind"] == "lsl" else None)
+                                    if is_finite_ib(_ibi_x) and _sh_x is not None and 0 <= _sh_x <= 4:
+                                        _olx, _ohx = _ibi_x[0] << _sh_x, _ibi_x[1] << _sh_x
+                                        _wivs = _vma_shift(_bv_x, -_ohx, -_olx + _wsz_x) if _mx["neg_idx"] else _vma_shift(_bv_x, _olx, _ohx + _wsz_x)
+                                    else:
+                                        _wivs = "TOP"
+                                else:
+                                    _wivs = "TOP"
+                                if not _ivs_disj(_wivs):
+                                    _all_disj = False
+                                    break
+                            elif RE_BL.match(_ix) or RE_BLX.match(_ix) or RE_SVC.match(_ix):
+                                if _ux in local_bl_indices:
+                                    _all_disj = False
+                                    break
+                                _cs_x = get_external_call_sym(_ux, _ax, _ox, _szx)
+                                if not _cs_x:
+                                    _all_disj = False
+                                    break
+                                if _cs_x in confirmed_readonly_syms or _cs_x in confirmed_noreturn_syms:
+                                    continue
+                                _st_x = val_in[_ux]
+                                _vr_x = _vma_r[_ux]
+                                _vsl_x = _vma_sl[_ux] or {}
+                                _du_x = depths_in[_ux]
+                                if _vr_x is None:
+                                    _all_disj = False
+                                    break
+                                _is_el_x = (_cs_x not in confirmed_returning_syms)
+                                if _is_el_x and _cs_x in ("memset", "memcpy", "memmove"):
+                                    _dv_x = "STACK" if _st_x[0].is_stack_ptr() else _vr_x[0]
+                                    if _dv_x in ("STACK", "ERRNO"):
+                                        continue
+                                    if _st_x[2].int_bounds is not None and 0 <= _st_x[2].int_bounds[0] <= _st_x[2].int_bounds[1] <= 65536:
+                                        if _ivs_disj(_vma_shift(_dv_x, 0, _st_x[2].int_bounds[1])):
+                                            continue
+                                    _all_disj = False
+                                    break
+                                if _is_el_x and _cs_x == "strcpy":
+                                    _dv_x = "STACK" if _st_x[0].is_stack_ptr() else _vr_x[0]
+                                    if _dv_x in ("STACK", "ERRNO"):
+                                        continue
+                                    _ro_max = None
+                                    if not _st_x[1].has_unresolved and _st_x[1].const_vals is not TOP_SET and _st_x[1].const_vals and len(_st_x[1].const_vals) <= 4:
+                                        _all_ro_ok = True
+                                        for _v_s in _st_x[1].const_vals:
+                                            _cs_ro = _read_rodata_cstr(make_val(const_vals=frozenset({_v_s})))
+                                            if _cs_ro is None:
+                                                _all_ro_ok = False
+                                                break
+                                            _ro_max = len(_cs_ro) if _ro_max is None else max(_ro_max, len(_cs_ro))
+                                        if not _all_ro_ok:
+                                            _ro_max = None
+                                    if _ro_max is not None and _ivs_disj(_vma_shift(_dv_x, 0, _ro_max + 1)):
+                                        continue
+                                    _all_disj = False
+                                    break
+                                _sum_x = arg_write_summary.get(_cs_x)
+                                if _sum_x is None:
+                                    _all_disj = False
+                                    break
+                                _aw_x, _gw_x, _, _ = _sum_x
+                                if _gw_x == "ANY" or (_gw_x is not None and _gw_x[0] == "VMAS" and not _ivs_disj(_gw_x[1])):
+                                    _all_disj = False
+                                    break
+                                _c_ok_x = True
+                                _arg_vs_x = [
+                                    ("STACK" if _st_x[k].is_stack_ptr() else _vr_x[k]) for k in range(4)
+                                ] + [
+                                    _vsl_x.get(_du_x - 4 * _sk_x, "TOP") if _du_x != AMBIGUOUS_DEPTH else "TOP"
+                                    for _sk_x in range(4)
+                                ] + ["TOP"]
+                                for _ak_x in range(9):
+                                    _ef_x = _aw_x[_ak_x]
+                                    if _ef_x is None:
+                                        continue
+                                    _av_x = _arg_vs_x[_ak_x]
+                                    if _av_x in ("STACK", "ERRNO"):
+                                        continue
+                                    if _ef_x in ("ANY", "NONNEG"):
+                                        _c_ok_x = False
+                                        break
+                                    if _ef_x[0] == "OFFS":
+                                        for _olo_x, _ohi_x in _ef_x[1]:
+                                            if not _ivs_disj(_vma_shift(_av_x, _olo_x, _ohi_x)):
+                                                _c_ok_x = False
+                                                break
+                                    elif _ef_x[0] == "LEN_ARG":
+                                        _lk_x = _ef_x[1]
+                                        _lib_x = _st_x[_lk_x].int_bounds if _lk_x < 4 else None
+                                        if _lib_x is None and _lk_x < 4 and isinstance(_vr_x[_lk_x], tuple) and _vr_x[_lk_x] and _vr_x[_lk_x][0] == "INT":
+                                            _lib_x = (_vr_x[_lk_x][1], _vr_x[_lk_x][2])
+                                        if _lib_x is None or not (0 <= _lib_x[0] <= _lib_x[1] <= 65536) or not _ivs_disj(_vma_shift(_av_x, 0, _lib_x[1])):
+                                            _c_ok_x = False
+                                            break
+                                    else:
+                                        _c_ok_x = False
+                                        break
+                                    if not _c_ok_x:
+                                        break
+                                if not _c_ok_x:
+                                    _all_disj = False
+                                    break
+                        if _all_disj:
+                            for _ul_f in _after_ms:
+                                if ((lp_cfg_dom[_ul_f] >> _u_ms) & 1) == 0:
+                                    continue
+                                _, _, _ilf, _, _, _, _, _, _, _mlf = parsed_insns[_ul_f]
+                                if RE_LDR32.match(_ilf) and _mlf and _mlf["off_kind"] == "imm" and _mlf["wb_kind"] is None and _mlf["disp"] == _off_c:
+                                    _rblf = _mlf["base"]
+                                    if _rblf in REG_IDX and not val_in[_ul_f][REG_IDX[_rblf]].has_unresolved and val_in[_ul_f][REG_IDX[_rblf]].const_vals == _s_addrs:
+                                        if proved_static_field_bounds.get(_ul_f) != (0, _k_cap_c):
+                                            proved_static_field_bounds[_ul_f] = (0, _k_cap_c)
+                                            sf_grew = True
+
+        # Sound Upward Guarded Spilled-Slot Counter Prover (on demand when saw_lr_poison):
+        # Proves a zero-initialized spilled slot incremented solely by +1 behind a dominating
+        # loop-exiting upper bound `cmp rG, #K; b<cc> exit` stays in [0, K-1] (or [0, K]) at u_ld;
+        # all deferred stores in body_lp are re-audited post-convergence via guarded_slot_meta.
+        gsl_grew = False
+        if (saw_lr_poison or iter_clobbered_saved) and not eb_grew and not hb_grew and not sf_grew:
+            for hdr_lp, b_edges_t, body_lp, pre_preds_lp in cand_loops_lp:
+                if depths_in[hdr_lp] == AMBIGUOUS_DEPTH:
+                    continue
+                _pre_sl_gs = [_edge_full_for_loop(pr_x, hdr_lp)[1] for pr_x in pre_preds_lp]
+                _cand_inc_slots = {}
+                for _ub_g in body_lp:
+                    if not reachable[_ub_g] or is_data[_ub_g] or depths_in[_ub_g] == AMBIGUOUS_DEPTH:
+                        continue
+                    _, _, _ig, _og, _, _, _, _cg, _, _mg = parsed_insns[_ub_g]
+                    if RE_STR32.match(_ig) and is_uncond(_cg) and _mg and _mg["base"] == "r13" and _mg["off_kind"] == "imm" and _mg["wb_kind"] is None:
+                        _sd_g = depths_in[_ub_g] - _mg["disp"]
+                        _cand_inc_slots.setdefault(_sd_g, []).append(_ub_g)
+                for _sd_c, _wr_list in _cand_inc_slots.items():
+                    if len(_wr_list) != 1 or (hdr_lp, _sd_c) in rejected_guarded_slots:
+                        continue
+                    _pre_zero_ok = True
+                    for _psl in _pre_sl_gs:
+                        _s_ent = _psl.get(_sd_c)
+                        if _s_ent is not None and _s_ent[0] == (0, 0):
+                            continue
+                        if "Z" in _psl and _zrange_covers(_psl["Z"], _sd_c - 4, _sd_c):
+                            continue
+                        _pre_zero_ok = False
+                        break
+                    if not _pre_zero_ok:
+                        continue
+                    _u_inc = _wr_list[0]
+                    _r_new = parsed_insns[_u_inc][9]["pre_regs"][0]
+                    if _r_new not in REG_IDX:
+                        continue
+                    _u_add, _r_old = None, None
+                    _k_g = _u_inc - 1
+                    for _ in range(8):
+                        if _k_g < 0 or _k_g not in body_lp or is_data[_k_g] or depths_in[_k_g] == AMBIGUOUS_DEPTH:
+                            break
+                        if any(_pr != _k_g for _pr in rev_succs_lp[_k_g + 1] if reachable[_pr]):
+                            break
+                        _, _, _ik, _ok, _, _, _, _ck, _wrk, _mk = parsed_insns[_k_g]
+                        if RE_BL.match(_ik) or RE_BLX.match(_ik) or RE_SVC.match(_ik) or RE_BRANCH.match(_ik) or RE_CBZ.match(_ik) or RE_BX.match(_ik):
+                            break
+                        if RE_ADD.match(_ik) and is_uncond(_ck):
+                            _ma_g = RE_ALU_IMM.match(_ok)
+                            _m2_g = RE_MOV_IMM.match(_ok) if not _ma_g else None
+                            if _ma_g and norm_reg(_ma_g.group(1)) == _r_new and int(_ma_g.group(3), 0) == 1:
+                                _u_add = _k_g
+                                _r_old = norm_reg(_ma_g.group(2))
+                                break
+                            if _m2_g and norm_reg(_m2_g.group(1)) == _r_new and int(_m2_g.group(2), 0) == 1:
+                                _u_add = _k_g
+                                _r_old = _r_new
+                                break
+                        if _r_new in _wrk:
+                            break
+                        _k_g -= 1
+                    if _u_add is None or _r_old not in REG_IDX:
+                        continue
+                    _u_ld = None
+                    _k_g = _u_add - 1
+                    for _ in range(8):
+                        if _k_g < 0 or _k_g not in body_lp or is_data[_k_g] or depths_in[_k_g] == AMBIGUOUS_DEPTH:
+                            break
+                        if any(_pr != _k_g for _pr in rev_succs_lp[_k_g + 1] if reachable[_pr]):
+                            break
+                        _, _, _ik, _ok, _, _, _, _ck, _wrk, _mk = parsed_insns[_k_g]
+                        if RE_BL.match(_ik) or RE_BLX.match(_ik) or RE_SVC.match(_ik) or RE_BRANCH.match(_ik) or RE_CBZ.match(_ik) or RE_BX.match(_ik):
+                            break
+                        if RE_LDR32.match(_ik) and is_uncond(_ck) and _mk and _mk["base"] == "r13" and _mk["off_kind"] == "imm" and _mk["wb_kind"] is None and _mk["pre_regs"][0] == _r_old and depths_in[_k_g] - _mk["disp"] == _sd_c:
+                            _u_ld = _k_g
+                            break
+                        if _r_old in _wrk:
+                            break
+                        _k_g -= 1
+                    if _u_ld is None:
+                        continue
+                    _body_ok = True
+                    for _ub_c in body_lp:
+                        if not reachable[_ub_c] or is_data[_ub_c] or _ub_c == _u_inc:
+                            continue
+                        _, _, _ic, _oc, _, _, _, _cc, _, _mc = parsed_insns[_ub_c]
+                        if RE_BL.match(_ic) or RE_BLX.match(_ic) or RE_SVC.match(_ic):
+                            if _call_may_clobber_slot(_ub_c, _sd_c):
+                                _body_ok = False
+                                break
+                        elif insn_is_store[_ub_c]:
+                            _ivs_c = store_stack_interval(_ub_c, _ic, _oc, _mc, depths_in[_ub_c], fp_depths_at(_ub_c), val_in[_ub_c], loop_ctx=None)
+                            if _ivs_c is None and not is_uncond(_cc):
+                                _ivs_c = eval_predicated_store_interval(_ub_c, _ic, _oc, _mc, depths_in[_ub_c], fp_depths_at(_ub_c), loop_ctx=None)
+                            if _ivs_c is not None and any(_lo_c < _sd_c and _hi_c > _sd_c - 4 for _lo_c, _hi_c in _ivs_c):
+                                _body_ok = False
+                                break
+                    if not _body_ok:
+                        continue
+                    _best_max = None
+                    for _u_br in body_lp:
+                        if _u_br == _u_ld or ((lp_cfg_dom[_u_ld] >> _u_br) & 1) == 0:
+                            continue
+                        if _u_br < 2 or is_data[_u_br]:
+                            continue
+                        _, _, _ibr, _obr, _, _, _, _cbr, _, _ = parsed_insns[_u_br]
+                        if not RE_BRANCH.match(_ibr) or is_uncond(_cbr):
+                            continue
+                        if any(_pr != _u_br - 1 for _pr in rev_succs_lp[_u_br] if reachable[_pr]):
+                            continue
+                        _tgts_br = direct_targets[_u_br]
+                        if len(_tgts_br) != 1:
+                            continue
+                        _tgt_br = next(iter(_tgts_br))
+                        _ft_br = _u_br + 1
+                        _stay_cc = None
+                        if _tgt_br not in body_lp and _ft_br in body_lp:
+                            _stay_cc = INVERT_COND.get(_cbr)
+                        elif _tgt_br in body_lp and _ft_br not in body_lp:
+                            _stay_cc = _cbr
+                        if _stay_cc not in ("ne", "lt", "lo", "cc", "le", "ls"):
+                            continue
+                        _u_cmp = _u_br - 1
+                        if _u_cmp not in body_lp or is_data[_u_cmp]:
+                            continue
+                        _, _, _icmp, _ocmp, _, _, _, _ccmp, _, _ = parsed_insns[_u_cmp]
+                        if not (RE_CMP.match(_icmp) and is_uncond(_ccmp)):
+                            continue
+                        _mcmp = RE_CMP_IMM.match(_ocmp)
+                        if not _mcmp:
+                            continue
+                        _rg_c = norm_reg(_mcmp.group(1))
+                        _k_val = int(_mcmp.group(2), 0)
+                        if not (1 <= _k_val <= 4096):
+                            continue
+                        _gld_ok = False
+                        _kg2 = _u_cmp - 1
+                        for _ in range(6):
+                            if _kg2 < 0 or _kg2 not in body_lp or is_data[_kg2] or depths_in[_kg2] == AMBIGUOUS_DEPTH:
+                                break
+                            if _kg2 == _u_inc or any(_pr != _kg2 for _pr in rev_succs_lp[_kg2 + 1] if reachable[_pr]):
+                                break
+                            _, _, _ik2, _, _, _, _, _ck2, _wrk2, _mk2 = parsed_insns[_kg2]
+                            if RE_BL.match(_ik2) or RE_BLX.match(_ik2) or RE_SVC.match(_ik2) or RE_BRANCH.match(_ik2) or RE_CBZ.match(_ik2) or RE_BX.match(_ik2):
+                                break
+                            if RE_LDR32.match(_ik2) and is_uncond(_ck2) and _mk2 and _mk2["base"] == "r13" and _mk2["off_kind"] == "imm" and _mk2["wb_kind"] is None and _mk2["pre_regs"][0] == _rg_c and depths_in[_kg2] - _mk2["disp"] == _sd_c:
+                                _gld_ok = True
+                                break
+                            if _rg_c in _wrk2:
+                                break
+                            _kg2 -= 1
+                        if not _gld_ok:
+                            continue
+                        _vis_chk = {_u_inc}
+                        _dq_chk = deque([_u_inc])
+                        _bypass_guard = False
+                        while _dq_chk:
+                            _uc2 = _dq_chk.popleft()
+                            for _vc2 in lp_cfg_succs[_uc2]:
+                                if _vc2 == _u_ld:
+                                    _bypass_guard = True
+                                    break
+                                if _vc2 in body_lp and _vc2 != _u_br and _vc2 not in _vis_chk:
+                                    _vis_chk.add(_vc2)
+                                    _dq_chk.append(_vc2)
+                            if _bypass_guard:
+                                break
+                        if _bypass_guard:
+                            continue
+                        _ld_hi = (_k_val - 1) if _stay_cc in ("ne", "lt", "lo", "cc") else _k_val
+                        if _ld_hi >= 0 and (_best_max is None or _ld_hi < _best_max):
+                            _best_max = _ld_hi
+                    if _best_max is not None:
+                        _new_bnd = (0, _best_max)
+                        if proved_guarded_slot_loads.get(_u_ld) != _new_bnd:
+                            proved_guarded_slot_loads[_u_ld] = _new_bnd
+                            guarded_slot_meta[(hdr_lp, _sd_c)] = (frozenset(body_lp), _u_inc, frozenset((_u_ld,)))
+                            gsl_grew = True
+
+        if eb_grew or hb_grew or sf_grew or gsl_grew:
             restart_needed = True
         elif saw_lr_poison:
             new_poisoned_lr = True
 
         if new_D_lr != known_D_lr or new_poisoned_lr != poisoned_lr:
+            _lr_changed = (new_D_lr != known_D_lr)
+            _pois_changed = (new_poisoned_lr != poisoned_lr)
             known_D_lr = new_D_lr
             poisoned_lr = new_poisoned_lr
-            restart_needed = True
+            if _pois_changed or (_lr_changed and fn_loads_lr_from_stack):
+                restart_needed = True
 
         # (2) Detect writable data table mutations via reachable stores
         new_mutated = set(mutated_tables)
@@ -10540,9 +14878,15 @@ def analyze_function(
         final_target_indices = set()
         for u in range(n):
             for v in dyn_succs[u]:
-                if v != u + 1 or v in direct_targets[u] or v in resolved_targets[u] or (
-                    is_lr_jump[u] or non_lr_reg_jump[u] is not None or non_inline_ldr_pc[u] is not None
-                    or reg_blx_target[u] is not None or other_indirect_pc[u]
+                if (
+                    v != u + 1
+                    or v in direct_targets[u]
+                    or v in resolved_targets[u]
+                    or v in blx_resolved_edges[u]
+                    or (is_lr_jump[u] and val_in[u] is not None and v in val_in[u][13].code_ptrs)
+                    or (non_lr_reg_jump[u] is not None and is_uncond_term[u])
+                    or (non_inline_ldr_pc[u] is not None and is_uncond_term[u])
+                    or other_indirect_pc[u]
                 ):
                     final_target_indices.add(v)
 
@@ -10569,10 +14913,22 @@ def analyze_function(
         full_cfg_for_fp = build_static_succs(extra_succs=dyn_succs, uncond_term_override=is_uncond_term)
         full_dom_fp, _ = compute_dominators(n, full_cfg_for_fp, is_data, 0)
         for fp_r, idx_s, idx_rs, idx_tm in fp_epilogue_windows:
+            dom_rs_m = full_dom_fp[idx_rs]
+            dom_viol = (
+                (dom_rs_m != 0 and ((dom_rs_m >> idx_s) & 1) == 0)
+                or (dom_rs_m == 0 and not restart_needed)
+            )
             if (
                 any(k in final_target_indices for k in range(1, idx_s + 1))
                 or any(k in final_target_indices for k in range(idx_rs + 1, idx_tm + 1))
-                or ((full_dom_fp[idx_rs] >> idx_s) & 1) == 0
+                or dom_viol
+            ):
+                newly_banned_fp.add(fp_r)
+        for fp_r, idx_s, k_pop in fp_pop_dom_checks:
+            dom_pk_m = full_dom_fp[k_pop]
+            if (
+                (dom_pk_m != 0 and ((dom_pk_m >> idx_s) & 1) == 0)
+                or (dom_pk_m == 0 and not restart_needed)
             ):
                 newly_banned_fp.add(fp_r)
         if newly_banned_fp - banned_fp_regs:
@@ -10584,9 +14940,10 @@ def analyze_function(
                 verified_fp_setups,
                 fp_ind_tail_terms,
                 fp_epilogue_windows,
+                fp_pop_dom_checks,
                 fp_adj_overrides,
                 cur_dom_masks,
-            ) = run_pass_0f(base_target_indices | final_target_indices, banned_fp_regs, full_cfg_for_fp)
+            ) = run_pass_0f(base_target_indices | final_target_indices, banned_fp_regs, full_cfg_for_fp, defer_unreach_dom=False)
             for idx_r in old_restores - set(valid_fp_restores.keys()):
                 raise SystemExit(
                     f"ERROR: Frame-pointer epilogue dominance violated in {fn_id} "
@@ -10820,7 +15177,7 @@ def analyze_function(
                     f"at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
                 )
 
-        # Gate D: bx[<cc>] rT / mov[<cc>] pc, rT (rT != lr) (Items 1, 4, 5)
+        # Gate D: bx[<cc>] rT / mov[<cc>] pc, rT (rT != lr) (Items 1, 4, 5, FP-3a)
         if non_lr_reg_jump[u] is not None:
             if not is_reach_u:
                 raise SystemExit(
@@ -10828,46 +15185,55 @@ def analyze_function(
                     f"in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
                 )
             treg, _ = non_lr_reg_jump[u]
-            rv_t = st_u_gate[REG_IDX[treg]] if treg in REG_IDX else VAL_UNRES
-            if rv_t.has_restored_lr and poisoned_lr:
-                raise SystemExit(
-                    f"ERROR: Indirect PC jump via poisoned LR slot in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
-                )
-            if not rv_t.is_pure_code_ptr():
-                if d_out_u > 0 or alloc_bytes[u] > 0:
+            st_d_eff = st_u_gate
+            gate_d_dead = False
+            if is_cond_u:
+                sim_d = simulate_predicated_window(u, cond_u, require_refinement=False)
+                if sim_d == "DEAD":
+                    gate_d_dead = True
+                elif sim_d is not None:
+                    st_d_eff = sim_d[0]
+            if not gate_d_dead:
+                rv_t = st_d_eff[REG_IDX[treg]] if treg in REG_IDX else VAL_UNRES
+                if rv_t.has_restored_lr and poisoned_lr:
                     raise SystemExit(
-                        f"ERROR: Unresolved indirect PC jump with active non-zero stack frame "
-                        f"({d_out_u}B) in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
+                        f"ERROR: Indirect PC jump via poisoned LR slot in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
                     )
-                if rv_t.has_unresolved and rv_t.code_ptrs:
-                    raise SystemExit(
-                        f"ERROR: Hybrid/writable/unguarded indirect code-pointer jump "
-                        f"in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
-                    )
-                # Item 4: Even at d == 0, reject known static integer/section constant that
-                # is NOT a resolved local code_ptr and NOT a valid external exec symbol!
-                if rv_t.const_vals is TOP_SET or (
-                    rv_t.const_vals and any(
-                        ((v & ~1) not in all_exec_sym_addrs) or (fn_start <= (v & ~1) < fn_end)
-                        for v in set_elems(rv_t.const_vals)
-                    )
-                ):
-                    raise SystemExit(
-                        f"ERROR: Unresolved static-constant indirect PC jump "
-                        f"in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
-                    )
-                if rv_t.has_unresolved and fn_escaped_or_gpr_code_targets:
-                    if (
-                        any(t > 0 for t in fn_escaped_or_gpr_code_targets)
-                        or bool(fn_mem_escaped_code_targets)
-                        or can_reach_self(u)
-                    ):
+                if not rv_t.is_pure_code_ptr():
+                    if d_out_u > 0 or alloc_bytes[u] > 0:
                         raise SystemExit(
-                            f"ERROR: Unresolved indirect jump with escaped/GPR local code target "
+                            f"ERROR: Unresolved indirect PC jump with active non-zero stack frame "
+                            f"({d_out_u}B) in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
+                        )
+                    if rv_t.has_unresolved and rv_t.code_ptrs:
+                        raise SystemExit(
+                            f"ERROR: Hybrid/writable/unguarded indirect code-pointer jump "
                             f"in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
                         )
+                    # Item 4: Even at d == 0, reject known static integer/section constant that
+                    # is NOT a resolved local code_ptr and NOT a valid external exec symbol!
+                    if rv_t.const_vals is TOP_SET or (
+                        rv_t.const_vals and any(
+                            ((v & ~1) not in all_exec_sym_addrs) or (fn_start <= (v & ~1) < fn_end)
+                            for v in set_elems(rv_t.const_vals)
+                        )
+                    ):
+                        raise SystemExit(
+                            f"ERROR: Unresolved static-constant indirect PC jump "
+                            f"in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
+                        )
+                    if rv_t.has_unresolved and fn_escaped_or_gpr_code_targets:
+                        if (
+                            any(t > 0 for t in fn_escaped_or_gpr_code_targets)
+                            or bool(fn_mem_escaped_code_targets)
+                            or can_reach_self(u)
+                        ):
+                            raise SystemExit(
+                                f"ERROR: Unresolved indirect jump with escaped/GPR local code target "
+                                f"in {fn_id} at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
+                            )
 
-        # Gate E: Non-inline ldr[<cc>][.w] pc, [rBase, ...] (Items 1, 5)
+        # Gate E: Non-inline ldr[<cc>][.w] pc, [rBase, ...] (Items 1, 5, FP-3a)
         if non_inline_ldr_pc[u] is not None:
             if not is_reach_u:
                 raise SystemExit(
@@ -10876,13 +15242,53 @@ def analyze_function(
                 )
             mo_l, _ = non_inline_ldr_pc[u]
             rb_l = mo_l["base"]
-            rv_b = st_u_gate[REG_IDX[rb_l]] if rb_l in REG_IDX else VAL_UNRES
-            t_set, unres_b = eval_ldr_pc_base(u, rv_b, mo_l, st_u_gate, cond_u, is_thumb_u)
-            if unres_b or not t_set:
-                raise SystemExit(
-                    f"ERROR: Unresolved non-inline ldr pc jump table in {fn_id} "
-                    f"at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
+            st_e_eff = st_u_gate
+            gate_e_dead = False
+            if is_cond_u:
+                sim_e = simulate_predicated_window(u, cond_u, require_refinement=False)
+                if sim_e == "DEAD":
+                    gate_e_dead = True
+                elif sim_e is not None:
+                    st_e_eff = sim_e[0]
+            if not gate_e_dead:
+                rv_b = st_e_eff[REG_IDX[rb_l]] if rb_l in REG_IDX else VAL_UNRES
+                t_set, unres_b = eval_ldr_pc_base(u, rv_b, mo_l, st_e_eff, cond_u, is_thumb_u)
+                if unres_b or not t_set:
+                    raise SystemExit(
+                        f"ERROR: Unresolved non-inline ldr pc jump table in {fn_id} "
+                        f"at 0x{instrs[u][0]:x} ({ins_raw_u} {ops_u})"
+                    )
+
+    if record_call_sites and observed_calls_out is not None:
+        for u_obs, tgt_obs in record_call_sites:
+            if not (0 <= u_obs < n) or not reachable[u_obs] or val_in[u_obs] is None:
+                observed_calls_out.setdefault(tgt_obs, []).append((u_obs, None, None))
+                continue
+            st_obs = val_in[u_obs]
+            r_obs = []
+            for k_o in range(4):
+                rv_o = st_obs[k_o]
+                cv_o = (
+                    frozenset(rv_o.const_vals)
+                    if (rv_o.const_vals is not TOP_SET and rv_o.const_vals and not rv_o.has_unresolved and len(rv_o.const_vals) <= 8)
+                    else None
                 )
+                r_obs.append((rv_o.int_bounds, cv_o))
+            s_obs = {}
+            d_obs = depths_in[u_obs]
+            sl_obs = slot_in[u_obs]
+            if d_obs != AMBIGUOUS_DEPTH and sl_obs:
+                for sd_o, ent_o in sl_obs.items():
+                    if sd_o == "Z":
+                        _ov_o = _zrange_inter(ent_o, ((d_obs - 1088, d_obs),))
+                        if _ov_o:
+                            s_obs["Z"] = tuple((a_o - d_obs, b_o - d_obs) for a_o, b_o in _ov_o)
+                        continue
+                    ib_o = ent_o[0]
+                    off_o = d_obs - sd_o
+                    if ib_o is not None and 0 <= off_o <= 1088:
+                        s_obs[-off_o] = ib_o
+            observed_calls_out.setdefault(tgt_obs, []).append((u_obs, tuple(r_obs), s_obs))
 
     return max_peak
 
@@ -10953,7 +15359,7 @@ def analyze_elf_noreturn_syms(funcs: list, all_relocs: dict, sym_table: dict) ->
                     mt = re.match(r"^([0-9a-fA-F]+)\b", ops_i)
                     da = (int(mt.group(1), 16) & ~1) if mt else None
                     rel = find_reloc(sec_rmap, a_i, sz_i)
-                    if rel is None and da is not None and f_start <= da < f_end and da in a2i and not is_d[a2i[da]]:
+                    if rel is None and da is not None and f_start <= da < f_end and da in a2i and a2i[da] > 0 and not is_d[a2i[da]]:
                         nodes.append(("loc_call", a2i[da], is_unc, None))
                     else:
                         bs = ""
@@ -11047,12 +15453,4942 @@ def analyze_elf_noreturn_syms(funcs: list, all_relocs: dict, sym_table: dict) ->
     return confirmed_noreturn_syms, confirmed_returning_syms
 
 
+def analyze_elf_readonly_syms(funcs: list, all_relocs: dict, confirmed_noreturn_syms: frozenset) -> frozenset:
+    # Sound whole-ELF proof of local functions that NEVER write outside their own stack frame
+    # (cannot mutate caller stack slots across bl/blx). Never trusts locally-defined functions
+    # spoofing READONLY_LIBC_SYMS unless proved read-only by this fixpoint!
+    fn_groups = {}
+    for sec, fn_addr, fn, instrs in funcs:
+        if sec == ".plt":
+            continue
+        fn_groups.setdefault(fn, []).append((sec, fn_addr, instrs))
+    defined_non_plt = set(fn_groups.keys())
+    # Pre-pass: prove pure leaf functions that ONLY write <= 8B via their incoming 5th stack arg
+    # `[sp_entry + 0]` (e.g., libgcc `__udivmoddi4` storing 64-bit remainder into caller-provided slot).
+    stack_arg0_write8_only = set()
+    for fn_name, inst_list in fn_groups.items():
+        if len(inst_list) != 1:
+            continue
+        sec, fn_addr, instrs = inst_list[0]
+        if not instrs or instrs[0][1].startswith("."):
+            continue
+        f_start = fn_addr & ~1
+        f_end = max(a + sz for a, _, _, _, sz, _ in instrs)
+        a2i = {a: idx_f for idx_f, (a, _, _, _, _, _) in enumerate(instrs)}
+        sec_rmap = all_relocs.get(sec, {})
+        br_tgts_s0 = set()
+        for _aa, _ir, _op, _, _, _ in instrs:
+            if _ir.startswith("."):
+                continue
+            _is = strip_width(_ir)
+            if RE_BRANCH.match(_is) or RE_CBZ.match(_is):
+                _mt = re.search(r",\s*([0-9a-fA-F]+)\b", _op) if RE_CBZ.match(_is) else re.match(r"^([0-9a-fA-F]+)\b", _op)
+                if _mt:
+                    br_tgts_s0.add(int(_mt.group(1), 16) & ~1)
+        d_s0 = 0
+        s0_reg = None
+        s0_ok = True
+        saw_s0_store = False
+        for a_i, ir_i, ops_i, _, sz_i, _ in instrs:
+            if ir_i.startswith("."):
+                continue
+            if a_i in br_tgts_s0:
+                d_s0 = -1
+            ins_i = strip_width(ir_i)
+            unc_s0 = is_uncond(get_insn_cond(ins_i))
+            if RE_PUSH.match(ins_i) or (RE_STM_DEC.match(ins_i) and RE_SP_BANG.match(ops_i) and not RE_STM_DA.match(ins_i)):
+                d_s0 = (d_s0 + count_reg_bytes(ins_i, ops_i)) if (d_s0 >= 0 and unc_s0) else -1
+                continue
+            if RE_POP.match(ins_i) or (RE_LDM.match(ins_i) and not RE_LDM_DEC.match(ins_i) and RE_SP_BANG.match(ops_i)):
+                continue
+            if RE_BL.match(ins_i) or RE_BLX.match(ins_i) or RE_SVC.match(ins_i) or RE_STREX.match(ins_i) or RE_VST_N.match(ins_i) or RE_SRS_DEC.match(ins_i) or RE_SRS_INC.match(ins_i):
+                s0_ok = False
+                break
+            if RE_BX.match(ins_i):
+                _mr0 = RE_REG_ONLY.match(ops_i.strip())
+                if not (_mr0 and norm_reg(_mr0.group(1)) == "r14"):
+                    s0_ok = False
+                    break
+                continue
+            if RE_BRANCH.match(ins_i):
+                _mt0 = re.match(r"^([0-9a-fA-F]+)\b", ops_i)
+                _da0 = (int(_mt0.group(1), 16) & ~1) if _mt0 else None
+                if find_reloc(sec_rmap, a_i, sz_i) is not None or _da0 is None or not (f_start <= _da0 < f_end and _da0 in a2i):
+                    s0_ok = False
+                    break
+                continue
+            if RE_STORE.match(ins_i):
+                if s0_reg is not None and RE_STM_INC.match(ins_i) and "!" not in ops_i.split(",", 1)[0]:
+                    _mfr0 = RE_FIRST_REG.match(ops_i)
+                    if _mfr0 and norm_reg(_mfr0.group(1)) == s0_reg and count_reg_bytes(ins_i, ops_i) <= 8:
+                        saw_s0_store = True
+                        continue
+                s0_ok = False
+                break
+            if RE_LDR32.match(ins_i) and unc_s0 and d_s0 >= 0 and s0_reg is None:
+                _mo0 = parse_mem_op(ops_i)
+                if _mo0 and _mo0["base"] == "r13" and _mo0["off_kind"] == "imm" and _mo0["wb_kind"] is None and _mo0["disp"] == d_s0 and len(_mo0["pre_regs"]) == 1:
+                    s0_reg = _mo0["pre_regs"][0]
+                    continue
+            wr_s0 = insn_written_regs(ins_i, ir_i, ops_i, include_calls=False)
+            if "r13" in wr_s0:
+                d_s0 = -1
+            if s0_reg is not None and s0_reg in wr_s0:
+                s0_ok = False
+                break
+        if s0_ok and saw_s0_store:
+            stack_arg0_write8_only.add(fn_name)
+
+    fn_call_deps = {}
+    for fn_name, inst_list in fn_groups.items():
+        deps = set()
+        ro_ok = True
+        for sec, fn_addr, instrs in inst_list:
+            if not instrs or instrs[0][1].startswith("."):
+                ro_ok = False
+                break
+            f_start = fn_addr & ~1
+            f_end = max(a + sz for a, _, _, _, sz, _ in instrs)
+            a2i = {a: idx_f for idx_f, (a, _, _, _, _, _) in enumerate(instrs)}
+            br_tgts_ro = set()
+            for _aa, _ir, _op, _, _, _ in instrs:
+                if _ir.startswith("."):
+                    continue
+                _is = strip_width(_ir)
+                if RE_BRANCH.match(_is) or RE_CBZ.match(_is):
+                    _mt = re.search(r",\s*([0-9a-fA-F]+)\b", _op) if RE_CBZ.match(_is) else re.match(r"^([0-9a-fA-F]+)\b", _op)
+                    if _mt:
+                        br_tgts_ro.add(int(_mt.group(1), 16) & ~1)
+            sec_rmap = all_relocs.get(sec, {})
+            # Tiny sound CFG BFS tracking (d_ro, r1_own_sp, sp0_own_8b) across intra-function branches
+            m_ro = len(instrs)
+            ro_st = [None] * m_ro  # (d_ro, r1_own_sp, sp0_own_8b)
+            ro_st[0] = (0, False, False)
+            dq_ro = deque([0])
+            in_dq_ro = [False] * m_ro
+            in_dq_ro[0] = True
+            steps_ro = 0
+            max_steps_ro = max(128, 12 * m_ro)
+
+            def _enq_ro(vi: int, st_n: tuple) -> bool:
+                if vi < 0 or vi >= m_ro or instrs[vi][1].startswith("."):
+                    return False
+                old_s = ro_st[vi]
+                if old_s is None:
+                    ro_st[vi] = st_n
+                    if not in_dq_ro[vi]:
+                        in_dq_ro[vi] = True
+                        dq_ro.append(vi)
+                    return True
+                jd = old_s[0] if old_s[0] == st_n[0] else -1
+                js = (jd, old_s[1] and st_n[1], old_s[2] and st_n[2])
+                if js != old_s:
+                    ro_st[vi] = js
+                    if not in_dq_ro[vi]:
+                        in_dq_ro[vi] = True
+                        dq_ro.append(vi)
+                return True
+
+            while dq_ro and ro_ok:
+                steps_ro += 1
+                if steps_ro > max_steps_ro:
+                    ro_ok = False
+                    break
+                u_ro = dq_ro.popleft()
+                in_dq_ro[u_ro] = False
+                d_ro, r1_own_sp, sp0_own_8b = ro_st[u_ro]
+                a_i, ir_i, ops_i, _, sz_i, _ = instrs[u_ro]
+                if ir_i.startswith("."):
+                    ro_ok = False
+                    break
+                ins_i = strip_width(ir_i)
+                unc_ro = is_uncond(get_insn_cond(ins_i))
+                if RE_PUSH.match(ins_i) or RE_VPUSH.match(ins_i):
+                    nsp0 = sp0_own_8b
+                    if RE_PUSH.match(ins_i) and unc_ro and d_ro >= 8:
+                        _prs = sorted_gp_reg_list(ops_i)
+                        nsp0 = bool(_prs and _prs[0] == "r13")
+                    else:
+                        nsp0 = False
+                    nd_r = (d_ro + count_reg_bytes(ins_i, ops_i)) if (d_ro >= 0 and unc_ro) else -1
+                    if not _enq_ro(u_ro + 1, (nd_r, False, nsp0)):
+                        ro_ok = False
+                    if not unc_ro:
+                        _enq_ro(u_ro + 1, (d_ro, r1_own_sp, sp0_own_8b))
+                    continue
+                if (RE_STM_DEC.match(ins_i) or RE_VSTM_DEC.match(ins_i)) and RE_SP_BANG.match(ops_i):
+                    nd_r = (d_ro + count_reg_bytes(ins_i, ops_i)) if (d_ro >= 0 and unc_ro and not RE_STM_DA.match(ins_i)) else -1
+                    if not _enq_ro(u_ro + 1, (nd_r, False, False)):
+                        ro_ok = False
+                    if not unc_ro:
+                        _enq_ro(u_ro + 1, (d_ro, r1_own_sp, sp0_own_8b))
+                    continue
+                if RE_POP.match(ins_i) or RE_VPOP.match(ins_i) or ((RE_LDM.match(ins_i) or RE_VLDM.match(ins_i)) and not (RE_LDM_DEC.match(ins_i) or RE_VLDM_DEC.match(ins_i)) and RE_SP_BANG.match(ops_i)):
+                    rs_ro = sorted_gp_reg_list(ops_i) if (RE_POP.match(ins_i) or RE_LDM.match(ins_i)) else []
+                    if "r15" in rs_ro:
+                        if not unc_ro and not _enq_ro(u_ro + 1, (d_ro, r1_own_sp, sp0_own_8b)):
+                            ro_ok = False
+                        continue
+                    b_ro = count_reg_bytes(ins_i, ops_i)
+                    nd_r = (d_ro - b_ro) if (d_ro >= b_ro and unc_ro) else -1
+                    if not _enq_ro(u_ro + 1, (nd_r, False, False)):
+                        ro_ok = False
+                    if not unc_ro:
+                        _enq_ro(u_ro + 1, (d_ro, r1_own_sp, sp0_own_8b))
+                    continue
+                if RE_STORE.match(ins_i) or RE_STREX.match(ins_i) or RE_VST_N.match(ins_i) or RE_SRS_DEC.match(ins_i) or RE_SRS_INC.match(ins_i):
+                    ro_ok = False
+                    break
+                if RE_SVC.match(ins_i) or RE_TB.match(ins_i) or RE_RFE.match(ins_i):
+                    ro_ok = False
+                    break
+                if RE_BX.match(ins_i):
+                    m_r = RE_REG_ONLY.match(ops_i.strip())
+                    if not (m_r and norm_reg(m_r.group(1)) == "r14"):
+                        ro_ok = False
+                        break
+                    if not unc_ro and not _enq_ro(u_ro + 1, (d_ro, r1_own_sp, sp0_own_8b)):
+                        ro_ok = False
+                    continue
+                mbl = RE_BL.match(ins_i)
+                mblx = RE_BLX.match(ins_i)
+                mbr = RE_BRANCH.match(ins_i)
+                mcbz_r = RE_CBZ.match(ins_i)
+                if mblx and RE_REG_ONLY.match(ops_i.strip()):
+                    ro_ok = False
+                    break
+                if mbl or mblx or mbr or mcbz_r:
+                    mt = re.search(r",\s*([0-9a-fA-F]+)\b", ops_i) if mcbz_r else re.match(r"^([0-9a-fA-F]+)\b", ops_i)
+                    da = (int(mt.group(1), 16) & ~1) if mt else None
+                    rel = find_reloc(sec_rmap, a_i, sz_i)
+                    if (mbr or mcbz_r) and rel is None and da is not None and f_start <= da < f_end and da in a2i:
+                        if not _enq_ro(a2i[da], (d_ro, r1_own_sp, sp0_own_8b)):
+                            ro_ok = False
+                        if not (mbr and unc_ro):
+                            if not _enq_ro(u_ro + 1, (d_ro, r1_own_sp, sp0_own_8b)):
+                                ro_ok = False
+                        continue
+                    bs = ""
+                    if rel is not None:
+                        bs, _ = parse_sym_expr(rel[1])
+                        bs = bs.split("@", 1)[0]
+                    else:
+                        msym = RE_CALL_SYM.search(ops_i)
+                        if msym:
+                            bs = msym.group(1).strip()
+                    if not bs:
+                        ro_ok = False
+                        break
+                    is_own_clk = (bs == "clock_gettime" and bs not in defined_non_plt and r1_own_sp and d_ro >= 8)
+                    is_own_s0 = (bs in stack_arg0_write8_only and sp0_own_8b)
+                    if not is_own_clk and not is_own_s0 and bs != fn_name:
+                        deps.add(bs)
+                    if not (mbr and unc_ro) and not (unc_ro and bs in confirmed_noreturn_syms):
+                        if not _enq_ro(u_ro + 1, (d_ro, False, sp0_own_8b)):
+                            ro_ok = False
+                    continue
+                wr_ro = insn_written_regs(ins_i, ir_i, ops_i, include_calls=False)
+                if "r15" in wr_ro:
+                    if is_ldr_pc_sp_post_ret(ins_i, ops_i):
+                        if not unc_ro and not _enq_ro(u_ro + 1, (d_ro, r1_own_sp, sp0_own_8b)):
+                            ro_ok = False
+                        continue
+                    ro_ok = False
+                    break
+                nd_r, nr1, nsp0 = d_ro, r1_own_sp, sp0_own_8b
+                if "r13" in wr_ro:
+                    nsp0 = False
+                    nr1 = False
+                    if (RE_SUB.match(ins_i) or RE_ADD.match(ins_i)) and unc_ro and d_ro >= 0:
+                        m3s_r = RE_ALU_IMM.match(ops_i)
+                        m2s_r = RE_MOV_IMM.match(ops_i) if not m3s_r else None
+                        im_sp = None
+                        if m3s_r and norm_reg(m3s_r.group(1)) == "r13" and norm_reg(m3s_r.group(2)) == "r13":
+                            im_sp = int(m3s_r.group(3), 0)
+                        elif m2s_r and norm_reg(m2s_r.group(1)) == "r13":
+                            im_sp = int(m2s_r.group(2), 0)
+                        if im_sp is not None:
+                            nd_r = (d_ro + im_sp) if RE_SUB.match(ins_i) else (d_ro - im_sp)
+                            if nd_r < 0:
+                                nd_r = -1
+                        else:
+                            nd_r = -1
+                    else:
+                        nd_r = -1
+                elif "r1" in wr_ro:
+                    nr1 = False
+                    if unc_ro and d_ro >= 8:
+                        if RE_MOV.match(ins_i):
+                            mr_r1 = RE_MOV_REG.match(ops_i)
+                            if mr_r1 and norm_reg(mr_r1.group(1)) == "r1" and norm_reg(mr_r1.group(2)) == "r13":
+                                nr1 = True
+                        elif RE_ADD.match(ins_i):
+                            m3_r1 = RE_ALU_IMM.match(ops_i)
+                            if m3_r1 and norm_reg(m3_r1.group(1)) == "r1" and norm_reg(m3_r1.group(2)) == "r13":
+                                im_r1 = int(m3_r1.group(3), 0)
+                                if 0 <= im_r1 <= d_ro - 8:
+                                    nr1 = True
+                if not _enq_ro(u_ro + 1, (nd_r, nr1, nsp0)):
+                    ro_ok = False
+                if not unc_ro:
+                    _enq_ro(u_ro + 1, (d_ro, r1_own_sp, sp0_own_8b))
+            if not ro_ok:
+                break
+        if ro_ok:
+            fn_call_deps[fn_name] = deps
+    ext_ro = (READONLY_LIBC_SYMS - defined_non_plt) | confirmed_noreturn_syms
+    confirmed_local_ro = set(fn_call_deps.keys())
+    changed = True
+    while changed:
+        changed = False
+        allowed = ext_ro | confirmed_local_ro
+        for fn_name in list(confirmed_local_ro):
+            if not fn_call_deps[fn_name].issubset(allowed):
+                confirmed_local_ro.discard(fn_name)
+                changed = True
+    return frozenset((READONLY_LIBC_SYMS - defined_non_plt) | confirmed_local_ro)
+
+
+def analyze_elf_bss_bounded_fields(
+    funcs: list,
+    sections: dict,
+    sec_sym_ranges: dict,
+    local_objs: set,
+    all_relocs: dict,
+    dyn_relocs: dict,
+    data_sections: list,
+    literal_words: dict,
+    e_type: int,
+    confirmed_readonly_syms: frozenset,
+    callee_live_args: dict | None = None,
+) -> dict:
+    # Sound whole-ELF proof of zero-initialized LOCAL .bss struct-array modulo-ring index fields:
+    # For a LOCAL SHT_NOBITS (.bss) array S=[base, base+size) whose address never escapes to
+    # data sections, relocations, or unknown external calls: if every write overlapping
+    # (base + k*stride + field_off) across ALL functions in the ELF either writes 0 (including
+    # memset(..., 0, ...)) or writes r1 returned by __aeabi_idivmod/__aeabi_uidivmod(prev+1, M)
+    # where prev was loaded from [rBase, #field_off] and 1 <= M <= 65535, then by induction from
+    # ELF .bss zero-initialization, every load from [rBase, #field_off] is proved in [0, M-1].
+    # Returns {(fn_name, ldr_addr): (0, M - 1)}.
+    if e_type == 1:
+        return {}
+    bss_objs = []
+    for sname, (svma, ssize, stype, sflags, _) in sections.items():
+        if stype != "NOBITS" or ssize < 8:
+            continue
+        for val, sym_sz, nm in sec_sym_ranges.get(sname, ()):
+            if nm in local_objs and sym_sz >= 8 and svma <= val and val + sym_sz <= svma + ssize:
+                bss_objs.append((val, val + sym_sz, nm))
+    if not bss_objs:
+        return {}
+    # Reject any .bss object whose address range appears in any data section word or reloc
+    data_words = set()
+    for _, _, sdata in data_sections:
+        for off_w in range(0, len(sdata) - 3, 4):
+            data_words.add(int.from_bytes(sdata[off_w:off_w + 4], "little"))
+    for r_val in dyn_relocs.keys():
+        data_words.add(r_val)
+
+    def _resolve_pc_vmas(sec_f: str, ins_l: list) -> dict:
+        # Maps instruction index i -> (rd, resolved_vma) for `ldr rS, [pc, #d]; ...; add rD, pc, rS`
+        res = {}
+        for i_r, (a_r, ir_r, op_r, _, _, th_r) in enumerate(ins_l):
+            if ir_r.startswith("."):
+                continue
+            is_r = strip_width(ir_r)
+            if not RE_ADD.match(is_r) or not is_uncond(get_insn_cond(is_r)):
+                continue
+            m_pc = RE_ADD_PC_REG_3.match(op_r) or RE_ADD_REG_PC_3.match(op_r) or RE_ADD_REG_PC_2.match(op_r)
+            if not m_pc:
+                continue
+            rd_r = norm_reg(m_pc.group(1))
+            rs_r = norm_reg(m_pc.group(2)) if (RE_ADD_PC_REG_3.match(op_r) or RE_ADD_REG_PC_3.match(op_r)) else rd_r
+            pc_v = ((a_r + 4) & ~3) if th_r else (a_r + 8)
+            for j_r in range(i_r - 1, max(-1, i_r - 9), -1):
+                ja_r, jir_r, jop_r, _, _, jth_r = ins_l[j_r]
+                if jir_r.startswith("."):
+                    break
+                jis_r = strip_width(jir_r)
+                if RE_BRANCH.match(jis_r) or RE_CBZ.match(jis_r) or RE_BL.match(jis_r) or RE_BLX.match(jis_r) or RE_BX.match(jis_r):
+                    break
+                if is_uncond(get_insn_cond(jis_r)) and RE_LDR32.match(jis_r) and RE_LDR_PC.match(jop_r):
+                    mlp_r = RE_LDR_PC.match(jop_r)
+                    if norm_reg(mlp_r.group(1)) == rs_r:
+                        dp_r = int(mlp_r.group(2), 0) if mlp_r.group(2) else 0
+                        la_r = (((ja_r + 4) & ~3) if jth_r else (ja_r + 8)) + dp_r
+                        lv_r = literal_words.get((sec_f, la_r))
+                        if lv_r is not None:
+                            res[i_r] = (rd_r, to_u32(pc_v + lv_r))
+                        break
+                if rs_r in insn_written_regs(jis_r, jir_r, jop_r, include_calls=False):
+                    break
+        return res
+
+    fn_pc_refs = {}
+    obj_ref_fns = {idx_o: set() for idx_o in range(len(bss_objs))}
+    for f_idx, (sec_f, _, fn_f, ins_l) in enumerate(funcs):
+        if sec_f == ".plt":
+            continue
+        pcr = _resolve_pc_vmas(sec_f, ins_l)
+        fn_pc_refs[f_idx] = pcr
+        for _, (_, tv) in pcr.items():
+            for idx_o, (b_lo, b_hi, _) in enumerate(bss_objs):
+                if b_lo <= tv < b_hi:
+                    obj_ref_fns[idx_o].add(f_idx)
+
+    proved_loads = {}
+    for idx_o, (b_lo, b_hi, b_nm) in enumerate(bss_objs):
+        b_sz = b_hi - b_lo
+        ref_fidxs = obj_ref_fns[idx_o]
+        if not ref_fidxs or len(ref_fidxs) > 8:
+            continue
+        if any(b_lo <= dw < b_hi for dw in data_words):
+            continue
+        # Detect candidate modulo-ring update pattern in referencing functions:
+        # `ldr r0, [rBase, #off]` ... `add r0, r0, #1` ... `mov r1, #M` ... `bl __aeabi_idivmod/__aeabi_uidivmod` ... `str r1, [rBase, #off]`
+        cands = []
+        for f_idx in ref_fidxs:
+            _, _, fn_f, ins_l = funcs[f_idx]
+            for i_c, (a_c, ir_c, op_c, _, _, _) in enumerate(ins_l):
+                if ir_c.startswith("."):
+                    continue
+                is_c = strip_width(ir_c)
+                if not RE_BL.match(is_c):
+                    continue
+                ms_c = RE_CALL_SYM.search(op_c)
+                if not ms_c or ms_c.group(1).strip() not in ("__aeabi_idivmod", "__aeabi_uidivmod"):
+                    continue
+                if i_c + 1 >= len(ins_l) or ins_l[i_c + 1][1].startswith("."):
+                    continue
+                is_st = strip_width(ins_l[i_c + 1][1])
+                if not RE_STR32.match(is_st) or not is_uncond(get_insn_cond(is_st)):
+                    continue
+                mo_st = parse_mem_op(ins_l[i_c + 1][2])
+                if not mo_st or mo_st["pre_regs"] != ["r1"] or mo_st["off_kind"] != "imm" or mo_st["wb_kind"] is not None:
+                    continue
+                r_base = mo_st["base"]
+                f_off = mo_st["disp"]
+                if r_base not in REG_IDX or f_off < 0 or (f_off & 3) != 0 or f_off + 4 > b_sz:
+                    continue
+                # Find `mov r1, #M`, `add r0, r0, #1`, and `ldr r0, [rBase, #f_off]` before call
+                m_val = None
+                saw_inc = False
+                ldr_idx = None
+                for k_b in range(i_c - 1, max(-1, i_c - 20), -1):
+                    ka, kir, kop, _, _, _ = ins_l[k_b]
+                    if kir.startswith("."):
+                        break
+                    kis = strip_width(kir)
+                    if RE_BRANCH.match(kis) or RE_CBZ.match(kis) or RE_BL.match(kis) or RE_BLX.match(kis) or RE_BX.match(kis):
+                        break
+                    if r_base in insn_written_regs(kis, kir, kop, include_calls=False):
+                        break
+                    if m_val is None and RE_MOV.match(kis) and is_uncond(get_insn_cond(kis)):
+                        mi_m = RE_MOV_IMM.match(kop)
+                        if mi_m and norm_reg(mi_m.group(1)) == "r1":
+                            iv_m = int(mi_m.group(2), 0)
+                            if 1 <= iv_m <= 65535:
+                                m_val = iv_m
+                    if not saw_inc and RE_ADD.match(kis) and is_uncond(get_insn_cond(kis)):
+                        ma_i = RE_ALU_IMM.match(kop)
+                        if ma_i and norm_reg(ma_i.group(1)) == "r0" and norm_reg(ma_i.group(2)) == "r0" and int(ma_i.group(3), 0) == 1:
+                            saw_inc = True
+                    elif saw_inc and RE_LDR32.match(kis) and is_uncond(get_insn_cond(kis)):
+                        mo_ld = parse_mem_op(kop)
+                        if mo_ld and mo_ld["pre_regs"] == ["r0"] and mo_ld["base"] == r_base and mo_ld["off_kind"] == "imm" and mo_ld["disp"] == f_off:
+                            ldr_idx = k_b
+                            break
+                if m_val is None or ldr_idx is None:
+                    continue
+                # Find stride from `mla rBase, rStr, rIdx, rSym` dominating ldr_idx where rSym == b_lo
+                stride = None
+                pcr_f = fn_pc_refs[f_idx]
+                sym_regs = {rd_p for _, (rd_p, tv_p) in pcr_f.items() if tv_p == b_lo}
+                for k_m in range(ldr_idx - 1, max(-1, ldr_idx - 35), -1):
+                    _, kir, kop, _, _, _ = ins_l[k_m]
+                    if kir.startswith("."):
+                        continue
+                    kis = strip_width(kir)
+                    if RE_MLA.match(kis) and is_uncond(get_insn_cond(kis)):
+                        pts_m = [norm_reg(t.strip()) for t in kop.split(",")]
+                        if len(pts_m) == 4 and pts_m[0] == r_base and pts_m[3] in sym_regs:
+                            r_str = pts_m[1]
+                            for k_s in range(k_m - 1, max(-1, k_m - 10), -1):
+                                _, sir, sop, _, _, _ = ins_l[k_s]
+                                sis = strip_width(sir)
+                                if RE_MOV.match(sis) and is_uncond(get_insn_cond(sis)):
+                                    mi_s = RE_MOV_IMM.match(sop)
+                                    if mi_s and norm_reg(mi_s.group(1)) == r_str:
+                                        sv = int(mi_s.group(2), 0)
+                                        if sv > f_off and sv >= 8 and b_sz % sv == 0:
+                                            stride = sv
+                                        break
+                            if stride is not None:
+                                break
+                if stride is not None:
+                    cands.append((stride, f_off, m_val, f_idx, ldr_idx, i_c + 1, "mod"))
+            # Also detect single-struct .bss saturating counter:
+            # `ldr rG, [rB1, #f_off]` ... `cmp rG, #K; bne/blo/bcc/blt` dominating
+            # `ldr rI, [rB2, #f_off]; add rI, rI, #1; str rI, [rB2, #f_off]` (0 <= val <= K).
+            pcr_f = fn_pc_refs[f_idx]
+            m_l = len(ins_l)
+            a2i_l = {ins_l[ix][0]: ix for ix in range(m_l)}
+            for i_s in range(2, m_l):
+                _, ir_s, op_s, _, _, _ = ins_l[i_s]
+                if ir_s.startswith("."):
+                    continue
+                is_s = strip_width(ir_s)
+                if not RE_STR32.match(is_s) or not is_uncond(get_insn_cond(is_s)):
+                    continue
+                mo_s = parse_mem_op(op_s)
+                if not mo_s or len(mo_s["pre_regs"]) != 1 or mo_s["off_kind"] != "imm" or mo_s["wb_kind"] is not None:
+                    continue
+                r_inc, r_bs, f_off_s = mo_s["pre_regs"][0], mo_s["base"], mo_s["disp"]
+                if r_inc not in REG_IDX or r_bs not in REG_IDX or f_off_s < 0 or (f_off_s & 3) != 0 or f_off_s + 4 > b_sz:
+                    continue
+                # Verify r_bs == b_lo immediately before i_s and r_inc = [r_bs, #f_off_s] + 1
+                _b_ok = any(pcr_f[k_p] == (r_bs, b_lo) for k_p in range(max(0, i_s - 6), i_s) if k_p in pcr_f)
+                if not _b_ok:
+                    continue
+                _, ir_a, op_a, _, _, _ = ins_l[i_s - 1]
+                _, ir_l, op_l, _, _, _ = ins_l[i_s - 2]
+                if ir_a.startswith(".") or ir_l.startswith("."):
+                    continue
+                is_a, is_l = strip_width(ir_a), strip_width(ir_l)
+                if not (RE_ADD.match(is_a) and is_uncond(get_insn_cond(is_a)) and RE_LDR32.match(is_l) and is_uncond(get_insn_cond(is_l))):
+                    continue
+                ma_s = RE_ALU_IMM.match(op_a)
+                mo_l = parse_mem_op(op_l)
+                if not (ma_s and norm_reg(ma_s.group(1)) == r_inc and norm_reg(ma_s.group(2)) == r_inc and int(ma_s.group(3), 0) == 1):
+                    continue
+                if not (mo_l and mo_l["pre_regs"] == [r_inc] and mo_l["base"] == r_bs and mo_l["off_kind"] == "imm" and mo_l["wb_kind"] is None and mo_l["disp"] == f_off_s):
+                    continue
+                # Find an entry-block load `ldr rG, [rB0, #f_off_s]` (rB0 == b_lo) and a dominating
+                # `cmp rG, #K; bne/blo/bcc/blt` guard on all paths from entry 0 to i_s.
+                _ld_g = None
+                _r_g = None
+                for k_g in range(min(30, i_s)):
+                    if k_g in pcr_f and pcr_f[k_g][1] == b_lo:
+                        _rb0 = pcr_f[k_g][0]
+                        if k_g + 1 < i_s and not ins_l[k_g + 1][1].startswith("."):
+                            _is_g = strip_width(ins_l[k_g + 1][1])
+                            if RE_LDR32.match(_is_g) and is_uncond(get_insn_cond(_is_g)):
+                                _mo_g = parse_mem_op(ins_l[k_g + 1][2])
+                                if _mo_g and _mo_g["base"] == _rb0 and _mo_g["off_kind"] == "imm" and _mo_g["wb_kind"] is None and _mo_g["disp"] == f_off_s and len(_mo_g["pre_regs"]) == 1:
+                                    _ld_g = k_g + 1
+                                    _r_g = _mo_g["pre_regs"][0]
+                                    break
+                if _ld_g is None or _r_g not in REG_IDX:
+                    continue
+                # Build conservative CFG of ins_l and find `cmp _r_g, #K; b<cc>` where the bad edge
+                # cannot reach i_s without going through the good edge (i.e. removing the good edge makes i_s unreachable!).
+                _cfg_s = [[] for _ in range(m_l)]
+                _cfg_ok = True
+                for ui_c in range(m_l):
+                    _, irc, opc, _, _, _ = ins_l[ui_c]
+                    if irc.startswith("."):
+                        continue
+                    isc = strip_width(irc)
+                    cc_c = get_insn_cond(isc)
+                    unc_c = is_uncond(cc_c)
+                    if RE_BRANCH.match(isc) or RE_CBZ.match(isc):
+                        mtc = re.search(r",\s*([0-9a-fA-F]+)\b", opc) if RE_CBZ.match(isc) else re.match(r"^([0-9a-fA-F]+)\b", opc)
+                        dac = (int(mtc.group(1), 16) & ~1) if mtc else None
+                        if dac is not None and dac in a2i_l:
+                            _cfg_s[ui_c].append(a2i_l[dac])
+                        if not (RE_BRANCH.match(isc) and unc_c) and ui_c + 1 < m_l:
+                            _cfg_s[ui_c].append(ui_c + 1)
+                    elif RE_BX.match(isc) or "r15" in insn_written_regs(isc, irc, opc, include_calls=False):
+                        if not (RE_POP.match(isc) or is_ldr_pc_sp_post_ret(isc, opc) or (RE_BX.match(isc) and RE_REG_ONLY.match(opc.strip()) and norm_reg(RE_REG_ONLY.match(opc.strip()).group(1)) == "r14")):
+                            _cfg_ok = False
+                            break
+                        if not unc_c and ui_c + 1 < m_l:
+                            _cfg_s[ui_c].append(ui_c + 1)
+                    elif ui_c + 1 < m_l:
+                        _cfg_s[ui_c].append(ui_c + 1)
+                if not _cfg_ok:
+                    continue
+                # Check if _r_g is modified along any path from _ld_g+1 to cmp, or if guard dominates i_s
+                _k_cap = None
+                for ui_g in range(_ld_g + 1, i_s - 1):
+                    _, irg, opg, _, _, _ = ins_l[ui_g]
+                    if irg.startswith("."):
+                        continue
+                    isg = strip_width(irg)
+                    if not (RE_CMP.match(isg) and is_uncond(get_insn_cond(isg))):
+                        continue
+                    mcg = RE_MOV_IMM.match(opg)
+                    if not mcg or norm_reg(mcg.group(1)) != _r_g:
+                        continue
+                    kv_g = int(mcg.group(2), 0)
+                    if not (1 <= kv_g <= 4096):
+                        continue
+                    _, irb, opb, _, _, _ = ins_l[ui_g + 1]
+                    if irb.startswith("."):
+                        continue
+                    isb = strip_width(irb)
+                    mb_g = RE_BRANCH.match(isb)
+                    if not mb_g or not mb_g.group(1):
+                        continue
+                    bcc_g = mb_g.group(1)
+                    mt_g = re.match(r"^([0-9a-fA-F]+)\b", opb)
+                    da_g = (int(mt_g.group(1), 16) & ~1) if mt_g else None
+                    if da_g is None or da_g not in a2i_l:
+                        continue
+                    tgt_g = a2i_l[da_g]
+                    ft_g = ui_g + 2
+                    good_edge = None
+                    if bcc_g in ("ne", "lo", "cc", "lt"):
+                        good_edge = (ui_g + 1, tgt_g)
+                    elif bcc_g in ("eq", "hs", "cs", "ge"):
+                        good_edge = (ui_g + 1, ft_g)
+                    if good_edge is None:
+                        continue
+                    # BFS from 0 avoiding good_edge: i_s MUST be unreachable, and _r_g must not be
+                    # overwritten on any path from _ld_g + 1 to ui_g, and _ld_g must dominate ui_g!
+                    def _can_reach(src_r, dst_r, skip_edge=None, forbid_wr_r=None):
+                        vis_r = {src_r}
+                        q_r = deque([src_r])
+                        while q_r:
+                            x_r = q_r.popleft()
+                            if x_r == dst_r:
+                                return True
+                            if forbid_wr_r is not None and x_r != src_r:
+                                _, irx, opx, _, _, _ = ins_l[x_r]
+                                if not irx.startswith("."):
+                                    isx = strip_width(irx)
+                                    if forbid_wr_r in insn_written_regs(isx, irx, opx, include_calls=True):
+                                        continue
+                            for y_r in _cfg_s[x_r]:
+                                if skip_edge is not None and (x_r, y_r) == skip_edge:
+                                    continue
+                                if y_r not in vis_r:
+                                    vis_r.add(y_r)
+                                    q_r.append(y_r)
+                        return False
+                    # 1. _ld_g dominates ui_g (0 cannot reach ui_g if _ld_g is blocked)
+                    if _can_reach(0, ui_g, skip_edge=(_ld_g, _ld_g + 1)):
+                        continue
+                    # 2. good_edge dominates i_s (0 cannot reach i_s without traversing good_edge)
+                    if _can_reach(0, i_s, skip_edge=good_edge):
+                        continue
+                    # 3. _r_g is NEVER written on any path from _ld_g + 1 to ui_g
+                    # (Check if any node reachable from _ld_g+1 before ui_g writes _r_g and can reach ui_g)
+                    _rg_clob = False
+                    _vis_cl = {_ld_g + 1}
+                    _q_cl = deque([_ld_g + 1])
+                    while _q_cl:
+                        _xc = _q_cl.popleft()
+                        if _xc == ui_g:
+                            continue
+                        _, irx, opx, _, _, _ = ins_l[_xc]
+                        if not irx.startswith("."):
+                            isx = strip_width(irx)
+                            if _r_g in insn_written_regs(isx, irx, opx, include_calls=True):
+                                if _can_reach(_xc, ui_g):
+                                    _rg_clob = True
+                                    break
+                                continue
+                        for _yc in _cfg_s[_xc]:
+                            if _yc not in _vis_cl:
+                                _vis_cl.add(_yc)
+                                _q_cl.append(_yc)
+                    if not _rg_clob:
+                        _k_cap = kv_g
+                        break
+                if _k_cap is not None:
+                    cands.append((b_sz, f_off_s, _k_cap, f_idx, _ld_g, i_s, "sat"))
+
+        # Audit each candidate across ALL referencing functions in the ELF!
+        for stride, f_off, m_val, mod_fidx, mod_ldr_i, mod_str_i, cand_kind in cands:
+            audit_ok = True
+            for f_idx in ref_fidxs:
+                sec_f, _, fn_f, ins_l = funcs[f_idx]
+                pcr_f = fn_pc_refs[f_idx]
+                # Track simple per-register provenance relative to [b_lo, b_hi):
+                # tag in None (unrelated), ("BASE", off_mod) (b_lo + k*stride + off_mod), ("UNK_S",) (derived from S, unknown offset),
+                # ("CONST", v) (small imm), ("ZERO",) (known 0), ("IDX_S", base_c, shift_ok) (idx*k + mod_field + c)
+                # Conservative forward flow-insensitive/linear audit over referencing function:
+                # First compute linear reg state with simple fixpoint on basic blocks/instructions.
+                m_f = len(ins_l)
+                a2i_f = {ins_l[ix][0]: ix for ix in range(m_f)}
+                # Tag: 0=NONE, 1=ZERO, 2=CONST(val), 3=BASE(off_mod), 4=UNK_S, 5=IDX_FIELD, 6=SH_IDX(step_elem, c_off)
+                st_f = [None] * m_f
+                st_f[0] = (0,) * 14
+                dq_f = deque([0])
+                inq_f = [False] * m_f
+                inq_f[0] = True
+                steps_f = 0
+
+                def _j_tag(a_t, b_t):
+                    if a_t == b_t:
+                        return a_t
+                    if a_t == 0:
+                        return b_t
+                    if b_t == 0:
+                        return a_t
+                    # If either derives from S (BASE or UNK_S), join conservatively to UNK_S
+                    a_is_s = isinstance(a_t, tuple) and a_t[0] in ("B", "BI", "U")
+                    b_is_s = isinstance(b_t, tuple) and b_t[0] in ("B", "BI", "U")
+                    if a_is_s or b_is_s:
+                        if isinstance(a_t, tuple) and a_t[0] in ("B", "BI") and isinstance(b_t, tuple) and b_t[0] in ("B", "BI"):
+                            alo, ahi = (a_t[1], a_t[1]) if a_t[0] == "B" else (a_t[1], a_t[2])
+                            blo, bhi = (b_t[1], b_t[1]) if b_t[0] == "B" else (b_t[1], b_t[2])
+                            return ("BI", min(alo, blo), max(ahi, bhi))
+                        return ("U",)
+                    return ("O",)
+
+                def _enq_f(vi, nst):
+                    nonlocal audit_ok
+                    if vi < 0 or vi >= m_f or ins_l[vi][1].startswith("."):
+                        audit_ok = False
+                        return
+                    if st_f[vi] is None:
+                        st_f[vi] = nst
+                        if not inq_f[vi]:
+                            inq_f[vi] = True
+                            dq_f.append(vi)
+                        return
+                    old = st_f[vi]
+                    jn = tuple(_j_tag(old[k], nst[k]) for k in range(14))
+                    if jn != old:
+                        st_f[vi] = jn
+                        if not inq_f[vi]:
+                            inq_f[vi] = True
+                            dq_f.append(vi)
+
+                while dq_f and audit_ok:
+                    steps_f += 1
+                    if steps_f > max(512, 24 * m_f):
+                        audit_ok = False
+                        break
+                    u_f = dq_f.popleft()
+                    inq_f[u_f] = False
+                    cur = st_f[u_f]
+                    a_u, ir_u, op_u, _, sz_u, _ = ins_l[u_f]
+                    if ir_u.startswith("."):
+                        audit_ok = False
+                        break
+                    is_u = strip_width(ir_u)
+                    cond_u = get_insn_cond(is_u)
+                    unc_u = is_uncond(cond_u)
+                    wr_u = insn_written_regs(is_u, ir_u, op_u, include_calls=False)
+
+                    if RE_BRANCH.match(is_u) or RE_CBZ.match(is_u):
+                        mt_b = re.search(r",\s*([0-9a-fA-F]+)\b", op_u) if RE_CBZ.match(is_u) else re.match(r"^([0-9a-fA-F]+)\b", op_u)
+                        da_b = (int(mt_b.group(1), 16) & ~1) if mt_b else None
+                        cur_taken, cur_ft = cur, cur
+                        if RE_BRANCH.match(is_u) and not unc_u and u_f > 0 and stride == b_sz:
+                            _, ir_p, op_p, _, _, _ = ins_l[u_f - 1]
+                            if not ir_p.startswith("."):
+                                is_p = strip_width(ir_p)
+                                if RE_CMP.match(is_p) and is_uncond(get_insn_cond(is_p)):
+                                    _cp = [norm_reg(t.strip()) for t in op_p.split(",")]
+                                    if len(_cp) == 2 and _cp[0] in REG_IDX and _cp[1] in REG_IDX and cur[REG_IDX[_cp[1]]] == ("IF",):
+                                        bcc_p = RE_BRANCH.match(is_u).group(1)
+                                        if bcc_p in ("cs", "hs"):
+                                            _cft = list(cur)
+                                            _cft[REG_IDX[_cp[0]]] = ("IFM",)
+                                            cur_ft = tuple(_cft)
+                                        elif bcc_p in ("cc", "lo"):
+                                            _ctk = list(cur)
+                                            _ctk[REG_IDX[_cp[0]]] = ("IFM",)
+                                            cur_taken = tuple(_ctk)
+                        if da_b is not None and da_b in a2i_f:
+                            _enq_f(a2i_f[da_b], cur_taken)
+                        else:
+                            if any(isinstance(cur[k], tuple) and cur[k][0] in ("B", "BI", "U") for k in range(4)):
+                                audit_ok = False
+                                break
+                        if not (RE_BRANCH.match(is_u) and unc_u):
+                            _enq_f(u_f + 1, cur_ft)
+                        continue
+                    if RE_BX.match(is_u) or ("r15" in wr_u):
+                        if RE_BX.match(is_u) and RE_REG_ONLY.match(op_u.strip()) and norm_reg(RE_REG_ONLY.match(op_u.strip()).group(1)) == "r14":
+                            if not unc_u:
+                                _enq_f(u_f + 1, cur)
+                            continue
+                        if (RE_POP.match(is_u) or is_ldr_pc_sp_post_ret(is_u, op_u)):
+                            if not unc_u:
+                                _enq_f(u_f + 1, cur)
+                            continue
+                        audit_ok = False
+                        break
+                    if RE_BL.match(is_u) or RE_BLX.match(is_u):
+                        ms_b = RE_CALL_SYM.search(op_u)
+                        bs_b = ms_b.group(1).strip() if ms_b else ""
+                        _lm_b = callee_live_args.get(bs_b, 0x1F) if (callee_live_args and bs_b) else 0x1F
+                        s_args = [k for k in range(4) if ((_lm_b >> k) & 1) and isinstance(cur[k], tuple) and cur[k][0] in ("B", "BI", "U")]
+                        def _ro_no_pctn(fmt_reg_idx: int) -> bool:
+                            tf = cur[fmt_reg_idx]
+                            if not (isinstance(tf, tuple) and tf[0] == "RO"):
+                                return False
+                            v_f = tf[1]
+                            for _, (svma, ssz, styp, sfl, sdat) in sections.items():
+                                if styp != "NOBITS" and "W" not in sfl and svma <= v_f < svma + ssz:
+                                    off_f = v_f - svma
+                                    end_f = sdat.find(b"\x00", off_f, min(ssz, off_f + 256))
+                                    if end_f >= 0:
+                                        fs = sdat[off_f:end_f].decode("latin1")
+                                        return not bool(re.search(r"%(?:\d+\$)?[#0\- +'I]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|L|j|z|t)?n", fs))
+                                    return False
+                            return False
+                        if s_args:
+                            if bs_b in confirmed_readonly_syms:
+                                pass
+                            elif bs_b in ("strtol", "strtoul", "strtoll", "strtoull", "strtod") and s_args == [0]:
+                                pass
+                            elif bs_b in ("fprintf", "printf", "vfprintf", "vprintf", "syslog") and _ro_no_pctn(1 if bs_b in ("fprintf", "vfprintf", "syslog") else 0):
+                                pass
+                            elif bs_b == "memset" and s_args == [0] and cur[1] == ("C", 0):
+                                pass
+                            elif bs_b == "memcpy" and s_args == [0] and cur[0][0] == "B" and isinstance(cur[2], tuple) and cur[2][0] == "C":
+                                o_m = cur[0][1]
+                                sz_m = cur[2][1]
+                                if not (0 <= o_m and (o_m + sz_m <= f_off or (stride == b_sz and o_m >= f_off + 4 and o_m + sz_m <= b_sz))):
+                                    audit_ok = False
+                                    break
+                            elif bs_b == "snprintf" and s_args == [0] and cur[0][0] == "B" and isinstance(cur[1], tuple) and cur[1][0] == "C" and _ro_no_pctn(2):
+                                o_m = cur[0][1]
+                                sz_m = cur[1][1]
+                                if not (0 <= o_m and (o_m + sz_m <= f_off or (stride == b_sz and o_m >= f_off + 4 and o_m + sz_m <= b_sz))):
+                                    audit_ok = False
+                                    break
+                            else:
+                                audit_ok = False
+                                break
+                        nst = list(cur)
+                        for k_c in (0, 1, 2, 3, 12, 13):
+                            nst[k_c] = ("O",)
+                        _enq_f(u_f + 1, tuple(nst))
+                        if not unc_u:
+                            _enq_f(u_f + 1, cur)
+                        continue
+                    if RE_STORE.match(is_u) or RE_VST_N.match(is_u) or RE_STM_INC.match(is_u):
+                        mo_s = parse_mem_op(op_u) if not RE_STM_INC.match(is_u) else None
+                        rb_s = mo_s["base"] if mo_s else (norm_reg(RE_FIRST_REG.match(op_u).group(1)) if RE_FIRST_REG.match(op_u) else None)
+                        nst_st = list(cur)
+                        if rb_s in REG_IDX and isinstance(cur[REG_IDX[rb_s]], tuple) and cur[REG_IDX[rb_s]][0] in ("B", "BI", "U"):
+                            if f_idx == mod_fidx and u_f == mod_str_i:
+                                pass
+                            else:
+                                bt = cur[REG_IDX[rb_s]]
+                                acc_sz = 4 if RE_STR32.match(is_u) else (8 if (RE_STRD.match(is_u) or (is_u.startswith("vstr") and ".64" in is_u)) else (1 if is_u.startswith("strb") else (2 if is_u.startswith("strh") else 4)))
+                                ok_st = False
+                                if RE_STM_INC.match(is_u) and bt[0] == "B":
+                                    sz_stm = 4 * len(expand_reg_list(op_u))
+                                    o_st = bt[1] + (4 if RE_STM_IB.match(is_u) else 0)
+                                    if sz_stm > 0 and 0 <= o_st and (o_st + sz_stm <= f_off or (stride == b_sz and o_st >= f_off + 4 and o_st + sz_stm <= b_sz)):
+                                        ok_st = True
+                                        if "!" in op_u.split(",", 1)[0]:
+                                            n_o = bt[1] + sz_stm
+                                            nst_st[REG_IDX[rb_s]] = ("B", n_o) if n_o <= b_sz else ("U",)
+                                elif mo_s and bt[0] == "BI" and mo_s["off_kind"] == "imm" and mo_s["wb_kind"] is None and stride == b_sz:
+                                    o_lo, o_hi = bt[1] + mo_s["disp"], bt[2] + mo_s["disp"]
+                                    if 0 <= o_lo and o_hi + acc_sz <= b_sz and (o_hi + acc_sz <= f_off or o_lo >= f_off + 4):
+                                        ok_st = True
+                                elif mo_s and bt[0] == "B" and mo_s["off_kind"] == "imm" and mo_s["wb_kind"] is None:
+                                    o_st = bt[1] + mo_s["disp"]
+                                    if 0 <= o_st and (o_st + acc_sz <= f_off or (stride == b_sz and o_st >= f_off + 4 and o_st + acc_sz <= b_sz)):
+                                        ok_st = True
+                                    elif mo_s["pre_regs"] and all(r_v in REG_IDX and cur[REG_IDX[r_v]] == ("C", 0) for r_v in mo_s["pre_regs"]):
+                                        ok_st = True
+                                elif mo_s and bt[0] == "B" and bt[1] == 0 and mo_s["off_kind"] == "reg" and not mo_s["neg_idx"] and mo_s["wb_kind"] is None:
+                                    ir_st = mo_s["idx_reg"]
+                                    sh_st = mo_s["shift_imm"] if (mo_s["shifted"] and mo_s["shift_kind"] == "lsl") else (0 if not mo_s["shifted"] else -1)
+                                    if sh_st >= 0 and ir_st in REG_IDX and isinstance(cur[REG_IDX[ir_st]], tuple) and cur[REG_IDX[ir_st]][0] == "SI":
+                                        _, step_e, c_e = cur[REG_IDX[ir_st]]
+                                        elem_sz = 1 << sh_st
+                                        if step_e * elem_sz == stride and 0 <= c_e and (c_e + (m_val - 1)) * elem_sz + acc_sz <= f_off:
+                                            ok_st = True
+                                    elif sh_st >= 0 and stride == b_sz and ir_st in REG_IDX and cur[REG_IDX[ir_st]] == ("IF",):
+                                        el_sz = 1 << sh_st
+                                        if m_val * el_sz + acc_sz <= f_off:
+                                            ok_st = True
+                                if not ok_st:
+                                    audit_ok = False
+                                    break
+                        # Check if S pointer is being stored into memory (escape!)
+                        st_vals = (mo_s["pre_regs"] if mo_s else expand_reg_list(op_u))
+                        if rb_s != "r13" and any(r_v in REG_IDX and isinstance(cur[REG_IDX[r_v]], tuple) and cur[REG_IDX[r_v]][0] in ("B", "BI", "U") for r_v in st_vals):
+                            audit_ok = False
+                            break
+                        _enq_f(u_f + 1, tuple(nst_st))
+                        continue
+                    nst = list(cur)
+                    for rw in wr_u:
+                        if rw in REG_IDX:
+                            nst[REG_IDX[rw]] = ("O",)
+                    if u_f in pcr_f:
+                        rd_p, tv_p = pcr_f[u_f]
+                        if rd_p in REG_IDX:
+                            if b_lo <= tv_p < b_hi:
+                                nst[REG_IDX[rd_p]] = ("B", (tv_p - b_lo) % stride)
+                            else:
+                                nst[REG_IDX[rd_p]] = ("RO", tv_p)
+                    elif f_idx == mod_fidx and u_f == mod_ldr_i:
+                        _mo_if = parse_mem_op(op_u)
+                        _r_if = _mo_if["pre_regs"][0] if (_mo_if and _mo_if["pre_regs"]) else "r0"
+                        if _r_if in REG_IDX:
+                            nst[REG_IDX[_r_if]] = ("IF",)
+                    elif RE_LDR32.match(is_u) and stride == b_sz:
+                        _mo_lf = parse_mem_op(op_u)
+                        if _mo_lf and len(_mo_lf["pre_regs"]) == 1 and _mo_lf["base"] in REG_IDX and _mo_lf["off_kind"] == "imm" and _mo_lf["wb_kind"] is None and cur[REG_IDX[_mo_lf["base"]]] == ("B", 0) and _mo_lf["disp"] == f_off and _mo_lf["pre_regs"][0] in REG_IDX:
+                            nst[REG_IDX[_mo_lf["pre_regs"][0]]] = ("IF",)
+                    elif RE_MOV.match(is_u) and RE_MOV.match(is_u).group(1) in ("mov", "movw"):
+                        mi = RE_MOV_IMM.match(op_u)
+                        mr = RE_MOV_REG.match(op_u) if not mi else None
+                        if mi and norm_reg(mi.group(1)) in REG_IDX:
+                            nst[REG_IDX[norm_reg(mi.group(1))]] = ("C", int(mi.group(2), 0))
+                        elif mr and norm_reg(mr.group(1)) in REG_IDX and norm_reg(mr.group(2)) in REG_IDX:
+                            nst[REG_IDX[norm_reg(mr.group(1))]] = cur[REG_IDX[norm_reg(mr.group(2))]]
+                    elif RE_ADD.match(is_u):
+                        m3a = RE_ALU_IMM.match(op_u)
+                        m3r = RE_ADD_REG_3.match(op_u) if not m3a else None
+                        if m3a and norm_reg(m3a.group(1)) in REG_IDX and norm_reg(m3a.group(2)) in REG_IDX:
+                            rd_a, rn_a, im_a = REG_IDX[norm_reg(m3a.group(1))], REG_IDX[norm_reg(m3a.group(2))], int(m3a.group(3), 0)
+                            tn = cur[rn_a]
+                            if isinstance(tn, tuple) and tn[0] == "B":
+                                n_off = tn[1] + im_a
+                                nst[rd_a] = ("B", n_off % stride) if (0 <= n_off and (n_off < stride or im_a % stride == 0)) else ("U",)
+                            elif isinstance(tn, tuple) and tn[0] == "SI":
+                                nst[rd_a] = ("SI", tn[1], tn[2] + im_a)
+                        elif m3r and norm_reg(m3r.group(1)) in REG_IDX and norm_reg(m3r.group(2)) in REG_IDX and norm_reg(m3r.group(3)) in REG_IDX:
+                            rd_a = REG_IDX[norm_reg(m3r.group(1))]
+                            ta = cur[REG_IDX[norm_reg(m3r.group(2))]]
+                            tb = cur[REG_IDX[norm_reg(m3r.group(3))]]
+                            sh_s = m3r.group(4)
+                            if sh_s is not None:
+                                msh = RE_SHIFT_IMM.match(sh_s.strip().lower())
+                                if msh and msh.group(1) == "lsl" and isinstance(ta, tuple) and ta == ("B", 0) and isinstance(tb, tuple) and tb[0] == "SI":
+                                    el_sz = 1 << int(msh.group(2), 0)
+                                    if tb[1] * el_sz == stride and 0 <= tb[2] and (tb[2] + (m_val - 1)) * el_sz + 8 <= f_off:
+                                        # Pointer inside [0..f_off-8] within stride
+                                        nst[rd_a] = ("B", (tb[2] + (m_val - 1)) * el_sz)
+                                elif msh and msh.group(1) == "lsl" and stride == b_sz and isinstance(ta, tuple) and ta[0] == "B" and tb in (("IF",), ("IFM",)):
+                                    el_sz = 1 << int(msh.group(2), 0)
+                                    hi_if = (m_val - 1) if tb == ("IFM",) else m_val
+                                    nst[rd_a] = ("BI", ta[1], ta[1] + hi_if * el_sz)
+                                elif (isinstance(ta, tuple) and ta[0] in ("B", "BI", "U")) or (isinstance(tb, tuple) and tb[0] in ("B", "BI", "U")):
+                                    nst[rd_a] = ("U",)
+                            else:
+                                if (isinstance(ta, tuple) and ta == ("B", 0) and isinstance(tb, tuple) and tb[0] == "SM") or (isinstance(tb, tuple) and tb == ("B", 0) and isinstance(ta, tuple) and ta[0] == "SM"):
+                                    nst[rd_a] = ("B", 0)
+                                elif stride == b_sz and isinstance(ta, tuple) and ta[0] == "B" and tb in (("IF",), ("IFM",)):
+                                    hi_if = (m_val - 1) if tb == ("IFM",) else m_val
+                                    nst[rd_a] = ("BI", ta[1], ta[1] + hi_if)
+                                elif stride == b_sz and isinstance(tb, tuple) and tb[0] == "B" and ta in (("IF",), ("IFM",)):
+                                    hi_if = (m_val - 1) if ta == ("IFM",) else m_val
+                                    nst[rd_a] = ("BI", tb[1], tb[1] + hi_if)
+                                elif (isinstance(ta, tuple) and ta[0] in ("B", "BI", "U")) or (isinstance(tb, tuple) and tb[0] in ("B", "BI", "U")):
+                                    nst[rd_a] = ("U",)
+                    elif RE_MUL.match(is_u):
+                        pts = [norm_reg(t.strip()) for t in op_u.split(",")]
+                        if len(pts) == 3 and pts[0] in REG_IDX and pts[1] in REG_IDX and pts[2] in REG_IDX:
+                            t1, t2 = cur[REG_IDX[pts[1]]], cur[REG_IDX[pts[2]]]
+                            if t1 == ("C", stride) or t2 == ("C", stride):
+                                nst[REG_IDX[pts[0]]] = ("SM",)
+                    elif RE_MLA.match(is_u):
+                        pts = [norm_reg(t.strip()) for t in op_u.split(",")]
+                        if len(pts) == 4 and all(p in REG_IDX for p in pts):
+                            t1, t2, t3 = cur[REG_IDX[pts[1]]], cur[REG_IDX[pts[2]]], cur[REG_IDX[pts[3]]]
+                            if isinstance(t3, tuple) and t3 == ("B", 0) and (t1 == ("C", stride) or t2 == ("C", stride)):
+                                nst[REG_IDX[pts[0]]] = ("B", 0)
+                            elif t3 == ("IF",) and isinstance(t1, tuple) and t1[0] == "C" and t1[1] > 0:
+                                nst[REG_IDX[pts[0]]] = ("SI", t1[1], 0)
+                            elif isinstance(t3, tuple) and t3[0] in ("B", "U"):
+                                nst[REG_IDX[pts[0]]] = ("U",)
+                    _enq_f(u_f + 1, tuple(nst))
+                    if not unc_u:
+                        _enq_f(u_f + 1, cur)
+                if not audit_ok:
+                    break
+            if audit_ok:
+                _, _, mod_fn, mod_ins = funcs[mod_fidx]
+                if cand_kind == "sat":
+                    # Proved 0 <= b_lo + f_off <= m_val at every load of this field in the ELF!
+                    proved_loads[(mod_fn, mod_ins[mod_ldr_i][0])] = (0, m_val)
+                    for f_idx_r in ref_fidxs:
+                        _, _, fn_r, ins_r = funcs[f_idx_r]
+                        pcr_r = fn_pc_refs[f_idx_r]
+                        for ii_r in range(len(ins_r)):
+                            _, irr, opr, _, _, _ = ins_r[ii_r]
+                            if irr.startswith("."):
+                                continue
+                            isr = strip_width(irr)
+                            if RE_LDR32.match(isr):
+                                mor = parse_mem_op(opr)
+                                if mor and mor["off_kind"] == "imm" and mor["wb_kind"] is None and mor["disp"] == f_off:
+                                    if any(pcr_r[kp] == (mor["base"], b_lo) for kp in range(max(0, ii_r - 6), ii_r) if kp in pcr_r):
+                                        proved_loads[(fn_r, ins_r[ii_r][0])] = (0, m_val)
+                else:
+                    proved_loads[(mod_fn, mod_ins[mod_ldr_i][0])] = (0, m_val - 1)
+    return proved_loads
+
+
+def analyze_elf_nonneg_write_syms(
+    funcs: list,
+    all_relocs: dict,
+    confirmed_noreturn_syms: frozenset,
+    confirmed_readonly_syms: frozenset,
+    local_nn_regs: dict | None = None,
+    callee_live_args: dict | None = None,
+    local_fnptr_regs: dict | None = None,
+    bss_nn_loads: dict | None = None,
+) -> tuple[frozenset, frozenset, dict, frozenset, dict]:
+    # Sound whole-ELF proof of:
+    # (1) confirmed_nonneg_write_syms: functions that NEVER write below any passed pointer arg
+    #     or to incoming stack args, and never store decremented pointers.
+    # (2) confirmed_nocapture_syms: functions that NEVER store any pointer-tagged value into
+    #     non-local memory (cannot retain caller stack addresses across calls).
+    # Register tags: 0=BOT, 1=NN_INT (0..65535), 2=NN_SUM (0..131070, non-cyclic sum of two NN_INT),
+    # 3=CONST_INT, 4=MEM_OR_STATIC (not caller arg ptr), 5=ARG_PTR, 6=LOCAL_SP, 7=CLOB_SCRATCH, 8=NEG_PTR
+    T_BOT, T_NN, T_NN2, T_CI, T_MEM, T_PTR, T_LSP, T_CLOB, T_NEG = 0, 1, 2, 3, 4, 5, 6, 7, 8
+    INT_RET_LIBC = frozenset({
+        "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp",
+        "memcmp", "strspn", "strcspn", "atoi", "atol", "atoll", "access",
+        "fileno", "feof", "ferror", "isatty", "getpid", "getppid", "getuid",
+        "geteuid", "time", "clock", "open", "close", "closedir", "shmdt", "shmget",
+        "fflush", "fputs", "puts", "putchar", "fputc", "fwrite", "snprintf",
+        "vsnprintf", "sprintf", "vsprintf", "fread", "read", "recv", "recvfrom",
+        "ioctl", "inet_pton", "clock_gettime", "gettimeofday", "stat", "fstat",
+        "lstat", "shmctl", "sscanf", "__isoc99_sscanf", "fscanf", "__isoc99_fscanf",
+        "strtol", "strtoul", "if_nametoindex", "open64", "unlink", "sendto",
+        "write", "rename", "fork", "dup2", "execv", "execve", "execvp", "sysconf",
+        "pipe", "pipe2", "waitpid", "fcntl",
+        "fprintf", "printf", "vfprintf", "vprintf", "socket", "connect", "bind",
+        "setsockopt", "getsockopt", "poll", "select", "usleep", "nanosleep",
+        "__popcountsi2", "__popcountdi2", "__clzsi2", "__ctzsi2",
+        "__aeabi_idiv", "__aeabi_uidiv", "__aeabi_idivmod", "__aeabi_uidivmod",
+    })
+    FIRST_ARG_ONLY_LIBC = frozenset({
+        "memset", "memcpy", "memmove", "strcpy", "strncpy", "strcat", "strncat", "poll",
+    })
+    SECOND_ARG_ONLY_LIBC = frozenset({"strtol", "strtoul", "strtod"})
+    SCALAR_ONLY_LIBC = frozenset({
+        "memset", "snprintf", "vsnprintf", "sprintf", "vsprintf",
+        "sscanf", "__isoc99_sscanf", "fscanf", "__isoc99_fscanf",
+        "read", "recv", "recvfrom", "fgets", "fread",
+        "clock_gettime", "gettimeofday", "time", "stat", "fstat", "lstat",
+        "sysinfo", "uname", "localtime_r", "gmtime_r", "getrusage",
+        "pipe", "pipe2", "waitpid", "poll", "select", "nanosleep",
+        "inet_ntop", "inet_pton", "strtol", "strtoul", "strtod",
+        "fcntl", "ioctl", "shmctl", "fprintf", "printf", "vfprintf", "vprintf",
+        "connect", "bind", "getsockopt",
+    })
+
+    def _join_t(a: int, b: int) -> int:
+        if a == b:
+            return a
+        if a == T_BOT:
+            return b
+        if b == T_BOT:
+            return a
+        if a == T_NEG or b == T_NEG:
+            return T_NEG
+        if a == T_CLOB or b == T_CLOB:
+            return T_CLOB
+        if a == T_LSP or b == T_LSP:
+            return T_NEG
+        return a if a > b else b
+
+    fn_groups = {}
+    for sec, fn_addr, fn, instrs in funcs:
+        if sec == ".plt":
+            continue
+        fn_groups.setdefault(fn, []).append((sec, fn_addr, instrs))
+    defined_non_plt = set(fn_groups.keys())
+    ext_ro_nr = confirmed_readonly_syms | confirmed_noreturn_syms
+    int_ret_syms = (INT_RET_LIBC - defined_non_plt) | (confirmed_readonly_syms & defined_non_plt)
+
+    # Identify zero-arg local clock_gettime wrappers (`push {r0, r1, r2, lr}; mov r0, #imm; mov r1, sp; bl clock_gettime`)
+    # where GCC pushes dummy r0..r2 solely to allocate 12B stack for `struct timespec` (never reading [sp, #8]).
+    zero_arg_clk_ro = set()
+    for _fn_c, _il_c in fn_groups.items():
+        if _fn_c not in confirmed_readonly_syms or len(_il_c) != 1:
+            continue
+        _in_c = _il_c[0][2]
+        if len(_in_c) >= 4:
+            _i0, _o0 = strip_width(_in_c[0][1]), _in_c[0][2]
+            _i1, _o1 = strip_width(_in_c[1][1]), _in_c[1][2]
+            _i2, _o2 = strip_width(_in_c[2][1]), _in_c[2][2]
+            _i3, _o3 = strip_width(_in_c[3][1]), _in_c[3][2]
+            if (
+                RE_PUSH.match(_i0) and sorted_gp_reg_list(_o0) == ["r0", "r1", "r2", "r14"]
+                and RE_MOV.match(_i1) and RE_MOV_IMM.match(_o1) and norm_reg(RE_MOV_IMM.match(_o1).group(1)) == "r0"
+                and RE_MOV.match(_i2) and RE_MOV_REG.match(_o2) and norm_reg(RE_MOV_REG.match(_o2).group(1)) == "r1" and norm_reg(RE_MOV_REG.match(_o2).group(2)) == "r13"
+                and RE_BL.match(_i3) and RE_CALL_SYM.search(_o3) and RE_CALL_SYM.search(_o3).group(1).strip() == "clock_gettime"
+                and "clock_gettime" not in defined_non_plt
+            ):
+                # Ensure [sp, #8] is never read anywhere in the function
+                if not any("[sp, #8]" in _op_x for _, _, _op_x, _, _, _ in _in_c[4:]):
+                    zero_arg_clk_ro.add(_fn_c)
+    leaf_pres_0_3 = {}
+    for _fn_l, _il_l in fn_groups.items():
+        if len(_il_l) != 1:
+            continue
+        _sc_l, _fa_l, _ins_l = _il_l[0]
+        if not _ins_l or _ins_l[0][1].startswith("."):
+            continue
+        _wr_l = set()
+        _is_lf = True
+        for _, _ir_l, _op_l, _, _, _ in _ins_l:
+            if _ir_l.startswith("."):
+                continue
+            _i_l = strip_width(_ir_l)
+            if RE_BL.match(_i_l) or RE_BLX.match(_i_l) or RE_SVC.match(_i_l) or RE_TB.match(_i_l) or RE_RFE.match(_i_l):
+                _is_lf = False
+                break
+            if RE_BX.match(_i_l):
+                _mr_l = RE_REG_ONLY.match(_op_l.strip())
+                if not (_mr_l and norm_reg(_mr_l.group(1)) == "r14"):
+                    _is_lf = False
+                    break
+            _wr_l |= insn_written_regs(_i_l, _ir_l, _op_l, include_calls=False)
+        if _is_lf:
+            _kept = tuple(k for k in (1, 2, 3) if f"r{k}" not in _wr_l)
+            if _kept:
+                leaf_pres_0_3[_fn_l] = _kept
+
+    fn_call_deps = {}
+    fn_nc_deps = {}
+    fn_cap_arg_offs = {}  # fn_name -> set of (arg_idx, byte_off) where T_PTR stored into T_PTR arg (never T_MEM)
+    fn_dir_info = {}  # fn_name -> (direct_wmask, direct_deps_list)
+    fn_deep_cap_info = {}  # fn_name -> (base_5bit_mask, list[(callee, 5tuple_arg_am)])
+    fn_self_copy_bounds = {}  # fn_name -> dict[arg_idx -> max_rd_bytes]
+    lsp_checked_nn = set()
+    for fn_name, inst_list in fn_groups.items():
+        if fn_name in confirmed_readonly_syms or fn_name in confirmed_noreturn_syms:
+            fn_call_deps[fn_name] = set()
+            fn_nc_deps[fn_name] = (set(), [], EMPTY_FS)
+            fn_dir_info[fn_name] = (0, [])
+            fn_deep_cap_info[fn_name] = (0, [])
+            continue
+        deps = set()
+        nn_ok = True
+        nc_ok = True
+        nc_arg_only = True
+        cap_arg_offs_fn = set()
+        nc_local_calls = []
+        dir_ok = True
+        dir_wmask = 0
+        dir_deps = []
+        deep_cap_base = 0
+        deep_cap_calls = []
+        self_copy_fn = {}
+        needs_lsp_chk = False
+        passed_arg_ptr_to_call = False
+        for sec, fn_addr, instrs in inst_list:
+            m_n = len(instrs)
+            if m_n == 0 or instrs[0][1].startswith("."):
+                nn_ok = False
+                nc_ok = False
+                dir_ok = False
+                deep_cap_base = 0x1F
+                break
+            f_start = fn_addr & ~1
+            f_end = max(a + sz for a, _, _, _, sz, _ in instrs)
+            a2i = {a: idx_f for idx_f, (a, _, _, _, _, _) in enumerate(instrs)}
+            is_d = [ir.startswith(".") for _, ir, _, _, _, _ in instrs]
+            sec_rmap = all_relocs.get(sec, {})
+            has_back_br = False
+            for idx_b, (a_b, ir_b, ops_b, _, _, _) in enumerate(instrs):
+                if is_d[idx_b]:
+                    continue
+                ins_b = strip_width(ir_b)
+                if RE_BRANCH.match(ins_b) or RE_CBZ.match(ins_b):
+                    mt_b = re.search(r",\s*([0-9a-fA-F]+)\b", ops_b) if RE_CBZ.match(ins_b) else re.match(r"^([0-9a-fA-F]+)\b", ops_b)
+                    if mt_b and (int(mt_b.group(1), 16) & ~1) <= a_b:
+                        has_back_br = True
+                        break
+
+            # Per-instruction joined abstract state: [d_cur, tags(14), lsp_d(14), arg_src_mask(14), zero_mask]
+            st_d = [None] * m_n
+            st_t = [None] * m_n
+            st_ld = [None] * m_n
+            st_am = [None] * m_n
+            st_zm = [0] * m_n
+            slot_neg = set()
+            slot_arg = set()
+            slot_am = {}
+            slot_am_extra = 0
+            lsp_loaded_sds = set()
+            def _slot_am_top64(dc_v: int) -> int:
+                m_s = slot_am_extra
+                if dc_v < 0:
+                    for v_am in slot_am.values():
+                        m_s |= v_am
+                    return m_s
+                for sd_am, v_am in slot_am.items():
+                    if sd_am > dc_v - 64:
+                        m_s |= v_am
+                return m_s
+            def _slot_am_all() -> int:
+                m_s = slot_am_extra
+                for v_am in slot_am.values():
+                    m_s |= v_am
+                return m_s
+            def _record_deep_call(bs_dc: str, rt_dc, rld_dc, ram_dc, dc_dc: int) -> None:
+                nonlocal deep_cap_base, slot_am_extra
+                if not bs_dc:
+                    deep_cap_base = 0x1F
+                    return
+                if bs_dc in ext_ro_nr or bs_dc == "__errno_location":
+                    return
+                if bs_dc in SCALAR_ONLY_LIBC and bs_dc not in defined_non_plt:
+                    return
+                if bs_dc in ("memcpy", "memmove", "strcpy", "strncpy", "strcat", "strncat") and bs_dc not in defined_non_plt:
+                    if rt_dc[0] == T_LSP and rld_dc[0] > 0:
+                        if rt_dc[1] in (T_LSP, T_CLOB, T_NEG):
+                            slot_am_extra |= 0x1F
+                        else:
+                            slot_am_extra |= ram_dc[1]
+                    else:
+                        if rt_dc[1] in (T_LSP, T_CLOB, T_NEG):
+                            deep_cap_base |= 0x1F
+                        else:
+                            deep_cap_base |= ram_dc[1]
+                    return
+                s_top = _slot_am_top64(dc_dc)
+                if bs_dc in fn_groups:
+                    deep_cap_calls.append((bs_dc, (ram_dc[0], ram_dc[1], ram_dc[2], ram_dc[3], s_top)))
+                else:
+                    lm_dc = callee_live_args.get(bs_dc, 0x1F) if callee_live_args else 0x1F
+                    for k_dc in range(4):
+                        if (lm_dc >> k_dc) & 1:
+                            if rt_dc[k_dc] in (T_LSP, T_CLOB, T_NEG):
+                                deep_cap_base |= 0x1F
+                            else:
+                                deep_cap_base |= ram_dc[k_dc]
+                    if (lm_dc >> 4) & 1:
+                        deep_cap_base |= s_top
+            st_d[0] = 0
+            _e_t = [T_PTR, T_PTR, T_PTR, T_PTR, T_CLOB, T_CLOB, T_CLOB, T_CLOB, T_CLOB, T_CLOB, T_CLOB, T_CLOB, T_CLOB, T_CLOB]
+            _e_ld = [0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+            _e_am = [1, 2, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            if local_nn_regs and fn_name in local_nn_regs:
+                for _kr_nn in local_nn_regs[fn_name]:
+                    if 0 <= _kr_nn < 4:
+                        _e_t[_kr_nn] = T_NN
+                        _e_ld[_kr_nn] = -1
+                        _e_am[_kr_nn] = 0
+            st_t[0] = tuple(_e_t)
+            st_ld[0] = tuple(_e_ld)
+            st_am[0] = tuple(_e_am)
+            st_zm[0] = 0
+            # Collect exact intra-function branch targets for sound predicated-run lookback
+            # and compute exact unmodified argument-copy registers for strictly-internal fnptr args.
+            b_targets = set()
+            for _au_b, _iru_b, _opu_b, _, _, _ in instrs:
+                if _iru_b.startswith("."):
+                    continue
+                _iu_b = strip_width(_iru_b)
+                if RE_BRANCH.match(_iu_b) or RE_CBZ.match(_iu_b):
+                    _mt_b = re.search(r"\b([0-9a-fA-F]+)\b", _opu_b)
+                    if _mt_b:
+                        _da_b = int(_mt_b.group(1), 16) & ~1
+                        if _da_b in a2i:
+                            b_targets.add(a2i[_da_b])
+            exact_fnptr_reg = {}
+            if local_fnptr_regs and fn_name in local_fnptr_regs:
+                _fp_args = local_fnptr_regs[fn_name]
+                _wr_counts = {}
+                for _ui_w, (_, _ir_w, _op_w, _, _, _) in enumerate(instrs):
+                    if _ir_w.startswith("."):
+                        continue
+                    _is_w = strip_width(_ir_w)
+                    if (RE_POP.match(_is_w) or (RE_LDM.match(_is_w) and _op_w.startswith("sp!"))) and "r15" in expand_reg_list(_op_w):
+                        continue
+                    for _rw in insn_written_regs(_is_w, _ir_w, _op_w, include_calls=True):
+                        if _rw in REG_IDX:
+                            _wr_counts[_rw] = _wr_counts.get(_rw, 0) + 1
+                _clob_arg = set()
+                for _ui_w, (_, _ir_w, _op_w, _, _, _) in enumerate(instrs):
+                    if _ir_w.startswith(".") or _ui_w in b_targets:
+                        break
+                    _is_w = strip_width(_ir_w)
+                    if RE_BRANCH.match(_is_w) or RE_CBZ.match(_is_w) or RE_BL.match(_is_w) or RE_BLX.match(_is_w) or RE_BX.match(_is_w):
+                        break
+                    if is_uncond(get_insn_cond(_is_w)):
+                        _mm_w = RE_MOV.match(_is_w)
+                        if _mm_w and _mm_w.group(1) == "mov":
+                            _mr_w = RE_MOV_REG.match(_op_w)
+                            if _mr_w:
+                                _rd_w, _rs_w = norm_reg(_mr_w.group(1)), norm_reg(_mr_w.group(2))
+                                if _rs_w in ("r0", "r1", "r2", "r3") and _rs_w not in _clob_arg:
+                                    _ak_w = int(_rs_w[1])
+                                    if _ak_w in _fp_args and _wr_counts.get(_rd_w, 0) == 1:
+                                        exact_fnptr_reg[_rd_w] = _ak_w
+                    _clob_arg |= insn_written_regs(_is_w, _ir_w, _op_w, include_calls=True)
+                for _ak_w in _fp_args:
+                    _rk_s = f"r{_ak_w}"
+                    if _wr_counts.get(_rk_s, 0) == 0:
+                        exact_fnptr_reg[_rk_s] = _ak_w
+            dq = deque([0])
+            in_dq = [False] * m_n
+            in_dq[0] = True
+            steps = 0
+            max_steps = max(256, 20 * m_n)
+
+            def _enq(v_i: int, nd: int, nt: tuple, nld: tuple, nam: tuple | None = None, nzm: int = 0) -> bool:
+                if v_i < 0 or v_i >= m_n or is_d[v_i]:
+                    return False
+                if nam is None:
+                    nam = (0,) * 14
+                if st_t[v_i] is None:
+                    st_d[v_i] = nd
+                    st_t[v_i] = nt
+                    st_ld[v_i] = nld
+                    st_am[v_i] = nam
+                    st_zm[v_i] = nzm
+                    if not in_dq[v_i]:
+                        in_dq[v_i] = True
+                        dq.append(v_i)
+                    return True
+                chg = False
+                od = st_d[v_i]
+                jd = od if od == nd else -1
+                if jd != od:
+                    st_d[v_i] = jd
+                    chg = True
+                ot, old, oam = st_t[v_i], st_ld[v_i], st_am[v_i]
+                jt = list(ot)
+                jld = list(old)
+                jam = list(oam)
+                for k_r in range(14):
+                    tk = _join_t(ot[k_r], nt[k_r])
+                    if tk != ot[k_r]:
+                        jt[k_r] = tk
+                        chg = True
+                    ak = oam[k_r] | nam[k_r]
+                    if ak != oam[k_r]:
+                        jam[k_r] = ak
+                        chg = True
+                    if tk == T_LSP:
+                        if old[k_r] == nld[k_r]:
+                            lk = old[k_r]
+                        elif old[k_r] != -1 and nld[k_r] != -1:
+                            _om = old[k_r] if old[k_r] >= 0 else (-old[k_r] - 2)
+                            _nm = nld[k_r] if nld[k_r] >= 0 else (-nld[k_r] - 2)
+                            _mm = _om if _om >= _nm else _nm
+                            lk = -(_mm + 2)
+                        else:
+                            lk = -1
+                        if lk != old[k_r]:
+                            jld[k_r] = lk
+                            chg = True
+                    elif tk in (T_MEM, T_PTR):
+                        if ot[k_r] in (T_BOT, T_NN, T_NN2, T_CI):
+                            lk = nld[k_r]
+                        elif nt[k_r] in (T_BOT, T_NN, T_NN2, T_CI):
+                            lk = old[k_r]
+                        else:
+                            lk = old[k_r] if old[k_r] <= nld[k_r] else nld[k_r]
+                        if lk != old[k_r]:
+                            jld[k_r] = lk
+                            chg = True
+                    elif old[k_r] != -1:
+                        jld[k_r] = -1
+                        chg = True
+                jzm = st_zm[v_i] & nzm
+                if jzm != st_zm[v_i]:
+                    st_zm[v_i] = jzm
+                    chg = True
+                if chg:
+                    st_t[v_i] = tuple(jt)
+                    st_ld[v_i] = tuple(jld)
+                    st_am[v_i] = tuple(jam)
+                    if not in_dq[v_i]:
+                        in_dq[v_i] = True
+                        dq.append(v_i)
+                return True
+
+            while dq and (nn_ok or nc_ok or deep_cap_base != 0x1F):
+                steps += 1
+                if steps > max_steps:
+                    nn_ok = False
+                    nc_ok = False
+                    dir_ok = False
+                    deep_cap_base = 0x1F
+                    break
+                u_f = dq.popleft()
+                in_dq[u_f] = False
+                d_cur = st_d[u_f]
+                rt = list(st_t[u_f])
+                rld = list(st_ld[u_f])
+                ram = list(st_am[u_f])
+                rzm = st_zm[u_f]
+                a_i, ir_i, ops_i, _, sz_i, _ = instrs[u_f]
+                if is_d[u_f]:
+                    nn_ok = False
+                    nc_ok = False
+                    dir_ok = False
+                    deep_cap_base = 0x1F
+                    break
+                ins_i = strip_width(ir_i)
+                cond_i = get_insn_cond(ins_i)
+                unc_i = is_uncond(cond_i)
+                wr_i = insn_written_regs(ins_i, ir_i, ops_i, include_calls=False)
+
+                if RE_NO_WRITE.match(ins_i):
+                    if not _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm):
+                        nn_ok = False
+                        nc_ok = False
+                        dir_ok = False
+                        deep_cap_base = 0x1F
+                    continue
+                if RE_SVC.match(ins_i) or RE_TB.match(ins_i) or RE_RFE.match(ins_i) or RE_STREX.match(ins_i) or RE_SRS_DEC.match(ins_i) or RE_SRS_INC.match(ins_i):
+                    nn_ok = False
+                    nc_ok = False
+                    dir_ok = False
+                    deep_cap_base = 0x1F
+                    break
+
+                # Push / VPUSH / stmdb sp!
+                if RE_PUSH.match(ins_i) or RE_VPUSH.match(ins_i) or ((RE_STM_DEC.match(ins_i) or RE_VSTM_DEC.match(ins_i)) and RE_SP_BANG.match(ops_i)):
+                    if RE_STM_DA.match(ins_i):
+                        nn_ok = False
+                        dir_ok = False
+                        break
+                    b_sz = count_reg_bytes(ins_i, ops_i)
+                    nd_p = (d_cur + b_sz) if d_cur >= 0 else -1
+                    if not _enq(u_f + 1, nd_p, tuple(rt), tuple(rld), tuple(ram), rzm):
+                        nn_ok = False
+                        dir_ok = False
+                    if not unc_i:
+                        _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm)
+                    continue
+
+                # Pop / VPOP / ldmia sp!
+                if RE_POP.match(ins_i) or RE_VPOP.match(ins_i) or ((RE_LDM.match(ins_i) or RE_VLDM.match(ins_i)) and not (RE_LDM_DEC.match(ins_i) or RE_VLDM_DEC.match(ins_i)) and RE_SP_BANG.match(ops_i)):
+                    b_sz = count_reg_bytes(ins_i, ops_i)
+                    nd_p = (d_cur - b_sz) if (d_cur >= b_sz) else -1
+                    rs_p = sorted_gp_reg_list(ops_i) if (RE_POP.match(ins_i) or RE_LDM.match(ins_i)) else []
+                    is_ret_p = ("r15" in rs_p)
+                    nt_p, nld_p, nam_p, nzm_p = list(rt), list(rld), list(ram), rzm
+                    for rn_p in rs_p:
+                        if rn_p in REG_IDX:
+                            rk_p = REG_IDX[rn_p]
+                            nt_p[rk_p] = T_NEG
+                            nld_p[rk_p] = -1
+                            nam_p[rk_p] = 0
+                            nzm_p &= ~(1 << rk_p)
+                    if is_ret_p:
+                        if not unc_i and not _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm):
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                    else:
+                        if not _enq(u_f + 1, nd_p, tuple(nt_p), tuple(nld_p), tuple(nam_p), nzm_p):
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                        if not unc_i:
+                            _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm)
+                    continue
+
+                # Direct branches / cbz
+                mbr = RE_BRANCH.match(ins_i)
+                mcbz = RE_CBZ.match(ins_i)
+                if mbr or mcbz:
+                    mt = re.search(r",\s*([0-9a-fA-F]+)\b", ops_i) if mcbz else re.match(r"^([0-9a-fA-F]+)\b", ops_i)
+                    da = (int(mt.group(1), 16) & ~1) if mt else None
+                    rel = find_reloc(sec_rmap, a_i, sz_i)
+                    is_u_br = bool(mbr and unc_i)
+                    if rel is None and da is not None and f_start <= da < f_end and da in a2i and not is_d[a2i[da]]:
+                        nt_t, nld_t, nam_t, nzm_t = rt, rld, ram, rzm
+                        if mbr and not unc_i and u_f >= 1:
+                            _br_pr = []
+                            for _kp_b in range(u_f - 1, max(-1, u_f - 5), -1):
+                                if (_kp_b + 1) in b_targets or is_d[_kp_b]:
+                                    break
+                                _, _pi_m, _po_m, _, _, _ = instrs[_kp_b]
+                                _pi_ms = strip_width(_pi_m)
+                                if get_insn_cond(_pi_ms) != cond_i or insn_modifies_flags(_pi_ms, _pi_m, _po_m):
+                                    break
+                                if RE_BRANCH.match(_pi_ms) or RE_CBZ.match(_pi_ms) or RE_BL.match(_pi_ms) or RE_BLX.match(_pi_ms) or RE_BX.match(_pi_ms):
+                                    break
+                                _br_pr.append(_kp_b)
+                            if _br_pr:
+                                _br_pr.reverse()
+                                nt_t, nld_t, nam_t = list(rt), list(rld), list(ram)
+                                for _kp_b in _br_pr:
+                                    _, pi_m, po_m, _, _, _ = instrs[_kp_b]
+                                    pi_ms = strip_width(pi_m)
+                                    if RE_MOV.match(pi_ms):
+                                        mi_pm = RE_MOV_IMM.match(po_m)
+                                        mr_pm = RE_MOV_REG.match(po_m) if not mi_pm else None
+                                        if mi_pm and norm_reg(mi_pm.group(1)) in REG_IDX:
+                                            rd_pm = REG_IDX[norm_reg(mi_pm.group(1))]
+                                            im_pm = int(mi_pm.group(2), 0)
+                                            nt_t[rd_pm] = T_NN if 0 <= im_pm <= 0xFFFF else T_CI
+                                            nld_t[rd_pm] = -1
+                                            nam_t[rd_pm] = 0
+                                            nzm_t = (nzm_t | (1 << rd_pm)) if im_pm == 0 else (nzm_t & ~(1 << rd_pm))
+                                        elif mr_pm and RE_MOV.match(pi_ms).group(1) == "mov" and norm_reg(mr_pm.group(1)) in REG_IDX and norm_reg(mr_pm.group(2)) in REG_IDX:
+                                            rd_pm, rs_pm = REG_IDX[norm_reg(mr_pm.group(1))], REG_IDX[norm_reg(mr_pm.group(2))]
+                                            nt_t[rd_pm], nld_t[rd_pm], nam_t[rd_pm] = nt_t[rs_pm], nld_t[rs_pm], nam_t[rs_pm]
+                                            nzm_t = (nzm_t | (1 << rd_pm)) if ((nzm_t >> rs_pm) & 1) else (nzm_t & ~(1 << rd_pm))
+                                    elif RE_ADD.match(pi_ms):
+                                        if RE_ADD_PC_REG_3.match(po_m) or RE_ADD_REG_PC_3.match(po_m) or RE_ADD_REG_PC_2.match(po_m):
+                                            for w_pm in insn_written_regs(pi_ms, pi_m, po_m, include_calls=False):
+                                                if w_pm in REG_IDX:
+                                                    rk_pm = REG_IDX[w_pm]
+                                                    nt_t[rk_pm], nld_t[rk_pm], nam_t[rk_pm] = T_MEM, 0, 0
+                                                    nzm_t &= ~(1 << rk_pm)
+                                        else:
+                                            m3r_p = RE_ADD_REG_3.match(po_m)
+                                            if m3r_p and norm_reg(m3r_p.group(1)) in REG_IDX and norm_reg(m3r_p.group(2)) in REG_IDX and norm_reg(m3r_p.group(3)) in REG_IDX:
+                                                rd_pm = REG_IDX[norm_reg(m3r_p.group(1))]
+                                                ra_pm, rb_pm = REG_IDX[norm_reg(m3r_p.group(2))], REG_IDX[norm_reg(m3r_p.group(3))]
+                                                sh_p = m3r_p.group(4)
+                                                sh_ok_p = (sh_p is None) or bool(RE_SHIFT_IMM.match(sh_p.strip().lower()) and RE_SHIFT_IMM.match(sh_p.strip().lower()).group(1) == "lsl" and 0 <= int(RE_SHIFT_IMM.match(sh_p.strip().lower()).group(2), 0) <= 4)
+                                                if nt_t[ra_pm] == T_LSP and nt_t[rb_pm] in (T_NN, T_NN2, T_CI) and sh_ok_p:
+                                                    nt_t[rd_pm], nld_t[rd_pm], nam_t[rd_pm] = T_LSP, -1, 0
+                                                    nzm_t &= ~(1 << rd_pm)
+                                                elif nt_t[rb_pm] == T_LSP and nt_t[ra_pm] in (T_NN, T_NN2, T_CI) and sh_p is None:
+                                                    nt_t[rd_pm], nld_t[rd_pm], nam_t[rd_pm] = T_LSP, -1, 0
+                                                    nzm_t &= ~(1 << rd_pm)
+                        if not _enq(a2i[da], d_cur, tuple(nt_t), tuple(nld_t), tuple(nam_t), nzm_t):
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                    else:
+                        bs = ""
+                        if rel is not None:
+                            bs, _ = parse_sym_expr(rel[1])
+                            bs = bs.split("@", 1)[0]
+                        else:
+                            msym = RE_CALL_SYM.search(ops_i)
+                            if msym:
+                                bs = msym.group(1).strip()
+                        if not bs:
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                            deep_cap_base = 0x1F
+                            break
+                        _record_deep_call(bs, rt, rld, ram, d_cur)
+                        if bs not in ext_ro_nr and bs != "__errno_location":
+                            if bs in DIRECT_NONNEG_LIBC_MASK and bs not in defined_non_plt:
+                                _dm_ck = DIRECT_NONNEG_LIBC_MASK[bs]
+                                chk_ks = tuple(k for k in range(4) if (_dm_ck >> k) & 1)
+                            elif bs in SECOND_ARG_ONLY_LIBC and bs not in defined_non_plt:
+                                chk_ks = (1,)
+                            elif bs in FIRST_ARG_ONLY_LIBC and bs not in defined_non_plt:
+                                chk_ks = (0,)
+                            else:
+                                chk_ks = (0, 1, 2, 3)
+                            if any(
+                                rt[k_a] == T_NEG or (rt[k_a] == T_LSP and rld[k_a] <= 0)
+                                or (rt[k_a] in (T_MEM, T_PTR) and rld[k_a] < 0)
+                                for k_a in chk_ks
+                            ):
+                                nn_ok = False
+                            if bs not in (FIRST_ARG_ONLY_LIBC | SECOND_ARG_ONLY_LIBC | set(DIRECT_NONNEG_LIBC_MASK)) and (d_cur < 0 or any(sd_n > d_cur - 64 for sd_n in slot_neg)):
+                                nn_ok = False
+                            if dir_ok:
+                                if bs in DIRECT_NONNEG_LIBC_MASK and bs not in defined_non_plt:
+                                    _dm = DIRECT_NONNEG_LIBC_MASK[bs]
+                                    for _dk in range(4):
+                                        if not ((_dm >> _dk) & 1):
+                                            continue
+                                        if bs in SECOND_ARG_ONLY_LIBC and _dk == 1 and ((rzm >> 1) & 1):
+                                            continue
+                                        if rt[_dk] == T_LSP and rld[_dk] > 0:
+                                            continue
+                                        if rt[_dk] == T_PTR and rld[_dk] >= 0:
+                                            dir_wmask |= ram[_dk]
+                                        else:
+                                            dir_ok = False
+                                            break
+                                elif bs in fn_groups and bs != fn_name and d_cur >= 0 and not slot_arg:
+                                    dir_deps.append((bs, tuple((rt[k], ram[k], (rld[k] > 0) if rt[k] == T_LSP else False, (rzm >> k) & 1) for k in range(4))))
+                                else:
+                                    dir_ok = False
+                        _lm_br = callee_live_args.get(bs, 0x1F) if callee_live_args else 0x1F
+                        has_ap_br = any(
+                            ((_lm_br >> k_a) & 1) and (rt[k_a] in (T_PTR, T_NEG) or (rt[k_a] == T_LSP and rld[k_a] <= 0))
+                            for k_a in range(4)
+                        ) or (((_lm_br >> 4) & 1) and ((d_cur < 0) or any(sd_a > d_cur - 64 for sd_a in (slot_arg | slot_neg))))
+                        if has_ap_br and bs not in (ext_ro_nr | (NONNEG_WRITE_LIBC_SYMS - defined_non_plt)):
+                            passed_arg_ptr_to_call = True
+                        if bs != fn_name and (has_ap_br or passed_arg_ptr_to_call or not nc_ok):
+                            deps.add(bs)
+                    if not is_u_br and not _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm):
+                        nn_ok = False
+                        nc_ok = False
+                        dir_ok = False
+                    continue
+
+                # Calls bl / blx
+                mbl = RE_BL.match(ins_i)
+                mblx = RE_BLX.match(ins_i)
+                if mbl or mblx:
+                    if mblx and RE_REG_ONLY.match(ops_i.strip()):
+                        _rm_bx = norm_reg(RE_REG_ONLY.match(ops_i.strip()).group(1))
+                        _ak_bx = exact_fnptr_reg.get(_rm_bx)
+                        _cbs_bx = local_fnptr_regs[fn_name][_ak_bx] if (_ak_bx is not None and local_fnptr_regs and fn_name in local_fnptr_regs) else None
+                        if not _cbs_bx:
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                            deep_cap_base = 0x1F
+                            break
+                        _all_nr_bx = True
+                        for _cb_bs in _cbs_bx:
+                            _record_deep_call(_cb_bs, rt, rld, ram, d_cur)
+                            if _cb_bs not in confirmed_noreturn_syms:
+                                _all_nr_bx = False
+                            _lm_cb = callee_live_args.get(_cb_bs, 0x1F) if callee_live_args else 0x1F
+                            if _cb_bs not in ext_ro_nr:
+                                if any(
+                                    ((_lm_cb >> k_a) & 1) and (
+                                        rt[k_a] == T_NEG
+                                        or (rt[k_a] == T_LSP and rld[k_a] <= 0)
+                                        or (rt[k_a] in (T_MEM, T_PTR) and rld[k_a] < 0)
+                                    )
+                                    for k_a in (0, 1, 2, 3)
+                                ):
+                                    nn_ok = False
+                                if ((_lm_cb >> 4) & 1) and (d_cur < 0 or any(sd_n > d_cur - 64 for sd_n in slot_neg)):
+                                    nn_ok = False
+                                if dir_ok:
+                                    if _cb_bs in fn_groups and _cb_bs != fn_name and d_cur >= 0 and not slot_arg:
+                                        dir_deps.append((_cb_bs, tuple((rt[k], ram[k], (rld[k] > 0) if rt[k] == T_LSP else False, (rzm >> k) & 1) for k in range(4))))
+                                    else:
+                                        dir_ok = False
+                            _has_ap_cb = any(
+                                ((_lm_cb >> k_a) & 1) and (rt[k_a] in (T_PTR, T_NEG) or (rt[k_a] == T_LSP and rld[k_a] <= 0))
+                                for k_a in range(4)
+                            ) or (((_lm_cb >> 4) & 1) and ((d_cur < 0) or any(sd_a > d_cur - 64 for sd_a in (slot_arg | slot_neg))))
+                            if _has_ap_cb and _cb_bs not in (ext_ro_nr | (NONNEG_WRITE_LIBC_SYMS - defined_non_plt)):
+                                passed_arg_ptr_to_call = True
+                            if _cb_bs != fn_name and (_has_ap_cb or passed_arg_ptr_to_call or not nc_ok):
+                                if _cb_bs in fn_groups and d_cur >= 0:
+                                    nc_local_calls.append((_cb_bs, tuple((rt[k], rld[k], ram[k]) for k in range(4))))
+                                deps.add(_cb_bs)
+                        if unc_i and _all_nr_bx:
+                            continue
+                        nt_c, nld_c, nam_c, nzm_c = list(rt), list(rld), list(ram), rzm
+                        nt_c[0], nld_c[0], nam_c[0] = T_PTR, 0, 0
+                        nzm_c &= ~1
+                        for k_cl in (1, 2, 3, 12, 13):
+                            nt_c[k_cl], nld_c[k_cl], nam_c[k_cl] = T_CLOB, -1, 0
+                            nzm_c &= ~(1 << k_cl)
+                        if not _enq(u_f + 1, d_cur, tuple(nt_c), tuple(nld_c), tuple(nam_c), nzm_c):
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                        if not unc_i:
+                            _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm)
+                        continue
+                    mt = re.match(r"^([0-9a-fA-F]+)\b", ops_i)
+                    da = (int(mt.group(1), 16) & ~1) if mt else None
+                    rel = find_reloc(sec_rmap, a_i, sz_i)
+                    if rel is None and da is not None and f_start <= da < f_end and da in a2i:
+                        nn_ok = False
+                        nc_ok = False
+                        dir_ok = False
+                        deep_cap_base = 0x1F
+                        break
+                    bs = ""
+                    if rel is not None:
+                        bs, _ = parse_sym_expr(rel[1])
+                        bs = bs.split("@", 1)[0]
+                    else:
+                        msym = RE_CALL_SYM.search(ops_i)
+                        if msym:
+                            bs = msym.group(1).strip()
+                    if not bs:
+                        nn_ok = False
+                        nc_ok = False
+                        dir_ok = False
+                        deep_cap_base = 0x1F
+                        break
+                    _record_deep_call(bs, rt, rld, ram, d_cur)
+                    _lm_bl = callee_live_args.get(bs, 0x1F) if callee_live_args else 0x1F
+                    if bs not in ext_ro_nr and bs != "__errno_location":
+                        if bs in DIRECT_NONNEG_LIBC_MASK and bs not in defined_non_plt:
+                            _dm_ck = DIRECT_NONNEG_LIBC_MASK[bs]
+                            chk_ks = tuple(k for k in range(4) if (_dm_ck >> k) & 1)
+                        elif bs in SECOND_ARG_ONLY_LIBC and bs not in defined_non_plt:
+                            chk_ks = (1,)
+                        elif bs in FIRST_ARG_ONLY_LIBC and bs not in defined_non_plt:
+                            chk_ks = (0,)
+                        elif callee_live_args and bs in callee_live_args:
+                            chk_ks = tuple(k for k in range(4) if (_lm_bl >> k) & 1)
+                        else:
+                            chk_ks = (0, 1, 2, 3)
+                        if any(
+                            rt[k_a] == T_NEG
+                            or (rt[k_a] == T_LSP and rld[k_a] <= 0 and not (bs in DIRECT_NONNEG_LIBC_MASK and bs not in defined_non_plt and bs == "inet_pton" and k_a == 2))
+                            or (rt[k_a] in (T_MEM, T_PTR) and rld[k_a] < 0)
+                            for k_a in chk_ks
+                        ):
+                            nn_ok = False
+                        elif bs == "inet_pton" and bs not in defined_non_plt and rt[2] == T_LSP and rld[2] <= 0:
+                            needs_lsp_chk = True
+                        if bs not in (FIRST_ARG_ONLY_LIBC | SECOND_ARG_ONLY_LIBC | set(DIRECT_NONNEG_LIBC_MASK)) and (not (callee_live_args and bs in callee_live_args) or ((_lm_bl >> 4) & 1)) and (d_cur < 0 or any(sd_n > d_cur - 64 for sd_n in slot_neg)):
+                            nn_ok = False
+                        if dir_ok:
+                            if bs in DIRECT_NONNEG_LIBC_MASK and bs not in defined_non_plt:
+                                _dm = DIRECT_NONNEG_LIBC_MASK[bs]
+                                for _dk in range(4):
+                                    if not ((_dm >> _dk) & 1):
+                                        continue
+                                    if bs in SECOND_ARG_ONLY_LIBC and _dk == 1 and ((rzm >> 1) & 1):
+                                        continue
+                                    if rt[_dk] == T_LSP and rld[_dk] > 0:
+                                        continue
+                                    if rt[_dk] == T_PTR and rld[_dk] >= 0:
+                                        dir_wmask |= ram[_dk]
+                                    else:
+                                        dir_ok = False
+                                        break
+                            elif bs in fn_groups and bs != fn_name and d_cur >= 0 and not slot_arg:
+                                dir_deps.append((bs, tuple((rt[k], ram[k], (rld[k] > 0) if rt[k] == T_LSP else False, (rzm >> k) & 1) for k in range(4))))
+                            else:
+                                dir_ok = False
+                    has_ap_bl = any(
+                        ((_lm_bl >> k_a) & 1) and (rt[k_a] in (T_PTR, T_NEG) or (rt[k_a] == T_LSP and rld[k_a] <= 0))
+                        for k_a in range(4)
+                    ) or (((_lm_bl >> 4) & 1) and ((d_cur < 0) or any(sd_a > d_cur - 64 for sd_a in (slot_arg | slot_neg))))
+                    if has_ap_bl and bs not in (ext_ro_nr | (NONNEG_WRITE_LIBC_SYMS - defined_non_plt)):
+                        passed_arg_ptr_to_call = True
+                    if bs != fn_name and (has_ap_bl or passed_arg_ptr_to_call or not nc_ok):
+                        if bs in fn_groups and d_cur >= 0:
+                            nc_local_calls.append((bs, tuple((rt[k], rld[k], ram[k]) for k in range(4))))
+                        deps.add(bs)
+                    if unc_i and bs in confirmed_noreturn_syms:
+                        continue
+                    nt_c, nld_c, nam_c, nzm_c = list(rt), list(rld), list(ram), rzm
+                    _is_ro_zero_arg = (
+                        bs in confirmed_readonly_syms and (
+                            bs in zero_arg_clk_ro
+                            or bs in ("__aeabi_idivmod", "__aeabi_uidivmod")
+                            or (callee_live_args is not None and callee_live_args.get(bs, 0x1F) == 0)
+                        )
+                    )
+                    if bs in ("strlen", "strnlen", "strspn", "strcspn") and bs not in defined_non_plt:
+                        nt_c[0] = T_NN
+                        nld_c[0] = -1
+                    elif bs in int_ret_syms:
+                        nt_c[0] = T_CI
+                        nld_c[0] = -1
+                        if _is_ro_zero_arg:
+                            nt_c[1] = T_CI
+                            nld_c[1] = -1
+                    elif bs in ("__errno_location", "malloc", "calloc", "shmat", "fopen"):
+                        nt_c[0] = T_MEM
+                        nld_c[0] = 0
+                    else:
+                        nt_c[0] = T_PTR
+                        nld_c[0] = 0
+                    nam_c[0] = 0
+                    nzm_c &= ~1
+                    _lp_kept = leaf_pres_0_3.get(bs, ()) if rel is None else ()
+                    for k_cl in (1, 2, 3, 12, 13):
+                        if k_cl in _lp_kept:
+                            continue
+                        if k_cl == 1 and _is_ro_zero_arg:
+                            nam_c[1] = 0
+                            nzm_c &= ~2
+                            continue
+                        nt_c[k_cl] = T_CLOB
+                        nld_c[k_cl] = -1
+                        nam_c[k_cl] = 0
+                        nzm_c &= ~(1 << k_cl)
+                    if not _enq(u_f + 1, d_cur, tuple(nt_c), tuple(nld_c), tuple(nam_c), nzm_c):
+                        nn_ok = False
+                        nc_ok = False
+                        dir_ok = False
+                    if not unc_i:
+                        _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm)
+                    continue
+
+                # bx lr / indirect pc
+                if RE_BX.match(ins_i):
+                    m_reg = RE_REG_ONLY.match(ops_i.strip())
+                    if m_reg and norm_reg(m_reg.group(1)) == "r14":
+                        if not unc_i and not _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm):
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                            deep_cap_base = 0x1F
+                        continue
+                    nn_ok = False
+                    nc_ok = False
+                    dir_ok = False
+                    deep_cap_base = 0x1F
+                    break
+                if "r15" in wr_i:
+                    if is_ldr_pc_sp_post_ret(ins_i, ops_i):
+                        if not unc_i and not _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm):
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                            deep_cap_base = 0x1F
+                        continue
+                    nn_ok = False
+                    nc_ok = False
+                    dir_ok = False
+                    deep_cap_base = 0x1F
+                    break
+
+                # Stores: must be strictly local frame OR non-negative offset from PTR_OK storing non-NEG/non-LSP
+                if RE_STORE.match(ins_i) or RE_VST_N.match(ins_i):
+                    if RE_STM_DEC.match(ins_i) or RE_VSTM_DEC.match(ins_i):
+                        nn_ok = False
+                        dir_ok = False
+                        break
+                    if RE_STM_INC.match(ins_i) or RE_VSTM_INC.match(ins_i) or RE_VST_N.match(ins_i):
+                        mfr_st = RE_FIRST_REG.match(ops_i) if not RE_VST_N.match(ins_i) else None
+                        rb_st = norm_reg(mfr_st.group(1)) if mfr_st else None
+                        if RE_VST_N.match(ins_i):
+                            mo_v = parse_mem_op(ops_i)
+                            rb_st = mo_v["base"] if mo_v else None
+                        st_rs = expand_reg_list(ops_i) if RE_STM_INC.match(ins_i) else []
+                        if rb_st == "r13":
+                            sz_st = count_reg_bytes(ins_i, ops_i)
+                            if d_cur < sz_st or "!" in ops_i.split(",", 1)[0]:
+                                nn_ok = False
+                                dir_ok = False
+                                break
+                            for _si_stm, r_s in enumerate(st_rs):
+                                if r_s not in REG_IDX:
+                                    continue
+                                _ts_stm = rt[REG_IDX[r_s]]
+                                _sd_stm = d_cur - 4 * _si_stm
+                                if _ts_stm == T_NEG or (_ts_stm == T_LSP and rld[REG_IDX[r_s]] <= 0):
+                                    nn_ok = False
+                                    dir_ok = False
+                                    break
+                                if _ts_stm in (T_PTR, T_LSP, T_CLOB):
+                                    slot_arg.add(_sd_stm)
+                                    if ram[REG_IDX[r_s]]:
+                                        slot_am[_sd_stm] = slot_am.get(_sd_stm, 0) | ram[REG_IDX[r_s]]
+                            if not nn_ok:
+                                break
+                        elif rb_st in REG_IDX and rt[REG_IDX[rb_st]] == T_LSP:
+                            bd_st = rld[REG_IDX[rb_st]]
+                            sz_st = count_reg_bytes(ins_i, ops_i)
+                            if bd_st >= sz_st and bd_st <= d_cur:
+                                for _si_l, r_s in enumerate(st_rs):
+                                    if r_s in REG_IDX:
+                                        _ts_l = rt[REG_IDX[r_s]]
+                                        if _ts_l == T_NEG or (_ts_l == T_LSP and rld[REG_IDX[r_s]] <= 0):
+                                            slot_neg.add(bd_st - 4 * _si_l)
+                                        if _ts_l in (T_PTR, T_LSP, T_CLOB, T_NEG):
+                                            slot_arg.add(bd_st - 4 * _si_l)
+                                if "!" in ops_i.split(",", 1)[0]:
+                                    rld[REG_IDX[rb_st]] = bd_st - sz_st
+                            else:
+                                # Dynamic own-stack store: sound iff analyze_function verifies own_frame_overflow == False
+                                needs_lsp_chk = True
+                                if any(r_s in REG_IDX and rt[REG_IDX[r_s]] in (T_NEG, T_LSP) for r_s in st_rs):
+                                    slot_neg.add(0)
+                                if any(r_s in REG_IDX and rt[REG_IDX[r_s]] in (T_PTR, T_LSP, T_CLOB, T_NEG) for r_s in st_rs):
+                                    slot_arg.add(0)
+                                if "!" in ops_i.split(",", 1)[0]:
+                                    rld[REG_IDX[rb_st]] = -1
+                        elif rb_st in REG_IDX and rt[REG_IDX[rb_st]] in (T_MEM, T_PTR):
+                            if rt[REG_IDX[rb_st]] == T_PTR and not (ram[REG_IDX[rb_st]] & 0x10):
+                                dir_wmask |= ram[REG_IDX[rb_st]]
+                            else:
+                                dir_ok = False
+                            if RE_VSTM_INC.match(ins_i) or RE_VST_N.match(ins_i):
+                                nc_ok = False
+                                nc_arg_only = False
+                                deep_cap_base = 0x1F
+                            else:
+                                if any(r_s in REG_IDX and rt[REG_IDX[r_s]] not in (T_NN, T_NN2, T_CI, T_MEM) for r_s in st_rs):
+                                    nc_ok = False
+                                    nc_arg_only = False
+                                for r_s in st_rs:
+                                    if r_s not in REG_IDX:
+                                        continue
+                                    _ts_dc = rt[REG_IDX[r_s]]
+                                    if _ts_dc in (T_NN, T_NN2, T_CI):
+                                        continue
+                                    elif _ts_dc in (T_LSP, T_CLOB, T_NEG):
+                                        deep_cap_base |= 0x1F
+                                    elif ram[REG_IDX[r_s]]:
+                                        deep_cap_base |= ram[REG_IDX[r_s]]
+                                    elif _ts_dc == T_PTR:
+                                        deep_cap_base |= 0x1F
+                            if any(r_s in REG_IDX and rt[REG_IDX[r_s]] in (T_NEG, T_LSP) for r_s in st_rs):
+                                nn_ok = False
+                        else:
+                            nn_ok = False
+                            nc_ok = False
+                            dir_ok = False
+                            deep_cap_base = 0x1F
+                            break
+                        if not _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm):
+                            nn_ok = False
+                            dir_ok = False
+                        continue
+                    mo_s = parse_mem_op(ops_i)
+                    if mo_s is None:
+                        nn_ok = False
+                        dir_ok = False
+                        break
+                    rb_s = mo_s["base"]
+                    acc_sz = 4 if RE_STR32.match(ins_i) else (8 if (RE_STRD.match(ins_i) or (ins_i.startswith("vstr") and ".64" in ins_i)) else (1 if ins_i.startswith("strb") else (2 if ins_i.startswith("strh") else 4)))
+                    val_rs = [r_v for r_v in mo_s["pre_regs"] if r_v in REG_IDX]
+                    eff_disp = 0 if mo_s["wb_kind"] in ("post_imm", "post_reg") else mo_s["disp"]
+                    # If conditional store, evaluate straight-line same-predicate prefix (skipping exact inverse predicate)
+                    rt_st = rt
+                    rld_st = rld
+                    ram_st = ram
+                    if not unc_i and u_f >= 1:
+                        _INV_CC_ST = {
+                            "eq": "ne", "ne": "eq", "cs": "cc", "hs": "lo", "cc": "cs", "lo": "hs",
+                            "mi": "pl", "pl": "mi", "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge", "gt": "le", "le": "gt",
+                        }
+                        _inv_c_st = _INV_CC_ST.get(cond_i)
+                        _pr_idx = []
+                        for _kp_s in range(u_f - 1, max(-1, u_f - 7), -1):
+                            if (_kp_s + 1) in b_targets or is_d[_kp_s]:
+                                break
+                            _, _pi_s, _po_s, _, _, _ = instrs[_kp_s]
+                            _pis_s = strip_width(_pi_s)
+                            _pc_s = get_insn_cond(_pis_s)
+                            if insn_modifies_flags(_pis_s, _pi_s, _po_s):
+                                break
+                            if RE_BRANCH.match(_pis_s) or RE_CBZ.match(_pis_s) or RE_BL.match(_pis_s) or RE_BLX.match(_pis_s) or RE_BX.match(_pis_s):
+                                break
+                            if _pc_s == cond_i:
+                                _pr_idx.append(_kp_s)
+                            elif _inv_c_st and _pc_s == _inv_c_st:
+                                continue
+                            else:
+                                break
+                        if _pr_idx:
+                            _pr_idx.reverse()
+                            rt_st = list(rt)
+                            rld_st = list(rld)
+                            ram_st = list(ram)
+                            for _kp_s in _pr_idx:
+                                _, _pi_s, _po_s, _, _, _ = instrs[_kp_s]
+                                _pis_s = strip_width(_pi_s)
+                                if RE_MOV.match(_pis_s) or RE_MVN.match(_pis_s):
+                                    _mim_s = RE_MOV_IMM.match(_po_s)
+                                    if _mim_s and norm_reg(_mim_s.group(1)) in REG_IDX:
+                                        _dk_p = REG_IDX[norm_reg(_mim_s.group(1))]
+                                        _im_st = int(_mim_s.group(2), 0)
+                                        rt_st[_dk_p] = T_NN if (not RE_MVN.match(_pis_s) and 0 <= _im_st <= 0xFFFF) else T_CI
+                                        rld_st[_dk_p] = -1
+                                        ram_st[_dk_p] = 0
+                                elif RE_ADD.match(_pis_s):
+                                    _ma_p = RE_ALU_IMM.match(_po_s)
+                                    _mr_p = RE_ADD_REG_3.match(_po_s) if not _ma_p else None
+                                    if _ma_p and norm_reg(_ma_p.group(1)) in REG_IDX:
+                                        _dk_p = REG_IDX[norm_reg(_ma_p.group(1))]
+                                        _rn_p = norm_reg(_ma_p.group(2))
+                                        _im_p = int(_ma_p.group(3), 0)
+                                        if _rn_p == "r13" and _im_p >= 0 and d_cur >= 0:
+                                            rt_st[_dk_p] = T_LSP
+                                            rld_st[_dk_p] = d_cur - _im_p
+                                            ram_st[_dk_p] = 0
+                                        elif _rn_p in REG_IDX:
+                                            _sk_p = REG_IDX[_rn_p]
+                                            if rt_st[_sk_p] in (T_MEM, T_PTR) and _im_p >= 0:
+                                                rt_st[_dk_p] = rt_st[_sk_p]
+                                                _no_p = rld_st[_sk_p] + _im_p
+                                                rld_st[_dk_p] = 0 if _no_p > 0 else _no_p
+                                                ram_st[_dk_p] = ram_st[_sk_p]
+                                            elif rt_st[_sk_p] == T_NN and 0 <= _im_p <= 64:
+                                                rt_st[_dk_p] = T_NN
+                                                rld_st[_dk_p] = -1
+                                                ram_st[_dk_p] = 0
+                                            elif rt_st[_sk_p] in (T_NN, T_NN2, T_CI):
+                                                rt_st[_dk_p] = T_CI
+                                                rld_st[_dk_p] = -1
+                                                ram_st[_dk_p] = 0
+                                    elif _mr_p and norm_reg(_mr_p.group(1)) in REG_IDX and norm_reg(_mr_p.group(2)) in REG_IDX and norm_reg(_mr_p.group(3)) in REG_IDX:
+                                        _dk_p = REG_IDX[norm_reg(_mr_p.group(1))]
+                                        _ak_p = REG_IDX[norm_reg(_mr_p.group(2))]
+                                        _bk_p = REG_IDX[norm_reg(_mr_p.group(3))]
+                                        if (rt_st[_ak_p] == T_LSP and rt_st[_bk_p] in (T_NN, T_NN2, T_CI)) or (rt_st[_bk_p] == T_LSP and rt_st[_ak_p] in (T_NN, T_NN2, T_CI) and _mr_p.group(4) is None):
+                                            rt_st[_dk_p] = T_LSP
+                                            rld_st[_dk_p] = -1
+                                            ram_st[_dk_p] = 0
+                                elif RE_LDR32.match(_pis_s) or _pis_s.startswith(("ldrb", "ldrh", "ldrsb", "ldrsh")):
+                                    _ml_p = parse_mem_op(_po_s)
+                                    if _ml_p is not None and _ml_p["pre_regs"] and _ml_p["pre_regs"][0] in REG_IDX:
+                                        _dk_p = REG_IDX[_ml_p["pre_regs"][0]]
+                                        if not RE_LDR32.match(_pis_s) and _pis_s.startswith(("ldrb", "ldrh")):
+                                            rt_st[_dk_p], rld_st[_dk_p], ram_st[_dk_p] = T_NN, -1, 0
+                                        elif _pis_s.startswith(("ldrsb", "ldrsh")):
+                                            rt_st[_dk_p], rld_st[_dk_p], ram_st[_dk_p] = T_CI, -1, 0
+                                        elif _ml_p["base"] == "r13" and d_cur >= 0 and _ml_p["off_kind"] == "imm":
+                                            _sd_p = d_cur - (0 if _ml_p["wb_kind"] in ("post_imm", "post_reg") else _ml_p["disp"])
+                                            if _sd_p > 0:
+                                                _tl_p = T_NEG if _sd_p in slot_neg else (T_PTR if _sd_p in slot_arg else T_MEM)
+                                                rt_st[_dk_p] = _tl_p
+                                                rld_st[_dk_p] = 0 if _tl_p in (T_MEM, T_PTR) else -1
+                                                ram_st[_dk_p] = slot_am.get(_sd_p, 0xF) if _tl_p == T_PTR else 0
+                                        elif _ml_p["base"] in REG_IDX and rt_st[REG_IDX[_ml_p["base"]]] in (T_MEM, T_PTR):
+                                            rt_st[_dk_p], rld_st[_dk_p], ram_st[_dk_p] = T_MEM, 0, 0
+                    is_local_st = False
+                    if rb_s == "r13":
+                        if mo_s["wb_kind"] is not None:
+                            if mo_s["wb_kind"] == "pre_imm" and mo_s["disp"] < 0 and d_cur >= 0:
+                                nd_s = d_cur - mo_s["disp"]
+                                if not _enq(u_f + 1, nd_s, tuple(rt), tuple(rld), tuple(ram), rzm):
+                                    nn_ok = False
+                                    dir_ok = False
+                                continue
+                            nn_ok = False
+                            dir_ok = False
+                            break
+                        if mo_s["off_kind"] == "imm" and d_cur >= 0 and 0 <= eff_disp and eff_disp + acc_sz <= d_cur:
+                            is_local_st = True
+                            sd_l = d_cur - eff_disp
+                            if acc_sz >= 4 and any(rt_st[REG_IDX[rv]] == T_NEG for rv in val_rs):
+                                slot_neg.add(sd_l)
+                            if acc_sz >= 4 and any(rt_st[REG_IDX[rv]] in (T_PTR, T_LSP, T_CLOB, T_NEG) for rv in val_rs):
+                                slot_arg.add(sd_l)
+                            for _vi, _rv in enumerate(val_rs):
+                                if ram_st[REG_IDX[_rv]]:
+                                    slot_am[sd_l - 4 * _vi] = slot_am.get(sd_l - 4 * _vi, 0) | ram_st[REG_IDX[_rv]]
+                    elif rb_s in REG_IDX and rt_st[REG_IDX[rb_s]] == T_LSP:
+                        bd_s = rld_st[REG_IDX[rb_s]]
+                        if mo_s["off_kind"] == "imm" and bd_s >= 0 and d_cur >= 0:
+                            eff_d = bd_s - eff_disp
+                            if 0 <= eff_d - acc_sz and eff_d <= d_cur:
+                                is_local_st = True
+                                if acc_sz >= 4 and any(rt_st[REG_IDX[rv]] == T_NEG for rv in val_rs):
+                                    slot_neg.add(eff_d)
+                                if acc_sz >= 4 and any(rt_st[REG_IDX[rv]] in (T_PTR, T_LSP, T_CLOB, T_NEG) for rv in val_rs):
+                                    slot_arg.add(eff_d)
+                                for _vi, _rv in enumerate(val_rs):
+                                    if ram_st[REG_IDX[_rv]]:
+                                        slot_am[eff_d - 4 * _vi] = slot_am.get(eff_d - 4 * _vi, 0) | ram_st[REG_IDX[_rv]]
+                                if mo_s["wb_kind"] in ("pre_imm", "post_imm"):
+                                    rld[REG_IDX[rb_s]] = bd_s - mo_s["wb_imm"]
+                                elif mo_s["wb_kind"] is not None:
+                                    rt[REG_IDX[rb_s]] = T_NEG
+                                    rld[REG_IDX[rb_s]] = -1
+                                    ram[REG_IDX[rb_s]] = 0
+                        elif mo_s["wb_kind"] in (None, "pre_imm", "post_imm") and not any(rt_st[REG_IDX[rv]] in (T_PTR, T_LSP, T_CLOB, T_NEG) for rv in val_rs):
+                            is_local_st = True
+                            needs_lsp_chk = True
+                            if mo_s["wb_kind"] is not None:
+                                rld[REG_IDX[rb_s]] = -1
+                    elif (
+                        mo_s["off_kind"] == "reg" and not mo_s["shifted"] and not mo_s["neg_idx"]
+                        and mo_s["wb_kind"] is None and mo_s["idx_reg"] in REG_IDX
+                        and rt_st[REG_IDX[mo_s["idx_reg"]]] == T_LSP
+                        and rb_s in REG_IDX and rt_st[REG_IDX[rb_s]] in (T_NN, T_NN2, T_CI)
+                        and not any(rt_st[REG_IDX[rv]] in (T_PTR, T_LSP, T_CLOB, T_NEG) for rv in val_rs)
+                    ):
+                        is_local_st = True
+                        needs_lsp_chk = True
+                    if not is_local_st:
+                        if acc_sz >= 4:
+                            for rv in val_rs:
+                                _tv_dc = rt_st[REG_IDX[rv]]
+                                if _tv_dc in (T_NN, T_NN2, T_CI):
+                                    continue
+                                elif _tv_dc in (T_LSP, T_CLOB, T_NEG):
+                                    deep_cap_base |= 0x1F
+                                elif ram_st[REG_IDX[rv]]:
+                                    _sc_b_ok = False
+                                    if (
+                                        _tv_dc == T_MEM and unc_i and acc_sz == 4 and len(val_rs) == 1
+                                        and rb_s in REG_IDX and rt_st[REG_IDX[rb_s]] == T_PTR and rld_st[REG_IDX[rb_s]] == 0
+                                        and ram_st[REG_IDX[rb_s]] in (1, 2, 4, 8)
+                                        and ram_st[REG_IDX[rv]] == ram_st[REG_IDX[rb_s]]
+                                        and u_f >= 1 and u_f not in b_targets and not is_d[u_f - 1]
+                                    ):
+                                        _, _pir_sc, _pop_sc, _, _, _ = instrs[u_f - 1]
+                                        _pis_sc = strip_width(_pir_sc)
+                                        if RE_LDR32.match(_pis_sc) and is_uncond(get_insn_cond(_pis_sc)):
+                                            _ml_sc = parse_mem_op(_pop_sc)
+                                            if (
+                                                _ml_sc and _ml_sc["pre_regs"] == [rv] and _ml_sc["base"] == rb_s
+                                                and _ml_sc["off_kind"] == "reg" and not _ml_sc["neg_idx"] and _ml_sc["wb_kind"] is None
+                                            ):
+                                                _r_ix_sc = _ml_sc["idx_reg"]
+                                                _sh_sc = _ml_sc["shift_imm"] if (_ml_sc["shifted"] and _ml_sc["shift_kind"] == "lsl") else (0 if not _ml_sc["shifted"] else -1)
+                                                if 0 <= _sh_sc <= 4 and _r_ix_sc in REG_IDX:
+                                                    # Prove r_ix_sc < r_lim <= K via inner loop `add r_ix, #1; cmp r_lim, r_ix; bne`
+                                                    # and outer guard `cmp r_lim, #K; [cmple ...]; bge/bgt exit`
+                                                    _r_lim_sc = None
+                                                    _zero_init_sc = False
+                                                    for _k_z in range(u_f - 2, max(-1, u_f - 12), -1):
+                                                        _, _zir, _zop, _, _, _ = instrs[_k_z]
+                                                        _zis = strip_width(_zir)
+                                                        if RE_MOV.match(_zis) and is_uncond(get_insn_cond(_zis)):
+                                                            _miz = RE_MOV_IMM.match(_zop)
+                                                            if _miz and norm_reg(_miz.group(1)) == _r_ix_sc and int(_miz.group(2), 0) == 0:
+                                                                _zero_init_sc = True
+                                                                break
+                                                        if _r_ix_sc in insn_written_regs(_zis, _zir, _zop, include_calls=True):
+                                                            break
+                                                    if _zero_init_sc:
+                                                        for _k_l in range(len(instrs) - 2):
+                                                            if is_d[_k_l] or is_d[_k_l + 1] or is_d[_k_l + 2]:
+                                                                continue
+                                                            _i0 = strip_width(instrs[_k_l][1])
+                                                            _i1 = strip_width(instrs[_k_l + 1][1])
+                                                            _i2 = strip_width(instrs[_k_l + 2][1])
+                                                            if RE_ADD.match(_i0) and RE_CMP.match(_i1) and _i2 == "bne":
+                                                                _ma0 = RE_ALU_IMM.match(instrs[_k_l][2])
+                                                                _mc1 = RE_CMP_REG.match(instrs[_k_l + 1][2])
+                                                                if _ma0 and _mc1 and norm_reg(_ma0.group(1)) == _r_ix_sc and norm_reg(_ma0.group(2)) == _r_ix_sc and int(_ma0.group(3), 0) == 1:
+                                                                    _c1a, _c1b = norm_reg(_mc1.group(1)), norm_reg(_mc1.group(2))
+                                                                    if _c1b == _r_ix_sc and _c1a in REG_IDX:
+                                                                        _r_lim_sc = _c1a
+                                                                        break
+                                                    if _r_lim_sc is not None:
+                                                        _k_cap_sc = None
+                                                        for _k_g in range(max(0, u_f - 25), u_f):
+                                                            if is_d[_k_g]:
+                                                                continue
+                                                            _ig = strip_width(instrs[_k_g][1])
+                                                            if RE_CMP.match(_ig) and is_uncond(get_insn_cond(_ig)):
+                                                                _mcg = RE_CMP_IMM.match(instrs[_k_g][2])
+                                                                if _mcg and norm_reg(_mcg.group(1)) == _r_lim_sc:
+                                                                    _kv = int(_mcg.group(2), 0)
+                                                                    if 1 <= _kv <= 1024 and _k_g + 2 < len(instrs):
+                                                                        _ig1 = strip_width(instrs[_k_g + 1][1])
+                                                                        _ig2 = strip_width(instrs[_k_g + 2][1])
+                                                                        if (_ig1 in ("bge", "bgt", "bhi", "bcs", "bhs")) or (_ig1 == "cmple" and _ig2 in ("bge", "bgt")):
+                                                                            _k_cap_sc = _kv
+                                                                            break
+                                                        if _k_cap_sc is not None:
+                                                            _ak_sc = {1: 0, 2: 1, 4: 2, 8: 3}[ram_st[REG_IDX[rb_s]]]
+                                                            _mrd_sc = ((_k_cap_sc - 1) << _sh_sc) + acc_sz
+                                                            self_copy_fn[_ak_sc] = max(self_copy_fn.get(_ak_sc, 0), _mrd_sc)
+                                                            _sc_b_ok = True
+                                    if not _sc_b_ok:
+                                        deep_cap_base |= ram_st[REG_IDX[rv]]
+                                elif _tv_dc == T_PTR:
+                                    deep_cap_base |= 0x1F
+                        if acc_sz >= 4 and any(rt_st[REG_IDX[rv]] not in (T_NN, T_NN2, T_CI, T_MEM) for rv in val_rs):
+                            nc_ok = False
+                            # Check if storing strictly at constant offset into an explicit T_PTR arg (never T_MEM!)
+                            if (
+                                rb_s in REG_IDX and rt_st[REG_IDX[rb_s]] == T_PTR and rld_st[REG_IDX[rb_s]] == 0
+                                and mo_s["off_kind"] == "imm" and eff_disp >= 0 and acc_sz == 4
+                                and ram_st[REG_IDX[rb_s]] in (1, 2, 4, 8)
+                            ):
+                                _ai_cap = {1: 0, 2: 1, 4: 2, 8: 3}[ram_st[REG_IDX[rb_s]]]
+                                cap_arg_offs_fn.add((_ai_cap, eff_disp))
+                            else:
+                                nc_arg_only = False
+                        if rb_s not in REG_IDX or rt_st[REG_IDX[rb_s]] not in (T_MEM, T_PTR):
+                            nn_ok = False
+                            dir_ok = False
+                        elif rt_st[REG_IDX[rb_s]] == T_PTR and not (ram_st[REG_IDX[rb_s]] & 0x10):
+                            dir_wmask |= ram_st[REG_IDX[rb_s]]
+                        else:
+                            dir_ok = False
+                        if acc_sz >= 4 and any(rt_st[REG_IDX[rv]] in (T_NEG, T_CLOB, T_LSP) for rv in val_rs):
+                            nn_ok = False
+                        rb_min_off = rld_st[REG_IDX[rb_s]] if (rb_s in REG_IDX and rt_st[REG_IDX[rb_s]] in (T_MEM, T_PTR)) else -1
+                        if mo_s["off_kind"] == "imm":
+                            if rb_min_off + eff_disp < 0:
+                                nn_ok = False
+                            if mo_s["wb_kind"] in ("pre_imm", "post_imm"):
+                                n_off_w = rb_min_off + mo_s["wb_imm"]
+                                if n_off_w >= -64 and rb_s in REG_IDX and rt_st[REG_IDX[rb_s]] in (T_MEM, T_PTR):
+                                    rld[REG_IDX[rb_s]] = 0 if n_off_w > 0 else n_off_w
+                                else:
+                                    rt[REG_IDX[rb_s]] = T_NEG
+                                    rld[REG_IDX[rb_s]] = -1
+                                    ram[REG_IDX[rb_s]] = 0
+                            elif mo_s["wb_kind"] in ("pre_reg", "post_reg"):
+                                rt[REG_IDX[rb_s]] = T_NEG
+                                rld[REG_IDX[rb_s]] = -1
+                                ram[REG_IDX[rb_s]] = 0
+                        elif mo_s["off_kind"] == "reg":
+                            ir_idx = mo_s["idx_reg"]
+                            sh_ok_s = (not mo_s["shifted"]) or (mo_s["shift_kind"] == "lsl" and 0 <= mo_s["shift_imm"] <= 4)
+                            if rb_min_off < 0 or mo_s["neg_idx"] or not sh_ok_s or ir_idx not in REG_IDX or rt_st[REG_IDX[ir_idx]] not in (T_NN, T_NN2):
+                                nn_ok = False
+                            if mo_s["wb_kind"] is not None:
+                                rt[REG_IDX[rb_s]] = T_NEG
+                                rld[REG_IDX[rb_s]] = -1
+                                ram[REG_IDX[rb_s]] = 0
+                        else:
+                            nn_ok = False
+                    if not _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm):
+                        nn_ok = False
+                        nc_ok = False
+                        dir_ok = False
+                    if not unc_i:
+                        _enq(u_f + 1, st_d[u_f], st_t[u_f], st_ld[u_f], st_am[u_f], st_zm[u_f])
+                    continue
+
+                # SP adjustments
+                if "r13" in wr_i:
+                    ma_s = RE_ADD.match(ins_i)
+                    ms_s = RE_SUB.match(ins_i)
+                    nd_sp = -1
+                    if (ma_s or ms_s) and d_cur >= 0:
+                        m3s = RE_ALU_IMM.match(ops_i)
+                        m2s = RE_MOV_IMM.match(ops_i) if not m3s else None
+                        if m3s and norm_reg(m3s.group(1)) == "r13" and norm_reg(m3s.group(2)) == "r13":
+                            im_s = int(m3s.group(3), 0)
+                            nd_sp = (d_cur - im_s) if ma_s else (d_cur + im_s)
+                        elif m2s and norm_reg(m2s.group(1)) == "r13":
+                            im_s = int(m2s.group(2), 0)
+                            nd_sp = (d_cur - im_s) if ma_s else (d_cur + im_s)
+                    if nd_sp < 0:
+                        nd_sp = -1
+                    if not _enq(u_f + 1, nd_sp, tuple(rt), tuple(rld), tuple(ram), rzm):
+                        nn_ok = False
+                        dir_ok = False
+                    if not unc_i:
+                        _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm)
+                    continue
+
+                # GP-register-writing instructions
+                if wr_i:
+                    nt, nld, nam, nzm = list(rt), list(rld), list(ram), rzm
+                    for _w_cl in wr_i:
+                        if _w_cl in REG_IDX:
+                            _wi_cl = REG_IDX[_w_cl]
+                            nam[_wi_cl] = 0
+                            nzm &= ~(1 << _wi_cl)
+                    handled_n = False
+                    if RE_MOV.match(ins_i) or RE_MVN.match(ins_i):
+                        op_m = "mvn" if RE_MVN.match(ins_i) else RE_MOV.match(ins_i).group(1)
+                        mi_m = RE_MOV_IMM.match(ops_i)
+                        mr_m = RE_MOV_REG.match(ops_i) if not mi_m else None
+                        if mi_m and norm_reg(mi_m.group(1)) in REG_IDX:
+                            rd_m = REG_IDX[norm_reg(mi_m.group(1))]
+                            im_m = int(mi_m.group(2), 0)
+                            if op_m == "movt":
+                                nt[rd_m] = T_MEM
+                                nld[rd_m] = 0
+                            elif op_m == "mvn":
+                                nt[rd_m] = T_CI
+                                nld[rd_m] = -1
+                            else:
+                                nt[rd_m] = T_NN if 0 <= im_m <= 0xFFFF else T_CI
+                                nld[rd_m] = -1
+                                if im_m == 0:
+                                    nzm |= (1 << rd_m)
+                            handled_n = True
+                        elif mr_m and op_m == "mov":
+                            rd_s, rs_s = norm_reg(mr_m.group(1)), norm_reg(mr_m.group(2))
+                            if rd_s in REG_IDX:
+                                rd_m = REG_IDX[rd_s]
+                                if rs_s == "r13":
+                                    nt[rd_m] = T_LSP
+                                    nld[rd_m] = d_cur
+                                elif rs_s in REG_IDX:
+                                    rs_m = REG_IDX[rs_s]
+                                    nt[rd_m] = rt[rs_m]
+                                    nld[rd_m] = rld[rs_m]
+                                    nam[rd_m] = ram[rs_m]
+                                    if (rzm >> rs_m) & 1:
+                                        nzm |= (1 << rd_m)
+                                else:
+                                    nt[rd_m] = T_NEG
+                                    nld[rd_m] = -1
+                                handled_n = True
+                        elif mr_m and op_m == "mvn":
+                            rd_s, rs_s = norm_reg(mr_m.group(1)), norm_reg(mr_m.group(2))
+                            if rd_s in REG_IDX:
+                                nt[REG_IDX[rd_s]] = T_CI if (rs_s in REG_IDX and rt[REG_IDX[rs_s]] in (T_NN, T_CI)) else T_NEG
+                                nld[REG_IDX[rd_s]] = -1
+                                handled_n = True
+                    elif RE_ADD.match(ins_i):
+                        m3a = RE_ALU_IMM.match(ops_i)
+                        m2a = RE_MOV_IMM.match(ops_i) if not m3a else None
+                        m3r = RE_ADD_REG_3.match(ops_i) if (not m3a and not m2a) else None
+                        m2r = RE_ADD_REG_2.match(ops_i) if (not m3a and not m2a and not m3r) else None
+                        if m3a or m2a:
+                            rd_s = norm_reg((m3a or m2a).group(1))
+                            rn_s = norm_reg(m3a.group(2)) if m3a else rd_s
+                            im_a = int(m3a.group(3) if m3a else m2a.group(2), 0)
+                            if rd_s in REG_IDX:
+                                rd_i = REG_IDX[rd_s]
+                                if rn_s == "r13":
+                                    nt[rd_i] = T_LSP if im_a >= 0 else T_NEG
+                                    nld[rd_i] = (d_cur - im_a) if (im_a >= 0 and d_cur >= 0) else -1
+                                elif rn_s == "r15":
+                                    nt[rd_i] = T_MEM
+                                    nld[rd_i] = 0
+                                elif rn_s in REG_IDX:
+                                    tn = rt[REG_IDX[rn_s]]
+                                    if tn == T_LSP and im_a >= 0:
+                                        nt[rd_i] = T_LSP
+                                        _old_ld_a = rld[REG_IDX[rn_s]]
+                                        if _old_ld_a >= 0:
+                                            nld[rd_i] = _old_ld_a - im_a
+                                        elif _old_ld_a <= -2:
+                                            _md_a = (-_old_ld_a - 2) - im_a
+                                            nld[rd_i] = -(_md_a + 2) if _md_a >= 0 else -1
+                                        else:
+                                            nld[rd_i] = -1
+                                    elif tn == T_NN and 0 <= im_a <= 64:
+                                        nt[rd_i] = T_NN
+                                        nld[rd_i] = -1
+                                    elif tn == T_NN2 and 0 <= im_a <= 1024:
+                                        nt[rd_i] = T_NN2
+                                        nld[rd_i] = -1
+                                    elif tn in (T_NN, T_NN2, T_CI):
+                                        nt[rd_i] = T_CI
+                                        nld[rd_i] = -1
+                                    elif tn in (T_MEM, T_PTR) and im_a >= 0:
+                                        nt[rd_i] = tn
+                                        n_off_a = rld[REG_IDX[rn_s]] + im_a
+                                        nld[rd_i] = 0 if n_off_a > 0 else n_off_a
+                                        nam[rd_i] = ram[REG_IDX[rn_s]]
+                                    else:
+                                        nt[rd_i] = T_NEG
+                                        nld[rd_i] = -1
+                                handled_n = True
+                        elif m3r or m2r:
+                            rd_s = norm_reg((m3r or m2r).group(1))
+                            ra_s = norm_reg(m3r.group(2)) if m3r else rd_s
+                            rb_s = norm_reg(m3r.group(3)) if m3r else norm_reg(m2r.group(2))
+                            sh_str = m3r.group(4) if m3r else None
+                            sh_ok_a = (sh_str is None)
+                            if sh_str is not None:
+                                msh = RE_SHIFT_IMM.match(sh_str.strip().lower())
+                                sh_ok_a = bool(msh and msh.group(1) == "lsl" and 0 <= int(msh.group(2), 0) <= 4)
+                            if rd_s in REG_IDX and ra_s in REG_IDX and rb_s in REG_IDX:
+                                ta, tb = rt[REG_IDX[ra_s]], rt[REG_IDX[rb_s]]
+                                rd_i = REG_IDX[rd_s]
+                                if ta in (T_MEM, T_PTR) and tb in (T_NN, T_NN2) and sh_ok_a:
+                                    nt[rd_i] = ta
+                                    nld[rd_i] = rld[REG_IDX[ra_s]]
+                                    nam[rd_i] = ram[REG_IDX[ra_s]]
+                                elif tb in (T_MEM, T_PTR) and ta in (T_NN, T_NN2) and sh_str is None:
+                                    nt[rd_i] = tb
+                                    nld[rd_i] = rld[REG_IDX[rb_s]]
+                                    nam[rd_i] = ram[REG_IDX[rb_s]]
+                                elif ta == T_LSP and tb in (T_NN, T_NN2) and sh_ok_a:
+                                    nt[rd_i] = T_LSP
+                                    _ld_a = rld[REG_IDX[ra_s]]
+                                    nld[rd_i] = -((_ld_a if _ld_a >= 0 else (-_ld_a - 2)) + 2) if _ld_a != -1 else -1
+                                elif tb == T_LSP and ta in (T_NN, T_NN2) and sh_str is None:
+                                    nt[rd_i] = T_LSP
+                                    _ld_b = rld[REG_IDX[rb_s]]
+                                    nld[rd_i] = -((_ld_b if _ld_b >= 0 else (-_ld_b - 2)) + 2) if _ld_b != -1 else -1
+                                elif ta == T_LSP and tb == T_CI and sh_ok_a:
+                                    nt[rd_i] = T_LSP
+                                    nld[rd_i] = -1
+                                elif tb == T_LSP and ta == T_CI and sh_str is None:
+                                    nt[rd_i] = T_LSP
+                                    nld[rd_i] = -1
+                                elif ta == T_NN and tb == T_NN and sh_str is None:
+                                    nt[rd_i] = T_NN2
+                                    nld[rd_i] = -1
+                                elif ta in (T_NN, T_NN2, T_CI) and tb in (T_NN, T_NN2, T_CI):
+                                    nt[rd_i] = T_CI
+                                    nld[rd_i] = -1
+                                elif (ta in (T_NN, T_NN2, T_CI) and tb == T_MEM) or (tb in (T_NN, T_NN2, T_CI) and ta == T_MEM):
+                                    nt[rd_i] = T_CI
+                                    nld[rd_i] = -1
+                                else:
+                                    nt[rd_i] = T_NEG
+                                    nld[rd_i] = -1
+                                handled_n = True
+                        elif RE_ADD_PC_REG_3.match(ops_i) or RE_ADD_REG_PC_3.match(ops_i) or RE_ADD_REG_PC_2.match(ops_i):
+                            for w_r in wr_i:
+                                if w_r in REG_IDX:
+                                    nt[REG_IDX[w_r]] = T_MEM
+                                    nld[REG_IDX[w_r]] = 0
+                            handled_n = True
+                    elif ins_i.startswith(("adc", "sbc")) and not ins_i.startswith("adcs") or ins_i.startswith(("adcs", "sbcs")):
+                        m3_ac = RE_ALU_IMM.match(ops_i)
+                        m3_ar = RE_ADD_REG_3.match(ops_i) if not m3_ac else None
+                        if m3_ac and norm_reg(m3_ac.group(1)) in REG_IDX and norm_reg(m3_ac.group(2)) in REG_IDX:
+                            rd_i = REG_IDX[norm_reg(m3_ac.group(1))]
+                            rn_i = REG_IDX[norm_reg(m3_ac.group(2))]
+                            nt[rd_i] = T_CI if rt[rn_i] in (T_NN, T_NN2, T_CI, T_MEM) else T_NEG
+                            nld[rd_i] = -1
+                            handled_n = True
+                        elif m3_ar and norm_reg(m3_ar.group(1)) in REG_IDX and norm_reg(m3_ar.group(2)) in REG_IDX and norm_reg(m3_ar.group(3)) in REG_IDX:
+                            rd_i = REG_IDX[norm_reg(m3_ar.group(1))]
+                            ra_i = REG_IDX[norm_reg(m3_ar.group(2))]
+                            rb_i = REG_IDX[norm_reg(m3_ar.group(3))]
+                            nt[rd_i] = T_CI if (rt[ra_i] in (T_NN, T_NN2, T_CI, T_MEM) and rt[rb_i] in (T_NN, T_NN2, T_CI, T_MEM)) else T_NEG
+                            nld[rd_i] = -1
+                            handled_n = True
+                    elif RE_SUB.match(ins_i) or RE_RSB.match(ins_i):
+                        m3s = RE_ALU_IMM.match(ops_i)
+                        m2s = RE_MOV_IMM.match(ops_i) if not m3s else None
+                        m3r = RE_ADD_REG_3.match(ops_i) if (not m3s and not m2s) else None
+                        m2r = RE_ADD_REG_2.match(ops_i) if (not m3s and not m2s and not m3r) else None
+                        if m3s or m2s:
+                            rd_s = norm_reg((m3s or m2s).group(1))
+                            rn_s = norm_reg(m3s.group(2)) if m3s else rd_s
+                            im_sb = int(m3s.group(3) if m3s else m2s.group(2), 0)
+                            if rd_s in REG_IDX:
+                                rd_i = REG_IDX[rd_s]
+                                if RE_SUB.match(ins_i) and im_sb == 0 and rn_s in REG_IDX:
+                                    rn_i = REG_IDX[rn_s]
+                                    nt[rd_i] = rt[rn_i]
+                                    nld[rd_i] = rld[rn_i]
+                                    nam[rd_i] = ram[rn_i]
+                                    if (rzm >> rn_i) & 1:
+                                        nzm |= (1 << rd_i)
+                                elif RE_SUB.match(ins_i) and im_sb > 0 and rn_s in REG_IDX and rt[REG_IDX[rn_s]] == T_LSP and rld[REG_IDX[rn_s]] >= 0 and d_cur >= 0 and rld[REG_IDX[rn_s]] + im_sb <= d_cur:
+                                    nt[rd_i] = T_LSP
+                                    nld[rd_i] = rld[REG_IDX[rn_s]] + im_sb
+                                elif RE_SUB.match(ins_i) and 0 < im_sb <= 64 and rn_s in REG_IDX and rt[REG_IDX[rn_s]] in (T_MEM, T_PTR) and rld[REG_IDX[rn_s]] - im_sb >= -64:
+                                    rn_i = REG_IDX[rn_s]
+                                    nt[rd_i] = rt[rn_i]
+                                    nld[rd_i] = rld[rn_i] - im_sb
+                                    nam[rd_i] = ram[rn_i]
+                                else:
+                                    nt[rd_i] = T_CI if (rn_s in REG_IDX and rt[REG_IDX[rn_s]] in (T_NN, T_CI)) else T_NEG
+                                    nld[rd_i] = -1
+                                handled_n = True
+                        elif m3r or m2r:
+                            rd_s = norm_reg((m3r or m2r).group(1))
+                            ra_s = norm_reg(m3r.group(2)) if m3r else rd_s
+                            rb_s = norm_reg(m3r.group(3)) if m3r else norm_reg(m2r.group(2))
+                            if rd_s in REG_IDX:
+                                both_i = (
+                                    ra_s in REG_IDX and rb_s in REG_IDX
+                                    and rt[REG_IDX[ra_s]] in (T_NN, T_NN2, T_CI, T_MEM)
+                                    and rt[REG_IDX[rb_s]] in (T_NN, T_NN2, T_CI, T_MEM)
+                                )
+                                nt[REG_IDX[rd_s]] = T_CI if both_i else T_NEG
+                                nld[REG_IDX[rd_s]] = -1
+                                handled_n = True
+                    elif RE_MUL.match(ins_i) or RE_MLA.match(ins_i):
+                        _pm = [norm_reg(t.strip()) for t in ops_i.split(",")]
+                        if ((RE_MUL.match(ins_i) and len(_pm) == 3) or (RE_MLA.match(ins_i) and len(_pm) == 4)) and all(p in REG_IDX for p in _pm):
+                            def _small_const_reg(r_chk: str) -> int | None:
+                                for _ks in range(u_f - 1, max(-1, u_f - 10), -1):
+                                    if (_ks + 1) in b_targets or is_d[_ks]:
+                                        break
+                                    _, _sir, _sop, _, _, _ = instrs[_ks]
+                                    _sis = strip_width(_sir)
+                                    if RE_BRANCH.match(_sis) or RE_CBZ.match(_sis) or RE_BL.match(_sis) or RE_BLX.match(_sis) or RE_BX.match(_sis):
+                                        break
+                                    if is_uncond(get_insn_cond(_sis)) and RE_MOV.match(_sis) and RE_MOV.match(_sis).group(1) in ("mov", "movw"):
+                                        _mis = RE_MOV_IMM.match(_sop)
+                                        if _mis and norm_reg(_mis.group(1)) == r_chk:
+                                            _iv_s = int(_mis.group(2), 0)
+                                            return _iv_s if 0 <= _iv_s <= 1024 else None
+                                    if r_chk in insn_written_regs(_sis, _sir, _sop, include_calls=False):
+                                        break
+                                return None
+                            _rd_m = REG_IDX[_pm[0]]
+                            _ra_m, _rb_m = REG_IDX[_pm[1]], REG_IDX[_pm[2]]
+                            _ca_m = _small_const_reg(_pm[1])
+                            _cb_m = _small_const_reg(_pm[2])
+                            _prod_nn = (_ca_m is not None and rt[_rb_m] == T_NN) or (_cb_m is not None and rt[_ra_m] == T_NN)
+                            if RE_MUL.match(ins_i):
+                                if _prod_nn:
+                                    nt[_rd_m] = T_NN2
+                                elif rt[_ra_m] in (T_NN, T_NN2, T_CI) and rt[_rb_m] in (T_NN, T_NN2, T_CI):
+                                    nt[_rd_m] = T_CI
+                                else:
+                                    nt[_rd_m] = T_NEG
+                                nld[_rd_m] = -1
+                                handled_n = True
+                            else:
+                                _rc_m = REG_IDX[_pm[3]]
+                                _tc_m = rt[_rc_m]
+                                if _prod_nn and _tc_m in (T_MEM, T_PTR) and rld[_rc_m] >= 0:
+                                    nt[_rd_m] = _tc_m
+                                    nld[_rd_m] = rld[_rc_m]
+                                    nam[_rd_m] = ram[_rc_m]
+                                elif _prod_nn and _tc_m == T_NN:
+                                    nt[_rd_m] = T_NN2
+                                    nld[_rd_m] = -1
+                                elif rt[_ra_m] in (T_NN, T_NN2, T_CI) and rt[_rb_m] in (T_NN, T_NN2, T_CI) and _tc_m in (T_NN, T_NN2, T_CI):
+                                    nt[_rd_m] = T_CI
+                                    nld[_rd_m] = -1
+                                else:
+                                    nt[_rd_m] = T_NEG
+                                    nld[_rd_m] = -1
+                                handled_n = True
+                    elif RE_ADR.match(ins_i):
+                        for w_r in wr_i:
+                            if w_r in REG_IDX:
+                                nt[REG_IDX[w_r]] = T_MEM
+                                nld[REG_IDX[w_r]] = 0
+                        handled_n = True
+                    elif not RE_LDR32.match(ins_i) and ins_i.startswith(("ldrb", "ldrh", "uxtb", "uxth", "clz")):
+                        mo_l = parse_mem_op(ops_i) if ins_i.startswith("ldr") else None
+                        mfr_u = RE_FIRST_REG.match(ops_i)
+                        if mfr_u and norm_reg(mfr_u.group(1)) in REG_IDX:
+                            rd_i = REG_IDX[norm_reg(mfr_u.group(1))]
+                            nt[rd_i] = T_NN
+                            nld[rd_i] = -1
+                            if mo_l is not None and mo_l["wb_kind"] is not None and mo_l["base"] in REG_IDX and mo_l["base"] != norm_reg(mfr_u.group(1)):
+                                rb_i = REG_IDX[mo_l["base"]]
+                                if mo_l["wb_kind"] in ("pre_imm", "post_imm") and mo_l["wb_imm"] >= 0 and rt[rb_i] in (T_MEM, T_PTR):
+                                    nam[rb_i] = ram[rb_i]
+                                elif mo_l["wb_kind"] in ("pre_imm", "post_imm") and rt[rb_i] == T_LSP and rld[rb_i] >= 0:
+                                    nld[rb_i] = rld[rb_i] - mo_l["wb_imm"]
+                                else:
+                                    nt[rb_i] = T_NEG
+                                    nld[rb_i] = -1
+                            handled_n = True
+                    elif ins_i.startswith(("ldrsb", "ldrsh", "sxtb", "sxth")):
+                        mfr_u = RE_FIRST_REG.match(ops_i)
+                        if mfr_u and norm_reg(mfr_u.group(1)) in REG_IDX:
+                            rd_i = REG_IDX[norm_reg(mfr_u.group(1))]
+                            nt[rd_i] = T_CI
+                            nld[rd_i] = -1
+                            handled_n = True
+                    elif RE_AND.match(ins_i):
+                        m3n = RE_ALU_IMM.match(ops_i)
+                        m2n = RE_MOV_IMM.match(ops_i) if not m3n else None
+                        if m3n or m2n:
+                            rd_s = norm_reg((m3n or m2n).group(1))
+                            im_n = int(m3n.group(3) if m3n else m2n.group(2), 0)
+                            if rd_s in REG_IDX:
+                                nt[REG_IDX[rd_s]] = T_NN if 0 <= im_n <= 0xFFFF else T_CI
+                                nld[REG_IDX[rd_s]] = -1
+                                handled_n = True
+                    elif RE_LSL.match(ins_i):
+                        m3n = RE_ALU_IMM.match(ops_i)
+                        m2n = RE_MOV_IMM.match(ops_i) if not m3n else None
+                        if m3n or m2n:
+                            rd_s = norm_reg((m3n or m2n).group(1))
+                            rn_l = norm_reg(m3n.group(2)) if m3n else rd_s
+                            sh_n = int(m3n.group(3) if m3n else m2n.group(2), 0)
+                            if rd_s in REG_IDX and rn_l in REG_IDX:
+                                if rt[REG_IDX[rn_l]] == T_NN and 0 <= sh_n <= 4:
+                                    nt[REG_IDX[rd_s]] = T_NN2
+                                elif rt[REG_IDX[rn_l]] in (T_NN, T_NN2, T_CI):
+                                    nt[REG_IDX[rd_s]] = T_CI
+                                else:
+                                    nt[REG_IDX[rd_s]] = T_NEG
+                                nld[REG_IDX[rd_s]] = -1
+                                handled_n = True
+                    elif RE_LSR.match(ins_i):
+                        m3n = RE_ALU_IMM.match(ops_i)
+                        m2n = RE_MOV_IMM.match(ops_i) if not m3n else None
+                        if m3n or m2n:
+                            rd_s = norm_reg((m3n or m2n).group(1))
+                            sh_n = int(m3n.group(3) if m3n else m2n.group(2), 0)
+                            if rd_s in REG_IDX:
+                                nt[REG_IDX[rd_s]] = T_NN if sh_n >= 16 else T_CI
+                                nld[REG_IDX[rd_s]] = -1
+                                handled_n = True
+                    elif RE_LDR32.match(ins_i) or RE_LDRD_EXD.match(ins_i) or RE_LDM.match(ins_i):
+                        if RE_LDM.match(ins_i):
+                            mfr_l = RE_FIRST_REG.match(ops_i)
+                            rb_l = norm_reg(mfr_l.group(1)) if mfr_l else None
+                            ld_rs = sorted_gp_reg_list(ops_i)
+                            base_d_ldm = None
+                            if rb_l == "r13" and d_cur >= 0:
+                                base_d_ldm = d_cur
+                            elif rb_l in REG_IDX and rt[REG_IDX[rb_l]] == T_LSP and rld[REG_IDX[rb_l]] >= 0:
+                                base_d_ldm = rld[REG_IDX[rb_l]]
+                            is_lsp_ldm = (rb_l == "r13" or (rb_l in REG_IDX and rt[REG_IDX[rb_l]] == T_LSP))
+                            k_ld = len(ld_rs)
+                            for pos_l, r_d in enumerate(ld_rs):
+                                if r_d not in REG_IDX:
+                                    continue
+                                if base_d_ldm is not None:
+                                    if RE_LDM_DEC.match(ins_i):
+                                        off_l = 4 * (k_ld - 1 - pos_l) if ins_i.startswith(("ldmda", "ldmfa")) else 4 * (k_ld - pos_l)
+                                        sd_l = base_d_ldm + off_l
+                                    else:
+                                        off_l = 4 * (pos_l + 1) if RE_LDM_IB.match(ins_i) else 4 * pos_l
+                                        sd_l = base_d_ldm - off_l
+                                    if sd_l > 0:
+                                        lsp_loaded_sds.add(sd_l)
+                                        t_ld = T_NEG if sd_l in slot_neg else (T_PTR if sd_l in slot_arg else T_MEM)
+                                        nam[REG_IDX[r_d]] = slot_am.get(sd_l, 0x1F if t_ld == T_PTR else 0)
+                                    elif -64 < sd_l <= 0:
+                                        t_ld = T_PTR
+                                        nam[REG_IDX[r_d]] = 0x10
+                                    else:
+                                        t_ld = T_NEG
+                                elif is_lsp_ldm:
+                                    t_ld = T_NEG if slot_neg else (T_PTR if slot_arg else T_MEM)
+                                    nam[REG_IDX[r_d]] = (0x1F if t_ld == T_PTR else _slot_am_all())
+                                else:
+                                    t_ld = T_MEM
+                                    if rb_l in REG_IDX and ram[REG_IDX[rb_l]]:
+                                        nam[REG_IDX[r_d]] = ram[REG_IDX[rb_l]]
+                                nt[REG_IDX[r_d]] = t_ld
+                                nld[REG_IDX[r_d]] = 0 if t_ld in (T_MEM, T_PTR) else -1
+                            if "!" in ops_i.split(",", 1)[0] and rb_l in REG_IDX and rb_l not in ld_rs:
+                                rb_i = REG_IDX[rb_l]
+                                if rt[rb_i] in (T_MEM, T_PTR) and not RE_LDM_DEC.match(ins_i):
+                                    nam[rb_i] = ram[rb_i]
+                                else:
+                                    nt[rb_i] = T_NEG
+                                    nld[rb_i] = -1
+                            handled_n = True
+                        else:
+                            mo_l = parse_mem_op(ops_i)
+                            if mo_l is not None:
+                                rb_l = mo_l["base"]
+                                dsts_l = ldrd_dst_regs(mo_l["pre_regs"]) if RE_LDRD_EXD.match(ins_i) else mo_l["pre_regs"][:1]
+                                eff_d_l = None
+                                if rb_l == "r13" and d_cur >= 0 and mo_l["off_kind"] == "imm":
+                                    eff_d_l = d_cur - (0 if mo_l["wb_kind"] in ("post_imm", "post_reg") else mo_l["disp"])
+                                elif rb_l in REG_IDX and rt[REG_IDX[rb_l]] == T_LSP and rld[REG_IDX[rb_l]] >= 0 and mo_l["off_kind"] == "imm":
+                                    eff_d_l = rld[REG_IDX[rb_l]] - (0 if mo_l["wb_kind"] in ("post_imm", "post_reg") else mo_l["disp"])
+                                _is_bss_nn_ld = bool(bss_nn_loads and (fn_name, a_i) in bss_nn_loads and len(dsts_l) == 1)
+                                for idx_d, r_d in enumerate(dsts_l):
+                                    if r_d not in REG_IDX:
+                                        continue
+                                    if _is_bss_nn_ld:
+                                        nt[REG_IDX[r_d]] = T_NN
+                                        nld[REG_IDX[r_d]] = -1
+                                        nam[REG_IDX[r_d]] = 0
+                                        continue
+                                    if eff_d_l is not None:
+                                        sd_r = eff_d_l - 4 * idx_d
+                                        if sd_r > 0:
+                                            lsp_loaded_sds.add(sd_r)
+                                            t_ld = T_NEG if sd_r in slot_neg else (T_PTR if sd_r in slot_arg else T_MEM)
+                                            nt[REG_IDX[r_d]] = t_ld
+                                            nam[REG_IDX[r_d]] = slot_am.get(sd_r, 0x1F if t_ld == T_PTR else 0)
+                                        elif -64 < sd_r <= 0:
+                                            nt[REG_IDX[r_d]] = T_PTR
+                                            nam[REG_IDX[r_d]] = 0x10
+                                        else:
+                                            nt[REG_IDX[r_d]] = T_NEG
+                                    elif rb_l == "r13" or (rb_l in REG_IDX and rt[REG_IDX[rb_l]] == T_LSP):
+                                        _max_d_ld = None
+                                        if rb_l in REG_IDX and rt[REG_IDX[rb_l]] == T_LSP and rld[REG_IDX[rb_l]] <= -2 and mo_l["off_kind"] == "imm":
+                                            _disp_ld = 0 if mo_l["wb_kind"] in ("post_imm", "post_reg") else mo_l["disp"]
+                                            _max_d_ld = (-rld[REG_IDX[rb_l]] - 2) - _disp_ld - 4 * idx_d
+                                        if _max_d_ld is not None:
+                                            _hit_neg = any(sd_x <= _max_d_ld for sd_x in slot_neg)
+                                            _hit_arg = any(sd_x <= _max_d_ld for sd_x in slot_arg)
+                                            t_ld = T_NEG if _hit_neg else (T_PTR if _hit_arg else T_MEM)
+                                        else:
+                                            t_ld = T_NEG if slot_neg else (T_PTR if slot_arg else T_MEM)
+                                        nt[REG_IDX[r_d]] = t_ld
+                                        nam[REG_IDX[r_d]] = (0x1F if t_ld == T_PTR else _slot_am_all())
+                                    else:
+                                        nt[REG_IDX[r_d]] = T_MEM
+                                        if rb_l in REG_IDX and ram[REG_IDX[rb_l]]:
+                                            nam[REG_IDX[r_d]] = ram[REG_IDX[rb_l]]
+                                    nld[REG_IDX[r_d]] = 0 if nt[REG_IDX[r_d]] in (T_MEM, T_PTR) else -1
+                                if mo_l["wb_kind"] is not None and rb_l in REG_IDX and rb_l not in dsts_l:
+                                    rb_i = REG_IDX[rb_l]
+                                    if mo_l["wb_kind"] in ("pre_imm", "post_imm") and mo_l["wb_imm"] >= 0 and rt[rb_i] in (T_MEM, T_PTR):
+                                        nam[rb_i] = ram[rb_i]
+                                    elif mo_l["wb_kind"] in ("pre_imm", "post_imm") and rt[rb_i] == T_LSP and rld[rb_i] >= 0:
+                                        nld[rb_i] = rld[rb_i] - mo_l["wb_imm"]
+                                    else:
+                                        nt[rb_i] = T_NEG
+                                        nld[rb_i] = -1
+                                handled_n = True
+                    if not handled_n:
+                        for w_r in wr_i:
+                            if w_r in REG_IDX:
+                                nt[REG_IDX[w_r]] = T_NEG
+                                nld[REG_IDX[w_r]] = -1
+                    # Complementary predicated pair (e.g. `ldrgt r5, [sp, #4]; mvnle r5, #0`):
+                    # When u_f and u_f+1 have mutually exclusive & exhaustive conditions (cond_i and inv(cond_i)),
+                    # u_f+1 is not a branch target, and neither modifies flags or branches, route taken(u_f)
+                    # directly to u_f+2 and evaluate u_f+1 on the pre-u_f state directly to u_f+2!
+                    _pair_done = False
+                    if not unc_i and (u_f + 1) < m_n and (u_f + 1) not in b_targets and not is_d[u_f + 1] and not insn_modifies_flags(ins_i, ir_i, ops_i):
+                        _INV_PR = {
+                            "eq": "ne", "ne": "eq", "cs": "cc", "hs": "lo", "cc": "cs", "lo": "hs",
+                            "mi": "pl", "pl": "mi", "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge", "gt": "le", "le": "gt",
+                        }
+                        _, _ir2, _op2, _, _, _ = instrs[u_f + 1]
+                        _is2 = strip_width(_ir2)
+                        if (
+                            get_insn_cond(_is2) == _INV_PR.get(cond_i)
+                            and not insn_modifies_flags(_is2, _ir2, _op2)
+                            and (RE_MOV.match(_is2) or RE_MVN.match(_is2))
+                        ):
+                            _mi2 = RE_MOV_IMM.match(_op2)
+                            _mr2 = RE_MOV_REG.match(_op2) if not _mi2 else None
+                            if _mi2 and norm_reg(_mi2.group(1)) in REG_IDX:
+                                _dk2 = REG_IDX[norm_reg(_mi2.group(1))]
+                                _nt2, _nld2, _nam2, _nzm2 = list(rt), list(rld), list(ram), rzm
+                                _im2 = int(_mi2.group(2), 0)
+                                _nt2[_dk2] = T_NN if (not RE_MVN.match(_is2) and 0 <= _im2 <= 0xFFFF) else T_CI
+                                _nld2[_dk2], _nam2[_dk2] = -1, 0
+                                _nzm2 = (_nzm2 | (1 << _dk2)) if (not RE_MVN.match(_is2) and _im2 == 0) else (_nzm2 & ~(1 << _dk2))
+                                if not _enq(u_f + 2, d_cur, tuple(nt), tuple(nld), tuple(nam), nzm):
+                                    nn_ok = False
+                                    dir_ok = False
+                                if not _enq(u_f + 2, d_cur, tuple(_nt2), tuple(_nld2), tuple(_nam2), _nzm2):
+                                    nn_ok = False
+                                    dir_ok = False
+                                _pair_done = True
+                            elif _mr2 and not RE_MVN.match(_is2) and norm_reg(_mr2.group(1)) in REG_IDX and norm_reg(_mr2.group(2)) in REG_IDX:
+                                _dk2 = REG_IDX[norm_reg(_mr2.group(1))]
+                                _sk2 = REG_IDX[norm_reg(_mr2.group(2))]
+                                _nt2, _nld2, _nam2, _nzm2 = list(rt), list(rld), list(ram), rzm
+                                _nt2[_dk2], _nld2[_dk2], _nam2[_dk2] = rt[_sk2], rld[_sk2], ram[_sk2]
+                                _nzm2 = (_nzm2 | (1 << _dk2)) if ((rzm >> _sk2) & 1) else (_nzm2 & ~(1 << _dk2))
+                                if not _enq(u_f + 2, d_cur, tuple(nt), tuple(nld), tuple(nam), nzm):
+                                    nn_ok = False
+                                    dir_ok = False
+                                if not _enq(u_f + 2, d_cur, tuple(_nt2), tuple(_nld2), tuple(_nam2), _nzm2):
+                                    nn_ok = False
+                                    dir_ok = False
+                                _pair_done = True
+                    if not _pair_done:
+                        if not _enq(u_f + 1, d_cur, tuple(nt), tuple(nld), tuple(nam), nzm):
+                            nn_ok = False
+                            dir_ok = False
+                        if not unc_i:
+                            _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm)
+                    continue
+
+                if not _enq(u_f + 1, d_cur, tuple(rt), tuple(rld), tuple(ram), rzm):
+                    nn_ok = False
+                    dir_ok = False
+            if not (nn_ok or nc_ok):
+                break
+        if nn_ok:
+            fn_call_deps[fn_name] = deps
+            if needs_lsp_chk:
+                lsp_checked_nn.add(fn_name)
+        if nc_ok:
+            fn_nc_deps[fn_name] = (deps, nc_local_calls, frozenset(lsp_loaded_sds))
+        elif nc_arg_only and cap_arg_offs_fn and nn_ok:
+            fn_cap_arg_offs[fn_name] = (cap_arg_offs_fn, deps)
+        if nn_ok and dir_ok:
+            fn_dir_info[fn_name] = (dir_wmask, dir_deps)
+        fn_deep_cap_info[fn_name] = (deep_cap_base, deep_cap_calls)
+        if self_copy_fn:
+            fn_self_copy_bounds[fn_name] = self_copy_fn
+
+    ext_nn = ((NONNEG_WRITE_LIBC_SYMS | READONLY_LIBC_SYMS) - defined_non_plt) | confirmed_noreturn_syms | confirmed_readonly_syms
+    confirmed_local_nn = set(fn_call_deps.keys())
+    changed = True
+    while changed:
+        changed = False
+        allowed = ext_nn | confirmed_local_nn
+        for fn_name in list(confirmed_local_nn):
+            if not fn_call_deps[fn_name].issubset(allowed):
+                confirmed_local_nn.discard(fn_name)
+                changed = True
+    confirmed_local_nc = set(fn_nc_deps.keys())
+    # Verify arg-only capture callees (e.g. `inspect` storing r0 into [r2+0]):
+    # safe when caller passes OWN local stack (T_LSP) for that arg and never copies that offset out!
+    valid_cap_arg = {}
+    for _cfn, (_coffs, _cdeps) in fn_cap_arg_offs.items():
+        if _cdeps.issubset(ext_nn | confirmed_local_nc):
+            valid_cap_arg[_cfn] = _coffs
+    changed = True
+    while changed:
+        changed = False
+        allowed_nc = ext_nn | confirmed_local_nc
+        for fn_name in list(confirmed_local_nc):
+            _deps_nc, _lcalls_nc, _ld_sds_nc = fn_nc_deps[fn_name]
+            _bad_deps = _deps_nc - allowed_nc
+            if not _bad_deps:
+                continue
+            # Allow a callee in valid_cap_arg ONLY if every call site passes T_LSP with rld > off for every captured arg
+            # AND the caller never reads back that captured local stack slot!
+            _all_cap_ok = True
+            for _bd in _bad_deps:
+                if _bd not in valid_cap_arg:
+                    _all_cap_ok = False
+                    break
+                _sites_bd = [ai_s for bs_s, ai_s in _lcalls_nc if bs_s == _bd]
+                if not _sites_bd:
+                    _all_cap_ok = False
+                    break
+                for _ai_s in _sites_bd:
+                    for _k_cap, _off_cap in valid_cap_arg[_bd]:
+                        _tk_c, _ldk_c, _ = _ai_s[_k_cap]
+                        if not (_tk_c == T_LSP and _ldk_c > _off_cap and (_ldk_c - _off_cap) not in _ld_sds_nc):
+                            _all_cap_ok = False
+                            break
+                    if not _all_cap_ok:
+                        break
+                if not _all_cap_ok:
+                    break
+            if not _all_cap_ok:
+                confirmed_local_nc.discard(fn_name)
+                changed = True
+    # Sound fixpoint for confirmed_direct_nonneg_mask: functions guaranteed to ONLY write
+    # at >= arg_ptr via args in write_arg_mask (NEVER via global/heap T_MEM pointers).
+    confirmed_direct = {
+        sym: mask for sym, mask in DIRECT_NONNEG_LIBC_MASK.items() if sym not in defined_non_plt
+    }
+    for sym in ext_ro_nr:
+        confirmed_direct[sym] = 0
+    local_dir_masks = {
+        fn_name: fn_dir_info[fn_name][0]
+        for fn_name in confirmed_local_nn if fn_name in fn_dir_info
+    }
+    changed = True
+    while changed:
+        changed = False
+        all_dir = dict(confirmed_direct)
+        all_dir.update(local_dir_masks)
+        for fn_name in list(local_dir_masks.keys()):
+            base_m, d_deps = fn_dir_info[fn_name]
+            cur_m = base_m
+            ok_d = True
+            for bs_d, a_info in d_deps:
+                if bs_d not in all_dir:
+                    ok_d = False
+                    break
+                bm_d = all_dir[bs_d]
+                for _dk in range(4):
+                    if not ((bm_d >> _dk) & 1):
+                        continue
+                    t_dk, am_dk, lsp_pos_dk, _z_dk = a_info[_dk]
+                    if t_dk == T_LSP and lsp_pos_dk:
+                        continue
+                    if t_dk == T_PTR:
+                        cur_m |= am_dk
+                    else:
+                        ok_d = False
+                        break
+                if not ok_d:
+                    break
+            if not ok_d:
+                local_dir_masks.pop(fn_name, None)
+                changed = True
+            elif cur_m != local_dir_masks[fn_name]:
+                local_dir_masks[fn_name] = cur_m
+                changed = True
+    confirmed_direct.update(local_dir_masks)
+    # Sound monotone fixpoint for confirmed_deep_nocapture_mask: 5-bit mask of incoming args
+    # (0..3 = r0..r3, bit 4 = incoming stack args) whose value OR dereferenced word may be
+    # stored to non-local memory or passed to a capturing callee.
+    confirmed_deep_cap = {}
+    for sym in (SCALAR_ONLY_LIBC | READONLY_LIBC_SYMS) - defined_non_plt:
+        confirmed_deep_cap[sym] = 0
+    for sym in ext_ro_nr:
+        confirmed_deep_cap[sym] = 0
+    for fn_name in fn_groups:
+        confirmed_deep_cap[fn_name] = fn_deep_cap_info.get(fn_name, (0x1F, []))[0]
+    changed = True
+    while changed:
+        changed = False
+        for fn_name in fn_groups:
+            base_dc, calls_dc = fn_deep_cap_info.get(fn_name, (0x1F, []))
+            cur_dc = confirmed_deep_cap[fn_name]
+            new_dc = cur_dc | base_dc
+            for bs_dc, a_ams_dc in calls_dc:
+                cal_m = confirmed_deep_cap.get(bs_dc, 0x1F)
+                for _kc in range(5):
+                    if (cal_m >> _kc) & 1:
+                        new_dc |= a_ams_dc[_kc]
+            if new_dc != cur_dc:
+                confirmed_deep_cap[fn_name] = new_dc
+                changed = True
+    # Attach self-copy read bounds as `(cap_5bit_mask, self_copy_dict_or_None)` so callers can
+    # verify disjointness of `sp_slots_out` from bounded intra-buffer copies!
+    confirmed_deep_cap_out = {
+        sym: (mask_v, fn_self_copy_bounds.get(sym)) for sym, mask_v in confirmed_deep_cap.items()
+    }
+    return (
+        frozenset((NONNEG_WRITE_LIBC_SYMS - defined_non_plt) | confirmed_readonly_syms | confirmed_local_nn),
+        frozenset(((NONNEG_WRITE_LIBC_SYMS | READONLY_LIBC_SYMS) - defined_non_plt) | confirmed_readonly_syms | confirmed_local_nc),
+        confirmed_direct,
+        frozenset(lsp_checked_nn & confirmed_local_nn),
+        confirmed_deep_cap_out,
+    )
+
+
+def analyze_elf_live_in_args(
+    funcs: list,
+    all_relocs: dict,
+    confirmed_noreturn_syms: frozenset,
+    literal_words: dict | None = None,
+    sections: dict | None = None,
+) -> dict:
+    # Sound whole-ELF live-input-argument analysis: computes 5-bit mask per local function
+    # (bits 0..3 = r0..r3, bit 4 = incoming stack args) that MAY be read before overwritten.
+    # Dead scratch registers left in r2/r3 before a 2-arg call are proved unobservable!
+    fn_groups = {}
+    for sec, fn_addr, fn, instrs in funcs:
+        if sec == ".plt":
+            continue
+        fn_groups.setdefault(fn, []).append((sec, fn_addr, instrs))
+    defined_non_plt = set(fn_groups.keys())
+    ARG_BIT = {"r0": 1, "r1": 2, "r2": 4, "r3": 8}
+    LIBC_ARG_MASK = {}
+    for _s0 in ("__errno_location", "getpid", "getppid", "getuid", "geteuid", "clock", "fork",
+                "__ctype_b_loc", "__ctype_toupper_loc", "__ctype_tolower_loc"):
+        LIBC_ARG_MASK[_s0] = 0x0
+    for _s1 in ("strlen", "atoi", "atol", "atoll", "close", "unlink", "closedir", "opendir",
+                "fclose", "free", "puts", "putchar", "fflush", "fsync", "fdatasync", "fileno",
+                "feof", "ferror", "isatty", "sleep", "usleep", "if_nametoindex", "raise", "sysconf",
+                "_exit", "exit", "malloc", "shmdt", "perror", "sysinfo", "uname", "time", "umask",
+                "mkstemp", "sigemptyset", "sigfillset"):
+        LIBC_ARG_MASK[_s1] = 0x1
+    for _s2 in ("strcmp", "strcasecmp", "strchr", "strrchr", "strstr", "strspn", "strcspn",
+                "strpbrk", "access", "fopen", "fdopen", "fputs", "fputc", "rename", "dup2", "execv",
+                "execvp", "pipe", "pipe2", "stat", "fstat", "lstat", "clock_gettime",
+                "gettimeofday", "localtime_r", "gmtime_r", "getrusage", "nanosleep",
+                "strcpy", "strcat", "calloc", "chmod", "fchmod", "flock", "listen", "mkdir",
+                "signal", "sigaddset", "sigdelset"):
+        LIBC_ARG_MASK[_s2] = 0x3
+    for _s3 in ("strncmp", "strncasecmp", "memcmp", "memchr", "strnlen", "memset", "memcpy",
+                "memmove", "strncpy", "strncat", "read", "write", "waitpid", "poll", "socket",
+                "bind", "connect", "accept", "fgets", "strtol", "strtoul", "strtoll", "strtoull",
+                "strtod", "inet_pton", "readlink", "execve", "sigaction",
+                "shmat", "shmget", "shmctl"):
+        LIBC_ARG_MASK[_s3] = 0x7
+    for _s4 in ("send", "recv", "inet_ntop", "fread", "fwrite"):
+        LIBC_ARG_MASK[_s4] = 0xF
+
+    def _arg_reads_writes(ins_i: str, ops_i: str, wr_i: set) -> tuple[int, int]:
+        # Returns (read_mask_0_3, def_write_mask_0_3) conservatively over-approximating reads.
+        w_m = 0
+        for r_w in wr_i:
+            w_m |= ARG_BIT.get(r_w, 0)
+        if RE_PUSH.match(ins_i):
+            r_m = 0
+            for r_p in expand_reg_list(ops_i):
+                r_m |= ARG_BIT.get(r_p, 0)
+            return r_m, 0
+        if RE_POP.match(ins_i):
+            return 0, w_m
+        if RE_LDM.match(ins_i):
+            _mfb_l = RE_FIRST_REG.match(ops_i)
+            return (ARG_BIT.get(norm_reg(_mfb_l.group(1)), 0) if _mfb_l else 0xF), w_m
+        if RE_VPUSH.match(ins_i) or RE_VPOP.match(ins_i):
+            return 0, 0
+        if RE_MOV.match(ins_i) or RE_MVN.match(ins_i):
+            op_m = "mvn" if RE_MVN.match(ins_i) else RE_MOV.match(ins_i).group(1)
+            if op_m == "movt":
+                return w_m, 0
+            mi = RE_MOV_IMM.match(ops_i)
+            if mi:
+                return 0, w_m
+            mr = RE_MOV_REG.match(ops_i)
+            if mr:
+                return ARG_BIT.get(norm_reg(mr.group(2)), 0), w_m
+            mrs = RE_MOV_REG_SHIFT.match(ops_i)
+            if mrs:
+                return ARG_BIT.get(norm_reg(mrs.group(2)), 0), w_m
+        if RE_ADR.match(ins_i):
+            return 0, w_m
+        if RE_ADD.match(ins_i) or RE_SUB.match(ins_i) or RE_RSB.match(ins_i) or RE_AND.match(ins_i) or RE_ORR.match(ins_i) or RE_BIC.match(ins_i) or RE_EOR.match(ins_i) or RE_LSL.match(ins_i) or RE_LSR.match(ins_i) or RE_ASR.match(ins_i):
+            m3i = RE_ALU_IMM.match(ops_i)
+            if m3i:
+                return ARG_BIT.get(norm_reg(m3i.group(2)), 0), w_m
+            m3r = RE_ADD_REG_3.match(ops_i)
+            if m3r:
+                rm = ARG_BIT.get(norm_reg(m3r.group(2)), 0) | ARG_BIT.get(norm_reg(m3r.group(3)), 0)
+                if m3r.group(4):
+                    for tok in RE_GP_REG.findall(m3r.group(4)):
+                        rm |= ARG_BIT.get(norm_reg(tok), 0)
+                return rm, w_m
+        if RE_LDR32.match(ins_i) or ins_i.startswith(("ldrb", "ldrh", "ldrsb", "ldrsh")) or RE_LDRD_EXD.match(ins_i):
+            mo = parse_mem_op(ops_i)
+            if mo is not None:
+                rm = ARG_BIT.get(mo["base"], 0)
+                if mo["idx_reg"]:
+                    rm |= ARG_BIT.get(mo["idx_reg"], 0)
+                return rm, w_m
+        # Conservative fallback: all GP regs appearing in ops are treated as read
+        rm = 0
+        for tok in RE_GP_REG.findall(ops_i):
+            rm |= ARG_BIT.get(norm_reg(tok), 0)
+        return rm, w_m
+
+    fn_used = {}
+    fn_call_uses = {}
+    for fn_name, inst_list in fn_groups.items():
+        used_m = 0
+        c_uses = []
+        for sec, fn_addr, instrs in inst_list:
+            m_n = len(instrs)
+            if m_n == 0 or instrs[0][1].startswith("."):
+                used_m = 0x1F
+                break
+            f_start = fn_addr & ~1
+            f_end = max(a + sz for a, _, _, _, sz, _ in instrs)
+            a2i = {a: idx_f for idx_f, (a, _, _, _, _, _) in enumerate(instrs)}
+            is_d = [ir.startswith(".") for _, ir, _, _, _, _ in instrs]
+            sec_rmap = all_relocs.get(sec, {})
+
+            # Forward definite-kill analysis: killed_in[u] is 4-bit mask of r0..r3 killed on ALL paths to u
+            killed_in = [None] * m_n
+            d_in_a = [None] * m_n
+            killed_in[0] = 0
+            d_in_a[0] = 0
+            dq = deque([0])
+            in_dq = [False] * m_n
+            in_dq[0] = True
+
+            def _enq_a(v_i: int, km: int, nd: int) -> None:
+                nonlocal used_m
+                if v_i < 0 or v_i >= m_n or is_d[v_i]:
+                    used_m = 0x1F
+                    return
+                if killed_in[v_i] is None:
+                    killed_in[v_i] = km
+                    d_in_a[v_i] = nd
+                    if not in_dq[v_i]:
+                        in_dq[v_i] = True
+                        dq.append(v_i)
+                else:
+                    nk = killed_in[v_i] & km
+                    nd2 = d_in_a[v_i] if d_in_a[v_i] == nd else -1
+                    if nk != killed_in[v_i] or nd2 != d_in_a[v_i]:
+                        killed_in[v_i] = nk
+                        d_in_a[v_i] = nd2
+                        if not in_dq[v_i]:
+                            in_dq[v_i] = True
+                            dq.append(v_i)
+
+            while dq and used_m != 0x1F:
+                u_f = dq.popleft()
+                in_dq[u_f] = False
+                km = killed_in[u_f]
+                dc = d_in_a[u_f]
+                a_i, ir_i, ops_i, _, sz_i, _ = instrs[u_f]
+                if is_d[u_f]:
+                    used_m = 0x1F
+                    break
+                ins_i = strip_width(ir_i)
+                cond_i = get_insn_cond(ins_i)
+                unc_i = is_uncond(cond_i)
+                wr_i = insn_written_regs(ins_i, ir_i, ops_i, include_calls=False)
+
+                if RE_SVC.match(ins_i) or RE_TB.match(ins_i) or RE_RFE.match(ins_i):
+                    used_m |= (~km & 0xF) | 0x10
+                    break
+                # Check incoming stack arg reads (sp at offset >= dc or unknown dc)
+                if ("sp" in ops_i or "r13" in ops_i) and not (RE_PUSH.match(ins_i) or RE_POP.match(ins_i) or RE_VPUSH.match(ins_i) or RE_VPOP.match(ins_i)):
+                    if RE_LDR32.match(ins_i) or ins_i.startswith(("ldrb", "ldrh", "ldrsb", "ldrsh")) or RE_LDRD_EXD.match(ins_i):
+                        mo_sp = parse_mem_op(ops_i)
+                        if mo_sp is None or mo_sp["base"] == "r13":
+                            if mo_sp is None or dc < 0 or mo_sp["off_kind"] != "imm" or mo_sp["disp"] >= dc:
+                                used_m |= 0x10
+                    elif not ("r13" in wr_i and (RE_ADD.match(ins_i) or RE_SUB.match(ins_i)) and (RE_ALU_IMM.match(ops_i) or RE_MOV_IMM.match(ops_i))) and not (RE_STORE.match(ins_i) and RE_SP_BANG.match(ops_i)):
+                        if RE_STORE.match(ins_i):
+                            mo_sp = parse_mem_op(ops_i)
+                            if mo_sp is None or (mo_sp["base"] == "r13" and (dc < 0 or mo_sp["off_kind"] != "imm" or mo_sp["disp"] >= dc)):
+                                used_m |= 0x10
+                        else:
+                            # e.g., add rX, sp, #imm or mov rX, sp: only touches incoming stack args if imm >= dc,
+                            # OR if rX is a frame pointer (r11/r7) used to load at offset >= (dc - imm) above entry SP!
+                            ma_sp = RE_ALU_IMM.match(ops_i) if RE_ADD.match(ins_i) else None
+                            mm_sp = RE_MOV_REG.match(ops_i) if (RE_MOV.match(ins_i) and RE_MOV.match(ins_i).group(1) == "mov") else None
+                            _sp_rd = None
+                            _sp_imm = None
+                            if ma_sp and norm_reg(ma_sp.group(2)) == "r13" and dc >= 0 and 0 <= int(ma_sp.group(3), 0) < dc:
+                                _sp_rd = norm_reg(ma_sp.group(1))
+                                _sp_imm = int(ma_sp.group(3), 0)
+                            elif mm_sp and norm_reg(mm_sp.group(2)) == "r13" and dc > 0:
+                                _sp_rd = norm_reg(mm_sp.group(1))
+                                _sp_imm = 0
+                            if _sp_rd is None:
+                                used_m |= 0x10
+                            elif _sp_rd in ("r11", "r7"):
+                                _fp_thr = dc - _sp_imm
+                                for _fa_s, _fir_s, _fop_s, _, _, _ in instrs:
+                                    if _fir_s.startswith(".") or "[" not in _fop_s:
+                                        continue
+                                    _fmo_s = parse_mem_op(_fop_s)
+                                    if _fmo_s is not None and _fmo_s["base"] == _sp_rd:
+                                        if _fmo_s["off_kind"] != "imm" or _fmo_s["disp"] >= _fp_thr:
+                                            used_m |= 0x10
+                                            break
+
+                # Track stack depth dc
+                nd = dc
+                if RE_PUSH.match(ins_i) or RE_VPUSH.match(ins_i) or ((RE_STM_DEC.match(ins_i) or RE_VSTM_DEC.match(ins_i)) and RE_SP_BANG.match(ops_i)):
+                    nd = (dc + count_reg_bytes(ins_i, ops_i)) if dc >= 0 else -1
+                elif RE_POP.match(ins_i) or RE_VPOP.match(ins_i) or ((RE_LDM.match(ins_i) or RE_VLDM.match(ins_i)) and not (RE_LDM_DEC.match(ins_i) or RE_VLDM_DEC.match(ins_i)) and RE_SP_BANG.match(ops_i)):
+                    b_p = count_reg_bytes(ins_i, ops_i)
+                    nd = (dc - b_p) if dc >= b_p else -1
+                elif "r13" in wr_i:
+                    ma_s, ms_s = RE_ADD.match(ins_i), RE_SUB.match(ins_i)
+                    nd = -1
+                    if (ma_s or ms_s) and dc >= 0:
+                        m3s = RE_ALU_IMM.match(ops_i)
+                        m2s = RE_MOV_IMM.match(ops_i) if not m3s else None
+                        if m3s and norm_reg(m3s.group(1)) == "r13" and norm_reg(m3s.group(2)) == "r13":
+                            im_s = int(m3s.group(3), 0)
+                            nd = (dc - im_s) if ma_s else (dc + im_s)
+                        elif m2s and norm_reg(m2s.group(1)) == "r13":
+                            im_s = int(m2s.group(2), 0)
+                            nd = (dc - im_s) if ma_s else (dc + im_s)
+                        if nd < 0:
+                            nd = -1
+
+                mbr = RE_BRANCH.match(ins_i)
+                mcbz = RE_CBZ.match(ins_i)
+                if mbr or mcbz:
+                    if mcbz:
+                        mfr_c = RE_FIRST_REG.match(ops_i)
+                        if mfr_c:
+                            used_m |= ARG_BIT.get(norm_reg(mfr_c.group(1)), 0) & ~km
+                    mt = re.search(r",\s*([0-9a-fA-F]+)\b", ops_i) if mcbz else re.match(r"^([0-9a-fA-F]+)\b", ops_i)
+                    da = (int(mt.group(1), 16) & ~1) if mt else None
+                    rel = find_reloc(sec_rmap, a_i, sz_i)
+                    is_u_br = bool(mbr and unc_i)
+                    if rel is None and da is not None and f_start <= da < f_end and da in a2i and not is_d[a2i[da]]:
+                        _enq_a(a2i[da], km, dc)
+                    else:
+                        bs = ""
+                        if rel is not None:
+                            bs, _ = parse_sym_expr(rel[1])
+                            bs = bs.split("@", 1)[0]
+                        else:
+                            msym = RE_CALL_SYM.search(ops_i)
+                            if msym:
+                                bs = msym.group(1).strip()
+                        if not bs or bs not in defined_non_plt:
+                            used_m |= (~km & 0xF) | 0x10
+                        else:
+                            c_uses.append((bs, ~km & 0xF, True))
+                    if not is_u_br:
+                        _enq_a(u_f + 1, km, dc)
+                    continue
+
+                mbl = RE_BL.match(ins_i)
+                mblx = RE_BLX.match(ins_i)
+                if mbl or mblx:
+                    if mblx and RE_REG_ONLY.match(ops_i.strip()):
+                        used_m |= (~km & 0xF) | 0x10
+                        break
+                    mt = re.match(r"^([0-9a-fA-F]+)\b", ops_i)
+                    da = (int(mt.group(1), 16) & ~1) if mt else None
+                    rel = find_reloc(sec_rmap, a_i, sz_i)
+                    if rel is None and da is not None and f_start <= da < f_end and da in a2i:
+                        used_m |= (~km & 0xF) | 0x10
+                        break
+                    bs = ""
+                    if rel is not None:
+                        bs, _ = parse_sym_expr(rel[1])
+                        bs = bs.split("@", 1)[0]
+                    else:
+                        msym = RE_CALL_SYM.search(ops_i)
+                        if msym:
+                            bs = msym.group(1).strip()
+                    if not bs or bs not in defined_non_plt:
+                        _lm_ext = LIBC_ARG_MASK.get(bs, 0xF) if bs else 0xF
+                        if bs in ("fprintf", "printf") and literal_words and sections:
+                            _fmt_r = "r1" if bs == "fprintf" else "r0"
+                            _base_a = 2 if bs == "fprintf" else 1
+                            _fv = None
+                            for _jf in range(u_f - 1, max(-1, u_f - 8), -1):
+                                _ja, _jir, _jop, _, _, _jth = instrs[_jf]
+                                if _jir.startswith("."):
+                                    break
+                                _jis = strip_width(_jir)
+                                if RE_BRANCH.match(_jis) or RE_BL.match(_jis) or RE_BLX.match(_jis) or RE_BX.match(_jis):
+                                    break
+                                if RE_ADD.match(_jis) and is_uncond(get_insn_cond(_jis)):
+                                    _mpc = RE_ADD_PC_REG_3.match(_jop) or RE_ADD_REG_PC_3.match(_jop) or RE_ADD_REG_PC_2.match(_jop)
+                                    if _mpc and norm_reg(_mpc.group(1)) == _fmt_r:
+                                        _rsf = norm_reg(_mpc.group(2)) if (RE_ADD_PC_REG_3.match(_jop) or RE_ADD_REG_PC_3.match(_jop)) else _fmt_r
+                                        _pcv = ((_ja + 4) & ~3) if _jth else (_ja + 8)
+                                        for _kf in range(_jf - 1, max(-1, _jf - 8), -1):
+                                            _ka, _kir, _kop, _, _, _kth = instrs[_kf]
+                                            if _kir.startswith("."):
+                                                break
+                                            _kis = strip_width(_kir)
+                                            if RE_LDR32.match(_kis) and RE_LDR_PC.match(_kop):
+                                                _mlp = RE_LDR_PC.match(_kop)
+                                                if norm_reg(_mlp.group(1)) == _rsf:
+                                                    _dp = int(_mlp.group(2), 0) if _mlp.group(2) else 0
+                                                    _la = (((_ka + 4) & ~3) if _kth else (_ka + 8)) + _dp
+                                                    _lv = literal_words.get((sec, _la))
+                                                    if _lv is not None:
+                                                        _fv = to_u32(_pcv + _lv)
+                                                    break
+                                        break
+                            if _fv is not None:
+                                for _, (_svma, _ssz, _styp, _sfl, _sdat) in sections.items():
+                                    if _styp != "NOBITS" and "W" not in _sfl and _svma <= _fv < _svma + _ssz:
+                                        _off_f = _fv - _svma
+                                        _end_f = _sdat.find(b"\x00", _off_f, min(_ssz, _off_f + 256))
+                                        if _end_f >= 0:
+                                            _fstr = _sdat[_off_f:_end_f].decode("latin1")
+                                            _specs = re.findall(r"%(%|[^%]*?[diuoxXfFeEgGaAcspn])", _fstr)
+                                            _ok_fm = True
+                                            _n_va = 0
+                                            for _sp_f in _specs:
+                                                if _sp_f == "%":
+                                                    continue
+                                                if "*" in _sp_f or "$" in _sp_f or _sp_f[-1] in "fFeEgGaAn" or "ll" in _sp_f or "L" in _sp_f or "j" in _sp_f:
+                                                    _ok_fm = False
+                                                    break
+                                                _n_va += 1
+                                            if _ok_fm and _base_a + _n_va < 4:
+                                                _lm_ext = (1 << (_base_a + _n_va)) - 1
+                                        break
+                        used_m |= (~km & _lm_ext)
+                    else:
+                        c_uses.append((bs, ~km & 0xF, False))
+                    if unc_i and bs in confirmed_noreturn_syms:
+                        continue
+                    _enq_a(u_f + 1, (km | 0xF) if unc_i else km, dc)
+                    continue
+
+                if RE_BX.match(ins_i):
+                    m_reg = RE_REG_ONLY.match(ops_i.strip())
+                    if m_reg and norm_reg(m_reg.group(1)) == "r14":
+                        if not unc_i:
+                            _enq_a(u_f + 1, km, dc)
+                        continue
+                    used_m |= (~km & 0xF) | 0x10
+                    break
+                if "r15" in wr_i:
+                    if RE_POP.match(ins_i) or is_ldr_pc_sp_post_ret(ins_i, ops_i):
+                        if not unc_i:
+                            _enq_a(u_f + 1, km, dc)
+                        continue
+                    used_m |= (~km & 0xF) | 0x10
+                    break
+
+                r_m, w_m = _arg_reads_writes(ins_i, ops_i, wr_i)
+                used_m |= (r_m & ~km)
+                nkm = (km | w_m) if unc_i else km
+                _enq_a(u_f + 1, nkm, nd if unc_i else (dc if nd == dc else -1))
+        fn_used[fn_name] = used_m
+        fn_call_uses[fn_name] = c_uses
+
+    changed = True
+    while changed:
+        changed = False
+        for fn_name, c_uses in fn_call_uses.items():
+            cur = fn_used[fn_name]
+            nxt = cur
+            for bs, alive_m, is_tail in c_uses:
+                sub_m = fn_used.get(bs, 0x1F)
+                nxt |= (sub_m & alive_m)
+                if is_tail and (sub_m & 0x10):
+                    nxt |= 0x10
+            if nxt != cur:
+                fn_used[fn_name] = nxt
+                changed = True
+    for _ls_e, _lm_e in LIBC_ARG_MASK.items():
+        if _ls_e not in defined_non_plt:
+            fn_used[_ls_e] = _lm_e
+    return fn_used
+
+
+def analyze_elf_arg_write_summary(
+    funcs: list,
+    all_relocs: dict,
+    confirmed_noreturn_syms: frozenset,
+    confirmed_readonly_syms: frozenset,
+    literal_words: dict,
+    sections: dict,
+    e_type: int,
+    callee_live_args: dict | None = None,
+    bss_nn_loads: dict | None = None,
+) -> dict:
+    # Whole-ELF sound interprocedural per-argument and static-global write-range summary.
+    # For each local function fn, proves:
+    #   (arg_wr[0..4], glob_wr)
+    # where each arg_wr[k] (k=0..3 for r0..r3, k=4 for [sp_entry+0]) is:
+    #   None                        -> proven never written through arg k
+    #   ("OFFS", tuple[(lo, hi)])   -> proven only written in byte offsets [lo, hi) relative to arg k
+    #   ("LEN_ARG", len_k)          -> proven only written in [0, arg[len_k]) (SIOCDEVPRIVATE 0x89f0 ABI)
+    #   "ANY"                       -> conservative top
+    # and glob_wr is None | ("VMAS", tuple[(lo, hi)]) | "ANY".
+    def _merge_ivs(ivs_list):
+        if not ivs_list:
+            return ()
+        s = sorted(ivs_list)
+        out = [s[0]]
+        for lo, hi in s[1:]:
+            if lo <= out[-1][1]:
+                out[-1] = (out[-1][0], max(out[-1][1], hi))
+            else:
+                out.append((lo, hi))
+        return tuple(out)
+
+    def _is_nonneg_aw(x) -> bool:
+        if x is None or x == "NONNEG":
+            return True
+        if x == "ANY":
+            return False
+        if x[0] == "LEN_ARG":
+            return True
+        if x[0] == "OFFS":
+            return all(lo >= 0 for lo, _ in x[1])
+        return False
+
+    def _join_aw(a, b):
+        if a is None:
+            return b
+        if b is None:
+            return a
+        if a == b:
+            return a
+        if a == "ANY" or b == "ANY":
+            return "ANY"
+        if a == "NONNEG" or b == "NONNEG":
+            return "NONNEG" if (_is_nonneg_aw(a) and _is_nonneg_aw(b)) else "ANY"
+        if a[0] == "OFFS" and b[0] == "OFFS":
+            m = _merge_ivs(list(a[1]) + list(b[1]))
+            return ("OFFS", m) if len(m) <= 16 else ("NONNEG" if all(lo >= 0 for lo, _ in m) else "ANY")
+        return "ANY"
+
+    def _join_gw(a, b):
+        if a is None:
+            return b
+        if b is None:
+            return a
+        if a == b:
+            return a
+        if a == "ANY" or b == "ANY":
+            return "ANY"
+        if a[0] == "VMAS" and b[0] == "VMAS":
+            m = _merge_ivs(list(a[1]) + list(b[1]))
+            return ("VMAS", m) if len(m) <= 16 else "ANY"
+        return "ANY"
+
+    def _join_val(a, b):
+        if a == b:
+            return a
+        if a[0] == "BOT":
+            return b
+        if b[0] == "BOT":
+            return a
+        if a[0] == "ARG" and b[0] == "ARG" and a[1] == b[1]:
+            lo, hi = min(a[2], b[2]), max(a[3], b[3])
+            return ("ARG", a[1], lo, hi) if (hi - lo) <= 1024 else ("ARG_ANY", a[1])
+        if a[0] in ("ARG", "ARG_ANY") and b[0] in ("ARG", "ARG_ANY") and a[1] == b[1]:
+            return ("ARG_ANY", a[1])
+        if a[0] in ("LSP", "LSP_ANY") and b[0] in ("LSP", "LSP_ANY"):
+            if a[0] == "LSP" and b[0] == "LSP":
+                lo, hi = min(a[1], b[1]), max(a[2], b[2])
+                if lo >= 0 and (hi - lo) <= 256:
+                    return ("LSP", lo, hi)
+            return ("LSP_ANY",)
+        if a[0] == "GLOB" and b[0] == "GLOB":
+            lo, hi = min(a[1], b[1]), max(a[2], b[2])
+            return ("GLOB", lo, hi) if (hi - lo) <= 256 else ("UNK",)
+        if a[0] == "NN" and b[0] == "NN":
+            return ("NN", min(a[1], b[1]), max(a[2], b[2]))
+        return ("UNK",)
+
+    def _shift_val(v, delta: int):
+        k = v[0]
+        if k == "ARG":
+            lo, hi = v[2] + delta, v[3] + delta
+            if -65536 <= lo <= hi <= 65536 and (hi - lo) <= 16384:
+                return ("ARG", v[1], lo, hi)
+            return ("ARG_ANY", v[1])
+        if k == "ARG_ANY":
+            return v
+        if k == "LSP":
+            # delta is +addr offset -> -depth delta
+            nlo, nhi = v[1] - delta, v[2] - delta
+            return ("LSP", nlo, nhi) if nlo >= 0 else ("LSP_ANY",)
+        if k == "LSP_ANY":
+            return v
+        if k == "GLOB":
+            nlo, nhi = v[1] + delta, v[2] + delta
+            if 0 <= nlo <= nhi <= 0xFFFFFFFF and (nhi - nlo) <= 16384:
+                return ("GLOB", nlo, nhi)
+            return ("UNK",)
+        if k == "NN":
+            nlo, nhi = v[1] + delta, v[2] + delta
+            if 0 <= nlo <= nhi <= 65535:
+                return ("NN", nlo, nhi)
+            return ("UNK",)
+        if k == "CONST":
+            return ("CONST", to_u32(v[1] + delta))
+        return ("UNK",)
+
+    is_et_rel = (e_type == 1)
+    fn_groups = {}
+    fn_by_vma = {}
+    for sec, fn_addr, fn, instrs in funcs:
+        if sec == ".plt":
+            continue
+        fn_groups.setdefault(fn, []).append((sec, fn_addr, instrs))
+        fn_by_vma[fn_addr & ~1] = fn
+
+    # Restrict parsing & fixpoint strictly to functions actually called by at least one site in funcs
+    # (uncalled top-level functions get conservative TOP; confirmed_readonly_syms get exact zero-write).
+    _called_any_aw = set()
+    for _sec_ca, _, _fn_ca, _ins_ca in funcs:
+        if _sec_ca == ".plt":
+            continue
+        _rm_ca = all_relocs.get(_sec_ca, {})
+        for _a_ca, _ir_ca, _op_ca, _, _sz_ca, _ in _ins_ca:
+            if _ir_ca.startswith("."):
+                continue
+            _is_ca = strip_width(_ir_ca)
+            if not (RE_BL.match(_is_ca) or RE_BLX.match(_is_ca) or RE_BRANCH.match(_is_ca)):
+                continue
+            _rel_ca = find_reloc(_rm_ca, _a_ca, _sz_ca)
+            if _rel_ca is not None:
+                _bs_ca, _ = parse_sym_expr(_rel_ca[1])
+                _bs_ca = _bs_ca.split("@", 1)[0]
+                if _bs_ca and _bs_ca != _fn_ca:
+                    _called_any_aw.add(_bs_ca)
+            else:
+                _ms_ca = RE_CALL_SYM.search(_op_ca)
+                if _ms_ca:
+                    _bs_ca = _ms_ca.group(1).strip()
+                    if _bs_ca and _bs_ca != _fn_ca:
+                        _called_any_aw.add(_bs_ca)
+
+    # Pre-parse each called non-readonly function instance for fast fixpoint
+    fn_parsed = {}
+    for fn, insts in fn_groups.items():
+        if len(insts) != 1 or fn not in _called_any_aw or fn in confirmed_readonly_syms:
+            continue
+        sec, fn_addr, instrs = insts[0]
+        m = len(instrs)
+        if m == 0 or m > 4096:
+            continue
+        rmap = all_relocs.get(sec, {})
+        a2i = {instrs[i][0]: i for i in range(m)}
+        code_ok = True
+        ins_arr = []
+        succs = [[] for _ in range(m)]
+        # Quick exact stack-depth prepass (only simple SP-constant frames)
+        d_in = [None] * m
+        d_in[0] = 0
+        for i in range(m):
+            a_i, ir_i, op_i, cmt_i, sz_i, th_i = instrs[i]
+            if ir_i.startswith("."):
+                ins_arr.append((a_i, "", "", "", sz_i, th_i, "", EMPTY_FS, None, False, None))
+                continue
+            is_i = strip_width(ir_i)
+            cond_i = get_insn_cond(is_i)
+            wr_i = insn_written_regs(is_i, ir_i, op_i, include_calls=False)
+            mo_i = parse_mem_op(op_i) if "[" in op_i else None
+            is_st_i = bool(RE_STORE.match(is_i) or RE_STM_DEC.match(is_i) or RE_STM_INC.match(is_i) or RE_VSTM_DEC.match(is_i) or RE_VSTM_INC.match(is_i) or RE_VST_N.match(is_i) or RE_STREX.match(is_i))
+            call_s = None
+            if RE_BL.match(is_i) or RE_BLX.match(is_i) or (RE_BRANCH.match(is_i) and is_uncond(cond_i)):
+                rel_i = find_reloc(rmap, a_i, sz_i)
+                if rel_i is not None:
+                    bs_i, _ = parse_sym_expr(rel_i[1])
+                    call_s = bs_i.split("@", 1)[0]
+                else:
+                    ms_i = RE_CALL_SYM.search(op_i)
+                    if ms_i:
+                        call_s = ms_i.group(1).strip()
+            ins_arr.append((a_i, ir_i, is_i, op_i, sz_i, th_i, cond_i, wr_i, mo_i, is_st_i, call_s))
+            # Build static CFG edges
+            is_unc = is_uncond(cond_i)
+            is_ret_pop = (RE_POP.match(is_i) or (RE_LDM.match(is_i) and op_i.startswith("sp!"))) and "r15" in expand_reg_list(op_i)
+            is_bx_r = bool(RE_BX.match(is_i))
+            if RE_BRANCH.match(is_i):
+                mt_i = re.search(r"\b([0-9a-fA-F]+)\b", op_i)
+                da_i = (int(mt_i.group(1), 16) & ~1) if mt_i else None
+                if da_i in a2i:
+                    succs[i].append(a2i[da_i])
+                if not is_unc and i + 1 < m and not instrs[i + 1][1].startswith("."):
+                    succs[i].append(i + 1)
+            elif RE_CBZ.match(is_i):
+                mt_i = re.search(r",\s*(?:0x)?([0-9a-fA-F]+)\b", op_i)
+                da_i = (int(mt_i.group(1), 16) & ~1) if mt_i else None
+                if da_i in a2i:
+                    succs[i].append(a2i[da_i])
+                if i + 1 < m and not instrs[i + 1][1].startswith("."):
+                    succs[i].append(i + 1)
+            elif RE_TB.match(is_i) or (RE_LDR32.match(is_i) and mo_i and "r15" in mo_i["pre_regs"]):
+                code_ok = False
+                break
+            elif is_ret_pop or is_bx_r:
+                if not is_unc and i + 1 < m and not instrs[i + 1][1].startswith("."):
+                    succs[i].append(i + 1)
+            elif (RE_BL.match(is_i) or RE_BLX.match(is_i)) and is_unc and call_s in confirmed_noreturn_syms:
+                pass
+            else:
+                if i + 1 < m and not instrs[i + 1][1].startswith("."):
+                    succs[i].append(i + 1)
+        if not code_ok:
+            continue
+        # Propagate exact stack depths
+        dq_d = deque([0])
+        while dq_d and code_ok:
+            u = dq_d.popleft()
+            du = d_in[u]
+            _, _, is_i, op_i, _, _, cond_i, wr_i, mo_i, _, _ = ins_arr[u]
+            delta_d = 0
+            if RE_PUSH.match(is_i) or (RE_STM_DEC.match(is_i) and RE_SP_BANG.match(op_i)):
+                delta_d = count_reg_bytes(is_i, op_i)
+            elif RE_VPUSH.match(is_i) or (RE_VSTM_DEC.match(is_i) and RE_SP_BANG.match(op_i)):
+                delta_d = count_reg_bytes(is_i, op_i)
+            elif RE_POP.match(is_i) or (RE_LDM.match(is_i) and RE_SP_BANG.match(op_i)):
+                delta_d = -count_reg_bytes(is_i, op_i)
+            elif RE_VPOP.match(is_i) or (RE_VLDM.match(is_i) and not RE_VLDM_DEC.match(is_i) and RE_SP_BANG.match(op_i)):
+                delta_d = -count_reg_bytes(is_i, op_i)
+            elif "r13" in wr_i:
+                ma_s = RE_SUB_SP_IMM.match(op_i) if RE_SUB.match(is_i) else None
+                mf_s = RE_ADD_SP_IMM.match(op_i) if RE_ADD.match(is_i) else None
+                if ma_s:
+                    delta_d = int(ma_s.group(1), 0)
+                elif mf_s:
+                    delta_d = -int(mf_s.group(1), 0)
+                else:
+                    code_ok = False
+                    break
+            d_out = du + delta_d
+            if d_out < 0:
+                code_ok = False
+                break
+            for v in succs[u]:
+                dv = du if (not is_uncond(cond_i) and delta_d != 0) else d_out
+                if d_in[v] is None:
+                    d_in[v] = dv
+                    dq_d.append(v)
+                elif d_in[v] != dv:
+                    code_ok = False
+                    break
+        if not code_ok:
+            continue
+        # Detect simple upward counted back-edges: `add rC, rC, #1; cmp rC, #K; bne hdr` (1 <= K <= 32)
+        loop_caps = {}  # (back_u, hdr_v) -> (rC, K)
+        for u in range(m):
+            if d_in[u] is None:
+                continue
+            _, _, is_u, op_u, _, _, cond_u, _, _, _, _ = ins_arr[u]
+            if RE_BRANCH.match(is_u) and cond_u == "ne" and u >= 2:
+                mt_b = re.search(r"\b([0-9a-fA-F]+)\b", op_u)
+                hv = a2i.get(int(mt_b.group(1), 16) & ~1) if mt_b else None
+                if hv is not None and hv < u:
+                    _, _, is_c, op_c, _, _, cond_c, _, _, _, _ = ins_arr[u - 1]
+                    mc_b = RE_CMP_ANY_IMM.match(op_c) if (RE_CMP.match(is_c) and is_uncond(cond_c)) else None
+                    if mc_b:
+                        rc_b, kv_b = norm_reg(mc_b.group(1)), int(mc_b.group(2), 0)
+                        if rc_b in REG_IDX and 1 <= kv_b <= 32:
+                            # Verify `add rc_b, rc_b, #1` appears inside [hv, u-1] and rc_b is initialized to 0 before hv
+                            inc_cnt = 0
+                            wr_cnt = 0
+                            for k_l in range(hv, u):
+                                _, _, ik_l, ok_l, _, _, ck_l, wrk_l, _, _, _ = ins_arr[k_l]
+                                if rc_b in wrk_l:
+                                    wr_cnt += 1
+                                    if is_uncond(ck_l) and RE_ADD.match(ik_l):
+                                        ma3 = RE_ALU_IMM.match(ok_l)
+                                        if ma3 and norm_reg(ma3.group(1)) == rc_b and norm_reg(ma3.group(2)) == rc_b and int(ma3.group(3), 0) == 1:
+                                            inc_cnt += 1
+                            if inc_cnt == 1 and wr_cnt == 1:
+                                loop_caps[(u, hv)] = (rc_b, kv_b)
+        fn_parsed[fn] = (sec, m, ins_arr, succs, d_in, loop_caps)
+
+    # Seed summaries: confirmed_readonly_syms have (None,)*5, None
+    summaries = {}
+    for fn in fn_groups:
+        if fn in confirmed_readonly_syms:
+            summaries[fn] = ((None, None, None, None, None), None)
+        else:
+            summaries[fn] = (("ANY", "ANY", "ANY", "ANY", "ANY"), "ANY")
+
+    _AW_NONE = (None,) * 9
+    _AW_ANY = ("ANY",) * 9
+    def _sd_to_arg_k(sd_v: int) -> int:
+        if sd_v in (0, -4, -8, -12):
+            return 4 + ((-sd_v) // 4)
+        return 8
+
+    # Standard libc exact summaries: (aw_9tuple, gw, esc_mask)
+    def _libc_summary(sym: str):
+        if sym in confirmed_readonly_syms:
+            return (_AW_NONE, None, 0)
+        if sym in ("memset", "memcpy", "memmove"):
+            return ((("LEN_ARG", 2),) + (None,) * 8, None, 0)
+        if sym in ("snprintf", "vsnprintf"):
+            return ((("LEN_ARG", 1),) + (None,) * 8, None, 0)
+        if sym in ("strcpy", "strncpy", "strcat", "strncat", "sprintf", "vsprintf", "fgets", "fread"):
+            return (("NONNEG",) + (None,) * 8, None, 0)
+        if sym in ("read", "recv", "recvfrom", "readlink"):
+            return ((None, "LEN_ARG_2") + (None,) * 7, None, 0)
+        if sym in ("inet_ntop", "inet_pton", "shmctl", "fcntl"):
+            return ((None, None, "ANY") + (None,) * 6, None, 0)
+        if sym in ("strtol", "strtoul", "strtoll", "strtoull", "strtod"):
+            return ((None, "ANY") + (None,) * 7, None, 0)
+        if sym in ("fscanf", "__isoc99_fscanf", "sscanf", "__isoc99_sscanf"):
+            return ((None, None, "ANY", "ANY", "ANY", "ANY", "ANY", "ANY", "ANY"), None, 0)
+        if sym in ("poll", "sysinfo", "uname", "time", "mkstemp", "pipe", "pipe2", "sigemptyset", "sigfillset", "sigaddset", "sigdelset"):
+            return (("NONNEG",) + (None,) * 8, None, 0)
+        if sym in ("clock_gettime", "stat", "fstat", "lstat", "getrusage", "localtime_r", "gmtime_r", "waitpid"):
+            return ((None, "NONNEG") + (None,) * 7, None, 0)
+        if sym == "gettimeofday":
+            return (("NONNEG", "NONNEG") + (None,) * 7, None, 0)
+        if sym == "accept":
+            return ((None, "NONNEG", "NONNEG") + (None,) * 6, None, 0)
+        if sym == "sigaction":
+            return ((None, None, "NONNEG") + (None,) * 6, None, 0)
+        if sym == "getsockopt":
+            return ((None, None, None, "NONNEG", "NONNEG") + (None,) * 4, None, 0)
+        if sym == "select":
+            return ((None, "NONNEG", "NONNEG", "NONNEG", "NONNEG") + (None,) * 4, None, 0)
+        return None
+
+    # Optimistic-to-sound fixpoint: iterate from bottom for called non-readonly functions in fn_parsed
+    _RD_ZERO = (0,) * 9
+    _RD_TOP = (None,) * 9
+
+    def _join_rd(a, b):
+        if a is None or b is None:
+            return None
+        return a if a >= b else b
+
+    cur_sum = {}
+    for fn in fn_groups:
+        if fn in confirmed_readonly_syms:
+            cur_sum[fn] = (_AW_NONE, None, 0, _RD_TOP)
+        elif fn in fn_parsed and fn in _called_any_aw:
+            cur_sum[fn] = (_AW_NONE, None, 0, _RD_ZERO)
+        else:
+            cur_sum[fn] = (_AW_ANY, "ANY", 0x1FF, _RD_TOP)
+
+    # Build call graph & bottom-up post-order (callees before callers) so each function runs ONCE
+    _callers_of = {}
+    _callees_of = {}
+    for _fn_cg, (_, _, _ia_cg, _, _, _) in fn_parsed.items():
+        if _fn_cg not in _called_any_aw:
+            continue
+        _cset_cg = set()
+        for _row_cg in _ia_cg:
+            _cs_cg = _row_cg[10]
+            if _cs_cg and _cs_cg in fn_parsed and _cs_cg in _called_any_aw and _cs_cg != _fn_cg:
+                _callers_of.setdefault(_cs_cg, set()).add(_fn_cg)
+                _cset_cg.add(_cs_cg)
+        _callees_of[_fn_cg] = _cset_cg
+
+    _po_vis = set()
+    _po_order = []
+    for _fn_root in fn_parsed:
+        if _fn_root in confirmed_readonly_syms or _fn_root not in _called_any_aw or _fn_root in _po_vis:
+            continue
+        _stk_po = [(_fn_root, iter(_callees_of.get(_fn_root, ())))]
+        _po_vis.add(_fn_root)
+        while _stk_po:
+            _cn_p, _it_p = _stk_po[-1]
+            try:
+                _nx_p = next(_it_p)
+                if _nx_p not in _po_vis and _nx_p not in confirmed_readonly_syms:
+                    _po_vis.add(_nx_p)
+                    _stk_po.append((_nx_p, iter(_callees_of.get(_nx_p, ()))))
+            except StopIteration:
+                _stk_po.pop()
+                _po_order.append(_cn_p)
+    _fn_q = deque(_po_order)
+    _in_fn_q = set(_fn_q)
+    _fn_runs = {}
+    while _fn_q:
+        fn = _fn_q.popleft()
+        _in_fn_q.discard(fn)
+        _rc_fn = _fn_runs.get(fn, 0) + 1
+        if _rc_fn > 6:
+            continue
+        _fn_runs[fn] = _rc_fn
+        sec, m, ins_arr, succs, d_in, loop_caps = fn_parsed[fn]
+        if True:
+            bot_regs = (("BOT",),) * 14
+            init_regs = list(bot_regs)
+            for k in range(4):
+                init_regs[k] = ("ARG", k, 0, 0)
+            for k in range(4, 14):
+                init_regs[k] = ("UNK",)
+            reg_in = [None] * m
+            sl_in = [None] * m
+            reg_in[0] = tuple(init_regs)
+            sl_in[0] = {}
+            aw = [None] * 9
+            gw = None
+            unk_wr = False
+            lsp_bad = False
+            arg_esc = [False] * 9
+            arg_rd = [0] * 9
+            lsp_any_arg_mask = 0
+            allow_lsp_any = (sec != ".text.so")
+            _in_deg = [0] * m
+            for _iu in range(m):
+                for _iv in succs[_iu]:
+                    _in_deg[_iv] += 1
+            # Loop-stepped arg tracking: cap back-edge expansion using loop_caps (ONLY when rc_b starts at 0!)
+            step_hits = {}
+            loop_rc_zero_entry = {}
+            # Compute RPO rank so inner worklist visits upstream nodes before merges (5x-10x faster!)
+            _aw_rpo = [m + i for i in range(m)]
+            _aw_vis = [False] * m
+            _aw_post = []
+            _aw_stk = [(0, 0)]
+            _aw_vis[0] = True
+            while _aw_stk:
+                _au, _aei = _aw_stk[-1]
+                _asc = succs[_au]
+                if _aei < len(_asc):
+                    _aw_stk[-1] = (_au, _aei + 1)
+                    _aw_w = _asc[_aei]
+                    if 0 <= _aw_w < m and not _aw_vis[_aw_w]:
+                        _aw_vis[_aw_w] = True
+                        _aw_stk.append((_aw_w, 0))
+                else:
+                    _aw_stk.pop()
+                    _aw_post.append(_au)
+            for _ark, _au in enumerate(reversed(_aw_post)):
+                _aw_rpo[_au] = _ark
+
+            node_visits = [0] * m
+            dq = [(_aw_rpo[0], 0)]
+            in_dq = [False] * m
+            in_dq[0] = True
+            steps_tot = 0
+            aborted = False
+            while dq:
+                steps_tot += 1
+                if steps_tot > m * 14 + 512:
+                    aborted = True
+                    break
+                _, u = heapq.heappop(dq)
+                in_dq[u] = False
+                node_visits[u] += 1
+                du = d_in[u]
+                st = list(reg_in[u])
+                sl = dict(sl_in[u])
+                a_i, ir_i, is_i, op_i, sz_i, th_i, cond_i, wr_i, mo_i, is_st_i, call_s = ins_arr[u]
+                if not is_i:
+                    continue
+                is_unc = is_uncond(cond_i)
+
+                def _record_write_ptr(pv, off_lo: int, off_hi: int):
+                    nonlocal gw, unk_wr, lsp_bad
+                    pk = pv[0]
+                    if pk == "LSP":
+                        if pv[1] - off_hi < 0:
+                            if allow_lsp_any:
+                                return
+                            lsp_bad = True
+                            unk_wr = True
+                        return
+                    if pk == "LSP_ANY":
+                        if allow_lsp_any:
+                            return
+                        lsp_bad = True
+                        unk_wr = True
+                        return
+                    if pk == "ERRNO" or pk == "HEAP":
+                        return
+                    if pk == "ARG":
+                        ak = pv[1]
+                        aw[ak] = _join_aw(aw[ak], ("OFFS", ((pv[2] + off_lo, pv[3] + off_hi),)))
+                        return
+                    if pk == "ARG_ANY":
+                        aw[pv[1]] = "ANY"
+                        return
+                    if pk == "GLOB":
+                        gw = _join_gw(gw, ("VMAS", ((pv[1] + off_lo, pv[2] + off_hi),)))
+                        return
+                    unk_wr = True
+
+                # Record stores
+                if is_st_i and not (RE_PUSH.match(is_i) or RE_VPUSH.match(is_i) or (RE_STM_DEC.match(is_i) and RE_SP_BANG.match(op_i)) or (RE_VSTM_DEC.match(is_i) and RE_SP_BANG.match(op_i))):
+                    if mo_i is not None:
+                        rb_s = mo_i["base"]
+                        wsz = 8 if (RE_STRD.match(is_i) or is_i.startswith("vstr")) else (1 if is_i.startswith("strb") else (2 if is_i.startswith("strh") else 4))
+                        _st_to_lsp = (rb_s == "r13") or (rb_s in REG_IDX and st[REG_IDX[rb_s]][0] in ("LSP", "LSP_ANY"))
+                        if not _st_to_lsp:
+                            for _rv_nm in mo_i["pre_regs"]:
+                                if _rv_nm in REG_IDX and st[REG_IDX[_rv_nm]][0] in ("ARG", "ARG_ANY"):
+                                    arg_esc[st[REG_IDX[_rv_nm]][1]] = True
+                        elif rb_s in REG_IDX and st[REG_IDX[rb_s]][0] == "LSP_ANY":
+                            for _rv_nm in mo_i["pre_regs"]:
+                                if _rv_nm in REG_IDX:
+                                    _rv_la = st[REG_IDX[_rv_nm]]
+                                    if _rv_la[0] in ("ARG", "ARG_ANY"):
+                                        lsp_any_arg_mask |= (1 << _rv_la[1])
+                                    for _sk_la in list(sl.keys()):
+                                        sl[_sk_la] = _join_val(sl[_sk_la], _rv_la)
+                        if rb_s == "r13":
+                            if mo_i["off_kind"] == "imm":
+                                disp_s = 0 if mo_i["wb_kind"] == "post_imm" else mo_i["disp"]
+                                sd_s = du - disp_s
+                                if sd_s < wsz:
+                                    lsp_bad = True
+                                    unk_wr = True
+                                elif RE_STR32.match(is_i) and len(mo_i["pre_regs"]) == 1 and mo_i["pre_regs"][0] in REG_IDX:
+                                    rv_s = st[REG_IDX[mo_i["pre_regs"][0]]]
+                                    if is_unc:
+                                        sl[sd_s] = rv_s
+                                    else:
+                                        sl[sd_s] = _join_val(sl.get(sd_s, ("BOT",)), rv_s)
+                            else:
+                                lsp_bad = True
+                                unk_wr = True
+                        elif rb_s in REG_IDX:
+                            bpv = st[REG_IDX[rb_s]]
+                            if bpv[0] == "UNK" and not is_unc and allow_lsp_any:
+                                _cr_p = rb_s
+                                for _kp in range(u - 1, max(-1, u - 9), -1):
+                                    if _in_deg[_kp + 1] != 1 or succs[_kp] != [_kp + 1]:
+                                        break
+                                    _, _irp, _isp, _opp, _, _, _cp, _wrp, _, _, _ = ins_arr[_kp]
+                                    if not _isp or insn_modifies_flags(_isp, _irp, _opp) or RE_BL.match(_isp) or RE_BLX.match(_isp) or RE_BRANCH.match(_isp) or RE_CBZ.match(_isp) or RE_BX.match(_isp):
+                                        break
+                                    if _cr_p not in _wrp:
+                                        continue
+                                    if _cp != cond_i:
+                                        break
+                                    if RE_ADD.match(_isp) or RE_SUB.match(_isp):
+                                        _m3p = RE_ALU_IMM.match(_opp)
+                                        _mrp = RE_ADD_REG_3.match(_opp) if not _m3p else None
+                                        if _m3p and norm_reg(_m3p.group(1)) == _cr_p:
+                                            _rnp = norm_reg(_m3p.group(2))
+                                            if _rnp == "r13":
+                                                bpv = ("LSP_ANY",)
+                                                break
+                                            elif _rnp in REG_IDX:
+                                                _cr_p = _rnp
+                                                continue
+                                        elif _mrp and norm_reg(_mrp.group(1)) == _cr_p:
+                                            _rap = norm_reg(_mrp.group(2))
+                                            if _rap == "r13":
+                                                bpv = ("LSP_ANY",)
+                                                break
+                                            elif _rap in REG_IDX:
+                                                _cr_p = _rap
+                                                continue
+                                    elif RE_MOV.match(_isp) and RE_MOV_REG.match(_opp):
+                                        _mmp = RE_MOV_REG.match(_opp)
+                                        if norm_reg(_mmp.group(1)) == _cr_p:
+                                            _rnp = norm_reg(_mmp.group(2))
+                                            if _rnp == "r13":
+                                                bpv = ("LSP_ANY",)
+                                                break
+                                            elif _rnp in REG_IDX:
+                                                _cr_p = _rnp
+                                                continue
+                                    break
+                            if bpv[0] == "LSP" and mo_i["off_kind"] == "imm":
+                                disp_s = 0 if mo_i["wb_kind"] == "post_imm" else mo_i["disp"]
+                                if bpv[1] - (disp_s + wsz) < 0:
+                                    lsp_bad = True
+                                    unk_wr = True
+                                elif bpv[1] == bpv[2] and RE_STR32.match(is_i) and len(mo_i["pre_regs"]) == 1 and mo_i["pre_regs"][0] in REG_IDX:
+                                    sd_s = bpv[1] - disp_s
+                                    rv_s = st[REG_IDX[mo_i["pre_regs"][0]]]
+                                    sl[sd_s] = rv_s if is_unc else _join_val(sl.get(sd_s, ("BOT",)), rv_s)
+                            elif bpv[0] == "LSP_ANY":
+                                if not allow_lsp_any:
+                                    lsp_bad = True
+                                    unk_wr = True
+                            elif mo_i["off_kind"] == "imm":
+                                disp_s = 0 if mo_i["wb_kind"] == "post_imm" else mo_i["disp"]
+                                _record_write_ptr(bpv, disp_s, disp_s + wsz)
+                            else:
+                                _idx_ok = False
+                                if (
+                                    bpv[0] == "ARG" and mo_i["off_kind"] == "reg"
+                                    and not mo_i["neg_idx"] and mo_i["wb_kind"] is None
+                                    and mo_i["idx_reg"] in REG_IDX
+                                ):
+                                    _iv_s = st[REG_IDX[mo_i["idx_reg"]]]
+                                    _sh_s = mo_i["shift_imm"] if (mo_i["shifted"] and mo_i["shift_kind"] == "lsl") else (0 if not mo_i["shifted"] else -1)
+                                    if _sh_s >= 0 and _iv_s[0] == "NN":
+                                        _record_write_ptr(bpv, _iv_s[1] << _sh_s, (_iv_s[2] << _sh_s) + wsz)
+                                        _idx_ok = True
+                                if not _idx_ok:
+                                    if bpv[0] in ("ARG", "ARG_ANY"):
+                                        aw[bpv[1]] = "ANY"
+                                    elif bpv[0] in ("LSP", "LSP_ANY") and allow_lsp_any:
+                                        for _rv_nm in mo_i["pre_regs"]:
+                                            if _rv_nm in REG_IDX:
+                                                _rv_la = st[REG_IDX[_rv_nm]]
+                                                if _rv_la[0] in ("ARG", "ARG_ANY"):
+                                                    lsp_any_arg_mask |= (1 << _rv_la[1])
+                                                for _sk_la in list(sl.keys()):
+                                                    sl[_sk_la] = _join_val(sl[_sk_la], _rv_la)
+                                    elif bpv[0] in ("HEAP", "ERRNO"):
+                                        pass
+                                    else:
+                                        unk_wr = True
+                        else:
+                            unk_wr = True
+                    elif RE_STM_INC.match(is_i) or RE_STM_DEC.match(is_i):
+                        mfr_s = RE_FIRST_REG.match(op_i)
+                        rb_s = norm_reg(mfr_s.group(1)) if mfr_s else ""
+                        rs_s = sorted_gp_reg_list(op_i)
+                        if rb_s != "r13" and not (rb_s in REG_IDX and st[REG_IDX[rb_s]][0] in ("LSP", "LSP_ANY")):
+                            for rn_s in rs_s:
+                                if rn_s in REG_IDX and st[REG_IDX[rn_s]][0] in ("ARG", "ARG_ANY"):
+                                    arg_esc[st[REG_IDX[rn_s]][1]] = True
+                        elif rb_s in REG_IDX and st[REG_IDX[rb_s]][0] == "LSP_ANY":
+                            for rn_s in rs_s:
+                                if rn_s in REG_IDX:
+                                    _rv_la = st[REG_IDX[rn_s]]
+                                    if _rv_la[0] in ("ARG", "ARG_ANY"):
+                                        lsp_any_arg_mask |= (1 << _rv_la[1])
+                                    for _sk_la in list(sl.keys()):
+                                        sl[_sk_la] = _join_val(sl[_sk_la], _rv_la)
+                        if rb_s == "r13" and RE_STM_INC.match(is_i) and not RE_SP_BANG.match(op_i):
+                            for pi_s, rn_s in enumerate(rs_s):
+                                sd_s = du - 4 * pi_s
+                                if sd_s < 4:
+                                    lsp_bad = True
+                                    unk_wr = True
+                                elif rn_s in REG_IDX:
+                                    sl[sd_s] = st[REG_IDX[rn_s]] if is_unc else _join_val(sl.get(sd_s, ("BOT",)), st[REG_IDX[rn_s]])
+                        elif rb_s in REG_IDX:
+                            bpv = st[REG_IDX[rb_s]]
+                            sz_m = 4 * len(rs_s)
+                            if RE_STM_INC.match(is_i):
+                                _record_write_ptr(bpv, 0, sz_m)
+                            else:
+                                _record_write_ptr(bpv, -sz_m, 0)
+                        else:
+                            unk_wr = True
+                    else:
+                        lsp_bad = True
+                        unk_wr = True
+
+                # Record calls (bl / blx / external tail branch)
+                is_ext_tail = bool(RE_BRANCH.match(is_i) and is_unc and not succs[u] and call_s)
+                if RE_BL.match(is_i) or RE_BLX.match(is_i) or is_ext_tail:
+                    if RE_BLX.match(is_i) and not call_s:
+                        unk_wr = True
+                    elif call_s in confirmed_noreturn_syms:
+                        continue
+                    elif call_s == "__errno_location":
+                        st[0] = ("ERRNO",)
+                    elif call_s in ("malloc", "calloc"):
+                        st[0] = ("HEAP",)
+                    elif call_s == "ioctl" and call_s not in fn_groups:
+                        # Structural Linux SIOCDEVPRIVATE (0x89f0) ABI: ifr.ifr_data -> {cmd, buf, len}
+                        _ok_io = False
+                        if st[1] == ("CONST", 0x89F0) and st[2][0] == "LSP" and st[2][1] == st[2][2]:
+                            sd_ifr = st[2][1]
+                            v_data = sl.get(sd_ifr - 16)
+                            if v_data and v_data[0] == "LSP" and v_data[1] == v_data[2]:
+                                sd_wl = v_data[1]
+                                v_buf = sl.get(sd_wl - 4)
+                                v_len = sl.get(sd_wl - 8)
+                                if v_buf and v_buf[0] == "ARG" and v_buf[2] == 0 and v_buf[3] == 0 and v_len and v_len[0] == "ARG" and v_len[2] == 0 and v_len[3] == 0:
+                                    aw[v_buf[1]] = _join_aw(aw[v_buf[1]], ("LEN_ARG", v_len[1]))
+                                    _ok_io = True
+                                elif v_buf and v_buf[0] == "LSP":
+                                    _ok_io = True
+                            elif v_data is None and sd_ifr >= 64:
+                                # SIOCETHTOOL / ifr-only ioctl writing into local stack ifr (e.g. bt10_wl_drvinfo_ok)
+                                pass
+                        elif st[1] == ("CONST", 0x8946) and st[2][0] == "LSP" and st[2][1] == st[2][2]:
+                            # SIOCETHTOOL (0x8946) where ifr.ifr_data points to own local stack struct
+                            v_data = sl.get(st[2][1] - 16)
+                            if v_data and v_data[0] == "LSP":
+                                _ok_io = True
+                        if not _ok_io:
+                            unk_wr = True
+                    elif call_s == "qsort" and call_s not in fn_groups:
+                        _q_ok = False
+                        if st[3][0] == "GLOB" and st[3][1] == st[3][2]:
+                            _qfn = fn_by_vma.get(st[3][1] & ~1)
+                            if _qfn and _qfn in confirmed_readonly_syms:
+                                _q_ok = True
+                                if st[0][0] in ("LSP", "HEAP", "ERRNO"):
+                                    pass
+                                elif st[0][0] == "ARG" and st[0][2] >= 0:
+                                    aw[st[0][1]] = _join_aw(aw[st[0][1]], "NONNEG")
+                                    arg_rd[st[0][1]] = None
+                                elif st[0][0] in ("ARG", "ARG_ANY"):
+                                    aw[st[0][1]] = "ANY"
+                                    arg_rd[st[0][1]] = None
+                                else:
+                                    unk_wr = True
+                        if not _q_ok:
+                            unk_wr = True
+                            for _qk in range(4):
+                                if st[_qk][0] in ("ARG", "ARG_ANY"):
+                                    arg_esc[st[_qk][1]] = True
+                                    arg_rd[st[_qk][1]] = None
+                    elif call_s in ("printf", "fprintf", "vfprintf", "vprintf", "syslog") and call_s not in fn_groups:
+                        # Only safe when format string is unknown? Wait: conservative unless ro-const no-%n,
+                        # check rodata format string via GLOB VMA if available
+                        fmt_idx = 1 if call_s in ("fprintf", "vfprintf", "syslog") else 0
+                        vf = st[fmt_idx]
+                        _fmt_ok = False
+                        if vf[0] == "GLOB" and vf[1] == vf[2]:
+                            for _, (svma, ssz, styp, sfl, sdat) in sections.items():
+                                if styp != "NOBITS" and "W" not in sfl and svma <= vf[1] < svma + ssz:
+                                    off_f = vf[1] - svma
+                                    end_f = sdat.find(b"\x00", off_f, min(ssz, off_f + 256))
+                                    if end_f >= 0:
+                                        fs = sdat[off_f:end_f].decode("latin1")
+                                        if not re.search(r"%(?:\d+\$)?[#0\- +'I]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|h|ll|l|L|j|z|t)?n", fs):
+                                            _fmt_ok = True
+                                    break
+                        if not _fmt_ok:
+                            unk_wr = True
+                    elif call_s in ("fscanf", "__isoc99_fscanf", "sscanf", "__isoc99_sscanf") and call_s not in fn_groups:
+                        vf_sc = st[1]
+                        _k_sc = None
+                        if vf_sc[0] == "GLOB" and vf_sc[1] == vf_sc[2]:
+                            for _, (svma, ssz, styp, sfl, sdat) in sections.items():
+                                if styp != "NOBITS" and "W" not in sfl and svma <= vf_sc[1] < svma + ssz:
+                                    off_f = vf_sc[1] - svma
+                                    end_f = sdat.find(b"\x00", off_f, min(ssz, off_f + 256))
+                                    if end_f >= 0:
+                                        fs_sc = sdat[off_f:end_f].decode("latin1")
+                                        _k_sc = 0
+                                        _sc_i = 0
+                                        while _sc_i < len(fs_sc):
+                                            if fs_sc[_sc_i] == "%":
+                                                if _sc_i + 1 < len(fs_sc) and fs_sc[_sc_i + 1] == "%":
+                                                    _sc_i += 2
+                                                    continue
+                                                _sc_i += 1
+                                                _sup = False
+                                                if _sc_i < len(fs_sc) and fs_sc[_sc_i] == "*":
+                                                    _sup = True
+                                                    _sc_i += 1
+                                                while _sc_i < len(fs_sc) and fs_sc[_sc_i] in "0123456789hljztL":
+                                                    _sc_i += 1
+                                                if _sc_i < len(fs_sc) and not _sup:
+                                                    _k_sc += 1
+                                            _sc_i += 1
+                                    break
+                        if _k_sc is not None and _k_sc <= 8:
+                            c_args_sc = [
+                                st[0], st[1], st[2], st[3],
+                                sl.get(du, ("UNK",)), sl.get(du - 4, ("UNK",)),
+                                sl.get(du - 8, ("UNK",)), sl.get(du - 12, ("UNK",)),
+                                sl.get(du - 16, ("UNK",)), sl.get(du - 20, ("UNK",)),
+                            ]
+                            for _ai_sc in range(2, 2 + _k_sc):
+                                av_sc = c_args_sc[_ai_sc]
+                                if av_sc[0] in ("LSP", "HEAP", "ERRNO"):
+                                    pass
+                                elif av_sc[0] in ("ARG", "ARG_ANY"):
+                                    aw[av_sc[1]] = "ANY"
+                                    arg_rd[av_sc[1]] = None
+                                else:
+                                    unk_wr = True
+                        else:
+                            unk_wr = True
+                    elif call_s in cur_sum or _libc_summary(call_s) is not None:
+                        if call_s in cur_sum:
+                            c_aw, c_gw, c_esc, c_rd = cur_sum[call_s]
+                        else:
+                            c_aw, c_gw, c_esc = _libc_summary(call_s)
+                            c_rd = _RD_TOP
+                        if c_gw == "ANY":
+                            unk_wr = True
+                        elif c_gw is not None:
+                            gw = _join_gw(gw, c_gw)
+                        c_args = [
+                            st[0], st[1], st[2], st[3],
+                            sl.get(du, ("UNK",)), sl.get(du - 4, ("UNK",)),
+                            sl.get(du - 8, ("UNK",)), sl.get(du - 12, ("UNK",)), ("UNK",),
+                        ]
+                        _lm_c = callee_live_args.get(call_s, 0x1F) if (callee_live_args and call_s) else 0x1F
+                        for ak_c in range(9):
+                            _lb_c = 4 if ak_c >= 4 else ak_c
+                            if not ((_lm_c >> _lb_c) & 1):
+                                continue
+                            av_c = c_args[ak_c]
+                            if av_c[0] == "ARG":
+                                cr_k = c_rd[ak_c]
+                                if cr_k is None:
+                                    arg_rd[av_c[1]] = None
+                                elif cr_k > 0:
+                                    arg_rd[av_c[1]] = _join_rd(arg_rd[av_c[1]], av_c[3] + cr_k)
+                            elif av_c[0] == "ARG_ANY":
+                                arg_rd[av_c[1]] = None
+                            if (c_esc >> ak_c) & 1:
+                                if av_c[0] in ("ARG", "ARG_ANY"):
+                                    arg_esc[av_c[1]] = True
+                                elif av_c[0] in ("LSP", "LSP_ANY"):
+                                    for _k_la in range(9):
+                                        if (lsp_any_arg_mask >> _k_la) & 1:
+                                            arg_esc[_k_la] = True
+                                    for _sd_e, _sv_e in sl.items():
+                                        if _sv_e[0] in ("ARG", "ARG_ANY") and (av_c[0] == "LSP_ANY" or _sd_e <= av_c[2]):
+                                            arg_esc[_sv_e[1]] = True
+                            eff_c = c_aw[ak_c]
+                            if eff_c is None:
+                                continue
+                            if eff_c == "ANY":
+                                if av_c[0] == "LSP" or (av_c[0] == "LSP_ANY" and allow_lsp_any):
+                                    pass
+                                elif av_c[0] in ("ARG", "ARG_ANY"):
+                                    aw[av_c[1]] = "ANY"
+                                elif av_c[0] in ("HEAP", "ERRNO"):
+                                    pass
+                                else:
+                                    unk_wr = True
+                            elif eff_c == "NONNEG":
+                                if av_c[0] in ("LSP", "HEAP", "ERRNO") or (av_c[0] == "LSP_ANY" and allow_lsp_any):
+                                    pass
+                                elif av_c[0] == "ARG" and av_c[2] >= 0:
+                                    aw[av_c[1]] = _join_aw(aw[av_c[1]], "NONNEG")
+                                elif av_c[0] in ("ARG", "ARG_ANY"):
+                                    aw[av_c[1]] = "ANY"
+                                else:
+                                    unk_wr = True
+                            elif eff_c == "LEN_ARG_2" or eff_c[0] == "LEN_ARG":
+                                lk_c = 2 if eff_c == "LEN_ARG_2" else eff_c[1]
+                                lv_c = c_args[lk_c]
+                                if av_c[0] == "LSP" or (av_c[0] == "LSP_ANY" and allow_lsp_any):
+                                    pass
+                                elif av_c[0] in ("HEAP", "ERRNO"):
+                                    pass
+                                elif av_c[0] == "ARG" and lv_c[0] == "CONST" and 0 <= lv_c[1] <= 16384:
+                                    _record_write_ptr(av_c, 0, lv_c[1])
+                                elif av_c[0] == "ARG" and av_c[2] == 0 and av_c[3] == 0 and lv_c[0] == "ARG" and lv_c[2] == 0 and lv_c[3] == 0:
+                                    aw[av_c[1]] = _join_aw(aw[av_c[1]], ("LEN_ARG", lv_c[1]))
+                                elif av_c[0] == "GLOB" and lv_c[0] == "CONST" and 0 <= lv_c[1] <= 16384:
+                                    _record_write_ptr(av_c, 0, lv_c[1])
+                                elif av_c[0] in ("ARG", "ARG_ANY"):
+                                    aw[av_c[1]] = "ANY"
+                                else:
+                                    unk_wr = True
+                            elif eff_c[0] == "OFFS":
+                                for olo_c, ohi_c in eff_c[1]:
+                                    _record_write_ptr(av_c, olo_c, ohi_c)
+                    else:
+                        unk_wr = True
+                        _lm_u = callee_live_args.get(call_s, 0x1F) if (callee_live_args and call_s) else 0x1F
+                        _c_av_u = (
+                            st[0], st[1], st[2], st[3],
+                            sl.get(du, ("UNK",)), sl.get(du - 4, ("UNK",)),
+                            sl.get(du - 8, ("UNK",)), sl.get(du - 12, ("UNK",)), ("UNK",),
+                        )
+                        for _ak_u in range(9):
+                            _lb_u = 4 if _ak_u >= 4 else _ak_u
+                            if not ((_lm_u >> _lb_u) & 1):
+                                continue
+                            _av_u = _c_av_u[_ak_u]
+                            if _av_u[0] in ("ARG", "ARG_ANY"):
+                                arg_esc[_av_u[1]] = True
+                                arg_rd[_av_u[1]] = None
+                            elif _av_u[0] in ("LSP", "LSP_ANY"):
+                                for _k_la in range(9):
+                                    if (lsp_any_arg_mask >> _k_la) & 1:
+                                        arg_esc[_k_la] = True
+                                for _sd_e, _sv_e in sl.items():
+                                    if _sv_e[0] in ("ARG", "ARG_ANY") and (_av_u[0] == "LSP_ANY" or _sd_e <= _av_u[2]):
+                                        arg_esc[_sv_e[1]] = True
+                    # Call clobbers r0..r3, r12
+                    if call_s != "__errno_location" and call_s not in ("malloc", "calloc"):
+                        if call_s in ("memset", "memcpy", "memmove") and call_s not in fn_groups:
+                            pass  # r0 preserved
+                        else:
+                            st[0] = ("UNK",)
+                    st[1] = ("UNK",)
+                    st[2] = ("UNK",)
+                    st[3] = ("UNK",)
+                    st[12] = ("UNK",)
+                else:
+                    # Register transfer
+                    new_st = list(st)
+                    if RE_MOV.match(is_i):
+                        mm_s = RE_MOV.match(is_i)
+                        if mm_s.group(1) in ("mov", "movw") and RE_MOV_IMM.match(op_i):
+                            mi_s = RE_MOV_IMM.match(op_i)
+                            rd_s = norm_reg(mi_s.group(1))
+                            if rd_s in REG_IDX:
+                                new_st[REG_IDX[rd_s]] = ("CONST", int(mi_s.group(2), 0))
+                        elif mm_s.group(1) == "mov" and RE_MOV_REG.match(op_i):
+                            mr_s = RE_MOV_REG.match(op_i)
+                            rd_s, rn_s = norm_reg(mr_s.group(1)), norm_reg(mr_s.group(2))
+                            if rd_s in REG_IDX:
+                                if rn_s == "r13":
+                                    new_st[REG_IDX[rd_s]] = ("LSP", du, du)
+                                elif rn_s in REG_IDX:
+                                    new_st[REG_IDX[rd_s]] = st[REG_IDX[rn_s]]
+                                else:
+                                    new_st[REG_IDX[rd_s]] = ("UNK",)
+                        else:
+                            for r_w in wr_i:
+                                if r_w in REG_IDX:
+                                    new_st[REG_IDX[r_w]] = ("UNK",)
+                    elif RE_ADD.match(is_i) or RE_SUB.match(is_i):
+                        is_ad = bool(RE_ADD.match(is_i))
+                        m_a3 = RE_ALU_IMM.match(op_i)
+                        m_a2 = RE_MOV_IMM.match(op_i) if not m_a3 else None
+                        m_pc3 = (RE_ADD_PC_REG_3.match(op_i) or RE_ADD_REG_PC_3.match(op_i)) if is_ad else None
+                        m_pc2 = RE_ADD_REG_PC_2.match(op_i) if (is_ad and not m_pc3) else None
+                        if m_pc3 or m_pc2:
+                            rd_s = norm_reg((m_pc3 or m_pc2).group(1))
+                            rn_s = norm_reg(m_pc3.group(2)) if m_pc3 else rd_s
+                            if rd_s in REG_IDX and rn_s in REG_IDX and st[REG_IDX[rn_s]][0] == "CONST":
+                                pc_b = ((a_i + 4) & ~3) if th_i else (a_i + 8)
+                                gv = to_u32(pc_b + st[REG_IDX[rn_s]][1])
+                                new_st[REG_IDX[rd_s]] = ("GLOB", gv, gv)
+                            elif rd_s in REG_IDX:
+                                new_st[REG_IDX[rd_s]] = ("UNK",)
+                        elif m_a3 or m_a2:
+                            rd_s = norm_reg((m_a3 or m_a2).group(1))
+                            rn_s = norm_reg(m_a3.group(2)) if m_a3 else rd_s
+                            im_s = int(m_a3.group(3) if m_a3 else m_a2.group(2), 0)
+                            dl_s = im_s if is_ad else -im_s
+                            if rd_s in REG_IDX:
+                                if rn_s == "r13":
+                                    nd_s = du - dl_s
+                                    new_st[REG_IDX[rd_s]] = ("LSP", nd_s, nd_s) if nd_s >= 0 else ("UNK",)
+                                elif rn_s in REG_IDX:
+                                    new_st[REG_IDX[rd_s]] = _shift_val(st[REG_IDX[rn_s]], dl_s)
+                                else:
+                                    new_st[REG_IDX[rd_s]] = ("UNK",)
+                        else:
+                            _ap_p = [t.strip() for t in op_i.split(",")]
+                            m_r3 = RE_ADD_REG_3.match(op_i)
+                            if len(_ap_p) == 3 and norm_reg(_ap_p[0]) in REG_IDX and norm_reg(_ap_p[1]) == "r13" and norm_reg(_ap_p[2]) in REG_IDX:
+                                rd_s, rb_s = norm_reg(_ap_p[0]), norm_reg(_ap_p[2])
+                                if st[REG_IDX[rb_s]][0] == "CONST":
+                                    dl_s = st[REG_IDX[rb_s]][1] if is_ad else -st[REG_IDX[rb_s]][1]
+                                    nd_s = du - dl_s
+                                    new_st[REG_IDX[rd_s]] = ("LSP", nd_s, nd_s) if nd_s >= 0 else ("UNK",)
+                                else:
+                                    new_st[REG_IDX[rd_s]] = ("UNK",)
+                            elif m_r3 and m_r3.group(4) is None:
+                                rd_s, ra_s, rb_s = norm_reg(m_r3.group(1)), norm_reg(m_r3.group(2)), norm_reg(m_r3.group(3))
+                                if rd_s in REG_IDX:
+                                    if ra_s == "r13" and rb_s in REG_IDX and st[REG_IDX[rb_s]][0] == "CONST":
+                                        dl_s = st[REG_IDX[rb_s]][1] if is_ad else -st[REG_IDX[rb_s]][1]
+                                        nd_s = du - dl_s
+                                        new_st[REG_IDX[rd_s]] = ("LSP", nd_s, nd_s) if nd_s >= 0 else ("UNK",)
+                                    elif ra_s in REG_IDX and rb_s in REG_IDX:
+                                        va_s, vb_s = st[REG_IDX[ra_s]], st[REG_IDX[rb_s]]
+                                        if va_s[0] in ("ARG", "ARG_ANY"):
+                                            new_st[REG_IDX[rd_s]] = ("ARG_ANY", va_s[1])
+                                        elif is_ad and vb_s[0] in ("ARG", "ARG_ANY"):
+                                            new_st[REG_IDX[rd_s]] = ("ARG_ANY", vb_s[1])
+                                        elif va_s[0] == "LSP" and vb_s[0] == "CONST":
+                                            new_st[REG_IDX[rd_s]] = _shift_val(va_s, vb_s[1] if is_ad else -vb_s[1])
+                                        elif (va_s[0] in ("LSP", "LSP_ANY") or (is_ad and vb_s[0] in ("LSP", "LSP_ANY"))) and allow_lsp_any:
+                                            new_st[REG_IDX[rd_s]] = ("LSP_ANY",)
+                                        else:
+                                            new_st[REG_IDX[rd_s]] = ("UNK",)
+                                    else:
+                                        new_st[REG_IDX[rd_s]] = ("UNK",)
+                            elif is_ad and m_r3 and m_r3.group(4) is not None:
+                                rd_s, ra_s, rb_s = norm_reg(m_r3.group(1)), norm_reg(m_r3.group(2)), norm_reg(m_r3.group(3))
+                                msh_r = RE_SHIFT_IMM.match(m_r3.group(4).strip().lower())
+                                if rd_s in REG_IDX:
+                                    va_s = st[REG_IDX[ra_s]] if ra_s in REG_IDX else ("UNK",)
+                                    vb_s = st[REG_IDX[rb_s]] if rb_s in REG_IDX else ("UNK",)
+                                    if msh_r and msh_r.group(1) == "lsl" and va_s[0] == "ARG" and vb_s[0] == "NN":
+                                        _sh_r = int(msh_r.group(2), 0)
+                                        _nlo_r, _nhi_r = va_s[2] + (vb_s[1] << _sh_r), va_s[3] + (vb_s[2] << _sh_r)
+                                        if 0 <= _nlo_r <= _nhi_r <= 65536 and (_nhi_r - _nlo_r) <= 16384:
+                                            new_st[REG_IDX[rd_s]] = ("ARG", va_s[1], _nlo_r, _nhi_r)
+                                        else:
+                                            new_st[REG_IDX[rd_s]] = ("ARG_ANY", va_s[1])
+                                    elif va_s[0] in ("ARG", "ARG_ANY"):
+                                        new_st[REG_IDX[rd_s]] = ("ARG_ANY", va_s[1])
+                                    elif va_s[0] in ("LSP", "LSP_ANY") and allow_lsp_any:
+                                        new_st[REG_IDX[rd_s]] = ("LSP_ANY",)
+                                    else:
+                                        new_st[REG_IDX[rd_s]] = ("UNK",)
+                            else:
+                                for r_w in wr_i:
+                                    if r_w in REG_IDX:
+                                        new_st[REG_IDX[r_w]] = ("UNK",)
+                    elif RE_MLA.match(is_i):
+                        _pml_s = [norm_reg(t.strip()) for t in op_i.split(",")]
+                        if len(_pml_s) == 4 and all(r in REG_IDX for r in _pml_s):
+                            _rd_m, _ra_m = _pml_s[0], _pml_s[3]
+                            _va_m = st[REG_IDX[_ra_m]]
+                            if _va_m[0] in ("ARG", "ARG_ANY"):
+                                new_st[REG_IDX[_rd_m]] = ("ARG_ANY", _va_m[1])
+                            else:
+                                new_st[REG_IDX[_rd_m]] = ("UNK",)
+                        else:
+                            for r_w in wr_i:
+                                if r_w in REG_IDX:
+                                    new_st[REG_IDX[r_w]] = ("UNK",)
+                    elif RE_LDRD_EXD.match(is_i) and mo_i:
+                        _dp_s = ldrd_dst_regs(mo_i["pre_regs"])
+                        _rb_d = mo_i["base"]
+                        for _ip_d, _rd_d in enumerate(_dp_s):
+                            if _rd_d not in REG_IDX:
+                                continue
+                            if _rb_d == "r13" and mo_i["off_kind"] == "imm":
+                                _sd_d = du - (0 if mo_i["wb_kind"] == "post_imm" else mo_i["disp"]) - 4 * _ip_d
+                                if _sd_d <= 0:
+                                    new_st[REG_IDX[_rd_d]] = ("ARG", _sd_to_arg_k(_sd_d), 0, 0)
+                                elif _sd_d in sl:
+                                    new_st[REG_IDX[_rd_d]] = sl[_sd_d]
+                                else:
+                                    new_st[REG_IDX[_rd_d]] = ("UNK",)
+                            else:
+                                new_st[REG_IDX[_rd_d]] = ("UNK",)
+                    elif RE_LDR32.match(is_i) and mo_i and len(mo_i["pre_regs"]) == 1:
+                        rd_s = mo_i["pre_regs"][0]
+                        rb_s = mo_i["base"]
+                        if rb_s in REG_IDX:
+                            _bp_l = st[REG_IDX[rb_s]]
+                            if _bp_l[0] == "ARG" and mo_i["off_kind"] == "imm":
+                                _dl_l = 0 if mo_i["wb_kind"] == "post_imm" else mo_i["disp"]
+                                arg_rd[_bp_l[1]] = _join_rd(arg_rd[_bp_l[1]], _bp_l[3] + _dl_l + 4)
+                            elif _bp_l[0] in ("ARG", "ARG_ANY"):
+                                arg_rd[_bp_l[1]] = None
+                        if rd_s in REG_IDX:
+                            if bss_nn_loads and (fn, a_i) in bss_nn_loads:
+                                _blo, _bhi = bss_nn_loads[(fn, a_i)]
+                                new_st[REG_IDX[rd_s]] = ("NN", _blo, _bhi)
+                            elif rb_s == "r15" and mo_i["off_kind"] == "imm" and not is_et_rel:
+                                pc_b = ((a_i + 4) & ~3) if th_i else (a_i + 8)
+                                la_s = to_u32(pc_b + mo_i["disp"])
+                                lv_s = literal_words.get((sec, la_s))
+                                new_st[REG_IDX[rd_s]] = ("CONST", lv_s) if lv_s is not None else ("UNK",)
+                            elif rb_s == "r13" and mo_i["off_kind"] == "imm":
+                                sd_l = du - mo_i["disp"]
+                                if sd_l <= 0:
+                                    new_st[REG_IDX[rd_s]] = ("ARG", _sd_to_arg_k(sd_l), 0, 0)
+                                elif sd_l in sl:
+                                    new_st[REG_IDX[rd_s]] = sl[sd_l]
+                                else:
+                                    new_st[REG_IDX[rd_s]] = ("UNK",)
+                            else:
+                                new_st[REG_IDX[rd_s]] = ("UNK",)
+                    else:
+                        # Track arg read bounds on byte/halfword/vfp/ldm loads from ARG pointers
+                        if not is_st_i and mo_i is not None and mo_i["base"] in REG_IDX:
+                            _bp_o = st[REG_IDX[mo_i["base"]]]
+                            if _bp_o[0] == "ARG" and mo_i["off_kind"] == "imm":
+                                _rsz_o = 8 if (is_i.startswith("vldr") or RE_LDRD_EXD.match(is_i)) else (1 if is_i.startswith(("ldrb", "ldrsb")) else (2 if is_i.startswith(("ldrh", "ldrsh")) else 4))
+                                _dl_o = 0 if mo_i["wb_kind"] == "post_imm" else mo_i["disp"]
+                                arg_rd[_bp_o[1]] = _join_rd(arg_rd[_bp_o[1]], _bp_o[3] + _dl_o + _rsz_o)
+                            elif _bp_o[0] in ("ARG", "ARG_ANY"):
+                                arg_rd[_bp_o[1]] = None
+                        elif RE_LDM.match(is_i) or RE_VLDM.match(is_i):
+                            _mfb_r = RE_FIRST_REG.match(op_i)
+                            _rb_r = norm_reg(_mfb_r.group(1)) if _mfb_r else ""
+                            if _rb_r in REG_IDX and st[REG_IDX[_rb_r]][0] in ("ARG", "ARG_ANY"):
+                                arg_rd[st[REG_IDX[_rb_r]][1]] = None
+                        for r_w in wr_i:
+                            if r_w in REG_IDX:
+                                new_st[REG_IDX[r_w]] = ("UNK",)
+                        # Preserve base pointer across stmia!/stmdb!/str!/ldr! writeback
+                        if (RE_STM_INC.match(is_i) or RE_STM_DEC.match(is_i)) and "!" in op_i.split(",", 1)[0]:
+                            _mfb_w = RE_FIRST_REG.match(op_i)
+                            _rb_w = norm_reg(_mfb_w.group(1)) if _mfb_w else ""
+                            if _rb_w in REG_IDX:
+                                _sz_w = 4 * len(sorted_gp_reg_list(op_i))
+                                new_st[REG_IDX[_rb_w]] = _shift_val(st[REG_IDX[_rb_w]], _sz_w if RE_STM_INC.match(is_i) else -_sz_w)
+                        elif mo_i is not None and mo_i["wb_kind"] in ("pre_imm", "post_imm") and mo_i["base"] in REG_IDX:
+                            new_st[REG_IDX[mo_i["base"]]] = _shift_val(st[REG_IDX[mo_i["base"]]], mo_i["wb_imm"])
+                    if is_unc:
+                        st = new_st
+                    else:
+                        st = [_join_val(st[k], new_st[k]) for k in range(14)]
+
+                st_t = tuple(st)
+                for v in succs[u]:
+                    # Bound stepped ARG ranges cleanly on verified finite counted back-edges!
+                    st_edge = st_t
+                    if (u, v) in loop_caps:
+                        rc_b, kv_b = loop_caps[(u, v)]
+                        if reg_in[v] is not None and loop_rc_zero_entry.get((u, v), False):
+                            h_cnt = step_hits.get((u, v), 0)
+                            if h_cnt < kv_b - 1:
+                                step_hits[(u, v)] = h_cnt + 1
+                            else:
+                                _all_ok_lc = True
+                                _clamped = list(st_edge)
+                                for rk_c in range(14):
+                                    rv_o, rv_n = reg_in[v][rk_c], st_edge[rk_c]
+                                    if rv_o == rv_n:
+                                        continue
+                                    if rk_c == REG_IDX[rc_b]:
+                                        _clamped[rk_c] = rv_o
+                                    elif rv_o[0] == "ARG" and rv_n[0] == "ARG" and rv_o[1] == rv_n[1]:
+                                        _clamped[rk_c] = rv_o
+                                    else:
+                                        _all_ok_lc = False
+                                        break
+                                if _all_ok_lc:
+                                    st_edge = tuple(_clamped)
+                    if reg_in[v] is None:
+                        reg_in[v] = st_edge
+                        sl_in[v] = dict(sl)
+                        for (bu_l, hv_l), (rc_l, _) in loop_caps.items():
+                            if hv_l == v:
+                                loop_rc_zero_entry[(bu_l, hv_l)] = (st_edge[REG_IDX[rc_l]] == ("CONST", 0))
+                        if not in_dq[v]:
+                            heapq.heappush(dq, (_aw_rpo[v], v))
+                            in_dq[v] = True
+                    else:
+                        for (bu_l, hv_l), (rc_l, _) in loop_caps.items():
+                            if hv_l == v and u != bu_l and st_edge[REG_IDX[rc_l]] != ("CONST", 0):
+                                loop_rc_zero_entry[(bu_l, hv_l)] = False
+                        _widen_v = (node_visits[v] >= 5 and (u, v) not in loop_caps)
+                        _jl_r = []
+                        for k in range(14):
+                            _jv_r = _join_val(reg_in[v][k], st_edge[k])
+                            if _widen_v and _jv_r != reg_in[v][k]:
+                                if _jv_r[0] == "ARG":
+                                    _jv_r = ("ARG_ANY", _jv_r[1])
+                                elif _jv_r[0] == "LSP" and allow_lsp_any:
+                                    _jv_r = ("LSP_ANY",)
+                                elif _jv_r[0] in ("LSP", "GLOB", "CONST"):
+                                    _jv_r = ("UNK",)
+                            _jl_r.append(_jv_r)
+                        j_r = tuple(_jl_r)
+                        j_sl = dict(sl_in[v])
+                        sl_ch = False
+                        for sk_v in list(j_sl.keys()):
+                            if sk_v not in sl:
+                                del j_sl[sk_v]
+                                sl_ch = True
+                            else:
+                                jv = _join_val(j_sl[sk_v], sl[sk_v])
+                                if _widen_v and jv != j_sl[sk_v]:
+                                    if jv[0] == "ARG":
+                                        jv = ("ARG_ANY", jv[1])
+                                    elif jv[0] == "LSP" and allow_lsp_any:
+                                        jv = ("LSP_ANY",)
+                                    elif jv[0] in ("LSP", "GLOB", "CONST"):
+                                        jv = ("UNK",)
+                                if jv != j_sl[sk_v]:
+                                    j_sl[sk_v] = jv
+                                    sl_ch = True
+                        if j_r != reg_in[v] or sl_ch:
+                            reg_in[v] = j_r
+                            sl_in[v] = j_sl
+                            if not in_dq[v]:
+                                heapq.heappush(dq, (_aw_rpo[v], v))
+                                in_dq[v] = True
+            if aborted or lsp_bad:
+                new_res = (_AW_ANY, "ANY", 0x1FF, _RD_TOP)
+            else:
+                _lm_fn = callee_live_args.get(fn, 0x1F) if callee_live_args else 0x1F
+                if unk_wr:
+                    for _k_e in range(9):
+                        if arg_esc[_k_e]:
+                            aw[_k_e] = "ANY"
+                _esc_fn = 0
+                for _k_e in range(9):
+                    _lb_e = 4 if _k_e >= 4 else _k_e
+                    if not ((_lm_fn >> _lb_e) & 1):
+                        aw[_k_e] = None
+                        arg_rd[_k_e] = 0
+                    elif arg_esc[_k_e]:
+                        _esc_fn |= (1 << _k_e)
+                new_res = (tuple(aw), "ANY" if unk_wr else gw, _esc_fn, tuple(arg_rd))
+            # Monotone join with previous summary
+            old_aw, old_gw, old_esc, old_rd = cur_sum[fn]
+            m_aw = tuple(_join_aw(old_aw[k], new_res[0][k]) for k in range(9))
+            m_gw = _join_gw(old_gw, new_res[1])
+            m_esc = old_esc | new_res[2]
+            m_rd = tuple(_join_rd(old_rd[k], new_res[3][k]) for k in range(9))
+            if (m_aw, m_gw, m_esc, m_rd) != (old_aw, old_gw, old_esc, old_rd):
+                cur_sum[fn] = (m_aw, m_gw, m_esc, m_rd)
+                for _cl_fn in _callers_of.get(fn, ()):
+                    if _cl_fn not in _in_fn_q:
+                        _fn_q.append(_cl_fn)
+                        _in_fn_q.add(_cl_fn)
+    return cur_sum
+
+
+def analyze_elf_bounded_counter_outparams(
+    funcs: list,
+    all_relocs: dict,
+    confirmed_noreturn_syms: frozenset,
+    confirmed_readonly_syms: frozenset,
+    arg_write_summary: dict,
+    callee_live_args: dict | None = None,
+) -> dict:
+    # Whole-ELF sound prover for bounded out-parameter counters:
+    #   fn -> (ak_cnt, cap_M, other_nn_mask)
+    # Certifies that when caller's *arg[ak_cnt] is strictly disjoint from all other written args
+    # and starts in [0, hi] (hi <= cap_M):
+    #   - Every direct or transitive write to *arg[ak_cnt] is an acyclic guarded `+1` increment
+    #     dominated by unsigned `cmp *arg[ak_cnt], #K; bhi/bcs/bhs return` (cap_M = K+1 or K <= 4096),
+    #     preserving *arg[ak_cnt] in [0, max(hi, cap_M)];
+    #   - Every other written arg[aj] (aj != ak_cnt) is written ONLY at non-negative offsets >= 0
+    #     (under strong-induction invariant 0 <= *arg[ak_cnt] <= K before the final increment);
+    #   - esc_mask == 0 and no stack args (4..8) are written.
+    fn_groups = {}
+    for sec, fn_addr, fn, instrs in funcs:
+        if sec == ".plt":
+            continue
+        fn_groups.setdefault(fn, []).append((sec, fn_addr, instrs))
+
+    def _is_nn_eff(ef) -> bool:
+        if ef is None or ef == "NONNEG":
+            return True
+        if ef == "ANY":
+            return False
+        if isinstance(ef, tuple) and ef[0] == "LEN_ARG":
+            return True
+        if isinstance(ef, tuple) and ef[0] == "OFFS":
+            return all(lo >= 0 for lo, _ in ef[1])
+        return False
+
+    def _libc_nn_eff(sym: str):
+        if sym in confirmed_readonly_syms:
+            return (None,) * 9
+        if sym in ("memset", "memcpy", "memmove", "snprintf", "vsnprintf", "strcpy", "strncpy", "strcat", "strncat", "sprintf", "vsprintf", "fgets", "fread"):
+            return ("NONNEG",) + (None,) * 8
+        return None
+
+    def _parse_fn_bc(sec: str, instrs: list):
+        m = len(instrs)
+        if m == 0 or m > 1200:
+            return None
+        rmap = all_relocs.get(sec, {})
+        a2i = {a: i for i, (a, _, _, _, _, _) in enumerate(instrs)}
+        is_d = [False] * m
+        ins_arr = []
+        succs = [[] for _ in range(m)]
+        for i, (a, ir, op, _, sz, th) in enumerate(instrs):
+            if ir.startswith("."):
+                is_d[i] = True
+                ins_arr.append((a, "", "", "", "", None, False, None, set()))
+                continue
+            is_s = strip_width(ir)
+            cond_s = get_insn_cond(is_s)
+            wr_s = insn_written_regs(is_s, ir, op, include_calls=False)
+            mo_s = parse_mem_op(op) if (RE_STORE.match(is_s) or RE_LDR32.match(is_s) or RE_LDRD_EXD.match(is_s) or is_s.startswith(("ldrb", "ldrh", "ldrsb", "ldrsh"))) else None
+            st_f = bool(RE_STORE.match(is_s) or RE_STM_DEC.match(is_s) or RE_STM_INC.match(is_s) or RE_VSTM_DEC.match(is_s) or RE_VSTM_INC.match(is_s) or RE_STREX.match(is_s) or RE_VST_N.match(is_s))
+            cs_s = None
+            if RE_BL.match(is_s) or RE_BLX.match(is_s) or (RE_BRANCH.match(is_s) and is_uncond(cond_s)):
+                rl = find_reloc(rmap, a, sz)
+                if rl is not None:
+                    cs_s = rl[1].split("@", 1)[0]
+                else:
+                    mc = RE_CALL_SYM.search(op)
+                    if mc:
+                        cs_s = mc.group(1)
+            ins_arr.append((a, ir, is_s, op, cond_s, mo_s, st_f, cs_s, wr_s))
+            if RE_POP.match(is_s) and "pc" in op.lower():
+                if not is_uncond(cond_s) and i + 1 < m:
+                    succs[i].append(i + 1)
+            elif RE_BX.match(is_s) and norm_reg(op.strip()) == "r14":
+                if not is_uncond(cond_s) and i + 1 < m:
+                    succs[i].append(i + 1)
+            elif RE_BRANCH.match(is_s) or RE_CBZ.match(is_s):
+                mt = re.search(r"\b([0-9a-fA-F]+)\b", op)
+                if mt:
+                    da = int(mt.group(1), 16) & ~1
+                    if da in a2i:
+                        succs[i].append(a2i[da])
+                if not is_uncond(cond_s) and i + 1 < m:
+                    succs[i].append(i + 1)
+            elif (RE_BL.match(is_s) or RE_BLX.match(is_s)) and cs_s in confirmed_noreturn_syms and is_uncond(cond_s):
+                pass
+            elif i + 1 < m:
+                succs[i].append(i + 1)
+        dom_f, _ = compute_dominators(m, succs, is_d, 0)
+        return m, is_d, ins_arr, succs, dom_f
+
+    def _run_arg_df(m: int, is_d: list, ins_arr: list, succs: list, dom_f: list, u_guard_ok: int | None = None, ak_guard: int | None = None):
+        def _jv(a, b):
+            if a == b:
+                return a
+            if a[0] == "BOT":
+                return b
+            if b[0] == "BOT":
+                return a
+            if a[0] == "ARG" and b[0] == "ARG" and a[1] == b[1]:
+                return ("ARG_NN", a[1]) if (a[2] >= 0 and b[2] >= 0) else ("ARG_ANY", a[1])
+            if a[0] in ("ARG", "ARG_NN") and b[0] in ("ARG", "ARG_NN") and a[1] == b[1]:
+                if (a[0] == "ARG_NN" or a[2] >= 0) and (b[0] == "ARG_NN" or b[2] >= 0):
+                    return ("ARG_NN", a[1])
+                return ("ARG_ANY", a[1])
+            if a[0] in ("ARG", "ARG_NN", "ARG_ANY") and b[0] in ("ARG", "ARG_NN", "ARG_ANY") and a[1] == b[1]:
+                return ("ARG_ANY", a[1])
+            if a[0] == "LSP" and b[0] == "LSP":
+                return ("LSP",)
+            return ("UNK",)
+
+        init_r = [("ARG", k, 0) if k < 4 else ("UNK",) for k in range(14)]
+        rin = [None] * m
+        cin = [None] * m
+        rin[0] = tuple(init_r)
+        cin[0] = {}
+        dq = deque([0])
+        inq = [False] * m
+        inq[0] = True
+        steps = 0
+        while dq:
+            steps += 1
+            if steps > m * 10 + 256:
+                return None
+            u = dq.popleft()
+            inq[u] = False
+            if is_d[u]:
+                continue
+            st = list(rin[u])
+            cs_map = dict(cin[u])
+            a_i, ir_i, is_i, op_i, cond_i, mo_i, st_f, call_s, wr_i = ins_arr[u]
+            unc_i = is_uncond(cond_i)
+            is_ext_tail = bool(RE_BRANCH.match(is_i) and unc_i and not succs[u] and call_s)
+            nst = list(st)
+            ncs = dict(cs_map)
+            if RE_BL.match(is_i) or RE_BLX.match(is_i) or is_ext_tail:
+                for rk in (0, 1, 2, 3, 12):
+                    nst[rk] = ("UNK",)
+                ncs.clear()
+            else:
+                src_st = list(cs_map.get(cond_i, st)) if not unc_i else st
+                dst_st = list(src_st)
+                if RE_MOV.match(is_i):
+                    mm = RE_MOV.match(is_i)
+                    if mm.group(1) in ("mov", "movw") and RE_MOV_IMM.match(op_i):
+                        mi = RE_MOV_IMM.match(op_i)
+                        rd = norm_reg(mi.group(1))
+                        if rd in REG_IDX:
+                            dst_st[REG_IDX[rd]] = ("CONST", int(mi.group(2), 0))
+                    elif mm.group(1) == "mov" and RE_MOV_REG.match(op_i):
+                        mr = RE_MOV_REG.match(op_i)
+                        rd, rn = norm_reg(mr.group(1)), norm_reg(mr.group(2))
+                        if rd in REG_IDX:
+                            dst_st[REG_IDX[rd]] = ("LSP",) if rn == "r13" else (src_st[REG_IDX[rn]] if rn in REG_IDX else ("UNK",))
+                    else:
+                        for rw in wr_i:
+                            if rw in REG_IDX:
+                                dst_st[REG_IDX[rw]] = ("UNK",)
+                elif RE_ADD.match(is_i) or RE_SUB.match(is_i):
+                    is_ad = bool(RE_ADD.match(is_i))
+                    m3 = RE_ALU_IMM.match(op_i)
+                    m2 = RE_MOV_IMM.match(op_i) if not m3 else None
+                    if m3 or m2:
+                        rd = norm_reg((m3 or m2).group(1))
+                        rn = norm_reg(m3.group(2)) if m3 else rd
+                        im = int(m3.group(3) if m3 else m2.group(2), 0)
+                        dl = im if is_ad else -im
+                        if rd in REG_IDX:
+                            if rn == "r13":
+                                dst_st[REG_IDX[rd]] = ("LSP",)
+                            elif rn in REG_IDX:
+                                vn = src_st[REG_IDX[rn]]
+                                if vn[0] == "ARG":
+                                    no = vn[2] + dl
+                                    dst_st[REG_IDX[rd]] = ("ARG", vn[1], no) if no >= 0 else ("ARG_ANY", vn[1])
+                                elif vn[0] == "ARG_NN":
+                                    dst_st[REG_IDX[rd]] = ("ARG_NN", vn[1]) if dl >= 0 else ("ARG_ANY", vn[1])
+                                elif vn[0] == "LSP":
+                                    dst_st[REG_IDX[rd]] = ("LSP",)
+                                else:
+                                    dst_st[REG_IDX[rd]] = ("UNK",)
+                            else:
+                                dst_st[REG_IDX[rd]] = ("UNK",)
+                    else:
+                        for rw in wr_i:
+                            if rw in REG_IDX:
+                                dst_st[REG_IDX[rw]] = ("UNK",)
+                elif RE_MLA.match(is_i):
+                    pm = [norm_reg(t.strip()) for t in op_i.split(",")]
+                    if len(pm) == 4 and all(r in REG_IDX for r in pm):
+                        rd, rn, rm, ra = pm
+                        va = src_st[REG_IDX[ra]]
+                        vn, vm = src_st[REG_IDX[rn]], src_st[REG_IDX[rm]]
+                        if va[0] in ("ARG", "ARG_NN") and (va[0] == "ARG_NN" or va[2] >= 0):
+                            guarded_idx = False
+                            if u_guard_ok is not None and ak_guard is not None and ((dom_f[u] >> u_guard_ok) & 1) != 0:
+                                if (vn[0] == "CONST" and 0 <= vn[1] <= 4096 and vm == ("DEREF", ak_guard)) or (vm[0] == "CONST" and 0 <= vm[1] <= 4096 and vn == ("DEREF", ak_guard)):
+                                    guarded_idx = True
+                            dst_st[REG_IDX[rd]] = ("ARG_NN", va[1]) if guarded_idx else ("ARG_ANY", va[1])
+                        elif va[0] == "ARG_ANY":
+                            dst_st[REG_IDX[rd]] = ("ARG_ANY", va[1])
+                        else:
+                            dst_st[REG_IDX[rd]] = ("UNK",)
+                    else:
+                        for rw in wr_i:
+                            if rw in REG_IDX:
+                                dst_st[REG_IDX[rw]] = ("UNK",)
+                elif RE_LDR32.match(is_i) and mo_i and len(mo_i["pre_regs"]) == 1:
+                    rd = mo_i["pre_regs"][0]
+                    rb = mo_i["base"]
+                    if rd in REG_IDX:
+                        if rb in REG_IDX and mo_i["off_kind"] == "imm" and mo_i["disp"] == 0 and mo_i["wb_kind"] is None and src_st[REG_IDX[rb]][0] == "ARG" and src_st[REG_IDX[rb]][2] == 0:
+                            dst_st[REG_IDX[rd]] = ("DEREF", src_st[REG_IDX[rb]][1])
+                        else:
+                            dst_st[REG_IDX[rd]] = ("UNK",)
+                else:
+                    for rw in wr_i:
+                        if rw in REG_IDX:
+                            dst_st[REG_IDX[rw]] = ("UNK",)
+                if unc_i:
+                    nst = dst_st
+                    if insn_modifies_flags(is_i, ir_i, op_i):
+                        ncs.clear()
+                    else:
+                        for cc_k in list(ncs.keys()):
+                            tmp_c = list(ncs[cc_k])
+                            for rw in wr_i:
+                                if rw in REG_IDX:
+                                    tmp_c[REG_IDX[rw]] = dst_st[REG_IDX[rw]]
+                            ncs[cc_k] = tuple(tmp_c)
+                else:
+                    nst = [_jv(st[k], dst_st[k]) for k in range(14)]
+                    if insn_modifies_flags(is_i, ir_i, op_i):
+                        ncs.clear()
+                    else:
+                        ncs[cond_i] = tuple(dst_st)
+
+            for v in succs[u]:
+                edge_st = tuple(nst)
+                edge_cs = dict(ncs)
+                if RE_BRANCH.match(is_i) and not unc_i and v != u + 1 and cond_i in cs_map:
+                    edge_st = cs_map[cond_i]
+                    edge_cs = {}
+                if rin[v] is None:
+                    rin[v] = edge_st
+                    cin[v] = edge_cs
+                    if not inq[v]:
+                        dq.append(v)
+                        inq[v] = True
+                else:
+                    jr = tuple(_jv(rin[v][k], edge_st[k]) for k in range(14))
+                    jc = {} if cin[v] != edge_cs else cin[v]
+                    if jr != rin[v] or jc != cin[v]:
+                        rin[v] = jr
+                        cin[v] = jc
+                        if not inq[v]:
+                            dq.append(v)
+                            inq[v] = True
+        return rin
+
+    parsed_bc = {}
+    bounded_out = {}
+    for fn, insts in fn_groups.items():
+        if len(insts) != 1 or fn in confirmed_readonly_syms:
+            continue
+        sum_f = arg_write_summary.get(fn)
+        if sum_f is None:
+            continue
+        aw_f, _, esc_f, _ = sum_f
+        if esc_f != 0 or any(aw_f[k] is not None for k in range(4, 9)):
+            continue
+        if not any(aw_f[k] == ("OFFS", ((0, 4),)) for k in range(4)):
+            continue
+        sec, _, instrs = insts[0]
+        pb = _parse_fn_bc(sec, instrs)
+        if pb is None:
+            continue
+        parsed_bc[fn] = (pb, aw_f)
+
+    # Step A: Direct guarded bounded-increment functions
+    for fn, ((m, is_d, ins_arr, succs, dom_f), aw_f) in parsed_bc.items():
+        rin0 = _run_arg_df(m, is_d, ins_arr, succs, dom_f)
+        if rin0 is None:
+            continue
+        for ak in range(4):
+            if aw_f[ak] != ("OFFS", ((0, 4),)):
+                continue
+            ak_stores = []
+            ak_call_wr = False
+            for u in range(m):
+                if is_d[u] or rin0[u] is None:
+                    continue
+                _, _, is_i, op_i, cond_i, mo_i, st_f, call_s, _ = ins_arr[u]
+                if st_f and not (RE_PUSH.match(is_i) or RE_VPUSH.match(is_i)):
+                    if mo_i and mo_i["base"] in REG_IDX and rin0[u][REG_IDX[mo_i["base"]]][0] in ("ARG", "ARG_NN", "ARG_ANY") and rin0[u][REG_IDX[mo_i["base"]]][1] == ak:
+                        ak_stores.append(u)
+                elif RE_BL.match(is_i) or RE_BLX.match(is_i):
+                    c_sum = arg_write_summary.get(call_s)
+                    c_aw = c_sum[0] if c_sum else _libc_nn_eff(call_s or "")
+                    for j in range(4):
+                        if rin0[u][j][0] in ("ARG", "ARG_NN", "ARG_ANY") and rin0[u][j][1] == ak:
+                            if c_aw is None or c_aw[j] is not None:
+                                ak_call_wr = True
+            if ak_call_wr or len(ak_stores) != 1:
+                continue
+            u_st = ak_stores[0]
+            _, _, is_st, _, cond_st, mo_st, _, _, _ = ins_arr[u_st]
+            if not (RE_STR32.match(is_st) and is_uncond(cond_st) and mo_st and mo_st["off_kind"] == "imm" and mo_st["disp"] == 0 and mo_st["wb_kind"] is None):
+                continue
+            r_ptr_st = mo_st["base"]
+            r_new_st = mo_st["pre_regs"][0]
+            if r_ptr_st not in REG_IDX or rin0[u_st][REG_IDX[r_ptr_st]] != ("ARG", ak, 0):
+                continue
+            _vis_ac = set()
+            _dq_ac = deque(succs[u_st])
+            _acyc = True
+            while _dq_ac:
+                _xa = _dq_ac.popleft()
+                if _xa == u_st:
+                    _acyc = False
+                    break
+                if _xa not in _vis_ac:
+                    _vis_ac.add(_xa)
+                    _dq_ac.extend(succs[_xa])
+            if not _acyc or u_st < 2:
+                continue
+            _, _, is_ad, op_ad, cond_ad, _, _, _, _ = ins_arr[u_st - 1]
+            _, _, is_ld, _, cond_ld, mo_ld, _, _, _ = ins_arr[u_st - 2]
+            ma_bc = RE_ALU_IMM.match(op_ad) if (RE_ADD.match(is_ad) and is_uncond(cond_ad)) else None
+            if not (ma_bc and norm_reg(ma_bc.group(1)) == r_new_st and int(ma_bc.group(3), 0) == 1):
+                continue
+            r_old_st = norm_reg(ma_bc.group(2))
+            if not (
+                RE_LDR32.match(is_ld) and is_uncond(cond_ld) and mo_ld and mo_ld["off_kind"] == "imm"
+                and mo_ld["disp"] == 0 and mo_ld["wb_kind"] is None and mo_ld["pre_regs"][0] == r_old_st
+                and mo_ld["base"] in REG_IDX and rin0[u_st - 2][REG_IDX[mo_ld["base"]]] == ("ARG", ak, 0)
+            ):
+                continue
+            best_guard = None
+            for u_br in range(1, m):
+                if is_d[u_br] or rin0[u_br] is None or ((dom_f[u_st] >> u_br) & 1) == 0:
+                    continue
+                _, _, is_b, op_b, cond_b, _, _, _, _ = ins_arr[u_br]
+                if not (RE_BRANCH.match(is_b) and cond_b in ("hi", "cs", "hs")):
+                    continue
+                if (u_br + 1) >= m or ((dom_f[u_st] >> (u_br + 1)) & 1) == 0:
+                    continue
+                _tgts_b = [v for v in succs[u_br] if v != u_br + 1]
+                if len(_tgts_b) != 1:
+                    continue
+                _vis_e = {_tgts_b[0]}
+                _dq_e = deque([_tgts_b[0]])
+                _reaches_st = (_tgts_b[0] == u_st)
+                while _dq_e and not _reaches_st:
+                    _xe = _dq_e.popleft()
+                    for _ye in succs[_xe]:
+                        if _ye == u_st:
+                            _reaches_st = True
+                            break
+                        if _ye not in _vis_e:
+                            _vis_e.add(_ye)
+                            _dq_e.append(_ye)
+                if _reaches_st:
+                    continue
+                _, _, is_c, op_c, cond_c, _, _, _, _ = ins_arr[u_br - 1]
+                mc_b = RE_CMP_IMM.match(op_c) if (RE_CMP.match(is_c) and is_uncond(cond_c)) else None
+                if not mc_b:
+                    continue
+                rg_b = norm_reg(mc_b.group(1))
+                kv_b = int(mc_b.group(2), 0)
+                if rg_b in REG_IDX and 0 <= kv_b <= 4096 and rin0[u_br - 1][REG_IDX[rg_b]] == ("DEREF", ak):
+                    cap_m = (kv_b + 1) if cond_b == "hi" else kv_b
+                    if 1 <= cap_m <= 4096 and (best_guard is None or cap_m < best_guard[1]):
+                        best_guard = (u_br + 1, cap_m)
+            if best_guard is None:
+                continue
+            rin1 = _run_arg_df(m, is_d, ins_arr, succs, dom_f, u_guard_ok=best_guard[0], ak_guard=ak)
+            if rin1 is None:
+                continue
+            other_ok = True
+            other_nn_m = 0
+            for aj in range(4):
+                if aj == ak or aw_f[aj] is None:
+                    continue
+                other_nn_m |= (1 << aj)
+                if _is_nn_eff(aw_f[aj]):
+                    continue
+                for u in range(m):
+                    if is_d[u] or rin1[u] is None:
+                        continue
+                    _, _, is_i, op_i, _, mo_i, st_f, call_s, _ = ins_arr[u]
+                    if st_f and not (RE_PUSH.match(is_i) or RE_VPUSH.match(is_i)):
+                        if mo_i and mo_i["base"] in REG_IDX:
+                            bv = rin1[u][REG_IDX[mo_i["base"]]]
+                            if bv[0] == "ARG_ANY" and bv[1] == aj:
+                                other_ok = False
+                                break
+                            if bv[0] in ("ARG", "ARG_NN") and bv[1] == aj:
+                                if mo_i["off_kind"] != "imm" or (0 if mo_i["wb_kind"] == "post_imm" else mo_i["disp"]) < 0:
+                                    other_ok = False
+                                    break
+                        elif RE_STM_INC.match(is_i) or RE_STM_DEC.match(is_i):
+                            mfr = RE_FIRST_REG.match(op_i)
+                            rb = norm_reg(mfr.group(1)) if mfr else ""
+                            if rb in REG_IDX and rin1[u][REG_IDX[rb]][0] in ("ARG", "ARG_NN", "ARG_ANY") and rin1[u][REG_IDX[rb]][1] == aj:
+                                if RE_STM_DEC.match(is_i) or rin1[u][REG_IDX[rb]][0] == "ARG_ANY":
+                                    other_ok = False
+                                    break
+                    elif RE_BL.match(is_i) or RE_BLX.match(is_i):
+                        c_sum = arg_write_summary.get(call_s)
+                        c_aw = c_sum[0] if c_sum else _libc_nn_eff(call_s or "")
+                        for j in range(4):
+                            av = rin1[u][j]
+                            if av[0] in ("ARG", "ARG_NN", "ARG_ANY") and av[1] == aj:
+                                if c_aw is None or (c_aw[j] is not None and (av[0] == "ARG_ANY" or not _is_nn_eff(c_aw[j]))):
+                                    other_ok = False
+                                    break
+                        if not other_ok:
+                            break
+                if not other_ok:
+                    break
+            if other_ok:
+                bounded_out[fn] = (ak, best_guard[1], other_nn_m)
+                break
+
+    # Step B: Transitive wrapper fixpoint
+    for _ in range(4):
+        grew_bc = False
+        for fn, ((m, is_d, ins_arr, succs, dom_f), aw_f) in parsed_bc.items():
+            if fn in bounded_out:
+                continue
+            rin0 = _run_arg_df(m, is_d, ins_arr, succs, dom_f)
+            if rin0 is None:
+                continue
+            direct_arg_st = False
+            arg_calls = []
+            for u in range(m):
+                if is_d[u] or rin0[u] is None:
+                    continue
+                _, _, is_i, op_i, _, mo_i, st_f, call_s, _ = ins_arr[u]
+                if st_f and not (RE_PUSH.match(is_i) or RE_VPUSH.match(is_i)):
+                    if mo_i and mo_i["base"] in REG_IDX and rin0[u][REG_IDX[mo_i["base"]]][0] in ("ARG", "ARG_NN", "ARG_ANY"):
+                        direct_arg_st = True
+                        break
+                    elif RE_STM_INC.match(is_i) or RE_STM_DEC.match(is_i):
+                        mfr = RE_FIRST_REG.match(op_i)
+                        rb = norm_reg(mfr.group(1)) if mfr else ""
+                        if rb in REG_IDX and rin0[u][REG_IDX[rb]][0] in ("ARG", "ARG_NN", "ARG_ANY"):
+                            direct_arg_st = True
+                            break
+                elif RE_BL.match(is_i) or RE_BLX.match(is_i):
+                    c_sum = arg_write_summary.get(call_s)
+                    c_aw = c_sum[0] if c_sum else _libc_nn_eff(call_s or "")
+                    writes_any_arg = False
+                    for j in range(4):
+                        if rin0[u][j][0] in ("ARG", "ARG_NN", "ARG_ANY"):
+                            if c_aw is None or c_aw[j] is not None:
+                                writes_any_arg = True
+                    if writes_any_arg:
+                        arg_calls.append((u, call_s))
+            if direct_arg_st or not arg_calls:
+                continue
+            ak_w = None
+            cap_w = 0
+            nnm_w = 0
+            wrap_ok = True
+            for u, call_s in arg_calls:
+                if call_s not in bounded_out:
+                    wrap_ok = False
+                    break
+                c_ak, c_cap, c_nnm = bounded_out[call_s]
+                c_aw = arg_write_summary[call_s][0]
+                av_cnt = rin0[u][c_ak]
+                if not (av_cnt[0] == "ARG" and av_cnt[2] == 0):
+                    wrap_ok = False
+                    break
+                if ak_w is None:
+                    ak_w = av_cnt[1]
+                elif ak_w != av_cnt[1]:
+                    wrap_ok = False
+                    break
+                if c_cap > cap_w:
+                    cap_w = c_cap
+                for j in range(4):
+                    if j == c_ak or c_aw[j] is None:
+                        continue
+                    av_j = rin0[u][j]
+                    if av_j[0] == "LSP":
+                        continue
+                    if av_j[0] == "ARG" and av_j[2] >= 0 and (((c_nnm >> j) & 1) or _is_nn_eff(c_aw[j])):
+                        nnm_w |= (1 << av_j[1])
+                    else:
+                        wrap_ok = False
+                        break
+                if not wrap_ok:
+                    break
+            if wrap_ok and ak_w is not None and cap_w >= 1:
+                bounded_out[fn] = (ak_w, cap_w, nnm_w)
+                grew_bc = True
+        if not grew_bc:
+            break
+    return bounded_out
+
+
 def analyze_elf_callee_clobbers(
     funcs: list,
     all_relocs: dict,
     confirmed_noreturn_syms: frozenset,
     store_clobbers: dict | None = None,
-) -> tuple[dict, frozenset, dict]:
+) -> tuple[dict, frozenset, dict, dict, dict]:
     # Whole-ELF AAPCS callee-saved register (r4..r11) preservation verifier.
     # Tracks exact stack depth d_cur and per-register saved slot depth D_r across
     # push/stmdb/str[sp,#-imm]!, add/sub sp #imm, vpush/vpop, and pop/ldmia/ldr[sp],#imm.
@@ -11106,7 +20442,7 @@ def analyze_elf_callee_clobbers(
                     continue
                 # VPUSH / VPOP / VSTMDB sp! / VLDMIA sp!
                 if RE_VPUSH.match(ins_i) or (RE_VSTM_DEC.match(ins_i) and RE_SP_BANG.match(ops_i)):
-                    nodes.append(("sp_delta", None, unc_i, wr_i, count_reg_bytes(ins_i, ops_i), None))
+                    nodes.append(("sp_delta", None, unc_i, wr_i, count_reg_bytes(ins_i, ops_i), "writes_mem"))
                     continue
                 if RE_VPOP.match(ins_i) or (RE_VLDM.match(ins_i) and not RE_VLDM_DEC.match(ins_i) and RE_SP_BANG.match(ops_i)):
                     nodes.append(("sp_delta", None, unc_i, wr_i, -count_reg_bytes(ins_i, ops_i), None))
@@ -11118,7 +20454,7 @@ def analyze_elf_callee_clobbers(
                         nodes.append(("str_push", mo_s["pre_regs"][0], unc_i, wr_i, -mo_s["disp"], None))
                         continue
                     if mo_s and mo_s["base"] == "r13" and mo_s["wb_kind"] in ("pre_imm", "post_imm"):
-                        nodes.append(("sp_delta", None, unc_i, wr_i, -mo_s["wb_imm"], None))
+                        nodes.append(("sp_delta", None, unc_i, wr_i, -mo_s["wb_imm"], "writes_mem"))
                         continue
                 # Single-reg ldr rX, [sp], #imm or ldr rX, [sp, #imm] (restore)
                 if RE_LDR32.match(ins_i):
@@ -11165,7 +20501,7 @@ def analyze_elf_callee_clobbers(
                     mt = re.match(r"^([0-9a-fA-F]+)\b", ops_i)
                     da = (int(mt.group(1), 16) & ~1) if mt else None
                     rel = find_reloc(sec_rmap, a_i, sz_i)
-                    if rel is None and da is not None and f_start <= da < f_end and da in a2i and not is_d[a2i[da]]:
+                    if rel is None and da is not None and f_start <= da < f_end and da in a2i and a2i[da] > 0 and not is_d[a2i[da]]:
                         nodes.append(("loc_call", a2i[da], unc_i, wr_i, 0, None))
                     else:
                         bs = ""
@@ -11183,6 +20519,9 @@ def analyze_elf_callee_clobbers(
                     continue
                 if mblx:
                     nodes.append(("ind_call", None, unc_i, wr_i, 0, None))
+                    continue
+                if RE_SVC.match(ins_i):
+                    nodes.append(("ext_call", "", unc_i, wr_i, 0, None))
                     continue
                 if RE_BX.match(ins_i):
                     m_reg = RE_REG_ONLY.match(ops_i.strip())
@@ -11263,17 +20602,19 @@ def analyze_elf_callee_clobbers(
                         nodes.append(("fp_set", fp_op[0], unc_i, wr_i, fp_op[2], fp_op[1]))
                         continue
                 nodes.append(("other", None, unc_i, wr_i, 0, None))
-            p_insts.append((m_n, is_d, nodes, sec, f_end))
+            p_insts.append((m_n, is_d, nodes, sec, f_start, f_end))
         parsed_groups[fn_name] = p_insts
 
     cur_clob = {
         fn_name: set((store_clobbers or {}).get(fn_name, ())) & set(CALLEE_SAVED_REGS)
         for fn_name in fn_groups
     }
+    callee_live_cs_slots = {}  # (sec, fn_start) -> {u: {r: set(sv_d)}}
 
     changed = True
     while changed:
         changed = False
+        callee_live_cs_slots = {}
         any_clob = set()
         for cs in cur_clob.values():
             any_clob |= cs
@@ -11286,20 +20627,25 @@ def analyze_elf_callee_clobbers(
                 for p_info in p_insts:
                     if p_info is None:
                         continue
-                    m_n, is_d, nodes, sec_p, f_end_p = p_info
+                    m_n, is_d, nodes, sec_p, f_start_p, f_end_p = p_info
                     if is_d[0]:
                         continue
                     r_written_any = any(r in nd[3] for nd in nodes if nd[0] != "data")
+                    has_fp_rst = any(nd[0] == "fp_rst" for nd in nodes)
                     # BFS state: (u, d_cur, r11_d, r7_d, saved_depth: int | None, dirty: bool)
                     # d_cur / r11_d / r7_d == -1 means unknown depth
                     seen = {(0, 0, -1, -1, None, False)}
                     dq = deque([(0, 0, -1, -1, None, False)])
                     max_states = max(256, 24 * m_n)
+                    inst_live_sv = {}
+                    restored_from_sv = False
                     while dq and not r_clobbered:
                         if len(seen) > max_states:
                             r_clobbered = True
                             break
                         u_f, d_f, r11_d, r7_d, sv_d, dt = dq.popleft()
+                        if sv_d is not None:
+                            inst_live_sv.setdefault(u_f, set()).add(sv_d)
                         kd, arg, unc_f, wr_f, d_step, extra = nodes[u_f]
                         if kd == "data":
                             r_clobbered = True
@@ -11331,22 +20677,34 @@ def analyze_elf_callee_clobbers(
                         if kd == "push":
                             push_rs = arg
                             n_d = _adj_d(d_f, d_step)
-                            if r in push_rs and sv_d is None and not dt and d_f >= 0:
+                            sv_after = sv_d
+                            if sv_after is not None:
+                                lo_p = (d_f - 4) if extra else d_f
+                                hi_p = lo_p + d_step
+                                if d_f < 0 or (lo_p < sv_after and hi_p > sv_after - 4):
+                                    sv_after = None
+                            if r in push_rs and sv_after is None and not dt and d_f >= 0:
                                 pos_r = push_rs.index(r)
                                 kt_r = len(push_rs)
                                 sd_r = d_f + 4 * (kt_r - 1 - pos_r) if extra else d_f + 4 * (kt_r - pos_r)
                                 _push_st(u_f + 1, n_d, r11_d, r7_d, sd_r, False)
                             else:
-                                _push_st(u_f + 1, n_d, r11_d, r7_d, sv_d, dt)
+                                _push_st(u_f + 1, n_d, r11_d, r7_d, sv_after, dt)
                             if not unc_f:
                                 _push_st(u_f + 1, d_f, r11_d, r7_d, sv_d, dt)
                             continue
                         if kd == "str_push":
                             n_d = _adj_d(d_f, d_step)
-                            if arg == r and sv_d is None and not dt and d_f >= 0:
+                            sv_after = sv_d
+                            if sv_after is not None:
+                                hi_p = d_f + d_step
+                                lo_p = hi_p - 4
+                                if d_f < 0 or (lo_p < sv_after and hi_p > sv_after - 4):
+                                    sv_after = None
+                            if arg == r and sv_after is None and not dt and d_f >= 0:
                                 _push_st(u_f + 1, n_d, r11_d, r7_d, d_f + d_step, False)
                             else:
-                                _push_st(u_f + 1, n_d, r11_d, r7_d, sv_d, dt)
+                                _push_st(u_f + 1, n_d, r11_d, r7_d, sv_after, dt)
                             if not unc_f:
                                 _push_st(u_f + 1, d_f, r11_d, r7_d, sv_d, dt)
                             continue
@@ -11361,6 +20719,7 @@ def analyze_elf_callee_clobbers(
                                 pop_sd = (d_f - 4 * (pos_r + 1) if is_ib else d_f - 4 * pos_r) if d_f >= 0 else -1
                                 if sv_d is not None and pop_sd == sv_d:
                                     n_sv_p, n_dt_p = None, False
+                                    restored_from_sv = True
                                 else:
                                     n_sv_p, n_dt_p = sv_d, True
                             else:
@@ -11384,6 +20743,7 @@ def analyze_elf_callee_clobbers(
                             if arg == r:
                                 if sv_d is not None and d_f >= 0 and d_f == sv_d:
                                     n_sv_p, n_dt_p = None, False
+                                    restored_from_sv = True
                                 else:
                                     n_sv_p, n_dt_p = sv_d, True
                             else:
@@ -11399,6 +20759,7 @@ def analyze_elf_callee_clobbers(
                                 slot_d_l = (d_f - extra) if d_f >= 0 else -1
                                 if sv_d is not None and slot_d_l == sv_d:
                                     n_sv_p, n_dt_p = None, False
+                                    restored_from_sv = True
                                 else:
                                     n_sv_p, n_dt_p = sv_d, True
                             else:
@@ -11409,15 +20770,26 @@ def analyze_elf_callee_clobbers(
                             continue
                         if kd == "sp_delta":
                             n_d = _adj_d(d_f, d_step)
-                            _push_st(u_f + 1, n_d, r11_d, r7_d, sv_d, dt)
+                            sv_after = sv_d
+                            if sv_after is not None and extra == "writes_mem":
+                                if d_f < 0:
+                                    sv_after = None
+                                elif d_step > 0 and d_f < sv_after and (d_f + d_step) > sv_after - 4:
+                                    sv_after = None
+                                elif d_step < 0 and sv_after == d_f:
+                                    sv_after = None
+                            _push_st(u_f + 1, n_d, r11_d, r7_d, sv_after, dt)
                             if not unc_f:
                                 _push_st(u_f + 1, d_f, r11_d, r7_d, sv_d, dt)
                             continue
                         if kd == "fp_set":
-                            base_v = d_f if extra == "r13" else (r11_d if extra == "r11" else r7_d)
-                            n_fp = _adj_d(base_v, d_step)
-                            n_11 = n_fp if arg == "r11" else (-1 if "r11" in wr_f else r11_d)
-                            n_7 = n_fp if arg == "r7" else (-1 if "r7" in wr_f else r7_d)
+                            if has_fp_rst:
+                                base_v = d_f if extra == "r13" else (r11_d if extra == "r11" else r7_d)
+                                n_fp = _adj_d(base_v, d_step)
+                                n_11 = n_fp if arg == "r11" else (-1 if "r11" in wr_f else r11_d)
+                                n_7 = n_fp if arg == "r7" else (-1 if "r7" in wr_f else r7_d)
+                            else:
+                                n_11, n_7 = -1, -1
                             n_dt = dt or (r in wr_f)
                             _push_st(u_f + 1, d_f, n_11, n_7, sv_d, n_dt)
                             if not unc_f:
@@ -11475,7 +20847,7 @@ def analyze_elf_callee_clobbers(
                             if sv_d is None and dt:
                                 r_clobbered = True
                                 break
-                            if r_written_any or dt:
+                            if r_written_any or dt or sv_d is not None:
                                 for k_tb in range(u_f + 1, m_n):
                                     if is_d[k_tb]:
                                         continue
@@ -11494,7 +20866,7 @@ def analyze_elf_callee_clobbers(
                                 if sv_d is None and dt:
                                     r_clobbered = True
                                     break
-                                if r_written_any or dt:
+                                if r_written_any or dt or sv_d is not None:
                                     for k_tb in range(1, m_n):
                                         if is_d[k_tb]:
                                             continue
@@ -11522,13 +20894,19 @@ def analyze_elf_callee_clobbers(
                             _push_st(u_f + 1, d_f, r11_d, r7_d, sv_d, dt)
                     if r_clobbered:
                         break
+                    if restored_from_sv and inst_live_sv:
+                        dst_cs_fn = callee_live_cs_slots.setdefault((sec_p, f_start_p), {})
+                        for u_sv, sv_set in inst_live_sv.items():
+                            dst_cs_fn.setdefault(u_sv, {}).setdefault(r, set()).update(sv_set)
                 if r_clobbered:
                     fn_c.add(r)
                     changed = True
 
     clob_frozen = {k: frozenset(v) for k, v in cur_clob.items() if v}
     any_frozen = frozenset().union(*clob_frozen.values()) if clob_frozen else EMPTY_FS
-    # Exact leaf scratch-register preservation (for GCC -fipa-ra on direct non-relocated PC-relative calls)
+    # FN-2: Exact leaf scratch-register preservation (for GCC -fipa-ra on direct non-relocated PC-relative calls).
+    # Strictly excludes ind_jmp (e.g. `bx r0`), loc_call, tb, ext_call, ind_call, ext_br, sp_unk,
+    # and requires an unconditional non-data terminator (ret / pop{pc} / loc_br) at end of function!
     preserved_scratch = {}
     for sec_s, fn_addr_s, fn_s, instrs_s in funcs:
         if sec_s == ".plt" or fn_s not in parsed_groups:
@@ -11536,15 +20914,29 @@ def analyze_elf_callee_clobbers(
         p_list_s = parsed_groups[fn_s]
         if len(p_list_s) != 1 or p_list_s[0] is None:
             continue
-        _mn_s, is_d_s, nodes_s, _sc_s, _fe_s = p_list_s[0]
+        _mn_s, is_d_s, nodes_s, _sc_s, _fs_s, _fe_s = p_list_s[0]
         if is_d_s[0]:
             continue
-        if any(nd[0] in ("ext_call", "ind_call", "ext_br", "sp_unk") for nd in nodes_s):
+        if any(nd[0] in ("ext_call", "ind_call", "ext_br", "sp_unk", "ind_jmp", "loc_call", "tb") for nd in nodes_s):
+            if any(nd[0] in ("ind_jmp", "ind_call") for nd in nodes_s):
+                preserved_scratch[("__IND_JMP__", fn_s)] = EMPTY_FS
             continue
-        # Ensure no fallthrough off end of function into adjacent symbol
-        if nodes_s and nodes_s[-1][0] not in ("ret", "tb", "ind_jmp", "data") and not (
-            nodes_s[-1][0] == "pop" and nodes_s[-1][5][0] and nodes_s[-1][2]
-        ) and not (nodes_s[-1][0] == "loc_br" and nodes_s[-1][2]):
+        _br_tgts_ps = {nd[1] for nd in nodes_s if nd[0] == "loc_br" and nd[1] is not None}
+        last_code_nd = None
+        for _k_ps in range(len(nodes_s) - 1, -1, -1):
+            _nd_ps = nodes_s[_k_ps]
+            if _nd_ps[0] == "data":
+                continue
+            # Skip unreachable trailing Thumb/ARM alignment `nop` padding after function terminator
+            if _nd_ps[0] == "other" and instrs_s[_k_ps][1].lower().split(".")[0] == "nop" and _k_ps not in _br_tgts_ps:
+                continue
+            last_code_nd = _nd_ps
+            break
+        if last_code_nd is None or not last_code_nd[2] or not (
+            last_code_nd[0] == "ret"
+            or (last_code_nd[0] == "pop" and last_code_nd[5][0])
+            or last_code_nd[0] == "loc_br"
+        ):
             continue
         wr_all_s = set()
         for nd in nodes_s:
@@ -11553,10 +20945,10 @@ def analyze_elf_callee_clobbers(
         kept_s = frozenset(r_sc for r_sc in ("r0", "r1", "r2", "r3", "r12") if r_sc not in wr_all_s)
         if kept_s:
             preserved_scratch[(sec_s, fn_addr_s & ~1)] = kept_s
-    return clob_frozen, any_frozen, addr_to_fn_name, preserved_scratch
+    return clob_frozen, any_frozen, addr_to_fn_name, preserved_scratch, callee_live_cs_slots
 
 
-def scan_binary(spec: str) -> int:
+def prepare_binary(spec: str) -> dict:
     parts_spec = spec.split(":")
     unstripped = parts_spec[0]
     if len(parts_spec) >= 2 and parts_spec[1] == "OBJECT":
@@ -11572,9 +20964,7 @@ def scan_binary(spec: str) -> int:
 
     e_type, sections = load_elf_sections(unstripped)
     is_et_rel = (e_type == 1)
-    comment_sec = sections.get(".comment")
-    is_gcc_compiled = bool(comment_sec is not None and b"GCC:" in comment_sec[4])
-    sym_table, sec_sym_ranges = load_symbols(unstripped)
+    sym_table, sec_sym_ranges, local_funcs, local_objs = load_symbols(unstripped)
     all_relocs = load_all_relocs(unstripped)
     dyn_relocs = {} if is_et_rel else load_dyn_relocs(unstripped)
     data_sections = [
@@ -11667,6 +21057,183 @@ def scan_binary(spec: str) -> int:
     confirmed_noreturn_syms, confirmed_returning_syms = analyze_elf_noreturn_syms(
         funcs, all_relocs, sym_table
     )
+    # Overlap analyze_elf_callee_clobbers on a sibling core while the rest of prepare_binary runs
+    _clob_pid = 0
+    _clob_path = None
+    if hasattr(os, "fork") and len(funcs) >= 40:
+        _fd_c, _clob_path = tempfile.mkstemp(prefix="bt10-clob-", suffix=".pkl")
+        os.close(_fd_c)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        _clob_pid = os.fork()
+        if _clob_pid == 0:
+            _rc_cl = 0
+            try:
+                _cl_res = analyze_elf_callee_clobbers(
+                    funcs, all_relocs, confirmed_noreturn_syms, store_clobbers={}
+                )
+                with open(_clob_path, "wb") as _fc:
+                    pickle.dump(_cl_res, _fc, protocol=pickle.HIGHEST_PROTOCOL)
+            except BaseException:
+                _rc_cl = 1
+            finally:
+                os._exit(_rc_cl)
+    confirmed_readonly_syms = analyze_elf_readonly_syms(
+        funcs, all_relocs, confirmed_noreturn_syms
+    )
+
+    # Resolve undefined external callees from real linked shared libraries (if present in rootfs
+    # or adjacent build tree) and prove their nonneg-write/nocapture properties from actual ARMv7 code.
+    so_extra_funcs = []
+    _known_loc = {fn_k for sec_k, _, fn_k, _ in funcs if sec_k != ".plt"}
+    _known_lib = READONLY_LIBC_SYMS | NONNEG_WRITE_LIBC_SYMS | NORETURN_SYMS
+    _ext_called = set()
+    for sec_k, _, _, ins_k in funcs:
+        if sec_k == ".plt":
+            continue
+        rmap_k = all_relocs.get(sec_k, {})
+        for a_k, ir_k, op_k, _, sz_k, _ in ins_k:
+            if ir_k.startswith("."):
+                continue
+            ins_s_k = strip_width(ir_k)
+            if not (RE_BL.match(ins_s_k) or RE_BLX.match(ins_s_k) or RE_BRANCH.match(ins_s_k)):
+                continue
+            rel_k = find_reloc(rmap_k, a_k, sz_k)
+            bs_k = ""
+            if rel_k is not None:
+                bs_k, _ = parse_sym_expr(rel_k[1])
+                bs_k = bs_k.split("@", 1)[0]
+            else:
+                ms_k = RE_CALL_SYM.search(op_k)
+                if ms_k:
+                    bs_k = ms_k.group(1).strip()
+            if bs_k and bs_k not in _known_loc and bs_k not in _known_lib:
+                _ext_called.add(bs_k)
+    if _ext_called:
+        _so_cands = []
+        if len(parts_spec) >= 3 and parts_spec[1] == "OBJECT" and os.path.isfile(parts_spec[2]):
+            _so_cands.append(os.path.abspath(parts_spec[2]))
+        _base_dir = os.path.dirname(os.path.abspath(unstripped))
+        for _cand_p in (
+            os.path.normpath(os.path.join(_base_dir, "..", "shared", "libshared.so")),
+            os.path.normpath(os.path.join(_base_dir, "..", "..", "..", "src-rt-5.04behnd.4916", "router-sysdep", "wlan", "nvram", "prebuilt", "libnvram.so")),
+        ):
+            if os.path.isfile(_cand_p) and _cand_p not in _so_cands:
+                _so_cands.append(_cand_p)
+        for _sp_p in parts_spec:
+            if _sp_p == "OBJECT" or not os.path.isfile(_sp_p):
+                continue
+            _ap = os.path.abspath(_sp_p)
+            for _mk in ("/usr/sbin/", "/sbin/"):
+                if _mk in _ap:
+                    _rroot = _ap.split(_mk, 1)[0]
+                    for _ld in ("usr/lib", "lib"):
+                        for _libn in ("libshared.so", "libnvram.so"):
+                            _sh_p = os.path.join(_rroot, _ld, _libn)
+                            if os.path.isfile(_sh_p) and _sh_p not in _so_cands:
+                                _so_cands.append(_sh_p)
+        _so_seen = set(_known_loc)
+        _so_q = deque(sorted(_ext_called))
+        _so_syms_by_path = {}
+        _so_bulk_by_path = {}
+        while _so_q and len(so_extra_funcs) < 64:
+            _sym_q = _so_q.popleft()
+            if _sym_q in _so_seen or _sym_q in _known_lib:
+                continue
+            for _so_p in _so_cands:
+                if _so_p not in _so_syms_by_path:
+                    try:
+                        with open(_so_p, "rb") as _fs_h:
+                            _eh = _fs_h.read(20)
+                        if len(_eh) < 20 or _eh[:4] != b"\x7fELF" or int.from_bytes(_eh[18:20], "little") != 40:
+                            _so_syms_by_path[_so_p] = set()
+                        elif os.path.getsize(_so_p) < 2_000_000:
+                            # Single-pass objdump -d for shared libraries (block-split avoids scanning 100k+ lines!)
+                            _od_all = subprocess.check_output([objdump, "-d", _so_p], text=True, stderr=subprocess.DEVNULL)
+                            _bmap = {}
+                            for _blk in _od_all.split("\n\n"):
+                                _nl_i = _blk.find("\n")
+                                if _nl_i <= 0:
+                                    continue
+                                _hdr = _blk[:_nl_i]
+                                if not _hdr.endswith(">:") or " <" not in _hdr:
+                                    continue
+                                _lt_i = _hdr.find(" <")
+                                _fn_g = _hdr[_lt_i + 2:-2]
+                                if "@plt" in _fn_g:
+                                    continue
+                                _fn_k = _fn_g.split("@", 1)[0]
+                                if _fn_k not in _bmap:
+                                    try:
+                                        _bmap[_fn_k] = (int(_hdr[:_lt_i], 16), _blk[_nl_i + 1:])
+                                    except ValueError:
+                                        pass
+                            _so_bulk_by_path[_so_p] = _bmap
+                            _so_syms_by_path[_so_p] = set(_bmap.keys())
+                        else:
+                            _ds_out = subprocess.check_output([readelf, "-s", "-W", _so_p], text=True, stderr=subprocess.DEVNULL)
+                            _ex_s = set()
+                            for _dln in _ds_out.splitlines():
+                                _dp = _dln.split()
+                                if len(_dp) >= 8 and _dp[3] == "FUNC" and _dp[6] != "UND":
+                                    _ex_s.add(_dp[7].split("@", 1)[0])
+                            _so_syms_by_path[_so_p] = _ex_s
+                    except Exception:
+                        _so_syms_by_path[_so_p] = set()
+                if _sym_q not in _so_syms_by_path[_so_p]:
+                    continue
+                _so_seen.add(_sym_q)
+                _so_fa = 0
+                _so_ins = []
+                if _so_p in _so_bulk_by_path:
+                    _so_fa, _raw_sblk = _so_bulk_by_path[_so_p][_sym_q]
+                    _raw_slines = _raw_sblk.splitlines()
+                else:
+                    try:
+                        _od_so = subprocess.check_output([objdump, "-d", f"--disassemble={_sym_q}", _so_p], text=True, stderr=subprocess.DEVNULL)
+                    except Exception:
+                        continue
+                    _raw_slines = []
+                    _in_f = False
+                    for _sln in _od_so.splitlines():
+                        _mfn_s = re.match(r"^([0-9a-fA-F]+) <([^>]+)>:$", _sln)
+                        if _mfn_s:
+                            _fn_got = _mfn_s.group(2).split("@", 1)[0]
+                            if _fn_got == _sym_q:
+                                _so_fa = int(_mfn_s.group(1), 16)
+                                _in_f = True
+                            else:
+                                _in_f = False
+                            continue
+                        if _in_f:
+                            _raw_slines.append(_sln)
+                for _sln in _raw_slines:
+                    _sp_t = _sln.split("\t", 3)
+                    if len(_sp_t) < 3:
+                        continue
+                    _at_s = _sp_t[0].strip().rstrip(":")
+                    if not re.fullmatch(r"[0-9a-fA-F]+", _at_s):
+                        continue
+                    _ad_s = int(_at_s, 16)
+                    _ht_s = [t for t in _sp_t[1].split() if re.fullmatch(r"[0-9a-fA-F]+", t)]
+                    _sz_s = sum(len(t) // 2 for t in _ht_s) or 4
+                    _th_s = (len(_ht_s) == 2) or (len(_ht_s) == 1 and len(_ht_s[0]) == 4)
+                    _in_s = _sp_t[2].strip()
+                    _rs_s = _sp_t[3] if len(_sp_t) > 3 else ""
+                    _mc_s = re.search(r"[;@]", _rs_s)
+                    _op_s = (_rs_s[:_mc_s.start()] if _mc_s else _rs_s).strip()
+                    _cm_s = (_rs_s[_mc_s.start() + 1:] if _mc_s else "").strip()
+                    _so_ins.append((_ad_s, _in_s, _op_s, _cm_s, _sz_s, _th_s))
+                    _in_sw = strip_width(_in_s)
+                    if RE_BL.match(_in_sw) or RE_BLX.match(_in_sw) or RE_BRANCH.match(_in_sw):
+                        _ms_sub = RE_CALL_SYM.search(_op_s)
+                        if _ms_sub:
+                            _sub_n = _ms_sub.group(1).strip()
+                            if _sub_n not in _so_seen and _sub_n not in _known_lib:
+                                _so_q.append(_sub_n)
+                if _so_ins:
+                    so_extra_funcs.append((".text.so", _so_fa, _sym_q, _so_ins))
+                break
 
     # Exclude any .word literal-pool entry overlapping a relocation in its section (R4-F3).
     literal_words = {}
@@ -11676,137 +21243,826 @@ def scan_binary(spec: str) -> int:
             continue
         literal_words[(sec, addr)] = val
 
-    # Whole-ELF AAPCS callee-saved verification + slot-integrity feedback fixpoint
-    store_clobbers = {}
-    results = []
-    frames = {}
-    for _aapcs_pass in range(4):
-        callee_clobbered_saved, any_local_clobbered, addr_to_fn_name, callee_preserved_scratch = analyze_elf_callee_clobbers(
-            funcs, all_relocs, confirmed_noreturn_syms, store_clobbers=store_clobbers
+    # Strictly internal (LOCAL, single-instance, non-address-taken) function identification:
+    # A LOCAL function is non-address-taken iff its symbol/address never appears in any
+    # data section, .init_array/.fini_array, literal pool, non-call relocation, or PC-relative adr.
+    _fn_cnt_p = {}
+    _fn_addr_p = {}
+    for _sc_p, _fa_p, _fn_p, _in_p in funcs:
+        if _sc_p == ".plt":
+            continue
+        _fn_cnt_p[_fn_p] = _fn_cnt_p.get(_fn_p, 0) + 1
+        _fn_addr_p[_fn_p] = (_sc_p, _fa_p & ~1)
+    _addr_taken_fns = set()
+    # Non-call relocations referencing a local symbol or its section
+    _call_rel_types = {"R_ARM_CALL", "R_ARM_JUMP24", "R_ARM_PLT32", "R_ARM_THM_CALL", "R_ARM_THM_JUMP24"}
+    for _rsec_p, _rmap_p in all_relocs.items():
+        for _roff_p, (_rt_p, _re_p) in _rmap_p.items():
+            if _rt_p in _call_rel_types:
+                continue
+            _bs_p, _ = parse_sym_expr(_re_p)
+            _bs_p = _bs_p.split("@", 1)[0]
+            if _bs_p in local_funcs:
+                _addr_taken_fns.add(_bs_p)
+            elif is_et_rel and _bs_p in _fn_cnt_p:
+                _addr_taken_fns.add(_bs_p)
+    # In linked ELF, scan data sections, init/fini arrays, and literal pools for any matching function address
+    if not is_et_rel:
+        _local_by_vma = {}
+        for _fn_p in local_funcs:
+            if _fn_cnt_p.get(_fn_p) == 1:
+                _local_by_vma[_fn_addr_p[_fn_p][1]] = _fn_p
+                _local_by_vma[_fn_addr_p[_fn_p][1] | 1] = _fn_p
+        if _local_by_vma:
+            for _sname_p, (_svma_p, _ssz_p, _styp_p, _sfl_p, _sdat_p) in sections.items():
+                if _styp_p == "NOBITS" or "X" in _sfl_p or "A" not in _sfl_p or len(_sdat_p) < 4:
+                    continue
+                for _bi in range(0, len(_sdat_p) - 3, 4):
+                    _w_p = int.from_bytes(_sdat_p[_bi:_bi + 4], "little")
+                    if _w_p in _local_by_vma:
+                        _addr_taken_fns.add(_local_by_vma[_w_p])
+            # Check PC-relative literal pool offsets `add rX, pc, rY` / `adr` resolving to a local func address;
+            # also identify literal pool slots consumed ONLY by `ldr rY, [pc, #d]; ...; add rX, pc, rY`
+            # (guaranteed PC-relative offsets, never absolute VMAs!).
+            _lit_pcrel_only = set()
+            _lit_non_pcrel = set()
+            for _sc_p, _fa_p, _fn_p, _in_p in funcs:
+                if _sc_p == ".plt":
+                    continue
+                _mw_lo_p = {}  # reg -> set[lo16] across function (over-approx catches movw+movt fnptr formation!)
+                for _i_p, (_ad_p, _ir_p, _op_p, _, _sz_p, _th_p) in enumerate(_in_p):
+                    if _ir_p.startswith("."):
+                        continue
+                    _is_p = strip_width(_ir_p)
+                    _mmw_p = RE_MOV.match(_is_p)
+                    if _mmw_p and _mmw_p.group(1) in ("movw", "movt"):
+                        _mmi_p = RE_MOV_IMM.match(_op_p)
+                        if _mmi_p:
+                            _rw_p = norm_reg(_mmi_p.group(1))
+                            _iv_p = int(_mmi_p.group(2), 0) & 0xFFFF
+                            if _mmw_p.group(1) == "movw":
+                                _mw_lo_p.setdefault(_rw_p, set()).add(_iv_p)
+                            else:
+                                for _lo_p in _mw_lo_p.get(_rw_p, ()):
+                                    _tv_m = ((_iv_p << 16) | _lo_p)
+                                    if _tv_m in _local_by_vma:
+                                        _addr_taken_fns.add(_local_by_vma[_tv_m])
+                    elif RE_ADR.match(_is_p):
+                        _m_ad = re.search(r",\s*([0-9a-fA-F]+)\b", _op_p)
+                        if _m_ad:
+                            _tv = int(_m_ad.group(1), 16) & ~1
+                            if _tv in _local_by_vma:
+                                _addr_taken_fns.add(_local_by_vma[_tv])
+                    elif RE_LDR32.match(_is_p) and RE_LDR_PC.match(_op_p):
+                        _mlp = RE_LDR_PC.match(_op_p)
+                        _r_ld = norm_reg(_mlp.group(1))
+                        _disp_l = int(_mlp.group(2), 0) if _mlp.group(2) else 0
+                        _lp_a = (((_ad_p + 4) & ~3) if _th_p else (_ad_p + 8)) + _disp_l
+                        _lk = (_sc_p, _lp_a)
+                        _lv = literal_words.get(_lk)
+                        if _lv is not None:
+                            _used_pc_add = False
+                            for _k_p in range(_i_p + 1, min(len(_in_p), _i_p + 7)):
+                                _ka, _ki, _ko, _, _, _kth = _in_p[_k_p]
+                                if _ki.startswith("."):
+                                    break
+                                _kis = strip_width(_ki)
+                                if RE_BRANCH.match(_kis) or RE_CBZ.match(_kis) or RE_BL.match(_kis) or RE_BLX.match(_kis) or RE_BX.match(_kis):
+                                    break
+                                _map_k = RE_ADD_PC_REG_3.match(_ko) or RE_ADD_REG_PC_3.match(_ko) or RE_ADD_REG_PC_2.match(_ko) if RE_ADD.match(_kis) else None
+                                if _map_k and is_uncond(get_insn_cond(_kis)):
+                                    _sr_k = norm_reg(_map_k.group(2)) if (RE_ADD_PC_REG_3.match(_ko) or RE_ADD_REG_PC_3.match(_ko)) else norm_reg(_map_k.group(1))
+                                    if _sr_k == _r_ld:
+                                        _pc_v = ((_ka + 4) & ~3) if _kth else (_ka + 8)
+                                        _tv = to_u32(_pc_v + _lv) & ~1
+                                        if _tv in _local_by_vma:
+                                            _addr_taken_fns.add(_local_by_vma[_tv])
+                                        _used_pc_add = True
+                                        break
+                                if _r_ld in insn_written_regs(_kis, _ki, _ko, include_calls=False) or _r_ld in RE_GP_REG.findall(_ko):
+                                    break
+                            if _used_pc_add:
+                                _lit_pcrel_only.add(_lk)
+                            else:
+                                _lit_non_pcrel.add(_lk)
+            _pure_pcrel_lits = _lit_pcrel_only - _lit_non_pcrel
+            if e_type != 3:
+                for _lk_p, _lval_p in literal_words.items():
+                    if _lk_p in _pure_pcrel_lits:
+                        continue
+                    if _lval_p in _local_by_vma:
+                        _addr_taken_fns.add(_local_by_vma[_lval_p])
+            else:
+                for _dr_a, (_dr_t, _dr_s) in dyn_relocs.items():
+                    if _dr_s in local_funcs:
+                        _addr_taken_fns.add(_dr_s)
+    strictly_internal_funcs = frozenset(
+        _fn_p for _fn_p in local_funcs
+        if _fn_cnt_p.get(_fn_p) == 1 and _fn_p not in _addr_taken_fns and not is_et_rel
+    )
+
+    # Collect per-callee proven non-negative immediate arg registers & exact local fnptr callback args
+    # across ALL direct call sites (strictly_internal_funcs only -> zero external/indirect callers possible!).
+    local_nn_regs = {}
+    local_fnptr_regs = {}
+    internal_caller_sites = {}  # callee_fn -> set of (caller_f_idx, call_insn_idx)
+    if strictly_internal_funcs:
+        _all_fn_by_vma = {
+            _fa_p & ~1: _fn_p for _sc_p, _fa_p, _fn_p, _ in funcs
+            if _sc_p != ".plt" and _fn_cnt_p.get(_fn_p) == 1
+        }
+        _nn_cand = {fn_s: {0, 1, 2, 3} for fn_s in strictly_internal_funcs}
+        _fp_cand = {fn_s: {0: set(), 1: set(), 2: set(), 3: set()} for fn_s in strictly_internal_funcs}
+        _fp_valid = {fn_s: {0, 1, 2, 3} for fn_s in strictly_internal_funcs}
+        _called_any = set()
+        for _cf_idx, (_sc_p, _fa_p, _fn_p, _in_p) in enumerate(funcs):
+            if _sc_p == ".plt":
+                continue
+            _rm_p = all_relocs.get(_sc_p, {})
+            _bt_p = set()
+            _a2i_p = {_ai_t: _ii_t for _ii_t, (_ai_t, _, _, _, _, _) in enumerate(_in_p)}
+            for _au_t, _iru_t, _opu_t, _, _, _ in _in_p:
+                if _iru_t.startswith("."):
+                    continue
+                _iu_t = strip_width(_iru_t)
+                if RE_BRANCH.match(_iu_t) or RE_CBZ.match(_iu_t):
+                    _mt_t = re.search(r"\b([0-9a-fA-F]+)\b", _opu_t)
+                    if _mt_t:
+                        _da_t = int(_mt_t.group(1), 16) & ~1
+                        if _da_t in _a2i_p:
+                            _bt_p.add(_a2i_p[_da_t])
+            for _idx_c, (_ac_p, _irc_p, _opc_p, _, _szc_p, _) in enumerate(_in_p):
+                if _irc_p.startswith("."):
+                    continue
+                _ic_s = strip_width(_irc_p)
+                if not (RE_BL.match(_ic_s) or RE_BLX.match(_ic_s) or RE_BRANCH.match(_ic_s)):
+                    continue
+                if find_reloc(_rm_p, _ac_p, _szc_p) is not None:
+                    continue
+                _ms_f = RE_CALL_SYM_FULL.search(_opc_p)
+                if not _ms_f:
+                    continue
+                _raw_c = _ms_f.group(1).strip()
+                if "+" in _raw_c or "-" in _raw_c or "@" in _raw_c:
+                    continue
+                _tgt_c = _raw_c
+                if _tgt_c not in _nn_cand:
+                    continue
+                _called_any.add(_tgt_c)
+                internal_caller_sites.setdefault(_tgt_c, set()).add((_cf_idx, _idx_c))
+                _site_nn = set()
+                _site_fp = {}
+                _cond_nn = {}  # r_idx -> set of conds assigning 0..65535
+                _seen_wr = set()
+                _INV_CC_P = {
+                    "eq": "ne", "ne": "eq", "cs": "cc", "hs": "lo", "cc": "cs", "lo": "hs",
+                    "mi": "pl", "pl": "mi", "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge", "gt": "le", "le": "gt",
+                }
+                for _kb in range(_idx_c - 1, max(-1, _idx_c - 13), -1):
+                    if (_kb + 1) in _bt_p:
+                        break
+                    _ba_p, _bir, _bop, _, _, _bth = _in_p[_kb]
+                    if _bir.startswith("."):
+                        break
+                    _bi_s = strip_width(_bir)
+                    if RE_BRANCH.match(_bi_s) or RE_CBZ.match(_bi_s) or RE_BL.match(_bi_s) or RE_BLX.match(_bi_s) or RE_BX.match(_bi_s):
+                        break
+                    _bw = insn_written_regs(_bi_s, _bir, _bop, include_calls=False)
+                    _bc = get_insn_cond(_bi_s)
+                    _bmm = RE_MOV.match(_bi_s)
+                    if _bmm and _bmm.group(1) in ("mov", "movw"):
+                        _bmi = RE_MOV_IMM.match(_bop)
+                        if _bmi:
+                            _dr = norm_reg(_bmi.group(1))
+                            _iv = int(_bmi.group(2), 0)
+                            if _dr in ("r0", "r1", "r2", "r3") and _dr not in _seen_wr and 0 <= _iv <= 65535:
+                                _rk = int(_dr[1])
+                                if is_uncond(_bc):
+                                    _site_nn.add(_rk)
+                                elif _bc in _INV_CC_P:
+                                    _cs = _cond_nn.setdefault(_rk, set())
+                                    _cs.add(_bc)
+                                    if _INV_CC_P[_bc] in _cs:
+                                        _site_nn.add(_rk)
+                    if is_uncond(_bc) and RE_ADD.match(_bi_s):
+                        _map_c = RE_ADD_PC_REG_3.match(_bop) or RE_ADD_REG_PC_3.match(_bop) or RE_ADD_REG_PC_2.match(_bop)
+                        if _map_c:
+                            _dr_fp = norm_reg(_map_c.group(1))
+                            _sr_fp = norm_reg(_map_c.group(2)) if RE_ADD_PC_REG_3.match(_bop) or RE_ADD_REG_PC_3.match(_bop) else _dr_fp
+                            if _dr_fp in ("r0", "r1", "r2", "r3") and _dr_fp not in _seen_wr:
+                                _pc_c = ((_ba_p + 4) & ~3) if _bth else (_ba_p + 8)
+                                for _jl in range(_kb - 1, max(-1, _kb - 9), -1):
+                                    if (_jl + 1) in _bt_p:
+                                        break
+                                    _ja_l, _jir_l, _jop_l, _, _, _jth_l = _in_p[_jl]
+                                    if _jir_l.startswith("."):
+                                        break
+                                    _jis_l = strip_width(_jir_l)
+                                    if RE_BRANCH.match(_jis_l) or RE_CBZ.match(_jis_l) or RE_BL.match(_jis_l) or RE_BLX.match(_jis_l) or RE_BX.match(_jis_l):
+                                        break
+                                    if is_uncond(get_insn_cond(_jis_l)) and RE_LDR32.match(_jis_l) and RE_LDR_PC.match(_jop_l):
+                                        _mlp_l = RE_LDR_PC.match(_jop_l)
+                                        if norm_reg(_mlp_l.group(1)) == _sr_fp:
+                                            _dp_l = int(_mlp_l.group(2), 0) if _mlp_l.group(2) else 0
+                                            _la_l = (((_ja_l + 4) & ~3) if _jth_l else (_ja_l + 8)) + _dp_l
+                                            _lv_l = literal_words.get((_sc_p, _la_l))
+                                            if _lv_l is not None:
+                                                _tv_l = to_u32(_pc_c + _lv_l) & ~1
+                                                if _tv_l in _all_fn_by_vma:
+                                                    _site_fp[int(_dr_fp[1])] = _all_fn_by_vma[_tv_l]
+                                            break
+                                    if _sr_fp in insn_written_regs(_jis_l, _jir_l, _jop_l, include_calls=False):
+                                        break
+                    if is_uncond(_bc):
+                        _seen_wr |= _bw
+                    if insn_modifies_flags(_bi_s, _bir, _bop):
+                        _cond_nn.clear()
+                _nn_cand[_tgt_c] &= _site_nn
+                _fp_valid[_tgt_c] &= set(_site_fp.keys())
+                for _fk, _fval in _site_fp.items():
+                    _fp_cand[_tgt_c][_fk].add(_fval)
+        local_nn_regs = {k_n: v_n for k_n, v_n in _nn_cand.items() if k_n in _called_any and v_n}
+        for _fn_fp in _called_any:
+            _vm = {k_f: frozenset(_fp_cand[_fn_fp][k_f]) for k_f in _fp_valid[_fn_fp] if _fp_cand[_fn_fp][k_f]}
+            if _vm:
+                local_fnptr_regs[_fn_fp] = _vm
+
+    callee_live_args = analyze_elf_live_in_args(
+        funcs + so_extra_funcs, all_relocs, confirmed_noreturn_syms,
+        literal_words=literal_words, sections=sections,
+    )
+    bss_nn_loads = analyze_elf_bss_bounded_fields(
+        funcs, sections, sec_sym_ranges, local_objs,
+        all_relocs, dyn_relocs, data_sections, literal_words, e_type,
+        confirmed_readonly_syms, callee_live_args=callee_live_args,
+    )
+    _nnw_pid = -1
+    _nnw_path = None
+    if len(funcs) >= 24 and hasattr(os, "fork"):
+        _nnw_fd, _nnw_path = tempfile.mkstemp(prefix="bt10-nnw-", suffix=".pkl")
+        os.close(_nnw_fd)
+        _nnw_pid = os.fork()
+        if _nnw_pid == 0:
+            _rc_n = 0
+            try:
+                _res_n = analyze_elf_nonneg_write_syms(
+                    funcs + so_extra_funcs, all_relocs, confirmed_noreturn_syms, confirmed_readonly_syms,
+                    local_nn_regs=local_nn_regs, callee_live_args=callee_live_args,
+                    local_fnptr_regs=local_fnptr_regs, bss_nn_loads=bss_nn_loads,
+                )
+                with open(_nnw_path, "wb") as _fn_w:
+                    pickle.dump(_res_n, _fn_w, protocol=pickle.HIGHEST_PROTOCOL)
+            except BaseException:
+                _rc_n = 1
+            finally:
+                os._exit(_rc_n)
+
+    arg_write_summary = analyze_elf_arg_write_summary(
+        funcs + so_extra_funcs, all_relocs, confirmed_noreturn_syms, confirmed_readonly_syms,
+        literal_words, sections, e_type, callee_live_args=callee_live_args,
+        bss_nn_loads=bss_nn_loads,
+    )
+    bounded_counter_outparams = analyze_elf_bounded_counter_outparams(
+        funcs, all_relocs, confirmed_noreturn_syms, confirmed_readonly_syms,
+        arg_write_summary, callee_live_args=callee_live_args,
+    )
+
+    _nnw_res = None
+    if _nnw_pid > 0:
+        _, _wst_nn = os.waitpid(_nnw_pid, 0)
+        try:
+            if os.WIFEXITED(_wst_nn) and os.WEXITSTATUS(_wst_nn) == 0 and os.path.exists(_nnw_path):
+                with open(_nnw_path, "rb") as _fn_r:
+                    _nnw_res = pickle.load(_fn_r)
+        finally:
+            try:
+                os.unlink(_nnw_path)
+            except OSError:
+                pass
+    if _nnw_res is None:
+        _nnw_res = analyze_elf_nonneg_write_syms(
+            funcs + so_extra_funcs, all_relocs, confirmed_noreturn_syms, confirmed_readonly_syms,
+            local_nn_regs=local_nn_regs, callee_live_args=callee_live_args,
+            local_fnptr_regs=local_fnptr_regs, bss_nn_loads=bss_nn_loads,
         )
-        results = []
-        frames = {}
-        new_store_clobbers = False
-        for sec, fn_addr, fn, instrs in funcs:
-            sec_rmap = all_relocs.get(sec, {})
-            fn_store_clob = set()
-            sz = analyze_function(
-                label, fn, sec, fn_addr, instrs, literal_words, sec_rmap,
-                all_relocs, dyn_relocs, sym_table, sec_sym_ranges, sections, data_sections, e_type,
-                confirmed_noreturn_syms=confirmed_noreturn_syms,
-                confirmed_returning_syms=confirmed_returning_syms,
-                is_gcc_compiled=is_gcc_compiled,
-                callee_clobbered_saved=callee_clobbered_saved,
-                any_local_clobbered=any_local_clobbered,
-                addr_to_fn_name=addr_to_fn_name,
-                clobbered_saved_out=fn_store_clob,
-                callee_preserved_scratch=callee_preserved_scratch,
+    confirmed_nonneg_write_syms, confirmed_nocapture_syms, confirmed_direct_nonneg_mask, lsp_checked_nn_syms, confirmed_deep_nocapture_mask = _nnw_res
+
+    fn_has_call = [
+        any(
+            not ir.startswith(".") and (RE_BL.match(strip_width(ir)) or RE_BLX.match(strip_width(ir)))
+            for _, ir, _, _, _, _ in ins_l
+        )
+        for _, _, _, ins_l in funcs
+    ]
+
+    init_clob_tuple = None
+    if _clob_pid > 0:
+        _, _wst_cl = os.waitpid(_clob_pid, 0)
+        try:
+            if os.WIFEXITED(_wst_cl) and os.WEXITSTATUS(_wst_cl) == 0 and os.path.exists(_clob_path):
+                with open(_clob_path, "rb") as _fc:
+                    init_clob_tuple = pickle.load(_fc)
+        finally:
+            try:
+                os.unlink(_clob_path)
+            except OSError:
+                pass
+    if init_clob_tuple is None:
+        init_clob_tuple = analyze_elf_callee_clobbers(
+            funcs, all_relocs, confirmed_noreturn_syms, store_clobbers={}
+        )
+
+    # Certify __aeabi_uidivmod / __aeabi_idivmod against local spoofing:
+    # External (undefined in non-PLT funcs) -> authentic libgcc runtime;
+    # Locally defined (statically linked libgcc in ELF) -> must match canonical libgcc divmod body!
+    _divmod_defs = {}
+    for _sc_d, _, _fn_d, _ins_d in funcs:
+        if _sc_d != ".plt" and _fn_d in ("__aeabi_uidivmod", "__aeabi_idivmod"):
+            _divmod_defs.setdefault(_fn_d, []).append(_ins_d)
+    _ver_dm = set()
+    _canon_div_targets = {"__udivsi3", "__divsi3", ".divsi3_skip_div0_test", "__aeabi_uidiv", "__aeabi_idiv"}
+    for _dm_nm in ("__aeabi_uidivmod", "__aeabi_idivmod"):
+        _defs_dm = _divmod_defs.get(_dm_nm)
+        if not _defs_dm:
+            _ver_dm.add(_dm_nm)
+        elif len(_defs_dm) == 1 and 4 <= len(_defs_dm[0]) <= 16:
+            _ins_dm = [strip_width(_ir_dm) for _, _ir_dm, _, _, _, _ in _defs_dm[0] if not _ir_dm.startswith(".")]
+            _ops_dm = [_op_dm for _, _ir_dm, _op_dm, _, _, _ in _defs_dm[0] if not _ir_dm.startswith(".")]
+            _has_rem_math = (
+                any(_i.startswith("mls") for _i in _ins_dm)
+                or (any(_i.startswith("mul") for _i in _ins_dm) and any(_i.startswith("sub") for _i in _ins_dm))
             )
-            if fn_store_clob:
-                prev_sc = store_clobbers.get(fn, set())
-                if not fn_store_clob.issubset(prev_sc):
-                    store_clobbers[fn] = prev_sc | fn_store_clob
-                    new_store_clobbers = True
-            key = (sec, fn_addr, fn)
-            frames[key] = sz
-            results.append((sec, fn_addr, fn, sz))
-        if not new_store_clobbers:
-            break
+            _bl_ok = True
+            _has_div = any(_i.startswith(("udiv", "sdiv")) for _i in _ins_dm)
+            for _ii_d, _oo_d in zip(_ins_dm, _ops_dm):
+                if RE_BL.match(_ii_d) or RE_BLX.match(_ii_d):
+                    _ms_d = RE_CALL_SYM.search(_oo_d)
+                    if _ms_d and _ms_d.group(1).strip() in _canon_div_targets:
+                        _has_div = True
+                    else:
+                        _bl_ok = False
+                        break
+            if _has_rem_math and _has_div and _bl_ok:
+                _ver_dm.add(_dm_nm)
+    verified_aeabi_divmod_syms = frozenset(_ver_dm)
 
-    if not results:
-        raise SystemExit(f"ERROR: No functions found in {label}")
+    return {
+        "parts_spec": parts_spec,
+        "unstripped": unstripped,
+        "label": label,
+        "e_type": e_type,
+        "sections": sections,
+        "sym_table": sym_table,
+        "sec_sym_ranges": sec_sym_ranges,
+        "all_relocs": all_relocs,
+        "dyn_relocs": dyn_relocs,
+        "data_sections": data_sections,
+        "funcs": funcs,
+        "literal_words": literal_words,
+        "confirmed_noreturn_syms": confirmed_noreturn_syms,
+        "confirmed_returning_syms": confirmed_returning_syms,
+        "confirmed_readonly_syms": confirmed_readonly_syms,
+        "confirmed_nonneg_write_syms": confirmed_nonneg_write_syms,
+        "confirmed_nocapture_syms": confirmed_nocapture_syms,
+        "confirmed_direct_nonneg_mask": confirmed_direct_nonneg_mask,
+        "confirmed_deep_nocapture_mask": confirmed_deep_nocapture_mask,
+        "lsp_checked_nn_syms": lsp_checked_nn_syms,
+        "bss_nn_loads": bss_nn_loads,
+        "arg_write_summary": arg_write_summary,
+        "bounded_counter_outparams": bounded_counter_outparams,
+        "callee_live_args": callee_live_args,
+        "strictly_internal_funcs": strictly_internal_funcs,
+        "internal_caller_sites": internal_caller_sites,
+        "fn_has_call": fn_has_call,
+        "init_clob_tuple": init_clob_tuple,
+        "verified_aeabi_divmod_syms": verified_aeabi_divmod_syms,
+    }
 
-    by_name = {}
-    for sec, fn_addr, fn, sz in results:
-        by_name.setdefault(fn, []).append((sec, fn_addr, sz))
 
-    if len(parts_spec) >= 2 and parts_spec[1] == "OBJECT" and unstripped.endswith("smarthaul.o"):
-        for req_fn in ("sh_receive", "smarthaul_main"):
-            if req_fn not in by_name:
-                raise SystemExit(f"ERROR: Expected symbol '{req_fn}' missing from {label}")
-        sh_receive_max = max(sz for _, _, sz in by_name["sh_receive"])
-        print(f"==> [gate] smarthaul.o verified ({len(results)} func instances, sh_receive={sh_receive_max}B)")
+def scan_all_binaries(specs: list[str]) -> int:
+    n_targets = len(specs)
+    store_clobbers = [{} for _ in range(n_targets)]
+    if n_targets > 1 and hasattr(os, "fork"):
+        _prep_dir = tempfile.mkdtemp(prefix="bt10-p5p-")
+        _p_children = []
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            for t_i, spec_i in enumerate(specs):
+                _out_p = os.path.join(_prep_dir, f"prep_{t_i}.pkl")
+                _err_p = os.path.join(_prep_dir, f"perr_{t_i}.pkl")
+                _pid = os.fork()
+                if _pid == 0:
+                    _rc_p = 0
+                    try:
+                        _c_i = prepare_binary(spec_i)
+                        _cl_i = _c_i.pop("init_clob_tuple")
+                        with open(_out_p, "wb") as _fp:
+                            pickle.dump((_c_i, _cl_i), _fp, protocol=pickle.HIGHEST_PROTOCOL)
+                    except SystemExit as _se:
+                        _rc_p = _se.code if isinstance(_se.code, int) else 1
+                        _msg_p = _se.code if isinstance(_se.code, str) else ""
+                        with open(_err_p, "wb") as _fe:
+                            pickle.dump((t_i, _rc_p, _msg_p), _fe)
+                    except BaseException:
+                        _rc_p = 1
+                        with open(_err_p, "wb") as _fe:
+                            pickle.dump((t_i, 1, traceback.format_exc()), _fe)
+                    finally:
+                        os._exit(_rc_p)
+                _p_children.append((t_i, _pid, _out_p, _err_p))
+            ctxs = [None] * n_targets
+            clob_tuples = [None] * n_targets
+            _p_errs = []
+            for t_i, _pid, _out_p, _err_p in _p_children:
+                _, _wst = os.waitpid(_pid, 0)
+                if not (os.WIFEXITED(_wst) and os.WEXITSTATUS(_wst) == 0):
+                    if os.path.exists(_err_p):
+                        with open(_err_p, "rb") as _fe:
+                            _p_errs.append(pickle.load(_fe))
+                    else:
+                        _rc_w = os.WEXITSTATUS(_wst) if os.WIFEXITED(_wst) else 1
+                        _p_errs.append((t_i, _rc_w, f"ERROR: Prepare worker exited with code {_rc_w}"))
+                else:
+                    with open(_out_p, "rb") as _fp:
+                        ctxs[t_i], clob_tuples[t_i] = pickle.load(_fp)
+            if _p_errs:
+                _p_errs.sort(key=lambda e: e[0])
+                _, _rc_f, _msg_f = _p_errs[0]
+                if _msg_f:
+                    sys.stderr.write(_msg_f if _msg_f.endswith("\n") else (_msg_f + "\n"))
+                sys.exit(_rc_f if _rc_f else 1)
+        finally:
+            for _fn_c in os.listdir(_prep_dir):
+                try:
+                    os.unlink(os.path.join(_prep_dir, _fn_c))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(_prep_dir)
+            except OSError:
+                pass
+    else:
+        ctxs = [prepare_binary(spec) for spec in specs]
+        clob_tuples = [c.pop("init_clob_tuple") for c in ctxs]
+    results_all = [[None] * len(c["funcs"]) for c in ctxs]
+    pending_items = [
+        (t_idx, f_idx)
+        for t_idx, c in enumerate(ctxs)
+        for f_idx in range(len(c["funcs"]))
+    ]
+    # Interprocedural sound entry-arg summaries for strictly_internal_funcs (only computed on demand
+    # when a strictly_internal callee fails without caller-supplied entry bounds).
+    obs_site_args = [{} for _ in range(n_targets)]  # callee_fn -> {(caller_f_idx, u_c): (r_obs, s_obs)}
+    callee_entry_args = [{} for _ in range(n_targets)]  # callee_fn -> (entry_reg_vals, entry_slot_bounds)
+    deferred_errs = {}  # (t_idx, f_idx) -> (rc, msg)
+    wanted_call_sites = {}  # (t_idx, caller_f_idx) -> list[(u_c, callee_fn)]
+    # Pre-register internal caller sites so Pass 0 records caller entry-arg summaries for free
+    # (eliminating extra re-scan passes over callers when a strictly_internal callee defers).
+    for t_i_w, c_w in enumerate(ctxs):
+        for fn_c_w, sites_w in c_w["internal_caller_sites"].items():
+            for cf_idx_w, u_c_w in sites_w:
+                wanted_call_sites.setdefault((t_i_w, cf_idx_w), []).append((u_c_w, fn_c_w))
 
-    def fmt_inst(sec: str, fn_addr: int, fn: str) -> str:
-        return f"{fn}@0x{fn_addr:x}" if len(by_name[fn]) > 1 else fn
+    def _compute_joined_entry_args(t_idx: int, callee_fn: str):
+        all_sites = ctxs[t_idx]["internal_caller_sites"].get(callee_fn)
+        if not all_sites:
+            return None
+        obs_map = obs_site_args[t_idx].get(callee_fn)
+        if not obs_map or not all_sites.issubset(obs_map.keys()):
+            return None
+        reach_sites = [obs_map[s_k] for s_k in all_sites if obs_map[s_k][0] is not None]
+        if not reach_sites:
+            return None
+        e_regs = {}
+        for k_r in range(4):
+            ib_j = None
+            ib_ok = True
+            cv_j = set()
+            cv_ok = True
+            for r_o, _ in reach_sites:
+                ib_s, cv_s = r_o[k_r]
+                if ib_s is None:
+                    ib_ok = False
+                elif ib_ok:
+                    ib_j = ib_s if ib_j is None else (min(ib_j[0], ib_s[0]), max(ib_j[1], ib_s[1]))
+                if cv_s is None:
+                    cv_ok = False
+                elif cv_ok:
+                    cv_j |= cv_s
+                    if len(cv_j) > 8:
+                        cv_ok = False
+            if (ib_ok and ib_j is not None) or (cv_ok and cv_j):
+                e_regs[k_r] = (ib_j if ib_ok else None, frozenset(cv_j) if (cv_ok and cv_j) else None)
+        common_sds = set(reach_sites[0][1].keys())
+        for _, s_o in reach_sites[1:]:
+            common_sds &= set(s_o.keys())
+        e_slots = {}
+        for sd_c in common_sds:
+            if sd_c == "Z":
+                z_cur = reach_sites[0][1]["Z"]
+                for _, s_o in reach_sites[1:]:
+                    z_cur = _zrange_inter(z_cur, s_o["Z"])
+                if z_cur:
+                    e_slots["Z"] = z_cur
+                continue
+            lo_s = min(s_o[sd_c][0] for _, s_o in reach_sites)
+            hi_s = max(s_o[sd_c][1] for _, s_o in reach_sites)
+            e_slots[sd_c] = (lo_s, hi_s)
+        if not e_regs and not e_slots:
+            return None
+        return (e_regs, e_slots)
 
-    top5 = sorted(results, key=lambda item: (-item[3], item[2], item[1], item[0]))[:5]
-    summary = ", ".join(f"{fmt_inst(sec, fn_addr, fn)}={sz}B" for sec, fn_addr, fn, sz in top5)
-    print(f"==> [gate] stack frames {label} (limit < {MAX_STACK_BYTES}B, {len(results)} func instances): {summary}")
-    offenders = [item for item in results if item[3] >= MAX_STACK_BYTES]
-    if offenders:
-        offenders.sort(key=lambda item: (-item[3], item[2], item[1]))
-        detail = ", ".join(f"{fn}@0x{fn_addr:x}={sz}B" for _, fn_addr, fn, sz in offenders[:10])
-        raise SystemExit(
-            f"ERROR: Stack frame gate FAILED for {label} (limit < {MAX_STACK_BYTES}B): {detail}"
+    def _run_one_item(t_idx: int, f_idx: int):
+        c = ctxs[t_idx]
+        sec, fn_addr, fn, instrs = c["funcs"][f_idx]
+        sec_rmap = c["all_relocs"].get(sec, {})
+        clob_s, any_clob, a2fn, pres_s, live_cs = clob_tuples[t_idx]
+        fn_store_clob = set()
+        fn_frame_ov = [] if fn in c["lsp_checked_nn_syms"] else None
+        ent_pair = callee_entry_args[t_idx].get(fn)
+        e_regs_f = ent_pair[0] if ent_pair else None
+        e_slots_f = ent_pair[1] if ent_pair else None
+        rec_sites = wanted_call_sites.get((t_idx, f_idx))
+        obs_out = {} if rec_sites else None
+        sz = analyze_function(
+            c["label"], fn, sec, fn_addr, instrs, c["literal_words"], sec_rmap,
+            c["all_relocs"], c["dyn_relocs"], c["sym_table"], c["sec_sym_ranges"],
+            c["sections"], c["data_sections"], c["e_type"],
+            confirmed_noreturn_syms=c["confirmed_noreturn_syms"],
+            confirmed_returning_syms=c["confirmed_returning_syms"],
+            confirmed_readonly_syms=c["confirmed_readonly_syms"],
+            confirmed_nonneg_write_syms=c["confirmed_nonneg_write_syms"],
+            confirmed_nocapture_syms=c["confirmed_nocapture_syms"],
+            confirmed_direct_nonneg_mask=c["confirmed_direct_nonneg_mask"],
+            confirmed_deep_nocapture_mask=c["confirmed_deep_nocapture_mask"],
+            callee_live_args=c["callee_live_args"],
+            arg_write_summary=c["arg_write_summary"],
+            bounded_counter_outparams=c["bounded_counter_outparams"],
+            callee_clobbered_saved=clob_s,
+            any_local_clobbered=any_clob,
+            addr_to_fn_name=a2fn,
+            clobbered_saved_out=fn_store_clob,
+            callee_preserved_scratch=pres_s,
+            callee_live_cs_slots=live_cs,
+            own_frame_overflow_out=fn_frame_ov,
+            entry_reg_vals=e_regs_f,
+            entry_slot_bounds=e_slots_f,
+            record_call_sites=rec_sites,
+            observed_calls_out=obs_out,
+            verified_aeabi_divmod_syms=c["verified_aeabi_divmod_syms"],
         )
-    return len(results)
+        return (t_idx, f_idx, sz, tuple(sorted(fn_store_clob)), bool(fn_frame_ov), obs_out)
+
+    # 8-core fine-grained LPT function-chunk parallelization across all targets/functions
+    max_workers = min(os.cpu_count() or 8, 8)
+    for _aapcs_pass in range(8):
+        if not pending_items:
+            break
+        n_workers = min(max_workers, len(pending_items)) if (hasattr(os, "fork") and len(pending_items) >= 2) else 1
+        pass_outputs = []
+        pass_deferred = []
+        if n_workers <= 1:
+            for t_idx, f_idx in pending_items:
+                fn_cur = ctxs[t_idx]["funcs"][f_idx][2]
+                can_defer = (
+                    fn_cur in ctxs[t_idx]["strictly_internal_funcs"]
+                    and bool(ctxs[t_idx]["internal_caller_sites"].get(fn_cur))
+                    and fn_cur not in callee_entry_args[t_idx]
+                )
+                try:
+                    pass_outputs.append(_run_one_item(t_idx, f_idx))
+                except SystemExit as _se:
+                    if can_defer:
+                        _rc_d = _se.code if isinstance(_se.code, int) else 1
+                        _msg_d = _se.code if isinstance(_se.code, str) else ""
+                        pass_deferred.append((t_idx, f_idx, _rc_d, _msg_d))
+                    else:
+                        raise
+        else:
+            # Largest-first dynamic work-stealing via kernel-atomic os.pipe() (eliminates straggler imbalance!)
+            sorted_items = sorted(
+                pending_items,
+                key=lambda tf: (-len(ctxs[tf[0]]["funcs"][tf[1]][3]), tf[0], tf[1]),
+            )
+            _use_pipe = (len(sorted_items) <= 8192)
+            _rfd = _wfd = -1
+            if _use_pipe:
+                _rfd, _wfd = os.pipe()
+                _payload = b"".join(i_s.to_bytes(4, "little") for i_s in range(len(sorted_items)))
+                _mv_p = memoryview(_payload)
+                _off_p = 0
+                while _off_p < len(_payload):
+                    _off_p += os.write(_wfd, _mv_p[_off_p:])
+                os.close(_wfd)
+                _wfd = -1
+            else:
+                buckets = [[] for _ in range(n_workers)]
+                b_loads = [0] * n_workers
+                for tf in sorted_items:
+                    w_min = min(range(n_workers), key=b_loads.__getitem__)
+                    buckets[w_min].append(tf)
+                    b_loads[w_min] += len(ctxs[tf[0]]["funcs"][tf[1]][3]) + 4
+            _par_dir = tempfile.mkdtemp(prefix="bt10-p5-")
+            _children = []
+            sys.stdout.flush()
+            sys.stderr.flush()
+            try:
+                for w_i in range(n_workers):
+                    if not _use_pipe and not buckets[w_i]:
+                        continue
+                    _res_p = os.path.join(_par_dir, f"res_{w_i}.pkl")
+                    _err_p = os.path.join(_par_dir, f"err_{w_i}.pkl")
+                    _pid = os.fork()
+                    if _pid == 0:
+                        _rc_c = 0
+                        try:
+                            _local_out = []
+                            _local_def = []
+                            def _iter_work():
+                                if _use_pipe:
+                                    while True:
+                                        _tok = os.read(_rfd, 4)
+                                        if len(_tok) < 4:
+                                            break
+                                        yield sorted_items[int.from_bytes(_tok, "little")]
+                                else:
+                                    yield from buckets[w_i]
+                            for t_idx, f_idx in _iter_work():
+                                fn_cur = ctxs[t_idx]["funcs"][f_idx][2]
+                                can_defer = (
+                                    fn_cur in ctxs[t_idx]["strictly_internal_funcs"]
+                                    and bool(ctxs[t_idx]["internal_caller_sites"].get(fn_cur))
+                                    and fn_cur not in callee_entry_args[t_idx]
+                                )
+                                try:
+                                    _local_out.append(_run_one_item(t_idx, f_idx))
+                                except SystemExit as _se:
+                                    _rc_c_i = _se.code if isinstance(_se.code, int) else 1
+                                    _msg = _se.code if isinstance(_se.code, str) else ""
+                                    if can_defer:
+                                        _local_def.append((t_idx, f_idx, _rc_c_i, _msg))
+                                    else:
+                                        _rc_c = _rc_c_i
+                                        with open(_err_p, "wb") as _fe:
+                                            pickle.dump((t_idx, f_idx, _rc_c, _msg), _fe)
+                                        break
+                                except BaseException:
+                                    _rc_c = 1
+                                    with open(_err_p, "wb") as _fe:
+                                        pickle.dump((t_idx, f_idx, 1, traceback.format_exc()), _fe)
+                                    break
+                            if _rc_c == 0:
+                                with open(_res_p, "wb") as _fr:
+                                    pickle.dump((_local_out, _local_def), _fr)
+                        finally:
+                            if _rfd >= 0:
+                                try:
+                                    os.close(_rfd)
+                                except OSError:
+                                    pass
+                            os._exit(_rc_c)
+                    _children.append((_pid, _res_p, _err_p))
+                if _rfd >= 0:
+                    os.close(_rfd)
+                    _rfd = -1
+                _errs = []
+                for _pid, _res_p, _err_p in _children:
+                    _, _wst = os.waitpid(_pid, 0)
+                    if not (os.WIFEXITED(_wst) and os.WEXITSTATUS(_wst) == 0):
+                        if os.path.exists(_err_p):
+                            with open(_err_p, "rb") as _fe:
+                                _errs.append(pickle.load(_fe))
+                        else:
+                            _rc_w = os.WEXITSTATUS(_wst) if os.WIFEXITED(_wst) else 1
+                            _errs.append((10**9, 10**9, _rc_w, f"ERROR: Worker exited with code {_rc_w}"))
+                    elif os.path.exists(_res_p):
+                        with open(_res_p, "rb") as _fr:
+                            _lo, _ld = pickle.load(_fr)
+                            pass_outputs.extend(_lo)
+                            pass_deferred.extend(_ld)
+                if _errs:
+                    _errs.sort(key=lambda e: (e[0], e[1]))
+                    _, _, _rc_f, _msg_f = _errs[0]
+                    if _msg_f:
+                        sys.stderr.write(_msg_f if _msg_f.endswith("\n") else (_msg_f + "\n"))
+                    sys.exit(_rc_f if _rc_f else 1)
+            finally:
+                if _rfd >= 0:
+                    try:
+                        os.close(_rfd)
+                    except OSError:
+                        pass
+                for _fn_c in os.listdir(_par_dir):
+                    try:
+                        os.unlink(os.path.join(_par_dir, _fn_c))
+                    except OSError:
+                        pass
+                try:
+                    os.rmdir(_par_dir)
+                except OSError:
+                    pass
+
+        dirty_targets = set()
+        for t_idx, f_idx, sz, fn_sc, fn_ov, obs_out in pass_outputs:
+            sec, fn_addr, fn, _ = ctxs[t_idx]["funcs"][f_idx]
+            results_all[t_idx][f_idx] = (sec, fn_addr, fn, sz)
+            deferred_errs.pop((t_idx, f_idx), None)
+            if obs_out:
+                for tgt_fn_o, site_list_o in obs_out.items():
+                    omap = obs_site_args[t_idx].setdefault(tgt_fn_o, {})
+                    for u_c_o, r_o, s_o in site_list_o:
+                        omap[(f_idx, u_c_o)] = (r_o, s_o)
+            if fn_ov and fn in ctxs[t_idx]["confirmed_nonneg_write_syms"]:
+                ctxs[t_idx]["confirmed_nonneg_write_syms"] = ctxs[t_idx]["confirmed_nonneg_write_syms"] - {fn}
+                ctxs[t_idx]["confirmed_direct_nonneg_mask"].pop(fn, None)
+                dirty_targets.add(t_idx)
+            if fn_sc:
+                sc_set = set(fn_sc)
+                prev_sc = store_clobbers[t_idx].get(fn, set())
+                if not sc_set.issubset(prev_sc):
+                    store_clobbers[t_idx][fn] = prev_sc | sc_set
+                    dirty_targets.add(t_idx)
+
+        for t_idx, f_idx, rc_d, msg_d in pass_deferred:
+            deferred_errs[(t_idx, f_idx)] = (rc_d, msg_d)
+
+        # Schedule callers of deferred strictly_internal_funcs and re-run deferred callees once joined entry args arrive
+        next_pending = set()
+        if dirty_targets:
+            for t_idx in sorted(dirty_targets):
+                c = ctxs[t_idx]
+                clob_tuples[t_idx] = analyze_elf_callee_clobbers(
+                    c["funcs"], c["all_relocs"], c["confirmed_noreturn_syms"], store_clobbers=store_clobbers[t_idx]
+                )
+                n_f = len(c["funcs"])
+                for f_idx in range(n_f):
+                    if n_f <= 16 or c["fn_has_call"][f_idx]:
+                        next_pending.add((t_idx, f_idx))
+        if deferred_errs:
+            for (t_idx, f_idx) in sorted(deferred_errs.keys()):
+                fn_d = ctxs[t_idx]["funcs"][f_idx][2]
+                sites_d = ctxs[t_idx]["internal_caller_sites"].get(fn_d, set())
+                obs_m = obs_site_args[t_idx].get(fn_d, {})
+                missing_sites = sites_d - set(obs_m.keys())
+                if missing_sites:
+                    for cf_idx, u_c_d in missing_sites:
+                        wl = wanted_call_sites.setdefault((t_idx, cf_idx), [])
+                        if (u_c_d, fn_d) not in wl:
+                            wl.append((u_c_d, fn_d))
+                        # Only schedule caller if caller itself is not currently blocked waiting on its own entry args
+                        if (t_idx, cf_idx) not in deferred_errs:
+                            next_pending.add((t_idx, cf_idx))
+                else:
+                    joined = _compute_joined_entry_args(t_idx, fn_d)
+                    if joined is not None and callee_entry_args[t_idx].get(fn_d) != joined:
+                        callee_entry_args[t_idx][fn_d] = joined
+                        next_pending.add((t_idx, f_idx))
+        if not next_pending:
+            if deferred_errs:
+                first_k = sorted(deferred_errs.keys())[0]
+                rc_f, msg_f = deferred_errs[first_k]
+                if msg_f:
+                    sys.stderr.write(msg_f if msg_f.endswith("\n") else (msg_f + "\n"))
+                sys.exit(rc_f if rc_f else 1)
+            break
+        pending_items = sorted(next_pending)
+
+    total_inst = 0
+    for t_idx, c in enumerate(ctxs):
+        results = results_all[t_idx]
+        label = c["label"]
+        parts_spec = c["parts_spec"]
+        unstripped = c["unstripped"]
+        if not results:
+            raise SystemExit(f"ERROR: No functions found in {label}")
+        by_name = {}
+        for sec, fn_addr, fn, sz in results:
+            by_name.setdefault(fn, []).append((sec, fn_addr, sz))
+        if len(parts_spec) >= 2 and parts_spec[1] == "OBJECT" and unstripped.endswith("smarthaul.o"):
+            for req_fn in ("sh_receive", "smarthaul_main"):
+                if req_fn not in by_name:
+                    raise SystemExit(f"ERROR: Expected symbol '{req_fn}' missing from {label}")
+            sh_receive_max = max(sz for _, _, sz in by_name["sh_receive"])
+            print(f"==> [gate] smarthaul.o verified ({len(results)} func instances, sh_receive={sh_receive_max}B)")
+        def fmt_inst(sec: str, fn_addr: int, fn: str) -> str:
+            return f"{fn}@0x{fn_addr:x}" if len(by_name[fn]) > 1 else fn
+        top5 = sorted(results, key=lambda item: (-item[3], item[2], item[1], item[0]))[:5]
+        summary = ", ".join(f"{fmt_inst(sec, fn_addr, fn)}={sz}B" for sec, fn_addr, fn, sz in top5)
+        print(f"==> [gate] stack frames {label} (limit < {MAX_STACK_BYTES}B, {len(results)} func instances): {summary}")
+        offenders = [item for item in results if item[3] >= MAX_STACK_BYTES]
+        if offenders:
+            offenders.sort(key=lambda item: (-item[3], item[2], item[1]))
+            detail = ", ".join(f"{fn}@0x{fn_addr:x}={sz}B" for _, fn_addr, fn, sz in offenders[:10])
+            raise SystemExit(
+                f"ERROR: Stack frame gate FAILED for {label} (limit < {MAX_STACK_BYTES}B): {detail}"
+            )
+        total_inst += len(results)
+    return total_inst
 
 
 specs_all = sys.argv[3:]
-total_instances = 0
-if len(specs_all) <= 1 or not hasattr(os, "fork"):
-    for spec in specs_all:
-        total_instances += scan_binary(spec)
-else:
-    _par_dir = tempfile.mkdtemp(prefix="bt10-p5-")
-    _children = []
-    sys.stdout.flush()
-    sys.stderr.flush()
-    try:
-        for _idx_s, spec in enumerate(specs_all):
-            _out_p = os.path.join(_par_dir, f"out_{_idx_s}.txt")
-            _err_p = os.path.join(_par_dir, f"err_{_idx_s}.txt")
-            _cnt_p = os.path.join(_par_dir, f"cnt_{_idx_s}.txt")
-            _pid = os.fork()
-            if _pid == 0:
-                _rc_c = 0
-                try:
-                    with open(_out_p, "w") as _fo, open(_err_p, "w") as _fe:
-                        sys.stdout = _fo
-                        sys.stderr = _fe
-                        _c_n = scan_binary(spec)
-                        with open(_cnt_p, "w") as _fc:
-                            _fc.write(str(_c_n))
-                except SystemExit as _se:
-                    _rc_c = _se.code if isinstance(_se.code, int) else 1
-                    if isinstance(_se.code, str) and _se.code:
-                        with open(_err_p, "a") as _fe2:
-                            _fe2.write(_se.code + "\n")
-                except BaseException:
-                    _rc_c = 1
-                    with open(_err_p, "a") as _fe2:
-                        traceback.print_exc(file=_fe2)
-                finally:
-                    os._exit(_rc_c)
-            _children.append((_pid, _out_p, _err_p, _cnt_p))
-        _first_fail = None
-        for _pid, _out_p, _err_p, _cnt_p in _children:
-            _, _wst = os.waitpid(_pid, 0)
-            if os.path.exists(_out_p):
-                with open(_out_p, "r") as _fo:
-                    sys.stdout.write(_fo.read())
-            if os.path.exists(_err_p):
-                with open(_err_p, "r") as _fe:
-                    sys.stderr.write(_fe.read())
-            if not (os.WIFEXITED(_wst) and os.WEXITSTATUS(_wst) == 0):
-                if _first_fail is None:
-                    _first_fail = os.WEXITSTATUS(_wst) if os.WIFEXITED(_wst) else 1
-            elif os.path.exists(_cnt_p):
-                with open(_cnt_p, "r") as _fc:
-                    total_instances += int(_fc.read().strip() or "0")
-        if _first_fail is not None:
-            sys.exit(_first_fail)
-    finally:
-        for _fn_c in os.listdir(_par_dir):
-            try:
-                os.unlink(os.path.join(_par_dir, _fn_c))
-            except OSError:
-                pass
-        try:
-            os.rmdir(_par_dir)
-        except OSError:
-            pass
+total_instances = scan_all_binaries(specs_all)
 print(f"==> [gate] stack frames total: {total_instances} func instances scanned across {len(specs_all)} targets (0 offenders)")
 PYEOF
 
