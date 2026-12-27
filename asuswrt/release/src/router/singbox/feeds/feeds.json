@@ -1,5 +1,5 @@
 {
-  "revision": 5,
+  "revision": 6,
   "files": {
     "dw-cn.srs": {
       "size": 427344,
@@ -10,8 +10,8 @@
       "sha256": "c7740bd09c7deae153bc937c6b0b7ee19526432f83b33951fca51cafdfd16e88"
     },
     "dw-proxy.srs": {
-      "size": 155151,
-      "sha256": "a5b083e9ee2667f4fa612202f4a5112459bab3e89f4e0fb2829e26a9111aaacc"
+      "size": 155394,
+      "sha256": "72f0e24f229936079eab0d103e81e39e79bc188aeeb45652440104a0c4709032"
     },
     "ls-cn.srs": {
       "size": 20088,
