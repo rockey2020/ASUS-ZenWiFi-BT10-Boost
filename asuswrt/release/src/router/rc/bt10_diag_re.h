@@ -370,18 +370,15 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
             }
         }
         memset(&s,0,sizeof(s));
-        if(bdr_station_read(u,&sole->ea,"MSI",&s)){
-            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=sta_associated\n",u);
-            return -1;
-        }
-        int unassoc = bdr_not_found(s.rc,s.err) ||
+        int sta_assoc=bdr_station_read(u,&sole->ea,"MSI",&s);
+        int unassoc = !sta_assoc && (bdr_not_found(s.rc,s.err) ||
             (s.rc==0 && s.version==WL_STA_VER_8 &&
              s.length>=offsetof(sta_info_t,ea)+sizeof(s.v.ea) && s.length<=2048 &&
              bdr_eq(&s.v.ea,&sole->ea) && !(s.v.flags & WL_STA_ASSOC) &&
-             (!branch_b || s.v.len<offsetof(sta_info_t,peer_mld)+sizeof(s.v.peer_mld) ||
-              bdr_zero(&s.v.peer_mld)));
+             (!branch_b || (s.v.len>=offsetof(sta_info_t,peer_mld)+sizeof(s.v.peer_mld) &&
+              bdr_zero(&s.v.peer_mld)))));
         if(!unassoc){
-            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=sta_unverified\n",u);
+            fprintf(out,"RE_STANDBY unit=%d state=conflict reason=sta_info_active_or_failed\n",u);
             return -1;
         }
         p->msi_checked_empty|=1u<<u;

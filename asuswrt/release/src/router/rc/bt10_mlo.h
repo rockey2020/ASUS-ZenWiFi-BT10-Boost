@@ -279,8 +279,8 @@ static inline int bt10_mlo_sta_unassoc_ok_ex(const char *ifname, const struct et
 	    bt10_eq(&b.v.ea, &addr) &&
 	    !(b.v.flags & WL_STA_ASSOC)) {
 		if (require_zero_mld &&
-		    b.v.len >= offsetof(sta_info_t, peer_mld) + sizeof(b.v.peer_mld) &&
-		    !bt10_zero_ea(&b.v.peer_mld))
+		    (b.v.len < offsetof(sta_info_t, peer_mld) + sizeof(b.v.peer_mld) ||
+		     !bt10_zero_ea(&b.v.peer_mld)))
 			return 0;
 		return 1;
 	}

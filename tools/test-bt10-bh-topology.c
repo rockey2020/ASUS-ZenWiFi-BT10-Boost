@@ -184,7 +184,9 @@ int wl_iovar_getbuf(char *dev, char *name, void *in, int size, void *out, int le
 			if (standby_sta_mode==6) { errno=EIO; return -EIO; }
 			if (standby_sta_mode==7) { errno=0; return -1; }
 			v->ver=(standby_sta_mode==8)?7:WL_STA_VER_8;
-			v->len=sizeof(*v);
+			v->len=standby_sta_mode==11 ? offsetof(sta_info_t,peer_mld) :
+			       standby_sta_mode==12 ? offsetof(sta_info_t,peer_mld)+3 :
+			       sizeof(*v);
 			memcpy(&v->ea,in,6);
 			if (standby_sta_mode==9) v->ea.octet[5]^=0x55;
 			v->flags=(standby_sta_mode==5)?(WL_STA_ASSOC|WL_STA_SCBSTATS):0;
@@ -1125,10 +1127,11 @@ int main(void)
 		standby_rows[0] = row; standby_nrows = 1;
 		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
 		       ports[0].links == 2 && ports[0].active_mask == 3);
-		/* Also verify -ENOENT, errno=EFAULT/-1, and v8 flags=0 unassoc proofs */
+		/* Also verify -ENOENT, errno=EFAULT/-1, and v8 flags=0 (peer_mld==0 & peer_mld==mld) unassoc proofs */
 		standby_sta_mode = 2; assert(discover() == 1);
 		standby_sta_mode = 3; assert(discover() == 1);
 		standby_sta_mode = 4; assert(discover() == 1);
+		standby_sta_mode = 10; assert(discover() == 1); /* Branch A require_zero_mld=0 positive */
 		standby_sta_mode = 1;
 
 		/* T01E: wl2 Form 1E sub-variants (aid=0, active=0, assoc=0+sid=0, assoc=0+sid=s*) */
@@ -1665,10 +1668,21 @@ int main(void)
 		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
 		       ports[0].links == 2 && ports[0].active_mask == 3);
 
+		standby_rows[0] = td; standby_rows[0].aid = 2007;
+		assert(discover() == 1 && !ports[0].down && !strcmp(ports[0].dev, "wl0") &&
+		       ports[0].links == 2 && ports[0].active_mask == 3);
+		standby_rows[0] = td;
+
 		/* Negatives on Report C teardown row: all structural rejects MUST have standby_sta_info_hits == 0 */
 		standby_sta_mode = 4;
-		/* 1-2: invalid AID high bits (0xc22c) & OOB (2008) */
+		/* 1-2: invalid AID high bits (0xc22c / 0x4000 / 0x8000) & OOB (2008) */
 		standby_rows[0] = td; standby_rows[0].aid = 0xc22c;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].aid = 0x4000;
+		standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
+		standby_rows[0] = td; standby_rows[0].aid = 0x8000;
 		standby_sta_info_hits = 0;
 		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
 		standby_rows[0] = td; standby_rows[0].aid = 2008;
@@ -1718,13 +1732,18 @@ int main(void)
 		standby_sta_info_hits = 0;
 		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 0);
 		standby_nrows = 1;
-		/* 14-16: sta_info WL_STA_ASSOC=1, -EIO, and v8 unassoc with non-zero peer_mld */
+		/* 14-18: sta_info WL_STA_ASSOC=1, -EIO, v8 unassoc with non-zero peer_mld,
+		 * and rc==0 short/half-truncated peer_mld (len < offsetof(peer_mld)+6) */
 		standby_rows[0] = td;
 		standby_sta_mode = 5; standby_sta_info_hits = 0;
 		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 1);
 		standby_sta_mode = 6; standby_sta_info_hits = 0;
 		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 1);
 		standby_sta_mode = 10; standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 1);
+		standby_sta_mode = 11; standby_sta_info_hits = 0;
+		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 1);
+		standby_sta_mode = 12; standby_sta_info_hits = 0;
 		assert(!discover() && !strcmp(observers[0].detail, "msi_conflict") && standby_sta_info_hits == 1);
 
 		/* T15_REPORT_C_NON_U0_PRIMARY: wl1+wl2 online, wl0 standby with teardown row */

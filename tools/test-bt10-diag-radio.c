@@ -32,16 +32,17 @@ enum scenario {
 	IFACE0_DOWN_FALLBACK,IFACE0_DOWN_REQUIRED,IFACE2_DRVINFO_FAIL,ALL_RADIOS_OFF,
 	P5B_NON_U0_PRIM_S1,P5B_NON_U0_PRIM_S2,P5B_NON_U0_NO_PAP,P5B_DISCONNECTED_ALL,
 	P6B_BSS2_OFF_DOWN,P6B_BSS2_OFF_UP_ADV,P6B_BSS2_OFF_IN_ASSOC,
-	D3_4_EMPTY_CFG_ALIAS_01,D3_4_EMPTY_CFG_ALIAS_12,D3_4_EMPTY_CFG_ALIAS_02
+	D3_4_EMPTY_CFG_ALIAS_01,D3_4_EMPTY_CFG_ALIAS_12,D3_4_EMPTY_CFG_ALIAS_02,
+	CAP_AP_NON_U0_ZOMBIE_U2_EA,CAP_AP_ZOMBIE_U2_HAS_U1_EA
 };
 static enum scenario which;
 static int is_two_link(void) { return which >= TWO_LINK_MLO && which <= CAP_AP_ZOMBIE_ROW_FAIL_CLOSED; }
 static int is_d3_4(void) {
-	return which >= D3_4_EMPTY_CFG_ALIAS_01 && which <= D3_4_EMPTY_CFG_ALIAS_02;
+	return which >= D3_4_EMPTY_CFG_ALIAS_01 && which <= CAP_AP_ZOMBIE_U2_HAS_U1_EA;
 }
 static int d3_4_unassoc_unit(void) {
-	if (which == D3_4_EMPTY_CFG_ALIAS_01) return 2;
-	if (which == D3_4_EMPTY_CFG_ALIAS_12) return 0;
+	if (which == D3_4_EMPTY_CFG_ALIAS_01 || which == CAP_AP_ZOMBIE_U2_HAS_U1_EA) return 2;
+	if (which == D3_4_EMPTY_CFG_ALIAS_12 || which == CAP_AP_NON_U0_ZOMBIE_U2_EA) return 0;
 	if (which == D3_4_EMPTY_CFG_ALIAS_02) return 1;
 	return -1;
 }
@@ -64,7 +65,7 @@ static int is_iface0_down(void) {
 static int active_prim_unit(void) {
 	if (which == P5B_NON_U0_PRIM_S2) return 2;
 	if (is_iface0_down() || which == P5B_NON_U0_PRIM_S1 || which == P5B_NON_U0_NO_PAP ||
-	    which == D3_4_EMPTY_CFG_ALIAS_12) return 1;
+	    which == D3_4_EMPTY_CFG_ALIAS_12 || which == CAP_AP_NON_U0_ZOMBIE_U2_EA) return 1;
 	return 0;
 }
 static unsigned calls,queries[3],sta_reads[3],map_gets;
@@ -281,7 +282,9 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 		    is_iface0_down() || is_p5b() || is_d3_4() || which==P5B_DISCONNECTED_ALL || which==IFACE2_DRVINFO_FAIL) {
 			int has_row = (which == P5B_DISCONNECTED_ALL) ? 0 :
 				is_p5b() ? (u != 0) :
-				is_d3_4() ? (u != d3_4_unassoc_unit()) :
+				is_d3_4() ? (u != d3_4_unassoc_unit() ||
+					     (which == CAP_AP_NON_U0_ZOMBIE_U2_EA && u == 0) ||
+					     (which == CAP_AP_ZOMBIE_U2_HAS_U1_EA && u == 2)) :
 				(!is_two_link() || u < 2 || which == TWO_LINK_STRAY_MSI ||
 				 which == TWO_LINK_BAD_EA_MSI || which == TWO_LINK_DIRTY_1C ||
 				 which == CAP_AP_ZOMBIE_ROW_FAIL_CLOSED);
@@ -299,6 +302,16 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 					p->ea=mld; p->aid=0x022c; p->amt_idx=27;
 					return 0;
 				}
+				if (which == CAP_AP_NON_U0_ZOMBIE_U2_EA && u == 0) {
+					memset(p,0,sizeof(*p));
+					p->ea=candidate(2); p->aid=0x022c; p->amt_idx=27;
+					return 0;
+				}
+				if (which == CAP_AP_ZOMBIE_U2_HAS_U1_EA && u == 2) {
+					memset(p,0,sizeof(*p));
+					p->ea=candidate(1); p->aid=0x022c; p->amt_idx=27;
+					return 0;
+				}
 				if (which == TWO_LINK_DIRTY_1C && u == 2) {
 					memset(p,0,sizeof(*p));
 					p->aid=42; p->assoc_linkid_bmp=3; p->scb_link_id=2;
@@ -313,8 +326,8 @@ int wl_iovar_getbuf(char *dev,char *name,void *input,int size,void *out,int len)
 				p->aid=0x022b;
 				p->ttlm[0]=p->ttlm[1]=255;
 				p->assoc_linkid_bmp=p->active_link_map=
-					which == D3_4_EMPTY_CFG_ALIAS_01 ? 3 :
-					which == D3_4_EMPTY_CFG_ALIAS_12 ? 6 :
+					(which == D3_4_EMPTY_CFG_ALIAS_01 || which == CAP_AP_ZOMBIE_U2_HAS_U1_EA) ? 3 :
+					(which == D3_4_EMPTY_CFG_ALIAS_12 || which == CAP_AP_NON_U0_ZOMBIE_U2_EA) ? 6 :
 					which == D3_4_EMPTY_CFG_ALIAS_02 ? 5 :
 					(which == IFACE0_DOWN_FALLBACK || is_p5b()) ? 6 :
 					((is_two_link() && which != TWO_LINK_IN_MASK) ||
@@ -452,9 +465,9 @@ static char *report_round(enum scenario test,int expected)
 		test==P5B_DISCONNECTED_ALL || test==IFACE2_DRVINFO_FAIL;
 	if (is_d3_4()) {
 		memcpy(m,key(8).octet,6);
-		if (test!=D3_4_EMPTY_CFG_ALIAS_12) memcpy(pap[0],key(60).octet,6);
+		if (test!=D3_4_EMPTY_CFG_ALIAS_12 && test!=CAP_AP_NON_U0_ZOMBIE_U2_EA) memcpy(pap[0],key(60).octet,6);
 		if (test!=D3_4_EMPTY_CFG_ALIAS_02) memcpy(pap[1],key(61).octet,6);
-		if (test!=D3_4_EMPTY_CFG_ALIAS_01) memcpy(pap[2],key(62).octet,6);
+		if (test!=D3_4_EMPTY_CFG_ALIAS_01 && test!=CAP_AP_ZOMBIE_U2_HAS_U1_EA) memcpy(pap[2],key(62).octet,6);
 	} else if (is_two_link() || is_radio2_off() || is_bss2_off() || test==IFACE2_DRVINFO_FAIL) {
 		memcpy(cfg[1],candidate(1).octet,6);
 		memcpy(cfg[2],candidate(2).octet,6);
@@ -556,7 +569,9 @@ int main(void)
 		{P6B_BSS2_OFF_IN_ASSOC,1,"INFO u=2 dev=wl2 band=2.4 skipped=bss_disabled"},
 		{D3_4_EMPTY_CFG_ALIAS_01,0,"status=not-in-mlo"},
 		{D3_4_EMPTY_CFG_ALIAS_12,0,"status=not-in-mlo"},
-		{D3_4_EMPTY_CFG_ALIAS_02,0,"status=not-in-mlo"}
+		{D3_4_EMPTY_CFG_ALIAS_02,0,"status=not-in-mlo"},
+		{CAP_AP_NON_U0_ZOMBIE_U2_EA,1,"RADIO done GETs="},
+		{CAP_AP_ZOMBIE_U2_HAS_U1_EA,1,"RADIO done GETs="}
 	};
 	for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);i++) {
 		s=report_round(cases[i].id,cases[i].partial);
@@ -619,6 +634,18 @@ int main(void)
 				assert(nm > p0 && nm < p1 && strstr(p1, "status=associated") < p2 && strstr(p2, "status=associated") && strstr(s, "RADIO primary=1 GET-only fallback_from=0") && strstr(s, "TID_GET u=1 "));
 			if (cases[i].id==D3_4_EMPTY_CFG_ALIAS_02)
 				assert(nm > p1 && nm < p2 && strstr(p0, "status=associated") < p1 && strstr(p2, "status=associated") && strstr(s, "TID_GET u=0 "));
+		}
+		if (cases[i].id==CAP_AP_NON_U0_ZOMBIE_U2_EA) {
+			assert(!strstr(s,"status=not-in-mlo") && !strstr(s,"STANDBY table=0") &&
+			       strstr(s,"MSI table=0 row=0 ") && strstr(s,"aid=0x022c amt=27 ") &&
+			       strstr(s,"MATCH target=u2 table=0 row=0 ") &&
+			       strstr(s," partial=1\n"));
+		}
+		if (cases[i].id==CAP_AP_ZOMBIE_U2_HAS_U1_EA) {
+			assert(!strstr(s,"status=not-in-mlo") && !strstr(s,"STANDBY table=2") &&
+			       strstr(s,"MSI table=2 row=0 ") && strstr(s,"aid=0x022c amt=27 ") &&
+			       strstr(s,"MATCH target=u1 table=2 row=0 ") &&
+			       strstr(s," partial=1\n"));
 		}
 #ifdef RADIO_TEST_STANDALONE
 		if (cases[i].id==P6B_BSS2_OFF_DOWN || cases[i].id==P6B_BSS2_OFF_UP_ADV) {

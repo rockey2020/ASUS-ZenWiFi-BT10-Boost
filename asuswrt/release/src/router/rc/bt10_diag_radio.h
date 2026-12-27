@@ -82,7 +82,7 @@ static struct {
 	bdr_mac mld, cfg[3], pap[3], reported;
 	unsigned char defer_partial[3], not_in_mlo[3];
 	struct bdr_table tab[3];
-	struct bdr_disc prim_disc, cur_disc;
+	struct bdr_disc disc[3];
 	union { uint64_t align; struct { uint32_t count; bdr_mac ea[2730]; } data; } scratch;
 } bdr;
 
@@ -372,7 +372,7 @@ static int bdr_has_msi_for_mld(int u)
 	}
 	if (root != m) {
 		int uid = bdr.tab[u].id;
-		int pid = bdr.tab[bdr.primary].id;
+		int pid = bdr.tab[prim].id;
 		for (int j = 0; j < root->no_of_mlo_scb; j++) {
 			bdr_row *p = &root->msi[j];
 			if (bdr_row_zero(p)) continue;
@@ -536,8 +536,10 @@ static void bdr_scan_unit(int u, struct bdr_disc *d)
 					for (i=0;i<k;i++) if (bdr_eq(a,&p->ea[i])) d->uncertain=1;
 					continue;
 				}
-				if (bdr_local(a) || d->count==BDR_SCAN) { d->uncertain=1; continue; }
-				seen[d->count++]=*a;
+				unsigned nseen=d->count;
+				if (nseen>=BDR_SCAN || bdr_local(a)) { d->uncertain=1; continue; }
+				seen[nseen]=*a;
+				d->count=nseen+1;
 				if (!bdr_station_read(u,a,j==3?"auth":"assoc",&v)) {
 					if (v.rc) d->errors++;
 					else if (!strcmp(v.status,"EA-mismatch")) d->wrong_ea++;
@@ -810,7 +812,7 @@ static void bdr_rows(int table)
 	int prim = (bdr.primary >= 0 && bdr.primary < 3) ? bdr.primary : -1;
 	bdr_info *m=bdr.tab[table].m,*root=prim>=0?bdr.tab[prim].m:NULL;
 	int hits[3]={0},rows=0,primary_id=bdr_primary_scb_id();
-	int standby=bdr.not_in_mlo[table]!=0;
+	int standby_unassoc=bdr.sta_mode && bdr.not_in_mlo[table]!=0;
 	if (!m) return;
 	bdr_put("TABLE u=%d primary_self=%s\n",table,!root ||
 		!bdr_valid(&root->self_mld_addr) || !bdr_valid(&m->self_mld_addr)?"unknown":
@@ -825,7 +827,7 @@ static void bdr_rows(int table)
 			table,j,p->scb_link_id,BDR_STR(&p->ea),BDR_STR(&p->peer_mld_addr),
 			bdr_kind(&p->peer_mld_addr),p->aid,p->amt_idx,p->mode,p->assoc_linkid_bmp,p->active_link_map,
 			p->eml_bitmap,p->tid_map,p->ttlm[EHT_TID_MAP_DIR_UPLINK],p->ttlm[EHT_TID_MAP_DIR_DNLINK]);
-		if (standby) {
+		if (standby_unassoc) {
 			bdr_put(" STANDBY table=%d row=%d status=not_in_mlo\n",table,j);
 			continue;
 		}
@@ -1084,10 +1086,15 @@ static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
 		}
 	}
 	bdr_anchor(ready,skip_reason);
-	if (bdr.primary>=0 && bdr.primary<3 && ready[bdr.primary]) {
-		bdr_scan_unit(bdr.primary,&bdr.prim_disc);
+	int prim=(bdr.primary>=0 && bdr.primary<3) ? bdr.primary : -1;
+	if (prim>=0 && ready[prim]) {
+		bdr_scan_unit(prim,&bdr.disc[prim]);
 		if (!bdr.peer_assoc_mask)
 			bdr.peer_assoc_mask=bdr_peer_assoc_mask();
+	}
+	for (int u=0;u<3;u++) {
+		if (u!=prim && ready[u])
+			bdr_scan_unit(u,&bdr.disc[u]);
 	}
 	for (int u=0;u<3;u++) {
 		if (!ready[u]) {
@@ -1097,15 +1104,8 @@ static int bt10_diag_radio_ex(FILE *out, const unsigned char mld[6],
 			bdr_sta_report(u,&bdr.tab[u].sta);
 			continue;
 		}
-		const struct bdr_disc *d;
-		if (u==bdr.primary && bdr.prim_disc.valid) {
-			d=&bdr.prim_disc;
-		} else {
-			bdr_scan_unit(u,&bdr.cur_disc);
-			d=&bdr.cur_disc;
-		}
-		bdr_emit_discover(u,d);
-		if (u==bdr.primary && !bdr.peer_assoc_mask)
+		bdr_emit_discover(u,&bdr.disc[u]);
+		if (u==prim && !bdr.peer_assoc_mask)
 			bdr.peer_assoc_mask=bdr_peer_assoc_mask();
 		bdr_sta_report(u,&bdr.tab[u].sta);
 		if (!bdr.not_in_mlo[u] && !bdr.tab[u].sta.rc &&
