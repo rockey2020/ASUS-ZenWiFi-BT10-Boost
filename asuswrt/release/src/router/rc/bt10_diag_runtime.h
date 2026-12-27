@@ -119,6 +119,8 @@ static int bdrt_read_accel_state(int *dhd_orig, int *wl_orig)
 	close(fd);
 	if (n <= 0)
 		return 0;
+	if ((size_t)n >= sizeof(buf))
+		n = (ssize_t)(sizeof(buf) - 1);
 	buf[n] = 0;
 	if (sscanf(buf, "dhd=%d wl=%d", &d, &w) != 2 ||
 	    d < -1 || d > 1 || w < -1 || w > 1)

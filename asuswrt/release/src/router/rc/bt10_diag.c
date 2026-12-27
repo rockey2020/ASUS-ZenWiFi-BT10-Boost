@@ -363,8 +363,9 @@ static int irq_read_row(FILE *in,char *row,size_t row_cap,char *tail,size_t tail
     for(;;){
         int ch=fgetc(in);
         if(ch==EOF || ch=='\n'){
-            buf[keep]=0;
-            if(tail_match && keep>seed && irq_wanted(buf)) *tail_match=1;
+            size_t k=keep<sizeof(buf)?keep:sizeof(buf)-1;
+            buf[k]=0;
+            if(tail_match && k>seed && irq_wanted(buf)) *tail_match=1;
             break;
         }
         if(ring_cap && !ring_seeded){
@@ -373,9 +374,17 @@ static int irq_read_row(FILE *in,char *row,size_t row_cap,char *tail,size_t tail
             for(size_t i=len-rseed;i<len;i++){
                 unsigned char c=(unsigned char)row[i];
                 if(c==' ' || c=='\t' || c=='\r'){
-                    if(!ring_space){ ring[pos]=' '; pos=(pos+1)%ring_cap; if(count<ring_cap) count++; ring_space=1; }
+                    if(!ring_space){
+                        if(pos<sizeof(ring)) ring[pos]=' ';
+                        pos=(pos+1)%ring_cap;
+                        if(count<ring_cap) count++;
+                        ring_space=1;
+                    }
                 } else if(c>=0x20 && c<=0x7e){
-                    ring[pos]=(char)c; pos=(pos+1)%ring_cap; if(count<ring_cap) count++; ring_space=0;
+                    if(pos<sizeof(ring)) ring[pos]=(char)c;
+                    pos=(pos+1)%ring_cap;
+                    if(count<ring_cap) count++;
+                    ring_space=0;
                 }
             }
         }
@@ -383,21 +392,21 @@ static int irq_read_row(FILE *in,char *row,size_t row_cap,char *tail,size_t tail
             unsigned char c=(unsigned char)ch;
             if(c==' ' || c=='\t' || c=='\r'){
                 if(!ring_space){
-                    ring[pos]=' ';
+                    if(pos<sizeof(ring)) ring[pos]=' ';
                     pos=(pos+1)%ring_cap;
                     if(count<ring_cap) count++;
                     ring_space=1;
                 }
             } else if(c>=0x20 && c<=0x7e){
-                ring[pos]=(char)c;
+                if(pos<sizeof(ring)) ring[pos]=(char)c;
                 pos=(pos+1)%ring_cap;
                 if(count<ring_cap) count++;
                 ring_space=0;
             }
         }
-        buf[keep++]=(char)ch;
+        if(keep<sizeof(buf)-1) buf[keep++]=(char)ch;
         if(keep==sizeof(buf)-1){
-            buf[keep]=0;
+            buf[sizeof(buf)-1]=0;
             if(tail_match && irq_wanted(buf)) *tail_match=1;
             memmove(buf,buf+keep-32,32);
             keep=32;
@@ -619,7 +628,10 @@ static void bridge(FILE *out,const char *mac,const struct target *t)
         for(int i=0;i<2;i++){
             if(memcmp(e.mac_addr,i?t->traffic:node,6)) continue;
             fprintf(out,"FDB key=%s port=%d local=%u age_ticks=%u\n",i?"traffic":"node",port,e.is_local,e.ageing_timer_value);
-            if(!e.is_local && port) ports[i]=ports[i] && ports[i]!=port?-1:port;
+            if(!e.is_local && port){
+                if(!i) ports[0]=ports[0] && ports[0]!=port?-1:port;
+                else ports[1]=ports[1] && ports[1]!=port?-1:port;
+            }
         }
     }
     if(total==4096 || ferror(f)) fputs("FDB incomplete\n",out);

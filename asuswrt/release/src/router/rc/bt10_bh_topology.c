@@ -817,8 +817,10 @@ static int upstream(struct survey *s, const CM_CLIENT_TABLE *t, int self,
 				return 0;
 			}
 		} else {
-			p.aid[a] = v.aid & 0x3fff;
-			p.age[a] = v.in;
+			if ((unsigned)a < RADIOS) {
+				p.aid[a] = v.aid & 0x3fff;
+				p.age[a] = v.in;
+			}
 			p.active = p.mask;
 		}
 	} else if (!aggregate(s, &p, 0, 0)) {
@@ -911,6 +913,7 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 		}
 	} else {
 		int u = __builtin_ctz(p.mask);
+		if ((unsigned)u >= RADIOS) return 0;
 		sta_info_t v = {0};
 		*why = "shared";
 		*detail = "sta_unverified";
@@ -1014,6 +1017,7 @@ static int child(struct survey *s, CM_CLIENT_TABLE *t, int i, int self,
 	return match == 1 && (covered == p.active || (n == 1 && p.active == p.mask)) ? n : 0;
 }
 
+static void survey_radios(struct survey *s) __attribute__((noinline));
 static void survey_radios(struct survey *s)
 {
 	for (int i = 0; i < RADIOS; i++) {

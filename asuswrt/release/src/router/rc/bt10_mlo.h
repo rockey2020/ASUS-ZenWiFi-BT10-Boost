@@ -776,7 +776,8 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 		if (bt10_mlo_iface_ready(l->wlc_unit, dev[l->wlc_unit]))
 			ready_units |= 1u << l->wlc_unit;
 	}
-	int primary_idx = -1, primary_ready = 0, order[BT10_MLO_MAX], norder = 0;
+	int primary_idx = -1, primary_ready = 0, order[BT10_MLO_MAX];
+	unsigned norder = 0;
 	const struct ether_addr *primary_shared_ea = NULL;
 	for (i=0; i<m->num_links; i++)
 		if (!strcmp(primary, dev[m->mli[i].wlc_unit])) primary_idx = i;
@@ -793,10 +794,12 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 	if (primary_idx >= 0) {
 		order[norder++] = primary_idx;
 	} else {
-		for (i=0; i<m->num_links; i++)
-			order[norder++] = i;
+		unsigned nl = m->num_links <= BT10_MLO_MAX ? m->num_links : BT10_MLO_MAX;
+		for (i = 0; i < (int)nl; i++)
+			if (norder < BT10_MLO_MAX)
+				order[norder++] = i;
 	}
-	for (int step=0; step<norder; step++) {
+	for (unsigned step=0; step<norder; step++) {
 		i = order[step];
 		wl_mlo_link_info_v1_t *l = &m->mli[i];
 		int u = l->wlc_unit, id = l->link_id, rc;
@@ -822,10 +825,12 @@ static inline int bt10_mlo_collect_ex(struct bt10_mlo_group *g, wl_mlo_info_v1_t
 			 * so every member's peer[k].ea is populated before aux->msi[]
 			 * conflict checks run (even when known == NULL). */
 			for (int k=0; k<m->num_links; k++)
-				if (k != primary_idx && (primary_reported_map & (1u << m->mli[k].link_id)))
+				if (k != primary_idx && (primary_reported_map & (1u << m->mli[k].link_id)) &&
+				    (unsigned)norder < BT10_MLO_MAX)
 					order[norder++] = k;
 			for (int k=0; k<m->num_links; k++)
-				if (k != primary_idx && !(primary_reported_map & (1u << m->mli[k].link_id)))
+				if (k != primary_idx && !(primary_reported_map & (1u << m->mli[k].link_id)) &&
+				    (unsigned)norder < BT10_MLO_MAX)
 					order[norder++] = k;
 		}
 		if (!g->present[i] && !g->issue[i] && !is_primary) {

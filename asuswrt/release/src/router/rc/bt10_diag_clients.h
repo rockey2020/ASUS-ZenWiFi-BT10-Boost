@@ -147,6 +147,8 @@ static void bdc_read_bridge(const char *dev, char out[16])
 		strcpy(out, "-");
 		return;
 	}
+	if ((size_t)n >= sizeof(link))
+		n = (ssize_t)(sizeof(link) - 1);
 	link[n] = 0;
 	const char *base = strrchr(link, '/');
 	base = base ? base + 1 : link;

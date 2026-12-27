@@ -29,6 +29,10 @@ static unsigned scale(unsigned x, unsigned num, unsigned den)
 static unsigned quantile(const unsigned *data, unsigned n, unsigned pct)
 {
 	unsigned sorted[BH_HISTORY], i, j;
+	if (!n)
+		return 0;
+	if (n > BH_HISTORY)
+		n = BH_HISTORY;
 	for (i = 0; i < n; i++) {
 		for (j = i; j && sorted[j - 1] > data[i]; j--)
 			sorted[j] = sorted[j - 1];

@@ -177,15 +177,17 @@ static int sh_parse(json_object *dev, struct sh_report *r)
 	end = json_object_iter_end(links);
 	while (!json_object_iter_equal(&it, &end)) {
 		json_object *v = json_object_iter_peek_value(&it);
-		int i, k = r->count;
+		int i;
+		unsigned k = (unsigned)r->count;
 		int u = sh_number(json_object_iter_peek_name(&it), 0, SH_LINKS - 1, -1);
 		if (k >= SH_LINKS || u < 0 || !sh_mac(sh_get(v, "pap_bssid"), &r->bssid[k]))
 			return 0;
-		for (i = 0; i < k; i++)
+		for (i = 0; i < (int)k; i++)
 			if (u == r->unit[i] || sh_equal(&r->bssid[k], &r->bssid[i]))
 				return 0;
-		r->unit[k] = u;
-		r->count++;
+		if (k < SH_LINKS)
+			r->unit[k] = u;
+		r->count = (int)(k + 1);
 		json_object_iter_next(&it);
 	}
 	return r->count > 0;
@@ -647,7 +649,9 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	}
 	n->observed.report = *r;
 	n->observed.cap = m->self_mld_addr;
-	for (i=0; i<m->num_links; i++) ifaces[m->mli[i].wlc_unit] = snap->radio[i].iface;
+	for (i=0; i<m->num_links && i<SH_LINKS; i++)
+		if (m->mli[i].wlc_unit < SH_LINKS)
+			ifaces[m->mli[i].wlc_unit] = snap->radio[i].iface;
 	valid = bt10_mlo_collect(&g,m,snap->iface,ifaces,&r->mld,NULL);
 	n->expected = g.ids;
 	n->reported_assoc = g.reported_assoc;

@@ -204,11 +204,12 @@ static void emit_group(FILE *out,const struct access_path *p,int flag)
 {
     unsigned sent=0,n=0,slow=0;
     double sorted[COUNT];
-    for(unsigned i=0;i<p->echo.sent;i++){
+    unsigned lim=p->echo.sent<COUNT?p->echo.sent:COUNT;
+    for(unsigned i=0;i<lim;i++){
         if(p->before[i]!=flag+1) continue;
         sent++;
         if(!p->echo.seen[i]) continue;
-        sorted[n++]=p->echo.ms[i];
+        if(n<COUNT) sorted[n++]=p->echo.ms[i];
         slow+=p->echo.ms[i]>50;
     }
     fprintf(out,",\"ps_%s\":{\"sent\":%u,\"received\":%u,\"over50\":%u,\"p95_us\":",
@@ -239,10 +240,11 @@ static void emit_access(FILE *out,const struct access_path *p)
     if(p->rssi) fprintf(out,"\"rssi_dbm\":%d,",p->rssi);
     else fputs("\"rssi_dbm\":null,",out);
     fprintf(out,"\"sent\":%u,\"received\":%u,\"history\":[",s->sent,s->n);
-    for(i=0;i<s->sent;i++) {
+    unsigned lim=s->sent<COUNT?s->sent:COUNT;
+    for(i=0;i<lim;i++) {
         if(i) fputc(',',out);
         if(!s->seen[i]) { fputs("null",out); continue; }
-        sorted[n++]=s->ms[i];
+        if(n<COUNT) sorted[n++]=s->ms[i];
         fprintf(out,"%.3f",s->ms[i]);
     }
     fputs("],\"p95_us\":",out);
@@ -272,10 +274,11 @@ static void emit(FILE *out,const char *mac,const struct sample *s,int running,
     fprintf(out,"{\"mac\":\"%s\",\"uptime\":%ld,\"running\":%d,\"sent\":%u,\"received\":%u,"
                 "\"accel\":%d,\"history\":[",mac,seconds_now(),running,s->sent,s->n,
             !access("/sys/module/archer",F_OK) || !access("/sys/module/pktflow",F_OK));
-    for(i=0;i<s->sent;i++) {
+    unsigned lim=s->sent<COUNT?s->sent:COUNT;
+    for(i=0;i<lim;i++) {
         if(i) fputc(',',out);
         if (!s->seen[i]) { fputs("null",out); continue; }
-        sorted[n++]=s->ms[i];
+        if(n<COUNT) sorted[n++]=s->ms[i];
         fprintf(out,"%.3f",s->ms[i]);
         if(i && s->seen[i-1]) { diff+=__builtin_fabs(s->ms[i]-s->ms[i-1]); pairs++; }
     }
@@ -362,7 +365,8 @@ static void collect(struct stream *s,struct pollfd *f)
     if(n<=0){stop_ping(s,f,n<0);return;}
     for(ssize_t i=0;i<n;i++) {
         if(data[i]=='\n') {
-            s->line[s->used]=0;
+            size_t u=s->used<sizeof(s->line)?s->used:sizeof(s->line)-1;
+            s->line[u]=0;
             parse_echo(s->sample,s->line);
             s->used=0;
         } else if(s->used<sizeof(s->line)-1) s->line[s->used++]=data[i];

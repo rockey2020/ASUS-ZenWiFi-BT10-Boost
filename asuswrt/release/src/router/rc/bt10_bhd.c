@@ -98,7 +98,7 @@ static int local_peer(const char *s, struct in_addr *a)
 	v = ntohl(a->s_addr);
 	return v >> 24 == 10 || v >> 20 == 0xac1 || v >> 16 == 0xc0a8;
 }
-static void sample_peers(const struct bh_port *p, int n, int *delay)
+static __attribute__((noinline)) void sample_peers(const struct bh_port *p, int n, int *delay)
 {
 	int i, j, waiting = 0, fd, packets = 0;
 	struct pollfd poller;
@@ -107,15 +107,15 @@ static void sample_peers(const struct bh_port *p, int n, int *delay)
 	struct echo req = { .type = 8, .id = htons(getpid()) };
 	uint8_t buf[256];
 
-	for (i = 0; i < n; ++i) delay[i] = -1;
-	if (!n) return;
+	if (n <= 0) return;
+	for (i = 0; i < n && i < BH_PORTS; ++i) delay[i] = -1;
 	fd = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_ICMP);
 	if (fd < 0) return;
 	if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "br0", 4)) goto out;
 	end = now_us() + 400000;
 	req.cookie[0] = (uint32_t)end;
 	req.cookie[1] = (uint32_t)(end >> 32);
-	for (i = 0; i < n; ++i) {
+	for (i = 0; i < n && i < BH_PORTS; ++i) {
 		struct sockaddr_in to = { .sin_family = AF_INET };
 		if (!local_peer(p[i].peer, &ip[i])) continue;
 		for (j = 0; j < i; ++j)
@@ -144,14 +144,14 @@ static void sample_peers(const struct bh_port *p, int n, int *delay)
 		if (off < 20 || (size_t)got != off + sizeof(rep)) continue;
 		memcpy(&rep, buf + off, sizeof(rep));
 		i = ntohs(rep.seq);
-		if (i >= n || !start[i] || rep.type || rep.code || rep.id != req.id ||
+		if ((unsigned)i >= (unsigned)n || (unsigned)i >= BH_PORTS || !start[i] || rep.type || rep.code || rep.id != req.id ||
 		    memcmp(&ip[i], buf + 12, 4) || memcmp(req.cookie, rep.cookie, sizeof(rep.cookie)) ||
 		    checksum(&rep, sizeof(rep))) continue;
 		delay[i] = (int)(now_us() - start[i]);
 		start[i] = 0;
 		waiting--;
 	}
-	for (i = 1; i < n; ++i)
+	for (i = 1; i < n && i < BH_PORTS; ++i)
 		for (j = 0; j < i; ++j)
 			if (ip[j].s_addr == ip[i].s_addr) { delay[i] = delay[j]; break; }
 out:
@@ -290,12 +290,13 @@ static int ebt_list_chain(const char *chain, void (*cb)(const char *, void *), v
 		if (n <= 0) break;
 		for (ssize_t i = 0; i < n; i++) {
 			if (chunk[i] == '\n') {
-				line[lused] = 0;
+				size_t u = lused < sizeof(line) ? lused : sizeof(line) - 1;
+				line[u] = 0;
 				cb(line, ctx);
 				lused = 0;
 				overflow = 0;
 			} else if (!overflow) {
-				if (lused + 1 < sizeof(line))
+				if (lused < sizeof(line) - 1)
 					line[lused++] = chunk[i];
 				else
 					overflow = 1;
@@ -303,7 +304,8 @@ static int ebt_list_chain(const char *chain, void (*cb)(const char *, void *), v
 		}
 	}
 	if (lused) {
-		line[lused] = 0;
+		size_t u = lused < sizeof(line) ? lused : sizeof(line) - 1;
+		line[u] = 0;
 		cb(line, ctx);
 	}
 	close(pfd[0]);
@@ -437,6 +439,7 @@ static int accel_state_load(int *dhd, int *wl)
 	ssize_t n = read(fd, buf, sizeof(buf) - 1);
 	close(fd);
 	if (n <= 0) return -1;
+	if ((size_t)n >= sizeof(buf)) n = (ssize_t)(sizeof(buf) - 1);
 	buf[n] = 0;
 	if (sscanf(buf, "dhd=%d wl=%d", &d, &w) != 2 ||
 	    d < -1 || d > 1 || w < -1 || w > 1)
@@ -676,7 +679,7 @@ struct rtt_series {
 };
 static struct rtt_series series[BH_PORTS];
 
-static int rtt_tail(const struct bh_port *p, int delay, int64_t now, int *count)
+static __attribute__((noinline)) int rtt_tail(const struct bh_port *p, int delay, int64_t now, int *count)
 {
 	int i, j, slot = 0, v[RTT_DEPTH], n = 0;
 	struct rtt_series *r;
@@ -695,10 +698,10 @@ static int rtt_tail(const struct bh_port *p, int delay, int64_t now, int *count)
 		r->pos = (r->pos+1) % RTT_DEPTH;
 	}
 	r->last = now;
-	for (i = 0; i < RTT_DEPTH; i++) {
+	for (i = 0; i < RTT_DEPTH && n < RTT_DEPTH; i++) {
 		if (!r->time[i] || now-r->time[i] > 30000000) continue;
-		for (j=n; j && v[j-1]>r->delay[i]; j--) v[j] = v[j-1];
-		v[j] = r->delay[i];
+		for (j=n; j && j<RTT_DEPTH && v[j-1]>r->delay[i]; j--) v[j] = v[j-1];
+		if ((unsigned)j < RTT_DEPTH) v[j] = r->delay[i];
 		n++;
 	}
 	*count = n;

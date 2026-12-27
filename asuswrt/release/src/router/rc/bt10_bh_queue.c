@@ -72,18 +72,25 @@ static void init(struct request *r, unsigned index, int type, unsigned parent,
 /* Builders below use fixed-size attributes only. */
 static struct rtattr *put(struct request *r, unsigned type, const void *p, unsigned n)
 {
-	struct rtattr *a = (void *)((char *)r + r->h.nlmsg_len);
+	unsigned off = r->h.nlmsg_len;
+	if (off > sizeof(*r) - RTA_SPACE(0) || RTA_SPACE(n) > sizeof(*r) - off)
+		return NULL;
+	struct rtattr *a = (void *)((char *)r + off);
 	a->rta_type = type;
 	a->rta_len = RTA_LENGTH(n);
 	if (n)
 		memcpy(RTA_DATA(a), p, n);
-	r->h.nlmsg_len += RTA_SPACE(n);
+	r->h.nlmsg_len = off + RTA_SPACE(n);
 	return a;
 }
 
 static void end_nest(struct request *r, struct rtattr *a)
 {
-	a->rta_len = (char *)r + r->h.nlmsg_len - (char *)a;
+	if (!a)
+		return;
+	unsigned off = (unsigned)((char *)a - (char *)r);
+	if (off <= sizeof(*r) - sizeof(*a))
+		((struct rtattr *)((char *)r + off))->rta_len = (char *)r + r->h.nlmsg_len - (char *)a;
 }
 
 static const struct rtattr *find_attr(const void *p, int len, unsigned type)
