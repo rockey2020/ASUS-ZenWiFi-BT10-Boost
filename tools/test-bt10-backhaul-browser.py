@@ -388,7 +388,7 @@ def make_context(browser, lang: str, viewport: dict, html_source: Path, payload_
     page = context.new_page()
     errors = []
     polls = {"n": 0}
-    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.on("pageerror", lambda err: errors.append(f"pageerror:{err}"))
     page.on(
         "console",
         lambda msg: errors.append(f"console:{msg.text}")
@@ -970,6 +970,200 @@ def run_mobile_escaped_case(browser, lang: str, escaped_html: Path, metrics: dic
     context.close()
 
 
+def _build_ps_bundle(hist: list, extra_unknown: set[int] | None = None) -> dict:
+    extra_unknown = extra_unknown or set()
+    ps_hist = [None if (v is None or i in extra_unknown) else (i % 2) for i, v in enumerate(hist)]
+
+    def agg(flag: int) -> dict:
+        sub = [hist[i] for i, ps in enumerate(ps_hist) if ps == flag]
+        rec = [v for v in sub if v is not None]
+        return {
+            "sent": len(sub),
+            "received": len(rec),
+            "over50": sum(1 for v in rec if v > 50),
+            "p95_us": 1500 if len(rec) >= 20 else None,
+        }
+
+    return {"ps_history": ps_hist, "ps_off": agg(0), "ps_on": agg(1)}
+
+
+def make_r1_fe_payload(case: str) -> dict:
+    payload = make_payload(0)
+    probe = payload["probe"]
+    probe["start_uptime"] = probe["uptime"] - 120
+    base_access = {
+        "reason": "done",
+        "unit": 0,
+        "bss": 1,
+        "ap_apsd": 1,
+        "ap_wmm": 1,
+        "bi_tu": 100,
+        "dtim": 1,
+        "ps": 1,
+        "samples": 120,
+        "ps_samples": 40,
+        "apsd": 3,
+        "rssi_dbm": -48,
+        "sent": 120,
+        "p95_us": 8320,
+    }
+    if case == "pure_skip":
+        probe["received"] = 120
+        probe["history"] = [2.2] * 120
+        skipped = [15, 20, 21]
+        hist = [None if i in skipped else 2.5 for i in range(120)]
+        probe["access"] = {
+            **base_access,
+            "tx_sent": 117,
+            "skipped": 3,
+            "skipped_seq": skipped,
+            "received": 117,
+            "ps_max_us": 650000,
+            "roam_count": 2,
+            "history": hist,
+            **_build_ps_bundle(hist),
+        }
+    elif case == "mixed_skip_loss":
+        node_lost = {15, 40}
+        probe["received"] = 118
+        probe["history"] = [None if i in node_lost else 2.2 for i in range(120)]
+        skipped = [15, 20, 21]
+        real_lost = {40, 41}
+        hist = [None if (i in skipped or i in real_lost) else 2.5 for i in range(120)]
+        probe["access"] = {
+            **base_access,
+            "tx_sent": 117,
+            "skipped": 3,
+            "skipped_seq": skipped,
+            "received": 115,
+            "ps_max_us": 650000,
+            "roam_count": 2,
+            "history": hist,
+            **_build_ps_bundle(hist, extra_unknown={71}),
+        }
+    elif case == "all_skip_done":
+        probe["received"] = 120
+        probe["history"] = [2.2] * 120
+        probe["access"] = {
+            **base_access,
+            "reason": "done",
+            "tx_sent": 0,
+            "skipped": 120,
+            "skipped_seq": list(range(120)),
+            "received": 0,
+            "p95_us": None,
+            "ps_max_us": None,
+            "roam_count": 0,
+            "history": [None] * 120,
+            "ps_history": [None] * 120,
+        }
+    else:
+        raise ValueError(case)
+    return payload
+
+
+def run_r1_fe_access_cases(browser, escaped_html: Path, metrics: dict):
+    console_errors = 0
+    page_errors = 0
+    layout_overflows = 0
+    cases_passed = 0
+
+    for vp_name, viewport in [("desktop_1440x900", {"width": 1440, "height": 900}), ("mobile_390x844", {"width": 390, "height": 844})]:
+        for lang in ("CN", "EN"):
+            cn = lang == "CN"
+            labels = {
+                "recv_sent": "接入应答 / 发送 / P95" if cn else "Access received / sent / P95",
+                "skips": "本机抗尖峰跳拍" if cn else "Local spike-guard skips",
+                "miss_seq": "缺失序号（从 0 起）" if cn else "Missing seq (zero-based)",
+                "loss_runs": "缺失段数 / 最长连续缺失" if cn else "Loss runs / longest",
+                "compare": "两路均缺失 / 仅节点 / 仅终端" if cn else "Missing on both / node only / client only",
+                "ps_gap": "状态取样至发送最长间隔" if cn else "Max sample-to-send gap",
+                "unknown_ps": "发包前状态未知的次数" if cn else "Unknown pre-send status",
+                "roams": "期间漫游次数" if cn else "Roams during test",
+                "no_tx": "本机未发出接入探测包，无法比较" if cn else "No client probes transmitted; cannot compare",
+                "ignore_icmp": "不响应 ICMP" if cn else "ignore ICMP",
+            }
+            for case in ("pure_skip", "mixed_skip_loss", "all_skip_done"):
+                tag = f"r1fe_{case}_{vp_name}_{lang}"
+                context, page, errors = make_context(
+                    browser, lang, viewport, escaped_html,
+                    payload_fn=lambda n, c=case: make_r1_fe_payload(c),
+                    sidebar_width=None, online="1", escaped_diag=True,
+                )
+                sidebar = page.locator('[data-bt10-card="1"]')
+                expect(sidebar).to_contain_text("无线回程监控" if cn else "Wireless backhaul")
+                sidebar.get_by_role("button", name="查看回程详情" if cn else "Backhaul Details").click()
+                dialog = page.get_by_role("dialog")
+                expect(dialog).to_be_visible()
+
+                snap = page.evaluate("""() => {
+                    const overlay = document.querySelector('[data-bt10-modal="1"]');
+                    const dlg = overlay.querySelector('[role="dialog"]');
+                    const body = dlg.children[1];
+                    const kv = Array.from(dlg.querySelectorAll('.bt10-kv')).map(el => ({
+                        k: el.children[0] ? el.children[0].textContent : '',
+                        v: el.children[1] ? el.children[1].textContent : '',
+                        rowOverflow: el.scrollWidth > el.clientWidth + 1,
+                    }));
+                    return {
+                        kv,
+                        text: dlg.innerText,
+                        bodyOverflow: body.scrollWidth > body.clientWidth,
+                        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+                        rowOverflowCount: kv.filter(r => r.rowOverflow).length,
+                    };
+                }""")
+                assert_no_bad_strings(snap["text"], tag)
+                if snap["bodyOverflow"] or snap["docOverflow"] or snap["rowOverflowCount"] > 0:
+                    layout_overflows += 1
+                    raise AssertionError(f"{tag}: layout overflow detected: {snap}")
+
+                kv_map: dict[str, list[str]] = {}
+                for item in snap["kv"]:
+                    kv_map.setdefault(item["k"], []).append(item["v"])
+
+                if case == "pure_skip":
+                    assert kv_map.get(labels["recv_sent"]) == ["117 / 117 / 8.32 ms"], (tag, kv_map)
+                    assert kv_map.get(labels["skips"]) == ["3 (15, 20–21)"], (tag, kv_map)
+                    assert kv_map.get(labels["ps_gap"]) == ["650 ms"], (tag, kv_map)
+                    assert kv_map.get(labels["unknown_ps"]) == ["0"], (tag, kv_map)
+                    assert kv_map.get(labels["roams"]) == ["2"], (tag, kv_map)
+                    assert labels["miss_seq"] not in kv_map, (tag, kv_map)
+                    assert labels["loss_runs"] not in kv_map, (tag, kv_map)
+                    assert labels["compare"] not in kv_map, (tag, kv_map)
+                elif case == "mixed_skip_loss":
+                    assert kv_map.get(labels["recv_sent"]) == ["115 / 117 / 8.32 ms"], (tag, kv_map)
+                    assert kv_map.get(labels["skips"]) == ["3 (15, 20–21)"], (tag, kv_map)
+                    assert kv_map.get(labels["ps_gap"]) == ["650 ms"], (tag, kv_map)
+                    assert kv_map.get(labels["unknown_ps"]) == ["3"], (tag, kv_map)
+                    assert kv_map.get(labels["roams"]) == ["2"], (tag, kv_map)
+                    assert kv_map.get(labels["miss_seq"]) == ["15, 40", "40–41"], (tag, kv_map)
+                    assert kv_map.get(labels["loss_runs"]) == ["2 / 1", "1 / 2"], (tag, kv_map)
+                    assert kv_map.get(labels["compare"]) == ["1 / 1 / 1"], (tag, kv_map)
+                elif case == "all_skip_done":
+                    assert kv_map.get(labels["recv_sent"]) == ["0 / 0 / —"], (tag, kv_map)
+                    assert kv_map.get(labels["skips"]) == ["120 (0–119)"], (tag, kv_map)
+                    assert labels["no_tx"] in snap["text"], (tag, snap["text"])
+                    assert labels["ignore_icmp"] not in snap["text"], (tag, snap["text"])
+                    assert labels["miss_seq"] not in kv_map, (tag, kv_map)
+                    assert labels["loss_runs"] not in kv_map, (tag, kv_map)
+                    assert labels["compare"] not in kv_map, (tag, kv_map)
+
+                for err in errors:
+                    if err.startswith("console:"):
+                        console_errors += 1
+                    elif err.startswith("pageerror:"):
+                        page_errors += 1
+                assert not errors, (tag, errors)
+                cases_passed += 1
+                context.close()
+
+    metrics["consoleErrors"] = console_errors
+    metrics["pageErrors"] = page_errors
+    metrics["r1_fe_layout_overflows"] = layout_overflows
+    metrics["r1_fe_cases_passed"] = cases_passed
+
+
 if __name__ == "__main__":
     src_html = WWW / "aimesh/aimesh_topology.html"
     metrics = {}
@@ -986,6 +1180,7 @@ if __name__ == "__main__":
             run_two_link_mlo_cases(browser, src_html, escaped_html, metrics)
             run_mobile_escaped_case(browser, "CN", escaped_html, metrics)
             run_mobile_escaped_case(browser, "EN", escaped_html, metrics)
+            run_r1_fe_access_cases(browser, escaped_html, metrics)
             browser.close()
     print("METRICS:", metrics)
-    print("PASS Chromium AiMesh backhaul summary + modal (real ASUSWRT CSS, 334px/300px/mobile, CN/EN, Makefile \\uXXXX escaped copy, aligned tri-band headers, disabled styles, muted missing pills, body scroll lock, zero-flicker poll, diag jump):", WWW)
+    print("PASS Chromium AiMesh backhaul summary + modal (real ASUSWRT CSS, 334px/300px/1440x900/mobile, CN/EN, Makefile \\uXXXX escaped copy, aligned tri-band headers, disabled styles, muted missing pills, body scroll lock, zero-flicker poll, Stage R1-FE access telemetry, diag jump):", WWW)

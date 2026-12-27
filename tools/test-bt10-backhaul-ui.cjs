@@ -432,18 +432,18 @@ assert.match(modal().textContent,/Coverage failed/);
 assert.match(modal().textContent,/HTB direct packets Δ 509/);
 assert.doesNotMatch(modal().textContent,/58 \/ 59 \/ 2|Verified queue coverage/);
 
-// RT-202614-UI-01: probe.access.ps_max_us valid domain [1, 100000] us (EN & CN).
+// RT-202614-UI-01 + Stage R1-FE DEFECT-02: probe.access.ps_max_us valid domain [1, 30000000] us (EN & CN).
 function assertPsMaxGap(lang) {
     const label = lang === 'CN' ? '状态取样至发送最长间隔' : 'Max sample-to-send gap';
     const gapRows = () => findAll(modal(), el => el.className === 'bt10-kv' && el.children[0]?.textContent === label);
-    for (const [us, expected] of [[26000, '26 ms'], [100000, '100 ms']]) {
+    for (const [us, expected] of [[26000, '26 ms'], [100000, '100 ms'], [180000, '180 ms'], [650000, '650 ms'], [30000000, '30000 ms']]) {
         refresh7(filled8, [active8], {...p8, access:{...a8, ps_max_us:us}});
         assert(modal().textContent.includes('58 / 59 / 2'), `${lang} accessTail must render for ps_max_us=${us}`);
         const rows = gapRows();
         assert.equal(rows.length, 1, `${lang} ps_max_us=${us} should render gap row`);
         assert.equal(rows[0].children[1].textContent, expected, `${lang} ps_max_us=${us} should format as ${expected}`);
     }
-    for (const badUs of [100001, 0]) {
+    for (const badUs of [30000001, 0, -1]) {
         refresh7(filled8, [active8], {...p8, access:{...a8, ps_max_us:badUs}});
         assert(modal().textContent.includes('58 / 59 / 2'), `${lang} accessTail must render for rejected ps_max_us=${badUs}`);
         assert.equal(gapRows().length, 0, `${lang} ps_max_us=${badUs} must not render gap row`);
@@ -451,6 +451,149 @@ function assertPsMaxGap(lang) {
     }
 }
 assertPsMaxGap('EN');
+
+// Stage R1-FE (DEFECT-01..04 + 3A P2-4): skipped_seq separation, ps_max_us, unknown PS deduction, roam_count, tx_sent==0 (EN & CN).
+function buildPsFields(hist, extraUnknown = []) {
+    const ps_history = hist.map((v, i) => (v === null || extraUnknown.includes(i)) ? null : (i % 2));
+    const agg = flag => {
+        const sub = hist.filter((_, j) => ps_history[j] === flag);
+        const rec = sub.filter(v => typeof v === 'number');
+        return {sent: sub.length, received: rec.length, over50: rec.filter(v => v > 50).length, p95_us: rec.length >= 20 ? 1500 : null};
+    };
+    return {ps_history, ps_off: agg(0), ps_on: agg(1)};
+}
+function assertR1FeAccessCases(lang) {
+    const cn = lang === 'CN';
+    const L = {
+        recvSent: cn ? '接入应答 / 发送 / P95' : 'Access received / sent / P95',
+        skips: cn ? '本机抗尖峰跳拍' : 'Local spike-guard skips',
+        missSeq: cn ? '缺失序号（从 0 起）' : 'Missing seq (zero-based)',
+        lossRuns: cn ? '缺失段数 / 最长连续缺失' : 'Loss runs / longest',
+        compare: cn ? '两路均缺失 / 仅节点 / 仅终端' : 'Missing on both / node only / client only',
+        psGap: cn ? '状态取样至发送最长间隔' : 'Max sample-to-send gap',
+        unknownPs: cn ? '发包前状态未知的次数' : 'Unknown pre-send status',
+        roams: cn ? '期间漫游次数' : 'Roams during test',
+        noTx: cn ? '本机未发出接入探测包，无法比较' : 'No client probes transmitted; cannot compare',
+        ignoreIcmp: cn ? '不响应 ICMP' : 'ignore ICMP',
+    };
+    const kvRows = label => findAll(modal(), el => el.className === 'bt10-kv' && el.children[0]?.textContent === label);
+    const kvOne = label => {
+        const rows = kvRows(label);
+        assert.equal(rows.length, 1, `${lang}: expected 1 row for ${label}, got ${rows.length}`);
+        return rows[0].children[1].textContent;
+    };
+
+    // 1a. Pure skip (zero real air loss, zero node loss) with skipped_seq:[15,20,21].
+    const pureSkipHist = history([15, 20, 21]);
+    const pureSkipAccess = {
+        ...a8, sent:120, tx_sent:117, skipped:3, skipped_seq:[15, 20, 21], received:117,
+        p95_us:8320, ps_max_us:650000, roam_count:0, history:pureSkipHist, ...buildPsFields(pureSkipHist)
+    };
+    const cleanNodeProbe = {...p8, sent:120, received:120, history:history([]), access:pureSkipAccess};
+    refresh7(filled8, [active8], cleanNodeProbe);
+    assert.equal(kvOne(L.recvSent), '117 / 117 / 8.32 ms');
+    assert.equal(kvOne(L.skips), '3 (15, 20–21)');
+    assert.equal(kvOne(L.psGap), '650 ms');
+    assert.equal(kvOne(L.unknownPs), '0');
+    assert.equal(kvRows(L.missSeq).length, 0, `${lang}: pure skip must not render Missing seq`);
+    assert.equal(kvRows(L.lossRuns).length, 0, `${lang}: pure skip must not render Loss runs`);
+    assert.equal(kvRows(L.compare).length, 0, `${lang}: zero real loss on both sides must omit comparison row`);
+    assert.equal(kvRows(L.roams).length, 0, `${lang}: roam_count=0 must omit roam row`);
+    assert.doesNotMatch(modal().textContent, /NaN|undefined/);
+
+    // 1b. Pure skip + 1 genuine unknown pre-send PS at slot 71 + node loss at skipped slot 15.
+    const pureSkipWithUnk = {...pureSkipAccess, ...buildPsFields(pureSkipHist, [71])};
+    refresh7(filled8, [active8], {...p8, sent:120, received:119, history:history([15]), access:pureSkipWithUnk});
+    assert.equal(kvOne(L.recvSent), '117 / 117 / 8.32 ms');
+    assert.equal(kvOne(L.skips), '3 (15, 20–21)');
+    assert.equal(kvOne(L.unknownPs), '1');
+    assert.equal(kvOne(L.compare), '0 / 1 / 0');
+    assert.equal(kvRows(L.missSeq).length, 1, `${lang}: only node Missing seq should render`);
+    assert.equal(kvRows(L.lossRuns).length, 1, `${lang}: only node Loss runs should render`);
+
+    // 1c. Degraded pure skip payload without skipped_seq.
+    const degradedPureSkip = {...pureSkipWithUnk};
+    delete degradedPureSkip.skipped_seq;
+    refresh7(filled8, [active8], {...p8, sent:120, received:119, history:history([15]), access:degradedPureSkip});
+    assert.equal(kvOne(L.recvSent), '117 / 117 / 8.32 ms');
+    assert.equal(kvOne(L.skips), '3');
+    assert.equal(kvOne(L.unknownPs), '1');
+    assert.equal(kvOne(L.compare), '0 / 1 / 0');
+    assert.equal(kvRows(L.missSeq).length, 1);
+
+    // 2a. Mixed skip [15,20,21] + real air losses [40,41], node lost [15,40], roam_count:2.
+    const mixedHist = history([15, 20, 21, 40, 41]);
+    const mixedAccess = {
+        ...a8, sent:120, tx_sent:117, skipped:3, skipped_seq:[15, 20, 21], received:115,
+        p95_us:8320, ps_max_us:650000, roam_count:2, history:mixedHist, ...buildPsFields(mixedHist, [71])
+    };
+    refresh7(filled8, [active8], {...p8, sent:120, received:118, history:history([15, 40]), access:mixedAccess});
+    assert.equal(kvOne(L.recvSent), '115 / 117 / 8.32 ms');
+    assert.equal(kvOne(L.skips), '3 (15, 20–21)');
+    assert.equal(kvOne(L.roams), '2');
+    assert.equal(kvOne(L.unknownPs), '3'); // non-skipped nulls: 40, 41, 71
+    assert.equal(kvOne(L.compare), '1 / 1 / 1'); // both:40, node-only:15, client-only:41
+    const missRows = kvRows(L.missSeq);
+    assert.equal(missRows.length, 2);
+    assert.equal(missRows[0].children[1].textContent, '15, 40');
+    assert.equal(missRows[1].children[1].textContent, '40–41');
+    const runRows = kvRows(L.lossRuns);
+    assert.equal(runRows.length, 2);
+    assert.equal(runRows[1].children[1].textContent, '1 / 2');
+
+    // 2b. Degraded mixed payload without skipped_seq must not falsely attribute skips to client losses.
+    const degradedMixed = {...mixedAccess};
+    delete degradedMixed.skipped_seq;
+    refresh7(filled8, [active8], {...p8, sent:120, received:118, history:history([15, 40]), access:degradedMixed});
+    assert.equal(kvOne(L.recvSent), '115 / 117 / 8.32 ms');
+    assert.equal(kvOne(L.skips), '3');
+    assert.equal(kvRows(L.missSeq).length, 1, `${lang}: degraded mixed must omit ambiguous client Missing seq`);
+    assert.equal(kvRows(L.compare).length, 0, `${lang}: degraded mixed must omit ambiguous two-way comparison`);
+
+    // 4. roam_count domain check: 120 accepted; 0, 121, -1, '2' omitted.
+    refresh7(filled8, [active8], {...cleanNodeProbe, access:{...pureSkipAccess, roam_count:120}});
+    assert.equal(kvOne(L.roams), '120');
+    for (const badRoam of [0, 121, -1, '2', null]) {
+        refresh7(filled8, [active8], {...cleanNodeProbe, access:{...pureSkipAccess, roam_count:badRoam}});
+        assert.equal(kvRows(L.roams).length, 0, `${lang}: roam_count=${badRoam} must omit roam row`);
+    }
+
+    // 5a. tx_sent:0, skipped:120 with reason:'done' defensive fallback (with and without skipped_seq).
+    const allSkipSeq = Array.from({length:120}, (_, i) => i);
+    const allSkipDone = {
+        ...a8, reason:'done', sent:120, tx_sent:0, skipped:120, skipped_seq:allSkipSeq,
+        received:0, p95_us:null, history:Array(120).fill(null), ps_history:Array(120).fill(null)
+    };
+    refresh7(filled8, [active8], {...cleanNodeProbe, access:allSkipDone});
+    assert.equal(kvOne(L.recvSent), '0 / 0 / —');
+    assert.equal(kvOne(L.skips), '120 (0–119)');
+    assert(modal().textContent.includes(L.noTx), `${lang}: all-skip done must show no-tx message`);
+    assert(!modal().textContent.includes(L.ignoreIcmp), `${lang}: all-skip done must never claim ignore ICMP`);
+    assert.equal(kvRows(L.missSeq).length, 0);
+    assert.equal(kvRows(L.lossRuns).length, 0);
+    assert.equal(kvRows(L.compare).length, 0);
+    assert.doesNotMatch(modal().textContent, /NaN|undefined/);
+
+    const allSkipDoneDegraded = {...allSkipDone};
+    delete allSkipDoneDegraded.skipped_seq;
+    refresh7(filled8, [active8], {...cleanNodeProbe, access:allSkipDoneDegraded});
+    assert.equal(kvOne(L.recvSent), '0 / 0 / —');
+    assert.equal(kvOne(L.skips), '120');
+    assert(modal().textContent.includes(L.noTx));
+    assert(!modal().textContent.includes(L.ignoreIcmp));
+
+    // 5b. tx_sent:0, skipped:120 with reason:'error' (Stage R1-BE contract).
+    refresh7(filled8, [active8], {...cleanNodeProbe, access:{...allSkipDone, reason:'error'}});
+    assert.equal(kvOne(L.skips), '120 (0–119)');
+    assert(modal().textContent.includes(L.noTx), `${lang}: all-skip error must show no-tx message`);
+    assert(!modal().textContent.includes(L.ignoreIcmp));
+    assert.doesNotMatch(modal().textContent, /NaN|undefined/);
+
+    // 6. Fail-closed when received > tx_sent.
+    refresh7(filled8, [active8], {...cleanNodeProbe, access:{...pureSkipAccess, received:118, history:history([15, 20])}});
+    assert.equal(kvRows(L.recvSent).length, 0, `${lang}: received > tx_sent must fail closed`);
+}
+assertR1FeAccessCases('EN');
 
 // Stage 2A: maskLabel formatting, 2-link / 3-link / 0x00 / legacy JSON compatibility (EN).
 const bt10Links2 = [{...primary8, id:0, unit:0, band:6, verified:1, msi:'primary'},
@@ -627,6 +770,7 @@ assert.equal(maskRowVal('effective_active'), '—');
 assert.doesNotMatch(modal().textContent, /NaN|undefined/);
 
 assertPsMaxGap('CN');
+assertR1FeAccessCases('CN');
 
 assert.equal(mlo({rssi5g:'-81'}).quality_text,'弱');
 host.root = false; tick();

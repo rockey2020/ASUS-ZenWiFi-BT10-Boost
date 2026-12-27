@@ -1845,21 +1845,29 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	}
 	// The two pings run independently. Only compare complete, equal-length
 	// histories. Number from zero to match the BusyBox sequence numbers.
-	function losses(p){
+	function seqRuns(indices){
+		const runs = [];
+		let longest = 0;
+		for(let k=0;k<indices.length;k++){
+			const start = indices[k];
+			let end = start;
+			while(k+1 < indices.length && indices[k+1] === end + 1){ k++; end = indices[k]; }
+			runs.push(start === end ? String(start) : start + "\u2013" + end);
+			longest = Math.max(longest, end - start + 1);
+		}
+		return {runs, longest};
+	}
+	function losses(p, skippedSet){
 		if(!integer(p.sent,120) || !p.sent || !integer(p.received,p.sent) ||
 			!Array.isArray(p.history) || p.history.length !== p.sent ||
 			p.history.some(v => v !== null && !number(v)) ||
 			p.history.filter(number).length !== p.received) return null;
-		const list = [], runs = [];
-		let longest = 0;
+		const list = [];
 		for(let i=0;i<p.sent;i++){
-			if(p.history[i] !== null) continue;
-			const start = i;
-			while(i+1 < p.sent && p.history[i+1] === null) i++;
-			for(let j=start;j<=i;j++) list.push(j);
-			runs.push(start === i ? String(i) : start + "–" + i);
-			longest = Math.max(longest,i-start+1);
+			if(p.history[i] !== null || (skippedSet && skippedSet.has(i))) continue;
+			list.push(i);
 		}
+		const {runs, longest} = seqRuns(list);
 		return {list, longest, runs};
 	}
 	function gaps(box,lost){
@@ -1868,7 +1876,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		row(box,text("缺失段数 / 最长连续缺失","Loss runs / longest"),pair(lost.runs.length,lost.longest));
 	}
 	// Keep the pair denominator separate from loss and power-save counts.
-	function accessTail(box,p,a){
+	function accessTail(box,p,a,skippedSet,skipCount){
 		const sorted = a.history.filter(number).sort((x,y)=>x-y);
 		const p99 = sorted[Math.ceil(sorted.length*0.99)-1];
 		row(box,text("接入 P99 / 峰值","Access P99 / peak"),pair(fmt(p99," ms"),fmt(sorted[sorted.length-1]," ms")));
@@ -1889,13 +1897,16 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			return g && g.sent === subset.length && g.received === subset.filter(number).length &&
 				g.over50 === subset.filter(v=>v!==null && v>50).length;
 		})) return;
-		if(integer(a.ps_max_us,100000) && a.ps_max_us > 0) row(box,text("状态取样至发送最长间隔","Max sample-to-send gap"),a.ps_max_us/1000 + " ms");
+		if(integer(a.ps_max_us,30000000) && a.ps_max_us > 0) row(box,text("\u72b6\u6001\u53d6\u6837\u81f3\u53d1\u9001\u6700\u957f\u95f4\u9694","Max sample-to-send gap"),a.ps_max_us/1000 + " ms");
 		rows.forEach((g,i)=>{
 			row(box,(i ? text("省电开","PS on") : text("省电关","PS off")) + text(" · 应答 / 发送 / 超过 50 ms"," · replies / sent / over 50 ms"),
 				[g.received,g.sent,g.over50].join(" / "));
 		});
 		row(box,text("省电开 / 关 P95","PS on / off P95"),pair(...[a.ps_on,a.ps_off].map(g=>g.received>=20 ? millis(g.p95_us) : "—")));
-		row(box,text("发包前状态未知的次数","Unknown pre-send status"),count(a.ps_history.filter(v=>v===null).length));
+		const skipN = integer(skipCount,a.sent) ? skipCount : 0;
+		const unknownPs = Math.max(0, a.ps_history.filter((v,j)=>v===null && !(skippedSet && skippedSet.has(j))).length -
+			Math.max(0, skipN - (skippedSet ? skippedSet.size : 0)));
+		row(box,text("\u53d1\u5305\u524d\u72b6\u6001\u672a\u77e5\u7684\u6b21\u6570","Unknown pre-send status"),count(unknownPs));
 		add(box,text("按发包前的省电标志分组，至少 20 个应答才显示各组 P95。分组差异不能证明慢包成因。","Grouped by pre-send PS flag. P95 needs 20 replies per group. Association does not establish cause."),hint);
 	}
 	function access(panel,p){
@@ -1910,6 +1921,20 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			running:text("采样中","Sampling"),done:text("完成","Complete"),error:text("测试未完成","Test error"),
 			changed:text("关联变化，停止比较","Association changed, comparison unavailable")};
 		row(box,text("接入状态","Access status"),Object.prototype.hasOwnProperty.call(why,a.reason) ? why[a.reason] : unknown);
+		if(a.reason === "error" && integer(a.sent,120) && a.sent > 0 && a.tx_sent === 0 && a.skipped === a.sent){
+			const errSkipped = new Set();
+			if(Array.isArray(a.skipped_seq)){
+				a.skipped_seq.forEach(idx => {
+					if(Number.isInteger(idx) && idx >= 0 && idx < a.sent && (!Array.isArray(a.history) || a.history[idx] === null))
+						errSkipped.add(idx);
+				});
+			}
+			const errRuns = errSkipped.size === a.skipped ? seqRuns(Array.from(errSkipped).sort((x,y)=>x-y)).runs : [];
+			row(box,text("\u672c\u673a\u6297\u5c16\u5cf0\u8df3\u62cd","Local spike-guard skips"),
+				errRuns.length ? a.skipped + " (" + errRuns.join(", ") + ")" : String(a.skipped));
+			add(box,text("\u672c\u673a\u672a\u53d1\u51fa\u63a5\u5165\u63a2\u6d4b\u5305\uff0c\u65e0\u6cd5\u6bd4\u8f83\u3002","No client probes transmitted; cannot compare."),hint);
+			return;
+		}
 		if(!["running","done"].includes(a.reason)) return;
 		const dbm = signal(a.rssi_dbm);
 		row(box,text("频段 / 信号","Band / RSSI"),pair(integer(a.unit,2) ? ["6","5","2.4"][a.unit] + " GHz" : "—",
@@ -1922,20 +1947,49 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		}
 		row(box,text("末次省电 / 出现次数 / 采样数","Last PS / flagged / samples"),[state(a.ps),count(a.ps_samples),count(a.samples)].join(" / "));
 		row(box,text("终端 APSD","Client APSD") + " · BE / BK / VI / VO",integer(a.apsd,15) ? [0,1,2,3].map(i=>state((a.apsd>>i)&1)).join(" / ") : "—");
+		if(integer(a.roam_count,120) && a.roam_count > 0)
+			row(box,text("\u671f\u95f4\u6f2b\u6e38\u6b21\u6570","Roams during test"),count(a.roam_count));
 		if(a.reason !== "done") return;
-		const other = losses(a);
+		if(!integer(a.sent,120) || !a.sent || !Array.isArray(a.history) || a.history.length !== a.sent) return;
+		const hasSkipSplit = integer(a.tx_sent,a.sent) && integer(a.skipped,a.sent) && a.tx_sent + a.skipped === a.sent;
+		const effSent = hasSkipSplit ? a.tx_sent : a.sent;
+		const skipCount = hasSkipSplit ? a.skipped : 0;
+		if(!integer(a.received,effSent)) return;
+		const skippedSet = new Set();
+		if(skipCount > 0 && Array.isArray(a.skipped_seq)){
+			a.skipped_seq.forEach(idx => {
+				if(Number.isInteger(idx) && idx >= 0 && idx < a.history.length && a.history[idx] === null)
+					skippedSet.add(idx);
+			});
+			if(skippedSet.size > skipCount) skippedSet.clear();
+		}
+		const zeroRealLoss = skipCount > 0 && a.received === effSent;
+		const exactLossSlots = !skipCount || skippedSet.size === skipCount || zeroRealLoss;
+		const other = losses(a, skippedSet);
 		if(!other) return;
-		row(box,text("接入应答 / 发送 / P95","Access received / sent / P95"),[a.received,a.sent,a.received && integer(a.p95_us) ? a.p95_us/1000 + " ms" : "—"].join(" / "));
-		gaps(box,other);
+		const realLoss = zeroRealLoss ? {list:[], longest:0, runs:[]} : (exactLossSlots ? other : null);
+		row(box,text("\u63a5\u5165\u5e94\u7b54 / \u53d1\u9001 / P95","Access received / sent / P95"),[a.received,effSent,a.received && integer(a.p95_us) ? a.p95_us/1000 + " ms" : "\u2014"].join(" / "));
+		if(skipCount > 0){
+			const skipRuns = skippedSet.size === skipCount ? seqRuns(Array.from(skippedSet).sort((x,y)=>x-y)).runs : [];
+			row(box,text("\u672c\u673a\u6297\u5c16\u5cf0\u8df3\u62cd","Local spike-guard skips"),
+				skipRuns.length ? skipCount + " (" + skipRuns.join(", ") + ")" : String(skipCount));
+		}
+		gaps(box,realLoss);
+		if(!effSent){
+			add(box,text("\u672c\u673a\u672a\u53d1\u51fa\u63a5\u5165\u63a2\u6d4b\u5305\uff0c\u65e0\u6cd5\u6bd4\u8f83\u3002","No client probes transmitted; cannot compare."),hint);
+			return;
+		}
 		if(!a.received){
 			add(box,text("终端可能不响应 ICMP，无法比较。","The client may ignore ICMP. Comparison unavailable."),hint);
 			return;
 		}
 		if(p.error || !lost || !p.received || p.sent !== 120 || p.sent !== a.sent || !integer(p.start_uptime) || p.start_uptime > p.uptime) return;
-		accessTail(box,p,a);
-		const shared = lost.list.filter(i => other.list.includes(i));
+		accessTail(box,p,a,skippedSet,skipCount);
+		if(!realLoss) return;
+		const shared = lost.list.filter(i => realLoss.list.includes(i));
+		if(!shared.length && !lost.list.length && !realLoss.list.length) return;
 		row(box,text("两路均缺失 / 仅节点 / 仅终端","Missing on both / node only / client only"),
-			[shared.length,lost.list.length-shared.length,other.list.length-shared.length].join(" / "));
+			[shared.length,lost.list.length-shared.length,realLoss.list.length-shared.length].join(" / "));
 		add(box,text("按相同序号近似对齐，无法据此确定丢包原因。","Sequence numbers align approximately. Overlap cannot identify a cause."),hint);
 	}
 	function diagnostics(view, data, ok){

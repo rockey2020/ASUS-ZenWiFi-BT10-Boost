@@ -205,6 +205,17 @@ const endSkipped = {
     ],
     access:skippedAccess
 };
+const skippedSeqAccess = {
+    reason:'done', sent:120, tx_sent:117, skipped:3, skipped_seq:[15,20,21], received:117,
+    ps_max_us:650000, max_late_us:1200000, roam_count:2,
+    history:Array.from({length:120}, (_,i) => [15,20,21].includes(i) ? null : 2.5),
+    ps_history:Array.from({length:120}, (_,i) => [15,20,21].includes(i) ? null : (i % 2))
+};
+const allSkippedErrorAccess = {
+    reason:'error', sent:120, tx_sent:0, skipped:120,
+    skipped_seq:Array.from({length:120}, (_,i) => i), received:0,
+    history:Array(120).fill(null), ps_history:Array(120).fill(null)
+};
 function withProbe() {
     const t = lab();
     t.run(true);
@@ -213,6 +224,8 @@ function withProbe() {
     return t;
 }
 for (const [change, pattern] of [[{}, /New access and backhaul/], [endSkipped, /New access and backhaul/],
+    [{access:skippedSeqAccess}, /New access and backhaul/],
+    [{access:allSkippedErrorAccess}, /Access data incomplete/],
     [{access:null},/Access data incomplete/],
     [{received:120},/unconfirmed/],[{start_uptime:1000},/unconfirmed/],[{mac:second},/unconfirmed/],
     [{error:1},/unconfirmed/],[{uptime:1110},/unconfirmed/]]) {
