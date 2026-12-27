@@ -1365,7 +1365,7 @@ set_default_affinity_Archer_NRCPUS4()
 #   CPU0 (1): ENET + wl2 (2.4 GHz) + crossbow_socket[2] + wl2-kthrd / xbow_wlan_2_fwq
 #   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + dhd0_dpc / dhd_rxf / xbow_wlan_0_fwq
 #   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd / xbow_wlan_1_fwq
-#   CPU3 (8): bcm_archer_us (kernel pinned) + crossbow_socket[4] (GDX) / [3]
+#   CPU3 (8): crossbow_socket[4] (GDX) / [3] + tri-band Wi-Fi RPS offload (bcm_archer_us uses kernel default affinity)
 bt10_radio_cpu()
 {
     if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
@@ -1494,6 +1494,26 @@ extra_cpu_for_xBow()
 	fi
 }
 
+bt10_set_wifi_rps()
+{
+    local net_path dev rps_mask rps_file
+
+    for net_path in /sys/class/net/*; do
+        [ -e "$net_path" ] || continue
+        dev=${net_path##*/}
+        case "$dev" in
+            wl0|wl0.[0-9]*|wl0[0-9]*|wds0|wds0.[0-9]*|wds0[0-9]*) rps_mask=8 ;;
+            wl1|wl1.[0-9]*|wl1[0-9]*|wds1|wds1.[0-9]*|wds1[0-9]*) rps_mask=c ;;
+            wl2|wl2.[0-9]*|wl2[0-9]*|wds2|wds2.[0-9]*|wds2[0-9]*) rps_mask=9 ;;
+            *) continue ;;
+        esac
+        rps_file="$net_path/queues/rx-0/rps_cpus"
+        if [ -w "$rps_file" ]; then
+            echo "$rps_mask" > "$rps_file" 2>/dev/null || true
+        fi
+    done
+}
+
 # All SDK housekeeping processes:                      CPU0
 # All processes/interrupts related to Internal WiFi#0: CPU1
 # All processes/interrupts related to Internal WiFi#1: CPU2
@@ -1524,7 +1544,11 @@ set_default_affinity_priority_xBow()
 
         # /* bind WLAN processes to CPU{x} */
         affinity=$((1 << cpu))
-        priority=5
+        if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
+            priority=4
+        else
+            priority=5
+        fi
         for ctl_item in $WLDRV_PROC_LIST
         do
             proc_name=$(get_process_name $ctl_item $radio);
@@ -1592,6 +1616,10 @@ set_default_affinity_priority_xBow()
 
     if [ -n "$CROSSBOWFOL" -a -n "$CROSSBOWSPC" ]; then
 	    extra_cpu_for_xBow
+    fi
+
+    if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
+        bt10_set_wifi_rps
     fi
 
     # Set xbow_socket affinities but can't do it here, because these are

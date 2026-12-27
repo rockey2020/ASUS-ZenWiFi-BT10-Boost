@@ -26,7 +26,15 @@ def production(lib=None):
     keys = ['wl0_chanspec', 'wl1_chanspec', 'wl2_chanspec', 'wl0_bw', 'wl1_bw', 'wl2_bw',
             'smart_haul_enable', 'smarthaul_enable', 'bt10_bh_qos', 'acs_version',
             'qos_enable', 'qos_type', 'qos_obw', 'qos_ibw', 'restore_defaults', 'nvramver']
-    keys += ['bt10_radio_rev', 'wl0_acs_chan_dwell_time', 'wl0_acs_chan_flop_period', 'wl0_acs_ci_scan_timer', 'wl0_acs_ignore_txfail', 'wl0_acs_ignore_txfail_on_far_sta', 'wl1_acs_chan_dwell_time', 'wl1_acs_chan_flop_period', 'wl1_acs_ci_scan_timer', 'wl1_acs_ignore_txfail', 'wl1_acs_ignore_txfail_on_far_sta', 'wl0_dtim', 'wl0_wme_apsd', 'wl0_frameburst', 'wl0_mbo_enable', 'wl1_dtim', 'wl1_wme_apsd', 'wl1_frameburst', 'wl1_mbo_enable']
+    keys += ['bt10_radio_rev', 'wl0_acs_chan_dwell_time', 'wl0_acs_chan_flop_period',
+             'wl0_acs_ci_scan_timer', 'wl0_acs_cs_scan_timer', 'wl0_acs_ci_scan_timeout',
+             'wl0_acs_ignore_txfail', 'wl0_acs_ignore_txfail_on_far_sta',
+             'wl1_acs_chan_dwell_time', 'wl1_acs_chan_flop_period',
+             'wl1_acs_ci_scan_timer', 'wl1_acs_cs_scan_timer', 'wl1_acs_ci_scan_timeout',
+             'wl1_acs_ignore_txfail', 'wl1_acs_ignore_txfail_on_far_sta',
+             'wl2_acs_cs_scan_timer', 'wl2_acs_ci_scan_timeout', 'wl2_acs_ignore_txfail',
+             'wl0_dtim', 'wl0_wme_apsd', 'wl0_frameburst', 'wl0_mbo_enable',
+             'wl1_dtim', 'wl1_wme_apsd', 'wl1_frameburst', 'wl1_mbo_enable']
     # Ignore the earlier non-Broadcom bandwidth profile.
     bcm = defaults[defaults.index('{ "wl_nmode_x"'):]
     entries = [re.search(r'\{ "' + key + r'", (.*?), CKN_',
@@ -72,7 +80,7 @@ HARNESS = r"""
 #define logmessage(...) (++logs)
 #define safe_atoi atoi
 static int logs, used, fail_write;
-static char keys[64][64], values[64][128];
+static char keys[128][64], values[128][128];
 static int index_of(const char *key) {
     for (int i = 0; i < used; ++i) if (!strcmp(keys[i], key)) return i;
     return used;
@@ -84,7 +92,7 @@ static char *nvram_get(const char *key) {
 static int nvram_set(const char *key, const char *val) {
     int i = index_of(key);
     if (fail_write) return -1;
-    assert(i < 64 && strlen(key) < 64 && strlen(val) < 128);
+    assert(i < 128 && strlen(key) < 64 && strlen(val) < 128);
     if (i == used) strcpy(keys[used++], key);
     strcpy(values[i], val);
     return 0;
@@ -176,6 +184,10 @@ static void test_upgrade(void) {
     assert(nvram_match("smart_haul_enable","0"));
     assert(nvram_match("qos_enable","1") && nvram_match("qos_type","1"));
     assert(nvram_match("wl0_wme_apsd","on") && nvram_match("wl1_dtim","1"));
+    assert(nvram_match("wl0_acs_ci_scan_timer","20") && nvram_match("wl1_acs_ci_scan_timer","20"));
+    assert(nvram_match("wl0_acs_ignore_txfail","1") && nvram_match("wl1_acs_ignore_txfail","1") && nvram_match("wl2_acs_ignore_txfail","1"));
+    assert(nvram_match("wl0_acs_cs_scan_timer","0") && nvram_match("wl1_acs_cs_scan_timer","0") && nvram_match("wl2_acs_cs_scan_timer","0"));
+    assert(nvram_match("wl0_acs_ci_scan_timeout","0") && nvram_match("wl1_acs_ci_scan_timeout","0") && nvram_match("wl2_acs_ci_scan_timeout","0"));
     for (int i=0;i<5;i++) {
         used=0;
         nvram_set("wl0_chanspec",i==1?"6g37/320-2":"0");
@@ -277,6 +289,24 @@ static void test_radio(void) {
     }
     status = 7;
     assert(start_acsd() == 7 && logs == 2 && starts == 5 && stops == 5 && reset_exclusions == 5);
+    /* Verify bt10_acsd_guard tri-band runtime off-channel scan & TXFAIL protection */
+    status = 0;
+    nvram_set("acsd_ctrl","0");
+    nvram_set("wl0_acs_ignore_txfail","0"); nvram_set("wl1_acs_ignore_txfail",""); nvram_set("wl2_acs_ignore_txfail","0");
+    nvram_set("wl0_acs_cs_scan_timer","900"); nvram_set("wl1_acs_cs_scan_timer","600"); nvram_set("wl2_acs_cs_scan_timer","");
+    nvram_set("wl0_acs_ci_scan_timeout","300"); nvram_set("wl1_acs_ci_scan_timeout","900"); nvram_set("wl2_acs_ci_scan_timeout","120");
+    assert(start_acsd() == 0 && logs == 2);
+    assert(nvram_match("wl0_acs_ignore_txfail","1") && nvram_match("wl1_acs_ignore_txfail","1") && nvram_match("wl2_acs_ignore_txfail","1"));
+    assert(nvram_match("wl0_acs_cs_scan_timer","0") && nvram_match("wl1_acs_cs_scan_timer","600") && nvram_match("wl2_acs_cs_scan_timer","0"));
+    assert(nvram_match("wl0_acs_ci_scan_timeout","0") && nvram_match("wl1_acs_ci_scan_timeout","0") && nvram_match("wl2_acs_ci_scan_timeout","120"));
+    /* acsd_ctrl=1 must bypass bt10_acsd_guard completely */
+    nvram_set("acsd_ctrl","1");
+    nvram_set("wl0_acs_ignore_txfail","0");
+    nvram_set("wl0_acs_cs_scan_timer","900");
+    nvram_set("wl0_acs_ci_scan_timeout","300");
+    assert(start_acsd() == 0 && logs == 2);
+    assert(nvram_match("wl0_acs_ignore_txfail","0") && nvram_match("wl0_acs_cs_scan_timer","900") && nvram_match("wl0_acs_ci_scan_timeout","300"));
+    nvram_set("acsd_ctrl","0");
 }
 static void test_sync(void) {
     nvram_set("w_Setting","1"); nvram_set("lan_state_t","2");

@@ -534,6 +534,61 @@ static void bt10_diag_clients_round1(FILE *out, struct bdc_state *st,
 	free(body);
 }
 
+static void bt10_diag_band_clients(FILE *out, const struct bdc_entry *cur, unsigned n_cur,
+                                   const struct bdc_delta_row *rows, unsigned active) __attribute__((noinline));
+static void bt10_diag_band_clients(FILE *out, const struct bdc_entry *cur, unsigned n_cur,
+                                   const struct bdc_delta_row *rows, unsigned active)
+{
+	static struct {
+		unsigned total[3];
+		unsigned act[3];
+		unsigned ps[3];
+		double tx_mbps[3];
+		double rx_mbps[3];
+		unsigned long long tx_ok[3];
+		unsigned long long tx_ret[3];
+		unsigned long long tx_exh[3];
+	} agg;
+	static const char *const bands[3] = {"6", "5", "2.4"};
+
+	if (!out)
+		return;
+	memset(&agg, 0, sizeof(agg));
+	if (n_cur > BDC_MAX_SNAP)
+		n_cur = BDC_MAX_SNAP;
+	if (active > BDC_MAX_SNAP)
+		active = BDC_MAX_SNAP;
+	for (unsigned i = 0; cur && i < n_cur; i++) {
+		int u = cur[i].unit;
+		if (u < 0 || u >= 3)
+			continue;
+		agg.total[(unsigned)u]++;
+		if (cur[i].ps)
+			agg.ps[(unsigned)u]++;
+	}
+	for (unsigned i = 0; rows && i < active; i++) {
+		const struct bdc_delta_row *r = &rows[i];
+		if (!r->cur || r->dt_ms <= 0)
+			continue;
+		int u = r->cur->unit;
+		if (u < 0 || u >= 3)
+			continue;
+		agg.act[(unsigned)u]++;
+		agg.tx_mbps[(unsigned)u] += r->dtx_b * 0.008 / r->dt_ms;
+		agg.rx_mbps[(unsigned)u] += r->drx_b * 0.008 / r->dt_ms;
+		agg.tx_ok[(unsigned)u] += r->dtx_ok;
+		agg.tx_ret[(unsigned)u] += r->dtx_ret;
+		agg.tx_exh[(unsigned)u] += r->dtx_exh;
+	}
+	for (unsigned u = 0; u < 3; u++) {
+		fprintf(out,
+			"BAND_CLIENTS unit=%u band=%s total=%u active=%u ps=%u"
+			" tx_mbps=%.3f rx_mbps=%.3f tx_ok=%llu tx_ret=%llu tx_exh=%llu\n",
+			u, bands[u], agg.total[u], agg.act[u], agg.ps[u],
+			agg.tx_mbps[u], agg.rx_mbps[u], agg.tx_ok[u], agg.tx_ret[u], agg.tx_exh[u]);
+	}
+}
+
 static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
                                      const unsigned char (*excl)[6], unsigned n_excl) __attribute__((noinline));
 static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
@@ -627,6 +682,7 @@ static void bt10_diag_clients_round3(FILE *out, const struct bdc_state *st,
 		window_ms, ifaces, matched, active, shown, excluded, truncated);
 	if (body && used)
 		fwrite(body, 1, used, out);
+	bt10_diag_band_clients(out, cur, n_cur, rows, active);
 	free(body);
 	free(rows);
 }

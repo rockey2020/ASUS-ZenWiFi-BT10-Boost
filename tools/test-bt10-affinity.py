@@ -367,9 +367,9 @@ class Lab(unittest.TestCase):
                  "get_interrupt_nv_name", "get_interrupt_name", "get_process_name",
                  "bt10_radio_cpu", "getIntrNum", "bt10_irq_equal",
                  "setIntrAffinity", "set_xBow_socket_affinity", "extra_cpu_for_xBow",
-                 "set_default_affinity_priority_xBow")
+                 "bt10_set_wifi_rps", "set_default_affinity_priority_xBow")
         script = "\n".join(re.search(r"^"+fn+r"\(\)\s*\{.*?^\}", aff, re.M|re.S).group()
-                           for fn in names).replace("/proc/", "./")
+                           for fn in names).replace("/proc/", "./").replace("/sys/class/net", "./net")
         script += r"""
 WL_AFFINITY_MODEL=BT10
 WL_INTF_LIST="0 1 2"
@@ -405,15 +405,53 @@ getPidByName() {
 extra_cpu_for_xBow
 [ "$extra_cpu_affinity" = 4 ] && [ "$xbow_fwq_unit" = 1 ] || exit 16
 
-# Verify [P1-1] dhd_rxf fallback binds CPU1 (mask 2) + RT prio 5 ONLY on DHD radio 0
+# Verify [P1-1] + [2026.16] WLDRV_PROC_LIST & dhd_rxf bind CPU + RT prio 4 on BT10 4-core
+# (strictly below ksoftirqd/bcmsw_rx prio 5, above xbow_fwq/stq prio 1), and non-BT10 stays 5.
 (
+    WLDRV_PROC_LIST="dhd wl"
+    getPidByName() {
+        case "$1" in
+            dhd0_dpc) echo 1100 ;;
+            dhd_rxf) echo 4321 ;;
+            wl1-kthrd) echo 1101 ;;
+            wl2-kthrd) echo 1102 ;;
+            *) echo 0 ;;
+        esac
+    }
     setProcAffinity() { echo "aff:$2:$3:$4" >> proc_log; }
     setProcPriority() { echo "prio:$2:$3:$4" >> proc_log; }
     set_xBow_socket_affinity() { :; }
     set_default_affinity_priority_xBow
     wait
 )
-[ "$(cat proc_log)" = "$(printf 'aff:dhd_rxf:4321:2\nprio:dhd_rxf:4321:5')" ] || exit 17
+[ "$(cat proc_log)" = "$(printf 'aff:dhd0_dpc:1100:2\nprio:dhd0_dpc:1100:4\naff:dhd_rxf:4321:2\nprio:dhd_rxf:4321:4\naff:wl1-kthrd:1101:4\nprio:wl1-kthrd:1101:4\naff:wl2-kthrd:1102:1\nprio:wl2-kthrd:1102:4')" ] || exit 17
+
+# Verify non-BT10 keeps priority=5 and skips bt10_set_wifi_rps
+(
+    WL_AFFINITY_MODEL=OTHER
+    WLDRV_PROC_LIST="wl"
+    getPidByName() { [ "$1" = "wl1-kthrd" ] && echo 2201 || echo 0; }
+    setProcAffinity() { echo "aff:$2:$3:$4" >> proc_other; }
+    setProcPriority() { echo "prio:$2:$3:$4" >> proc_other; }
+    set_xBow_socket_affinity() { :; }
+    set_default_affinity_priority_xBow
+    wait
+)
+[ "$(cat proc_other)" = "$(printf 'aff:wl1-kthrd:2201:4\nprio:wl1-kthrd:2201:5')" ] || exit 60
+
+# Verify bt10_set_wifi_rps writes 8/c/9 for wl0/wl1/wl2 + wds0/wds1/wds2 and ignores others
+[ "$(cat net/wl0/queues/rx-0/rps_cpus)" = "8" ] || exit 61
+[ "$(cat net/wl0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 62
+[ "$(cat net/wds0.0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 63
+[ "$(cat net/wl1/queues/rx-0/rps_cpus)" = "c" ] || exit 64
+[ "$(cat net/wl1.1/queues/rx-0/rps_cpus)" = "c" ] || exit 65
+[ "$(cat net/wds1.0.1/queues/rx-0/rps_cpus)" = "c" ] || exit 66
+[ "$(cat net/wl2/queues/rx-0/rps_cpus)" = "9" ] || exit 67
+[ "$(cat net/wl2.1/queues/rx-0/rps_cpus)" = "9" ] || exit 68
+[ "$(cat net/wds2.0.1/queues/rx-0/rps_cpus)" = "9" ] || exit 69
+[ "$(cat net/eth0/queues/rx-0/rps_cpus)" = "0" ] || exit 70
+[ "$(cat net/wl3/queues/rx-0/rps_cpus)" = "0" ] || exit 71
+[ "$(cat net/wl0foo/queues/rx-0/rps_cpus)" = "0" ] || exit 72
 
 echo 00000002 > irq/36/effective_affinity
 echo 00000004 > irq/37/effective_affinity
@@ -613,6 +651,11 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
             p = self.d / "irq" / str(n) / "smp_affinity"
             p.parent.mkdir(parents=True)
             p.write_text("8\n")
+        for dev in ("wl0", "wl0.1", "wds0.0.1", "wl1", "wl1.1", "wds1.0.1",
+                    "wl2", "wl2.1", "wds2.0.1", "eth0", "wl3", "wl0foo"):
+            rp = self.d / "net" / dev / "queues/rx-0/rps_cpus"
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text("0\n")
         # Real BCM6766 /proc/interrupts format with :<hwirq> suffix from archer_gpl.c
         (self.d / "interrupts").write_text(
             "           CPU0       CPU1       CPU2       CPU3\n"
@@ -636,6 +679,168 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
 
     def test_irq(self):
         self.interrupts()
+
+    def test_lan_rps_and_pspretend(self):
+        lan = (ROOT / "asuswrt/release/src/router/rc/lan.c").read_text(encoding="latin1")
+        self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget", "384", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget_usecs", "2000", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);', lan)
+        self.assertEqual(lan.count("bt10_vif_pspretend(ifname, unit, subunit);"), 2)
+        self.assertEqual(lan.count("bt10_apply_all_wifi_rps();"), 3)
+        self.assertEqual(lan.count("bt10_apply_wifi_rps(interface);"), 1)
+        p0 = lan.index("static void bt10_vif_pspretend(")
+        p1 = lan.index("\n#endif\n", p0)
+        chunk = lan[p0:p1]
+        self.assertNotIn("nvram_set", chunk)
+        self.assertNotIn("nvram_unset", chunk)
+        self.assertNotIn("nvram_commit", chunk)
+        chunk_test = chunk.replace("/sys/class/net", "./sysnet")
+        code = r'''
+#include <assert.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define WLC_GET_INSTANCE 14
+static int re_mode, radio_off[3], bss_off[3], cur_val[3][16], set_cnt[3][16], get_cnt[3][16];
+static const char *primary_mode[3] = {"ap", "ap", "ap"};
+static const char *vif_mode[3] = {"ap", "ap", "ap"};
+static const char *vif_enabled[3] = {"1", "1", "1"};
+static const char *vifs_list[3] = {"wl0.1 wl0.2", "wl1.1", "wl2.1"};
+static const char *bh_list = "wl0.2";
+static const char *sta_phy = "wl0 wl1 wl2";
+static const char *override_key = NULL, *override_val = NULL;
+static char *nvram_get(const char *k) {
+    if (override_key && !strcmp(k, override_key)) return (char *)override_val;
+    if (!strcmp(k, "re_mode")) return re_mode ? "1" : "0";
+    if (!strcmp(k, "apg_br0_bh_wlifnames")) return (char *)bh_list;
+    if (!strcmp(k, "sta_phy_ifnames")) return (char *)sta_phy;
+    for (int u = 0; u < 3; u++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "wl%d_radio", u);
+        if (!strcmp(k, buf)) return radio_off[u] ? "0" : "1";
+        snprintf(buf, sizeof(buf), "wl%d_bss_enabled", u);
+        if (!strcmp(k, buf)) return bss_off[u] ? "0" : "1";
+        snprintf(buf, sizeof(buf), "wl%d_mode", u);
+        if (!strcmp(k, buf)) return (char *)primary_mode[u];
+        snprintf(buf, sizeof(buf), "wl%d_vifs", u);
+        if (!strcmp(k, buf)) return (char *)vifs_list[u];
+        for (int b = 1; b <= 2; b++) {
+            snprintf(buf, sizeof(buf), "wl%d.%d_bss_enabled", u, b);
+            if (!strcmp(k, buf)) return (char *)vif_enabled[u];
+            snprintf(buf, sizeof(buf), "wl%d.%d_mode", u, b);
+            if (!strcmp(k, buf)) return (char *)vif_mode[u];
+        }
+    }
+    return NULL;
+}
+#define nvram_safe_get(k) (nvram_get(k) ?: "")
+#define nvram_match(k, v) (!strcmp(nvram_safe_get(k), v))
+static int find_in_list(const char *hay, const char *needle) {
+    const char *p = strstr(hay, needle);
+    size_t n = strlen(needle);
+    return p && (p == hay || p[-1] == ' ') && (!p[n] || p[n] == ' ');
+}
+static int wl_ioctl(char *dev, int cmd, void *p, int len) {
+    assert(cmd == WLC_GET_INSTANCE && len == sizeof(int));
+    if (strncmp(dev, "wl", 2) || dev[2] < '0' || dev[2] > '2') return -1;
+    *(int *)p = dev[2] - '0';
+    return 0;
+}
+static int wl_bssiovar_get(char *dev, char *key, int idx, void *p, int len) {
+    int u = dev[2] - '0';
+    assert(!strcmp(key, "pspretend_retry_limit") && len == sizeof(int) && u >= 0 && u <= 2 && idx >= 0 && idx <= 15);
+    get_cnt[u][idx]++;
+    *(int *)p = cur_val[u][idx];
+    return 0;
+}
+static int wl_bssiovar_setint(char *dev, char *key, int idx, int val) {
+    int u = dev[2] - '0';
+    assert(!strcmp(key, "pspretend_retry_limit") && val == 5 && u >= 0 && u <= 2 && idx >= 0 && idx <= 15);
+    set_cnt[u][idx]++;
+    cur_val[u][idx] = val;
+    return 0;
+}
+static int f_write_string(const char *path, const char *val, unsigned flags, unsigned cmode) {
+    (void)flags; (void)cmode;
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fputs(val, f);
+    fclose(f);
+    return 0;
+}
+''' + chunk_test + r'''
+static void assert_rps(const char *dev, const char *expect) {
+    char p[128], buf[16] = {0};
+    snprintf(p, sizeof(p), "./sysnet/%s/queues/rx-0/rps_cpus", dev);
+    FILE *f = fopen(p, "r");
+    assert(f && fgets(buf, sizeof(buf), f));
+    fclose(f);
+    assert(!strcmp(buf, expect));
+}
+int main(void) {
+    /* 1. RPS mapping + illegal interface name rejection */
+    bt10_apply_all_wifi_rps();
+    assert_rps("wl0", "8"); assert_rps("wl0.1", "8"); assert_rps("wds0.0.1", "8");
+    assert_rps("wl1", "c"); assert_rps("wl1.1", "c"); assert_rps("wds1.0.1", "c");
+    assert_rps("wl2", "9"); assert_rps("wl2.1", "9"); assert_rps("wds2.0.1", "9");
+    assert_rps("eth0", "0"); assert_rps("wl3", "0"); assert_rps("wl0foo", "0");
+    assert_rps("wds0bar", "0");
+    bt10_apply_wifi_rps(NULL);
+    bt10_apply_wifi_rps("../wl0");
+    bt10_apply_wifi_rps("wl0..1");
+    bt10_apply_wifi_rps("wl0;id");
+    bt10_apply_wifi_rps("wl0.12345678901234");
+    /* 2. CAP tri-band primary + fronthaul AP VIFs upgraded 0 -> 5; backhaul wl0.2 skipped */
+    bt10_vif_pspretend("wl0", 0, -1);
+    bt10_vif_pspretend("wl1", 1, -1);
+    bt10_vif_pspretend("wl2", 2, -1);
+    assert(cur_val[0][0] == 5 && cur_val[0][1] == 5 && cur_val[0][2] == 0 && get_cnt[0][2] == 0);
+    assert(cur_val[1][0] == 5 && cur_val[1][1] == 5);
+    assert(cur_val[2][0] == 5 && cur_val[2][1] == 5);
+    /* 3. RE mode: primary STA/WET/PSR/PSTA/empty-in-sta_phy STRICTLY skips b==0 (0 gets/sets),
+     * while RE fronthaul AP VIFs (wl0.1, wl1.1, wl2.1) ARE still guarded 0 -> 5! */
+    memset(cur_val, 0, sizeof(cur_val));
+    memset(set_cnt, 0, sizeof(set_cnt));
+    memset(get_cnt, 0, sizeof(get_cnt));
+    re_mode = 1;
+    primary_mode[0] = "wet"; primary_mode[1] = "sta"; primary_mode[2] = "";
+    bt10_vif_pspretend("wl0", 0, -1);
+    bt10_vif_pspretend("wl1", 1, -1);
+    bt10_vif_pspretend("wl2", 2, -1);
+    assert(get_cnt[0][0] == 0 && set_cnt[0][0] == 0 && cur_val[0][1] == 5);
+    assert(get_cnt[1][0] == 0 && set_cnt[1][0] == 0 && cur_val[1][1] == 5);
+    assert(get_cnt[2][0] == 0 && set_cnt[2][0] == 0 && cur_val[2][1] == 5);
+    /* 4. Explicit non-5 user override respected; explicit "5" allowed; non-zero driver preserved */
+    memset(cur_val, 0, sizeof(cur_val));
+    memset(set_cnt, 0, sizeof(set_cnt));
+    override_key = "wl1.1_pspretend_retry_limit"; override_val = "0";
+    bt10_vif_pspretend("wl1.1", 1, 1);
+    assert(set_cnt[1][1] == 0 && cur_val[1][1] == 0);
+    override_val = "5";
+    bt10_vif_pspretend("wl1.1", 1, 1);
+    assert(set_cnt[1][1] == 1 && cur_val[1][1] == 5);
+    override_key = NULL; override_val = NULL;
+    cur_val[2][1] = 3; set_cnt[2][1] = 0;
+    bt10_vif_pspretend("wl2.1", 2, 1);
+    assert(set_cnt[2][1] == 0 && cur_val[2][1] == 3);
+    puts("PASS lan.c RPS mapping/validation and tri-band pspretend_retry_limit guard");
+    return 0;
+}
+'''
+        for dev in ("wl0", "wl0.1", "wds0.0.1", "wl1", "wl1.1", "wds1.0.1",
+                    "wl2", "wl2.1", "wds2.0.1", "eth0", "wl3", "wl0foo", "wds0bar"):
+            rp = self.d / "sysnet" / dev / "queues/rx-0/rps_cpus"
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text("0")
+        src = self.d / "lan_guard.c"
+        src.write_text(code)
+        cc = shlex.split(os.getenv("CC", "cc"))
+        subprocess.run([*cc, "-std=gnu99", "-Wall", "-Wextra", "-Werror", "-O2",
+                        str(src), "-o", "lan_guard"], cwd=self.d, check=True)
+        subprocess.run(["./lan_guard"], cwd=self.d, check=True)
 
     @unittest.skipUnless(HAVE_ARM, "set QEMU_ARM and BT10_ROOTFS")
     def test_arm_irq(self):

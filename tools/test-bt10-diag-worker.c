@@ -637,7 +637,9 @@ static void check_case(const char *state,const char *must,const char *exclude)
         assert(strstr(s,"=== sample 3/3") && strstr(s,"ACCESS source=http_peer unit=0 bss=1"));
         assert(strstr(s,"SELECT u=2") && strstr(s,"peer_class=zero") && strstr(s,"history_unit=ms"));
         assert(strstr(s,"BHD node mac=") && strstr(s,"BHD down dev=") && strstr(s,"retry_pct=20.000"));
-        assert(strstr(s,"tx_mbps=1.000000") && strstr(s,"SOFTNET_DELTA") && strstr(s,"bgnoise=-89"));
+        assert(strstr(s,"tx_mbps=1.000000") && strstr(s,"SOFTNET_DELTA") &&
+               strstr(s,"SOFTNET_DELTA_CPU drops=") && strstr(s," squeeze=") &&
+               strstr(s,"pspretend_retry_limit=") && strstr(s,"bgnoise=-89"));
         if(getenv("BT10_EXAMPLE")) puts(s);
     }
     json_object_put(o);
@@ -952,6 +954,9 @@ int main(void)
                strstr(s,"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=3 matched=3 active=2 shown=2 excluded_bh=2 truncated=0") &&
                strstr(s,"CLIENT_DELTA dev=wl0 br=br0 ea=02:22:33:44:55:10") &&
                strstr(s,"CLIENT_DELTA dev=wl1.1 br=br52 ea=02:22:33:44:55:01") &&
+               strstr(s,"BAND_CLIENTS unit=0 band=6 total=1 active=1 ps=0 tx_mbps=2.000 rx_mbps=0.400 tx_ok=240 tx_ret=24 tx_exh=0\n") &&
+               strstr(s,"BAND_CLIENTS unit=1 band=5 total=2 active=1 ps=0 tx_mbps=0.800 rx_mbps=0.400 tx_ok=240 tx_ret=24 tx_exh=0\n") &&
+               strstr(s,"BAND_CLIENTS unit=2 band=2.4 total=0 active=0 ps=0 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n") &&
                !strstr(s,"CLIENT_DELTA dev=wl1.1 br=br52 ea=02:22:33:44:55:02"));
         json_object_put(o);
 
@@ -1503,7 +1508,8 @@ int main(void)
             assert(!strstr(abuf,"AP dev=wl0 ") &&
                    !strstr(abuf,"CCA unit=0 unavailable") &&
                    strstr(abuf,"CCA unit=0 ctrl_chanspec=0x0000 stamp=1 acc_ms=100 bgnoise=-89") &&
-                   strstr(abuf,"AP dev=wl0.1 "));
+                   strstr(abuf,"AP dev=wl0.1 ") &&
+                   strstr(abuf,"pspretend_retry_limit=1"));
             assert(strstr(abuf,"CCA unit=0") < strstr(abuf,"AP dev=wl0.1 "));
 
             struct bdc_state *dst=calloc(1,sizeof(*dst)); assert(dst);

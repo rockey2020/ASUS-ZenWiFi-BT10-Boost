@@ -475,12 +475,14 @@ static void configuration(FILE *out)
 
 struct cpu_sample {
     unsigned long long ticks, idle, drops, squeeze;
+    unsigned drops_cpu[8], squeeze_cpu[8];
     int cpus;
 };
 static void machine(FILE *out,struct cpu_sample *prev)
 {
-    struct cpu_sample now={0};
+    static struct cpu_sample now;
     struct sysinfo si;
+    memset(&now,0,sizeof(now));
     if(!sysinfo(&si))
         fprintf(out,"SYSTEM uptime_s=%ld load_x65536=%lu/%lu/%lu free_bytes=%llu total_bytes=%llu\n",
                 (long)si.uptime,si.loads[0],si.loads[1],si.loads[2],
@@ -504,6 +506,8 @@ static void machine(FILE *out,struct cpu_sample *prev)
         unsigned processed,drops,squeeze;
         while(now.cpus<8 && fgets(row,sizeof(row),in) && sscanf(row,"%x %x %x",&processed,&drops,&squeeze)==3){
             fprintf(out,"SOFTNET cpu=%d processed=%u drops=%u squeeze=%u\n",now.cpus,processed,drops,squeeze);
+            now.drops_cpu[now.cpus]=drops;
+            now.squeeze_cpu[now.cpus]=squeeze;
             now.drops+=drops; now.squeeze+=squeeze; now.cpus++;
         }
         fclose(in);
@@ -511,8 +515,26 @@ static void machine(FILE *out,struct cpu_sample *prev)
     if(!now.ticks || !now.cpus) fputs("CPU_OR_SOFTNET unavailable\n",out);
     if(prev->ticks && now.ticks>prev->ticks && now.idle>=prev->idle && now.idle-prev->idle<=now.ticks-prev->ticks)
         fprintf(out,"CPU_DELTA busy_pct=%.2f\n",100.0*(1.0-(double)(now.idle-prev->idle)/(now.ticks-prev->ticks)));
-    if(prev->cpus && prev->cpus==now.cpus && now.drops>=prev->drops && now.squeeze>=prev->squeeze)
+    if(prev->cpus && prev->cpus==now.cpus && now.drops>=prev->drops && now.squeeze>=prev->squeeze){
         fprintf(out,"SOFTNET_DELTA drops=%llu squeeze=%llu\n",now.drops-prev->drops,now.squeeze-prev->squeeze);
+        if(now.cpus<=8){
+            int mono=1;
+            for(int i=0;i<now.cpus;i++){
+                if(now.drops_cpu[i]<prev->drops_cpu[i] || now.squeeze_cpu[i]<prev->squeeze_cpu[i]){
+                    mono=0; break;
+                }
+            }
+            if(mono){
+                fputs("SOFTNET_DELTA_CPU drops=",out);
+                for(int i=0;i<now.cpus;i++)
+                    fprintf(out,"%s%u",i?",":"",now.drops_cpu[i]-prev->drops_cpu[i]);
+                fputs(" squeeze=",out);
+                for(int i=0;i<now.cpus;i++)
+                    fprintf(out,"%s%u",i?",":"",now.squeeze_cpu[i]-prev->squeeze_cpu[i]);
+                fputc('\n',out);
+            }
+        }
+    }
     irq_snapshot(out,0);
     *prev=now;
 }
@@ -524,7 +546,8 @@ static void ap_info(FILE *out,char *dev)
     static const struct {const char *label; char *iovar; int cmd;} query[]={
         {"beacon_tu",NULL,WLC_GET_BCNPRD},{"dtim",NULL,WLC_GET_DTIMPRD},
         {"wme_bss_disable","wme_bss_disable",0},{"wme_apsd","wme_apsd",0},
-        {"chanspec","chanspec",0},{"phy_noise_dbm",NULL,WLC_GET_PHY_NOISE}};
+        {"chanspec","chanspec",0},{"phy_noise_dbm",NULL,WLC_GET_PHY_NOISE},
+        {"pspretend_retry_limit","pspretend_retry_limit",0}};
     for(size_t i=0;i<sizeof(query)/sizeof(query[0]);i++){
         v=0;
         int rc=query[i].iovar?wl_iovar_getint(dev,query[i].iovar,&v):wl_ioctl(dev,query[i].cmd,&v,sizeof(v));

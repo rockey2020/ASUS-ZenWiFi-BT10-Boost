@@ -467,6 +467,126 @@ static void bt10_vif_apsd(char *ifname, int unit, int subunit)
 			logmessage("BT10", "wl%d.%d APSD inheritance unconfirmed", unit, b);
 	}
 }
+
+/* Keep per-BSS pspretend_retry_limit active across all three bands' fronthaul
+ * AP VIFs (including RE fronthaul VIFs while never touching RE STA primaries)
+ * without writing NVRAM. Respects explicit non-5 user overrides. */
+static void bt10_vif_pspretend(char *ifname, int unit, int subunit)
+{
+	char radio[16], key[48], vif[16];
+	int b, instance = -1, re;
+	const char *mode, *ov;
+
+	if (!ifname || unit < 0 || unit > 2 || subunit > 15)
+		return;
+	snprintf(key, sizeof(key), "wl%d_radio", unit);
+	if (nvram_match(key, "0"))
+		return;
+	snprintf(radio, sizeof(radio), "wl%d", unit);
+	if (wl_ioctl(radio, WLC_GET_INSTANCE, &instance, sizeof(instance)) ||
+	    instance != unit)
+		return;
+	re = nvram_match("re_mode", "1");
+	if (subunit <= 0) {
+		if (strcmp(ifname, radio))
+			return;
+		snprintf(key, sizeof(key), "wl%d_bss_enabled", unit);
+		if (!nvram_match(key, "0") &&
+		    !find_in_list(nvram_safe_get("apg_br0_bh_wlifnames"), radio)) {
+			snprintf(key, sizeof(key), "wl%d_mode", unit);
+			mode = nvram_safe_get(key);
+			if ((!*mode && !(re && find_in_list(nvram_safe_get("sta_phy_ifnames"), radio))) ||
+			    !strcmp(mode, "ap")) {
+				snprintf(key, sizeof(key), "wl%d_pspretend_retry_limit", unit);
+				ov = nvram_get(key);
+				if (!ov || !ov[0] || !strcmp(ov, "5")) {
+					int cur = -1;
+					if (wl_bssiovar_get(radio, "pspretend_retry_limit", 0, &cur, sizeof(cur)) == 0 &&
+					    cur == 0)
+						wl_bssiovar_setint(radio, "pspretend_retry_limit", 0, 5);
+				}
+			}
+		}
+	}
+	for (b = (subunit > 0) ? subunit : 1; b <= ((subunit > 0) ? subunit : 15); b++) {
+		int cur = -1;
+		snprintf(vif, sizeof(vif), "wl%d.%d", unit, b);
+		if (subunit > 0 && strcmp(ifname, vif))
+			continue;
+		if (subunit <= 0) {
+			snprintf(key, sizeof(key), "wl%d_vifs", unit);
+			if (!find_in_list(nvram_safe_get(key), vif))
+				continue;
+		}
+		if (find_in_list(nvram_safe_get("apg_br0_bh_wlifnames"), vif))
+			continue;
+		snprintf(key, sizeof(key), "%s_bss_enabled", vif);
+		if (!nvram_match(key, "1"))
+			continue;
+		snprintf(key, sizeof(key), "%s_mode", vif);
+		mode = nvram_safe_get(key);
+		if (*mode && strcmp(mode, "ap"))
+			continue;
+		snprintf(key, sizeof(key), "%s_pspretend_retry_limit", vif);
+		ov = nvram_get(key);
+		if (ov && ov[0] && strcmp(ov, "5"))
+			continue;
+		if (wl_bssiovar_get(radio, "pspretend_retry_limit", b, &cur, sizeof(cur)) == 0 &&
+		    cur == 0)
+			wl_bssiovar_setint(radio, "pspretend_retry_limit", b, 5);
+	}
+}
+
+static void bt10_apply_wifi_rps(const char *ifname)
+{
+	char path[80];
+	const char *mask = NULL;
+	size_t i;
+	int n;
+
+	if (!ifname || ifname[0] == '.')
+		return;
+	for (i = 0; i < 16 && ifname[i]; i++) {
+		unsigned char c = (unsigned char)ifname[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.'))
+			return;
+		if (c == '.' && i > 0 && ifname[i - 1] == '.')
+			return;
+	}
+	if (i < 3 || i >= 16 || ifname[i] != '\0')
+		return;
+	if (ifname[0] == 'w' && ifname[1] == 'l' &&
+	    ifname[2] >= '0' && ifname[2] <= '2' &&
+	    (ifname[3] == '\0' || ifname[3] == '.' ||
+	     (ifname[3] >= '0' && ifname[3] <= '9'))) {
+		mask = (ifname[2] == '0') ? "8" : (ifname[2] == '1') ? "c" : "9";
+	} else if (i >= 4 && ifname[0] == 'w' && ifname[1] == 'd' &&
+		   ifname[2] == 's' && ifname[3] >= '0' && ifname[3] <= '2' &&
+		   (ifname[4] == '\0' || ifname[4] == '.' ||
+		    (ifname[4] >= '0' && ifname[4] <= '9'))) {
+		mask = (ifname[3] == '0') ? "8" : (ifname[3] == '1') ? "c" : "9";
+	}
+	if (!mask)
+		return;
+	n = snprintf(path, sizeof(path), "/sys/class/net/%s/queues/rx-0/rps_cpus", ifname);
+	if (n <= 0 || (size_t)n >= sizeof(path))
+		return;
+	if (access(path, W_OK) == 0)
+		f_write_string(path, mask, 0, 0);
+}
+
+static void bt10_apply_all_wifi_rps(void)
+{
+	DIR *dir = opendir("/sys/class/net");
+	struct dirent *de;
+	unsigned n;
+
+	if (!dir)
+		return;
+	for (n = 0; n < 256 && (de = readdir(dir)) != NULL; n++)
+		bt10_apply_wifi_rps(de->d_name);
+	closedir(dir);
+}
 #endif
 
 void start_wl(void)
@@ -534,6 +654,9 @@ void start_wl(void)
 			free(lan_ifnames);
 #ifdef RTCONFIG_MLO
 			bring_up_wifi_in_mlo_config();
+#endif
+#ifdef BT10
+			bt10_apply_all_wifi_rps();
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 			set_wltxpower();
@@ -1504,9 +1627,9 @@ void start_lan(void)
 
 #if defined(BT10)
 	/* Runtime softirq & backlog tuning for multi-gigabit Wi-Fi 7 forwarding (CAP + RE). */
-	f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);
-	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);
-	f_write_string("/proc/sys/net/core/netdev_max_backlog", "2048", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_budget", "384", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "2000", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);
 #endif
 
 #if defined(RTCONFIG_AMAS) && defined(RTCONFIG_PSR_GUEST) && !defined(RTCONFIG_HND_ROUTER_BE_4916)
@@ -2166,6 +2289,7 @@ void start_lan(void)
 				if ((find_in_list(nvram_safe_get("wl_ifnames"), ifname) || wl_vif_enabled(ifname, tmp)) && wlconf(ifname, unit, subunit) == 0) {
 #ifdef BT10
 					bt10_vif_apsd(ifname, unit, subunit);
+					bt10_vif_pspretend(ifname, unit, subunit);
 #endif
 					snprintf(mode, sizeof(mode), "%s", nvram_safe_get(wl_nvname("mode", unit, subunit)));
 
@@ -2889,6 +3013,9 @@ _dprintf("nat_rule: stop_nat_rules 1.\n");
 	if (!pids("sw_btnd"))
 		start_sw_btn();
 #endif
+#ifdef BT10
+	bt10_apply_all_wifi_rps();
+#endif
 	post_start_lan();
 #ifdef BT10
 	start_bt10_bh_qos();
@@ -3383,6 +3510,11 @@ void hotplug_net(void)
 			if (link_down)
 				system("echo flush > /proc/dpsta/stalist");
 	}
+#endif
+
+#ifdef BT10
+	if (add_event)
+		bt10_apply_wifi_rps(interface);
 #endif
 
 #ifndef RTCONFIG_SW_SPDLED
@@ -5754,6 +5886,7 @@ void start_lan_wl(void)
 				if ((find_in_list(nvram_safe_get("wl_ifnames"), ifname) || wl_vif_enabled(ifname, tmp)) && wlconf(ifname, unit, subunit) == 0) {
 #ifdef BT10
 					bt10_vif_apsd(ifname, unit, subunit);
+					bt10_vif_pspretend(ifname, unit, subunit);
 #endif
 					snprintf(mode, sizeof(mode), "%s", nvram_safe_get(wl_nvname("mode", unit, subunit)));
 
@@ -6193,6 +6326,9 @@ void restart_wl(void)
 		free(wl_ifnames);
 #ifdef RTCONFIG_MLO
 		bring_up_wifi_in_mlo_config();
+#endif
+#ifdef BT10
+		bt10_apply_all_wifi_rps();
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 		set_wltxpower();

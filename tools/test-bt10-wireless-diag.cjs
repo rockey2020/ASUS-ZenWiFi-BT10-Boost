@@ -189,6 +189,22 @@ for (const reply of [{ok:true,job:'BAD'},{ok:false,error:'busy'},{ok:false,error
 const running = {running:1,mac:first,start_uptime:999,uptime:1000};
 const history = {sent:120,received:119,history:[null,...Array(119).fill(3)]};
 const end = {...running, ...history, running:0, uptime:1119, access:{reason:'done',...history}};
+const skippedAccess = {
+    reason:'done', sent:120, tx_sent:118, skipped:2, received:117,
+    err_late:1, err_send:1, err_recv:0, err_poll:0, err_ioctl:1, err_arp:1, roam_count:1,
+    history:[null,null,null,...Array(117).fill(2.5)],
+    ps_history:[null,null,null,...Array(117).fill(0)]
+};
+const endSkipped = {
+    ...end,
+    softdrops_cpu:[0,0,0,0],
+    bands:[
+        {unit:0,band:'6',sta:1,ps:0,tx_ok:100,tx_ret:2,tx_exh:0,txop_pct:90.5,obss_pct:1.2,glitch:0,bgnoise:-91},
+        {unit:1,band:'5',sta:2,ps:1,tx_ok:50,tx_ret:1,tx_exh:0,txop_pct:82.0,obss_pct:4.5,glitch:3,bgnoise:-88},
+        {unit:2,band:'2.4',sta:1,ps:0,tx_ok:20,tx_ret:0,tx_exh:0,txop_pct:70.0,obss_pct:8.0,glitch:5,bgnoise:-85}
+    ],
+    access:skippedAccess
+};
 function withProbe() {
     const t = lab();
     t.run(true);
@@ -196,7 +212,8 @@ function withProbe() {
     t.take(probe).success({ok:true});
     return t;
 }
-for (const [change, pattern] of [[{}, /New access and backhaul/], [{access:null},/Access data incomplete/],
+for (const [change, pattern] of [[{}, /New access and backhaul/], [endSkipped, /New access and backhaul/],
+    [{access:null},/Access data incomplete/],
     [{received:120},/unconfirmed/],[{start_uptime:1000},/unconfirmed/],[{mac:second},/unconfirmed/],
     [{error:1},/unconfirmed/],[{uptime:1110},/unconfirmed/]]) {
     const t = withProbe();

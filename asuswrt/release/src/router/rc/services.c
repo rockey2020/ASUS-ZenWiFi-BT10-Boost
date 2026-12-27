@@ -6348,6 +6348,35 @@ int no_need_acsd()
 	return 0;
 }
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
+static void bt10_acsd_guard(void)
+{
+	char key[40];
+	const char *v;
+	unsigned u;
+
+	if (nvram_match("acsd_ctrl", "1"))
+		return;
+	for (u = 0; u < 3; u++) {
+		snprintf(key, sizeof(key), "wl%u_acs_ignore_txfail", u);
+		v = nvram_get(key);
+		if (!v || !v[0] || strcmp(v, "0") == 0)
+			nvram_set(key, "1");
+
+		snprintf(key, sizeof(key), "wl%u_acs_cs_scan_timer", u);
+		v = nvram_get(key);
+		if (!v || !v[0] || strcmp(v, "900") == 0)
+			nvram_set(key, "0");
+
+		snprintf(key, sizeof(key), "wl%u_acs_ci_scan_timeout", u);
+		v = nvram_get(key);
+		if (!v || !v[0] || strcmp(v, "300") == 0 || strcmp(v, "900") == 0)
+			nvram_set(key, "0");
+	}
+}
+
+#endif
+
 int
 start_acsd()
 {
@@ -6375,6 +6404,7 @@ start_acsd()
 #elif defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
 		/* Only acsd2 ships on BT10. Older configurations may still
 		 * select acsd, which the HND watchdog cannot supervise. */
+		bt10_acsd_guard();
 		ret = eval("/usr/sbin/acsd2");
 		if (ret)
 			logmessage("acsd2", "Failed to start (status %d)", ret);
