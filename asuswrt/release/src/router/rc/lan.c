@@ -541,29 +541,40 @@ static void bt10_apply_wifi_rps(const char *ifname)
 {
 	char path[80];
 	const char *mask = NULL;
-	size_t i;
+	size_t len, i;
 	int n;
 
-	if (!ifname || ifname[0] == '.')
+	if (!ifname)
 		return;
-	for (i = 0; i < 16 && ifname[i]; i++) {
-		unsigned char c = (unsigned char)ifname[i];
-		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.'))
-			return;
-		if (c == '.' && i > 0 && ifname[i - 1] == '.')
-			return;
-	}
-	if (i < 3 || i >= 16 || ifname[i] != '\0')
+	for (len = 0; len < 16 && ifname[len]; len++)
+		;
+	if (len < 3 || len > 15)
 		return;
 	if (ifname[0] == 'w' && ifname[1] == 'l' &&
-	    ifname[2] >= '0' && ifname[2] <= '2' &&
-	    (ifname[3] == '\0' || ifname[3] == '.' ||
-	     (ifname[3] >= '0' && ifname[3] <= '9'))) {
-		mask = (ifname[2] == '0') ? "8" : (ifname[2] == '1') ? "c" : "9";
-	} else if (i >= 4 && ifname[0] == 'w' && ifname[1] == 'd' &&
+	    ifname[2] >= '0' && ifname[2] <= '2') {
+		if (len == 3) {
+			mask = (ifname[2] == '0') ? "8" : (ifname[2] == '1') ? "c" : "9";
+		} else if (ifname[3] == '.' && ifname[4] != '\0') {
+			for (i = 4; i < len; i++) {
+				if (ifname[i] < '0' || ifname[i] > '9')
+					return;
+			}
+			mask = (ifname[2] == '0') ? "8" : (ifname[2] == '1') ? "c" : "9";
+		}
+	} else if (len >= 6 && ifname[0] == 'w' && ifname[1] == 'd' &&
 		   ifname[2] == 's' && ifname[3] >= '0' && ifname[3] <= '2' &&
-		   (ifname[4] == '\0' || ifname[4] == '.' ||
-		    (ifname[4] >= '0' && ifname[4] <= '9'))) {
+		   ifname[4] == '.') {
+		if (ifname[5] < '0' || ifname[5] > '9' ||
+		    ifname[len - 1] < '0' || ifname[len - 1] > '9')
+			return;
+		for (i = 5; i < len; i++) {
+			if (ifname[i] == '.') {
+				if (ifname[i - 1] == '.')
+					return;
+			} else if (ifname[i] < '0' || ifname[i] > '9') {
+				return;
+			}
+		}
 		mask = (ifname[3] == '0') ? "8" : (ifname[3] == '1') ? "c" : "9";
 	}
 	if (!mask)

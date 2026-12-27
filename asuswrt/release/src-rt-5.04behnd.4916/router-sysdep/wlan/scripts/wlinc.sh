@@ -1496,17 +1496,42 @@ extra_cpu_for_xBow()
 
 bt10_set_wifi_rps()
 {
-    local net_path dev rps_mask rps_file
+    local net_path dev suf rps_mask rps_file
 
     for net_path in /sys/class/net/*; do
         [ -e "$net_path" ] || continue
         dev=${net_path##*/}
+        [ "${#dev}" -ge 3 ] && [ "${#dev}" -le 15 ] || continue
+        rps_mask=""
         case "$dev" in
-            wl0|wl0.[0-9]*|wl0[0-9]*|wds0|wds0.[0-9]*|wds0[0-9]*) rps_mask=8 ;;
-            wl1|wl1.[0-9]*|wl1[0-9]*|wds1|wds1.[0-9]*|wds1[0-9]*) rps_mask=c ;;
-            wl2|wl2.[0-9]*|wl2[0-9]*|wds2|wds2.[0-9]*|wds2[0-9]*) rps_mask=9 ;;
+            wl0) rps_mask=8 ;;
+            wl1) rps_mask=c ;;
+            wl2) rps_mask=9 ;;
+            wl0.*|wl1.*|wl2.*)
+                suf="${dev#*.}"
+                case "$suf" in
+                    ''|*[!0-9]*) continue ;;
+                esac
+                case "$dev" in
+                    wl0.*) rps_mask=8 ;;
+                    wl1.*) rps_mask=c ;;
+                    wl2.*) rps_mask=9 ;;
+                esac
+                ;;
+            wds0.*|wds1.*|wds2.*)
+                suf="${dev#*.}"
+                case "$suf" in
+                    ''|.*|*.|*..*|*[!0-9.]*) continue ;;
+                esac
+                case "$dev" in
+                    wds0.*) rps_mask=8 ;;
+                    wds1.*) rps_mask=c ;;
+                    wds2.*) rps_mask=9 ;;
+                esac
+                ;;
             *) continue ;;
         esac
+        [ -n "$rps_mask" ] || continue
         rps_file="$net_path/queues/rx-0/rps_cpus"
         if [ -w "$rps_file" ]; then
             echo "$rps_mask" > "$rps_file" 2>/dev/null || true

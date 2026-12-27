@@ -522,7 +522,12 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
     }
     return rc;
 }
+static int test_fail_calloc;
+static void *fake_calloc(size_t nmemb,size_t size){
+    return test_fail_calloc ? NULL : calloc(nmemb,size);
+}
 #define DIAG_ACS_PORT test_acs_port
+#define calloc fake_calloc
 #define open fake_open
 #define fopen fake_fopen
 #define fstat fake_fstat
@@ -541,6 +546,7 @@ int wl_iovar_getbuf(char *d,char *k,void *in,int size,void *out,int len)
 #define main diag_suite
 #include "rc/bt10_diag.c"
 #undef main
+#undef calloc
 #undef fopen
 #undef open
 #undef access
@@ -1968,7 +1974,132 @@ int main(void)
                    strstr(rbuf,"TID id=2 tid_ul=0xff tid_dl=0xff MSI_rows=0 differing_masks=0 scope=bss"));
             free(rbuf);
         }
-        puts("PASS asus-2026.13 + asus-2026.14 Stage 2 worker: CONFIG new keys, RE standby 1A+chspec partial=0, TID isolation, PAN 0200 pktfwd, 0-ioctl pregates");
+        /* [3A P2-6] 4-core non-zero + rollback SOFTNET_DELTA_CPU, BAND_CLIENTS rollback & OOM degradation */
+        {
+            /* 1. 4-core non-zero SOFTNET_DELTA_CPU and single-core drops/squeeze rollback */
+            reset_case();
+            struct cpu_sample sp={0};
+            char sbuf[4096];
+            FILE *sf;
+            write_sample("softnet",
+                "00001000 00000001 00000010\n"
+                "00002000 00000002 00000020\n"
+                "00003000 00000005 00000030\n"
+                "00004000 0000000a 00000040\n");
+            memset(sbuf,0,sizeof(sbuf));
+            sf=fmemopen(sbuf,sizeof(sbuf),"w"); assert(sf);
+            machine(sf,&sp); fclose(sf);
+            assert(sp.cpus==4 && !strstr(sbuf,"SOFTNET_DELTA_CPU"));
+
+            write_sample("softnet",
+                "00001100 00000003 00000014\n"
+                "00002200 00000007 00000025\n"
+                "00003300 0000000c 00000039\n"
+                "00004400 00000014 00000050\n");
+            memset(sbuf,0,sizeof(sbuf));
+            sf=fmemopen(sbuf,sizeof(sbuf),"w"); assert(sf);
+            machine(sf,&sp); fclose(sf);
+            assert(strstr(sbuf,"SOFTNET_DELTA drops=24 squeeze=34\n") &&
+                   strstr(sbuf,"SOFTNET_DELTA_CPU drops=2,5,7,10 squeeze=4,5,9,16\n"));
+
+            /* Single-core drops rollback on CPU1 (7->6) while total drops increases (+28) -> omit SOFTNET_DELTA_CPU */
+            write_sample("softnet",
+                "00001200 00000020 00000014\n"
+                "00002300 00000006 00000025\n"
+                "00003400 0000000c 00000039\n"
+                "00004500 00000014 00000050\n");
+            memset(sbuf,0,sizeof(sbuf));
+            sf=fmemopen(sbuf,sizeof(sbuf),"w"); assert(sf);
+            machine(sf,&sp); fclose(sf);
+            assert(strstr(sbuf,"SOFTNET_DELTA drops=28 squeeze=0\n") &&
+                   !strstr(sbuf,"SOFTNET_DELTA_CPU"));
+
+            /* Single-core squeeze rollback on CPU2 (0x39->0x38) while total squeeze increases (+15) -> omit SOFTNET_DELTA_CPU */
+            write_sample("softnet",
+                "00001300 00000020 00000024\n"
+                "00002400 00000006 00000025\n"
+                "00003500 0000000c 00000038\n"
+                "00004600 00000014 00000050\n");
+            memset(sbuf,0,sizeof(sbuf));
+            sf=fmemopen(sbuf,sizeof(sbuf),"w"); assert(sf);
+            machine(sf,&sp); fclose(sf);
+            assert(strstr(sbuf,"SOFTNET_DELTA drops=0 squeeze=15\n") &&
+                   !strstr(sbuf,"SOFTNET_DELTA_CPU"));
+
+            /* 2. BAND_CLIENTS counter rollback (zero underflow) + partial rollback isolation */
+            reset_case();
+            test_clients_mode=1;
+            test_nv_re_mode="0";
+            test_nv_wl_ifnames="wl0 wl2";
+            test_nv_wl_vifs[0]="wl0.1";
+            test_nv_wl_vifs[1]="wl1.1";
+            mkdir("sysnet/wl1.1",0700);
+            write_sample("sysnet/wl1.1/flags","0x1003\n");
+            struct bdc_state *bst=calloc(1,sizeof(*bst));
+            assert(bst);
+            char cbuf1[16384]={0}, cbuf3[8192]={0};
+            FILE *cf1=fmemopen(cbuf1,sizeof(cbuf1),"w"); assert(cf1);
+            unsigned char ex[1][6];
+            memcpy(ex[0],candidate(0).octet,6);
+            bt10_diag_clients_round1(cf1,bst,ex,1); fclose(cf1);
+            assert(bst->n_r1==4);
+            /* Inflate wl0 client's R1 tx_bytes & tx_ok and wl2 client's R1 tx_ret so R3
+             * observes counter rollbacks on bands 0 & 2 while wl1.1 (band 1) advances cleanly. */
+            for(unsigned i=0;i<bst->n_r1;i++){
+                if(!strcmp(bst->r1[i].dev,"wl0")){
+                    bst->r1[i].tx_bytes=999999999ULL;
+                    bst->r1[i].tx_ok=999999U;
+                } else if(!strcmp(bst->r1[i].dev,"wl2")){
+                    bst->r1[i].tx_ret=999999U;
+                }
+            }
+            sec+=6;
+            FILE *cf3=fmemopen(cbuf3,sizeof(cbuf3),"w"); assert(cf3);
+            bt10_diag_clients_round3(cf3,bst,ex,1); fclose(cf3);
+            assert(strstr(cbuf3,"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=4 matched=2 active=1 shown=1 excluded_bh=2 truncated=0\n") &&
+                   strstr(cbuf3,"BAND_CLIENTS unit=0 band=6 total=1 active=0 ps=0 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n") &&
+                   strstr(cbuf3,"BAND_CLIENTS unit=1 band=5 total=2 active=1 ps=0 tx_mbps=0.800 rx_mbps=0.400 tx_ok=240 tx_ret=24 tx_exh=0\n") &&
+                   strstr(cbuf3,"BAND_CLIENTS unit=2 band=2.4 total=1 active=0 ps=0 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n"));
+
+            /* 3. BAND_CLIENTS + clients_round1/round3 OOM safe degradation (calloc returns NULL) */
+            reset_case();
+            test_clients_mode=1;
+            test_nv_re_mode="0";
+            test_nv_wl_ifnames="wl0 wl2";
+            test_nv_wl_vifs[0]="wl0.1";
+            test_nv_wl_vifs[1]="wl1.1";
+            memset(cbuf1,0,sizeof(cbuf1));
+            test_fail_calloc=1;
+            cf1=fmemopen(cbuf1,sizeof(cbuf1),"w"); assert(cf1);
+            bt10_diag_clients_round1(cf1,bst,ex,1); fclose(cf1);
+            test_fail_calloc=0;
+            assert(strstr(cbuf1,"CLIENTS round=1 ifaces=4 total=4 shown=0 excluded_bh=2 truncated=1\n"));
+            sec+=6;
+            memset(cbuf3,0,sizeof(cbuf3));
+            test_fail_calloc=1;
+            cf3=fmemopen(cbuf3,sizeof(cbuf3),"w"); assert(cf3);
+            bt10_diag_clients_round3(cf3,bst,ex,1); fclose(cf3);
+            test_fail_calloc=0;
+            assert(strstr(cbuf3,"CLIENTS_DELTA round=3 dt_ms=6000 ifaces=4 matched=4 active=3 shown=0 excluded_bh=2 truncated=1\n") &&
+                   strstr(cbuf3,"BAND_CLIENTS unit=0 band=6 total=1 active=0 ps=0 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n") &&
+                   strstr(cbuf3,"BAND_CLIENTS unit=1 band=5 total=2 active=0 ps=0 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n") &&
+                   strstr(cbuf3,"BAND_CLIENTS unit=2 band=2.4 total=1 active=0 ps=0 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n"));
+
+            /* Direct bt10_diag_band_clients OOM call (rows == NULL with active > 0) */
+            struct bdc_entry dummy_cur[2];
+            memset(dummy_cur,0,sizeof(dummy_cur));
+            dummy_cur[0].unit=0; dummy_cur[0].ps=1;
+            dummy_cur[1].unit=2; dummy_cur[1].ps=0;
+            memset(cbuf3,0,sizeof(cbuf3));
+            cf3=fmemopen(cbuf3,sizeof(cbuf3),"w"); assert(cf3);
+            bt10_diag_band_clients(cf3,dummy_cur,2,NULL,5); fclose(cf3);
+            assert(strstr(cbuf3,"BAND_CLIENTS unit=0 band=6 total=1 active=0 ps=1 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n") &&
+                   strstr(cbuf3,"BAND_CLIENTS unit=1 band=5 total=0 active=0 ps=0 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n") &&
+                   strstr(cbuf3,"BAND_CLIENTS unit=2 band=2.4 total=1 active=0 ps=0 tx_mbps=0.000 rx_mbps=0.000 tx_ok=0 tx_ret=0 tx_exh=0\n"));
+            free(bst);
+            test_clients_mode=0;
+        }
+        puts("PASS asus-2026.13 + asus-2026.14 Stage 2 + asus-2026.16 R1-BE worker: CONFIG new keys, RE standby 1A+chspec partial=0, SOFTNET_DELTA_CPU 4-core+rollback, BAND_CLIENTS rollback+OOM, TID isolation, PAN 0200 pktfwd, 0-ioctl pregates");
     }
     puts("PASS full worker: filtered snapshots, paired access, three rounds, raw identities, counter deltas, partial reads, topology changes, expiry and job replacement");
     return 0;

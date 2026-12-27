@@ -204,6 +204,7 @@ static union {
 static struct probe_band_snap probe_band_start, probe_band_end;
 static int probe_band_has_start, probe_band_has_end;
 static unsigned char probe_expected_mac[6];
+static unsigned char probe_skipped_slot[COUNT];
 
 static int probe_ip_on_lan(const char *ip) __attribute__((noinline));
 static int probe_ip_on_lan(const char *ip)
@@ -247,18 +248,19 @@ static int probe_parse_arp(const char *ip, char ea_out[18])
     return 1;
 }
 
+static int probe_band_iface_ready(const char *ifname, int unit, int sub) __attribute__((noinline));
+
 static int probe_query_sta(unsigned u, unsigned b, const unsigned char expected[6],
                            struct sta_snapshot *out) __attribute__((noinline));
 static int probe_query_sta(unsigned u, unsigned b, const unsigned char expected[6],
                            struct sta_snapshot *out)
 {
-    char iface[24], member[128];
+    char iface[24];
     unsigned required=WL_STA_ASSOC|WL_STA_AUTHO;
     if(u>=3 || b>15) return 0;
     if(b) snprintf(iface,sizeof(iface),"wl%u.%u",u,b);
     else snprintf(iface,sizeof(iface),"wl%u",u);
-    snprintf(member,sizeof(member),BT10_PROBE_BRIF "%s",iface);
-    if(access(member,F_OK)) return 0;
+    if(!probe_band_iface_ready(iface,(int)u,(int)b)) return 0;
     memset(&probe_sta_buf,0,sizeof(probe_sta_buf));
     if(wl_iovar_getbuf(iface,"sta_info",(void *)expected,6,&probe_sta_buf,sizeof(probe_sta_buf)))
         return 0;
@@ -308,14 +310,14 @@ static int read_access(const char *ip, struct access_path *p, int full)
 /* Four-state transient-resilient runtime access verifier (6G/5G/2.4G).
  * Distinguishes ACC_OK, ACC_ROAM (band/BSS/AID roam), ACC_TRANSIENT
  * (ARP refresh / ioctl error / reassociation gap) and ACC_HIJACK (IP bound
- * to a different valid unicast MAC). Prefers current (unit, bss) on dual-BSS
- * roaming ghosts. */
-static enum access_state probe_access_check(const char *ip, struct access_path *p, int full) __attribute__((noinline));
-static enum access_state probe_access_check(const char *ip, struct access_path *p, int full)
+ * to a different valid unicast MAC or conflicting valid MACs on br0).
+ * Checks current (unit, bss) first and scans other AP VIFs only on miss. */
+static enum access_state probe_access_check(const char *ip, struct access_path *p) __attribute__((noinline));
+static enum access_state probe_access_check(const char *ip, struct access_path *p)
 {
     char ea[18];
     struct sta_snapshot cur_snap={0}, best_other={0};
-    int cur_matched=0, other_matched=0;
+    int other_matched=0;
     unsigned other_u=0, other_b=0;
 
     if(!p->samples || !probe_ip_on_lan(ip)) {
@@ -323,7 +325,11 @@ static enum access_state probe_access_check(const char *ip, struct access_path *
         return ACC_TRANSIENT;
     }
     int arp_rc=probe_parse_arp(ip,ea);
-    if(arp_rc<=0) {
+    if(arp_rc<0) {
+        p->err_arp++;
+        return ACC_HIJACK;
+    }
+    if(arp_rc==0) {
         p->err_arp++;
         return ACC_TRANSIENT;
     }
@@ -332,7 +338,7 @@ static enum access_state probe_access_check(const char *ip, struct access_path *
 
     for(unsigned i=0;i<6;i++) probe_expected_mac[i]=(unsigned char)strtoul(ea+3*i,NULL,16);
 
-    if(!full && p->unit>=0 && p->unit<3 && p->bss<=15) {
+    if(p->unit>=0 && p->unit<3 && p->bss<=15) {
         if(probe_query_sta((unsigned)p->unit,p->bss,probe_expected_mac,&cur_snap)) {
             int ok=(cur_snap.aid==p->aid && cur_snap.age>=p->age);
             p->aid=cur_snap.aid; p->age=cur_snap.age;
@@ -347,29 +353,14 @@ static enum access_state probe_access_check(const char *ip, struct access_path *
 
     for(unsigned u=0;u<3;u++) for(unsigned b=0;b<=15;b++) {
         struct sta_snapshot snap;
-        if(!full && (int)u==p->unit && b==p->bss) continue;
+        if((int)u==p->unit && b==p->bss) continue;
         if(!probe_query_sta(u,b,probe_expected_mac,&snap)) continue;
-        if((int)u==p->unit && b==p->bss) {
-            cur_matched=1;
-            cur_snap=snap;
-        } else {
-            if(!other_matched || snap.age<best_other.age) {
-                other_u=u; other_b=b; best_other=snap;
-            }
-            other_matched++;
+        if(!other_matched || snap.age<best_other.age) {
+            other_u=u; other_b=b; best_other=snap;
         }
+        other_matched++;
     }
 
-    if(cur_matched) {
-        int ok=(cur_snap.aid==p->aid && cur_snap.age>=p->age);
-        p->aid=cur_snap.aid; p->age=cur_snap.age;
-        p->ps=cur_snap.power; p->apsd=cur_snap.delivery;
-        if(cur_snap.signal) p->rssi=cur_snap.signal;
-        p->samples++; p->ps_samples+=(unsigned)cur_snap.power;
-        if(ok) return ACC_OK;
-        p->roam_count++;
-        return ACC_ROAM;
-    }
     if(other_matched>0) {
         p->unit=(int)other_u; p->bss=other_b;
         p->aid=best_other.aid; p->age=best_other.age;
@@ -417,20 +408,65 @@ static void read_ap(struct access_path *p)
     p->ap_read=1;
 }
 
-/* Passive tri-band fronthaul + CCA snapshot (called ONLY at T=0 and T=120s,
- * never inside the 120s loop; emits zero client MACs or IPs). */
-static int probe_band_iface_ready(const char *dev) __attribute__((noinline));
-static int probe_band_iface_ready(const char *dev)
+static int probe_nvram_has_token(const char *key, const char *dev)
 {
-    char ifname[24], member[128];
+    const char *s=nvram_get(key);
+    size_t dlen=strlen(dev);
+    while(s && *s) {
+        s+=strspn(s," \t\r\n");
+        size_t n=strcspn(s," \t\r\n");
+        if(n==dlen && !memcmp(s,dev,n))
+            return 1;
+        s+=n;
+    }
+    return 0;
+}
+
+/* Four-layer AP readiness gate aligned with bt10_diag_clients.h:
+ * (1) NVRAM radio/BSS/mode + RE STA primary exclusion + br0 membership (0 ioctl),
+ * (2) sysfs IFF_UP, (3) SIOCETHTOOL wl/dhd driver check,
+ * (4) WLC_GET_UP == 1, "ap" == 1, and per-VIF "bss" (idx = -1) == 1. */
+static int probe_band_iface_ready(const char *ifname, int unit, int sub)
+{
+    char dev[24], key[40], path[128];
+    const char *v, *mode, *re;
     int up=0, ap=-1;
-    if(!dev || !*dev || strlen(dev)>=sizeof(ifname)) return 0;
-    snprintf(member,sizeof(member),BT10_PROBE_BRIF "%s",dev);
-    if(access(member,F_OK)) return 0;
+
+    if(!ifname || !*ifname || strlen(ifname)>=sizeof(dev) ||
+       unit<0 || unit>=3 || sub<0 || sub>15)
+        return 0;
+    snprintf(key,sizeof(key),"wl%d_radio",unit);
+    v=nvram_get(key);
+    if(v && !strcmp(v,"0")) return 0;
+    if(sub>0) {
+        snprintf(key,sizeof(key),"wl%d.%d_bss_enabled",unit,sub);
+        v=nvram_get(key);
+        if(!v || strcmp(v,"1")!=0) return 0;
+        snprintf(key,sizeof(key),"wl%d.%d_mode",unit,sub);
+        mode=nvram_get(key);
+        if(mode && *mode && strcmp(mode,"ap")!=0) return 0;
+    } else {
+        snprintf(key,sizeof(key),"wl%d_bss_enabled",unit);
+        v=nvram_get(key);
+        if(v && !strcmp(v,"0")) return 0;
+        snprintf(key,sizeof(key),"wl%d_mode",unit);
+        mode=nvram_get(key);
+        if(mode && *mode && strcmp(mode,"ap")!=0) return 0;
+        re=nvram_get("re_mode");
+        if(re && !strcmp(re,"1")) {
+            if(!mode || strcmp(mode,"ap")!=0)
+                return 0;
+            if(probe_nvram_has_token("sta_phy_ifnames",ifname) ||
+               probe_nvram_has_token("sta_ifnames",ifname))
+                return 0;
+        }
+    }
+    snprintf(path,sizeof(path),BT10_PROBE_BRIF "%s",ifname);
+    if(access(path,F_OK)) return 0;
 #if !defined(BT10_PROBE_TEST) && !defined(BT10_WL_TEST_STUBS)
     {
-        char path[128], line[64];
-        snprintf(path,sizeof(path),BT10_PROBE_SYSNET "%s/flags",dev);
+        char line[64];
+        snprintf(path,sizeof(path),BT10_PROBE_SYSNET "%s/flags",ifname);
         FILE *f=fopen(path,"r");
         if(!f) return 0;
         int ok=fgets(line,sizeof(line),f)!=NULL;
@@ -440,18 +476,18 @@ static int probe_band_iface_ready(const char *dev)
         errno=0;
         unsigned long flags=strtoul(line,&end,0);
         if(errno || !end || end==line || !(flags&0x1UL)) return 0;
-        if(!bt10_wl_drvinfo_ok(dev)) return 0;
+        if(!bt10_wl_drvinfo_ok(ifname)) return 0;
     }
 #endif
-    strcpy(ifname,dev);
-    if(wl_ioctl(ifname,WLC_GET_UP,&up,sizeof(up)) || up!=1) return 0;
-    if(wl_iovar_getint(ifname,"ap",&ap) || ap!=1) return 0;
+    strcpy(dev,ifname);
+    if(wl_ioctl(dev,WLC_GET_UP,&up,sizeof(up)) || up!=1) return 0;
+    if(wl_iovar_getint(dev,"ap",&ap) || ap!=1) return 0;
 #if !defined(BT10_PROBE_TEST) && !defined(BT10_WL_TEST_STUBS)
     {
         int32_t idx=-1, bss_up=0;
         unsigned char bss_buf[16];
         memset(bss_buf,0,sizeof(bss_buf));
-        if(wl_iovar_getbuf(ifname,"bss",&idx,(int)sizeof(idx),bss_buf,(int)sizeof(bss_buf))!=0)
+        if(wl_iovar_getbuf(dev,"bss",&idx,(int)sizeof(idx),bss_buf,(int)sizeof(bss_buf))!=0)
             return 0;
         memcpy(&bss_up,bss_buf,sizeof(bss_up));
         if(bss_up!=1) return 0;
@@ -472,7 +508,7 @@ static int probe_band_scan(struct probe_band_snap *snap)
             char iface[24];
             if(b) snprintf(iface,sizeof(iface),"wl%u.%u",u,b);
             else snprintf(iface,sizeof(iface),"wl%u",u);
-            if(!probe_band_iface_ready(iface)) continue;
+            if(!probe_band_iface_ready(iface,(int)u,(int)b)) continue;
             if(!cca_dev[0]) strcpy(cca_dev,iface);
             memset(&probe_assoc_buf,0,sizeof(probe_assoc_buf));
             probe_assoc_buf.data.count=PROBE_ASSOC_CAP;
@@ -632,10 +668,21 @@ static void emit_access(FILE *out,const struct access_path *p)
     emit_value(out,"ps_max_us",p->max_us?p->max_us:-1);
     if(p->rssi) fprintf(out,"\"rssi_dbm\":%d,",p->rssi);
     else fputs("\"rssi_dbm\":null,",out);
-    fprintf(out,"\"sent\":%u,\"tx_sent\":%u,\"skipped\":%u,\"received\":%u,"
+    fprintf(out,"\"sent\":%u,\"tx_sent\":%u,\"skipped\":%u,\"skipped_seq\":[",
+            s->sent,tx_sent,p->skipped);
+    if(p->skipped) {
+        unsigned sk_first=1;
+        for(i=0;i<lim;i++) {
+            if(!probe_skipped_slot[i]) continue;
+            if(!sk_first) fputc(',',out);
+            sk_first=0;
+            fprintf(out,"%u",i);
+        }
+    }
+    fprintf(out,"],\"received\":%u,"
             "\"err_late\":%u,\"err_send\":%u,\"err_recv\":%u,\"err_poll\":%u,"
             "\"err_ioctl\":%u,\"err_arp\":%u,\"roam_count\":%u,",
-            s->sent,tx_sent,p->skipped,s->n,
+            s->n,
             p->err_late,p->err_send,p->err_recv,p->err_poll,
             p->err_ioctl,p->err_arp,p->roam_count);
     if(p->max_late_us) fprintf(out,"\"max_late_us\":%u,",p->max_late_us);
@@ -952,8 +999,9 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
     if(i>=COUNT){
         int64_t due=access_due(run,COUNT);
         if((client.tx_sent>0 && s->n>=client.tx_sent) || now>=due){
-            enum access_state st=probe_access_check(ip,&client,1);
+            enum access_state st=probe_access_check(ip,&client);
             if(st==ACC_HIJACK) finish_access(f,"changed");
+            else if(client.tx_sent==0){ read_ap(&client); finish_access(f,"error"); }
             else { read_ap(&client); finish_access(f,"done"); }
         }
         return;
@@ -964,6 +1012,7 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
         int64_t delta=now-due;
         unsigned late_us=(unsigned)(delta>0x7fffffffLL?0x7fffffffU:(unsigned)delta);
         if(late_us>client.max_late_us) client.max_late_us=late_us;
+        probe_skipped_slot[i]=1;
         run->sent_us[i]=0;
         client.before[i]=0;
         client.err_late++;
@@ -975,14 +1024,21 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
         due=access_due(run,i);
     }
     if(now<due) return;
-    /* Full identity check periodically and on fast-path miss. */
-    enum access_state st=probe_access_check(ip,&client,(i%8)==0);
-    int64_t us=microseconds();
-    if(us>=now){
-        int64_t gap64=us-now;
-        int gap=(int)(gap64>0x7fffffffLL?0x7fffffff:gap64);
-        if(gap>client.max_us) client.max_us=gap;
+    if(now-due>500000LL){
+        int64_t delta=now-due;
+        unsigned late_us=(unsigned)(delta>0x7fffffffLL?0x7fffffffU:(unsigned)delta);
+        if(late_us>client.max_late_us) client.max_late_us=late_us;
+        probe_skipped_slot[i]=1;
+        run->sent_us[i]=0;
+        client.before[i]=0;
+        client.err_late++;
+        client.skipped++;
+        client.slot=i+1;
+        s->sent=client.slot;
+        return;
     }
+    enum access_state st=probe_access_check(ip,&client);
+    int64_t us=microseconds();
     if(st==ACC_HIJACK){
         finish_access(f,"changed");
         return;
@@ -993,6 +1049,7 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
             unsigned late_us=(unsigned)(delta>0x7fffffffLL?0x7fffffffU:(unsigned)delta);
             if(late_us>client.max_late_us) client.max_late_us=late_us;
         }
+        probe_skipped_slot[i]=1;
         run->sent_us[i]=0;
         client.before[i]=0;
         client.err_late++;
@@ -1013,6 +1070,7 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
             finish_access(f,"error");
             return;
         }
+        probe_skipped_slot[i]=1;
         run->sent_us[i]=0;
         client.before[i]=0;
         client.err_send++;
@@ -1021,6 +1079,11 @@ static void step_access(struct access_run *run,struct pollfd *f,const char *ip)
         s->sent=client.slot;
         if(st==ACC_ROAM) read_ap(&client);
         return;
+    }
+    if(us>=now){
+        int64_t gap64=us-now;
+        int gap=(int)(gap64>0x7fffffffLL?0x7fffffff:gap64);
+        if(gap>client.max_us) client.max_us=gap;
     }
     run->sent_us[i]=us;
     client.tx_sent++;
@@ -1055,6 +1118,7 @@ int main(int argc,char **argv)
     memset(&probe_stream,0,sizeof(probe_stream));
     memset(&probe_node,0,sizeof(probe_node));
     memset(&probe_run,0,sizeof(probe_run));
+    memset(probe_skipped_slot,0,sizeof(probe_skipped_slot));
     probe_band_has_start=0;
     probe_band_has_end=0;
     if((argc!=3 && argc!=4) || !bt10_probe_mac(argv[1],mac) || inet_pton(AF_INET,argv[2],&a)!=1 ||
@@ -1107,8 +1171,9 @@ int main(int argc,char **argv)
     stop_ping(&probe_stream,&f[0],1);
     if(f[1].fd>=0) {
         if(client.slot>=COUNT) {
-            enum access_state st=probe_access_check(argv[3],&client,1);
+            enum access_state st=probe_access_check(argv[3],&client);
             if(st==ACC_HIJACK) finish_access(&f[1],"changed");
+            else if(client.tx_sent==0) { read_ap(&client); finish_access(&f[1],"error"); }
             else { read_ap(&client); finish_access(&f[1],"done"); }
         } else {
             finish_access(&f[1],"error");

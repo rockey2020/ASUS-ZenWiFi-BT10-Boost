@@ -289,16 +289,21 @@ static void test_radio(void) {
     }
     status = 7;
     assert(start_acsd() == 7 && logs == 2 && starts == 5 && stops == 5 && reset_exclusions == 5);
-    /* Verify bt10_acsd_guard tri-band runtime off-channel scan & TXFAIL protection */
+    /* Verify bt10_acsd_guard tri-band runtime off-channel scan & TXFAIL protection
+     * across acsd_ctrl unset (NULL), "", "2", and "0"; only "1" bypasses. */
     status = 0;
-    nvram_set("acsd_ctrl","0");
-    nvram_set("wl0_acs_ignore_txfail","0"); nvram_set("wl1_acs_ignore_txfail",""); nvram_set("wl2_acs_ignore_txfail","0");
-    nvram_set("wl0_acs_cs_scan_timer","900"); nvram_set("wl1_acs_cs_scan_timer","600"); nvram_set("wl2_acs_cs_scan_timer","");
-    nvram_set("wl0_acs_ci_scan_timeout","300"); nvram_set("wl1_acs_ci_scan_timeout","900"); nvram_set("wl2_acs_ci_scan_timeout","120");
-    assert(start_acsd() == 0 && logs == 2);
-    assert(nvram_match("wl0_acs_ignore_txfail","1") && nvram_match("wl1_acs_ignore_txfail","1") && nvram_match("wl2_acs_ignore_txfail","1"));
-    assert(nvram_match("wl0_acs_cs_scan_timer","0") && nvram_match("wl1_acs_cs_scan_timer","600") && nvram_match("wl2_acs_cs_scan_timer","0"));
-    assert(nvram_match("wl0_acs_ci_scan_timeout","0") && nvram_match("wl1_acs_ci_scan_timeout","0") && nvram_match("wl2_acs_ci_scan_timeout","120"));
+    const char *clamp_modes[] = {NULL, "", "2", "0"};
+    for (int m = 0; m < 4; m++) {
+        if (clamp_modes[m]) nvram_set("acsd_ctrl", clamp_modes[m]);
+        else assert(nvram_get("acsd_ctrl") == NULL);
+        nvram_set("wl0_acs_ignore_txfail","0"); nvram_set("wl1_acs_ignore_txfail",""); nvram_set("wl2_acs_ignore_txfail","0");
+        nvram_set("wl0_acs_cs_scan_timer","900"); nvram_set("wl1_acs_cs_scan_timer","600"); nvram_set("wl2_acs_cs_scan_timer","");
+        nvram_set("wl0_acs_ci_scan_timeout","300"); nvram_set("wl1_acs_ci_scan_timeout","900"); nvram_set("wl2_acs_ci_scan_timeout","120");
+        assert(start_acsd() == 0 && logs == 2);
+        assert(nvram_match("wl0_acs_ignore_txfail","1") && nvram_match("wl1_acs_ignore_txfail","1") && nvram_match("wl2_acs_ignore_txfail","1"));
+        assert(nvram_match("wl0_acs_cs_scan_timer","0") && nvram_match("wl1_acs_cs_scan_timer","600") && nvram_match("wl2_acs_cs_scan_timer","0"));
+        assert(nvram_match("wl0_acs_ci_scan_timeout","0") && nvram_match("wl1_acs_ci_scan_timeout","0") && nvram_match("wl2_acs_ci_scan_timeout","120"));
+    }
     /* acsd_ctrl=1 must bypass bt10_acsd_guard completely */
     nvram_set("acsd_ctrl","1");
     nvram_set("wl0_acs_ignore_txfail","0");

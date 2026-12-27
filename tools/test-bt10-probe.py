@@ -54,6 +54,20 @@ static int getsockopt_fake(int fd,int level,int opt,void *val,socklen_t *len) {
 static void arp(const char *line);
 static int duplicate, unit=1, authorized=1, psm=1, bss=1, aid=11, age=100;
 static int unsupported, force_sta_fail;
+static const char *nv_radio[3]={"1","1","1"};
+static const char *nv_prim_bss_en[3]={"1","1","1"};
+static const char *nv_wl0_2_bss_en="0";
+static const char *nv_wl_mode[3]={"ap","ap","ap"};
+static const char *nv_re_mode="0";
+static const char *nv_sta_phy="wl2 wl1 wl0";
+static const char *nv_sta_ifnames="";
+static const char *blocked_wl_prefix=NULL;
+static const char *blocked_wl_exact=NULL;
+static unsigned blocked_wl_hits=0;
+static void check_wl_blocked(const char *dev) {
+    if(blocked_wl_exact && !strcmp(dev,blocked_wl_exact)) blocked_wl_hits++;
+    if(blocked_wl_prefix && !strncmp(dev,blocked_wl_prefix,strlen(blocked_wl_prefix))) blocked_wl_hits++;
+}
 static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
     assert(n==2 && timeout>=0 && timeout<=1000);
     int r=poll(events,1,events[0].fd<0?0:5);
@@ -97,6 +111,22 @@ static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
             active_scn=150;
             if(!r) r=1;
         }
+        if(active_scn==17 && events[0].fd<0 && !queued) {
+            /* After fake-ping completes, inject 135s stall: skips slots 1..119 and exits main() loop. */
+            tick+=135000000;
+            active_scn=170;
+        }
+        if(active_scn==18 && sent_calls==10) {
+            /* Two conflicting valid unicast MACs for same IP on br0 -> arp_rc == -1 -> ACC_HIJACK. */
+            arp("192.168.8.6 0x1 0x2 02:11:22:33:44:55 * br0\n"
+                "192.168.8.6 0x1 0x2 02:11:22:33:44:99 * br0\n");
+            active_scn=180;
+        }
+        if(active_scn==19 && sent_calls==30 && !queued) {
+            /* 700ms wakeup delay right before slot 30 (500..1000ms): must skip BEFORE probe_access_check! */
+            tick+=700000;
+            active_scn=190;
+        }
     }
     return r;
 }
@@ -128,8 +158,9 @@ static ssize_t send_fake(int fd,const void *buf,size_t size,int flags);
 #undef recv
 #undef send
 int wl_iovar_getint(char *dev,char *name,int *v){
+    check_wl_blocked(dev);
     if(!strcmp(name,"ap")){
-        *v=(!strcmp(dev,"wl0.1") || !strcmp(dev,"wl1.1") || !strcmp(dev,"wl2.1"))?1:0;
+        *v=(!strcmp(dev,"wl0.1") || !strcmp(dev,"wl1.1") || !strcmp(dev,"wl1.2") || !strcmp(dev,"wl2.1"))?1:0;
         return 0;
     }
     assert(!strcmp(name,"wme_apsd") || !strcmp(name,"wme_bss_disable"));
@@ -137,6 +168,7 @@ int wl_iovar_getint(char *dev,char *name,int *v){
     return 0;
 }
 int wl_ioctl(char *dev,int cmd,void *v,int len){
+    check_wl_blocked(dev);
     if(cmd==WLC_GET_UP){
         assert(len==4);
         *(int *)v=1;
@@ -178,6 +210,7 @@ static ssize_t send_fake(int fd,const void *buf,size_t size,int flags) {
         return -1;
     }
     if(active_scn==8 && seq==16){ errno=EHOSTUNREACH; active_scn=80; return -1; }
+    if(active_scn==16 || (active_scn==17 && seq==0)){ errno=EAGAIN; return -1; }
     if(last_wire_send_us>=0){
         int64_t g=tick-last_wire_send_us;
         if(g<min_send_gap_us) min_send_gap_us=g;
@@ -227,10 +260,33 @@ static void replay_packets(void) {
 }
 
 char *nvram_get(const char *name) {
-    return !strcmp(name,"lan_ipaddr")?"192.168.8.1":"255.255.255.0";
+    if(!strcmp(name,"lan_ipaddr")) return "192.168.8.1";
+    if(!strcmp(name,"lan_netmask")) return "255.255.255.0";
+    if(!strcmp(name,"re_mode")) return (char *)nv_re_mode;
+    if(!strcmp(name,"sta_phy_ifnames")) return (char *)nv_sta_phy;
+    if(!strcmp(name,"sta_ifnames")) return (char *)nv_sta_ifnames;
+    if(!strcmp(name,"wl0_radio")) return (char *)nv_radio[0];
+    if(!strcmp(name,"wl1_radio")) return (char *)nv_radio[1];
+    if(!strcmp(name,"wl2_radio")) return (char *)nv_radio[2];
+    if(!strcmp(name,"wl0_bss_enabled")) return (char *)nv_prim_bss_en[0];
+    if(!strcmp(name,"wl1_bss_enabled")) return (char *)nv_prim_bss_en[1];
+    if(!strcmp(name,"wl2_bss_enabled")) return (char *)nv_prim_bss_en[2];
+    if(!strcmp(name,"wl0_mode")) return (char *)nv_wl_mode[0];
+    if(!strcmp(name,"wl1_mode")) return (char *)nv_wl_mode[1];
+    if(!strcmp(name,"wl2_mode")) return (char *)nv_wl_mode[2];
+    if(!strcmp(name,"wl0.1_bss_enabled") || !strcmp(name,"wl1.1_bss_enabled") ||
+       !strcmp(name,"wl1.2_bss_enabled") || !strcmp(name,"wl2.1_bss_enabled"))
+        return "1";
+    if(!strcmp(name,"wl0.2_bss_enabled")) return (char *)nv_wl0_2_bss_en;
+    if(!strcmp(name,"wl0.1_mode") || !strcmp(name,"wl1.1_mode") ||
+       !strcmp(name,"wl1.2_mode") || !strcmp(name,"wl2.1_mode") ||
+       !strcmp(name,"wl0.2_mode"))
+        return "ap";
+    return NULL;
 }
 int wl_iovar_getbuf(char *dev,char *key,void *in,int len,void *out,int cap)
 {
+    check_wl_blocked(dev);
     if(!strcmp(key,"chanim_stats")){
         wl_chanim_stats_t *r=out;
         assert(cap>=(int)sizeof(*r));
@@ -415,8 +471,41 @@ int main(void) {
     emit(stdout,mac,&s,0,b,a);
     parse_echo(&s,"120 packets transmitted, 0 packets received, 100% packet loss");
     emit(stdout,mac,&s,0,a,b);
-    assert(!mkdir("brif",0700) && !mkdir("brif/wl1",0700) && !mkdir("brif/wl1.1",0700)
+    assert(!mkdir("brif",0700) && !mkdir("brif/wl0",0700) && !mkdir("brif/wl0.2",0700)
+           && !mkdir("brif/wl1",0700) && !mkdir("brif/wl1.1",0700)
            && !mkdir("brif/wl0.1",0700) && !mkdir("brif/wl1.2",0700) && !mkdir("brif/wl2.1",0700));
+    /* [P1-3] Complete Layer 1 NVRAM gate: disabled radio/BSS or RE STA primary
+     * with lingering br0 membership must trigger strictly 0 wl ioctls. */
+    {
+        struct sta_snapshot snap_tmp={0};
+        struct probe_band_snap bsnap_tmp;
+        nv_radio[0]="0";
+        blocked_wl_prefix="wl0"; blocked_wl_exact=NULL; blocked_wl_hits=0;
+        assert(!probe_band_iface_ready("wl0",0,0));
+        assert(!probe_band_iface_ready("wl0.1",0,1));
+        assert(!probe_band_iface_ready("wl0.2",0,2));
+        assert(!probe_query_sta(0,0,client_ea,&snap_tmp));
+        assert(!probe_query_sta(0,1,client_ea,&snap_tmp));
+        assert(!probe_query_sta(0,2,client_ea,&snap_tmp));
+        assert(probe_band_scan(&bsnap_tmp)==1);
+        assert(blocked_wl_hits==0);
+        nv_radio[0]="1";
+
+        nv_wl0_2_bss_en="0";
+        blocked_wl_prefix=NULL; blocked_wl_exact="wl0.2"; blocked_wl_hits=0;
+        assert(!probe_band_iface_ready("wl0.2",0,2));
+        assert(!probe_query_sta(0,2,client_ea,&snap_tmp));
+        assert(probe_band_scan(&bsnap_tmp)==1);
+        assert(blocked_wl_hits==0);
+
+        nv_re_mode="1"; nv_wl_mode[1]="";
+        blocked_wl_exact="wl1"; blocked_wl_hits=0;
+        assert(!probe_band_iface_ready("wl1",1,0));
+        assert(!probe_query_sta(1,0,client_ea,&snap_tmp));
+        assert(blocked_wl_hits==0);
+        nv_re_mode="0"; nv_wl_mode[1]="ap";
+        blocked_wl_exact=NULL; blocked_wl_prefix=NULL;
+    }
     const char *ip="192.168.8.6";
     arp("192.168.8.6 0x1 0x2 02:11:22:33:44:55 * br1\n");
     assert(!read_access(ip,&client,1));
@@ -487,7 +576,7 @@ int main(void) {
     active_scn=0; drop_seq=5;
     assert(worker(4,args)==0);
     assert(sent_calls==120 && reads==240);
-    /* Stage 2 fault-injection suite (15 scenarios) */
+    /* Stage 2 + R1-BE fault-injection suite (19 scenarios) */
     run_scenario("r1_150ms", 1, 1);
     run_scenario("r2_250ms", 2, 1);
     run_scenario("late_650ms", 3, 1);
@@ -503,6 +592,41 @@ int main(void) {
     run_scenario("hijack", 13, 1);
     run_scenario("sticky_ap", 14, 1);
     run_scenario("pollnval", 15, 1);
+    run_scenario("all_skip_send", 16, 1);
+    run_scenario("all_skip_stall", 17, 1);
+    run_scenario("arp_conflict", 18, 1);
+    run_scenario("early_late_700ms", 19, 1);
+    /* [P2-6] emit_bands reconnect counter rollback + single-core softdrops_cpu rollback -> zero underflow */
+    {
+        struct sample s_rb={0};
+        struct totals t_start={10,8,10,5,2,{1,1},{5,5}};
+        struct totals t_end={110,33,18,9,2,{2,4},{15,3}}; /* aggregate drops +8, but CPU1 rolled back 5->3 */
+        memset(&probe_band_start,0,sizeof(probe_band_start));
+        memset(&probe_band_end,0,sizeof(probe_band_end));
+        probe_band_has_start=1; probe_band_has_end=1;
+        probe_band_start.n_sta=3; probe_band_end.n_sta=3;
+        for(unsigned u=0;u<3;u++){
+            probe_band_start.stas[u]=(struct probe_band_sta){
+                .unit=(unsigned char)u,.bss=1,.ea={0x02,0xaa,0xbb,0xcc,0xdd,(unsigned char)u},
+                .aid=(uint16_t)(20+u),.in_s=100,.tx_ok=1000,.tx_ret=50,.tx_exh=10
+            };
+            probe_band_end.stas[u]=probe_band_start.stas[u];
+            probe_band_end.stas[u].in_s=220;
+            probe_band_end.stas[u].tx_ok=1200;
+            probe_band_end.stas[u].tx_ret=60;
+            probe_band_end.stas[u].tx_exh=15;
+            probe_band_end.band[u].sta=1;
+        }
+        /* Unit 0: reconnect (in_s rollback 100->10), Unit 1: tx_ret rollback 50->5, Unit 2: tx_exh rollback 10->1 */
+        probe_band_end.stas[0].in_s=10;
+        probe_band_end.stas[1].tx_ret=5;
+        probe_band_end.stas[2].tx_exh=1;
+        FILE *rb=fopen("scn_rollback.json","w");
+        assert(rb);
+        emit(rb,mac,&s_rb,0,t_start,t_end);
+        assert(!fclose(rb));
+        probe_band_has_start=0; probe_band_has_end=0;
+    }
     /* Restore baseline probe for legacy assertion block */
     tick=18000000; send_tick=-1; wire=-1; queued=0; reads=0; sent_calls=0;
     active_scn=0; drop_seq=5; unit=1; bss=1; aid=11; age=100; psm=0; unsupported=0;
@@ -547,7 +671,7 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
     assert a['ps_transition']==2 and a['ps_history'][10] is None and a['ps_history'][11] is None
     assert a['ps_max_us']==26000 and a['ps_max_us']>25000 and len(a['ps_history'])==120
     assert (a['ap_apsd'],a['ap_wmm'],a['bi_tu'],a['dtim'],a['bss'])==(1,1,100,1,1)
-    assert a['p95_us']==116912 and a['received']==119 and a['sent']==120 and a['tx_sent']==120 and a['skipped']==0
+    assert a['p95_us']==116912 and a['received']==119 and a['sent']==120 and a['tx_sent']==120 and a['skipped']==0 and a['skipped_seq']==[]
     assert a['ps_on']==dict(sent=59,received=58,over50=58,p95_us=116912)
     assert a['ps_off']==dict(sent=58,received=58,over50=0,p95_us=3120)
     # Passive tri-band snapshot + zero client MAC/IP leakage
@@ -589,44 +713,49 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
         assert ax['reason']=='done' and ax['sent']==120
         assert len(ax['history'])==120 and len(ax['ps_history'])==120
         assert ax['tx_sent']+ax['skipped']==ax['sent']
+        assert isinstance(ax['skipped_seq'], list) and len(ax['skipped_seq'])==ax['skipped']
+        assert ax['skipped_seq']==sorted(set(ax['skipped_seq']))
+        assert all(isinstance(k, int) and 0<=k<ax['sent'] for k in ax['skipped_seq'])
+        assert all(ax['history'][k] is None and ax['ps_history'][k] is None for k in ax['skipped_seq'])
         assert ax['received']<=ax['tx_sent']<=ax['sent']
         assert sum(1 for v in ax['history'] if v is not None)==ax['received']
         assert (ax['ap_apsd'],ax['ap_wmm'],ax['bi_tu'],ax['dtim'])==(1,1,100,1)
 
     # 1. R1 seq=31 150ms stall
     s1=load_scn('r1_150ms'); assert_done_invariants(s1)
-    assert s1['tx_sent']==120 and s1['skipped']==0 and s1['ps_max_us']==150000 and s1['ps_history'][31] is None
+    assert s1['tx_sent']==120 and s1['skipped']==0 and s1['skipped_seq']==[] and s1['ps_max_us']==150000 and s1['ps_history'][31] is None
     # 2. R2 seq=4 250ms stall
     s2=load_scn('r2_250ms'); assert_done_invariants(s2)
-    assert s2['tx_sent']==120 and s2['skipped']==0 and s2['ps_max_us']==250000 and s2['ps_history'][4] is None
-    # 3. 650ms single-slot skip
+    assert s2['tx_sent']==120 and s2['skipped']==0 and s2['skipped_seq']==[] and s2['ps_max_us']==250000 and s2['ps_history'][4] is None
+    # 3. 650ms single-slot skip (P2-2: ps_max_us excludes skipped slots; max_late_us captures 650ms lag)
     s3=load_scn('late_650ms'); assert_done_invariants(s3)
-    assert s3['err_late']==1 and s3['skipped']==1 and s3['tx_sent']==119 and s3['history'][15] is None and s3['ps_history'][15] is None
-    assert s3['ps_max_us']>=650000 and s3['max_late_us']>=650000
-    # 4. 2600ms multi-slot stall fast-forward without catch-up burst
+    assert s3['err_late']==1 and s3['skipped']==1 and s3['skipped_seq']==[15] and s3['tx_sent']==119 and s3['history'][15] is None and s3['ps_history'][15] is None
+    assert s3['ps_max_us']<500000 and s3['max_late_us']>=650000
+    # 4. 2600ms multi-slot stall fast-forward without catch-up burst (P2-3: slot 22 skipped pre-check)
     s4=load_scn('stall_2600ms'); assert_done_invariants(s4)
-    assert s4['err_late']>=2 and s4['skipped']>=2 and s4['history'][20] is None and s4['history'][21] is None
+    assert s4['err_late']==3 and s4['skipped']==3 and s4['skipped_seq']==[20,21,22]
+    assert s4['samples']==119 and s4['ps_max_us']<500000 and s4['max_late_us']>=2600000
     # 5-8. send() EAGAIN / ENOBUFS / EINTR retry / EHOSTUNREACH
     s5=load_scn('send_eagain'); assert_done_invariants(s5)
-    assert s5['err_send']==1 and s5['skipped']==1 and s5['tx_sent']==119 and s5['history'][12] is None
+    assert s5['err_send']==1 and s5['skipped']==1 and s5['skipped_seq']==[12] and s5['tx_sent']==119 and s5['history'][12] is None
     s6=load_scn('send_enobufs'); assert_done_invariants(s6)
-    assert s6['err_send']==1 and s6['skipped']==1 and s6['tx_sent']==119 and s6['history'][13] is None
+    assert s6['err_send']==1 and s6['skipped']==1 and s6['skipped_seq']==[13] and s6['tx_sent']==119 and s6['history'][13] is None
     s7=load_scn('send_eintr'); assert_done_invariants(s7)
-    assert s7['err_send']==0 and s7['skipped']==0 and s7['tx_sent']==120
+    assert s7['err_send']==0 and s7['skipped']==0 and s7['skipped_seq']==[] and s7['tx_sent']==120
     s8=load_scn('send_ehostunreach'); assert_done_invariants(s8)
-    assert s8['err_send']==1 and s8['skipped']==1 and s8['tx_sent']==119 and s8['history'][16] is None
+    assert s8['err_send']==1 and s8['skipped']==1 and s8['skipped_seq']==[16] and s8['tx_sent']==119 and s8['history'][16] is None
     # 9. Non-fatal POLLERR + SO_ERROR=EHOSTUNREACH
     s9=load_scn('pollerr'); assert_done_invariants(s9)
-    assert s9['err_poll']>=1 and s9['tx_sent']==120
+    assert s9['err_poll']>=1 and s9['tx_sent']==120 and s9['skipped_seq']==[]
     # 10. ARP flags=0 transient refresh (2 ticks)
     s10=load_scn('arp_flags0'); assert_done_invariants(s10)
-    assert s10['err_arp']==2 and s10['ps_history'][25] is None and s10['ps_history'][26] is None
+    assert s10['err_arp']==2 and s10['ps_history'][25] is None and s10['ps_history'][26] is None and s10['skipped_seq']==[]
     # 11. sta_info transient error (2 ticks)
     s11=load_scn('sta_transient'); assert_done_invariants(s11)
-    assert s11['err_ioctl']==2 and s11['ps_history'][30] is None and s11['ps_history'][31] is None
+    assert s11['err_ioctl']==2 and s11['ps_history'][30] is None and s11['ps_history'][31] is None and s11['skipped_seq']==[]
     # 12. 6G -> 5G -> 2.4G cross-band roaming
     s12=load_scn('roam_triband'); assert_done_invariants(s12)
-    assert s12['roam_count']==2 and s12['unit']==2 and s12['ps_history'][20] is None and s12['ps_history'][50] is None
+    assert s12['roam_count']==2 and s12['unit']==2 and s12['ps_history'][20] is None and s12['ps_history'][50] is None and s12['skipped_seq']==[]
     # 13. True MAC hijack -> "changed" with startup-cached non-null AP metadata
     s13=load_scn('hijack')
     assert s13['reason']=='changed' and (s13['ap_apsd'],s13['ap_wmm'],s13['bi_tu'],s13['dtim'])==(1,1,100,1)
@@ -635,4 +764,27 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
     # 15. Fatal POLLNVAL -> "error" with err_no
     s15=load_scn('pollnval')
     assert s15['reason']=='error' and s15['err_no']>0 and (s15['ap_apsd'],s15['ap_wmm'],s15['bi_tu'],s15['dtim'])==(1,1,100,1)
-    print("PASS pre-send PS cohorts, BSS readback, ICMP validation, Stage 2 15-scenario transient resilience/roam/hijack/sticky-AP/tri-band passive snapshots, softdrops_cpu, 15 CAP requests and status")
+    # 16-17. [P1-1] All 120 slots skipped (tx_sent==0) via send() errors and via 135s stall fallback -> reason=="error"
+    for tag in ('all_skip_send', 'all_skip_stall'):
+        sx=load_scn(tag)
+        assert sx['reason']=='error' and sx['sent']==120 and sx['tx_sent']==0 and sx['skipped']==120 and sx['received']==0
+        assert sx['skipped_seq']==list(range(120))
+        assert sx['history']==[None]*120 and sx['ps_history']==[None]*120 and sx['ps_max_us'] is None
+        assert (sx['ap_apsd'],sx['ap_wmm'],sx['bi_tu'],sx['dtim'])==(1,1,100,1)
+    assert load_scn('all_skip_send')['err_send']==120
+    assert load_scn('all_skip_stall')['max_late_us']>=133000000
+    # 18. [P1-2] br0 ARP conflicting valid unicast MACs (arp_rc == -1) -> immediate reason=="changed"
+    s18=load_scn('arp_conflict')
+    assert s18['reason']=='changed' and s18['err_arp']>=1 and s18['sent']==10 and s18['tx_sent']==10
+    assert (s18['ap_apsd'],s18['ap_wmm'],s18['bi_tu'],s18['dtim'])==(1,1,100,1)
+    # 19. [P2-3] Pre-check 500..1000ms late dead tick (700ms on slot 30) skipped with 0 wasted sta_info ioctl
+    s19=load_scn('early_late_700ms'); assert_done_invariants(s19)
+    assert s19['err_late']==1 and s19['skipped']==1 and s19['skipped_seq']==[30] and s19['tx_sent']==119
+    assert s19['samples']==121 and s19['ps_max_us']<500000 and s19['max_late_us']>=700000
+    # [P2-6] emit_bands reconnect counter rollback + single-core softdrops_cpu rollback -> zero underflow
+    rb=json.loads((pathlib.Path(tmp)/'scn_rollback.json').read_text())
+    assert rb['softdrops']==8 and rb['squeeze_cpu']==[1,3] and 'softdrops_cpu' not in rb
+    assert len(rb['bands'])==3
+    for u in range(3):
+        assert (rb['bands'][u]['tx_ok'],rb['bands'][u]['tx_ret'],rb['bands'][u]['tx_exh'])==(0,0,0)
+    print("PASS pre-send PS cohorts, BSS readback, ICMP validation, Stage 2+R1-BE 19-scenario fault suite (skipped_seq, P1-1..3, P2-2..3, P2-6 rollback zero-underflow), softdrops_cpu, 15 CAP requests and status")

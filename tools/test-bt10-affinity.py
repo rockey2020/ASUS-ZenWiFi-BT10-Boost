@@ -439,19 +439,26 @@ extra_cpu_for_xBow
 )
 [ "$(cat proc_other)" = "$(printf 'aff:wl1-kthrd:2201:4\nprio:wl1-kthrd:2201:5')" ] || exit 60
 
-# Verify bt10_set_wifi_rps writes 8/c/9 for wl0/wl1/wl2 + wds0/wds1/wds2 and ignores others
+# Verify bt10_set_wifi_rps writes 8/c/9 for strict whitelist wl[0-2], wl[0-2].<digits>,
+# wds[0-2].<digits>[.<digits>] and strictly rejects malformed / oversized / injection names
 [ "$(cat net/wl0/queues/rx-0/rps_cpus)" = "8" ] || exit 61
 [ "$(cat net/wl0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 62
+[ "$(cat net/wds0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 80
 [ "$(cat net/wds0.0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 63
 [ "$(cat net/wl1/queues/rx-0/rps_cpus)" = "c" ] || exit 64
 [ "$(cat net/wl1.1/queues/rx-0/rps_cpus)" = "c" ] || exit 65
+[ "$(cat net/wds1.1/queues/rx-0/rps_cpus)" = "c" ] || exit 81
 [ "$(cat net/wds1.0.1/queues/rx-0/rps_cpus)" = "c" ] || exit 66
 [ "$(cat net/wl2/queues/rx-0/rps_cpus)" = "9" ] || exit 67
 [ "$(cat net/wl2.1/queues/rx-0/rps_cpus)" = "9" ] || exit 68
+[ "$(cat net/wds2.1/queues/rx-0/rps_cpus)" = "9" ] || exit 82
 [ "$(cat net/wds2.0.1/queues/rx-0/rps_cpus)" = "9" ] || exit 69
-[ "$(cat net/eth0/queues/rx-0/rps_cpus)" = "0" ] || exit 70
-[ "$(cat net/wl3/queues/rx-0/rps_cpus)" = "0" ] || exit 71
-[ "$(cat net/wl0foo/queues/rx-0/rps_cpus)" = "0" ] || exit 72
+for bad_dev in eth0 wl3 wl0foo "wl0." "wds0." "wl0.abc" wl00foo wl10 wl00 wds0 wds00 wds10 \
+    "wl0.1abc" "wl0..1" "wl0.1.2" "wds0.0." "wds0..1" "wl0.1;touch _pwn" \
+    "wl0.111111111111111111111111111111111111111111111111111111111111"; do
+    [ "$(cat "net/$bad_dev/queues/rx-0/rps_cpus")" = "0" ] || { echo "UNEXPECTED RPS WRITE on $bad_dev" >&2; exit 70; }
+done
+[ ! -e "_pwn" ] || exit 71
 
 echo 00000002 > irq/36/effective_affinity
 echo 00000004 > irq/37/effective_affinity
@@ -651,8 +658,11 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
             p = self.d / "irq" / str(n) / "smp_affinity"
             p.parent.mkdir(parents=True)
             p.write_text("8\n")
-        for dev in ("wl0", "wl0.1", "wds0.0.1", "wl1", "wl1.1", "wds1.0.1",
-                    "wl2", "wl2.1", "wds2.0.1", "eth0", "wl3", "wl0foo"):
+        for dev in ("wl0", "wl0.1", "wds0.1", "wds0.0.1", "wl1", "wl1.1", "wds1.1", "wds1.0.1",
+                    "wl2", "wl2.1", "wds2.1", "wds2.0.1", "eth0", "wl3", "wl0foo",
+                    "wl0.", "wds0.", "wl0.abc", "wl00foo", "wl10", "wl00",
+                    "wds0", "wds00", "wds10", "wl0.1abc", "wl0..1", "wl0.1.2",
+                    "wds0.0.", "wds0..1", "wl0.1;touch _pwn", "wl0." + "1" * 60):
             rp = self.d / "net" / dev / "queues/rx-0/rps_cpus"
             rp.parent.mkdir(parents=True, exist_ok=True)
             rp.write_text("0\n")
@@ -727,7 +737,7 @@ static char *nvram_get(const char *k) {
         if (!strcmp(k, buf)) return (char *)primary_mode[u];
         snprintf(buf, sizeof(buf), "wl%d_vifs", u);
         if (!strcmp(k, buf)) return (char *)vifs_list[u];
-        for (int b = 1; b <= 2; b++) {
+        for (int b = 1; b <= 15; b++) {
             snprintf(buf, sizeof(buf), "wl%d.%d_bss_enabled", u, b);
             if (!strcmp(k, buf)) return (char *)vif_enabled[u];
             snprintf(buf, sizeof(buf), "wl%d.%d_mode", u, b);
@@ -738,10 +748,21 @@ static char *nvram_get(const char *k) {
 }
 #define nvram_safe_get(k) (nvram_get(k) ?: "")
 #define nvram_match(k, v) (!strcmp(nvram_safe_get(k), v))
-static int find_in_list(const char *hay, const char *needle) {
-    const char *p = strstr(hay, needle);
-    size_t n = strlen(needle);
-    return p && (p == hay || p[-1] == ' ') && (!p[n] || p[n] == ' ');
+static char *find_in_list(const char *hay, const char *needle) {
+    const char *p = hay;
+    size_t nlen;
+    if (!hay || !needle || !*hay || !*needle)
+        return NULL;
+    nlen = strlen(needle);
+    while (*p) {
+        size_t len;
+        p += strspn(p, " \t\r\n");
+        len = strcspn(p, " \t\r\n");
+        if (len == nlen && !memcmp(p, needle, len))
+            return (char *)p;
+        p += len;
+    }
+    return NULL;
 }
 static int wl_ioctl(char *dev, int cmd, void *p, int len) {
     assert(cmd == WLC_GET_INSTANCE && len == sizeof(int));
@@ -781,18 +802,35 @@ static void assert_rps(const char *dev, const char *expect) {
     assert(!strcmp(buf, expect));
 }
 int main(void) {
-    /* 1. RPS mapping + illegal interface name rejection */
+    /* 1. RPS mapping + strict whitelist rejection (3A P2-1 & 3B DEF-01/02) */
     bt10_apply_all_wifi_rps();
-    assert_rps("wl0", "8"); assert_rps("wl0.1", "8"); assert_rps("wds0.0.1", "8");
-    assert_rps("wl1", "c"); assert_rps("wl1.1", "c"); assert_rps("wds1.0.1", "c");
-    assert_rps("wl2", "9"); assert_rps("wl2.1", "9"); assert_rps("wds2.0.1", "9");
-    assert_rps("eth0", "0"); assert_rps("wl3", "0"); assert_rps("wl0foo", "0");
-    assert_rps("wds0bar", "0");
+    assert_rps("wl0", "8"); assert_rps("wl0.1", "8"); assert_rps("wds0.1", "8"); assert_rps("wds0.0.1", "8");
+    assert_rps("wl1", "c"); assert_rps("wl1.1", "c"); assert_rps("wds1.1", "c"); assert_rps("wds1.0.1", "c");
+    assert_rps("wl2", "9"); assert_rps("wl2.1", "9"); assert_rps("wds2.1", "9"); assert_rps("wds2.0.1", "9");
+    static const char *const bad_devs[] = {
+        "eth0", "wl3", "wl0foo", "wds0bar",
+        "wl0.", "wds0.", "wl0.abc", "wl00foo", "wl10", "wl00",
+        "wds0", "wds00", "wds10", "wl0.1abc", "wl0..1", "wl0.1.2",
+        "wds0.0.", "wds0..1", "wl0.1;touch _pwn",
+        "wl0.111111111111111111111111111111111111111111111111111111111111"
+    };
+    for (size_t i = 0; i < sizeof(bad_devs) / sizeof(bad_devs[0]); i++) {
+        assert_rps(bad_devs[i], "0");
+        bt10_apply_wifi_rps(bad_devs[i]);
+        assert_rps(bad_devs[i], "0");
+    }
+    assert(access("_pwn", F_OK) != 0);
     bt10_apply_wifi_rps(NULL);
+    bt10_apply_wifi_rps("");
+    bt10_apply_wifi_rps("..");
     bt10_apply_wifi_rps("../wl0");
-    bt10_apply_wifi_rps("wl0..1");
+    bt10_apply_wifi_rps("wl0/../eth0");
     bt10_apply_wifi_rps("wl0;id");
     bt10_apply_wifi_rps("wl0.12345678901234");
+    /* 1b. find_in_list token boundary check */
+    assert(find_in_list("wl0.10", "wl0.1") == NULL);
+    assert(find_in_list("wl0.10 wl0.1", "wl0.1") != NULL);
+    assert(find_in_list("wl0.1\twl0.10", "wl0.1") != NULL);
     /* 2. CAP tri-band primary + fronthaul AP VIFs upgraded 0 -> 5; backhaul wl0.2 skipped */
     bt10_vif_pspretend("wl0", 0, -1);
     bt10_vif_pspretend("wl1", 1, -1);
@@ -800,6 +838,23 @@ int main(void) {
     assert(cur_val[0][0] == 5 && cur_val[0][1] == 5 && cur_val[0][2] == 0 && get_cnt[0][2] == 0);
     assert(cur_val[1][0] == 5 && cur_val[1][1] == 5);
     assert(cur_val[2][0] == 5 && cur_val[2][1] == 5);
+    /* 2b. Primary b=0 explicit user "0" override preserved; apg_br0_bh_wlifnames="wl0.10" does NOT skip wl0.1 */
+    memset(cur_val, 0, sizeof(cur_val));
+    memset(set_cnt, 0, sizeof(set_cnt));
+    memset(get_cnt, 0, sizeof(get_cnt));
+    override_key = "wl0_pspretend_retry_limit"; override_val = "0";
+    vifs_list[0] = "wl0.1 wl0.10";
+    bh_list = "wl0.10";
+    bt10_vif_pspretend("wl0", 0, -1);
+    assert(set_cnt[0][0] == 0 && cur_val[0][0] == 0);
+    assert(set_cnt[0][1] == 1 && cur_val[0][1] == 5);
+    assert(get_cnt[0][10] == 0 && set_cnt[0][10] == 0 && cur_val[0][10] == 0);
+    override_val = "5";
+    bt10_vif_pspretend("wl0", 0, -1);
+    assert(set_cnt[0][0] == 1 && cur_val[0][0] == 5);
+    override_key = NULL; override_val = NULL;
+    vifs_list[0] = "wl0.1 wl0.2";
+    bh_list = "wl0.2";
     /* 3. RE mode: primary STA/WET/PSR/PSTA/empty-in-sta_phy STRICTLY skips b==0 (0 gets/sets),
      * while RE fronthaul AP VIFs (wl0.1, wl1.1, wl2.1) ARE still guarded 0 -> 5! */
     memset(cur_val, 0, sizeof(cur_val));
@@ -830,8 +885,11 @@ int main(void) {
     return 0;
 }
 '''
-        for dev in ("wl0", "wl0.1", "wds0.0.1", "wl1", "wl1.1", "wds1.0.1",
-                    "wl2", "wl2.1", "wds2.0.1", "eth0", "wl3", "wl0foo", "wds0bar"):
+        for dev in ("wl0", "wl0.1", "wds0.1", "wds0.0.1", "wl1", "wl1.1", "wds1.1", "wds1.0.1",
+                    "wl2", "wl2.1", "wds2.1", "wds2.0.1", "eth0", "wl3", "wl0foo", "wds0bar",
+                    "wl0.", "wds0.", "wl0.abc", "wl00foo", "wl10", "wl00",
+                    "wds0", "wds00", "wds10", "wl0.1abc", "wl0..1", "wl0.1.2",
+                    "wds0.0.", "wds0..1", "wl0.1;touch _pwn", "wl0." + "1" * 60):
             rp = self.d / "sysnet" / dev / "queues/rx-0/rps_cpus"
             rp.parent.mkdir(parents=True, exist_ok=True)
             rp.write_text("0")
