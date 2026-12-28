@@ -401,6 +401,7 @@ static size_t irq_compact(char *dst,size_t cap,const char *src)
     dst[n]=0;
     return n;
 }
+static void irq_line(FILE *out,const char *tag,const char *src,const char *tail) __attribute__((noinline));
 static void irq_line(FILE *out,const char *tag,const char *src,const char *tail)
 {
     char clean[180];
@@ -812,8 +813,10 @@ static void iface_rt_query_qdiscs(struct iface_rt_work *w)
         size_t off=0;
         while(avail-off>=sizeof(struct nlmsghdr)){
             const struct nlmsghdr *nh=(const struct nlmsghdr *)(nlbuf+off);
-            if(nh->nlmsg_len<sizeof(struct nlmsghdr) || (size_t)nh->nlmsg_len>avail-off)
+            if(nh->nlmsg_len<sizeof(struct nlmsghdr) || (size_t)nh->nlmsg_len>avail-off){
+                aborted=1;
                 break;
+            }
             int pid_ok=(nh->nlmsg_pid==0 || (local_nl_pid!=0 && nh->nlmsg_pid==local_nl_pid));
             if(nh->nlmsg_seq==seq && pid_ok){
                 if(nh->nlmsg_flags & NLM_F_DUMP_INTR){
@@ -859,12 +862,16 @@ static void iface_rt_query_qdiscs(struct iface_rt_work *w)
                 }
             }
             size_t step=NLMSG_ALIGN((size_t)nh->nlmsg_len);
-            if(step<sizeof(struct nlmsghdr) || step>avail-off)
+            if(step<sizeof(struct nlmsghdr) || step>avail-off){
+                aborted=1;
                 break;
+            }
             off+=step;
         }
+        if(!done && !aborted && off<avail)
+            aborted=1;
     }
-    if(aborted) iface_rt_reset_qdiscs(w);
+    if(aborted || !done) iface_rt_reset_qdiscs(w);
 out:
     close(fd);
     free(nlbuf);
@@ -1535,10 +1542,24 @@ static void bt10_close_inherited_fds(void)
     for(int fd=3;fd<=255;fd++) close(fd);
 }
 
-static int bt10_sync_mumimo_pass(int force,long long start_ms) __attribute__((noinline));
-static int bt10_sync_mumimo_pass(int force,long long start_ms)
+static void bt10_mu_touch_dirty(void) __attribute__((noinline));
+static void bt10_mu_touch_dirty(void)
+{
+    int dfd=open(BT10_MUMIMO_DIRTY_FILE,O_CREAT|O_WRONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
+    if(dfd<0) return;
+    struct stat sb;
+    if(!fstat(dfd,&sb) && S_ISREG(sb.st_mode) && (sb.st_mode&0777)!=0600){
+        int rc=fchmod(dfd,0600);
+        (void)rc;
+    }
+    close(dfd);
+}
+
+static int bt10_sync_mumimo_pass(int force,long long start_ms,int *budget_skipped) __attribute__((noinline));
+static int bt10_sync_mumimo_pass(int force,long long start_ms,int *budget_skipped)
 {
     char spec[192];
+    if(budget_skipped) *budget_skipped=0;
     if(!bt10_mu_cap_eligible()) return 0;
     if(!bt10_mu_build_cap_spec(spec,sizeof(spec))) return 0;
     struct bt10_mu_node *nodes=calloc(CFG_CLIENT_NUM,sizeof(*nodes));
@@ -1546,25 +1567,27 @@ static int bt10_sync_mumimo_pass(int force,long long start_ms)
     struct bt10_mu_state *new_st=calloc(1,sizeof(*new_st));
     if(!nodes || !old_st || !new_st){
         free(nodes); free(old_st); free(new_st);
-        return 0;
+        return -1;
     }
     int n_nodes=bt10_mu_collect_online_res(nodes,CFG_CLIENT_NUM);
     if(n_nodes<0){
         free(nodes); free(old_st); free(new_st);
-        return 0;
+        return -1;
     }
     if(n_nodes==0){
         unlink(BT10_MUMIMO_STATE_FILE);
         free(nodes); free(old_st); free(new_st);
         return 0;
     }
-    int have_old=!force && bt10_mu_load_state(old_st);
+    int have_old=bt10_mu_load_state(old_st);
     snprintf(new_st->spec,sizeof(new_st->spec),"%s",spec);
     long long now_s=bt10_mu_mono_sec();
+    int budget_hit=0;
     for(int i=0;i<n_nodes && new_st->count<CFG_CLIENT_NUM;i++){
         int prev_ok=0;
         long long prev_ts=0;
-        if(have_old && bt10_mu_entry_fresh(old_st,spec,&nodes[i],now_s,&prev_ok,&prev_ts)){
+        int fresh=have_old && bt10_mu_entry_fresh(old_st,spec,&nodes[i],now_s,&prev_ok,&prev_ts);
+        if(!force && fresh){
             struct bt10_mu_state_entry *dst=&new_st->entries[new_st->count++];
             memcpy(dst->mac,nodes[i].mac,18);
             snprintf(dst->ip_str,sizeof(dst->ip_str),"%s",nodes[i].ip_str);
@@ -1573,9 +1596,23 @@ static int bt10_sync_mumimo_pass(int force,long long start_ms)
             dst->mono_s=prev_ts;
             continue;
         }
-        long long now_ms=bt10_mu_mono_ms();
-        if(now_ms>=start_ms && (now_ms-start_ms)>=BT10_MUMIMO_PASS_BUDGET_MS)
-            break;
+        if(!budget_hit){
+            long long now_ms=bt10_mu_mono_ms();
+            if(now_ms>=start_ms && (now_ms-start_ms)>=BT10_MUMIMO_PASS_BUDGET_MS)
+                budget_hit=1;
+        }
+        if(budget_hit){
+            if(budget_skipped) (*budget_skipped)++;
+            if(fresh){
+                struct bt10_mu_state_entry *dst=&new_st->entries[new_st->count++];
+                memcpy(dst->mac,nodes[i].mac,18);
+                snprintf(dst->ip_str,sizeof(dst->ip_str),"%s",nodes[i].ip_str);
+                snprintf(dst->fwver,sizeof(dst->fwver),"%s",nodes[i].fwver);
+                dst->ok=prev_ok;
+                dst->mono_s=prev_ts;
+            }
+            continue;
+        }
         int applied=0;
         int rc=diag_peer_sync_mumimo(nodes[i].mac,nodes[i].ip,spec,&applied);
         struct bt10_mu_state_entry *dst=&new_st->entries[new_st->count++];
@@ -1605,7 +1642,13 @@ static int bt10_sync_mumimo_worker(int force)
     for(int pass=0;pass<2;pass++){
         if(unlink(BT10_MUMIMO_DIRTY_FILE)==0)
             cur_force=1;
-        bt10_sync_mumimo_pass(cur_force,start_ms);
+        int budget_skipped=0;
+        int pass_rc=bt10_sync_mumimo_pass(cur_force,start_ms,&budget_skipped);
+        if(pass_rc<0 || budget_skipped>0){
+            if(cur_force)
+                bt10_mu_touch_dirty();
+            break;
+        }
         long long now_ms=bt10_mu_mono_ms();
         if(pass==0 && now_ms>=start_ms &&
            (now_ms-start_ms)<BT10_MUMIMO_PASS_BUDGET_MS &&

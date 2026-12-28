@@ -559,10 +559,12 @@ struct test_nl_chunk {
     ssize_t ret_override;
     uint32_t pid;
     int err_no;
+    int repeat;
+    long step_sec;
 };
 static int test_nl_mode;
 static struct test_nl_chunk test_nl_chunks[8];
-static int test_nl_nchunks, test_nl_pos;
+static int test_nl_nchunks, test_nl_pos, test_nl_recv_calls;
 static uint32_t test_nl_last_seq, test_nl_local_pid;
 static int test_nl_set_rcvto, test_nl_set_sndto, test_nl_getsockname_calls;
 static int fake_socket(int domain,int type,int protocol){
@@ -570,6 +572,7 @@ static int fake_socket(int domain,int type,int protocol){
         assert(protocol==NETLINK_ROUTE);
         if(test_nl_mode==-1){ errno=EPERM; return -1; }
         test_nl_pos=0;
+        test_nl_recv_calls=0;
         test_nl_set_rcvto=test_nl_set_sndto=test_nl_getsockname_calls=0;
         return TEST_NL_FD;
     }
@@ -613,6 +616,7 @@ static ssize_t fake_sendto(int fd,const void *buf,size_t len,int flags,const str
         (void)flags;
         test_nl_last_seq=nh->nlmsg_seq;
         test_nl_pos=0;
+        test_nl_recv_calls=0;
         return (ssize_t)len;
     }
     return sendto(fd,buf,len,flags,dest,addrlen);
@@ -620,8 +624,12 @@ static ssize_t fake_sendto(int fd,const void *buf,size_t len,int flags,const str
 static ssize_t fake_recvfrom(int fd,void *buf,size_t len,int flags,struct sockaddr *src,socklen_t *addrlen){
     if(fd==TEST_NL_FD){
         assert(flags & MSG_TRUNC);
+        test_nl_recv_calls++;
         if(test_nl_pos>=test_nl_nchunks){ errno=EAGAIN; return -1; }
-        struct test_nl_chunk *c=&test_nl_chunks[test_nl_pos++];
+        struct test_nl_chunk *c=&test_nl_chunks[test_nl_pos];
+        if(c->repeat>0) c->repeat--;
+        else test_nl_pos++;
+        if(c->step_sec>0) sec+=c->step_sec;
         if(c->err_no){ errno=c->err_no; return -1; }
         if(src && addrlen && *addrlen>=sizeof(struct sockaddr_nl)){
             struct sockaddr_nl *nl=(struct sockaddr_nl *)src;
@@ -1262,15 +1270,14 @@ static void check_runtime_observability_202619(void)
         out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
         iface_rt_snapshot(out);
         assert(!fclose(out));
-        if(skip_path)
-            assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
-        else
-            assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=fq_codel handle=0:\n"));
+        /* [R2-P2-1] Unaligned step > avail-off aborts immediately without reading NLMSG_DONE & resets all. */
+        assert(test_nl_pos==1);
+        assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
     }
 
     /* 5b: Spoofed peer.nl_pid=12345 leaves forged RTM_NEWQDISC at offset 44 in nlbuf,
      * followed by kernel avail=43 unaligned packet (nlmsg_len=43: 36B hdr+tcmsg + 7B unaligned TCA_KIND "htb").
-     * Test both matching seq and wrong seq (skip branch). Must NEVER re-parse offset 44! */
+     * Test both matching seq and wrong seq (skip branch). Must NEVER re-parse offset 44 and must abort fail-closed! */
     for(int skip_path=0;skip_path<2;skip_path++){
         memset(test_nl_chunks,0,sizeof(test_nl_chunks));
         /* Chunk 0: spoofed peer.nl_pid=12345 plants forged wds0.0.1 qdisc at offset 44 */
@@ -1315,12 +1322,10 @@ static void check_runtime_observability_202619(void)
         out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
         iface_rt_snapshot(out);
         assert(!fclose(out));
+        assert(test_nl_pos==2);
         assert(!strstr(cfg,"evil") && !strstr(cfg,"9999:"));
         assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
-        if(skip_path)
-            assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
-        else
-            assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=htb handle=0:\n"));
+        assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
     }
 
     /* 5c: getsockname() local_nl_pid verification: accept local_nl_pid & 0, skip foreign nlmsg_pid */
@@ -1353,6 +1358,192 @@ static void check_runtime_observability_202619(void)
     assert(strstr(cfg,"IFACE_RT dev=eth0.100 ifindex=12 up=1 txqlen=256 rps_cpus=- qdisc=htb handle=1:\n"));
     assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
     test_nl_local_pid=0;
+
+    /* Case 7 [R2-P2-1]: 6 adversarial incomplete/malformed RTM_GETQDISC dump cases.
+     * Each writes valid b720: root + b721: leaf on wds0.0.1 (and eth0 fq_codel) in packet 1,
+     * then triggers an incomplete/malformed condition; MUST 100% reset to qdisc=- handle=- & clear leaf! */
+    /* 7a: Multi-packet chunk 2 EAGAIN + deadline timeout */
+    for(int mode=0;mode<2;mode++){
+        memset(test_nl_chunks,0,sizeof(test_nl_chunks));
+        off=0;
+        d1=test_nl_chunks[0].data; cap1=sizeof(test_nl_chunks[0].data);
+        off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,TC_H_ROOT,0xb7200000U,"htb",4);
+        off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,0xb7200001U,0xb7210000U,"fq_codel",9);
+        off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,2,TC_H_ROOT,0x00000000U,"fq_codel",9);
+        test_nl_chunks[0].len=off;
+        if(mode==0){
+            test_nl_chunks[1].err_no=EAGAIN;
+            test_nl_chunks[2].len=nl_append_ctrl(test_nl_chunks[2].data,0,sizeof(test_nl_chunks[2].data),
+                                                 NLMSG_DONE,TEST_NL_SEQ_AUTO,NLM_F_MULTI);
+            test_nl_nchunks=3;
+        } else {
+            test_nl_chunks[0].step_sec=2; /* Advance monotonic clock past 1000ms deadline before chunk 2 */
+            test_nl_chunks[1].len=nl_append_ctrl(test_nl_chunks[1].data,0,sizeof(test_nl_chunks[1].data),
+                                                 NLMSG_DONE,TEST_NL_SEQ_AUTO,NLM_F_MULTI);
+            test_nl_nchunks=2;
+        }
+        memset(cfg,0,sizeof(cfg));
+        out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
+        iface_rt_snapshot(out);
+        assert(!fclose(out));
+        assert(test_nl_pos==(mode==0?2:1));
+        assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
+        assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
+        assert(!strstr(cfg,"b720:") && !strstr(cfg,"leaf="));
+    }
+
+    /* 7b: Multi-packet chunk 2 ENOBUFS */
+    memset(test_nl_chunks,0,sizeof(test_nl_chunks));
+    off=0;
+    d1=test_nl_chunks[0].data; cap1=sizeof(test_nl_chunks[0].data);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,TC_H_ROOT,0xb7200000U,"htb",4);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,0xb7200001U,0xb7210000U,"fq_codel",9);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,2,TC_H_ROOT,0x00000000U,"fq_codel",9);
+    test_nl_chunks[0].len=off;
+    test_nl_chunks[1].err_no=ENOBUFS;
+    test_nl_chunks[2].len=nl_append_ctrl(test_nl_chunks[2].data,0,sizeof(test_nl_chunks[2].data),
+                                         NLMSG_DONE,TEST_NL_SEQ_AUTO,NLM_F_MULTI);
+    test_nl_nchunks=3;
+    memset(cfg,0,sizeof(cfg));
+    out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
+    iface_rt_snapshot(out);
+    assert(!fclose(out));
+    assert(test_nl_pos==2);
+    assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
+    assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
+    assert(!strstr(cfg,"b720:") && !strstr(cfg,"leaf="));
+
+    /* 7c: Multi-packet chunk 2 EOF (n == 0) AND 64-round spoofed peer.nl_pid != 0 exhaustion */
+    /* 7c-1: EOF (n == 0) */
+    memset(test_nl_chunks,0,sizeof(test_nl_chunks));
+    off=0;
+    d1=test_nl_chunks[0].data; cap1=sizeof(test_nl_chunks[0].data);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,TC_H_ROOT,0xb7200000U,"htb",4);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,0xb7200001U,0xb7210000U,"fq_codel",9);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,2,TC_H_ROOT,0x00000000U,"fq_codel",9);
+    test_nl_chunks[0].len=off;
+    test_nl_chunks[1].len=0; /* recvfrom returns 0 (EOF) */
+    test_nl_chunks[2].len=nl_append_ctrl(test_nl_chunks[2].data,0,sizeof(test_nl_chunks[2].data),
+                                         NLMSG_DONE,TEST_NL_SEQ_AUTO,NLM_F_MULTI);
+    test_nl_nchunks=3;
+    memset(cfg,0,sizeof(cfg));
+    out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
+    iface_rt_snapshot(out);
+    assert(!fclose(out));
+    assert(test_nl_pos==2);
+    assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
+    assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
+    assert(!strstr(cfg,"b720:") && !strstr(cfg,"leaf="));
+
+    /* 7c-2: 64-iter exhaustion via spoofed peer.nl_pid != 0 packets */
+    memset(test_nl_chunks,0,sizeof(test_nl_chunks));
+    off=0;
+    d1=test_nl_chunks[0].data; cap1=sizeof(test_nl_chunks[0].data);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,TC_H_ROOT,0xb7200000U,"htb",4);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,0xb7200001U,0xb7210000U,"fq_codel",9);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,2,TC_H_ROOT,0x00000000U,"fq_codel",9);
+    test_nl_chunks[0].len=off;
+    test_nl_chunks[1].pid=9876;
+    test_nl_chunks[1].repeat=64;
+    test_nl_chunks[1].len=nl_append_ctrl(test_nl_chunks[1].data,0,sizeof(test_nl_chunks[1].data),
+                                         NLMSG_NOOP,0x11111111U,0);
+    test_nl_chunks[2].len=nl_append_ctrl(test_nl_chunks[2].data,0,sizeof(test_nl_chunks[2].data),
+                                         NLMSG_DONE,TEST_NL_SEQ_AUTO,NLM_F_MULTI);
+    test_nl_nchunks=3;
+    memset(cfg,0,sizeof(cfg));
+    out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
+    iface_rt_snapshot(out);
+    assert(!fclose(out));
+    assert(test_nl_recv_calls==64 && test_nl_pos==1);
+    assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
+    assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
+    assert(!strstr(cfg,"b720:") && !strstr(cfg,"leaf="));
+
+    /* 7d: Packet 1 valid frame + malformed nlmsg_len (< sizeof(nlmsghdr) AND > avail - off) + packet 2 NLMSG_DONE */
+    for(int bad_kind_len=0;bad_kind_len<2;bad_kind_len++){
+        memset(test_nl_chunks,0,sizeof(test_nl_chunks));
+        off=0;
+        d1=test_nl_chunks[0].data; cap1=sizeof(test_nl_chunks[0].data);
+        off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,TC_H_ROOT,0xb7200000U,"htb",4);
+        off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,0xb7200001U,0xb7210000U,"fq_codel",9);
+        struct nlmsghdr *bad=(struct nlmsghdr *)(d1+off);
+        memset(bad,0,24);
+        bad->nlmsg_len=(bad_kind_len==0)?8U:64U; /* < 16 OR > 24 remaining */
+        bad->nlmsg_type=RTM_NEWQDISC;
+        bad->nlmsg_seq=TEST_NL_SEQ_AUTO;
+        off+=24;
+        test_nl_chunks[0].len=off;
+        test_nl_chunks[1].len=nl_append_ctrl(test_nl_chunks[1].data,0,sizeof(test_nl_chunks[1].data),
+                                             NLMSG_DONE,TEST_NL_SEQ_AUTO,NLM_F_MULTI);
+        test_nl_nchunks=2;
+        memset(cfg,0,sizeof(cfg));
+        out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
+        iface_rt_snapshot(out);
+        assert(!fclose(out));
+        assert(test_nl_pos==1); /* Aborted immediately without consuming chunk 1 NLMSG_DONE */
+        assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
+        assert(!strstr(cfg,"b720:") && !strstr(cfg,"leaf="));
+    }
+
+    /* 7e: Packet 1 valid frame + alignment step-overflow frame (NLMSG_ALIGN(nlmsg_len) > avail - off) + packet 2 NLMSG_DONE */
+    memset(test_nl_chunks,0,sizeof(test_nl_chunks));
+    off=0;
+    d1=test_nl_chunks[0].data; cap1=sizeof(test_nl_chunks[0].data);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,TC_H_ROOT,0xb7200000U,"htb",4);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,0xb7200001U,0xb7210000U,"fq_codel",9);
+    {
+        struct nlmsghdr *unaligned=(struct nlmsghdr *)(d1+off);
+        memset(unaligned,0,43);
+        unaligned->nlmsg_len=43; /* NLMSG_ALIGN(43)=44 > avail-off=43 */
+        unaligned->nlmsg_type=RTM_NEWQDISC;
+        unaligned->nlmsg_flags=NLM_F_MULTI;
+        unaligned->nlmsg_seq=TEST_NL_SEQ_AUTO;
+        struct tcmsg *utm=(struct tcmsg *)NLMSG_DATA(unaligned);
+        utm->tcm_family=AF_UNSPEC;
+        utm->tcm_ifindex=2;
+        utm->tcm_parent=TC_H_ROOT;
+        utm->tcm_handle=0x00000000U;
+        struct rtattr *urta=(struct rtattr *)((unsigned char *)utm+NLMSG_ALIGN(sizeof(*utm)));
+        urta->rta_type=TCA_KIND;
+        urta->rta_len=(uint16_t)RTA_LENGTH(3);
+        memcpy(RTA_DATA(urta),"htb",3);
+        off+=43;
+    }
+    test_nl_chunks[0].len=off;
+    test_nl_chunks[1].len=nl_append_ctrl(test_nl_chunks[1].data,0,sizeof(test_nl_chunks[1].data),
+                                         NLMSG_DONE,TEST_NL_SEQ_AUTO,NLM_F_MULTI);
+    test_nl_nchunks=2;
+    memset(cfg,0,sizeof(cfg));
+    out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
+    iface_rt_snapshot(out);
+    assert(!fclose(out));
+    assert(test_nl_pos==1); /* Aborted immediately without consuming chunk 1 NLMSG_DONE */
+    assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
+    assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
+    assert(!strstr(cfg,"b720:") && !strstr(cfg,"leaf="));
+
+    /* 7f: Packet 1 valid frame + 10B trailing truncated bytes (off < avail) + packet 2 NLMSG_DONE */
+    memset(test_nl_chunks,0,sizeof(test_nl_chunks));
+    off=0;
+    d1=test_nl_chunks[0].data; cap1=sizeof(test_nl_chunks[0].data);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,TC_H_ROOT,0xb7200000U,"htb",4);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,20,0xb7200001U,0xb7210000U,"fq_codel",9);
+    off=nl_append_qdisc(d1,off,cap1,TEST_NL_SEQ_AUTO,NLM_F_MULTI,2,TC_H_ROOT,0x00000000U,"fq_codel",9);
+    memset(d1+off,0xAA,10);
+    off+=10; /* 10B trailing garbage: off < avail after inner loop */
+    test_nl_chunks[0].len=off;
+    test_nl_chunks[1].len=nl_append_ctrl(test_nl_chunks[1].data,0,sizeof(test_nl_chunks[1].data),
+                                         NLMSG_DONE,TEST_NL_SEQ_AUTO,NLM_F_MULTI);
+    test_nl_nchunks=2;
+    memset(cfg,0,sizeof(cfg));
+    out=fmemopen(cfg,sizeof(cfg),"w"); assert(out);
+    iface_rt_snapshot(out);
+    assert(!fclose(out));
+    assert(test_nl_pos==1); /* Aborted immediately without consuming chunk 1 NLMSG_DONE */
+    assert(strstr(cfg,"IFACE_RT dev=wds0.0.1 ifindex=20 up=1 txqlen=256 rps_cpus=0 qdisc=- handle=-\n"));
+    assert(strstr(cfg,"IFACE_RT dev=eth0 ifindex=2 up=1 txqlen=1000 rps_cpus=f qdisc=- handle=-\n"));
+    assert(!strstr(cfg,"b720:") && !strstr(cfg,"leaf="));
+    puts("PASS R2-P2-1 RTM_GETQDISC fail-closed: 7a(EAGAIN+deadline), 7b(ENOBUFS), 7c(EOF+64-iter spoof), 7d(malformed nlmsg_len), 7e(step overflow), 7f(10B trailing)");
 
     /* Case 6 [P2-1 / DEF-3B-002]: rps_cpus cross-queue dirty buffer pollution, trailing whitespace/garbage,
      * 32B+ overlong rejection, exact 31B hex acceptance, and 64B snprintf truncation rollback. */

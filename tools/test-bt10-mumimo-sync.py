@@ -723,6 +723,7 @@ static void test_cap_trigger_and_state_cache(void) {
         assert(g_eval_calls == 0 && f_exists(BT10_MUMIMO_STATE_FILE));
         g_worker_sync_calls = 0;
         assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 0 && f_exists(BT10_MUMIMO_STATE_FILE));
+        assert(!f_exists(BT10_MUMIMO_DIRTY_FILE));
         assert(write(p_done[1], "x", 1) == 1);
         close(p_ready[0]); close(p_done[1]);
         int ws = 0;
@@ -911,6 +912,188 @@ static void test_cap_trigger_and_state_cache(void) {
         close(fd_lo);
         if (fd_hi >= 0) close(fd_hi);
         close(devnull);
+    }
+
+    /* 16. [R2-P2-2] 32s budget hit preserves ALL tail fresh ok=1 and unexpired backoff entries;
+     * force=1 hitting 32s budget re-creates 0600 .dirty and exits cleanly without looping. */
+    {
+        setup_cap_nvram();
+        g_table.count = 15; /* 14 online REs: 1..10 blackhole uncached, 11..12 ok=1, 13..14 unexpired backoff */
+        for (int i = 1; i <= 14; i++) {
+            unsigned char rmac[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, (unsigned char)i };
+            memcpy(g_table.realMacAddr[i], rmac, 6);
+            unsigned char rip[4] = { 192, 168, 50, (unsigned char)(10 + i) };
+            memcpy(g_table.ipAddr[i], rip, 4);
+            g_table.reportStartTime[i] = 995;
+            snprintf(g_table.fwVer[i], sizeof(g_table.fwVer[i]), "3.0.0.6.102_39437-sb11410-asus-2026.19");
+        }
+        struct bt10_mu_state *seed = calloc(1, sizeof(*seed));
+        assert(seed);
+        strcpy(seed->spec, spec);
+        seed->count = 4;
+        for (int k = 0; k < 4; k++) {
+            int idx = 11 + k;
+            snprintf(seed->entries[k].mac, sizeof(seed->entries[k].mac), "02:AA:BB:CC:DD:%02X", idx);
+            snprintf(seed->entries[k].ip_str, sizeof(seed->entries[k].ip_str), "192.168.50.%d", 10 + idx);
+            snprintf(seed->entries[k].fwver, sizeof(seed->entries[k].fwver), "3.0.0.6.102_39437-sb11410-asus-2026.19");
+            seed->entries[k].ok = (k < 2) ? 1 : 0;
+            seed->entries[k].mono_s = (k < 2) ? 950 : 980;
+        }
+        assert(bt10_mu_save_state(seed));
+
+        /* 16a: force=0 -> 8 blackhole RPCs consume 32s, RE 9..10 skipped, ALL 4 tail entries preserved 100% */
+        g_mono_sec = 1000;
+        g_worker_sync_calls = 0;
+        g_worker_sync_ret = -1;
+        g_worker_sync_step_sec = 4;
+        g_worker_touch_dirty_on_first = 0;
+        assert(bt10_sync_mumimo_worker(0) == 0);
+        assert(g_worker_sync_calls == 8);
+        assert(!f_exists(BT10_MUMIMO_DIRTY_FILE));
+        struct bt10_mu_state *bst = calloc(1, sizeof(*bst));
+        assert(bst && bt10_mu_load_state(bst) == 1 && bst->count == 12);
+        int found_tail = 0;
+        for (int i = 0; i < bst->count; i++) {
+            assert(strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:09") != 0);
+            assert(strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0A") != 0);
+            if (!strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0B") ||
+                !strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0C")) {
+                assert(bst->entries[i].ok == 1 && bst->entries[i].mono_s == 950);
+                found_tail++;
+            } else if (!strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0D") ||
+                       !strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0E")) {
+                assert(bst->entries[i].ok == 0 && bst->entries[i].mono_s == 980);
+                found_tail++;
+            }
+        }
+        assert(found_tail == 4);
+
+        /* Next tick (force=0): ONLY RE 9 & 10 need sync; RE 1..8 are in backoff & RE 11..14 stayed cached! */
+        g_mono_sec = 1040;
+        g_worker_sync_calls = 0;
+        g_worker_sync_ret = 1;
+        g_worker_sync_step_sec = 1;
+        assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 2);
+        assert(bt10_mu_load_state(bst) == 1 && bst->count == 14);
+
+        /* 16b: force=1 hitting 32s budget preserves tail fresh cache, writes 0600 .dirty, exits cleanly (no loop) */
+        assert(bt10_mu_save_state(seed));
+        unlink(BT10_MUMIMO_DIRTY_FILE);
+        mode_t old_um = umask(0022);
+        g_mono_sec = 1000;
+        g_worker_sync_calls = 0;
+        g_worker_sync_ret = -1;
+        g_worker_sync_step_sec = 4;
+        assert(bt10_sync_mumimo_worker(1) == 0);
+        umask(old_um);
+        assert(g_worker_sync_calls == 8); /* Exited immediately without re-consuming its own .dirty! */
+        struct stat dsb;
+        assert(lstat(BT10_MUMIMO_DIRTY_FILE, &dsb) == 0 && S_ISREG(dsb.st_mode) && (dsb.st_mode & 0777) == 0600);
+        assert(bt10_mu_load_state(bst) == 1 && bst->count == 12);
+        found_tail = 0;
+        for (int i = 0; i < bst->count; i++) {
+            if (!strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0B") ||
+                !strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0C")) {
+                assert(bst->entries[i].ok == 1 && bst->entries[i].mono_s == 950);
+                found_tail++;
+            } else if (!strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0D") ||
+                       !strcmp(bst->entries[i].mac, "02:AA:BB:CC:DD:0E")) {
+                assert(bst->entries[i].ok == 0 && bst->entries[i].mono_s == 980);
+                found_tail++;
+            }
+        }
+        assert(found_tail == 4);
+
+        /* Next tick via .dirty (cur_force=1 upgraded from force=0) also re-writes 0600 .dirty on budget hit,
+         * then succeeds once nodes respond within budget */
+        g_mono_sec = 1050;
+        g_worker_sync_calls = 0;
+        g_worker_sync_step_sec = 4;
+        assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 8);
+        assert(lstat(BT10_MUMIMO_DIRTY_FILE, &dsb) == 0 && S_ISREG(dsb.st_mode) && (dsb.st_mode & 0777) == 0600);
+        g_eval_calls = 0;
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 1);
+        g_worker_sync_calls = 0;
+        g_worker_sync_ret = 1;
+        g_worker_sync_step_sec = 0;
+        assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 14);
+        assert(!f_exists(BT10_MUMIMO_DIRTY_FILE));
+        assert(bt10_mu_load_state(bst) == 1 && bst->count == 14);
+        for (int i = 0; i < 14; i++) assert(bst->entries[i].ok == 1);
+        free(bst);
+        free(seed);
+        puts("PASS R2-P2-2: 32s budget preserves all 4 tail ok/backoff entries; force=1 budget skip writes 0600 .dirty & exits cleanly");
+    }
+
+    /* 17. [R2-INFO-2] cur_force==1 (--force AND .dirty-upgraded force=0) hitting cross-process cfg_mnt.lock busy
+     * (n_nodes < 0) re-creates 0600 .dirty, exits without dead-loop, preserves old mu.state, and completes on next tick. */
+    {
+        setup_cap_nvram();
+        st->entries[0].ok = 1;
+        st->entries[0].mono_s = 1000;
+        assert(bt10_mu_save_state(st));
+        struct stat sb_state_before, sb_state_after, dsb;
+        assert(stat(BT10_MUMIMO_STATE_FILE, &sb_state_before) == 0);
+
+        int p_ready[2], p_done[2];
+        assert(!pipe(p_ready) && !pipe(p_done));
+        pid_t holder = fork();
+        assert(holder >= 0);
+        if (!holder) {
+            close(p_ready[0]); close(p_done[1]);
+            int cfd = open(BT10_MUMIMO_CFG_LOCK, O_RDWR);
+            assert(cfd >= 0);
+            struct flock wl = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+            assert(fcntl(cfd, F_SETLK, &wl) == 0);
+            assert(write(p_ready[1], "1", 1) == 1);
+            char b;
+            (void)read(p_done[0], &b, 1);
+            close(cfd);
+            _exit(0);
+        }
+        close(p_ready[1]); close(p_done[0]);
+        char b = 0;
+        assert(read(p_ready[0], &b, 1) == 1);
+
+        /* 17a: Direct --force (force=1) hits cfg_mnt.lock busy -> creates 0600 .dirty, preserves mu.state, exits cleanly */
+        mode_t old_um = umask(0022);
+        unlink(BT10_MUMIMO_DIRTY_FILE);
+        g_worker_sync_calls = 0;
+        g_worker_sync_ret = 1;
+        assert(bt10_sync_mumimo_worker(1) == 0 && g_worker_sync_calls == 0);
+        assert(lstat(BT10_MUMIMO_DIRTY_FILE, &dsb) == 0 && S_ISREG(dsb.st_mode) && (dsb.st_mode & 0777) == 0600);
+        assert(stat(BT10_MUMIMO_STATE_FILE, &sb_state_after) == 0 && sb_state_after.st_ino == sb_state_before.st_ino);
+
+        /* 17b: force=0 consumes .dirty -> upgrades cur_force=1 -> hits cfg_mnt.lock busy -> restores 0600 .dirty & exits! */
+        assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 0);
+        umask(old_um);
+        assert(lstat(BT10_MUMIMO_DIRTY_FILE, &dsb) == 0 && S_ISREG(dsb.st_mode) && (dsb.st_mode & 0777) == 0600);
+        assert(stat(BT10_MUMIMO_STATE_FILE, &sb_state_after) == 0 && sb_state_after.st_ino == sb_state_before.st_ino);
+
+        /* Release cfg_mnt.lock */
+        assert(write(p_done[1], "x", 1) == 1);
+        close(p_ready[0]); close(p_done[1]);
+        int ws = 0;
+        assert(waitpid(holder, &ws, 0) == holder && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+
+        /* Next tick after lock release: check(0) sees .dirty -> worker consumes .dirty and completes forced sync! */
+        g_mono_sec = 1050;
+        g_eval_calls = 0;
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 1);
+        g_worker_sync_calls = 0;
+        g_worker_sync_ret = 1;
+        assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 1);
+        assert(!f_exists(BT10_MUMIMO_DIRTY_FILE));
+        struct bt10_mu_state *after_st = calloc(1, sizeof(*after_st));
+        assert(after_st && bt10_mu_load_state(after_st) == 1 && after_st->count == 1 &&
+               after_st->entries[0].ok == 1 && after_st->entries[0].mono_s == 1050);
+        free(after_st);
+        /* Steady state resumes 0-fork */
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 1);
+        puts("PASS R2-INFO-2: cur_force=1 (--force & .dirty-upgrade) on cfg_mnt.lock busy restores 0600 .dirty, preserves state & syncs next tick");
     }
 
     free(st);
