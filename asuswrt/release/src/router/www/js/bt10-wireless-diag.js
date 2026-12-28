@@ -104,6 +104,8 @@ window.addEventListener("load", function () {
         active.limit = null;
         active.poke = null;
         active.finalCheck = false;
+        active.backoff = false;
+        active.retryAt = 0;
         const xhr = active.xhr;
         active.xhr = null;
         if (xhr) xhr.abort();
@@ -207,17 +209,28 @@ window.addEventListener("load", function () {
         active.expire = expire;
         active.limit = setTimeout(() => { if (job === active && active.expire === expire) expire(); }, ms);
     }
+    function schedule(active, fn, ms, backoff = false) {
+        clearTimeout(active.timer);
+        active.backoff = backoff;
+        active.retryAt = backoff ? Date.now() + ms : 0;
+        active.timer = setTimeout(() => {
+            active.timer = null;
+            fn();
+        }, ms);
+    }
     function report(active) {
         if (job !== active) return;
+        active.backoff = false;
+        active.retryAt = 0;
         if (!active.finalCheck && Date.now() >= active.until) return active.expire();
         const checking = !!active.id;
         const form = checking ? {node: active.mac, job: active.id} : {node: active.mac, req: active.req};
         const xhrMs = checking ? DIAG_STATUS_XHR_MS : DIAG_START_XHR_MS;
-        const next = ms => {
+        const next = (ms, backoff = false) => {
             if (job !== active) return;
             if (active.finalCheck) return active.expire();
             if (Date.now() >= active.until) return active.expire();
-            active.timer = setTimeout(() => report(active), ms);
+            schedule(active, () => report(active), ms, backoff);
         };
         function retryStart(reason) {
             if (active.finalCheck) return active.expire();
@@ -225,7 +238,7 @@ window.addEventListener("load", function () {
             if (active.startRetries < MAX_START_RETRIES) {
                 active.startRetries += 1;
                 status(text("\u6b63\u5728\u91cd\u8bd5\u542f\u52a8\u91c7\u96c6\u2026", "Retrying collection start\u2026"));
-                next(START_RETRY_DELAYS[active.startRetries - 1]);
+                next(START_RETRY_DELAYS[active.startRetries - 1], true);
                 return;
             }
             return stop(reason);
@@ -235,7 +248,7 @@ window.addEventListener("load", function () {
             if (Date.now() >= active.until) return active.expire();
             if (++active.failures >= MAX_STATUS_FAILURES) return stop(reason);
             status(text("\u6b63\u5728\u91cd\u8bd5\u8bfb\u53d6\u8fdb\u5ea6\u2026", "Retrying status\u2026"));
-            next(STATUS_RETRY_MS);
+            next(STATUS_RETRY_MS, true);
         }
         request(active, checking ? "/bt10_diag_status.cgi" : "/bt10_diag.cgi", form, xhrMs, data => {
             if (!data || data.ok !== true) {
@@ -286,6 +299,8 @@ window.addEventListener("load", function () {
                 active.finalCheck = true;
                 clearTimeout(active.timer);
                 active.timer = null;
+                active.backoff = false;
+                active.retryAt = 0;
                 deadline(active, FINAL_CHECK_MS, hardExpire);
                 if (!active.xhr) active.poke();
                 return;
@@ -321,17 +336,19 @@ window.addEventListener("load", function () {
                     active.finalCheck = true;
                     clearTimeout(active.timer);
                     active.timer = null;
+                    active.backoff = false;
+                    active.retryAt = 0;
                     deadline(active, FINAL_CHECK_MS, hardExpire);
                     if (!active.xhr) active.poke();
                     return;
                 }
                 hardExpire();
             };
-            function next() {
+            function next(backoff = false) {
                 if (job !== active || active.collecting) return;
                 if (active.finalCheck) return hardExpire();
                 if (Date.now() >= active.until) return onTestExpire();
-                active.timer = setTimeout(read, TEST_POLL_MS);
+                schedule(active, read, TEST_POLL_MS, backoff);
             }
             function consume(data) {
                 const p = data && data.probe;
@@ -370,8 +387,10 @@ window.addEventListener("load", function () {
             }
             function read() {
                 if (job !== active || active.collecting) return;
+                active.backoff = false;
+                active.retryAt = 0;
                 if (!active.finalCheck && Date.now() >= active.until) return onTestExpire();
-                request(active, "/bt10_backhaul.cgi", null, PROBE_XHR_MS, consume, next);
+                request(active, "/bt10_backhaul.cgi", null, PROBE_XHR_MS, consume, () => next(true));
             }
             function retryOrSkipProbe() {
                 if (job !== active || active.collecting) return;
@@ -412,6 +431,8 @@ window.addEventListener("load", function () {
                 });
             }
             active.finalCheck = false;
+            active.backoff = false;
+            active.retryAt = 0;
             active.poke = read;
             deadline(active, TEST_START_MS, onTestExpire);
             launchProbe();
@@ -421,6 +442,8 @@ window.addEventListener("load", function () {
         // a matching start_uptime and either a live running snapshot or completed test.
         function checkBefore() {
             if (job !== active || active.collecting) return;
+            active.backoff = false;
+            active.retryAt = 0;
             if (Date.now() >= active.until) return hardExpire();
             request(active, "/bt10_backhaul.cgi", null, PROBE_XHR_MS, before => {
                 if (!before || !integer(before.uptime)) return skip();
@@ -434,12 +457,13 @@ window.addEventListener("load", function () {
                 if (job !== active || active.collecting) return;
                 if (initRetries < 1 && Date.now() < active.until) {
                     initRetries += 1;
-                    active.timer = setTimeout(checkBefore, TEST_INIT_RETRY_MS);
+                    schedule(active, checkBefore, TEST_INIT_RETRY_MS, true);
                     return;
                 }
                 skip();
             });
         }
+        active.poke = checkBefore;
         checkBefore();
     }
 
@@ -448,11 +472,16 @@ window.addEventListener("load", function () {
             if (job) job.wasHidden = true;
             return;
         }
-        if (job && !job.xhr && typeof job.poke === "function") {
-            clearTimeout(job.timer);
-            job.timer = null;
-            job.poke();
-        }
+        if (!job) return;
+        const resumed = job.wasHidden;
+        job.wasHidden = false;
+        if (job.xhr || typeof job.poke !== "function") return;
+        if (job.backoff && (!resumed || (job.retryAt && Date.now() < job.retryAt))) return;
+        clearTimeout(job.timer);
+        job.timer = null;
+        job.backoff = false;
+        job.retryAt = 0;
+        job.poke();
     }
 
     if (based_modelid !== "BT10" || re_mode === "1" || !(isSwMode("RT") || isSwMode("ap")))
@@ -470,7 +499,7 @@ window.addEventListener("load", function () {
             !URL.createObjectURL || !URL.revokeObjectURL) return stop(unsupported);
         forget();
         note("");
-        job = {mac: node.value, failures: 0, startRetries: 0, req: "", finalCheck: false, poke: null, wasHidden: false};
+        job = {mac: node.value, failures: 0, startRetries: 0, req: "", finalCheck: false, poke: null, wasHidden: false, backoff: false, retryAt: 0};
         controls();
         if (fresh.checked) test(job);
         else collect(job, "");

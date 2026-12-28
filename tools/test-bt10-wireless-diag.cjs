@@ -827,6 +827,187 @@ for (const [change, dataUptime, pattern] of [
     t.close();
 }
 {
+    // 20a. Backoff protection on POST /bt10_diag.cgi (1000ms / 2000ms):
+    // foreground focus/pageshow & short visibilitychange (< retryAt) must NOT preempt backoff;
+    // background throttle past retryAt (>= retryAt) & regular poll visibilitychange wake at 0ms
+    const t = lab();
+    t.run();
+    const s1 = t.take(start);
+    const token = s1.data.req;
+    s1.error(null, 'timeout'); // enters 1000ms start backoff
+    t.advance(300);
+    t.fireWindow('focus');
+    t.fireWindow('pageshow');
+    assert.equal(t.requests.length, 0);
+    t.setHidden(true);
+    t.advance(300); // 600ms < 1000ms
+    t.setHidden(false);
+    t.fireWindow('focus');
+    assert.equal(t.requests.length, 0);
+    t.advance(399); // 999ms < 1000ms
+    assert.equal(t.requests.length, 0);
+    t.advance(1); // 1000ms -> natural retry
+    const s2 = t.take(start);
+    assert.equal(s2.data.req, token);
+
+    s2.success({ok: false, error: 'unavailable'}); // enters 2000ms start backoff
+    t.advance(500);
+    t.fireWindow('focus');
+    t.fireWindow('pageshow');
+    assert.equal(t.requests.length, 0);
+    t.setHidden(true);
+    t.advance(500); // 1000ms < 2000ms
+    t.setHidden(false);
+    assert.equal(t.requests.length, 0);
+    t.advance(999); // 1999ms < 2000ms
+    assert.equal(t.requests.length, 0);
+    t.advance(1); // 2000ms -> natural retry
+    const s3 = t.take(start);
+    assert.equal(s3.data.req, token);
+
+    s3.error(null, 'timeout'); // enters next 2000ms start backoff
+    t.setHidden(true);
+    t.freeze(2000); // Date.now() === retryAt (< COLLECT_MS)
+    t.setHidden(false); // wakes immediately at 0ms!
+    const s4 = t.take(start);
+    assert.equal(s4.data.req, token);
+    s4.success({ok: true, job}); // schedules regular 1000ms status poll (backoff=false)
+    t.setHidden(true);
+    t.advance(200); // regular poll wait (200ms < 1000ms)
+    t.setHidden(false); // wakes immediately at 0ms!
+    t.take(status).success(done);
+    assert.equal(t.downloads.length, 1);
+    t.close();
+}
+{
+    // 20b. Backoff protection on POST /bt10_diag_status.cgi (1500ms) + wake after >= retryAt & long sleep rescue
+    const t = lab();
+    t.quick().success({ok: false, error: 'unavailable'}); // enters 1500ms status backoff
+    t.advance(400);
+    t.fireWindow('focus');
+    t.fireWindow('pageshow');
+    assert.equal(t.requests.length, 0);
+    t.setHidden(true);
+    t.advance(500); // 900ms < 1500ms
+    t.setHidden(false);
+    t.fireWindow('focus');
+    assert.equal(t.requests.length, 0);
+    t.advance(599); // 1499ms < 1500ms
+    assert.equal(t.requests.length, 0);
+    t.advance(1); // 1500ms -> natural retry
+    t.take(status).error(null, 'timeout'); // enters another 1500ms backoff
+    t.setHidden(true);
+    t.freeze(5000); // Date.now() >= retryAt (< COLLECT_MS)
+    t.setHidden(false); // wakes immediately at 0ms!
+    t.take(status).success({...done, state: 'running', rounds: 2}); // resets to regular 1000ms poll
+    t.setHidden(true);
+    t.advance(150);
+    t.setHidden(false); // regular poll wakes immediately at 0ms!
+    t.take(status).success(done);
+    assert.equal(t.downloads.length, 1);
+    t.close();
+}
+{
+    // Status 1500ms backoff frozen past COLLECT_MS (80s) -> visibilitychange wakes at 0ms & finalCheck rescues
+    const t = lab();
+    t.quick().error(null, 'timeout');
+    t.setHidden(true);
+    t.freeze(80000); // >= retryAt and > COLLECT_MS
+    t.setHidden(false);
+    t.take(status).success(done);
+    assert.equal(t.downloads.length, 1);
+    assert.match(t.dom.status.textContent, /Main router and node/);
+    t.close();
+}
+{
+    // 20c. Backoff protection on pre-check checkBefore (1500ms) + wake after >= retryAt + regular TEST_POLL_MS 0ms wake
+    const t = lab();
+    t.run(true);
+    t.take(snap).error(null, 'timeout'); // enters 1500ms pre-check backoff
+    t.advance(300);
+    t.fireWindow('focus');
+    t.fireWindow('pageshow');
+    assert.equal(t.requests.length, 0);
+    t.setHidden(true);
+    t.advance(600); // 900ms < 1500ms
+    t.setHidden(false);
+    t.fireWindow('focus');
+    assert.equal(t.requests.length, 0);
+    t.advance(599); // 1499ms < 1500ms
+    assert.equal(t.requests.length, 0);
+    t.advance(1); // 1500ms -> natural retry
+    t.take(snap).success({uptime: 1000, probe: null});
+    t.take(probe).success({ok: true});
+    t.take(snap).success({uptime: 1001, probe: {running: 1, mac: first, start_uptime: 1000, uptime: 1001}});
+    t.setHidden(true);
+    t.advance(500); // regular TEST_POLL_MS (500ms < 4000ms)
+    t.setHidden(false); // wakes immediately at 0ms!
+    t.take(snap).success({uptime: 1122, probe: {...end, start_uptime: 1000, uptime: 1122}});
+    assert.match(t.dom.probe.textContent, /New access and backhaul/);
+    t.launched().success(done);
+    assert.equal(t.downloads.length, 1);
+    t.close();
+}
+{
+    // Pre-check 1500ms backoff throttled in background >= retryAt -> wakes immediately at 0ms on visibilitychange
+    const t = lab();
+    t.run(true);
+    t.take(snap).error(null, 'timeout');
+    t.setHidden(true);
+    t.freeze(5000); // >= 1500ms, < TEST_INIT_MS (25000ms)
+    t.setHidden(false);
+    t.take(snap).success({uptime: 1000, probe: null});
+    t.take(probe).success({ok: true});
+    t.take(snap).success({uptime: 1001, probe: {running: 1, mac: first, start_uptime: 1000, uptime: 1001}});
+    t.advance(4000);
+    t.take(snap).success({uptime: 1122, probe: {...end, start_uptime: 1000, uptime: 1122}});
+    t.launched().success(done);
+    assert.equal(t.downloads.length, 1);
+    t.close();
+}
+{
+    // 20d. Probe poll read() XHR error backoff (4000ms) & non-stale wasHidden consumption during in-flight XHR
+    const t = withProbe();
+    t.take(snap).error(null, 'timeout'); // read() XHR error -> 4000ms backoff
+    t.advance(500);
+    t.fireWindow('focus');
+    assert.equal(t.requests.length, 0);
+    t.setHidden(true);
+    t.advance(1000); // 1500ms < 4000ms
+    t.setHidden(false);
+    assert.equal(t.requests.length, 0);
+    t.advance(2499); // 3999ms < 4000ms
+    assert.equal(t.requests.length, 0);
+    t.advance(1); // 4000ms -> natural retry
+    t.take(snap).error(null, 'timeout');
+    t.setHidden(true);
+    t.freeze(4500); // >= 4000ms
+    t.setHidden(false); // wakes at 0ms
+    t.take(snap).success({uptime: 1122, probe: {...end, start_uptime: 1000, uptime: 1122}});
+    t.launched().success(done);
+    assert.equal(t.downloads.length, 1);
+    t.close();
+}
+{
+    // wasHidden consumed while XHR is in flight must NOT leak to a later foreground backoff
+    const t = lab();
+    t.run();
+    const s1 = t.take(start);
+    t.setHidden(true);
+    t.setHidden(false); // consumed while s1 is in flight
+    assert.equal(t.requests.length, 0);
+    s1.error(null, 'timeout'); // enters 1000ms backoff while visible
+    t.freeze(1200); // even if clock >= retryAt, page was NOT hidden during backoff
+    t.fireWindow('focus');
+    assert.equal(t.requests.length, 0);
+    t.advance(1000); // timer fires naturally
+    t.take(start).success({ok: true, job});
+    t.advance(1000);
+    t.take(status).success(done);
+    assert.equal(t.downloads.length, 1);
+    t.close();
+}
+{
     // Defensive check: minimal environment without document.addEventListener still initializes and runs cleanly
     const dom = {}, events = {}, requests = [], timers = new Map(), downloads = [], files = new Set();
     let now = 0, tid = 0;
