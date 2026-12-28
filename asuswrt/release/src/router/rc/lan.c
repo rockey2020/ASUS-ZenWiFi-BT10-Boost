@@ -656,14 +656,84 @@ static void bt10_clamp_printk_console(void)
 	f_write_string("/proc/sys/kernel/printk", buf, 0, 0);
 }
 
+static int bt10_read_sched_rt_us(const char *path, int allow_neg1,
+                                 long *out_val, char *out_str, size_t out_sz)
+{
+	char buf[32];
+	const char *p;
+	long val = 0;
+
+	if (f_read_string(path, buf, sizeof(buf)) <= 0)
+		return 0;
+	buf[sizeof(buf) - 1] = '\0';
+	p = buf;
+	if (*p == '\0')
+		return 0;
+	if (allow_neg1 && p[0] == '-' && p[1] == '1') {
+		p += 2;
+		while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')
+			p++;
+		if (*p != '\0')
+			return 0;
+		*out_val = -1L;
+		snprintf(out_str, out_sz, "-1");
+		return 1;
+	}
+	if (*p < '0' || *p > '9')
+		return 0;
+	while (*p >= '0' && *p <= '9') {
+		int d = *p - '0';
+		if (val > (INT_MAX - d) / 10)
+			return 0;
+		val = val * 10 + d;
+		p++;
+	}
+	while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')
+		p++;
+	if (*p != '\0' || val <= 0)
+		return 0;
+	*out_val = val;
+	snprintf(out_str, out_sz, "%ld", val);
+	return 1;
+}
+
+static void bt10_restore_sched_rt(long cur_period, long orig_period,
+                                  const char *orig_period_str,
+                                  long orig_runtime,
+                                  const char *orig_runtime_str)
+{
+	(void)orig_runtime;
+	if (orig_period >= cur_period) {
+		if (orig_period != cur_period)
+			f_write_string("/proc/sys/kernel/sched_rt_period_us", orig_period_str, 0, 0);
+		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", orig_runtime_str, 0, 0);
+	} else {
+		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", orig_runtime_str, 0, 0);
+		f_write_string("/proc/sys/kernel/sched_rt_period_us", orig_period_str, 0, 0);
+	}
+}
+
 static void bt10_tune_sched_rt(void)
 {
+	long orig_period = 1000000L, orig_runtime = 950000L;
+	char orig_period_str[24] = "1000000";
+	char orig_runtime_str[24] = "950000";
+
+	(void)bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_period_us", 0,
+	                            &orig_period, orig_period_str, sizeof(orig_period_str));
+	(void)bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_runtime_us", 1,
+	                            &orig_runtime, orig_runtime_str, sizeof(orig_runtime_str));
+
 	if (f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0) < 0) {
-		if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0) >= 0)
-			f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0);
+		if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0) >= 0) {
+			if (f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0) < 0)
+				bt10_restore_sched_rt(100000L, orig_period, orig_period_str,
+				                      orig_runtime, orig_runtime_str);
+		}
 	} else {
 		if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0) < 0)
-			f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);
+			bt10_restore_sched_rt(orig_period, orig_period, orig_period_str,
+			                      orig_runtime, orig_runtime_str);
 	}
 }
 

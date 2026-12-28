@@ -10,6 +10,7 @@
 #include <ifaddrs.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <stdlib.h>
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -127,6 +128,9 @@ static int listeners(char *out, size_t size)
 	strcpy(out + used, "]");
 	return 0;
 }
+
+static int current_listeners(const char *hosts, int proxy);
+#include <stdlib.h>
 
 static int current_listeners(const char *hosts, int proxy)
 {

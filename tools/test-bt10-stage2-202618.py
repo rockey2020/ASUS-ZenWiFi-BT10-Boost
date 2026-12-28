@@ -135,7 +135,7 @@ def test_m1(work: Path, modes):
     lan_slice = slice_between(
         lan,
         "static int bt10_read_printk_console_level(void)",
-        "static void bt10_tune_sched_rt(void)",
+        "static int bt10_read_sched_rt_us(",
     )
     # Avoid duplicate static helper symbol when both slices share one TU
     lan_slice = lan_slice.replace("bt10_read_printk_console_level", "bt10_lan_read_printk_console_level")
@@ -340,7 +340,7 @@ def test_m2(work: Path, modes):
     lan = (RC / "lan.c").read_text(encoding="utf-8", errors="ignore")
     m2_slice = slice_between(
         lan,
-        "static void bt10_tune_sched_rt(void)",
+        "static int bt10_read_sched_rt_us(",
         "void start_wl(void)",
     )
     # Strip trailing #endif before start_wl
@@ -407,6 +407,7 @@ struct rtattr { unsigned short rta_len; unsigned short rta_type; };
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <net/if.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -424,6 +425,12 @@ static long g_rt_period = 100000;
 static long g_rt_runtime = 99000;
 static int g_rt_einval_count;
 static int g_rt_fail_period = 0;
+static int g_rt_fail_runtime_mode = 0; /* 0=off, 1=fail all, 2=fail 2nd write only */
+static int g_rt_runtime_write_attempts = 0;
+static int g_rt_read_fail_period = 0;
+static int g_rt_read_fail_runtime = 0;
+static const char *g_rt_read_override_period = NULL;
+static const char *g_rt_read_override_runtime = NULL;
 static char g_sysroot[256];
 static int g_mock_eligible_idx = -1;
 static int g_use_real_nl_probe = 0;
@@ -444,15 +451,21 @@ static void map_syspath(const char *p, char *out, size_t sz) {{
 static int mock_f_write_string(const char *path, const char *s, int flags, int mode) {{
     (void)flags; (void)mode;
     if (!strcmp(path, "/proc/sys/kernel/sched_rt_runtime_us")) {{
+        g_rt_runtime_write_attempts++;
+        if (g_rt_fail_runtime_mode == 1 ||
+            (g_rt_fail_runtime_mode == 2 && g_rt_runtime_write_attempts == 2)) {{
+            errno = EIO;
+            return -1;
+        }}
         long v = atol(s);
-        if (v > g_rt_period) {{ g_rt_einval_count++; errno = EINVAL; return -1; }}
+        if (v < -1 || (v != -1 && v > g_rt_period)) {{ g_rt_einval_count++; errno = EINVAL; return -1; }}
         g_rt_runtime = v;
         return (int)strlen(s);
     }}
     if (!strcmp(path, "/proc/sys/kernel/sched_rt_period_us")) {{
         if (g_rt_fail_period) {{ errno = EPERM; return -1; }}
         long v = atol(s);
-        if (v < g_rt_runtime) {{ g_rt_einval_count++; errno = EINVAL; return -1; }}
+        if (v <= 0 || (g_rt_runtime != -1 && v < g_rt_runtime)) {{ g_rt_einval_count++; errno = EINVAL; return -1; }}
         g_rt_period = v;
         return (int)strlen(s);
     }}
@@ -466,6 +479,18 @@ static int mock_f_write_string(const char *path, const char *s, int flags, int m
 }}
 
 static int mock_f_read_string(const char *path, char *buf, int sz) {{
+    if (!strcmp(path, "/proc/sys/kernel/sched_rt_period_us")) {{
+        if (g_rt_read_fail_period) return -1;
+        if (g_rt_read_override_period)
+            return snprintf(buf, (size_t)sz, "%s", g_rt_read_override_period);
+        return snprintf(buf, (size_t)sz, "%ld\\n", g_rt_period);
+    }}
+    if (!strcmp(path, "/proc/sys/kernel/sched_rt_runtime_us")) {{
+        if (g_rt_read_fail_runtime) return -1;
+        if (g_rt_read_override_runtime)
+            return snprintf(buf, (size_t)sz, "%s", g_rt_read_override_runtime);
+        return snprintf(buf, (size_t)sz, "%ld\\n", g_rt_runtime);
+    }}
     char mapped[384];
     map_syspath(path, mapped, sizeof(mapped));
     FILE *fp = fopen(mapped, "r");
@@ -655,11 +680,83 @@ int main(void) {{
     bt10_tune_sched_rt();
     assert(g_rt_period == 100000 && g_rt_runtime == 95000 && g_rt_einval_count == 0);
 
-    /* PoC 3D P2: runtime=95000 succeeds then period=100000 fails -> rollback to 950000! */
+    /* PoC 3D P2 + 3A P2-R2-2: exact-value rollback with zero -EINVAL across all states */
     g_rt_period = 1000000; g_rt_runtime = 950000; g_rt_einval_count = 0; g_rt_fail_period = 1;
     bt10_tune_sched_rt();
-    assert(g_rt_period == 1000000 && g_rt_runtime == 950000);
+    assert(g_rt_period == 1000000 && g_rt_runtime == 950000 && g_rt_einval_count == 0);
     g_rt_fail_period = 0;
+
+    /* Non-default 500000/400000: hardcoded 950000 would -EINVAL; MUST restore exact 500000/400000 */
+    g_rt_period = 500000; g_rt_runtime = 400000; g_rt_einval_count = 0; g_rt_fail_period = 1;
+    bt10_tune_sched_rt();
+    assert(g_rt_period == 500000 && g_rt_runtime == 400000 && g_rt_einval_count == 0);
+    g_rt_fail_period = 0;
+
+    /* Non-default 500000/-1 (unlimited RT): period write failure restores exact 500000/-1 */
+    g_rt_period = 500000; g_rt_runtime = -1; g_rt_einval_count = 0; g_rt_fail_period = 1;
+    bt10_tune_sched_rt();
+    assert(g_rt_period == 500000 && g_rt_runtime == -1 && g_rt_einval_count == 0);
+    g_rt_fail_period = 0;
+
+    /* Branch 1 failure (orig_period < target): 1st runtime -> -EINVAL, period=100000 succeeds,
+     * 2nd runtime fails -> rollback restores 50000/40000 with 0 extra -EINVAL */
+    g_rt_period = 50000; g_rt_runtime = 40000; g_rt_einval_count = 0;
+    g_rt_runtime_write_attempts = 0; g_rt_fail_runtime_mode = 2;
+    bt10_tune_sched_rt();
+    assert(g_rt_period == 50000 && g_rt_runtime == 40000 && g_rt_einval_count == 1);
+    g_rt_fail_runtime_mode = 0;
+
+    /* Branch 1 failure (orig_period > target, orig_runtime == -1): period=100000 succeeds,
+     * 2nd runtime fails -> rollback writes orig_period=500000 BEFORE runtime=-1 (0 -EINVAL) */
+    g_rt_period = 500000; g_rt_runtime = -1; g_rt_einval_count = 0;
+    g_rt_runtime_write_attempts = 0; g_rt_fail_runtime_mode = 1;
+    bt10_tune_sched_rt();
+    assert(g_rt_period == 500000 && g_rt_runtime == -1 && g_rt_einval_count == 0);
+    g_rt_fail_runtime_mode = 0;
+
+    /* Direct bidirectional bt10_restore_sched_rt ordering proof under kernel runtime <= period check:
+     * (a) orig_period (200000) > cur_period (100000), orig_runtime (150000) > cur_period -> MUST write period first */
+    g_rt_period = 100000; g_rt_runtime = 95000; g_rt_einval_count = 0;
+    bt10_restore_sched_rt(100000L, 200000L, "200000", 150000L, "150000");
+    assert(g_rt_period == 200000 && g_rt_runtime == 150000 && g_rt_einval_count == 0);
+    /* (b) orig_period (50000) < cur_period (100000), cur_runtime (95000) > orig_period -> MUST write runtime first */
+    g_rt_period = 100000; g_rt_runtime = 95000; g_rt_einval_count = 0;
+    bt10_restore_sched_rt(100000L, 50000L, "50000", 40000L, "40000");
+    assert(g_rt_period == 50000 && g_rt_runtime == 40000 && g_rt_einval_count == 0);
+    /* (c) orig_period (50000) < cur_period (100000), orig_runtime == -1 -> MUST write runtime=-1 first */
+    g_rt_period = 100000; g_rt_runtime = 95000; g_rt_einval_count = 0;
+    bt10_restore_sched_rt(100000L, 50000L, "50000", -1L, "-1");
+    assert(g_rt_period == 50000 && g_rt_runtime == -1 && g_rt_einval_count == 0);
+
+    /* Unreadable / invalid proc files fall back to 1000000 / 950000 */
+    g_rt_period = 1000000; g_rt_runtime = 950000; g_rt_einval_count = 0;
+    g_rt_read_fail_period = 1; g_rt_read_fail_runtime = 1; g_rt_fail_period = 1;
+    bt10_tune_sched_rt();
+    assert(g_rt_period == 1000000 && g_rt_runtime == 950000 && g_rt_einval_count == 0);
+    g_rt_read_fail_period = 0; g_rt_read_fail_runtime = 0; g_rt_fail_period = 0;
+
+    {{
+        const char *bad_vals[] = {{"", "  \\n", "abc\\n", "0\\n", "-2\\n", "-1\\n", "99999999999999999\\n", NULL}};
+        for (int i = 0; bad_vals[i]; i++) {{
+            long v = 0;
+            char s[24] = "";
+            g_rt_read_override_period = bad_vals[i];
+            assert(bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_period_us", 0, &v, s, sizeof(s)) == 0);
+        }}
+        g_rt_read_override_period = NULL;
+        const char *bad_rt[] = {{"", " \\t\\n", "xyz", "0\\n", "-2\\n", "-0\\n", "-1abc\\n", "+100\\n", "2147483648\\n", NULL}};
+        for (int i = 0; bad_rt[i]; i++) {{
+            long v = 0;
+            char s[24] = "";
+            g_rt_read_override_runtime = bad_rt[i];
+            assert(bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_runtime_us", 1, &v, s, sizeof(s)) == 0);
+        }}
+        g_rt_read_override_runtime = "-1 \\n";
+        long rv = 0; char rs[24] = "";
+        assert(bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_runtime_us", 1, &rv, rs, sizeof(rs)) == 1);
+        assert(rv == -1 && !strcmp(rs, "-1"));
+        g_rt_read_override_runtime = NULL;
+    }}
 
     /* Starting period < 95000 triggers first-write EINVAL -> period raised first -> runtime succeeds */
     g_rt_period = 50000; g_rt_runtime = 40000; g_rt_einval_count = 0;
@@ -943,27 +1040,35 @@ int main(void) {{
     for mode in modes:
         compile_and_run(work, "m4_skiplog", fw_code, sanitizer_mode=mode)
 
-    # 3. Test qos.c Bandwidth Limiter stateful 3-round coexistence, ebtables mark bitfield,
-    #    lan_ipaddr validation, AMAS_WGN bounds (PoC 3A P1-4, P1-5, P2-5, P2-10, P2-13, 3B #1)
+    # 3. Test qos.c Bandwidth Limiter + Traditional QoS (IS_TQOS) stateful 3-round coexistence,
+    #    ebtables subchains & bitfields, cross-mode switch, AMAS RE empty wl_if j++ scan,
+    #    lan_ipaddr validation, AMAS_WGN bounds (PoC 3A P1-4, P1-5, P1-R2-1, P2-5, P2-10, P2-13, P2-R2-1, 3B #1, 3B-R2 #1)
     qos = (RC / "qos.c").read_text(encoding="utf-8", errors="ignore")
+    qos_wgn = slice_between(qos, "static void WGN_ifname(", "#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)")
     qos_defs = slice_between(qos, "#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)", "/*\n\tip / mac / ip-range status")
-    qos_del_ebt = slice_between(qos, "void del_EbtablesRules(void)", "#ifdef CONFIG_BCMWL5")
-    qos_add_ebt = slice_between(qos, "void add_EbtablesRules_BW()", "void del_iQosRules(void)")
+    qos_ebt_all = slice_between(qos, "void del_EbtablesRules(void)", "void del_iQosRules(void)")
     qos_del = slice_between(qos, "void del_iQosRules(void)", "static int add_qos_rules(")
+    qos_tqos_rules = slice_between(qos, "static int add_qos_rules(", "/* Tc */\nstatic int start_tqos(void)")
+    qos_stop = slice_between(qos, "void stop_iQos(void)", "static int add_bandwidth_limiter_rules(")
     qos_bw = slice_between(qos, "static int add_bandwidth_limiter_rules(", "static int guest;")
     qos_start = slice_between(qos, "static int guest;", "#ifdef RTCONFIG_GEFORCENOW")
+    qos_dispatch = slice_between(qos, "int add_iQosRules(", "int start_iQos(")
 
     qos_code = f"""
 #define BT10 1
+#define CONFIG_BCMWL5 1
 #define RTCONFIG_HND_ROUTER_BE_4916 1
 #define RTCONFIG_HND_ROUTER_AX 1
 #define RTCONFIG_IPV6 1
+#define MAX_NO_MSSID 4
 #define SHIFT_BIT 5
 #define QOS_MASK 63
 #define LIMITER_MASK (QOS_MASK << SHIFT_BIT)
 #define INITIAL_MARKNUM 16
 #define GUEST_INIT_MARKNUM 1
 #define MODEL_RTAC87U 999
+#define IPT_V4 0x01
+#define IPT_V6 0x02
 #include <arpa/inet.h>
 #include <assert.h>
 #include <net/if.h>
@@ -996,31 +1101,69 @@ static size_t mock_strlcpy(char *dst, const char *src, size_t sz) {{
              next += _l; _l > 0; }}); )
 
 #define SKIP_ABSENT_BAND_AND_INC_UNIT(u) ((void)(u))
+#define SKIP_ABSENT_FAKE_IFACE(p) ((void)(p))
 #define QOSDBG(...) ((void)0)
+#define QOSLOG(...) ((void)0)
+#define _dprintf(...) ((void)0)
 #define guest_mark_calc(x) ((x) << SHIFT_BIT)
 
 static const char *qosfn = "qos_script.sh";
 static const char *mangle_fn = "mangle_rules.txt";
+static const char *mangle_fn_ipv6 = "mangle_rules_ipv6.txt";
+static char wan6face[32] = "eth0";
 static int etable_flag = 0;
 static int manual_return = 0;
 static const char *g_lan_ip = "192.168.50.1";
 static const char *g_lan_mask = "255.255.255.0";
 static int g_many_guests = 0;
+static int g_re_mode = 0;
+static int g_empty_wgn_mode = 0; /* 0=normal, 1=wl0.1="" wl0.2="wl0.2", 2=wl0.1="" wl0.2="" wl0.3="wl0.3" */
+static int g_qos_enable = 1;
+static int g_qos_type = 2; /* 0=TQOS, 1=Adaptive, 2=BW Limiter */
 
-/* Stateful mangle (v4/v6) + ebtables nat table simulator */
+/* Stateful mangle (v4/v6) + ordered ebtables nat table simulator */
 static int g_m4_sb_tp = 1, g_m4_skiplog = 1, g_m4_mtwan = 1, g_m4_bwdpi = 1;
 static int g_m6_sb_tp = 1;
 static int g_m4_lim_pre_jumps = 0, g_m4_lim_post_jumps = 0;
 static int g_m4_lim_pre_exists = 0, g_m4_lim_post_exists = 0;
+static int g_m4_qoso_jumps = 0, g_m4_qoso_exists = 0;
 static int g_ebt_bh_skip = 1;
 static int g_ebt_pre_jumps = 0, g_ebt_post_jumps = 0;
 static int g_ebt_pre_exists = 0, g_ebt_post_exists = 0;
 static int g_ebt_pre_rules_n = 0, g_ebt_post_rules_n = 0;
 static char g_ebt_pre_rules[64][160];
 static char g_ebt_post_rules[64][160];
+static int g_ebt_builtin_pre_n = 0, g_ebt_builtin_post_n = 0;
+static char g_ebt_builtin_pre[64][160];
+static char g_ebt_builtin_post[64][160];
 static int g_forbidden_global_flush = 0;
 static int g_restore_without_n = 0;
 static int g_reapply_calls = 0;
+
+static void ebt_init_baseline(void) {{
+    g_ebt_bh_skip = 1;
+    g_ebt_pre_jumps = 0; g_ebt_post_jumps = 0;
+    g_ebt_pre_exists = 0; g_ebt_post_exists = 0;
+    g_ebt_pre_rules_n = 0; g_ebt_post_rules_n = 0;
+    g_ebt_builtin_pre_n = 0;
+    g_ebt_builtin_post_n = 1;
+    snprintf(g_ebt_builtin_post[0], sizeof(g_ebt_builtin_post[0]),
+             "ebtables -t nat -A POSTROUTING -j BT10_BH_SKIP");
+}}
+
+static int ebt_delete_builtin(char rules[][160], int *n, const char *target_jump) {{
+    char needle[64];
+    snprintf(needle, sizeof(needle), " -j %s", target_jump);
+    for (int i = 0; i < *n; i++) {{
+        if (strstr(rules[i], needle)) {{
+            for (int k = i; k + 1 < *n; k++)
+                memcpy(rules[k], rules[k + 1], sizeof(rules[0]));
+            (*n)--;
+            return 0;
+        }}
+    }}
+    return 1;
+}}
 
 static int qos_action_manual(void) {{ return 1; }}
 static int safe_atoi(const char *s) {{ return s ? atoi(s) : 0; }}
@@ -1028,12 +1171,14 @@ static int get_model(void) {{ return 1; }}
 static int wan_primary_ifunit(void) {{ return 0; }}
 static const char *get_wan_ifname(int u) {{ (void)u; return "eth0"; }}
 static const char *get_wan6face(void) {{ return "eth0"; }}
+static int ipv6_enabled(void) {{ return 0; }}
 static int is_valid_ifname(const char *s) {{ return s && *s; }}
 static int validate_apply_input_value(const char *s, const char *k) {{ (void)s; (void)k; return 1; }}
 static void rule_apply_checking(const char *t, int ln, char *f, int r) {{
     (void)t; (void)ln; (void)f;
     if (!r) g_reapply_calls++;
 }}
+static int add_rog_qos_rules(char *pcWANIF) {{ (void)pcWANIF; return 0; }}
 static int illegal_ipv4_address(char *addr) {{
     struct in_addr a;
     if (!addr || !*addr || strcmp(addr, "0.0.0.0") == 0) return -1;
@@ -1045,9 +1190,6 @@ static char *strcat_r(const char *s1, const char *s2, char *buf) {{
 }}
 static void get_wlxy_ifname(int i, int j, char *out) {{
     snprintf(out, IFNAMSIZ, "wl%d.%d", i, j);
-}}
-static void WGN_ifname(int i, int j, char *wl_if) {{
-    get_wlxy_ifname(i, j, wl_if);
 }}
 static int mock_vstrsep(char *str, const char *sep, ...) {{
     va_list ap;
@@ -1079,21 +1221,47 @@ static const char *nvram_safe_get(const char *k) {{
     if (!strcmp(k, "lan_netmask")) return g_lan_mask;
     if (!strcmp(k, "qos_bw_rulelist"))
         return "1>192.168.50.10>50000>10000>1<1>AA:BB:CC:DD:EE:01>40000>8000>47<1>192.168.50.20-192.168.50.30>30000>5000>2<1>192.168.50.99>1000>1000>48<1>192.168.50.98>1000>1000>-1";
+    if (!strcmp(k, "qos_rulelist")) return "";
+    if (!strcmp(k, "qos_irates")) return "0,0,0,0,0";
+    if (!strcmp(k, "qos_sticky")) return "1";
     if (!strcmp(k, "wl_ifnames")) return "wl0";
     if (!strcmp(k, "wl0_vifnames")) {{
         if (g_many_guests)
             return "wl0.1 wl0.2 wl0.3 wl0.4 wl0.5 wl0.6 wl0.7 wl0.8 wl0.9 wl0.10 wl0.11 wl0.12 wl0.13 wl0.14 wl0.15 wl0.16";
+        if (g_empty_wgn_mode == 2)
+            return "wl0.1 wl0.2 wl0.3";
         return "wl0.1 wl0.2";
     }}
+    if (g_re_mode == 1) {{
+        if (g_empty_wgn_mode == 1) {{
+            if (!strcmp(k, "wl0.1_ifname")) return "";
+            if (!strcmp(k, "wl0.2_ifname")) return "wl0.2";
+        }} else if (g_empty_wgn_mode == 2) {{
+            if (!strcmp(k, "wl0.1_ifname")) return "";
+            if (!strcmp(k, "wl0.2_ifname")) return "";
+            if (!strcmp(k, "wl0.3_ifname")) return "wl0.3";
+        }}
+    }}
+    if (!strcmp(k, "wl0.1_bss_enabled") || !strcmp(k, "wl0.2_bss_enabled")) return "1";
     if (strstr(k, "_bw_dl")) return "20000";
     if (strstr(k, "_bw_ul")) return "5000";
     return "";
 }}
 static int nvram_get_int(const char *k) {{
-    if (!strcmp(k, "re_mode")) return 0;
+    if (!strcmp(k, "re_mode")) return g_re_mode;
+    if (!strcmp(k, "qos_enable")) return g_qos_enable;
+    if (!strcmp(k, "qos_type")) return g_qos_type;
+    if (!strcmp(k, "qos_default")) return 3;
+    if (!strcmp(k, "rog_enable")) return 0;
     if (strstr(k, "_bss_enabled") || strstr(k, "_bw_enabled")) return 1;
     return 0;
 }}
+static int nvram_match(const char *k, const char *v) {{
+    return !strcmp(nvram_safe_get(k), v);
+}}
+static int nvram_set(const char *k, const char *v) {{ (void)k; (void)v; return 0; }}
+#define IS_TQOS() (nvram_get_int("qos_type") == 0)
+#define IS_BW_QOS() (nvram_get_int("qos_type") == 2)
 static int nvram_pf_get_int(const char *p, const char *s) {{
     char k[192]; snprintf(k, sizeof(k), "%s%s", p, s); return nvram_get_int(k);
 }}
@@ -1105,15 +1273,17 @@ static void apply_mangle_file(const char *path, int noflush) {{
     if (!noflush) {{
         g_restore_without_n++;
         g_m4_sb_tp = g_m4_skiplog = g_m4_mtwan = g_m4_bwdpi = 0;
-        g_m4_lim_pre_jumps = g_m4_lim_post_jumps = 0;
+        g_m4_lim_pre_jumps = g_m4_lim_post_jumps = g_m4_qoso_jumps = 0;
     }}
     FILE *f = fopen(path, "r"); assert(f);
     char line[256];
     while (fgets(line, sizeof(line), f)) {{
         if (!strncmp(line, ":BT10_QOS_LIM ", 14)) g_m4_lim_pre_exists = 1;
         else if (!strncmp(line, ":BT10_QOS_LIM_POST ", 19)) g_m4_lim_post_exists = 1;
+        else if (!strncmp(line, ":QOSO ", 6)) g_m4_qoso_exists = 1;
         else if (!strcmp(line, "-A PREROUTING -j BT10_QOS_LIM\\n")) g_m4_lim_pre_jumps++;
         else if (!strcmp(line, "-A POSTROUTING -j BT10_QOS_LIM_POST\\n")) g_m4_lim_post_jumps++;
+        else if (strstr(line, " -j QOSO\\n")) g_m4_qoso_jumps++;
     }}
     fclose(f);
 }}
@@ -1148,8 +1318,13 @@ static int mock_eval(const char *first, ...) {{
             if (g_m4_lim_post_jumps > 0) {{ g_m4_lim_post_jumps--; return 0; }}
             return 1;
         }}
+        if (argc >= 7 && !strcmp(argv[3], "-D") && !strcmp(argv[argc - 1], "QOSO")) {{
+            if (g_m4_qoso_jumps > 0) {{ g_m4_qoso_jumps--; return 0; }}
+            return 1;
+        }}
         if (argc == 5 && !strcmp(argv[3], "-X") && !strcmp(argv[4], "BT10_QOS_LIM")) {{ g_m4_lim_pre_exists = 0; return 0; }}
         if (argc == 5 && !strcmp(argv[3], "-X") && !strcmp(argv[4], "BT10_QOS_LIM_POST")) {{ g_m4_lim_post_exists = 0; return 0; }}
+        if (argc == 5 && !strcmp(argv[3], "-X") && !strcmp(argv[4], "QOSO")) {{ g_m4_qoso_exists = 0; return 0; }}
         return 1;
     }}
     if (!strcmp(argv[0], "ip6tables") && argc >= 4 && !strcmp(argv[1], "-t") && !strcmp(argv[2], "mangle")) {{
@@ -1172,14 +1347,22 @@ static int mock_eval(const char *first, ...) {{
         if (argc == 4 && !strcmp(argv[3], "-F")) {{
             g_forbidden_global_flush++;
             g_ebt_bh_skip = 0;
+            g_ebt_builtin_pre_n = 0;
+            g_ebt_builtin_post_n = 0;
             return 0;
         }}
         if (argc == 7 && !strcmp(argv[3], "-D") && !strcmp(argv[4], "PREROUTING") && !strcmp(argv[6], "BT10_QOS_EBT_PRE")) {{
-            if (g_ebt_pre_jumps > 0) {{ g_ebt_pre_jumps--; return 0; }}
+            if (ebt_delete_builtin(g_ebt_builtin_pre, &g_ebt_builtin_pre_n, "BT10_QOS_EBT_PRE") == 0) {{
+                g_ebt_pre_jumps--;
+                return 0;
+            }}
             return 1;
         }}
         if (argc == 7 && !strcmp(argv[3], "-D") && !strcmp(argv[4], "POSTROUTING") && !strcmp(argv[6], "BT10_QOS_EBT_POST")) {{
-            if (g_ebt_post_jumps > 0) {{ g_ebt_post_jumps--; return 0; }}
+            if (ebt_delete_builtin(g_ebt_builtin_post, &g_ebt_builtin_post_n, "BT10_QOS_EBT_POST") == 0) {{
+                g_ebt_post_jumps--;
+                return 0;
+            }}
             return 1;
         }}
         if (argc >= 5 && !strcmp(argv[3], "-N") && !strcmp(argv[4], "BT10_QOS_EBT_PRE")) {{ g_ebt_pre_exists = 1; return 0; }}
@@ -1188,13 +1371,25 @@ static int mock_eval(const char *first, ...) {{
         if (argc == 5 && !strcmp(argv[3], "-F") && !strcmp(argv[4], "BT10_QOS_EBT_POST")) {{ g_ebt_post_rules_n = 0; return 0; }}
         if (argc == 5 && !strcmp(argv[3], "-X") && !strcmp(argv[4], "BT10_QOS_EBT_PRE")) {{ g_ebt_pre_exists = 0; g_ebt_pre_rules_n = 0; return 0; }}
         if (argc == 5 && !strcmp(argv[3], "-X") && !strcmp(argv[4], "BT10_QOS_EBT_POST")) {{ g_ebt_post_exists = 0; g_ebt_post_rules_n = 0; return 0; }}
-        if (argc == 7 && !strcmp(argv[3], "-A") && !strcmp(argv[4], "PREROUTING") && !strcmp(argv[6], "BT10_QOS_EBT_PRE")) {{ g_ebt_pre_jumps++; return 0; }}
-        if (argc == 7 && !strcmp(argv[3], "-A") && !strcmp(argv[4], "POSTROUTING") && !strcmp(argv[6], "BT10_QOS_EBT_POST")) {{ g_ebt_post_jumps++; return 0; }}
+        if (argc >= 6 && !strcmp(argv[3], "-A") && !strcmp(argv[4], "PREROUTING")) {{
+            if (argc == 7 && !strcmp(argv[6], "BT10_QOS_EBT_PRE")) g_ebt_pre_jumps++;
+            assert(g_ebt_builtin_pre_n < 64);
+            snprintf(g_ebt_builtin_pre[g_ebt_builtin_pre_n++], sizeof(g_ebt_builtin_pre[0]), "%s", line);
+            return 0;
+        }}
+        if (argc >= 6 && !strcmp(argv[3], "-A") && !strcmp(argv[4], "POSTROUTING")) {{
+            if (argc == 7 && !strcmp(argv[6], "BT10_QOS_EBT_POST")) g_ebt_post_jumps++;
+            assert(g_ebt_builtin_post_n < 64);
+            snprintf(g_ebt_builtin_post[g_ebt_builtin_post_n++], sizeof(g_ebt_builtin_post[0]), "%s", line);
+            return 0;
+        }}
         if (argc >= 6 && !strcmp(argv[3], "-A") && !strcmp(argv[4], "BT10_QOS_EBT_PRE")) {{
+            assert(g_ebt_pre_rules_n < 64);
             snprintf(g_ebt_pre_rules[g_ebt_pre_rules_n++], sizeof(g_ebt_pre_rules[0]), "%s", line);
             return 0;
         }}
         if (argc >= 6 && !strcmp(argv[3], "-A") && !strcmp(argv[4], "BT10_QOS_EBT_POST")) {{
+            assert(g_ebt_post_rules_n < 64);
             snprintf(g_ebt_post_rules[g_ebt_post_rules_n++], sizeof(g_ebt_post_rules[0]), "%s", line);
             return 0;
         }}
@@ -1204,12 +1399,15 @@ static int mock_eval(const char *first, ...) {{
 }}
 #define eval(...) mock_eval(__VA_ARGS__, (const char *)NULL)
 
+{qos_wgn}
 {qos_defs}
-{qos_del_ebt}
-{qos_add_ebt}
+{qos_ebt_all}
 {qos_del}
+{qos_tqos_rules}
+{qos_stop}
 {qos_bw}
 {qos_start}
+{qos_dispatch}
 
 static char *slurp(const char *p) {{
     FILE *f = fopen(p, "r"); assert(f);
@@ -1220,7 +1418,8 @@ static char *slurp(const char *p) {{
     return b;
 }}
 
-static uint32_t simulate_ebt_chain(char rules[][160], int n, const char *flag, const char *iface, uint32_t mark) {{
+/* Returns 1 if ACCEPT terminated traversal of the entire hook, 0 if RETURN/fallthrough */
+static int simulate_ebt_subchain(char rules[][160], int n, const char *flag, const char *iface, uint32_t *mark) {{
     char needle[48];
     snprintf(needle, sizeof(needle), " %s %s ", flag, iface);
     for (int i = 0; i < n; i++) {{
@@ -1228,18 +1427,54 @@ static uint32_t simulate_ebt_chain(char rules[][160], int n, const char *flag, c
         char *p;
         if ((p = strstr(rules[i], "--mark-and ")) != NULL) {{
             uint32_t m = (uint32_t)strtoul(p + 11, NULL, 0);
-            mark &= m;
+            *mark &= m;
         }} else if ((p = strstr(rules[i], "--mark-or ")) != NULL) {{
             uint32_t m = (uint32_t)strtoul(p + 10, NULL, 0);
-            mark |= m;
+            *mark |= m;
         }}
-        if (strstr(rules[i], "--mark-target RETURN") || strstr(rules[i], "--mark-target ACCEPT"))
-            break;
+        if (strstr(rules[i], "--mark-target ACCEPT"))
+            return 1; /* short-circuits parent built-in hook! */
+        if (strstr(rules[i], "--mark-target RETURN"))
+            return 0; /* returns to parent built-in hook cleanly */
+    }}
+    return 0;
+}}
+
+static uint32_t simulate_ebt_chain(char rules[][160], int n, const char *flag, const char *iface, uint32_t mark) {{
+    (void)simulate_ebt_subchain(rules, n, flag, iface, &mark);
+    return mark;
+}}
+
+/* Simulate full ebtables -t nat built-in hook traversal (PREROUTING or POSTROUTING) */
+static uint32_t simulate_ebt_hook(char builtin[][160], int n, const char *flag, const char *iface,
+                                  uint32_t mark, int *bh_skip_reached) {{
+    char needle[48];
+    snprintf(needle, sizeof(needle), " %s %s ", flag, iface);
+    if (bh_skip_reached) *bh_skip_reached = 0;
+    for (int i = 0; i < n; i++) {{
+        if (strstr(builtin[i], " -j BT10_QOS_EBT_PRE")) {{
+            if (simulate_ebt_subchain(g_ebt_pre_rules, g_ebt_pre_rules_n, flag, iface, &mark))
+                return mark; /* ACCEPT short-circuit */
+        }} else if (strstr(builtin[i], " -j BT10_QOS_EBT_POST")) {{
+            if (simulate_ebt_subchain(g_ebt_post_rules, g_ebt_post_rules_n, flag, iface, &mark))
+                return mark; /* ACCEPT short-circuit */
+        }} else if (strstr(builtin[i], " -j BT10_BH_SKIP")) {{
+            if (bh_skip_reached) *bh_skip_reached = 1;
+        }} else if (strstr(builtin[i], needle)) {{
+            char *p;
+            if ((p = strstr(builtin[i], "--mark-and ")) != NULL)
+                mark &= (uint32_t)strtoul(p + 11, NULL, 0);
+            else if ((p = strstr(builtin[i], "--mark-or ")) != NULL)
+                mark |= (uint32_t)strtoul(p + 10, NULL, 0);
+            if (strstr(builtin[i], "--mark-target ACCEPT"))
+                return mark; /* direct built-in ACCEPT short-circuit */
+        }}
     }}
     return mark;
 }}
 
 int main(void) {{
+    ebt_init_baseline();
     /* 1. PoC 3A P1-4 + 3B #1 + 3A P2-13: 3-round stateful coexistence (0 loss, 0 dup jumps) */
     for (int round = 0; round < 3; round++) {{
         assert(add_bandwidth_limiter_rules("eth0") == 0);
@@ -1350,7 +1585,120 @@ int main(void) {{
     free(qa);
     g_many_guests = 0;
 
-    puts("PASS M4 qos.c 3-round coexistence, ebtables mark-and, lan validation, AMAS_WGN bounds");
+    /* 6. PoC 3A P1-R2-1 + 3B-R2 #1: IS_TQOS (qos_type=0) 3-round lifecycle + cross-mode switch */
+    del_iQosRules();
+    ebt_init_baseline();
+    g_qos_enable = 1;
+    for (int round = 0; round < 3; round++) {{
+        g_qos_type = 0; /* IS_TQOS */
+        assert(add_iQosRules("eth0") == 0);
+        assert(g_forbidden_global_flush == 0 && g_restore_without_n == 0);
+        assert(g_ebt_builtin_pre_n == 1 && strstr(g_ebt_builtin_pre[0], "-j BT10_QOS_EBT_PRE"));
+        assert(g_ebt_builtin_post_n == 2);
+        assert(strstr(g_ebt_builtin_post[0], "-j BT10_BH_SKIP"));
+        assert(strstr(g_ebt_builtin_post[1], "-j BT10_QOS_EBT_POST"));
+        assert(g_ebt_pre_rules_n > 0 && g_ebt_post_rules_n > 0);
+        for (int k = 0; k < g_ebt_pre_rules_n; k++) {{
+            assert(!strstr(g_ebt_pre_rules[k], "--mark-target ACCEPT"));
+            assert(strstr(g_ebt_pre_rules[k], "--mark-target RETURN"));
+        }}
+        for (int k = 0; k < g_ebt_post_rules_n; k++) {{
+            assert(!strstr(g_ebt_post_rules[k], "--mark-target ACCEPT"));
+            assert(strstr(g_ebt_post_rules[k], "--mark-target RETURN"));
+        }}
+        /* Even when BT10_QOS_EBT_POST is ordered BEFORE BT10_BH_SKIP, --mark-target RETURN
+         * MUST NOT short-circuit downstream BT10_BH_SKIP */
+        {{
+            char post_ordered[2][160];
+            snprintf(post_ordered[0], sizeof(post_ordered[0]), "ebtables -t nat -A POSTROUTING -j BT10_QOS_EBT_POST");
+            snprintf(post_ordered[1], sizeof(post_ordered[1]), "ebtables -t nat -A POSTROUTING -j BT10_BH_SKIP");
+            int bh_reached = 0;
+            uint32_t pm = simulate_ebt_hook(post_ordered, 2, "-o", "wl0.1", 0x00040000U, &bh_reached);
+            assert(pm == 0x00040006U && bh_reached == 1);
+        }}
+
+        stop_iQos();
+        del_iQosRules();
+        assert(g_ebt_builtin_pre_n == 0);
+        assert(g_ebt_builtin_post_n == 1 && strstr(g_ebt_builtin_post[0], "-j BT10_BH_SKIP"));
+        assert(g_ebt_pre_jumps == 0 && g_ebt_post_jumps == 0);
+        assert(g_ebt_pre_exists == 0 && g_ebt_post_exists == 0);
+        assert(g_m4_sb_tp == 1 && g_m4_skiplog == 1 && g_m4_mtwan == 1 && g_m4_bwdpi == 1);
+        assert(g_m6_sb_tp == 1 && g_ebt_bh_skip == 1);
+    }}
+
+    /* Cross-mode switch: IS_TQOS(0) -> del_iQosRules -> IS_BW_QOS(2) */
+    g_qos_type = 0;
+    assert(add_iQosRules("eth0") == 0);
+    del_iQosRules();
+    assert(g_ebt_builtin_pre_n == 0 && g_ebt_builtin_post_n == 1);
+    g_qos_type = 2; /* IS_BW_QOS */
+    assert(add_iQosRules("eth0") == 0);
+    assert(g_ebt_builtin_pre_n == 1 && strstr(g_ebt_builtin_pre[0], "-j BT10_QOS_EBT_PRE"));
+    assert(g_ebt_builtin_post_n == 2 && strstr(g_ebt_builtin_post[0], "-j BT10_BH_SKIP") &&
+           strstr(g_ebt_builtin_post[1], "-j BT10_QOS_EBT_POST"));
+    {{
+        /* Packet on wl0.1 with low mark 0x1 + sing-box bit 0x00040000:
+         * MUST set 0x20 cleanly, NOT be short-circuited by ACCEPT, and low bits MUST stay 0x1 (NOT 0x7!) */
+        uint32_t m_pre = simulate_ebt_hook(g_ebt_builtin_pre, g_ebt_builtin_pre_n,
+                                           "-i", "wl0.1", 0x00040001U, NULL);
+        assert(m_pre == 0x00040021U);
+        assert((m_pre & 0x7U) == 0x1U);
+        /* Downstream BT10_BH_SKIP in POSTROUTING MUST NOT be short-circuited */
+        char post_ordered[2][160];
+        snprintf(post_ordered[0], sizeof(post_ordered[0]), "ebtables -t nat -A POSTROUTING -j BT10_QOS_EBT_POST");
+        snprintf(post_ordered[1], sizeof(post_ordered[1]), "ebtables -t nat -A POSTROUTING -j BT10_BH_SKIP");
+        int bh_reached = 0;
+        uint32_t m_post = simulate_ebt_hook(post_ordered, 2, "-o", "wl0.1", 0x00040001U, &bh_reached);
+        assert(m_post == 0x00040021U && (m_post & 0x7U) == 0x1U && bh_reached == 1);
+    }}
+
+    /* 7. PoC 3A P2-R2-1: AMAS RE empty wl0.1_ifname="" + wl0.2_ifname="wl0.2" hits wl0.2 across ALL loops */
+    g_re_mode = 1;
+    g_empty_wgn_mode = 1;
+    del_EbtablesRules();
+    add_EbtablesRules_BW();
+    assert(g_ebt_pre_rules_n == 2 && g_ebt_post_rules_n == 2);
+    assert(strstr(g_ebt_pre_rules[0], "-i wl0.2 -j mark --mark-and 0xfffff81f --mark-target CONTINUE"));
+    assert(strstr(g_ebt_pre_rules[1], "-i wl0.2 -j mark --mark-or 0x20 --mark-target RETURN"));
+    assert(strstr(g_ebt_post_rules[0], "-o wl0.2 -j mark --mark-and 0xfffff81f --mark-target CONTINUE"));
+    assert(strstr(g_ebt_post_rules[1], "-o wl0.2 -j mark --mark-or 0x20 --mark-target RETURN"));
+
+    assert(start_bandwidth_limiter_AMAS_WGN() == 0);
+    {{
+        char *qr = slurp(qosfn);
+        char *p_stop = strstr(qr, "stop()\\n");
+        char *p_show = strstr(qr, "show()\\n");
+        assert(p_stop && p_show && p_stop < p_show);
+        /* start() hit wl0.2 with j=2 and skipped empty wl0.1 */
+        assert(strstr(qr, "GUEST02=wl0.2\\n") && !strstr(qr, "GUEST01="));
+        /* stop() hit wl0.2 */
+        char *stop_del = strstr(p_stop, "tc qdisc del dev wl0.2 root");
+        assert(stop_del && stop_del < p_show);
+        /* show() hit wl0.2 */
+        assert(strstr(p_show, "tc -s -d class ls dev wl0.2\\n"));
+        free(qr);
+    }}
+
+    /* Multi-empty slot check: wl0.1="" wl0.2="" wl0.3="wl0.3" -> j advances 1->2->3 cleanly */
+    g_empty_wgn_mode = 2;
+    del_EbtablesRules();
+    add_EbtablesRules_BW();
+    assert(g_ebt_pre_rules_n == 2 && strstr(g_ebt_pre_rules[1], "-i wl0.3 -j mark --mark-or 0x20 --mark-target RETURN"));
+    assert(start_bandwidth_limiter_AMAS_WGN() == 0);
+    {{
+        char *qr3 = slurp(qosfn);
+        char *p_stop = strstr(qr3, "stop()\\n");
+        char *p_show = strstr(qr3, "show()\\n");
+        assert(p_stop && p_show && strstr(qr3, "GUEST03=wl0.3\\n"));
+        assert(strstr(p_stop, "tc qdisc del dev wl0.3 root") && strstr(p_stop, "tc qdisc del dev wl0.3 root") < p_show);
+        assert(strstr(p_show, "tc -s -d class ls dev wl0.3\\n"));
+        free(qr3);
+    }}
+    g_re_mode = 0;
+    g_empty_wgn_mode = 0;
+
+    puts("PASS M4 qos.c 3-round coexistence, IS_TQOS subchain/cross-mode, AMAS RE empty-wl_if j++, lan validation, AMAS_WGN bounds");
     return 0;
 }}
 """
@@ -2408,7 +2756,22 @@ int main(void) {{
             sanitizer_mode=mode,
         )
 
-    print(f"PASS M5 ({', '.join(modes)}): sing-box PoCs 1..4 + AdGuardHome PoC 6")
+    # PoC ⑦ (3B-R2 #2): verify unmodified adguardhome/tests/dns_switch.py slice compiles with
+    # zero implicit-function-declaration warnings and passes all 11/11 assertions!
+    dns_sw = sp.run(
+        [sys.executable, str(ADGUARD / "tests/dns_switch.py")],
+        capture_output=True, text=True,
+    )
+    if dns_sw.returncode != 0:
+        raise AssertionError(
+            f"adguardhome/tests/dns_switch.py failed (rc={dns_sw.returncode}):\n"
+            f"{dns_sw.stdout}\n{dns_sw.stderr}"
+        )
+    pass_lines = [ln for ln in dns_sw.stdout.splitlines() if ln.startswith("PASS ")]
+    assert len(pass_lines) == 11, f"Expected 11 PASS lines from dns_switch.py, got {len(pass_lines)}: {pass_lines}"
+    assert not dns_sw.stderr.strip(), f"Unexpected compiler/runtime stderr from dns_switch.py: {dns_sw.stderr}"
+
+    print(f"PASS M5 ({', '.join(modes)}): sing-box PoCs 1..4 + AdGuardHome PoC 6 + dns_switch.py (11/11)")
 
 
 def main():
