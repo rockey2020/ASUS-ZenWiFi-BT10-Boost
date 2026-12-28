@@ -1645,9 +1645,10 @@ void start_dnsmasq(void)
 	write_etc_hosts();
 
 #ifdef BT10
-	if (adguard)
+	if (adguard) {
+		bt10_sync_wan_dns_file(0);
 		start_bt10_adguard();
-	else
+	} else
 		stop_bt10_adguard();
 #endif
 #ifdef RTCONFIG_REDIRECT_DNAME

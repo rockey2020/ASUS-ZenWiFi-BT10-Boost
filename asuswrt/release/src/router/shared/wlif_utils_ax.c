@@ -3217,11 +3217,71 @@ wl_mloiovar_setint(char *ifname, char *iovar, char *subcmd, int val)
 		printf("[MLO_API][%s:(%d)] "fmt, __FUNCTION__, __LINE__, ##args); \
 	}
 
+/* BT10: deterministically lock MLO backhaul to 6 GHz + 5 GHz (wl0 + wl1,
+ * assoc=0x03) before insmod hnd, eliminating 2.4 GHz (wl2) from MLO while
+ * preserving wl2 fronthaul APs and non-MLO 2.4G failover. Escape hatch:
+ * bt10_mlo_2g_bh=1 restores 3-link "0 1 2 -1". */
+static void bt10_converge_mlo_config(const char *group, const char *subunit)
+{
+	int cfg[4] = {-1, -1, -1, -1};
+	int idx = 0, changed = 0;
+	char word[32] = {0}, *next = NULL;
+	const char *val;
+
+	if (get_model() != MODEL_BT10 || !group || !subunit ||
+	    strcmp(group, "0") || strcmp(subunit, "0") ||
+	    nvram_match("restore_defaults", "1"))
+		return;
+
+	if (nvram_match("bt10_mlo_2g_bh", "1")) {
+		if (nvram_match("wl_mlo_config", "0 1 -1 -1")) {
+			nvram_set("wl_mlo_config", "0 1 2 -1");
+			changed = 1;
+		}
+		if (nvram_match("mlo_bh_band", "18")) {
+			nvram_set("mlo_bh_band", "19");
+			changed = 1;
+		}
+		if (changed)
+			nvram_commit();
+		return;
+	}
+
+	foreach(word, nvram_safe_get("wl_mlo_config"), next) {
+		if (idx < 4)
+			cfg[idx++] = safe_atoi(word);
+	}
+	if (idx >= 3 && cfg[2] >= 0) {
+		nvram_set("wl_mlo_config", "0 1 -1 -1");
+		changed = 1;
+	}
+	val = nvram_get("wl2_mld_unit");
+	if (val && *val) {
+		nvram_unset("wl2_mld_unit");
+		changed = 1;
+	}
+	val = nvram_get("mlo_aap2");
+	if (val && *val) {
+		nvram_unset("mlo_aap2");
+		changed = 1;
+	}
+	if (nvram_match("mlo_bh_band", "19")) {
+		nvram_set("mlo_bh_band", "18");
+		changed = 1;
+	}
+	if (nvram_match("mld0_numlinks", "3")) {
+		nvram_set("mld0_numlinks", "2");
+		changed = 1;
+	}
+	if (changed)
+		nvram_commit();
+}
+
 /* Put the numbers of wl_mlo_config in sequence and save into mld0_ifnames */
 int wl_mlo_config_sort(char *group, char *subunit)
 {
-	int mlo_config[4] = {0};
-	int mlo_config_og[4] = {0};
+	int mlo_config[4] = {-1, -1, -1, -1};
+	int mlo_config_og[4] = {-1, -1, -1, -1};
 	int wl[4] = {0, 1, 2, 3};
 	char wl_if[16] = {0};
 	char mld_ifnames[32] = {0};
@@ -3235,7 +3295,11 @@ int wl_mlo_config_sort(char *group, char *subunit)
 	char *next;
 	char word[32] = {0};
 
+	bt10_converge_mlo_config(group, subunit);
+
 	foreach(word, nvram_safe_get("wl_mlo_config"), next) {
+		if (i >= len)
+			break;
 		mlo_config[i] = safe_atoi(word);
 		mlo_config_og[i] = safe_atoi(word);
 		i++;
@@ -3321,6 +3385,12 @@ void _set_wl_mlo_config_by_model(char *buf, int buf_size)
 			strlcpy(buf, "0 1 2 -1", buf_size);
 			break;
 		case MODEL_BT10:
+			// BT10: 6G + 5G 2-link MLO backhaul by default (escape hatch: bt10_mlo_2g_bh=1)
+			if (nvram_match("bt10_mlo_2g_bh", "1"))
+				snprintf(buf, buf_size, "%d %d %d -1", WLIF_6G, WLIF_5G1, WLIF_2G);
+			else
+				snprintf(buf, buf_size, "%d %d -1 -1", WLIF_6G, WLIF_5G1);
+			break;
 		case MODEL_GSBE18000:
 		case MODEL_GT7:
 			// (652) 6G + 5G + 2G, DHD is 6G

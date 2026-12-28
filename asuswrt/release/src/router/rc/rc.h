@@ -2583,6 +2583,7 @@ extern int write_etc_hosts();
 extern void write_static_leases(FILE *fp);
 #ifdef BT10
 #define bt10_adguard_enabled() (is_routing_enabled() && !nvram_match("re_mode", "1"))
+extern int bt10_sync_wan_dns_file(int notify);
 extern void start_bt10_adguard(void);
 extern void stop_bt10_adguard(void);
 extern void check_bt10_adguard(void);

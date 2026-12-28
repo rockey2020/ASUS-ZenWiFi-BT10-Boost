@@ -67,6 +67,9 @@ static int bt10_wl_drvinfo_ok(const char *name) { (void)name; return 1; }
 #define IFACE_RT_NL_BUF 16384
 #define BT10_BHD_ROOT_HANDLE 0xb7200000U
 #define BT10_BHD_LEAF_PARENT 0xb7200001U
+#ifndef DIAG_PROC_ROOT
+#define DIAG_PROC_ROOT "/proc"
+#endif
 
 #ifdef __arm__
 typedef char diag_cfg_abi[sizeof(CM_CLIENT_TABLE)==20348 ? 1 : -1];
@@ -893,6 +896,192 @@ static void sched_rt_snapshot(FILE *out)
     fprintf(out,"SCHED_RT period_us=%s runtime_us=%s\n",p_str,r_str);
 }
 
+#define WLPID_RT_COUNT 6
+struct wlpid_rt_entry {
+    long pid;
+    char comm[24];
+    char policy[16];
+    char prio[16];
+    char nice_str[16];
+    char affinity[32];
+};
+struct wlpid_rt_work {
+    struct wlpid_rt_entry ents[WLPID_RT_COUNT];
+    char path[128];
+    char comm[32];
+    char buf[512];
+};
+
+static const char *wlpid_policy_name(unsigned long pol,char tmp[16]) __attribute__((noinline));
+static const char *wlpid_policy_name(unsigned long pol,char tmp[16])
+{
+    switch(pol){
+    case 0: return "OTHER";
+    case 1: return "FIFO";
+    case 2: return "RR";
+    case 3: return "BATCH";
+    case 5: return "IDLE";
+    case 6: return "DEADLINE";
+    default:
+        snprintf(tmp,16,"%u",(unsigned)(pol&0xFFFFUL));
+        return tmp;
+    }
+}
+
+static void wlpid_rt_fill(struct wlpid_rt_work *w,struct wlpid_rt_entry *e,long pid,const char *comm) __attribute__((noinline));
+static void wlpid_rt_fill(struct wlpid_rt_work *w,struct wlpid_rt_entry *e,long pid,const char *comm)
+{
+    e->pid=pid;
+    snprintf(e->comm,sizeof(e->comm),"%.23s",comm);
+    snprintf(e->policy,sizeof(e->policy),"-");
+    snprintf(e->prio,sizeof(e->prio),"-");
+    snprintf(e->nice_str,sizeof(e->nice_str),"-");
+    snprintf(e->affinity,sizeof(e->affinity),"-");
+
+    /* Parse /proc/<pid>/stat strictly after the last ')' so unusual comm names
+     * cannot desynchronize field indices: field 19 (idx 16) = nice,
+     * field 40 (idx 37) = rt_priority, field 41 (idx 38) = policy. */
+    snprintf(w->path,sizeof(w->path),DIAG_PROC_ROOT "/%ld/stat",pid);
+    FILE *in=fopen(w->path,"r");
+    if(in){
+        size_t nr=fread(w->buf,1,sizeof(w->buf)-1,in);
+        int ferr=ferror(in);
+        fclose(in);
+        if(!ferr && nr>0){
+            w->buf[nr]='\0';
+            char *rp=strrchr(w->buf,')');
+            if(rp && rp[1]==' '){
+                char *p=rp+2;
+                int field=0;
+                while(*p && field<=38){
+                    while(*p==' ' || *p=='\t') p++;
+                    if(!*p || *p=='\n' || *p=='\r') break;
+                    char *tok=p;
+                    while(*p && *p!=' ' && *p!='\t' && *p!='\n' && *p!='\r') p++;
+                    char saved=*p;
+                    *p='\0';
+                    if(field==16){
+                        char *ep=NULL;
+                        errno=0;
+                        long nv=strtol(tok,&ep,10);
+                        if(!errno && ep && ep!=tok && *ep=='\0' && nv>=-20 && nv<=19)
+                            snprintf(e->nice_str,sizeof(e->nice_str),"%ld",nv);
+                    } else if(field==37){
+                        char *ep=NULL;
+                        errno=0;
+                        unsigned long rv=strtoul(tok,&ep,10);
+                        if(!errno && ep && ep!=tok && *ep=='\0' && rv<=99UL)
+                            snprintf(e->prio,sizeof(e->prio),"%lu",rv);
+                    } else if(field==38){
+                        char *ep=NULL;
+                        errno=0;
+                        unsigned long pv=strtoul(tok,&ep,10);
+                        if(!errno && ep && ep!=tok && *ep=='\0' && pv<=64UL){
+                            char tmp[16];
+                            snprintf(e->policy,sizeof(e->policy),"%s",wlpid_policy_name(pv,tmp));
+                        }
+                    }
+                    *p=saved;
+                    field++;
+                }
+            }
+        }
+    }
+
+    /* Parse /proc/<pid>/status for Cpus_allowed: hex mask. */
+    snprintf(w->path,sizeof(w->path),DIAG_PROC_ROOT "/%ld/status",pid);
+    in=fopen(w->path,"r");
+    if(in){
+        while(fgets(w->buf,sizeof(w->buf),in)){
+            if(strncmp(w->buf,"Cpus_allowed:",13)!=0) continue;
+            const char *p=w->buf+13;
+            while(*p==' ' || *p=='\t') p++;
+            size_t n=0;
+            while(p[n] && p[n]!='\n' && p[n]!='\r' && p[n]!=' ' && p[n]!='\t') n++;
+            if(n>0 && n<28){
+                size_t k=0;
+                int ok=1;
+                for(;k<n;k++){
+                    unsigned char c=(unsigned char)p[k];
+                    if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')||c==','))
+                        { ok=0; break; }
+                }
+                if(ok){
+                    size_t lead=0;
+                    while(lead+1<n && (p[lead]=='0' || p[lead]==',')) lead++;
+                    snprintf(e->affinity,sizeof(e->affinity),"0x%.*s",(int)(n-lead),p+lead);
+                }
+            }
+            break;
+        }
+        fclose(in);
+    }
+}
+
+static void wlpid_rt_snapshot(FILE *out) __attribute__((noinline));
+static void wlpid_rt_snapshot(FILE *out)
+{
+    static const char *const targets[WLPID_RT_COUNT]={
+        "dhd0_dpc","dhd0_rxf","wl1-kthrd","wl2-kthrd","bcmsw_rx","skb_free_task"
+    };
+    struct wlpid_rt_work *w=calloc(1,sizeof(*w));
+    if(!w) return;
+    for(int i=0;i<WLPID_RT_COUNT;i++){
+        w->ents[i].pid=-1;
+        snprintf(w->ents[i].comm,sizeof(w->ents[i].comm),"%s",targets[i]);
+        snprintf(w->ents[i].policy,sizeof(w->ents[i].policy),"-");
+        snprintf(w->ents[i].prio,sizeof(w->ents[i].prio),"-");
+        snprintf(w->ents[i].nice_str,sizeof(w->ents[i].nice_str),"-");
+        snprintf(w->ents[i].affinity,sizeof(w->ents[i].affinity),"-");
+    }
+    DIR *dir=opendir(DIAG_PROC_ROOT);
+    if(dir){
+        struct dirent64 *ent;
+        int matched=0;
+        for(int iter=0;iter<4096 && matched<WLPID_RT_COUNT && (ent=readdir64(dir));iter++){
+            const char *nm=ent->d_name;
+            long pid=0;
+            if(nm[0]<'1' || nm[0]>'9') continue;
+            int ok=1;
+            for(const char *p=nm;*p;p++){
+                if(*p<'0' || *p>'9'){ ok=0; break; }
+                if(pid>(0x7fffffffL-(*p-'0'))/10){ ok=0; break; }
+                pid=pid*10+(*p-'0');
+            }
+            if(!ok || pid<=0) continue;
+            snprintf(w->path,sizeof(w->path),DIAG_PROC_ROOT "/%ld/comm",pid);
+            FILE *cf=fopen(w->path,"r");
+            if(!cf) continue;
+            size_t nr=fread(w->comm,1,sizeof(w->comm)-1,cf);
+            int ferr=ferror(cf);
+            fclose(cf);
+            if(ferr || nr==0) continue;
+            w->comm[nr]='\0';
+            while(nr>0 && (w->comm[nr-1]=='\n' || w->comm[nr-1]=='\r')) w->comm[--nr]='\0';
+            int slot=-1;
+            for(int i=0;i<WLPID_RT_COUNT;i++){
+                if(!strcmp(w->comm,targets[i])){ slot=i; break; }
+            }
+            if(slot<0 && !strcmp(w->comm,"dhd_rxf") && w->ents[1].pid<0)
+                slot=1;
+            if(slot>=0 && w->ents[slot].pid<0){
+                wlpid_rt_fill(w,&w->ents[slot],pid,w->comm);
+                matched++;
+            }
+        }
+        closedir(dir);
+    }
+    for(int i=0;i<WLPID_RT_COUNT;i++){
+        const struct wlpid_rt_entry *e=&w->ents[i];
+        if(e->pid>0)
+            fprintf(out,"WLPID_RT comm=%s pid=%ld policy=%s prio=%s nice=%s affinity=%s\n",
+                    e->comm,e->pid,e->policy,e->prio,e->nice_str,e->affinity);
+        else
+            fprintf(out,"WLPID_RT comm=%s pid=- policy=- prio=- nice=- affinity=-\n",e->comm);
+    }
+    free(w);
+}
+
 static void iface_rt_snapshot(FILE *out) __attribute__((noinline));
 static void iface_rt_snapshot(FILE *out)
 {
@@ -917,7 +1106,8 @@ static void configuration(FILE *out)
 {
     static const char *const keys[]={
         "productid","firmver","buildno","extendno","sw_mode","re_mode","mld_enable","mlo_map",
-        "mld0_ifnames","mld0_numlinks","dwb_mode","dwb_band","smart_connect_x",
+        "wl_mlo_config","mlo_bh_band","mld0_ifnames","mld0_numlinks","bt10_wireless_profile",
+        "dwb_mode","dwb_band","smart_connect_x",
         "smarthaul_enable","sh_algo_type","sh_algo_stop","sh_algo_disable_band",
         "sh_algo_anchor_band","sh_algo_cycle_ms","sh_algo_min_cnt","sh_algo_min_cycle",
         "sh_algo_txop_lo","sh_algo_txop_hi","sh_algo_retry","bt10_bh_qos","qos_enable",
@@ -952,6 +1142,7 @@ static void configuration(FILE *out)
     fputc('\n',out);
     bt10_diag_runtime(out);
     sched_rt_snapshot(out);
+    wlpid_rt_snapshot(out);
     iface_rt_snapshot(out);
 }
 

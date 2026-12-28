@@ -23,6 +23,19 @@ static inline int bt10_doh_proxy_config(char *buf, size_t size)
 		return -1;
 	memmove(start + sizeof(replacement) - 1, next, strlen(next) + 1);
 	memcpy(start, replacement, sizeof(replacement) - 1);
+	/* Never forward client EDNS Client Subnet to proxied DoH resolvers. */
+	{
+		static const char ecs_on[] = "\n  edns_client_subnet:\n    enabled: true\n";
+		static const char ecs_off[] = "\n  edns_client_subnet:\n    enabled: false\n";
+		char *ecs = strstr(buf, ecs_on);
+		if (ecs) {
+			size_t tail = strlen(ecs + sizeof(ecs_on) - 1) + 1;
+			if ((size_t)(ecs - buf) + sizeof(ecs_off) - 1 + tail > size)
+				return -1;
+			memmove(ecs + sizeof(ecs_off) - 1, ecs + sizeof(ecs_on) - 1, tail);
+			memcpy(ecs, ecs_off, sizeof(ecs_off) - 1);
+		}
+	}
 	return 0;
 }
 

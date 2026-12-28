@@ -58,6 +58,10 @@
 #include <stdarg.h>
 #include <sys/wait.h>
 #include <rtstate.h>
+#ifdef BT10
+#include "../singbox/config.h"
+#include "../singbox/wan_dns.h"
+#endif
 
 #include <linux/types.h>
 #if !defined(__GLIBC__) && !defined(__UCLIBC__) /* musl */
@@ -2935,10 +2939,159 @@ void wan_add_resolv_dnsmasq_ipv6(FILE* fp, int wan6_unit)
 }
 #endif
 
+#ifdef BT10
+int bt10_sync_wan_dns_file(int notify)
+{
+	struct {
+		struct bt10_wan_dns_ctx base_ctx;
+		struct bt10_wan_dns_ctx unit_ctx;
+		struct bt10_wan_dns_list list;
+		char out[512];
+		char old[512];
+		char wan_dns_buf[INET6_ADDRSTRLEN * 3 + 3];
+		char wan_xdns_buf[sizeof("255.255.255.255 ") * 2];
+		char tmp[100];
+		char prefix[sizeof("wanXXXXXXXXXX_")];
+		char gw_buf[INET_ADDRSTRLEN];
+		char ip_buf[INET_ADDRSTRLEN];
+		char mask_buf[INET_ADDRSTRLEN];
+		char p_gw[INET_ADDRSTRLEN];
+		char p_ip[INET_ADDRSTRLEN];
+		char p_mask[INET_ADDRSTRLEN];
+	} *w;
+	int primary_unit, unit, lock, changed = 0, i, n;
+	size_t used = 0;
+
+	if (!bt10_adguard_enabled())
+		return 0;
+	w = calloc(1, sizeof(*w));
+	if (!w)
+		return -1;
+
+	bt10_wan_dns_set_lan(&w->base_ctx,
+	                     nvram_safe_get("lan_ipaddr"),
+	                     nvram_safe_get("lan_netmask"));
+	primary_unit = wan_primary_ifunit();
+
+	for (unit = WAN_UNIT_FIRST; unit < WAN_UNIT_MAX; unit++) {
+		char *wan_dns, *wan_xdns;
+		const char *gw, *ip, *mask;
+
+		snprintf(w->prefix, sizeof(w->prefix), "wan%d_", unit);
+		wan_dns = nvram_safe_get_r(strcat_r(w->prefix, "dns", w->tmp),
+		                           w->wan_dns_buf, sizeof(w->wan_dns_buf));
+		wan_xdns = nvram_safe_get_r(strcat_r(w->prefix, "xdns", w->tmp),
+		                            w->wan_xdns_buf, sizeof(w->wan_xdns_buf));
+		if (!*wan_dns && !*wan_xdns)
+			continue;
+#ifdef RTCONFIG_DUALWAN
+		if (nvram_match("wans_mode", "lb")) {
+			if (!is_phy_connect2(unit))
+				continue;
+		} else if (nvram_match("wans_mode", "fb")) {
+			if (unit != primary_unit && *wan_dns)
+				continue;
+		} else
+#endif
+		if (unit != primary_unit)
+			continue;
+
+		gw = nvram_safe_get_r(strcat_r(w->prefix, *wan_dns ? "gateway" : "xgateway", w->tmp),
+		                      w->gw_buf, sizeof(w->gw_buf));
+		ip = nvram_safe_get_r(strcat_r(w->prefix, *wan_dns ? "ipaddr" : "xipaddr", w->tmp),
+		                      w->ip_buf, sizeof(w->ip_buf));
+		mask = nvram_safe_get_r(strcat_r(w->prefix, *wan_dns ? "netmask" : "xnetmask", w->tmp),
+		                        w->mask_buf, sizeof(w->mask_buf));
+		w->unit_ctx = w->base_ctx;
+		bt10_wan_dns_set_wan(&w->unit_ctx, gw, ip, mask);
+		if (!w->p_gw[0] && w->unit_ctx.has_wan_gw)
+			strlcpy(w->p_gw, gw, sizeof(w->p_gw));
+		if (!w->p_ip[0] && w->unit_ctx.has_wan_net) {
+			strlcpy(w->p_ip, ip, sizeof(w->p_ip));
+			strlcpy(w->p_mask, mask, sizeof(w->p_mask));
+		}
+		bt10_wan_dns_parse_str(*wan_dns ? wan_dns : wan_xdns, &w->unit_ctx, &w->list);
+	}
+
+#ifdef RTCONFIG_IPV6
+	if (ipv6_enabled() && is_routing_enabled()) {
+		char *v6_dns;
+		switch (get_ipv6_service()) {
+		case IPV6_NATIVE_DHCP:
+#ifdef RTCONFIG_6RELAYD
+		case IPV6_PASSTHROUGH:
+#endif
+			if (nvram_get_int(ipv6_nvname("ipv6_dnsenable"))) {
+				v6_dns = nvram_safe_get_r(ipv6_nvname("ipv6_get_dns"),
+				                          w->wan_dns_buf, sizeof(w->wan_dns_buf));
+				break;
+			}
+			/* fall through */
+		default:
+			w->wan_dns_buf[0] = '\0';
+			for (unit = 1; unit <= 3; unit++) {
+				snprintf(w->tmp, sizeof(w->tmp), "ipv6_dns%d", unit);
+				if (w->wan_dns_buf[0])
+					strlcat(w->wan_dns_buf, " ", sizeof(w->wan_dns_buf));
+				strlcat(w->wan_dns_buf, nvram_safe_get(ipv6_nvname(w->tmp)),
+				        sizeof(w->wan_dns_buf));
+			}
+			v6_dns = w->wan_dns_buf;
+			break;
+		}
+		bt10_wan_dns_parse_str(v6_dns, &w->base_ctx, &w->list);
+	}
+#endif
+
+	if (w->p_gw[0]) {
+		n = snprintf(w->out + used, sizeof(w->out) - used, "# wan_gw=%s\n", w->p_gw);
+		if (n > 0 && (size_t)n < sizeof(w->out) - used)
+			used += (size_t)n;
+	}
+	if (w->p_ip[0] && w->p_mask[0] && used < sizeof(w->out)) {
+		n = snprintf(w->out + used, sizeof(w->out) - used, "# wan_net=%s/%s\n", w->p_ip, w->p_mask);
+		if (n > 0 && (size_t)n < sizeof(w->out) - used)
+			used += (size_t)n;
+	}
+	for (i = 0; i < w->list.count && used < sizeof(w->out); i++) {
+		n = snprintf(w->out + used, sizeof(w->out) - used, "server=%s\n", w->list.addrs[i]);
+		if (n < 0 || (size_t)n >= sizeof(w->out) - used)
+			break;
+		used += (size_t)n;
+	}
+
+	lock = file_lock("resolv");
+	if (f_read_string("/tmp/resolv.dnsmasq", w->old, sizeof(w->old)) < 0 ||
+	    strcmp(w->old, w->out) != 0) {
+		if (f_write_string("/tmp/resolv.dnsmasq.tmp", w->out, 0, 0644) >= 0 &&
+		    rename("/tmp/resolv.dnsmasq.tmp", "/tmp/resolv.dnsmasq") == 0)
+			changed = 1;
+		else
+			unlink("/tmp/resolv.dnsmasq.tmp");
+	}
+	file_unlock(lock);
+	free(w);
+
+	if (changed && notify) {
+		int proxy = sb_dns_mode();
+		if (proxy == 0)
+			notify_rc("start_adguardhome");
+		else if (proxy > 0)
+			notify_rc("restart_singbox");
+	}
+	return changed;
+}
+#endif
+
 int update_resolvconf(void)
 {
-	if (bt10_adguard_enabled())
-		return f_write_string("/tmp/resolv.conf", "nameserver 127.0.0.1\n", 0, 0644) < 0 ? -1 : 0;
+	if (bt10_adguard_enabled()) {
+		int rc = f_write_string("/tmp/resolv.conf", "nameserver 127.0.0.1\n", 0, 0644) < 0 ? -1 : 0;
+#ifdef BT10
+		bt10_sync_wan_dns_file(1);
+#endif
+		return rc;
+	}
 
 	FILE *fp, *fp_servers;
 	char tmp[100], prefix[sizeof("wanXXXXXXXXXX_")];

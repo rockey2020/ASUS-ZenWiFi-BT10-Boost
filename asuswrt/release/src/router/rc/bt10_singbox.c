@@ -5,6 +5,7 @@
 #endif
 #include "rc.h"
 #include "../singbox/config.h"
+#include "../singbox/wan_dns.h"
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -12,12 +13,8 @@
 #include <ifaddrs.h>
 #include <json.h>
 #include <net/if.h>
-#ifdef __linux__
-#include <sched.h>
-#endif
 #include <signal.h>
 #include <stdint.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <zlib.h>
@@ -64,6 +61,7 @@ struct sb_instance {
 	struct in_addr ip, mask;
 	struct sb_bypass bypass;
 	int ipset_flags;
+	char wan_dns[128];
 };
 
 static int sb_read(struct sb_instance *s)
@@ -139,6 +137,21 @@ static int sb_wanted(struct sb_instance *s)
 	    !sb_lan(&s->ip, &s->mask))
 		return 0;
 	if (!s->revision) s->revision = st.st_ino; /* Legacy single-node profile. */
+	s->wan_dns[0] = '\0';
+	if (s->geo_version) {
+		struct {
+			struct bt10_wan_dns_ctx ctx;
+			struct bt10_wan_dns_list list;
+		} *w = calloc(1, sizeof(*w));
+		if (w) {
+			w->ctx.has_lan_net = 1;
+			w->ctx.lan_ip = ntohl(s->ip.s_addr);
+			w->ctx.lan_mask = ntohl(s->mask.s_addr);
+			bt10_wan_dns_parse_file(SB_ROOT "/tmp/resolv.dnsmasq", &w->ctx, &w->list);
+			bt10_wan_dns_format(&w->list, s->wan_dns, sizeof(s->wan_dns));
+			free(w);
+		}
+	}
 	return sb_addresses(s);
 }
 
@@ -148,7 +161,8 @@ static int sb_same(const struct sb_instance *a, const struct sb_instance *b)
 	       !memcmp(a->feeds, b->feeds, sizeof(a->feeds)) && a->geo_version == b->geo_version &&
 	       a->v6 == b->v6 && a->count == b->count && !memcmp(a->prefix, b->prefix, sizeof(a->prefix)) &&
 	       a->revision == b->revision && a->mode == b->mode && a->port == b->port &&
-	       a->ip.s_addr == b->ip.s_addr && a->mask.s_addr == b->mask.s_addr;
+	       a->ip.s_addr == b->ip.s_addr && a->mask.s_addr == b->mask.s_addr &&
+	       !strcmp(a->wan_dns, b->wan_dns);
 }
 
 /* Use the Ethernet source on br0, independent of DHCP or temporary IPv6
@@ -1350,16 +1364,6 @@ static int sb_launch(char *const argv[], pid_t *out_pid)
 			close(fd);
 	}
 	setenv("GOMAXPROCS", "2", 1);
-#ifdef __linux__
-	{
-		cpu_set_t set;
-		CPU_ZERO(&set);
-		CPU_SET(0, &set);
-		CPU_SET(3, &set);
-		(void)sched_setaffinity(0, sizeof(set), &set);
-	}
-#endif
-	(void)setpriority(PRIO_PROCESS, 0, -5);
 	execv(argv[0], argv);
 	_exit(127);
 }

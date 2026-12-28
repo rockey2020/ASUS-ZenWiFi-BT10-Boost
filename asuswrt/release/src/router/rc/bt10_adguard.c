@@ -11,10 +11,6 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <stdlib.h>
-#ifdef __linux__
-#include <sched.h>
-#endif
-#include <sys/resource.h>
 
 #define SHARE "/usr/share/adguardhome"
 #define WORK  "/var/run/adguardhome"
@@ -131,6 +127,38 @@ static int listeners(char *out, size_t size)
 
 static int current_listeners(const char *hosts, int proxy);
 #include <stdlib.h>
+#include "../singbox/wan_dns.h"
+#ifndef BT10_WAN_DNS_FILE
+#define BT10_WAN_DNS_FILE "/tmp/resolv.dnsmasq"
+#endif
+#define WAN_DNS_STAMP WORK "/wan_dns"
+
+static void current_wan_dns_str(const char *hosts, int proxy, char *out, size_t size)
+{
+	struct {
+		struct bt10_wan_dns_ctx ctx;
+		struct bt10_wan_dns_list list;
+	} *w;
+
+	if (!out || !size)
+		return;
+	if (proxy) {
+		snprintf(out, size, "-");
+		return;
+	}
+	w = calloc(1, sizeof(*w));
+	if (!w) {
+		snprintf(out, size, "-");
+		return;
+	}
+	bt10_wan_dns_parse_hosts_lan(hosts, &w->ctx);
+	bt10_wan_dns_parse_file(BT10_WAN_DNS_FILE, &w->ctx, &w->list);
+	if (w->list.count > 0)
+		bt10_wan_dns_format(&w->list, out, size);
+	else
+		snprintf(out, size, "-");
+	free(w);
+}
 
 static int current_listeners(const char *hosts, int proxy)
 {
@@ -141,6 +169,18 @@ static int current_listeners(const char *hosts, int proxy)
 		return 0;
 	match = f_read_string(BINDINGS, old, 4098) > 1 &&
 	        old[0] == (proxy ? 'P' : 'D') && !strcmp(old + 1, hosts);
+	if (match && !proxy) {
+		char *want = malloc(384);
+		if (!want) {
+			match = 0;
+		} else {
+			char *have = want + 192;
+			current_wan_dns_str(hosts, 0, want, 192);
+			if (f_read_string(WAN_DNS_STAMP, have, 192) <= 0 || strcmp(have, want) != 0)
+				match = 0;
+			free(want);
+		}
+	}
 	free(old);
 	return match;
 }
@@ -163,12 +203,15 @@ static int prepare_config(const char *hosts, int proxy)
 		char hash[61];
 		char account[96];
 		char old[96];
+		struct bt10_wan_dns_ctx wan_ctx;
+		struct bt10_wan_dns_list wan_list;
 	} *w = NULL;
 	char *pos, *user, *dns;
 	const char *p;
 	struct stat st;
 	FILE *fp = NULL;
-	int len, ok = 1, in_dns = 0, saw_opt = 0, last_had_nl = 1, rc = -1;
+	int len, ok = 1, in_dns = 0, in_ecs = 0;
+	int saw_opt = 0, saw_mode = 0, saw_ecs = 0, last_had_nl = 1, rc = -1;
 
 	if ((mkdir(WORK, 0700) && errno != EEXIST) || lstat(WORK, &st) ||
 	    !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077))
@@ -224,6 +267,11 @@ static int prepare_config(const char *hosts, int proxy)
 	if (!user || !dns || user >= dns || dns >= pos)
 		goto out;
 
+	if (!proxy) {
+		bt10_wan_dns_parse_hosts_lan(hosts, &w->wan_ctx);
+		bt10_wan_dns_parse_file(BT10_WAN_DNS_FILE, &w->wan_ctx, &w->wan_list);
+	}
+
 	/* Revoke previous browser sessions on rotation, including a password
 	 * change that keeps the same username. Keep sessions on LAN changes. */
 	snprintf(w->account, sizeof(w->account), "%s\n%s\n", w->name, w->hash);
@@ -238,8 +286,9 @@ static int prepare_config(const char *hosts, int proxy)
 	    fprintf(fp, "\nusers:\n  - name: '%s'\n    password: '%s'\n", w->name, w->hash) < 0)
 		ok = 0;
 
-	/* Emit YAML from top-level dns: onward, scoping cache_optimistic: strictly
-	 * to the top-level dns: block (preserving trailing comments and other blocks). */
+	/* Emit YAML from top-level dns: onward. In direct mode prepend validated
+	 * live WAN ISP DNS and enforce parallel + cache_optimistic + ECS enabled.
+	 * In proxy mode keep stamped DoH only and strictly disable ECS. */
 	p = dns + 1;
 	while (*p && ok) {
 		const char *nl = strchr(p, '\n');
@@ -255,15 +304,22 @@ static int prepare_config(const char *hosts, int proxy)
 				if (k == llen || p[k] == '#')
 					is_dns = 1;
 			}
+			in_ecs = 0;
 			if (is_dns) {
 				in_dns = 1;
 			} else {
-				if (in_dns && !saw_opt) {
-					if (!last_had_nl && fputc('\n', fp) == EOF)
+				if (in_dns) {
+					if (!last_had_nl && (!saw_opt || !saw_mode || !saw_ecs) && fputc('\n', fp) == EOF)
 						ok = 0;
-					if (ok && fputs("  cache_optimistic: true\n", fp) == EOF)
+					if (ok && !saw_mode && fputs("  upstream_mode: parallel\n", fp) == EOF)
 						ok = 0;
-					saw_opt = 1;
+					if (ok && !saw_opt && fputs("  cache_optimistic: true\n", fp) == EOF)
+						ok = 0;
+					if (ok && !saw_ecs &&
+					    fprintf(fp, "  edns_client_subnet:\n    enabled: %s\n",
+					            proxy ? "false" : "true") < 0)
+						ok = 0;
+					saw_mode = saw_opt = saw_ecs = 1;
 				}
 				in_dns = 0;
 			}
@@ -272,14 +328,50 @@ static int prepare_config(const char *hosts, int proxy)
 				ok = 0;
 		} else if (in_dns && p == pos) {
 			size_t klen = strlen(key);
+			in_ecs = 0;
 			if (fprintf(fp, "  bind_hosts: %s", hosts) < 0 ||
 			    (llen > klen && fwrite(p + klen, 1, llen - klen, fp) != llen - klen) ||
+			    (has_nl && fputc('\n', fp) == EOF))
+				ok = 0;
+		} else if (in_dns && !proxy && w->wan_list.count > 0 &&
+		           llen >= 17 && strncmp(p, "  upstream_dns: [", 17) == 0) {
+			int i;
+			const char *rest = p + 17;
+			size_t rlen = llen - 17;
+			in_ecs = 0;
+			if (fputs("  upstream_dns: [", fp) == EOF)
+				ok = 0;
+			for (i = 0; i < w->wan_list.count && ok; i++) {
+				if (fprintf(fp, "\"%s\"", w->wan_list.addrs[i]) < 0)
+					ok = 0;
+				else if ((i + 1 < w->wan_list.count || (rlen > 0 && rest[0] != ']')) &&
+				         fputs(", ", fp) == EOF)
+					ok = 0;
+			}
+			if (ok && (fwrite(rest, 1, rlen, fp) != rlen ||
+			           (has_nl && fputc('\n', fp) == EOF)))
+				ok = 0;
+		} else if (in_dns && llen >= 16 && strncmp(p, "  upstream_mode:", 16) == 0) {
+			in_ecs = 0;
+			if (fputs("  upstream_mode: parallel", fp) == EOF ||
+			    (has_nl && fputc('\n', fp) == EOF))
+				ok = 0;
+			saw_mode = 1;
+		} else if (in_dns && llen >= 21 && strncmp(p, "  edns_client_subnet:", 21) == 0) {
+			in_ecs = 1;
+			saw_ecs = 1;
+			if (fwrite(p, 1, llen, fp) != llen ||
+			    (has_nl && fputc('\n', fp) == EOF))
+				ok = 0;
+		} else if (in_dns && in_ecs && llen >= 12 && strncmp(p, "    enabled:", 12) == 0) {
+			if (fprintf(fp, "    enabled: %s", proxy ? "false" : "true") < 0 ||
 			    (has_nl && fputc('\n', fp) == EOF))
 				ok = 0;
 		} else if (in_dns && llen >= 19 && strncmp(p, "  cache_optimistic:", 19) == 0) {
 			const char *val = p + 19;
 			const char *end = p + llen;
 			const char *vend;
+			in_ecs = 0;
 			while (val < end && (*val == ' ' || *val == '\t'))
 				val++;
 			vend = val;
@@ -297,6 +389,8 @@ static int prepare_config(const char *hosts, int proxy)
 			}
 			saw_opt = 1;
 		} else {
+			if (in_ecs && llen >= 3 && p[0] == ' ' && p[1] == ' ' && p[2] != ' ')
+				in_ecs = 0;
 			if (fwrite(p, 1, llen, fp) != llen ||
 			    (has_nl && fputc('\n', fp) == EOF))
 				ok = 0;
@@ -304,10 +398,16 @@ static int prepare_config(const char *hosts, int proxy)
 		last_had_nl = has_nl;
 		p = nl ? (nl + 1) : (p + llen);
 	}
-	if (ok && in_dns && !saw_opt) {
-		if (!last_had_nl && fputc('\n', fp) == EOF)
+	if (ok && in_dns) {
+		if (!last_had_nl && (!saw_opt || !saw_mode || !saw_ecs) && fputc('\n', fp) == EOF)
 			ok = 0;
-		if (ok && fputs("  cache_optimistic: true\n", fp) == EOF)
+		if (ok && !saw_mode && fputs("  upstream_mode: parallel\n", fp) == EOF)
+			ok = 0;
+		if (ok && !saw_opt && fputs("  cache_optimistic: true\n", fp) == EOF)
+			ok = 0;
+		if (ok && !saw_ecs &&
+		    fprintf(fp, "  edns_client_subnet:\n    enabled: %s\n",
+		            proxy ? "false" : "true") < 0)
 			ok = 0;
 	}
 	if (!ok || ferror(fp) || fflush(fp) != 0)
@@ -332,6 +432,7 @@ out:
 void stop_bt10_adguard(void)
 {
 	unlink(BINDINGS);
+	unlink(WAN_DNS_STAMP);
 	if (pids("AdGuardHome"))
 		killall_tk("AdGuardHome");
 }
@@ -347,16 +448,6 @@ int bt10_adguard_exec(void)
 	    setenv("BT10_AGH_PROXY", state[0] == 'P' ? "1" : "0", 1) ||
 	    setenv("GOMAXPROCS", "2", 1))
 		return 1;
-#ifdef __linux__
-	{
-		cpu_set_t set;
-		CPU_ZERO(&set);
-		CPU_SET(0, &set);
-		CPU_SET(3, &set);
-		(void)sched_setaffinity(0, sizeof(set), &set);
-	}
-#endif
-	(void)setpriority(PRIO_PROCESS, 0, -5);
 	if (setgid(BT10_AGH_GID) == 0)
 		execl("/usr/sbin/AdGuardHome", "AdGuardHome", "-c", CONFIG, "-w", WORK,
 		      "--no-check-update", (char *)NULL);
@@ -368,7 +459,7 @@ void start_bt10_adguard(void)
 {
 	static char *argv[] = { "/sbin/rc", "--bt10-adguard", NULL };
 	static pid_t pid;
-	char *state = NULL, *hosts;
+	char *state = NULL, *hosts, *wan_stamp = NULL;
 	int proxy;
 
 	if (!bt10_adguard_enabled())
@@ -380,10 +471,11 @@ void start_bt10_adguard(void)
 		stop_bt10_adguard();
 		return;
 	}
-	state = malloc(4097);
+	state = malloc(4097 + 192);
 	if (!state)
 		goto error;
 	hosts = state + 1;
+	wan_stamp = state + 4097;
 	state[0]=proxy ? 'P' : 'D';
 	if (listeners(hosts, 4096) < 0)
 		goto error;
@@ -392,9 +484,11 @@ void start_bt10_adguard(void)
 		return;
 	}
 	stop_bt10_adguard();
+	current_wan_dns_str(hosts, proxy, wan_stamp, 192);
 	if (prepare_config(hosts,proxy) || proxy!=sb_dns_mode() ||
 	    rename(CONFIG ".new", CONFIG) ||
 	    f_write_string(BINDINGS, state, 0, 0600) < 0 ||
+	    f_write_string(WAN_DNS_STAMP, wan_stamp, 0, 0600) < 0 ||
 	    _eval(argv, NULL, 0, &pid))
 		goto error;
 	free(state);

@@ -86,10 +86,9 @@ typedef u_int8_t u8;
 #include <linux/if_bridge.h>
 #endif /* HND_ROUTER */
 #ifdef BT10
-#include <poll.h>
+#include <sched.h>
 #include <sys/klog.h>
-#include <linux/pkt_sched.h>
-#include <linux/rtnetlink.h>
+#include <sys/resource.h>
 #endif
 #ifdef RTCONFIG_AMAS
 #include <cfg_onboarding.h>
@@ -656,363 +655,112 @@ static void bt10_clamp_printk_console(void)
 	f_write_string("/proc/sys/kernel/printk", buf, 0, 0);
 }
 
-static int bt10_read_sched_rt_us(const char *path, int allow_neg1,
-                                 long *out_val, char *out_str, size_t out_sz)
+static void bt10_restore_default_sched_rt(void)
 {
-	char buf[32];
+	/* Restore Linux kernel default RT bandwidth (1000000 / 950000 us).
+	 * Expand sched_rt_period_us FIRST so setting runtime=950000 never fails
+	 * with EINVAL if a prior hot-restart left period at 100000 us. */
+	f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0);
+	f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);
+}
+
+#ifndef BT10_PROC_ROOT
+#define BT10_PROC_ROOT "/proc"
+#endif
+
+static int bt10_is_dhd_rxf_comm(const char *comm)
+{
 	const char *p;
-	long val = 0;
 
-	if (f_read_string(path, buf, sizeof(buf)) <= 0)
+	if (!comm || strncmp(comm, "dhd", 3) != 0)
 		return 0;
-	buf[sizeof(buf) - 1] = '\0';
-	p = buf;
-	if (*p == '\0')
-		return 0;
-	if (allow_neg1 && p[0] == '-' && p[1] == '1') {
-		p += 2;
-		while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')
-			p++;
-		if (*p != '\0')
-			return 0;
-		*out_val = -1L;
-		snprintf(out_str, out_sz, "-1");
-		return 1;
-	}
-	if (*p < '0' || *p > '9')
-		return 0;
-	while (*p >= '0' && *p <= '9') {
-		int d = *p - '0';
-		if (val > (INT_MAX - d) / 10)
-			return 0;
-		val = val * 10 + d;
+	p = comm + 3;
+	while (*p >= '0' && *p <= '9')
 		p++;
-	}
-	while (*p == '\n' || *p == '\r' || *p == ' ' || *p == '\t')
-		p++;
-	if (*p != '\0' || val <= 0)
-		return 0;
-	*out_val = val;
-	snprintf(out_str, out_sz, "%ld", val);
-	return 1;
+	return strcmp(p, "_rxf") == 0;
 }
 
-static void bt10_restore_sched_rt(long cur_period, long orig_period,
-                                  const char *orig_period_str,
-                                  long orig_runtime,
-                                  const char *orig_runtime_str)
+/* dhd.ko spawns dhd0_rxf at SCHED_FIFO 1 and runs netif_rx_ni() inline.
+ * Demote matching dhd*_rxf / dhd_rxf kernel threads to SCHED_OTHER nice -10
+ * so inline softirq work is never charged against CPU1's RT budget while
+ * keeping high CFS weight and allowing dhd0_dpc (SCHED_RR 5) to preempt it. */
+static void bt10_demote_dhd_rxf(void)
 {
-	(void)orig_runtime;
-	if (orig_period >= cur_period) {
-		if (orig_period != cur_period)
-			f_write_string("/proc/sys/kernel/sched_rt_period_us", orig_period_str, 0, 0);
-		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", orig_runtime_str, 0, 0);
-	} else {
-		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", orig_runtime_str, 0, 0);
-		f_write_string("/proc/sys/kernel/sched_rt_period_us", orig_period_str, 0, 0);
-	}
-}
-
-static void bt10_tune_sched_rt(void)
-{
-	long orig_period = 1000000L, orig_runtime = 950000L;
-	char orig_period_str[24] = "1000000";
-	char orig_runtime_str[24] = "950000";
-
-	(void)bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_period_us", 0,
-	                            &orig_period, orig_period_str, sizeof(orig_period_str));
-	(void)bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_runtime_us", 1,
-	                            &orig_runtime, orig_runtime_str, sizeof(orig_runtime_str));
-
-	if (f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0) < 0) {
-		if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0) >= 0) {
-			if (f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0) < 0)
-				bt10_restore_sched_rt(100000L, orig_period, orig_period_str,
-				                      orig_runtime, orig_runtime_str);
-		}
-	} else {
-		if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0) < 0)
-			bt10_restore_sched_rt(orig_period, orig_period, orig_period_str,
-			                      orig_runtime, orig_runtime_str);
-	}
-}
-
-static int bt10_is_phys_txq_ifname(const char *ifname)
-{
-	size_t len, i;
-
-	if (!ifname)
-		return 0;
-	for (len = 0; len < 16 && ifname[len]; len++)
-		;
-	if (len < 3 || len > 15)
-		return 0;
-	if (ifname[0] == 'e' && ifname[1] == 't' && ifname[2] == 'h' &&
-	    len >= 4 && ifname[3] >= '0' && ifname[3] <= '9') {
-		if (ifname[len - 1] == '.' || ifname[len - 1] == '-')
-			return 0;
-		for (i = 4; i < len; i++) {
-			char c = ifname[i];
-			if (c == '.') {
-				if (ifname[i - 1] == '.')
-					return 0;
-			} else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-				     (c >= 'A' && c <= 'Z') || c == '_' || c == '-')) {
-				return 0;
-			}
-		}
-		return 1;
-	}
-	if (ifname[0] == 'w' && ifname[1] == 'l' &&
-	    ifname[2] >= '0' && ifname[2] <= '2') {
-		if (len == 3)
-			return 1;
-		if (ifname[3] == '.' && ifname[4] != '\0') {
-			for (i = 4; i < len; i++) {
-				if (ifname[i] < '0' || ifname[i] > '9')
-					return 0;
-			}
-			return 1;
-		}
-		return 0;
-	}
-	if (len >= 6 && ifname[0] == 'w' && ifname[1] == 'd' &&
-	    ifname[2] == 's' && ifname[3] >= '0' && ifname[3] <= '2' &&
-	    ifname[4] == '.') {
-		if (ifname[5] < '0' || ifname[5] > '9' ||
-		    ifname[len - 1] < '0' || ifname[len - 1] > '9')
-			return 0;
-		for (i = 5; i < len; i++) {
-			if (ifname[i] == '.') {
-				if (ifname[i - 1] == '.')
-					return 0;
-			} else if (ifname[i] < '0' || ifname[i] > '9') {
-				return 0;
-			}
-		}
-		return 1;
-	}
-	return 0;
-}
-
-static int bt10_valid_qdisc_ifname(const char *ifname)
-{
-	size_t len, i;
-
-	if (!ifname || !strcmp(ifname, "lo"))
-		return 0;
-	if (bt10_is_phys_txq_ifname(ifname))
-		return 1;
-	for (len = 0; len < 16 && ifname[len]; len++)
-		;
-	if (len >= 3 && len <= 15 && ifname[0] == 'b' && ifname[1] == 'r') {
-		for (i = 2; i < len; i++) {
-			if (ifname[i] < '0' || ifname[i] > '9')
-				return 0;
-		}
-		return 1;
-	}
-	return 0;
-}
-
-static int bt10_if_is_active_nonloop(const char *ifname)
-{
-	char path[80], buf[32];
-	char *end = NULL;
-	unsigned long flags;
-	int n;
-
-	n = snprintf(path, sizeof(path), "/sys/class/net/%s/flags", ifname);
-	if (n <= 0 || (size_t)n >= sizeof(path))
-		return 0;
-	if (f_read_string(path, buf, sizeof(buf)) <= 0)
-		return 0;
-	errno = 0;
-	flags = strtoul(buf, &end, 0);
-	if (errno || !end || end == buf)
-		return 0;
-	return (flags & IFF_UP) && !(flags & IFF_LOOPBACK);
-}
-
-struct bt10_qdisc_state {
-	unsigned ifindex;
-	unsigned count;
-	int plain_eligible;
-	int bad;
-};
-
-static void bt10_qdisc_inspect_msg(struct bt10_qdisc_state *st, const struct nlmsghdr *h)
-{
-	const struct tcmsg *t;
-	const struct rtattr *a;
-	const char *kind = NULL;
-	int len;
-
-	if (h->nlmsg_type != RTM_NEWQDISC || h->nlmsg_len < NLMSG_LENGTH(sizeof(*t)))
-		return;
-	t = NLMSG_DATA(h);
-	if ((unsigned)t->tcm_ifindex != st->ifindex)
-		return;
-	st->count++;
-	if (st->count > 1 || t->tcm_parent != TC_H_ROOT || t->tcm_handle != 0) {
-		st->bad = 1;
-		st->plain_eligible = 0;
-		return;
-	}
-	len = (int)TCA_PAYLOAD(h);
-	for (a = TCA_RTA(t); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
-		if ((a->rta_type & NLA_TYPE_MASK) == TCA_KIND) {
-			if (RTA_PAYLOAD(a) > 0 && memchr(RTA_DATA(a), 0, RTA_PAYLOAD(a)))
-				kind = (const char *)RTA_DATA(a);
-			break;
-		}
-	}
-	if (kind && (!strcmp(kind, "fq") || !strcmp(kind, "pfifo_fast"))) {
-		st->plain_eligible = 1;
-	} else {
-		st->bad = 1;
-		st->plain_eligible = 0;
-	}
-}
-
-static int bt10_qdisc_should_graft(unsigned ifindex)
-{
-	struct {
-		struct nlmsghdr h;
-		struct tcmsg t;
-	} req;
-	struct sockaddr_nl peer;
-	struct pollfd pfd;
-	struct bt10_qdisc_state st;
-	struct timespec ts0, ts;
-	int64_t start_ms;
-	char *buf;
-	int done = 0;
-
-	if (!ifindex)
-		return 0;
-	memset(&req, 0, sizeof(req));
-	req.h.nlmsg_len = NLMSG_LENGTH(sizeof(req.t));
-	req.h.nlmsg_type = RTM_GETQDISC;
-	req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-	req.h.nlmsg_seq = 1;
-	req.t.tcm_ifindex = (int)ifindex;
-	memset(&peer, 0, sizeof(peer));
-	peer.nl_family = AF_NETLINK;
-	memset(&st, 0, sizeof(st));
-	st.ifindex = ifindex;
-	if (clock_gettime(CLOCK_MONOTONIC, &ts0) != 0)
-		return 0;
-	start_ms = (int64_t)ts0.tv_sec * 1000 + ts0.tv_nsec / 1000000;
-	buf = malloc(32768);
-	if (!buf)
-		return 0;
-	pfd.fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
-	pfd.events = POLLIN;
-	if (pfd.fd < 0)
-		goto out;
-	{
-		ssize_t sr;
-		do {
-			sr = sendto(pfd.fd, &req, req.h.nlmsg_len, 0, (struct sockaddr *)&peer, sizeof(peer));
-		} while (sr < 0 && errno == EINTR);
-		if (sr != (ssize_t)req.h.nlmsg_len)
-			goto out;
-	}
-	for (;;) {
-		socklen_t slen = sizeof(peer);
-		struct nlmsghdr *h;
-		int n, pr, rem_ms;
-		int64_t now_ms;
-
-		if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-			break;
-		now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-		if (now_ms < start_ms || now_ms - start_ms >= 250)
-			break;
-		rem_ms = (int)(250 - (now_ms - start_ms));
-		pr = poll(&pfd, 1, rem_ms);
-		if (pr < 0 && errno == EINTR)
-			continue;
-		if (pr != 1 || !(pfd.revents & POLLIN))
-			break;
-		do {
-			slen = sizeof(peer);
-			n = (int)recvfrom(pfd.fd, buf, 32768, MSG_TRUNC, (struct sockaddr *)&peer, &slen);
-		} while (n < 0 && errno == EINTR);
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-			continue;
-		if (n <= 0 || n > 32768 || slen != sizeof(peer) || peer.nl_pid != 0)
-			break;
-		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
-			if (h->nlmsg_seq != req.h.nlmsg_seq || (h->nlmsg_flags & NLM_F_DUMP_INTR))
-				goto out;
-			if (h->nlmsg_type == NLMSG_ERROR)
-				goto out;
-			if (h->nlmsg_type == NLMSG_DONE) {
-				int err = 0;
-				if (h->nlmsg_len >= NLMSG_LENGTH(sizeof(err)))
-					memcpy(&err, NLMSG_DATA(h), sizeof(err));
-				if (err == 0)
-					done = 1;
-				goto out;
-			}
-			bt10_qdisc_inspect_msg(&st, h);
-		}
-	}
-out:
-	if (pfd.fd >= 0)
-		close(pfd.fd);
-	free(buf);
-	return done && st.count == 1 && st.plain_eligible && !st.bad;
-}
-
-static void bt10_graft_if_fq_codel(const char *ifname)
-{
-	unsigned ifidx;
-
-	if (!bt10_valid_qdisc_ifname(ifname) || !bt10_if_is_active_nonloop(ifname))
-		return;
-	ifidx = if_nametoindex(ifname);
-	if (!ifidx || !bt10_qdisc_should_graft(ifidx))
-		return;
-	/* Atomic tc qdisc add: succeeds only on implicit handle 0: default qdisc;
-	 * returns -EEXIST if a concurrent non-zero root qdisc (e.g. 1: htb or
-	 * b710:) appeared after the netlink check, never overwriting it. */
-	if (eval("/usr/sbin/tc", "qdisc", "add", "dev", (char *)ifname,
-		 "root", "handle", "8001:", "fq_codel") == 0) {
-		eval("/usr/sbin/tc", "qdisc", "del", "dev", (char *)ifname,
-		     "root", "handle", "8001:");
-	}
-}
-
-static void bt10_apply_if_txqlen(const char *ifname)
-{
-	char path[80];
-	int n;
-
-	if (!bt10_is_phys_txq_ifname(ifname))
-		return;
-	n = snprintf(path, sizeof(path), "/sys/class/net/%s/tx_queue_len", ifname);
-	if (n <= 0 || (size_t)n >= sizeof(path))
-		return;
-	if (access(path, W_OK) == 0)
-		f_write_string(path, "256\n", 0, 0);
-}
-
-static void bt10_apply_all_qdisc_and_txqlen(void)
-{
-	DIR *dir = opendir("/sys/class/net");
+	DIR *dir = opendir(BT10_PROC_ROOT);
 	struct dirent *de;
 	unsigned n;
 
 	if (!dir)
 		return;
-	for (n = 0; n < 256 && (de = readdir(dir)) != NULL; n++) {
-		bt10_graft_if_fq_codel(de->d_name);
-		bt10_apply_if_txqlen(de->d_name);
+	for (n = 0; n < 4096 && (de = readdir(dir)) != NULL; n++) {
+		const char *name = de->d_name;
+		char path[96], comm[32];
+		long pid = 0;
+		size_t i, len;
+		int r;
+
+		if (name[0] < '1' || name[0] > '9')
+			continue;
+		for (i = 0; name[i] >= '0' && name[i] <= '9'; i++) {
+			if (pid > (INT_MAX - (name[i] - '0')) / 10) {
+				pid = 0;
+				break;
+			}
+			pid = pid * 10 + (name[i] - '0');
+		}
+		if (name[i] != '\0' || pid <= 1)
+			continue;
+		r = snprintf(path, sizeof(path), BT10_PROC_ROOT "/%ld/comm", pid);
+		if (r <= 0 || (size_t)r >= sizeof(path))
+			continue;
+		if (f_read_string(path, comm, sizeof(comm)) <= 0)
+			continue;
+		comm[sizeof(comm) - 1] = '\0';
+		len = strlen(comm);
+		while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r'))
+			comm[--len] = '\0';
+		if (!bt10_is_dhd_rxf_comm(comm))
+			continue;
+		{
+			struct sched_param sp;
+			memset(&sp, 0, sizeof(sp));
+			(void)sched_setscheduler((pid_t)pid, SCHED_OTHER, &sp);
+			(void)setpriority(PRIO_PROCESS, (id_t)pid, -10);
+		}
 	}
 	closedir(dir);
+}
+
+/* One-time versioned wireless NVRAM convergence on upgrade from 2026.18/19.
+ * Runs in start_lan() BEFORE the first wlconf/start_wireless on CAP and RE so
+ * both nodes boot identically (0 runtime restart_wireless), then never
+ * overwrites subsequent manual WebUI edits. */
+static void bt10_converge_wireless_profile(void)
+{
+	if (nvram_match("restore_defaults", "1"))
+		return;
+	if (nvram_match("bt10_wireless_profile", "2026.20"))
+		return;
+	if (nvram_match("wl0_ofdma", "0"))
+		nvram_set("wl0_ofdma", "1");
+	if (nvram_match("wl1_ofdma", "0"))
+		nvram_set("wl1_ofdma", "1");
+	if (nvram_match("wl0_mumimo", "0"))
+		nvram_set("wl0_mumimo", "1");
+	if (nvram_match("wl1_mumimo", "0"))
+		nvram_set("wl1_mumimo", "1");
+	if (!nvram_match("wl2_ofdma", "0"))
+		nvram_set("wl2_ofdma", "0");
+	if (!nvram_match("wl2_mumimo", "0"))
+		nvram_set("wl2_mumimo", "0");
+	if (nvram_match("wl0_frameburst", "off"))
+		nvram_set("wl0_frameburst", "on");
+	if (nvram_match("wl1_frameburst", "off"))
+		nvram_set("wl1_frameburst", "on");
+	if (nvram_match("wl2_frameburst", "off"))
+		nvram_set("wl2_frameburst", "on");
+	nvram_set("bt10_wireless_profile", "2026.20");
+	nvram_commit();
 }
 #endif
 
@@ -1084,6 +832,7 @@ void start_wl(void)
 #endif
 #ifdef BT10
 			bt10_apply_all_wifi_rps();
+			bt10_demote_dhd_rxf();
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 			set_wltxpower();
@@ -2053,13 +1802,16 @@ void start_lan(void)
 #endif /* HND_ROUTER */
 
 #if defined(BT10)
-	/* Runtime softirq, backlog, RT scheduling, printk & default_qdisc tuning (CAP + RE). */
+	/* One-time versioned wireless profile convergence before first wlconf (CAP + RE). */
+	bt10_converge_wireless_profile();
+	/* Runtime softirq, backlog, default RT scheduling, printk & native BBR+FQ tuning (CAP + RE). */
 	bt10_clamp_printk_console();
-	bt10_tune_sched_rt();
-	f_write_string("/proc/sys/net/core/default_qdisc", "fq_codel\n", 0, 0);
+	bt10_restore_default_sched_rt();
+	bt10_demote_dhd_rxf();
+	f_write_string("/proc/sys/net/core/default_qdisc", "fq\n", 0, 0);
 	f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);
 	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);
-	f_write_string("/proc/sys/net/core/netdev_max_backlog", "1024", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);
 #endif
 
 #if defined(RTCONFIG_AMAS) && defined(RTCONFIG_PSR_GUEST) && !defined(RTCONFIG_HND_ROUTER_BE_4916)
@@ -3445,7 +3197,7 @@ _dprintf("nat_rule: stop_nat_rules 1.\n");
 #endif
 #ifdef BT10
 	bt10_apply_all_wifi_rps();
-	bt10_apply_all_qdisc_and_txqlen();
+	bt10_demote_dhd_rxf();
 #endif
 	post_start_lan();
 #ifdef BT10
@@ -3946,8 +3698,8 @@ void hotplug_net(void)
 #ifdef BT10
 	if (add_event) {
 		bt10_apply_wifi_rps(interface);
-		bt10_graft_if_fq_codel(interface);
-		bt10_apply_if_txqlen(interface);
+		if (interface && (!strncmp(interface, "wl0", 3) || !strncmp(interface, "wds0.", 5)))
+			bt10_demote_dhd_rxf();
 	}
 #endif
 
@@ -6763,6 +6515,7 @@ void restart_wl(void)
 #endif
 #ifdef BT10
 		bt10_apply_all_wifi_rps();
+		bt10_demote_dhd_rxf();
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 		set_wltxpower();

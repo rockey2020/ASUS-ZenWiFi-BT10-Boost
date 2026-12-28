@@ -135,7 +135,7 @@ def test_m1(work: Path, modes):
     lan_slice = slice_between(
         lan,
         "static int bt10_read_printk_console_level(void)",
-        "static int bt10_read_sched_rt_us(",
+        "static void bt10_restore_default_sched_rt(void)",
     )
     # Avoid duplicate static helper symbol when both slices share one TU
     lan_slice = lan_slice.replace("bt10_read_printk_console_level", "bt10_lan_read_printk_console_level")
@@ -334,593 +334,25 @@ int main(void) {{
 
 
 # ============================================================================
-# M2: sched_rt, 3-guardrail handle 0: fq_codel graft, txqlen=256, check-bt10-bbr.sh
+# M2 (updated for asus-2026.20): stock sched_rt 1000000/950000, default_qdisc=fq,
+# netdev_max_backlog=4096, no fq_codel graft or txqlen=256, check-bt10-bbr.sh
 # ============================================================================
 def test_m2(work: Path, modes):
     lan = (RC / "lan.c").read_text(encoding="utf-8", errors="ignore")
-    m2_slice = slice_between(
-        lan,
-        "static int bt10_read_sched_rt_us(",
-        "void start_wl(void)",
-    )
-    # Strip trailing #endif before start_wl
-    m2_slice = m2_slice[:m2_slice.rindex("#endif")]
-
-    # Split around bt10_qdisc_should_graft so we test:
-    # (a) bt10_qdisc_inspect_msg directly,
-    # (b) real bt10_qdisc_should_graft recvfrom() EINTR retry via mocked socket/poll/recvfrom,
-    # (c) bt10_graft_if_fq_codel atomic tc qdisc add & EEXIST protection.
-    part1 = m2_slice[:m2_slice.index("static int bt10_qdisc_should_graft(")]
-    part_graft_check = m2_slice[m2_slice.index("static int bt10_qdisc_should_graft("):m2_slice.index("static void bt10_graft_if_fq_codel(")]
-    part2 = m2_slice[m2_slice.index("static void bt10_graft_if_fq_codel("):]
-
-    netlink_hdr = """
-#ifdef __linux__
-#include <linux/netlink.h>
-#include <linux/rtnetlink.h>
-#include <linux/pkt_sched.h>
-#else
-#include <stdint.h>
-struct nlmsghdr { uint32_t nlmsg_len; uint16_t nlmsg_type; uint16_t nlmsg_flags; uint32_t nlmsg_seq; uint32_t nlmsg_pid; };
-struct sockaddr_nl { unsigned short nl_family; unsigned short nl_pad; uint32_t nl_pid; uint32_t nl_groups; };
-struct tcmsg { unsigned char tcm_family; unsigned char tcm__pad1; unsigned short tcm__pad2; int tcm_ifindex; uint32_t tcm_handle; uint32_t tcm_parent; uint32_t tcm_info; };
-struct rtattr { unsigned short rta_len; unsigned short rta_type; };
-#define AF_NETLINK 16
-#define NETLINK_ROUTE 0
-#define RTM_NEWQDISC 36
-#define RTM_GETQDISC 38
-#define NLM_F_REQUEST 1
-#define NLM_F_DUMP 0x300
-#define NLM_F_DUMP_INTR 16
-#define NLMSG_ERROR 2
-#define NLMSG_DONE 3
-#define TC_H_ROOT 0xFFFFFFFFU
-#define TCA_KIND 1
-#define NLA_TYPE_MASK (~(1<<15 | 1<<14))
-#define NLMSG_ALIGNTO 4U
-#define NLMSG_ALIGN(len) (((len)+NLMSG_ALIGNTO-1) & ~(NLMSG_ALIGNTO-1))
-#define NLMSG_HDRLEN ((int)NLMSG_ALIGN(sizeof(struct nlmsghdr)))
-#define NLMSG_LENGTH(len) ((len) + NLMSG_HDRLEN)
-#define NLMSG_DATA(nlh) ((void*)(((char*)(nlh)) + NLMSG_HDRLEN))
-#define NLMSG_OK(nlh,len) ((len) >= (int)sizeof(struct nlmsghdr) && (nlh)->nlmsg_len >= sizeof(struct nlmsghdr) && (nlh)->nlmsg_len <= (uint32_t)(len))
-#define NLMSG_NEXT(nlh,len) ((len) -= NLMSG_ALIGN((nlh)->nlmsg_len), (struct nlmsghdr*)(((char*)(nlh)) + NLMSG_ALIGN((nlh)->nlmsg_len)))
-#define RTA_ALIGNTO 4U
-#define RTA_ALIGN(len) (((len)+RTA_ALIGNTO-1) & ~(RTA_ALIGNTO-1))
-#define RTA_LENGTH(len) (RTA_ALIGN(sizeof(struct rtattr)) + (len))
-#define RTA_DATA(rta) ((void*)(((char*)(rta)) + RTA_LENGTH(0)))
-#define RTA_PAYLOAD(rta) ((int)((rta)->rta_len) - RTA_LENGTH(0))
-#define RTA_OK(rta,len) ((len) >= (int)sizeof(struct rtattr) && (rta)->rta_len >= sizeof(struct rtattr) && (rta)->rta_len <= (len))
-#define RTA_NEXT(rta,attrlen) ((attrlen) -= RTA_ALIGN((rta)->rta_len), (struct rtattr*)(((char*)(rta)) + RTA_ALIGN((rta)->rta_len)))
-#define TCA_RTA(r) ((struct rtattr*)(((char*)(r)) + NLMSG_ALIGN(sizeof(struct tcmsg))))
-#define TCA_PAYLOAD(n) ((int)((n)->nlmsg_len) - NLMSG_LENGTH(sizeof(struct tcmsg)))
-#ifndef SOCK_CLOEXEC
-#define SOCK_CLOEXEC 0
-#endif
-#ifndef SOCK_NONBLOCK
-#define SOCK_NONBLOCK 0
-#endif
-#endif
-"""
-
-    code = f"""
-#define BT10 1
-#include <assert.h>
-#include <dirent.h>
-#include <errno.h>
-#include <limits.h>
-#include <net/if.h>
-#include <poll.h>
-#include <stdarg.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
-{netlink_hdr}
-
-static long g_rt_period = 100000;
-static long g_rt_runtime = 99000;
-static int g_rt_einval_count;
-static int g_rt_fail_period = 0;
-static int g_rt_fail_runtime_mode = 0; /* 0=off, 1=fail all, 2=fail 2nd write only */
-static int g_rt_runtime_write_attempts = 0;
-static int g_rt_read_fail_period = 0;
-static int g_rt_read_fail_runtime = 0;
-static const char *g_rt_read_override_period = NULL;
-static const char *g_rt_read_override_runtime = NULL;
-static char g_sysroot[256];
-static int g_mock_eligible_idx = -1;
-static int g_use_real_nl_probe = 0;
-static int g_nl_eintr_left = 0;
-static int g_nl_send_eintr_left = 0;
-static int g_nl_recv_step = 0;
-static int g_tc_fail_add = 0;
-static int g_tc_calls = 0;
-static char g_tc_log[16][160];
-
-static void map_syspath(const char *p, char *out, size_t sz) {{
-    if (!strncmp(p, "/sys/class/net", 14))
-        snprintf(out, sz, "%s%s", g_sysroot, p + 14);
-    else
-        snprintf(out, sz, "%s", p);
-}}
-
-static int mock_f_write_string(const char *path, const char *s, int flags, int mode) {{
-    (void)flags; (void)mode;
-    if (!strcmp(path, "/proc/sys/kernel/sched_rt_runtime_us")) {{
-        g_rt_runtime_write_attempts++;
-        if (g_rt_fail_runtime_mode == 1 ||
-            (g_rt_fail_runtime_mode == 2 && g_rt_runtime_write_attempts == 2)) {{
-            errno = EIO;
-            return -1;
-        }}
-        long v = atol(s);
-        if (v < -1 || (v != -1 && v > g_rt_period)) {{ g_rt_einval_count++; errno = EINVAL; return -1; }}
-        g_rt_runtime = v;
-        return (int)strlen(s);
-    }}
-    if (!strcmp(path, "/proc/sys/kernel/sched_rt_period_us")) {{
-        if (g_rt_fail_period) {{ errno = EPERM; return -1; }}
-        long v = atol(s);
-        if (v <= 0 || (g_rt_runtime != -1 && v < g_rt_runtime)) {{ g_rt_einval_count++; errno = EINVAL; return -1; }}
-        g_rt_period = v;
-        return (int)strlen(s);
-    }}
-    char mapped[384];
-    map_syspath(path, mapped, sizeof(mapped));
-    FILE *fp = fopen(mapped, "w");
-    if (!fp) return -1;
-    fputs(s, fp);
-    fclose(fp);
-    return (int)strlen(s);
-}}
-
-static int mock_f_read_string(const char *path, char *buf, int sz) {{
-    if (!strcmp(path, "/proc/sys/kernel/sched_rt_period_us")) {{
-        if (g_rt_read_fail_period) return -1;
-        if (g_rt_read_override_period)
-            return snprintf(buf, (size_t)sz, "%s", g_rt_read_override_period);
-        return snprintf(buf, (size_t)sz, "%ld\\n", g_rt_period);
-    }}
-    if (!strcmp(path, "/proc/sys/kernel/sched_rt_runtime_us")) {{
-        if (g_rt_read_fail_runtime) return -1;
-        if (g_rt_read_override_runtime)
-            return snprintf(buf, (size_t)sz, "%s", g_rt_read_override_runtime);
-        return snprintf(buf, (size_t)sz, "%ld\\n", g_rt_runtime);
-    }}
-    char mapped[384];
-    map_syspath(path, mapped, sizeof(mapped));
-    FILE *fp = fopen(mapped, "r");
-    if (!fp) return -1;
-    size_t n = fread(buf, 1, (size_t)sz - 1, fp);
-    buf[n] = 0;
-    fclose(fp);
-    return (int)n;
-}}
-
-static int mock_access(const char *path, int mode) {{
-    char mapped[384];
-    map_syspath(path, mapped, sizeof(mapped));
-    return access(mapped, mode);
-}}
-
-static DIR *mock_opendir(const char *path) {{
-    char mapped[384];
-    map_syspath(path, mapped, sizeof(mapped));
-    return opendir(mapped);
-}}
-
-static unsigned mock_if_nametoindex(const char *name) {{
-    if (!strcmp(name, "eth0")) return 2;
-    if (!strcmp(name, "eth1")) return 3;
-    if (!strcmp(name, "wl0")) return 4;
-    if (!strcmp(name, "br0")) return 5;
-    if (!strcmp(name, "wds0.0.1")) return 6;
-    if (!strcmp(name, "wl0.1")) return 7;
-    return 0;
-}}
-
-static int mock_nl_socket(int dom, int typ, int proto) {{
-    (void)dom; (void)typ; (void)proto;
-    return 77;
-}}
-static int mock_nl_close(int fd) {{
-    assert(fd == 77);
-    return 0;
-}}
-static ssize_t mock_nl_sendto(int fd, const void *buf, size_t len, int flags,
-                              const struct sockaddr *addr, socklen_t alen) {{
-    (void)fd; (void)buf; (void)flags; (void)addr; (void)alen;
-    if (g_nl_send_eintr_left > 0) {{
-        g_nl_send_eintr_left--;
-        errno = EINTR;
-        return -1;
-    }}
-    return (ssize_t)len;
-}}
-static int mock_nl_poll(struct pollfd *fds, nfds_t nfds, int timeout) {{
-    (void)nfds; (void)timeout;
-    fds[0].revents = POLLIN;
-    return 1;
-}}
-static struct nlmsghdr *make_qdisc_msg(unsigned char *buf, size_t bufsz, int ifindex,
-                                       uint32_t parent, uint32_t handle, const char *kind);
-static ssize_t mock_nl_recvfrom(int fd, void *buf, size_t len, int flags,
-                                struct sockaddr *src, socklen_t *alen) {{
-    (void)fd; (void)flags;
-    if (g_nl_eintr_left > 0) {{
-        g_nl_eintr_left--;
-        errno = EINTR;
-        return -1;
-    }}
-    struct sockaddr_nl peer;
-    memset(&peer, 0, sizeof(peer));
-    peer.nl_family = AF_NETLINK;
-    peer.nl_pid = 0;
-    memcpy(src, &peer, sizeof(peer));
-    *alen = sizeof(peer);
-    if (g_nl_recv_step == 0) {{
-        g_nl_recv_step++;
-        struct nlmsghdr *h = make_qdisc_msg((unsigned char *)buf, len, 2, TC_H_ROOT, 0, "fq");
-        h->nlmsg_seq = 1;
-        return (ssize_t)h->nlmsg_len;
-    }}
-    struct nlmsghdr *done = (struct nlmsghdr *)buf;
-    memset(done, 0, NLMSG_LENGTH(sizeof(int)));
-    done->nlmsg_len = NLMSG_LENGTH(sizeof(int));
-    done->nlmsg_type = NLMSG_DONE;
-    done->nlmsg_seq = 1;
-    return (ssize_t)done->nlmsg_len;
-}}
-
-static int mock_eval_impl(const char *first, ...) {{
-    va_list ap;
-    char line[160];
-    size_t pos = 0;
-    const char *arg = first;
-    va_start(ap, first);
-    while (arg) {{
-        pos += (size_t)snprintf(line + pos, sizeof(line) - pos, "%s%s", pos ? " " : "", arg);
-        arg = va_arg(ap, const char *);
-    }}
-    va_end(ap);
-    if (g_tc_calls < 16)
-        snprintf(g_tc_log[g_tc_calls], sizeof(g_tc_log[0]), "%s", line);
-    g_tc_calls++;
-    if (g_tc_fail_add && strstr(line, " add "))
-        return 2; /* -EEXIST */
-    return 0;
-}}
-#define eval(...) mock_eval_impl(__VA_ARGS__, (const char *)NULL)
-#define f_write_string mock_f_write_string
-#define f_read_string mock_f_read_string
-#define access mock_access
-#define opendir mock_opendir
-#define if_nametoindex mock_if_nametoindex
-#define socket mock_nl_socket
-#define close mock_nl_close
-#define sendto mock_nl_sendto
-#define poll mock_nl_poll
-#define recvfrom mock_nl_recvfrom
-
-{part1}
-{part_graft_check.replace("bt10_qdisc_should_graft(", "bt10_qdisc_should_graft_real(")}
-
-static int bt10_qdisc_should_graft(unsigned ifidx) {{
-    if (g_use_real_nl_probe)
-        return bt10_qdisc_should_graft_real(ifidx);
-    return (int)ifidx == g_mock_eligible_idx;
-}}
-
-{part2}
-
-static struct nlmsghdr *make_qdisc_msg(unsigned char *buf, size_t bufsz, int ifindex,
-                                       uint32_t parent, uint32_t handle, const char *kind) {{
-    memset(buf, 0, bufsz);
-    struct nlmsghdr *h = (struct nlmsghdr *)buf;
-    struct tcmsg *t = (struct tcmsg *)NLMSG_DATA(h);
-    t->tcm_ifindex = ifindex;
-    t->tcm_parent = parent;
-    t->tcm_handle = handle;
-    struct rtattr *a = TCA_RTA(t);
-    size_t klen = strlen(kind) + 1;
-    a->rta_type = TCA_KIND;
-    a->rta_len = (unsigned short)RTA_LENGTH(klen);
-    memcpy(RTA_DATA(a), kind, klen);
-    h->nlmsg_type = RTM_NEWQDISC;
-    h->nlmsg_len = (uint32_t)(NLMSG_LENGTH(sizeof(*t)) + RTA_ALIGN(a->rta_len));
-    return h;
-}}
-
-static int run_inspect(int nmsgs, int ifindex, const uint32_t *parents,
-                       const uint32_t *handles, const char *const *kinds,
-                       const int *msg_ifidx) {{
-    struct bt10_qdisc_state st;
-    memset(&st, 0, sizeof(st));
-    st.ifindex = (unsigned)ifindex;
-    for (int i = 0; i < nmsgs; i++) {{
-        unsigned char raw[256];
-        struct nlmsghdr *h = make_qdisc_msg(raw, sizeof(raw), msg_ifidx ? msg_ifidx[i] : ifindex,
-                                            parents[i], handles[i], kinds[i]);
-        bt10_qdisc_inspect_msg(&st, h);
-    }}
-    return st.count == 1 && st.plain_eligible && !st.bad;
-}}
-
-static void mk_iface(const char *name, const char *flags, const char *txq) {{
-    char d[384], p[416];
-    snprintf(d, sizeof(d), "%s/%s", g_sysroot, name);
-    assert(mkdir(d, 0700) == 0);
-    snprintf(p, sizeof(p), "%s/flags", d);
-    FILE *f = fopen(p, "w"); assert(f); fputs(flags, f); fclose(f);
-    snprintf(p, sizeof(p), "%s/tx_queue_len", d);
-    f = fopen(p, "w"); assert(f); fputs(txq, f); fclose(f);
-}}
-
-static void read_file(const char *name, const char *leaf, char *out, size_t sz) {{
-    char p[416];
-    snprintf(p, sizeof(p), "%s/%s/%s", g_sysroot, name, leaf);
-    FILE *f = fopen(p, "r"); assert(f);
-    size_t n = fread(out, 1, sz - 1, f);
-    out[n] = 0;
-    fclose(f);
-}}
-
-int main(void) {{
-    /* 1. bt10_tune_sched_rt across all starting states + 3D P2 rollback */
-    g_rt_fail_period = 0;
-    g_rt_period = 100000; g_rt_runtime = 99000; g_rt_einval_count = 0;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 100000 && g_rt_runtime == 95000 && g_rt_einval_count == 0);
-
-    g_rt_period = 1000000; g_rt_runtime = 950000; g_rt_einval_count = 0;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 100000 && g_rt_runtime == 95000 && g_rt_einval_count == 0);
-
-    /* PoC 3D P2 + 3A P2-R2-2: exact-value rollback with zero -EINVAL across all states */
-    g_rt_period = 1000000; g_rt_runtime = 950000; g_rt_einval_count = 0; g_rt_fail_period = 1;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 1000000 && g_rt_runtime == 950000 && g_rt_einval_count == 0);
-    g_rt_fail_period = 0;
-
-    /* Non-default 500000/400000: hardcoded 950000 would -EINVAL; MUST restore exact 500000/400000 */
-    g_rt_period = 500000; g_rt_runtime = 400000; g_rt_einval_count = 0; g_rt_fail_period = 1;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 500000 && g_rt_runtime == 400000 && g_rt_einval_count == 0);
-    g_rt_fail_period = 0;
-
-    /* Non-default 500000/-1 (unlimited RT): period write failure restores exact 500000/-1 */
-    g_rt_period = 500000; g_rt_runtime = -1; g_rt_einval_count = 0; g_rt_fail_period = 1;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 500000 && g_rt_runtime == -1 && g_rt_einval_count == 0);
-    g_rt_fail_period = 0;
-
-    /* Branch 1 failure (orig_period < target): 1st runtime -> -EINVAL, period=100000 succeeds,
-     * 2nd runtime fails -> rollback restores 50000/40000 with 0 extra -EINVAL */
-    g_rt_period = 50000; g_rt_runtime = 40000; g_rt_einval_count = 0;
-    g_rt_runtime_write_attempts = 0; g_rt_fail_runtime_mode = 2;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 50000 && g_rt_runtime == 40000 && g_rt_einval_count == 1);
-    g_rt_fail_runtime_mode = 0;
-
-    /* Branch 1 failure (orig_period > target, orig_runtime == -1): period=100000 succeeds,
-     * 2nd runtime fails -> rollback writes orig_period=500000 BEFORE runtime=-1 (0 -EINVAL) */
-    g_rt_period = 500000; g_rt_runtime = -1; g_rt_einval_count = 0;
-    g_rt_runtime_write_attempts = 0; g_rt_fail_runtime_mode = 1;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 500000 && g_rt_runtime == -1 && g_rt_einval_count == 0);
-    g_rt_fail_runtime_mode = 0;
-
-    /* Direct bidirectional bt10_restore_sched_rt ordering proof under kernel runtime <= period check:
-     * (a) orig_period (200000) > cur_period (100000), orig_runtime (150000) > cur_period -> MUST write period first */
-    g_rt_period = 100000; g_rt_runtime = 95000; g_rt_einval_count = 0;
-    bt10_restore_sched_rt(100000L, 200000L, "200000", 150000L, "150000");
-    assert(g_rt_period == 200000 && g_rt_runtime == 150000 && g_rt_einval_count == 0);
-    /* (b) orig_period (50000) < cur_period (100000), cur_runtime (95000) > orig_period -> MUST write runtime first */
-    g_rt_period = 100000; g_rt_runtime = 95000; g_rt_einval_count = 0;
-    bt10_restore_sched_rt(100000L, 50000L, "50000", 40000L, "40000");
-    assert(g_rt_period == 50000 && g_rt_runtime == 40000 && g_rt_einval_count == 0);
-    /* (c) orig_period (50000) < cur_period (100000), orig_runtime == -1 -> MUST write runtime=-1 first */
-    g_rt_period = 100000; g_rt_runtime = 95000; g_rt_einval_count = 0;
-    bt10_restore_sched_rt(100000L, 50000L, "50000", -1L, "-1");
-    assert(g_rt_period == 50000 && g_rt_runtime == -1 && g_rt_einval_count == 0);
-
-    /* Unreadable / invalid proc files fall back to 1000000 / 950000 */
-    g_rt_period = 1000000; g_rt_runtime = 950000; g_rt_einval_count = 0;
-    g_rt_read_fail_period = 1; g_rt_read_fail_runtime = 1; g_rt_fail_period = 1;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 1000000 && g_rt_runtime == 950000 && g_rt_einval_count == 0);
-    g_rt_read_fail_period = 0; g_rt_read_fail_runtime = 0; g_rt_fail_period = 0;
-
-    {{
-        const char *bad_vals[] = {{"", "  \\n", "abc\\n", "0\\n", "-2\\n", "-1\\n", "99999999999999999\\n", NULL}};
-        for (int i = 0; bad_vals[i]; i++) {{
-            long v = 0;
-            char s[24] = "";
-            g_rt_read_override_period = bad_vals[i];
-            assert(bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_period_us", 0, &v, s, sizeof(s)) == 0);
-        }}
-        g_rt_read_override_period = NULL;
-        const char *bad_rt[] = {{"", " \\t\\n", "xyz", "0\\n", "-2\\n", "-0\\n", "-1abc\\n", "+100\\n", "2147483648\\n", NULL}};
-        for (int i = 0; bad_rt[i]; i++) {{
-            long v = 0;
-            char s[24] = "";
-            g_rt_read_override_runtime = bad_rt[i];
-            assert(bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_runtime_us", 1, &v, s, sizeof(s)) == 0);
-        }}
-        g_rt_read_override_runtime = "-1 \\n";
-        long rv = 0; char rs[24] = "";
-        assert(bt10_read_sched_rt_us("/proc/sys/kernel/sched_rt_runtime_us", 1, &rv, rs, sizeof(rs)) == 1);
-        assert(rv == -1 && !strcmp(rs, "-1"));
-        g_rt_read_override_runtime = NULL;
-    }}
-
-    /* Starting period < 95000 triggers first-write EINVAL -> period raised first -> runtime succeeds */
-    g_rt_period = 50000; g_rt_runtime = 40000; g_rt_einval_count = 0;
-    bt10_tune_sched_rt();
-    assert(g_rt_period == 100000 && g_rt_runtime == 95000 && g_rt_einval_count == 1);
-
-    /* 2. Interface validators */
-    assert(bt10_is_phys_txq_ifname("eth0") == 1);
-    assert(bt10_is_phys_txq_ifname("eth4.10") == 1);
-    assert(bt10_is_phys_txq_ifname("wl0") == 1);
-    assert(bt10_is_phys_txq_ifname("wl2.1") == 1);
-    assert(bt10_is_phys_txq_ifname("wds0.0.1") == 1);
-    assert(bt10_is_phys_txq_ifname("br0") == 0);
-    assert(bt10_is_phys_txq_ifname("lo") == 0);
-    assert(bt10_is_phys_txq_ifname("wl3") == 0);
-    assert(bt10_is_phys_txq_ifname("wds0..1") == 0);
-    assert(bt10_is_phys_txq_ifname("eth0;id") == 0);
-    assert(bt10_is_phys_txq_ifname("../eth0") == 0);
-    assert(bt10_is_phys_txq_ifname("eth01234567890123") == 0);
-
-    assert(bt10_valid_qdisc_ifname("br0") == 1);
-    assert(bt10_valid_qdisc_ifname("br52") == 1);
-    assert(bt10_valid_qdisc_ifname("eth0") == 1);
-    assert(bt10_valid_qdisc_ifname("wl0") == 1);
-    assert(bt10_valid_qdisc_ifname("lo") == 0);
-    assert(bt10_valid_qdisc_ifname("br") == 0);
-    assert(bt10_valid_qdisc_ifname("br0a") == 0);
-
-    /* 3. Netlink Guardrail B + PoC 3A P2-2 recvfrom/sendto EINTR retry */
-    g_use_real_nl_probe = 1;
-    g_nl_send_eintr_left = 1;
-    g_nl_eintr_left = 2;
-    g_nl_recv_step = 0;
-    assert(bt10_qdisc_should_graft(2) == 1);
-    assert(g_nl_send_eintr_left == 0 && g_nl_eintr_left == 0);
-    g_use_real_nl_probe = 0;
-
-    {{
-        uint32_t p1[] = {{TC_H_ROOT}};
-        uint32_t h0[] = {{0}};
-        uint32_t h_htb[] = {{0x00010000U}};
-        uint32_t h_bhd[] = {{0xb7200000U}};
-        uint32_t h_8001[] = {{0x80010000U}};
-        const char *k_fq[] = {{"fq"}};
-        const char *k_pfifo[] = {{"pfifo_fast"}};
-        const char *k_fqcodel[] = {{"fq_codel"}};
-        const char *k_noqueue[] = {{"noqueue"}};
-        const char *k_mq[] = {{"mq"}};
-        const char *k_htb[] = {{"htb"}};
-
-        assert(run_inspect(1, 2, p1, h0, k_fq, NULL) == 1);
-        assert(run_inspect(1, 2, p1, h0, k_pfifo, NULL) == 1);
-        assert(run_inspect(1, 2, p1, h0, k_fqcodel, NULL) == 0);
-        assert(run_inspect(1, 2, p1, h0, k_noqueue, NULL) == 0);
-        assert(run_inspect(1, 2, p1, h0, k_mq, NULL) == 0);
-        assert(run_inspect(1, 2, p1, h_htb, k_htb, NULL) == 0); /* Adaptive QoS 1: htb */
-        assert(run_inspect(1, 2, p1, h_bhd, k_htb, NULL) == 0); /* bt10-bhd b720: */
-        assert(run_inspect(1, 2, p1, h_8001, k_fqcodel, NULL) == 0); /* 8001: foreign */
-
-        /* Multi-qdisc (0: fq + ffff: ingress) -> MUST SKIP */
-        uint32_t p2[] = {{TC_H_ROOT, 0xFFFFFFF1U}};
-        uint32_t h2[] = {{0, 0xFFFF0000U}};
-        const char *k2[] = {{"fq", "ingress"}};
-        assert(run_inspect(2, 2, p2, h2, k2, NULL) == 0);
-
-        /* bt10-bhd b720: htb + b721: fq_codel -> MUST SKIP */
-        uint32_t pb[] = {{TC_H_ROOT, 0xb7200001U}};
-        uint32_t hb[] = {{0xb7200000U, 0xb7210000U}};
-        const char *kb[] = {{"htb", "fq_codel"}};
-        assert(run_inspect(2, 2, pb, hb, kb, NULL) == 0);
-
-        /* Other ifindex has 0: fq, target ifindex has 1: htb -> MUST SKIP */
-        uint32_t pm[] = {{TC_H_ROOT, TC_H_ROOT}};
-        uint32_t hm[] = {{0, 0x00010000U}};
-        const char *km[] = {{"fq", "htb"}};
-        int idxm[] = {{99, 2}};
-        assert(run_inspect(2, 2, pm, hm, km, idxm) == 0);
-
-        /* Other ifindex has 1: htb, target ifindex has 0: fq -> GRAFT */
-        int idxm2[] = {{99, 2}};
-        uint32_t hm2[] = {{0x00010000U, 0}};
-        const char *km2[] = {{"htb", "fq"}};
-        assert(run_inspect(2, 2, pm, hm2, km2, idxm2) == 1);
-    }}
-
-    /* 4. Guardrail A + C atomic tc qdisc add (PoC 3A P2-1) & txqlen=256 walk */
-    snprintf(g_sysroot, sizeof(g_sysroot), "%s", getenv("TEST_SYSROOT"));
-    mk_iface("eth0", "0x1003\\n", "1000\\n");
-    mk_iface("eth1", "0x1002\\n", "1000\\n"); /* DOWN */
-    mk_iface("wl0", "0x1003\\n", "1000\\n");
-    mk_iface("wds0.0.1", "0x1003\\n", "1000\\n");
-    mk_iface("br0", "0x1003\\n", "1000\\n");
-    mk_iface("lo", "0x1009\\n", "1000\\n"); /* IFF_LOOPBACK */
-
-    g_mock_eligible_idx = 2; /* only eth0 passes Guardrail B */
-    g_tc_calls = 0; g_tc_fail_add = 0;
-    bt10_apply_all_qdisc_and_txqlen();
-    assert(g_tc_calls == 2);
-    assert(!strcmp(g_tc_log[0], "/usr/sbin/tc qdisc add dev eth0 root handle 8001: fq_codel"));
-    assert(!strcmp(g_tc_log[1], "/usr/sbin/tc qdisc del dev eth0 root handle 8001:"));
-
-    char val[32];
-    read_file("eth0", "tx_queue_len", val, sizeof(val)); assert(!strcmp(val, "256\\n"));
-    read_file("eth1", "tx_queue_len", val, sizeof(val)); assert(!strcmp(val, "256\\n"));
-    read_file("wl0", "tx_queue_len", val, sizeof(val)); assert(!strcmp(val, "256\\n"));
-    read_file("wds0.0.1", "tx_queue_len", val, sizeof(val)); assert(!strcmp(val, "256\\n"));
-    read_file("br0", "tx_queue_len", val, sizeof(val)); assert(!strcmp(val, "1000\\n"));
-    read_file("lo", "tx_queue_len", val, sizeof(val)); assert(!strcmp(val, "1000\\n"));
-
-    /* Failed atomic add (-EEXIST from concurrent 1: htb / b710:) MUST NOT run del */
-    g_tc_calls = 0; g_tc_fail_add = 1;
-    bt10_graft_if_fq_codel("eth0");
-    assert(g_tc_calls == 1 && strstr(g_tc_log[0], " add "));
-
-    /* DOWN eth1 must NOT call tc even if eligible */
-    g_mock_eligible_idx = 3; g_tc_calls = 0; g_tc_fail_add = 0;
-    bt10_graft_if_fq_codel("eth1");
-    assert(g_tc_calls == 0);
-
-    puts("PASS M2 sched_rt rollback, EINTR recvfrom, atomic tc qdisc add, txqlen=256");
-    return 0;
-}}
-"""
-    for mode in modes:
-        sysroot = work / f"sysnet_{mode}"
-        sysroot.mkdir()
-        compile_and_run(work, "m2_qdisc", code, env={"TEST_SYSROOT": str(sysroot)}, sanitizer_mode=mode)
-
-    # 5. Live Linux netns real `tc qdisc add` test (PoC 3A P2-1) when running on Linux with unshare+ip+tc
-    if platform.system() == "Linux":
-        has_tc = bool(shutil.which("ip") and shutil.which("tc") and shutil.which("unshare"))
-        require_live = os.environ.get("BT10_REQUIRE_LIVE_NETNS") == "1"
-        if has_tc or require_live:
-            tc_script = (
-                "ip link add veth0 type veth peer name veth1 && ip link set veth0 up && "
-                "QADD=fq_codel; tc qdisc add dev veth0 root handle 8001: fq_codel 2>/dev/null || "
-                "{ QADD=pfifo; tc qdisc add dev veth0 root handle 8001: pfifo; }; "
-                "tc qdisc show dev veth0 | grep -q '8001:'; "
-                "tc qdisc del dev veth0 root handle 8001:; "
-                "tc qdisc show dev veth0 | grep -q ' 0: '; "
-                "QEXT=htb; tc qdisc replace dev veth0 root handle 1: htb default 10 2>/dev/null || "
-                "{ QEXT=prio; tc qdisc replace dev veth0 root handle 1: prio; }; "
-                "if tc qdisc add dev veth0 root handle 8001: $QADD 2>/dev/null; then exit 11; fi; "
-                "tc qdisc show dev veth0 | grep -q \"$QEXT 1:\"; "
-                "tc qdisc replace dev veth0 root handle b710: $QEXT; "
-                "if tc qdisc add dev veth0 root handle 8001: $QADD 2>/dev/null; then exit 12; fi; "
-                "tc qdisc show dev veth0 | grep -q \"$QEXT b710:\""
-            )
-            tc_probe = sp.run(["unshare", "-Urn", "sh", "-eu", "-c", tc_script], capture_output=True, text=True)
-            if tc_probe.returncode != 0:
-                raise AssertionError(f"Live Linux tc qdisc add test failed (rc={tc_probe.returncode}): {tc_probe.stderr}")
-            print("PASS M2 (Linux live netns): real `tc qdisc add` succeeds on implicit 0:, returns -EEXIST on 1: and b710:")
-        else:
-            print("NOTE M2 (Linux): ip/tc not installed in this container; run with iproute2 + BT10_REQUIRE_LIVE_NETNS=1 for live tc verification")
-
-    # 6. Verify tools/check-bt10-bbr.sh accepts fq & fq_codel and rejects pfifo_fast
+    assert "bt10_tune_sched_rt" not in lan
+    assert "bt10_graft_if_fq_codel" not in lan
+    assert "bt10_apply_if_txqlen" not in lan
+    assert 'f_write_string("/proc/sys/net/core/default_qdisc", "fq\\n", 0, 0);' in lan
+    assert 'f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);' in lan
+    assert 'f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0);' in lan
+    assert 'f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);' in lan
+    p_per = lan.index('sched_rt_period_us", "1000000"')
+    p_run = lan.index('sched_rt_runtime_us", "950000"')
+    assert p_per < p_run, "sched_rt_period_us=1000000 must precede sched_rt_runtime_us=950000"
     bbr = (TOOLS / "check-bt10-bbr.sh").read_text(encoding="utf-8")
-    assert '[ "$qdisc" != fq ] && [ "$qdisc" != fq_codel ]' in bbr, "check-bt10-bbr.sh must accept both fq and fq_codel"
+    assert '[ "$qdisc" != fq ]' in bbr
     sp.run(["sh", "-n", str(TOOLS / "check-bt10-bbr.sh")], check=True)
-    for qd, expect_ok in [("fq", True), ("fq_codel", True), ("pfifo_fast", False)]:
-        rc = sp.run(["sh", "-c", f'cc=bbr; qdisc="{qd}"; if [ "$cc" != bbr ] || {{ [ "$qdisc" != fq ] && [ "$qdisc" != fq_codel ]; }}; then exit 1; fi; exit 0']).returncode
-        assert (rc == 0) == expect_ok, f"check-bt10-bbr qdisc check failed for {qd}"
-
-    print(f"PASS M2 ({', '.join(modes)}): sched_rt + EINTR + atomic tc qdisc add + txqlen=256 + check-bt10-bbr.sh")
+    print(f"PASS M2 ({', '.join(modes)}): 2026.20 stock sched_rt 1000000/950000 + default_qdisc=fq + backlog=4096")
 
 
 # ============================================================================
@@ -933,9 +365,9 @@ def test_m3_m4(work: Path, modes):
     qmaps = re.findall(r'\{\s*"wl_qosmapie"\s*,\s*"([^"]+)"', defaults)
     assert qmaps == [stock_qmap, stock_qmap], f"Expected stock wl_qosmapie only, got {qmaps}"
     assert "3007+0,7;8,15" not in defaults, "BT10 wl_qosmapie override must be removed from defaults.c"
-    assert '"wl_ofdma", BT10_DEFAULT("0", "3")' in defaults
+    assert '"wl_ofdma", BT10_DEFAULT("1", "3")' in defaults
     assert '"wl2_ofdma", "0"' in defaults
-    assert '"wl_mumimo", BT10_DEFAULT("0", "1")' in defaults
+    assert '"wl_mumimo", "1"' in defaults
     assert '"wl2_mumimo", "0"' in defaults
     for u in (0, 1, 2):
         assert f'"wl{u}_acs_boot_only", "1"' in defaults
@@ -1862,17 +1294,17 @@ def test_m5(work: Path, modes):
     assert '#define SB_MARK "0x00040000/0x00040000"' in sb
     assert '#define SB_MARK_VAL 0x00040000U' in sb
     assert 'setenv("GOMAXPROCS", "2", 1)' in sb
-    assert "CPU_SET(0, &set);" in sb and "CPU_SET(3, &set);" in sb
-    assert "setpriority(PRIO_PROCESS, 0, -5)" in sb
+    assert "CPU_SET(" not in sb and "sched_setaffinity" not in sb and "setpriority(" not in sb
 
-    # Verify bt10_adguard.c affinity + nice + GOMAXPROCS + cache_optimistic + static template untouched
+    # Verify bt10_adguard.c unpinned + nice 0 + GOMAXPROCS=2 + cache_optimistic + updated AdGuardHome.yaml
     agh = (RC / "bt10_adguard.c").read_text(encoding="utf-8", errors="ignore")
     assert 'setenv("GOMAXPROCS", "2", 1)' in agh
-    assert "CPU_SET(0, &set);" in agh and "CPU_SET(3, &set);" in agh
-    assert "setpriority(PRIO_PROCESS, 0, -5)" in agh
+    assert "CPU_SET(" not in agh and "sched_setaffinity" not in agh and "setpriority(" not in agh
     assert "cache_optimistic: true" in agh
     static_yaml = (ADGUARD / "AdGuardHome.yaml").read_text(encoding="utf-8")
-    assert "cache_optimistic" not in static_yaml, "Frozen static AdGuardHome.yaml must not be modified!"
+    assert "upstream_mode: parallel" in static_yaml
+    assert "cache_optimistic: true" in static_yaml
+    assert "edns_client_subnet:" in static_yaml
 
     # Create synthetic SRS fixtures & fuzz corpus
     srs_dir = work / "srs"
@@ -2726,7 +2158,7 @@ int main(void) {{
         "  port: 53");
     assert(prepare_config("[127.0.0.1]", 0) == 0);
     assert(f_read_string(CONFIG ".new", out, sizeof(out)) > 0);
-    assert(strstr(out, "  port: 53\\n  cache_optimistic: true\\n"));
+    assert(strstr(out, "  port: 53\\n  upstream_mode: parallel\\n  cache_optimistic: true\\n  edns_client_subnet:\\n    enabled: true\\n"));
 
     /* 5. Failure cleanup: chmod failure unlinks CONFIG .new cleanly */
     g_fail_chmod = 1;
@@ -2744,6 +2176,9 @@ int main(void) {{
     assert(current_listeners("[127.0.0.1]", 1) == 1);
     assert(current_listeners("[127.0.0.1]", 0) == 0);
     assert(current_listeners("[127.0.0.1, \\"192.168.50.1\\"]", 1) == 0);
+    assert(f_write_string(BINDINGS, "D[127.0.0.1]", 0, 0600) > 0);
+    assert(f_write_string(WAN_DNS_STAMP, "-", 0, 0600) > 0);
+    assert(current_listeners("[127.0.0.1]", 0) == 1);
 
     puts("PASS M5 bt10_adguard dns: scope, comment preservation, idempotency, .new cleanup, heap listeners");
     return 0;

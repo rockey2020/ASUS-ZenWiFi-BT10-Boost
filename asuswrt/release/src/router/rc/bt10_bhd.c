@@ -21,6 +21,10 @@
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#endif
 #include "bt10_bh_control.h"
 #include "bt10_bh_topology.h"
 #include "bt10_bh_queue.h"
@@ -39,6 +43,9 @@
 #endif
 #define BH_SKIP_CHAIN "BT10_BH_SKIP"
 #define PERIOD 2000
+#define BH_IDLE_MIN_ROUNDS 3U
+#define BH_IDLE_BW_KBIT 2000U
+#define BH_IDLE_BACKOFF_US 16000000LL
 #define PID_PATH BH_STATE ".auto.pid"
 #define REPORT BH_STATE ".status"
 #define RECOVERY BH_STATE ".recover"
@@ -806,6 +813,7 @@ static void coverage(struct link *l, const struct bh_sample *s, int64_t now)
 	c->percent = !tx ? -1 : q*100 > tx*999 ? 999 : (int)(q*100/tx);
 }
 
+static const char *measure(struct link *l, int delay, struct bh_sample *s, int64_t now) __attribute__((noinline));
 static const char *measure(struct link *l, int delay, struct bh_sample *s, int64_t now)
 {
 	struct bh_port *p = &l->port;
@@ -872,6 +880,7 @@ static const char *measure(struct link *l, int delay, struct bh_sample *s, int64
 	return s->dt_ms ? NULL : "warming";
 }
 
+static const char *apply(struct link *l, struct bh_sample *s) __attribute__((noinline));
 static const char *apply(struct link *l, struct bh_sample *s)
 {
 	struct bh_port *p = &l->port;
@@ -947,7 +956,7 @@ struct observation {
 	struct bh_sample s;
 	struct link *l;
 	const char *result;
-	int samples, tail, share;
+	int delay, samples, tail, share;
 	unsigned priority;
 };
 
@@ -996,15 +1005,280 @@ static int coexist(const struct observation *r, const char *reason)
 	return r->l->cov.streak >= 2 ? 2 : 3;
 }
 
+struct bh_idle_state {
+	int cached_n;
+	int active_ports;
+	int qos;
+	struct bh_port ports[BH_PORTS];
+	uint64_t last_tx[BH_PORTS];
+	uint64_t last_rx[BH_PORTS];
+	unsigned tx_kbit[BH_PORTS];
+	unsigned rx_kbit[BH_PORTS];
+	unsigned dt_ms[BH_PORTS];
+	int rtt_us[BH_PORTS];
+	int rtt_tail[BH_PORTS];
+	int rtt_n[BH_PORTS];
+	int64_t last_check_us;
+	int64_t last_full_us;
+	unsigned stable_rounds;
+	int backed_off;
+	int dirty;
+};
+static struct bh_idle_state bh_idle;
+
+static int bh_netlink_open(void) __attribute__((noinline));
+static int bh_netlink_open(void)
+{
+#ifdef __linux__
+	struct sockaddr_nl sa;
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0)
+		return -1;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	sa.nl_groups = RTMGRP_LINK;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+#else
+	return -1;
+#endif
+}
+
+static int bh_netlink_drain(int nl_fd) __attribute__((noinline));
+static int bh_netlink_drain(int nl_fd)
+{
+	int changed = 0;
+#ifdef __linux__
+	char buf[256];
+	ssize_t n;
+	if (nl_fd < 0)
+		return 0;
+	for (;;) {
+		n = recv(nl_fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == ENOBUFS)
+				changed = 1;
+			break;
+		}
+		if (n == 0)
+			break;
+		changed = 1;
+	}
+#else
+	(void)nl_fd;
+#endif
+	return changed;
+}
+
+static int bh_idle_same_topo(const struct bh_port *p, int n) __attribute__((noinline));
+static int bh_idle_same_topo(const struct bh_port *p, int n)
+{
+	int i;
+	if (n != bh_idle.cached_n)
+		return 0;
+	for (i = 0; i < n; i++) {
+		if (p[i].index != bh_idle.ports[i].index ||
+		    p[i].down != bh_idle.ports[i].down ||
+		    p[i].links != bh_idle.ports[i].links ||
+		    p[i].active_mask != bh_idle.ports[i].active_mask ||
+		    strcmp(p[i].dev, bh_idle.ports[i].dev) != 0 ||
+		    strcmp(p[i].group, bh_idle.ports[i].group) != 0 ||
+		    (p[i].observe != NULL) != (bh_idle.ports[i].observe != NULL) ||
+		    (p[i].observe && strcmp(p[i].observe, bh_idle.ports[i].observe) != 0))
+			return 0;
+	}
+	return 1;
+}
+
+static void bh_idle_observe_full(const struct bh_port *p, int n, const struct observation *rows,
+                                 int ports) __attribute__((noinline));
+static void bh_idle_observe_full(const struct bh_port *p, int n, const struct observation *rows,
+                                 int ports)
+{
+	int i, quiet = !accel_bypass_active;
+	uint64_t total_kbit = 0;
+	int same_topo = bh_idle_same_topo(p, n);
+	int64_t now = now_us();
+
+	for (i = 0; i < BH_PORTS && quiet; i++) {
+		if (links[i].port.index &&
+		    (links[i].rate != 0 || links[i].ctrl.wait_ms != 0 || links[i].flush_grace != 0))
+			quiet = 0;
+	}
+	for (i = 0; i < n && quiet; i++) {
+		const struct observation *r = rows + i;
+		if (p[i].observe || !r->l)
+			continue;
+		if (!r->result || strcmp(r->result, "observing") != 0 ||
+		    r->s.tx == UINT_MAX || r->s.rx == UINT_MAX) {
+			quiet = 0;
+			break;
+		}
+		total_kbit += (uint64_t)r->s.tx + (uint64_t)r->s.rx;
+	}
+	if (total_kbit >= BH_IDLE_BW_KBIT)
+		quiet = 0;
+
+	bh_idle.cached_n = n;
+	bh_idle.active_ports = ports;
+	for (i = 0; i < n; i++) {
+		bh_idle.ports[i] = p[i];
+		bh_idle.rtt_us[i] = rows[i].delay;
+		bh_idle.rtt_tail[i] = rows[i].tail;
+		bh_idle.rtt_n[i] = rows[i].samples;
+		bh_idle.tx_kbit[i] = rows[i].s.tx == UINT_MAX ? 0 : rows[i].s.tx;
+		bh_idle.rx_kbit[i] = rows[i].s.rx == UINT_MAX ? 0 : rows[i].s.rx;
+		bh_idle.dt_ms[i] = rows[i].s.dt_ms ? rows[i].s.dt_ms : PERIOD;
+		if (p[i].index && !p[i].observe &&
+		    counters(&p[i], &bh_idle.last_tx[i], &bh_idle.last_rx[i]) == 0) {
+			/* stored directly in static bh_idle */
+		} else {
+			bh_idle.last_tx[i] = 0;
+			bh_idle.last_rx[i] = 0;
+			if (p[i].index && !p[i].observe)
+				quiet = 0;
+		}
+	}
+	if (quiet && !bh_idle.dirty) {
+		if (same_topo) {
+			if (bh_idle.stable_rounds < 1000U)
+				bh_idle.stable_rounds++;
+		} else {
+			bh_idle.stable_rounds = 1U;
+		}
+	} else {
+		bh_idle.stable_rounds = 0U;
+	}
+	bh_idle.last_check_us = now;
+	bh_idle.last_full_us = now;
+	bh_idle.backed_off = 0;
+	bh_idle.dirty = 0;
+}
+
+static int bh_idle_check_quiet(int64_t now) __attribute__((noinline));
+static int bh_idle_check_quiet(int64_t now)
+{
+	static uint64_t cur_tx, cur_rx;
+	uint64_t total_kbit = 0;
+	int64_t dt_us;
+	unsigned dt_ms;
+	int i;
+
+	if (bh_idle.dirty || bh_idle.stable_rounds < BH_IDLE_MIN_ROUNDS || accel_bypass_active)
+		return 0;
+	if (now < bh_idle.last_check_us || now < bh_idle.last_full_us) {
+		bh_idle.dirty = 1;
+		bh_idle.stable_rounds = 0U;
+		return 0;
+	}
+	for (i = 0; i < BH_PORTS; i++) {
+		if (links[i].port.index &&
+		    (links[i].rate != 0 || links[i].ctrl.wait_ms != 0 || links[i].flush_grace != 0)) {
+			bh_idle.dirty = 1;
+			bh_idle.stable_rounds = 0U;
+			return 0;
+		}
+	}
+	dt_us = now - bh_idle.last_check_us;
+	dt_ms = dt_us >= 1000 ? (unsigned)(dt_us / 1000) : 1U;
+	for (i = 0; i < bh_idle.cached_n; i++) {
+		const struct bh_port *p = &bh_idle.ports[i];
+		unsigned tk, rk;
+		if (!p->index || p->observe)
+			continue;
+		cur_tx = cur_rx = 0;
+		if (counters(p, &cur_tx, &cur_rx) != 0 ||
+		    cur_tx < bh_idle.last_tx[i] || cur_rx < bh_idle.last_rx[i]) {
+			bh_idle.dirty = 1;
+			bh_idle.stable_rounds = 0U;
+			return 0;
+		}
+		tk = speed(bh_idle.last_tx[i], cur_tx, dt_ms);
+		rk = speed(bh_idle.last_rx[i], cur_rx, dt_ms);
+		bh_idle.last_tx[i] = cur_tx;
+		bh_idle.last_rx[i] = cur_rx;
+		if (tk == UINT_MAX || rk == UINT_MAX) {
+			bh_idle.dirty = 1;
+			bh_idle.stable_rounds = 0U;
+			return 0;
+		}
+		bh_idle.tx_kbit[i] = tk;
+		bh_idle.rx_kbit[i] = rk;
+		bh_idle.dt_ms[i] = dt_ms;
+		total_kbit += (uint64_t)tk + (uint64_t)rk;
+		if (total_kbit >= BH_IDLE_BW_KBIT) {
+			bh_idle.dirty = 1;
+			bh_idle.stable_rounds = 0U;
+			return 0;
+		}
+	}
+	bh_idle.last_check_us = now;
+	if ((now - bh_idle.last_full_us) >= BH_IDLE_BACKOFF_US)
+		return 0; /* clean periodic refresh: keep stable_rounds */
+	return 1;
+}
+
+static int bh_idle_write_cached_report(FILE *out, int64_t now) __attribute__((noinline));
+static int bh_idle_write_cached_report(FILE *out, int64_t now)
+{
+	int i;
+	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now / 1000), bh_idle.active_ports);
+	for (i = 0; i < bh_idle.cached_n; i++) {
+		const struct bh_port *p = &bh_idle.ports[i];
+		if (p->observe) {
+			if (p->down) {
+				fprintf(out, "node mac=%s reason=%s rtt_us=%d rtt_p95_us=%d rtt_n=%d qos=%d",
+					p->group, p->observe, bh_idle.rtt_us[i], bh_idle.rtt_tail[i],
+					bh_idle.rtt_n[i], bh_idle.qos);
+				if (p->detail) fprintf(out, " detail=%s", p->detail);
+				fputc('\n', out);
+			} else {
+				fprintf(out, "uplink dev=%s reason=%s",
+					p->dev[0] ? p->dev : "none", p->observe);
+				if (p->detail) fprintf(out, " detail=%s", p->detail);
+				fputc('\n', out);
+			}
+			continue;
+		}
+		if (!p->index)
+			continue;
+		fprintf(out, "%s dev=%s links=%u group=%s state=observing tx_kbit=%u rx_kbit=%u "
+			"q_kbit=0 rtt_us=%d backlog=0 drops=0 dt_ms=%u retry=-1 prev_kbit=0 rate_kbit=0 air_busy=-1 saved_kbit=0 "
+			"coverage_pct=-1 reason=idle active_mask=%u rtt_p95_us=%d rtt_n=%d local_busy=-1 "
+			"tx_bytes=-1 q_bytes=-1 air_us=%d qos=%d coexist=1 cov30=-1 cov_n=0 share_pct=-1 filled=%u direct=-1\n",
+			p->down ? "down" : "up", p->dev, p->links, p->group,
+			bh_idle.tx_kbit[i], bh_idle.rx_kbit[i], bh_idle.rtt_us[i],
+			bh_idle.dt_ms[i], p->active_mask, bh_idle.rtt_tail[i], bh_idle.rtt_n[i],
+			p->air_us, bh_idle.qos, p->filled);
+	}
+	return ferror(out) ? -1 : 0;
+}
+
+struct bh_tick_buf {
+	struct bh_port p[BH_PORTS];
+	struct observation rows[BH_PORTS];
+	int delay[BH_PORTS];
+};
+
 static int tick(FILE *out) __attribute__((noinline));
 static int tick(FILE *out)
 {
-	struct bh_port *p = calloc(BH_PORTS, sizeof(*p));
-	struct observation *rows = calloc(BH_PORTS, sizeof(*rows));
-	int delay[BH_PORTS], i, j, k, n;
+	struct bh_tick_buf *tb = calloc(1, sizeof(*tb));
+	struct bh_port *p;
+	struct observation *rows;
+	int *delay;
+	int i, j, k, n;
 	int64_t now;
 	int ports = 0, qos = qos_mode(), rc = -1;
-	if (!p || !rows) goto done;
+	if (!tb) goto done;
+	p = tb->p;
+	rows = tb->rows;
+	delay = tb->delay;
 	n = bh_discover(p, BH_PORTS);
 	if (n < 0 || n > BH_PORTS) n = 0;
 	for (i = 0; i < n; i++) if (p[i].observe) p[i].index = 0;
@@ -1026,6 +1300,7 @@ static int tick(FILE *out)
 	now = now_us();
 	for (i = 0; i < n && running(); i++) {
 		struct observation *r = rows+i;
+		r->delay = delay[i];
 		if (!p[i].index && !p[i].observe) continue;
 		r->tail = rtt_tail(&p[i], delay[i], now, &r->samples);
 		if (p[i].observe) continue;
@@ -1101,11 +1376,27 @@ static int tick(FILE *out)
 	}
 	for (i = 0; i < BH_PORTS; i++)
 		if (series[i].last != now) series[i].last = 0;
+	bh_idle.qos = qos;
+	bh_idle_observe_full(p, n, rows, ports);
 	rc = 0;
 done:
-	free(rows);
-	free(p);
+	free(tb);
 	return rc;
+}
+
+static int bh_tick_or_idle(FILE *out, int nl_fd) __attribute__((noinline));
+static int bh_tick_or_idle(FILE *out, int nl_fd)
+{
+	int64_t now;
+	if (nl_fd >= 0 && bh_netlink_drain(nl_fd))
+		bh_idle.dirty = 1;
+	now = now_us();
+	if (bh_idle_check_quiet(now)) {
+		bh_idle.backed_off = 1;
+		return bh_idle_write_cached_report(out, now);
+	}
+	bh_idle.backed_off = 0;
+	return tick(out);
 }
 static int lease(void)
 {
@@ -1147,20 +1438,33 @@ int main(int argc, char **argv)
 	signal(SIGHUP, halt);
 	bh_accel_cleanup();
 	if (bh_qcleanup()) rc = 1;
+	int nl_fd = bh_netlink_open();
 	while (!rc && running()) {
 		int64_t next = now_us() + PERIOD*1000;
 		FILE *out;
 		alarm(12);
 		out = fopen(REPORT ".new", "w");
 		if (!out) { rc = 1; break; }
-		rc = tick(out);
+		rc = bh_tick_or_idle(out, nl_fd);
 		if (fclose(out) || rc || rename(REPORT ".new", REPORT)) { rc = 1; break; }
 		while (running()) {
 			int64_t left = next - now_us();
+			int wait_ms;
 			if (left <= 0) break;
-			poll(NULL, 0, left > 400000 ? 400 : (int)(left/1000+1));
+			wait_ms = left > 400000 ? 400 : (int)(left/1000+1);
+			if (nl_fd >= 0) {
+				struct pollfd pfd = { .fd = nl_fd, .events = POLLIN };
+				int pr = poll(&pfd, 1, wait_ms);
+				if (pr > 0 && bh_netlink_drain(nl_fd)) {
+					bh_idle.dirty = 1;
+					break;
+				}
+			} else {
+				poll(NULL, 0, wait_ms);
+			}
 		}
 	}
+	if (nl_fd >= 0) close(nl_fd);
 	alarm(6);
 	bh_accel_cleanup();
 	if (bh_qcleanup()) rc = 1;

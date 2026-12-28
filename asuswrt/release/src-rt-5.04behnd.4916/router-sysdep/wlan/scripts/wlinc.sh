@@ -1362,17 +1362,17 @@ set_default_affinity_Archer_NRCPUS4()
 }
 
 # BT10 4-core conflict-free topology:
-#   CPU0 (1): ENET + wl2 (2.4 GHz) + crossbow_socket[2] + wl2-kthrd / xbow_wlan_2_fwq
-#   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + dhd0_dpc / dhd_rxf / xbow_wlan_0_fwq
-#   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd / xbow_wlan_1_fwq
-#   CPU3 (8): clean core for crossbow_socket[4] (GDX) / [3] + user-space proxy/DNS (0 Wi-Fi IRQ, 0 Wi-Fi RPS)
+#   CPU0 (1): ENET (bcmsw_rx / skb_free_task / bcmsw_recycle) + xbow_*_stq + system control (0 Wi-Fi IRQ)
+#   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + dhd0_dpc (RR 5) / dhd0_rxf (SCHED_OTHER nice -10) / xbow_wlan_0_fwq
+#   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd (RR 5) / xbow_wlan_1_fwq
+#   CPU3 (8): wl2 (2.4 GHz wlpcie) + crossbow_socket[2..4] + wl2-kthrd (RR 5) / xbow_wlan_2_fwq
 bt10_radio_cpu()
 {
     if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
         case "$1" in
             0) echo 1 ;;
             1) echo 2 ;;
-            2) echo 0 ;;
+            2) echo 3 ;;
             3|4) echo 3 ;;
             *) echo $(( ($1 % NUM_PROCESSOR) )) ;;
         esac
@@ -1579,7 +1579,14 @@ set_default_affinity_priority_xBow()
             fi
             if [ "${proc_pid:-0}" -gt 0 ]; then
                 setProcAffinity "" "$proc_name" "$proc_pid" "$affinity"
-                setProcPriority "" "$proc_name" "$proc_pid" "$priority"
+                # Keep dhd*_rxf out of RT scheduling so inline netif_rx_ni() softirqs
+                # never charge rt_rq->rt_time (rc/lan.c enforces SCHED_OTHER nice -10 via C).
+                if command -v chrt >/dev/null 2>&1; then
+                    chrt -o -p 0 "$proc_pid" >/dev/null 2>&1 || true
+                fi
+                if command -v renice >/dev/null 2>&1; then
+                    renice -n -10 "$proc_pid" >/dev/null 2>&1 || true
+                fi
             fi
         fi
 

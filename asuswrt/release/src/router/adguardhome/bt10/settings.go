@@ -20,11 +20,96 @@ import (
 var bt10Dir = os.Getenv("BT10_AGH_DIR")
 var bt10Proxy = os.Getenv("BT10_AGH_PROXY") == "1"
 
+const bt10DNSVer = 202620
+
 // Do not persist bridge addresses, credentials or the loopback DoH stamps.
 // Preserve direct-mode preferences even if the user edits filters in proxy mode.
 var bt10Direct = []string{"upstream_dns", "bootstrap_dns", "fallback_dns",
-	"local_ptr_upstreams", "use_private_ptr_resolvers", "use_http3_upstreams"}
+	"local_ptr_upstreams", "use_private_ptr_resolvers", "use_http3_upstreams",
+	"edns_client_subnet"}
 var bt10SavedDirect = make(map[string]any)
+var bt10TemplateUpstreams []string
+
+var bt10LegacyFactoryUpstreams = []string{
+	"https://dns.cloudflare.com/dns-query",
+	"https://dns.google/dns-query",
+	"https://doh.opendns.com/dns-query",
+}
+
+func bt10StringSlice(v any) ([]string, bool) {
+	items, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
+}
+
+func bt10SameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func bt10DocVersion(doc map[string]any) int {
+	switch v := doc["bt10_dns_ver"].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case uint64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
+// One-time migration for legacy pre-2026.20 JFFS settings.yaml snapshots:
+// clear stale factory defaults so the 2026.20 template's parallel mode,
+// optimistic cache, direct-mode ECS and dynamic WAN ISP DNS take effect once,
+// while preserving any user-customized upstreams and all future dashboard edits.
+func bt10MigrateDNS(p, direct map[string]any) {
+	dns, ok := p["dns"].(map[string]any)
+	if !ok {
+		return
+	}
+	if opt, ok := dns["cache_optimistic"].(bool); ok && !opt {
+		delete(dns, "cache_optimistic")
+	}
+	if mode, ok := dns["upstream_mode"].(string); ok && (mode == "" || mode == "load_balance") {
+		delete(dns, "upstream_mode")
+	}
+	target := dns
+	if bt10Proxy {
+		target = direct
+	}
+	if ecs, ok := target["edns_client_subnet"].(map[string]any); ok {
+		enabled, _ := ecs["enabled"].(bool)
+		useCustom, _ := ecs["use_custom"].(bool)
+		if !enabled && !useCustom {
+			delete(target, "edns_client_subnet")
+		}
+	}
+	if ups, ok := bt10StringSlice(target["upstream_dns"]); ok &&
+		bt10SameStrings(ups, bt10LegacyFactoryUpstreams) {
+		delete(target, "upstream_dns")
+	}
+}
 
 func bt10Select(doc, direct map[string]any, saving bool) (map[string]any, error) {
 	out := make(map[string]any)
@@ -48,6 +133,14 @@ func bt10Select(doc, direct map[string]any, saving bool) (map[string]any, error)
 		"upstream_dns_file", "ipset_file", "trusted_proxies"} {
 		delete(dns, k)
 	}
+	if !bt10Proxy && saving && len(bt10TemplateUpstreams) > 0 {
+		// If the user did not customize upstreams (e.g. only edited filters),
+		// avoid freezing transient boot-time WAN ISP DNS IPs into flash.
+		if ups, ok := bt10StringSlice(dns["upstream_dns"]); ok &&
+			bt10SameStrings(ups, bt10TemplateUpstreams) {
+			delete(dns, "upstream_dns")
+		}
+	}
 	if bt10Proxy {
 		for _, k := range bt10Direct {
 			if !saving {
@@ -63,6 +156,7 @@ func bt10Select(doc, direct map[string]any, saving bool) (map[string]any, error)
 			}
 		}
 	}
+	out["bt10_dns_ver"] = bt10DNSVer
 	return out, nil
 }
 
@@ -104,31 +198,35 @@ func bt10Write(path string, data []byte) error {
 // During startup, stage both the configuration and the direct DNS fields.
 // A failed typed unmarshal may already have changed nested maps and pointers.
 // Keep the rc template intact until the entire candidate has been checked.
-func bt10Apply(data, template []byte) ([]byte, error) {
+func bt10Apply(data, template []byte) ([]byte, bool, error) {
 	var doc map[string]any
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	migrated := bt10DocVersion(doc) < bt10DNSVer
 	direct := make(map[string]any)
 	p, err := bt10Select(doc, direct, false)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if migrated {
+		bt10MigrateDNS(p, direct)
 	}
 	buf, err := yaml.Marshal(p)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	candidate := &configuration{fileData: config.fileData}
 	if err = yaml.Unmarshal(template, candidate); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err = yaml.Unmarshal(buf, candidate); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if candidate.Filtering == nil || candidate.Filtering.BlockedServices == nil ||
 		candidate.DNS.EDNSClientSubnet == nil || candidate.DNS.PendingRequests == nil ||
 		candidate.Clients.Validate() != nil || configmgr.Theme(candidate.Theme).Validate() != nil {
-		return nil, errors.New("invalid BT10 settings")
+		return nil, false, errors.New("invalid BT10 settings")
 	}
 	for _, client := range candidate.Clients.Persistent {
 		client.Upstreams = nil
@@ -139,31 +237,36 @@ func bt10Apply(data, template []byte) ([]byte, error) {
 	dns := &candidate.DNS
 	if bt10Proxy {
 		if _, err = bt10Select(p, direct, true); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if buf, err = yaml.Marshal(p); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		// A broken direct-mode field is invisible in the running proxy
 		// config. Check its type before it can replace a working backup.
+		// Start from the rc template so keys cleared during one-time migration
+		// keep valid defaults while any invalid persisted value still fails.
 		var saved struct {
 			DNS configmgr.DNSConfig `yaml:"dns"`
 		}
+		if err = yaml.Unmarshal(template, &saved); err != nil {
+			return nil, false, err
+		}
 		if err = yaml.Unmarshal(buf, &saved); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		dns = &saved.DNS
 	}
 	if err = dnsforward.ValidateBT10DNS(dns, candidate.Filtering, parseSubnetSet(dns.PrivateNets)); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	config, bt10SavedDirect = candidate, direct
-	return buf, nil
+	return buf, migrated, nil
 }
 
 // A normal dashboard save supersedes any pending boot repair. Both writers
 // take the upstream config mutex, including when HTTP and DNS start together.
-var bt10PendingPath string
+var bt10PendingPaths []string
 var bt10PendingData []byte
 var bt10ReadOnly bool
 
@@ -171,6 +274,11 @@ var bt10ReadOnly bool
 func bt10Load(l *slog.Logger) error {
 	if bt10Dir == "" {
 		return nil
+	}
+	if !bt10Proxy {
+		bt10TemplateUpstreams = append([]string(nil), config.DNS.UpstreamDNS...)
+	} else {
+		bt10TemplateUpstreams = nil
 	}
 	path, err := bt10Path()
 	if errors.Is(err, os.ErrNotExist) {
@@ -193,12 +301,16 @@ func bt10Load(l *slog.Logger) error {
 		if err != nil {
 			return err
 		}
-		snapshot, err := bt10Apply(data, template)
+		snapshot, migrated, err := bt10Apply(data, template)
 		if err == nil {
-			bt10PendingPath, bt10PendingData = backup, snapshot
-			if src == backup {
-				bt10PendingPath = path
+			bt10PendingData = snapshot
+			if migrated {
+				bt10PendingPaths = []string{path, backup}
+			} else if src == backup {
+				bt10PendingPaths = []string{path}
 				l.Warn("BT10 settings recovered from backup")
+			} else {
+				bt10PendingPaths = []string{backup}
 			}
 			return nil
 		}
@@ -230,10 +342,13 @@ func bt10Started(l *slog.Logger) {
 	config.Lock()
 	defer config.Unlock()
 	if !bt10ReadOnly && bt10PendingData != nil {
-		if err := bt10Write(bt10PendingPath, bt10PendingData); err != nil {
-			l.Warn("BT10 settings synchronization failed", "err", err)
+		for _, dst := range bt10PendingPaths {
+			if err := bt10Write(dst, bt10PendingData); err != nil {
+				l.Warn("BT10 settings synchronization failed", "err", err)
+			}
 		}
 		bt10PendingData = nil
+		bt10PendingPaths = nil
 	}
 }
 
@@ -263,6 +378,7 @@ func bt10Save(data []byte) error {
 		return err
 	}
 	bt10PendingData = nil
+	bt10PendingPaths = nil
 	if err = bt10Write(path, buf); err != nil {
 		return fmt.Errorf("writing BT10 settings: %w", err)
 	}

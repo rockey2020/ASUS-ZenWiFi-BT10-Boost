@@ -78,6 +78,7 @@ exec docker run -i --rm --platform "$DOCKER_PLATFORM" \
     -e "BOOTSTRAP_ONLY=$BOOTSTRAP_ONLY" \
     -e "SKIP_VERIFY=$SKIP_VERIFY" \
     -e "HOST_SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-}" \
+    -e "BT10_REBUILD_AGH=${BT10_REBUILD_AGH:-0}" \
     "$IMAGE_NAME" bash -s <<'CONTAINER_EOF'
 set -euo pipefail
 
@@ -448,6 +449,8 @@ COVERED_EXACT = {
     "rc/Makefile",
     "httpd/Makefile",
     "adguardhome/credentials.h",
+    "adguardhome/AdGuardHome.yaml",
+    "adguardhome/bt10/settings.go",
     "singbox/feeds/install.sh",
     "singbox/feeds/NOTICE.txt",
     "singbox/feeds/SHA256SUMS",
@@ -491,6 +494,7 @@ COVERED_GLOBS = (
 
 NON_RUNTIME_EXACT = {
     "www/Makefile",
+    "adguardhome/bt10/settings_test.go",
     "singbox/feeds/sync.py",
     "singbox/feeds/test_sync.py",
     "singbox/feeds/verify.py",
@@ -664,6 +668,103 @@ T_COMP_END=$(date +%s)
 echo "==> [phase] incremental cross-compile (shared + rc + bt10-* + httpd): $((T_COMP_END - T_COMP_START))s"
 ccache -s | grep -E 'Hits:|Misses:|Cacheable calls:|Cache size' || true
 
+# 2b. Managed BT10 AdGuard Home ARMv7 binary (Go 1.27.5 + Node 24.14.1, deterministic path & hash)
+AGH_SRC="$SRC_SNAP/asuswrt/release/src/router/adguardhome"
+AGH_HASH=$( (cd "$AGH_SRC" && sha256sum \
+    AdGuardHome-1.0.3.tar.gz \
+    build-bt10.sh \
+    bt10/native.patch \
+    bt10/settings.go \
+    bt10/subscriptions.go) | sha256sum | awk '{print $1}' )
+AGH_BIN="/cache/agh/AdGuardHome.${AGH_HASH}"
+mkdir -p /cache/agh /cache/tools /cache/gopath /cache/gocache /cache/npm-cache
+if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
+    T_AGH_START=$(date +%s)
+    ARCH_TAG=$(uname -m)
+    case "$ARCH_TAG" in
+        aarch64|arm64)
+            GO_TGZ="go1.27.5.linux-arm64.tar.gz"
+            GO_SHA="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+            NODE_TXZ="node-v24.14.1-linux-arm64.tar.xz"
+            NODE_SHA="71e427e28b78846f201d4d5ecc30cb13d1508ca099ef3871889a1256c7d6f67e"
+            NODE_DIR="/cache/tools/node-v24.14.1-linux-arm64"
+            ;;
+        x86_64|amd64)
+            GO_TGZ="go1.27.5.linux-amd64.tar.gz"
+            GO_SHA="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+            NODE_TXZ="node-v24.14.1-linux-x64.tar.xz"
+            NODE_SHA="84d38715d449447117d05c3e71acd78daa49d5b1bfa8aacf610303920c3322be"
+            NODE_DIR="/cache/tools/node-v24.14.1-linux-x64"
+            ;;
+        *) echo "ERROR: Unsupported arch $ARCH_TAG for Go/Node bootstrap" >&2; exit 1 ;;
+    esac
+    GO_ROOT="/cache/tools/go-1.27.5"
+    if [[ ! -x "$GO_ROOT/bin/go" ]]; then
+        echo "==> [bootstrap] Downloading pinned Go 1.27.5 ($GO_TGZ)..."
+        curl -fL --retry 3 -o "$BUILD_TMP/$GO_TGZ" "https://go.dev/dl/$GO_TGZ"
+        echo "$GO_SHA  $BUILD_TMP/$GO_TGZ" | sha256sum -c - >/dev/null
+        rm -rf "$GO_ROOT" "${GO_ROOT}.tmp"
+        mkdir -p "${GO_ROOT}.tmp"
+        tar -xzf "$BUILD_TMP/$GO_TGZ" -C "${GO_ROOT}.tmp" --strip-components=1
+        mv "${GO_ROOT}.tmp" "$GO_ROOT"
+        rm -f "$BUILD_TMP/$GO_TGZ"
+    fi
+    if [[ ! -x "$NODE_DIR/bin/node" ]]; then
+        echo "==> [bootstrap] Downloading pinned Node v24.14.1 ($NODE_TXZ)..."
+        curl -fL --retry 3 -o "$BUILD_TMP/$NODE_TXZ" "https://nodejs.org/dist/v24.14.1/$NODE_TXZ"
+        echo "$NODE_SHA  $BUILD_TMP/$NODE_TXZ" | sha256sum -c - >/dev/null
+        rm -rf "$NODE_DIR" "${NODE_DIR}.tmp"
+        mkdir -p "${NODE_DIR}.tmp"
+        tar -xJf "$BUILD_TMP/$NODE_TXZ" -C "${NODE_DIR}.tmp" --strip-components=1
+        mv "${NODE_DIR}.tmp" "$NODE_DIR"
+        rm -f "$BUILD_TMP/$NODE_TXZ"
+    fi
+    echo "==> [phase] Building managed BT10 AdGuard Home ARMv7 (${AGH_HASH:0:12})..."
+    AGH_TMP="${AGH_BIN}.tmp.$$"
+    AGH_WORK="/tmp/bt10-agh-build"
+    rm -rf "$AGH_WORK" && mkdir -p "$AGH_WORK"
+    (
+        set -eu
+        export PATH="${GO_ROOT}/bin:${NODE_DIR}/bin:${PATH}"
+        export GOROOT="$GO_ROOT" GOPATH=/cache/gopath GOCACHE=/cache/gocache
+        export NPM_CONFIG_CACHE=/cache/npm-cache GOTOOLCHAIN=local TZ=UTC LC_ALL=C
+        cd "$AGH_SRC"
+        grep '  AdGuardHome-1.0.3.tar.gz$' SHA256SUMS | sha256sum -c - >/dev/null
+        tar -xzf AdGuardHome-1.0.3.tar.gz -C "$AGH_WORK"
+        cd "$AGH_WORK/AdGuardHome-1.0.3"
+        patch --batch --fuzz=0 -p1 < "$AGH_SRC/bt10/native.patch" >/dev/null
+        cp "$AGH_SRC/bt10/settings.go" internal/home/bt10.go
+        cp "$AGH_SRC/bt10/subscriptions.go" internal/filtering/bt10.go
+        (
+            cd client_v2
+            npm ci --no-audit --no-fund --no-progress >/dev/null
+            npm run build-prod >/dev/null
+        )
+        test -s build/static/login.html && test -s build/static/index.html
+        v=github.com/AdguardTeam/AdGuardHome/internal/version
+        CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -mod=readonly -buildvcs=false -trimpath \
+            -ldflags="-s -w -buildid= -X $v.version=v1.0.3 -X $v.channel=release -X $v.goarm=7" \
+            -o "$AGH_TMP" .
+    )
+    rm -rf "$AGH_WORK"
+    grep -aqF 'BT10_AGH_CLOCK' "$AGH_TMP" &&
+        grep -aqF 'BT10_AGH_PROXY' "$AGH_TMP" &&
+        grep -aqF 'BT10_AGH_DIR' "$AGH_TMP" &&
+        grep -aqF 'bt10_dns_ver' "$AGH_TMP" &&
+        grep -aqF 'BT10 settings recovered from backup' "$AGH_TMP" &&
+        grep -aqF 'incomplete BT10 settings' "$AGH_TMP" || {
+        rm -f "$AGH_TMP"
+        echo "ERROR: Built AdGuardHome binary missing required BT10 markers" >&2
+        exit 1
+    }
+    chmod 0755 "$AGH_TMP"
+    mv -f "$AGH_TMP" "$AGH_BIN"
+    T_AGH_END=$(date +%s)
+    echo "==> [phase] AdGuard Home ARMv7 build: $((T_AGH_END - T_AGH_START))s ($(stat -c%s "$AGH_BIN") bytes)"
+else
+    echo "==> [phase] AdGuard Home ARMv7 cache hit (${AGH_HASH:0:12}, $(stat -c%s "$AGH_BIN") bytes)"
+fi
+
 if [[ $BOOTSTRAP_ONLY -eq 1 ]]; then
     echo "==> Bootstrap complete in $(($(date +%s) - T_TOTAL_START))s."
     exit 0
@@ -694,6 +795,9 @@ install_bin "$SDK_ROUTER/rc/bt10-geo-update" "usr/sbin/bt10-geo-update" 0500
 install -m 0755 "$SRC_SNAP/tools/bt10-backhaul-qos.sh" "$STAGE_ROOTFS/usr/sbin/bt10-backhaul-qos"
 install -m 0755 "$SRC_SNAP/asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh" \
     "$STAGE_ROOTFS/bin/wlinc.sh"
+install -m 0755 "$AGH_BIN" "$STAGE_ROOTFS/usr/sbin/AdGuardHome"
+install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/adguardhome/AdGuardHome.yaml" \
+    "$STAGE_ROOTFS/usr/share/adguardhome/AdGuardHome.yaml"
 
 # Sync bundled sing-box feeds (matches FEEDS_BUILTIN in singbox/geo/store.h)
 sh "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/install.sh" "$STAGE_ROOTFS" >/dev/null
@@ -1014,8 +1118,15 @@ PYEOF
     [[ "$(stat -c '%a' "$R/usr/lib/libshared.so")" == "755" ]]
     [[ "$(stat -c '%a' "$R/usr/sbin/bt10-backhaul-qos")" == "755" ]]
     [[ "$(stat -c '%a' "$R/bin/wlinc.sh")" == "755" ]]
+    [[ "$(stat -c '%a' "$R/usr/sbin/AdGuardHome")" == "755" ]]
+    [[ "$(stat -c '%a' "$R/usr/share/adguardhome/AdGuardHome.yaml")" == "644" ]]
     cmp -s "$SRC_SNAP/tools/bt10-backhaul-qos.sh" "$R/usr/sbin/bt10-backhaul-qos"
     cmp -s "$SRC_SNAP/asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh" "$R/bin/wlinc.sh"
+    cmp -s "$SRC_SNAP/asuswrt/release/src/router/adguardhome/AdGuardHome.yaml" "$R/usr/share/adguardhome/AdGuardHome.yaml"
+    grep -Fq "upstream_mode: parallel" "$R/usr/share/adguardhome/AdGuardHome.yaml"
+    grep -Fq "cache_optimistic: true" "$R/usr/share/adguardhome/AdGuardHome.yaml"
+    grep -Fqa "bt10_dns_ver" "$R/usr/sbin/AdGuardHome"
+    qemu-arm "$R/usr/sbin/AdGuardHome" --version | grep -Fq "v1.0.3"
     qemu-arm -L "$R" "$R/bin/busybox" sh -n "$R/usr/sbin/bt10-backhaul-qos"
     qemu-arm -L "$R" "$R/bin/busybox" sh -n "$R/bin/wlinc.sh"
     grep -Fq 'bt10_radio_cpu' "$R/bin/wlinc.sh"
@@ -1030,7 +1141,7 @@ PYEOF
     for sym in BT10_BH_SKIP /var/run/bt10-backhaul-qos.accel /proc/pktfwd_dhd/enable /proc/pktfwd_wl/enable "uplink dev=" bt10-bhq. fq_codel learning coverage; do
         grep -Fqa "$sym" "$R/usr/sbin/bt10-bhd" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-bhd" >&2; exit 1; }
     done
-    for sym in not-in-mlo CLIENTS_DELTA RADIO_RT PKTFWD ACS_RT; do
+    for sym in not-in-mlo CLIENTS_DELTA RADIO_RT PKTFWD ACS_RT WLPID_RT; do
         grep -Fqa "$sym" "$R/usr/sbin/bt10-diag" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-diag" >&2; exit 1; }
     done
     grep -Fqa "ps_transition" "$R/usr/sbin/bt10-probe" || { echo "ERROR: Missing 'ps_transition' in unpacked /usr/sbin/bt10-probe" >&2; exit 1; }

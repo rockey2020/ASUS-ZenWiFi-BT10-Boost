@@ -394,14 +394,15 @@ PROC_LIST_COMMON=""
 nvram() { :; }
 sleep() { echo wait >> calls; echo ' 37: 0 0 0 100 GICv2 crossbow_socket[1]:37' >> interrupts; }
 
-# Verify 4-core conflict-free CPU index mapping:
+# Verify 4-core conflict-free CPU index mapping (asus-2026.20):
+#   CPU0      -> zero Wi-Fi IRQ (bcmsw_rx / skb_free_task / system)
 #   wl0/xbow0 -> CPU1 (mask 2)
 #   wl1/xbow1 -> CPU2 (mask 4)
-#   wl2/xbow2 -> CPU0 (mask 1)
+#   wl2/xbow2 -> CPU3 (mask 8)
 #   xbow3/4   -> CPU3 (mask 8)
 [ "$(bt10_radio_cpu 0)" = 1 ] || exit 10
 [ "$(bt10_radio_cpu 1)" = 2 ] || exit 11
-[ "$(bt10_radio_cpu 2)" = 0 ] || exit 12
+[ "$(bt10_radio_cpu 2)" = 3 ] || exit 12
 [ "$(bt10_radio_cpu 3)" = 3 ] || exit 13
 [ "$(bt10_radio_cpu 4)" = 3 ] || exit 14
 [ "$(get_process_name dhd-rxf 0)" = "dhd0_rxf" ] || exit 15
@@ -441,7 +442,7 @@ extra_cpu_for_xBow
     set_default_affinity_priority_xBow
     wait
 )
-[ "$(cat proc_log)" = "$(printf 'aff:dhd0_dpc:1100:2\nprio:dhd0_dpc:1100:5\naff:dhd_rxf:4321:2\nprio:dhd_rxf:4321:5\naff:xbow_wlan_0_fwq:1200:2\nprio:xbow_wlan_0_fwq:1200:1\naff:wl1-kthrd:1101:4\nprio:wl1-kthrd:1101:5\naff:xbow_wlan_1_fwq:1201:4\nprio:xbow_wlan_1_fwq:1201:1\naff:wl2-kthrd:1102:1\nprio:wl2-kthrd:1102:5\naff:xbow_wlan_2_fwq:1202:1\nprio:xbow_wlan_2_fwq:1202:1')" ] || exit 17
+[ "$(cat proc_log)" = "$(printf 'aff:dhd0_dpc:1100:2\nprio:dhd0_dpc:1100:5\naff:dhd_rxf:4321:2\naff:xbow_wlan_0_fwq:1200:2\nprio:xbow_wlan_0_fwq:1200:1\naff:wl1-kthrd:1101:4\nprio:wl1-kthrd:1101:5\naff:xbow_wlan_1_fwq:1201:4\nprio:xbow_wlan_1_fwq:1201:1\naff:wl2-kthrd:1102:8\nprio:wl2-kthrd:1102:5\naff:xbow_wlan_2_fwq:1202:8\nprio:xbow_wlan_2_fwq:1202:1')" ] || exit 17
 
 # Verify non-BT10 keeps priority=5 and skips bt10_set_wifi_rps
 (
@@ -482,7 +483,7 @@ done
 
 echo 00000002 > irq/36/effective_affinity
 echo 00000004 > irq/37/effective_affinity
-echo 00000001 > irq/38/effective_affinity
+echo 00000008 > irq/38/effective_affinity
 echo 00000008 > irq/39/effective_affinity
 echo 00000008 > irq/40/effective_affinity
 set_xBow_socket_affinity || exit 1
@@ -556,22 +557,25 @@ for n in 70 62 63 36 37 38 39 40; do
 done
 echo 00000002 > irq/70/effective_affinity
 echo 00000004 > irq/62/effective_affinity
-echo 00000001 > irq/63/effective_affinity
+echo 00000008 > irq/63/effective_affinity
 (
     WLDRV_INTR_LIST="d11"
-    setProcAffinity() { :; }
-    setProcPriority() { :; }
+    setProcAffinity() { echo "AFF:$*" >> proc_calls; }
+    setProcPriority() { echo "PRIO:$*" >> proc_calls; }
     set_default_affinity_priority_xBow
     wait
 ) || exit 37
 [ "$(cat irq/70/smp_affinity)" = "2" ] || exit 38
 [ "$(cat irq/62/smp_affinity)" = "4" ] || exit 39
-[ "$(cat irq/63/smp_affinity)" = "1" ] || exit 40
+[ "$(cat irq/63/smp_affinity)" = "8" ] || exit 40
 [ "$(cat irq/36/smp_affinity)" = "2" ] || exit 41
 [ "$(cat irq/37/smp_affinity)" = "4" ] || exit 42
-[ "$(cat irq/38/smp_affinity)" = "1" ] || exit 43
+[ "$(cat irq/38/smp_affinity)" = "8" ] || exit 43
 [ "$(cat irq/39/smp_affinity)" = "8" ] || exit 44
 [ "$(cat irq/40/smp_affinity)" = "8" ] || exit 45
+if grep -Fq "PRIO:" proc_calls 2>/dev/null; then
+    if grep -Fq "dhd_rxf" proc_calls || grep -Fq "dhd0_rxf" proc_calls; then exit 60; fi
+fi
 
 # Also accept pcie_errlog, DT <hex>.pcie, and bcm-pcie companions on parent MSI line
 cat > interrupts <<'EOF'
@@ -663,7 +667,7 @@ echo 0000000f > irq/40/smp_affinity
 sleep() { :; }
 if set_xBow_socket_affinity; then exit 24; fi
 [ "$(cat irq/36/smp_affinity)" = "2" ] || exit 25
-[ "$(cat irq/38/smp_affinity)" = "1" ] || exit 26
+[ "$(cat irq/38/smp_affinity)" = "8" ] || exit 26
 [ "$(cat irq/39/smp_affinity)" = "8" ] || exit 27
 [ "$(cat irq/40/smp_affinity)" = "8" ] || exit 28
 mv interrupts.bak interrupts
@@ -708,7 +712,7 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
         self.assertEqual(self.calls(), "wait\n")
         masks = [(self.d / "irq" / str(n) / "smp_affinity").read_text().strip() for n in (36, 37, 38, 39, 40)]
-        self.assertEqual(masks, ["2", "4", "1", "8", "8"])
+        self.assertEqual(masks, ["2", "4", "8", "8", "8"])
 
     def test_irq(self):
         self.interrupts()
@@ -717,9 +721,14 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
         lan = (ROOT / "asuswrt/release/src/router/rc/lan.c").read_text(encoding="latin1")
         self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);', lan)
         self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);', lan)
-        self.assertIn('f_write_string("/proc/sys/net/core/netdev_max_backlog", "1024", 0, 0);', lan)
-        self.assertIn('f_write_string("/proc/sys/net/core/default_qdisc", "fq_codel\\n", 0, 0);', lan)
-        self.assertIn('f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0)', lan)
+        self.assertIn('f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/net/core/default_qdisc", "fq\\n", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);', lan)
+        self.assertIn("bt10_demote_dhd_rxf();", lan)
+        self.assertNotIn("bt10_tune_sched_rt", lan)
+        self.assertNotIn("bt10_graft_if_fq_codel", lan)
+        self.assertNotIn("bt10_apply_if_txqlen", lan)
         self.assertEqual(lan.count("bt10_vif_pspretend(ifname, unit, subunit);"), 2)
         self.assertEqual(lan.count("bt10_apply_all_wifi_rps();"), 3)
         self.assertEqual(lan.count("bt10_apply_wifi_rps(interface);"), 1)

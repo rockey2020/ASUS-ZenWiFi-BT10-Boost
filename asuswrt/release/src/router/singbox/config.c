@@ -1,6 +1,7 @@
 /* Shared by BT10 httpd and rc. The browser controls node pairs and region assignments, never the
  * listeners, DNS policy, executable arguments, paths, or kernel routes. */
 #include "config.h"
+#include "wan_dns.h"
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <ctype.h>
@@ -672,8 +673,112 @@ static int custom_routes(Json *root, Json *profile, Json *custom, int *direct)
 	return 1;
 }
 
+/* Regional split-tunnel direct DNS: resolve explicitly direct domains via
+ * the router's live WAN ISP DNS (bypassing proxy DoH) so domestic CDN targets
+ * return optimal local IPs and hit kernel bt10_sb_direct4/6 ipset bypass.
+ * Global mode never calls this; fallback stays fail-closed on "adguard". */
+static int add_regional_direct_dns(Json *root, Json *custom, int cn, int fallback,
+                                   const char *lan_ip)
+{
+	struct {
+		struct bt10_wan_dns_ctx ctx;
+		struct bt10_wan_dns_list list;
+	} *w;
+	const char *wan_ip;
+	Json *dns = get(root, "dns");
+	Json *servers = get(dns, "servers");
+	Json *drules, *srv, *rrules;
+	int i, has_custom_direct_dom = 0;
+
+	for (i = 0; i < count(custom); ++i) {
+		Json *item = json_object_array_get_idx(custom, i);
+		if (!is_network(str(item, "value")) && number(item, "target") == 0) {
+			has_custom_direct_dom = 1;
+			break;
+		}
+	}
+	if (cn != 0 && !has_custom_direct_dom)
+		return 1;
+
+	w = calloc(1, sizeof(*w));
+	if (!w)
+		return 0;
+	bt10_wan_dns_add_lan_v4(&w->ctx, lan_ip);
+	bt10_wan_dns_parse_file(SB_ROOT "/tmp/resolv.dnsmasq", &w->ctx, &w->list);
+	wan_ip = bt10_wan_dns_first(&w->list);
+	if (!wan_ip) {
+		free(w);
+		return 1;
+	}
+
+	srv = parse("{\"type\":\"udp\",\"tag\":\"wan_direct\",\"server_port\":53,\"detour\":\"direct\"}");
+	if (!srv) {
+		free(w);
+		return 0;
+	}
+	json_object_object_add(srv, "server", json_object_new_string(wan_ip));
+	free(w);
+	json_object_array_add(servers, srv);
+
+	drules = json_object_new_array();
+	if (!drules)
+		return 0;
+	for (i = 0; i < count(custom); ++i) {
+		Json *item = json_object_array_get_idx(custom, i);
+		const char *val = str(item, "value");
+		int proxy = number(item, "target") == -1;
+		char fqdn[255];
+		Json *r, *suffixes;
+		if (is_network(val))
+			continue;
+		r = json_object_new_object();
+		suffixes = json_object_new_array();
+		if (!r || !suffixes) {
+			if (r) json_object_put(r);
+			if (suffixes) json_object_put(suffixes);
+			json_object_put(drules);
+			return 0;
+		}
+		snprintf(fqdn, sizeof(fqdn), "%s.", val);
+		json_object_array_add(suffixes, json_object_new_string(val));
+		json_object_array_add(suffixes, json_object_new_string(fqdn));
+		json_object_object_add(r, "domain_suffix", suffixes);
+		json_object_object_add(r, "action", json_object_new_string("route"));
+		json_object_object_add(r, "server", json_object_new_string(proxy ? "adguard" : "wan_direct"));
+		json_object_array_add(drules, r);
+	}
+	if (fallback != 0) {
+		Json *r = parse("{\"rule_set\":[\"" SB_PROXY_FEED "\"],\"action\":\"route\",\"server\":\"adguard\"}");
+		if (!r) {
+			json_object_put(drules);
+			return 0;
+		}
+		json_object_array_add(drules, r);
+	}
+	if (cn == 0) {
+		Json *r = parse("{\"rule_set\":[\"dw-cn\"],\"action\":\"route\",\"server\":\"wan_direct\"}");
+		if (!r) {
+			json_object_put(drules);
+			return 0;
+		}
+		json_object_array_add(drules, r);
+	}
+	json_object_object_add(dns, "rules", drules);
+
+	/* Allow route resolve action to evaluate dns.rules (dns.final stays "adguard"). */
+	rrules = get(get(root, "route"), "rules");
+	for (i = 0; i < count(rrules); ++i) {
+		Json *r = json_object_array_get_idx(rrules, i);
+		if (!strcmp(str(r, "action"), "resolve")) {
+			json_object_object_del(r, "server");
+			break;
+		}
+	}
+	return 1;
+}
+
 /* The global mode honors explicit exceptions but never loads regional sets. */
-static int add_routes(Json *root, Json *profile)
+static int add_routes(Json *root, Json *profile, const char *lan_ip)
 {
 	Json *policy = get(profile,"routing"), *nodes = get(profile,"nodes");
 	Json *route = get(root,"route"), *rules = get(policy,"rules");
@@ -720,6 +825,10 @@ static int add_routes(Json *root, Json *profile)
 		}
 		if ((fallback==0)==direct && !set_route(route,active,fallback,SB_PROXY_FEED,extra)) return 0;
 	}
+	if (get(profile,"nodes") && json_object_get_boolean(get(profile,"enabled")) && needs_direct) {
+		if (!add_regional_direct_dns(root, get(policy,"custom"), cn, fallback, lan_ip))
+			return 0;
+	}
 	return 1;
 }
 
@@ -744,7 +853,7 @@ static Json *runtime(Json *profile, const char *ip)
 		}
 		doh_listeners(root,profile);
 	}
-	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile)) {
+	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile,ip)) {
 		json_object_put(root);
 		return NULL;
 	}

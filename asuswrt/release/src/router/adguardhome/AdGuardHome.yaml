@@ -10,6 +10,10 @@ dns:
   port: 53
   upstream_dns: ["https://dns.cloudflare.com/dns-query", "https://dns.google/dns-query", "https://doh.opendns.com/dns-query"]
   bootstrap_dns: ["1.1.1.1", "2606:4700:4700::1111", "8.8.8.8", "2001:4860:4860::8888", "208.67.222.222", "2620:119:35::35"]
+  upstream_mode: parallel
+  cache_optimistic: true
+  edns_client_subnet:
+    enabled: true
   ratelimit: 0
   enable_dnssec: true
   fallback_dns: []

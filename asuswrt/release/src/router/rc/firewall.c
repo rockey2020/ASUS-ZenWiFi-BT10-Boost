@@ -3183,10 +3183,10 @@ start_default_filter(int lanunit)
 	}
 #endif
 
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 
@@ -3256,10 +3256,10 @@ start_default_filter(int lanunit)
 		fprintf(fp, "-A FORWARD -i %s -o %s -j ACCEPT\n", "lo", "lo");
 	}
 
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 
@@ -6012,23 +6012,23 @@ TRACE_PT("write wl filter\n");
 	fprintf(fp, "-A SECURITY -j RETURN\n");
 
 	// logaccept chain
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
+	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #endif
 
 	// logdrop chain
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
+	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #endif
@@ -7896,24 +7896,24 @@ TRACE_PT("write wl filter\n");
 	fprintf(fp, "-A SECURITY -j RETURN\n");
 
 	// logaccept chain
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
+	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #endif
 
 	// logdrop chain
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
+	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #endif
