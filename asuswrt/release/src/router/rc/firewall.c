@@ -8406,15 +8406,27 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 #ifdef BT10
 	{
 		const char *sk_lan_ip = nvram_safe_get("lan_ipaddr");
-		const char *sk_https_port = nvram_safe_get("https_lanport");
-		if (sk_lan_ip[0] != '\0') {
-			eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-d", (char *)sk_lan_ip, "-p", "tcp", "--dport", "80", "-j", "SKIPLOG");
-			if (nvram_get_int("http_enable") && sk_https_port[0] != '\0')
-				eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-d", (char *)sk_lan_ip, "-p", "tcp", "--dport", (char *)sk_https_port, "-j", "SKIPLOG");
+		int sk_http_port_i = nvram_get_int("http_lanport");
+		int sk_https_port_i = nvram_get_int("https_lanport");
+		char sk_http_port[8], sk_https_port[8];
+		int has_valid_ip = (sk_lan_ip[0] != '\0' && !illegal_ipv4_address((char *)sk_lan_ip));
+		int has_valid_https = (nvram_get_int("http_enable") &&
+		                       sk_https_port_i >= 1 && sk_https_port_i <= 65535);
+
+		if (sk_http_port_i < 1 || sk_http_port_i > 65535)
+			sk_http_port_i = 80;
+		snprintf(sk_http_port, sizeof(sk_http_port), "%d", sk_http_port_i);
+		if (has_valid_https)
+			snprintf(sk_https_port, sizeof(sk_https_port), "%d", sk_https_port_i);
+
+		if (has_valid_ip) {
+			eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-d", (char *)sk_lan_ip, "-p", "tcp", "--dport", sk_http_port, "-j", "SKIPLOG");
+			if (has_valid_https)
+				eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-d", (char *)sk_lan_ip, "-p", "tcp", "--dport", sk_https_port, "-j", "SKIPLOG");
 		} else {
-			eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", "80", "-j", "SKIPLOG");
-			if (nvram_get_int("http_enable") && sk_https_port[0] != '\0')
-				eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", (char *)sk_https_port, "-j", "SKIPLOG");
+			eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", sk_http_port, "-j", "SKIPLOG");
+			if (has_valid_https)
+				eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", sk_https_port, "-j", "SKIPLOG");
 		}
 	}
 #else

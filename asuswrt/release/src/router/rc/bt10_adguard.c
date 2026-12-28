@@ -68,11 +68,17 @@ static int listeners(char *out, size_t size)
 	struct ifaddrs *list, *it;
 	char addr[INET6_ADDRSTRLEN];
 	size_t used;
-	char names[BT10_DNS_IF_MAX][IFNAMSIZ];
-	int n, i, count = bt10_dns_interfaces(names);
+	char (*names)[IFNAMSIZ];
+	int n, i, count;
 
-	if (getifaddrs(&list) < 0)
+	names = calloc(BT10_DNS_IF_MAX, sizeof(*names));
+	if (!names)
 		return -1;
+	count = bt10_dns_interfaces(names);
+	if (getifaddrs(&list) < 0) {
+		free(names);
+		return -1;
+	}
 	strcpy(out, "[127.0.0.1");
 	used = strlen(out);
 	for (it = list; it; it = it->ifa_next) {
@@ -111,20 +117,28 @@ static int listeners(char *out, size_t size)
 		n = snprintf(out + used, size - used, ", \"%s%s%s\"", addr, *zone ? "%" : "", zone);
 		if (n < 0 || (size_t)n + 2 > size - used) {
 			freeifaddrs(list);
+			free(names);
 			return -1;
 		}
 		used += n;
 	}
 	freeifaddrs(list);
+	free(names);
 	strcpy(out + used, "]");
 	return 0;
 }
 
 static int current_listeners(const char *hosts, int proxy)
 {
-	char old[4098];
-	return f_read_string(BINDINGS, old, sizeof(old)) > 1 &&
-	       old[0] == (proxy ? 'P' : 'D') && !strcmp(old+1,hosts);
+	char *old = malloc(4098);
+	int match;
+
+	if (!old)
+		return 0;
+	match = f_read_string(BINDINGS, old, 4098) > 1 &&
+	        old[0] == (proxy ? 'P' : 'D') && !strcmp(old + 1, hosts);
+	free(old);
+	return match;
 }
 
 /* NTP may complete well after DNS starts.  The marker is in the private
@@ -137,46 +151,178 @@ static void note_clock_sync(void)
 
 static int prepare_config(const char *hosts, int proxy)
 {
-	const char key[] = "  bind_hosts: [127.0.0.1]";
-	char buf[4096], *pos, *user, *dns;
-	char name[33], hash[61], account[96], old[96];
+	static const char key[] = "  bind_hosts: [127.0.0.1]";
+	struct {
+		char buf[4096];
+		char record[32 + 1 + 60 + 1 + 1];
+		char name[33];
+		char hash[61];
+		char account[96];
+		char old[96];
+	} *w = NULL;
+	char *pos, *user, *dns;
+	const char *p;
 	struct stat st;
-	FILE *fp;
-	int len, ok;
+	FILE *fp = NULL;
+	int len, ok = 1, in_dns = 0, saw_opt = 0, last_had_nl = 1, rc = -1;
 
 	if ((mkdir(WORK, 0700) && errno != EEXIST) || lstat(WORK, &st) ||
 	    !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077))
 		return -1;
 	note_clock_sync();
-	if (agh_credentials_read(name, hash))
+	w = calloc(1, sizeof(*w));
+	if (!w)
 		return -1;
+	/* Read credentials into heap buffer w->record with identical checks to
+	 * agh_credentials_read() so start_bt10_adguard stays well under 512B stack
+	 * with zero indexed stack stores. */
+	{
+		int cfd = -1;
+		ssize_t cn, csize;
+		const char *saved;
 
-	len = f_read_string(SHARE "/AdGuardHome.yaml", buf, sizeof(buf));
-	if (len <= 0 || len >= (int)sizeof(buf) - 1 ||
-	    (proxy && bt10_doh_proxy_config(buf,sizeof(buf))) || !(pos = strstr(buf, key)))
-		return -1;
-	user = strstr(buf, "\nusers:\n");
-	dns = strstr(buf, "\ndns:\n");
+		if (!agh_private_dir())
+			cfd = open(AGH_CREDENTIAL_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		if (cfd < 0) {
+			if (errno != ENOENT)
+				goto out;
+			strcpy(w->name, "admin");
+			strcpy(w->hash, AGH_DEFAULT_HASH);
+		} else {
+			if (fstat(cfd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+			    (st.st_mode & 077) || st.st_nlink != 1 || st.st_size < 63 || st.st_size > 94) {
+				close(cfd);
+				goto out;
+			}
+			csize = (ssize_t)st.st_size;
+			cn = read(cfd, w->record, sizeof(w->record));
+			close(cfd);
+			if (cn != csize || memchr(w->record, 0, (size_t)cn) ||
+			    w->record[cn - 1] != '\n' || w->record[cn - 62] != '\n')
+				goto out;
+			w->record[cn - 1] = w->record[cn - 62] = 0;
+			saved = w->record + cn - 61;
+			if (!agh_username_valid(w->record) || strncmp(saved, "$2b$10$", 7) ||
+			    strspn(saved + 7, "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") != 53)
+				goto out;
+			strcpy(w->name, w->record);
+			strcpy(w->hash, saved);
+		}
+	}
+
+	len = f_read_string(SHARE "/AdGuardHome.yaml", w->buf, sizeof(w->buf));
+	if (len <= 0 || len >= (int)sizeof(w->buf) - 1 ||
+	    (proxy && bt10_doh_proxy_config(w->buf, sizeof(w->buf))) ||
+	    !(pos = strstr(w->buf, key)))
+		goto out;
+	user = strstr(w->buf, "\nusers:\n");
+	dns = strstr(w->buf, "\ndns:\n");
 	if (!user || !dns || user >= dns || dns >= pos)
-		return -1;
+		goto out;
 
 	/* Revoke previous browser sessions on rotation, including a password
 	 * change that keeps the same username. Keep sessions on LAN changes. */
-	snprintf(account, sizeof(account), "%s\n%s\n", name, hash);
-	if (f_read_string(WORK "/account", old, sizeof(old)) <= 0 || strcmp(old, account)) {
+	snprintf(w->account, sizeof(w->account), "%s\n%s\n", w->name, w->hash);
+	if (f_read_string(WORK "/account", w->old, sizeof(w->old)) <= 0 || strcmp(w->old, w->account)) {
 		if ((unlink(WORK "/data/sessions.db") && errno != ENOENT) ||
-		    f_write_string(WORK "/account", account, 0, 0600) < 0)
-			return -1;
+		    f_write_string(WORK "/account", w->account, 0, 0600) < 0)
+			goto out;
 	}
-	const char *opt_cache = strstr(dns, "\n  cache_optimistic:") ? "" : "\n  cache_optimistic: true";
-	*user = *pos = 0;
 	if (!(fp = fopen(CONFIG ".new", "w")))
-		return -1;
-	ok = fprintf(fp, "%s\nusers:\n  - name: '%s'\n    password: '%s'%s  bind_hosts: %s%s%s",
-	             buf, name, hash, dns, hosts, opt_cache, pos + strlen(key)) > 0;
-	if (fclose(fp) || !ok || chmod(CONFIG ".new", 0600))
-		return -1;
-	return 0;
+		goto out;
+	if (fwrite(w->buf, 1, (size_t)(user - w->buf), fp) != (size_t)(user - w->buf) ||
+	    fprintf(fp, "\nusers:\n  - name: '%s'\n    password: '%s'\n", w->name, w->hash) < 0)
+		ok = 0;
+
+	/* Emit YAML from top-level dns: onward, scoping cache_optimistic: strictly
+	 * to the top-level dns: block (preserving trailing comments and other blocks). */
+	p = dns + 1;
+	while (*p && ok) {
+		const char *nl = strchr(p, '\n');
+		size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+		int has_nl = (nl != NULL);
+
+		if (llen > 0 && p[0] != ' ' && p[0] != '\t' && p[0] != '#') {
+			int is_dns = 0;
+			if (llen >= 4 && strncmp(p, "dns:", 4) == 0) {
+				size_t k = 4;
+				while (k < llen && (p[k] == ' ' || p[k] == '\t'))
+					k++;
+				if (k == llen || p[k] == '#')
+					is_dns = 1;
+			}
+			if (is_dns) {
+				in_dns = 1;
+			} else {
+				if (in_dns && !saw_opt) {
+					if (!last_had_nl && fputc('\n', fp) == EOF)
+						ok = 0;
+					if (ok && fputs("  cache_optimistic: true\n", fp) == EOF)
+						ok = 0;
+					saw_opt = 1;
+				}
+				in_dns = 0;
+			}
+			if (ok && (fwrite(p, 1, llen, fp) != llen ||
+			           (has_nl && fputc('\n', fp) == EOF)))
+				ok = 0;
+		} else if (in_dns && p == pos) {
+			size_t klen = strlen(key);
+			if (fprintf(fp, "  bind_hosts: %s", hosts) < 0 ||
+			    (llen > klen && fwrite(p + klen, 1, llen - klen, fp) != llen - klen) ||
+			    (has_nl && fputc('\n', fp) == EOF))
+				ok = 0;
+		} else if (in_dns && llen >= 19 && strncmp(p, "  cache_optimistic:", 19) == 0) {
+			const char *val = p + 19;
+			const char *end = p + llen;
+			const char *vend;
+			while (val < end && (*val == ' ' || *val == '\t'))
+				val++;
+			vend = val;
+			while (vend < end && *vend != ' ' && *vend != '\t' && *vend != '#')
+				vend++;
+			if ((vend - val) == 5 && strncmp(val, "false", 5) == 0) {
+				if (fputs("  cache_optimistic: true", fp) == EOF ||
+				    (vend < end && fwrite(vend, 1, (size_t)(end - vend), fp) != (size_t)(end - vend)) ||
+				    (has_nl && fputc('\n', fp) == EOF))
+					ok = 0;
+			} else {
+				if (fwrite(p, 1, llen, fp) != llen ||
+				    (has_nl && fputc('\n', fp) == EOF))
+					ok = 0;
+			}
+			saw_opt = 1;
+		} else {
+			if (fwrite(p, 1, llen, fp) != llen ||
+			    (has_nl && fputc('\n', fp) == EOF))
+				ok = 0;
+		}
+		last_had_nl = has_nl;
+		p = nl ? (nl + 1) : (p + llen);
+	}
+	if (ok && in_dns && !saw_opt) {
+		if (!last_had_nl && fputc('\n', fp) == EOF)
+			ok = 0;
+		if (ok && fputs("  cache_optimistic: true\n", fp) == EOF)
+			ok = 0;
+	}
+	if (!ok || ferror(fp) || fflush(fp) != 0)
+		ok = 0;
+	if (fclose(fp) != 0)
+		ok = 0;
+	fp = NULL;
+	if (!ok || chmod(CONFIG ".new", 0600) != 0) {
+		unlink(CONFIG ".new");
+		goto out;
+	}
+	rc = 0;
+out:
+	if (fp) {
+		fclose(fp);
+		unlink(CONFIG ".new");
+	}
+	free(w);
+	return rc;
 }
 
 void stop_bt10_adguard(void)
@@ -216,9 +362,9 @@ int bt10_adguard_exec(void)
 
 void start_bt10_adguard(void)
 {
-	char *argv[] = { "/sbin/rc", "--bt10-adguard", NULL };
-	char state[4097], *hosts=state+1;
-	pid_t pid;
+	static char *argv[] = { "/sbin/rc", "--bt10-adguard", NULL };
+	static pid_t pid;
+	char *state = NULL, *hosts;
 	int proxy;
 
 	if (!bt10_adguard_enabled())
@@ -230,19 +376,28 @@ void start_bt10_adguard(void)
 		stop_bt10_adguard();
 		return;
 	}
-	state[0]=proxy ? 'P' : 'D';
-	if (listeners(hosts, sizeof(state)-1) < 0)
+	state = malloc(4097);
+	if (!state)
 		goto error;
-	if (pids("AdGuardHome") && current_listeners(hosts,proxy))
+	hosts = state + 1;
+	state[0]=proxy ? 'P' : 'D';
+	if (listeners(hosts, 4096) < 0)
+		goto error;
+	if (pids("AdGuardHome") && current_listeners(hosts,proxy)) {
+		free(state);
 		return;
+	}
 	stop_bt10_adguard();
 	if (prepare_config(hosts,proxy) || proxy!=sb_dns_mode() ||
 	    rename(CONFIG ".new", CONFIG) ||
 	    f_write_string(BINDINGS, state, 0, 0600) < 0 ||
 	    _eval(argv, NULL, 0, &pid))
 		goto error;
+	free(state);
 	return;
 error:
+	unlink(CONFIG ".new");
+	free(state);
 	stop_bt10_adguard();
 	syslog(LOG_ERR, "AdGuard Home failed to start. DNS remains local.");
 }
@@ -250,7 +405,7 @@ error:
 /* The watchdog also notices IPv6 prefix or guest network changes. */
 void check_bt10_adguard(void)
 {
-	char hosts[4096];
+	char *hosts;
 	if (!bt10_adguard_enabled() || f_exists("/tmp/reboot")) return;
 	int proxy=sb_dns_mode(), live=pids("AdGuardHome");
 	if (live) note_clock_sync();
@@ -258,6 +413,14 @@ void check_bt10_adguard(void)
 		if (live) notify_rc("start_adguardhome"); /* Recheck at dispatch. */
 		return;
 	}
-	if (!live || (listeners(hosts,sizeof(hosts))==0 && !current_listeners(hosts,proxy)))
+	if (!live) {
 		notify_rc("start_adguardhome");
+		return;
+	}
+	hosts = malloc(4096);
+	if (!hosts)
+		return;
+	if (listeners(hosts, 4096) == 0 && !current_listeners(hosts, proxy))
+		notify_rc("start_adguardhome");
+	free(hosts);
 }

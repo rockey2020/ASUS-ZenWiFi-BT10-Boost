@@ -439,6 +439,8 @@ static int sb_emit_range_v4(const unsigned char from[4], const unsigned char to[
 
 	if (cur > end)
 		return -1;
+	if (cur == 0U && end == 0xFFFFFFFFU)
+		return -1;
 	for (;;) {
 		unsigned tz = (cur == 0U) ? 32U : (unsigned)__builtin_ctz(cur);
 		uint32_t rem = end - cur;
@@ -453,11 +455,8 @@ static int sb_emit_range_v4(const unsigned char from[4], const unsigned char to[
 			k--;
 		}
 		prefix = 32U - k;
-		if (prefix == 0U) {
-			if (cb(ctx, 0, "0.0.0.0/1") || cb(ctx, 0, "128.0.0.0/1"))
-				return -1;
-			break;
-		}
+		if (prefix == 0U)
+			return -1;
 		snprintf(cidr, sizeof(cidr), "%u.%u.%u.%u/%u",
 		         (cur >> 24) & 0xFFU, (cur >> 16) & 0xFFU,
 		         (cur >> 8) & 0xFFU, cur & 0xFFU, prefix);
@@ -551,6 +550,8 @@ static int sb_emit_range_v6(const unsigned char from[16], const unsigned char to
 
 	if (cur_hi > end_hi || (cur_hi == end_hi && cur_lo > end_lo))
 		return -1;
+	if (cur_hi == 0ULL && cur_lo == 0ULL && end_hi == ~0ULL && end_lo == ~0ULL)
+		return -1;
 	for (;;) {
 		unsigned tz = sb_u128_ctz(cur_hi, cur_lo);
 		uint64_t rem_lo = end_lo - cur_lo;
@@ -561,11 +562,8 @@ static int sb_emit_range_v6(const unsigned char from[16], const unsigned char to
 		while (k > 0U && !sb_u128_span_le(k, rem_hi, rem_lo))
 			k--;
 		prefix = 128U - k;
-		if (prefix == 0U) {
-			if (cb(ctx, 1, "::/1") || cb(ctx, 1, "8000::/1"))
-				return -1;
-			break;
-		}
+		if (prefix == 0U)
+			return -1;
 		sb_store_be64(raw, cur_hi);
 		sb_store_be64(raw + 8, cur_lo);
 		if (!inet_ntop(AF_INET6, raw, ip, sizeof(ip)))
@@ -752,25 +750,54 @@ struct sb_ipset_session {
 	int allow_v6;
 	int cur_proxy;
 	unsigned cnt_d4, cnt_d6, cnt_p4, cnt_p6;
+	uint8_t half_d4, half_d6, half_p4, half_p6;
+	sigset_t old_mask;
 	struct sigaction old_pipe;
-	int pipe_saved;
+	struct sigaction old_chld;
+	int sig_saved;
 };
+
+static int sb_ipset_commit(struct sb_ipset_session *sess, int commit);
 
 static int sb_ipset_cb(void *vctx, int v6, const char *cidr)
 {
 	struct sb_ipset_session *sess = (struct sb_ipset_session *)vctx;
-	const char *set_name;
+	const char *set_name, *sl;
+	uint8_t *half_mask;
 
+	if (!cidr || !*cidr)
+		return -1;
+	sl = strchr(cidr, '/');
+	if (sl && strcmp(sl, "/0") == 0)
+		return -1;
+	if (sess->cur_proxy) {
+		set_name = v6 ? SB_SET_P6_TMP : SB_SET_P4_TMP;
+		half_mask = v6 ? &sess->half_p6 : &sess->half_p4;
+	} else {
+		set_name = v6 ? SB_SET_D6_TMP : SB_SET_D4_TMP;
+		half_mask = v6 ? &sess->half_d6 : &sess->half_d4;
+	}
+	if (!v6) {
+		if (!strcmp(cidr, "0.0.0.0/1"))
+			*half_mask |= 0x01U;
+		else if (!strcmp(cidr, "128.0.0.0/1"))
+			*half_mask |= 0x02U;
+	} else {
+		if (!strcmp(cidr, "::/1"))
+			*half_mask |= 0x01U;
+		else if (!strcmp(cidr, "8000::/1"))
+			*half_mask |= 0x02U;
+	}
+	if ((*half_mask & 0x03U) == 0x03U)
+		return -1;
 	if (v6 && !sess->allow_v6)
 		return 0;
 	if (sess->cur_proxy) {
-		set_name = v6 ? SB_SET_P6_TMP : SB_SET_P4_TMP;
 		if (v6) sess->cnt_p6++; else sess->cnt_p4++;
 	} else {
-		set_name = v6 ? SB_SET_D6_TMP : SB_SET_D4_TMP;
 		if (v6) sess->cnt_d6++; else sess->cnt_d4++;
 	}
-	if (fprintf(sess->fp, "add %s %s\n", set_name, cidr) < 0)
+	if (fprintf(sess->fp, "add %s %s\n", set_name, cidr) < 0 || ferror(sess->fp))
 		return -1;
 	return 0;
 }
@@ -780,8 +807,9 @@ static int sb_ipset_emit_literal(struct sb_ipset_session *sess, const char *raw)
 	char addr[INET6_ADDRSTRLEN], norm[INET6_ADDRSTRLEN + 16];
 	const char *slash;
 	int af, v6;
-	unsigned maxbits, prefix;
+	unsigned maxbits, prefix, byte_len, full_bytes, rem_bits;
 	struct in6_addr bin;
+	unsigned char *bytes;
 
 	if (!raw || !*raw || strlen(raw) >= sizeof(norm))
 		return -1;
@@ -807,12 +835,20 @@ static int sb_ipset_emit_literal(struct sb_ipset_session *sess, const char *raw)
 	if (inet_pton(af, addr, &bin) != 1)
 		return -1;
 	prefix = slash ? (unsigned)atoi(slash + 1) : maxbits;
-	if (prefix > maxbits)
+	if (prefix == 0U || prefix > maxbits)
 		return -1;
-	if (prefix == 0U) {
-		if (v6)
-			return sb_ipset_cb(sess, 1, "::/1") || sb_ipset_cb(sess, 1, "8000::/1") ? -1 : 0;
-		return sb_ipset_cb(sess, 0, "0.0.0.0/1") || sb_ipset_cb(sess, 0, "128.0.0.0/1") ? -1 : 0;
+	/* Canonicalize host bits so non-canonical /1 literals cannot evade half_mask. */
+	byte_len = v6 ? 16U : 4U;
+	full_bytes = prefix / 8U;
+	rem_bits = prefix % 8U;
+	bytes = (unsigned char *)&bin;
+	if (full_bytes < byte_len) {
+		if (rem_bits) {
+			bytes[full_bytes] &= (unsigned char)(0xFFU << (8U - rem_bits));
+			full_bytes++;
+		}
+		if (full_bytes < byte_len)
+			memset(bytes + full_bytes, 0, byte_len - full_bytes);
 	}
 	if (!inet_ntop(af, &bin, addr, sizeof(addr)))
 		return -1;
@@ -823,7 +859,8 @@ static int sb_ipset_emit_literal(struct sb_ipset_session *sess, const char *raw)
 static int sb_ipset_start(struct sb_ipset_session *sess, int allow_v6)
 {
 	int pfd[2];
-	struct sigaction ign;
+	struct sigaction ign, dfl;
+	sigset_t chld_mask;
 	pid_t pid;
 
 	memset(sess, 0, sizeof(*sess));
@@ -834,23 +871,45 @@ static int sb_ipset_start(struct sb_ipset_session *sess, int allow_v6)
 	memset(&ign, 0, sizeof(ign));
 	ign.sa_handler = SIG_IGN;
 	sigemptyset(&ign.sa_mask);
-	if (sigaction(SIGPIPE, &ign, &sess->old_pipe) == 0)
-		sess->pipe_saved = 1;
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	sigemptyset(&chld_mask);
+	sigaddset(&chld_mask, SIGCHLD);
+	if (sigaction(SIGPIPE, &ign, &sess->old_pipe) != 0)
+		return -1;
+	/* Block SIGCHLD before switching handler to SIG_DFL so PID 1's handle_reap
+	 * cannot steal the child before waitpid, while pending SIGCHLD for other
+	 * children is safely delivered once old_chld and old_mask are restored. */
+	if (sigprocmask(SIG_BLOCK, &chld_mask, &sess->old_mask) != 0) {
+		sigaction(SIGPIPE, &sess->old_pipe, NULL);
+		return -1;
+	}
+	if (sigaction(SIGCHLD, &dfl, &sess->old_chld) != 0) {
+		sigprocmask(SIG_SETMASK, &sess->old_mask, NULL);
+		sigaction(SIGPIPE, &sess->old_pipe, NULL);
+		return -1;
+	}
+	sess->sig_saved = 1;
 	if (pipe(pfd) != 0) {
-		if (sess->pipe_saved)
-			sigaction(SIGPIPE, &sess->old_pipe, NULL);
+		sb_ipset_commit(sess, 0);
 		return -1;
 	}
 	pid = fork();
 	if (pid < 0) {
 		close(pfd[0]);
 		close(pfd[1]);
-		if (sess->pipe_saved)
-			sigaction(SIGPIPE, &sess->old_pipe, NULL);
+		sb_ipset_commit(sess, 0);
 		return -1;
 	}
 	if (pid == 0) {
+		static const int reset_sigs[] = {
+			SIGPIPE, SIGCHLD, SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGUSR1, SIGUSR2
+		};
+		struct sigaction child_dfl;
+		sigset_t empty;
 		int nullfd, fd;
+		size_t si;
 		char *argv[] = { "ipset", "restore", "-!", NULL };
 
 		close(pfd[1]);
@@ -867,6 +926,13 @@ static int sb_ipset_start(struct sb_ipset_session *sess, int allow_v6)
 		}
 		for (fd = 3; fd < 1024; fd++)
 			close(fd);
+		memset(&child_dfl, 0, sizeof(child_dfl));
+		child_dfl.sa_handler = SIG_DFL;
+		sigemptyset(&child_dfl.sa_mask);
+		for (si = 0; si < sizeof(reset_sigs) / sizeof(reset_sigs[0]); si++)
+			sigaction(reset_sigs[si], &child_dfl, NULL);
+		sigemptyset(&empty);
+		sigprocmask(SIG_SETMASK, &empty, NULL);
 		execv(SB_IPSET_BIN, argv);
 		_exit(127);
 	}
@@ -875,26 +941,25 @@ static int sb_ipset_start(struct sb_ipset_session *sess, int allow_v6)
 	sess->fp = fdopen(pfd[1], "w");
 	if (!sess->fp) {
 		close(pfd[1]);
-		kill(pid, SIGKILL);
-		waitpid(pid, NULL, 0);
-		sess->pid = -1;
-		if (sess->pipe_saved)
-			sigaction(SIGPIPE, &sess->old_pipe, NULL);
+		kill(sess->pid, SIGKILL);
+		sb_ipset_commit(sess, 0);
 		return -1;
 	}
-	fprintf(sess->fp,
-	        "create " SB_SET_D4_TMP " hash:net family inet hashsize 4096 maxelem 524288 -exist\n"
-	        "flush " SB_SET_D4_TMP "\n"
-	        "create " SB_SET_P4_TMP " hash:net family inet hashsize 4096 maxelem 524288 -exist\n"
-	        "flush " SB_SET_P4_TMP "\n");
-	if (allow_v6) {
-		fprintf(sess->fp,
-		        "create " SB_SET_D6_TMP " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
-		        "flush " SB_SET_D6_TMP "\n"
-		        "create " SB_SET_P6_TMP " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
-		        "flush " SB_SET_P6_TMP "\n");
+	if (fprintf(sess->fp,
+	            "create " SB_SET_D4_TMP " hash:net family inet hashsize 4096 maxelem 524288 -exist\n"
+	            "flush " SB_SET_D4_TMP "\n"
+	            "create " SB_SET_P4_TMP " hash:net family inet hashsize 4096 maxelem 524288 -exist\n"
+	            "flush " SB_SET_P4_TMP "\n") < 0 ||
+	    (allow_v6 && fprintf(sess->fp,
+	            "create " SB_SET_D6_TMP " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
+	            "flush " SB_SET_D6_TMP "\n"
+	            "create " SB_SET_P6_TMP " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
+	            "flush " SB_SET_P6_TMP "\n") < 0) ||
+	    ferror(sess->fp)) {
+		sb_ipset_commit(sess, 0);
+		return -1;
 	}
-	return ferror(sess->fp) ? -1 : 0;
+	return 0;
 }
 
 static int sb_ipset_commit(struct sb_ipset_session *sess, int commit)
@@ -941,23 +1006,29 @@ static int sb_ipset_commit(struct sb_ipset_session *sess, int commit)
 	if (sess->pid > 0) {
 		pid_t r = 0;
 		for (i = 0; i < 1500; i++) {
-			r = waitpid(sess->pid, &status, WNOHANG);
+			do {
+				r = waitpid(sess->pid, &status, WNOHANG);
+			} while (r < 0 && errno == EINTR);
 			if (r != 0)
 				break;
 			usleep(10000);
 		}
 		if (r == 0) {
 			kill(sess->pid, SIGKILL);
-			waitpid(sess->pid, &status, 0);
+			do {
+				r = waitpid(sess->pid, &status, 0);
+			} while (r < 0 && errno == EINTR);
 			ok = 0;
 		} else if (r != sess->pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
 			ok = 0;
 		}
 		sess->pid = -1;
 	}
-	if (sess->pipe_saved) {
+	if (sess->sig_saved) {
 		sigaction(SIGPIPE, &sess->old_pipe, NULL);
-		sess->pipe_saved = 0;
+		sigaction(SIGCHLD, &sess->old_chld, NULL);
+		sigprocmask(SIG_SETMASK, &sess->old_mask, NULL);
+		sess->sig_saved = 0;
 	}
 	return (commit && ok) ? 0 : -1;
 }
@@ -987,6 +1058,8 @@ static int sb_rule_applies_tproxy(struct json_object *rule)
 		return !strcmp(json_object_get_string(in), "tproxy");
 	if (json_object_is_type(in, json_type_array)) {
 		n = (int)json_object_array_length(in);
+		if (n == 0)
+			return 1;
 		for (i = 0; i < n; i++) {
 			struct json_object *el = json_object_array_get_idx(in, i);
 			if (el && json_object_is_type(el, json_type_string) &&
@@ -998,11 +1071,37 @@ static int sb_rule_applies_tproxy(struct json_object *rule)
 	return 1;
 }
 
-static int sb_rule_has_domain_match(struct json_object *rule)
+/* Strict whitelist check: returns 1 iff rule applies to TPROXY and matches
+ * purely by destination IP (exactly one of ip_cidr or rule_set) with no
+ * extra constraint keys (port, protocol, domain*, source_*, invert, etc.). */
+static int sb_rule_is_pure_ip_tproxy(struct json_object *rule)
 {
-	return sb_jget(rule, "domain") || sb_jget(rule, "domain_suffix") ||
-	       sb_jget(rule, "domain_keyword") || sb_jget(rule, "domain_regex") ||
-	       sb_jget(rule, "geosite");
+	const char *outbound;
+	int has_cidr = 0, has_rs = 0;
+
+	if (!rule || !json_object_is_type(rule, json_type_object))
+		return 0;
+	if (!sb_rule_applies_tproxy(rule))
+		return 0;
+	outbound = sb_jstr(rule, "outbound");
+	if (!outbound || !*outbound)
+		return 0;
+	json_object_object_foreach(rule, k, v) {
+		if (!strcmp(k, "outbound") || !strcmp(k, "inbound")) {
+			continue;
+		} else if (!strcmp(k, "action")) {
+			if (!v || !json_object_is_type(v, json_type_string) ||
+			    strcmp(json_object_get_string(v), "route") != 0)
+				return 0;
+		} else if (!strcmp(k, "ip_cidr")) {
+			has_cidr = 1;
+		} else if (!strcmp(k, "rule_set")) {
+			has_rs = 1;
+		} else {
+			return 0;
+		}
+	}
+	return (has_cidr ^ has_rs) ? 1 : 0;
 }
 
 static const char *sb_find_ruleset_path(struct json_object *rsets, const char *tag)
@@ -1044,8 +1143,7 @@ static int sb_config_allows_bypass(struct json_object *cfg)
 	for (i = 0; i < n; i++) {
 		struct json_object *rule = json_object_array_get_idx(rules, i);
 		const char *action, *outbound;
-		int is_direct, has_cidr, has_rs, bad_key = 0;
-		struct json_object *inv;
+		int is_direct;
 
 		if (!rule || !json_object_is_type(rule, json_type_object))
 			return 0;
@@ -1061,29 +1159,10 @@ static int sb_config_allows_bypass(struct json_object *cfg)
 		if (!outbound || !*outbound)
 			return 0;
 		is_direct = !strcmp(outbound, "direct");
-		inv = sb_jget(rule, "invert");
-		if (inv && json_object_get_boolean(inv)) {
-			if (!is_direct)
-				return 0;
-			continue;
-		}
-		/* Any custom domain rule targeting proxy disables kernel direct bypass
-		 * so TLS SNI / HTTP Host sniffing in sing-box preserves exact policy. */
-		if (sb_rule_has_domain_match(rule)) {
-			if (!is_direct)
-				return 0;
-			continue;
-		}
-		has_cidr = sb_jget(rule, "ip_cidr") != NULL;
-		has_rs = sb_jget(rule, "rule_set") != NULL;
-		json_object_object_foreach(rule, k, v) {
-			(void)v;
-			if (strcmp(k, "action") && strcmp(k, "outbound") &&
-			    strcmp(k, "inbound") && strcmp(k, "ip_cidr") &&
-			    strcmp(k, "rule_set") && strcmp(k, "invert"))
-				bad_key = 1;
-		}
-		if (bad_key || (!has_cidr && !has_rs) || (has_cidr && has_rs)) {
+		if (!sb_rule_is_pure_ip_tproxy(rule)) {
+			/* Any non-pure-IP rule (domain, port, protocol, invert, etc.)
+			 * targeting a non-direct outbound disables kernel bypass so
+			 * user-space sing-box evaluates the exact policy. */
 			if (!is_direct)
 				return 0;
 			continue;
@@ -1195,7 +1274,7 @@ static struct json_object *sb_load_json_file(const char *path)
 static void sb_ipset_prepare(struct sb_instance *s)
 {
 	struct json_object *cfg = NULL, *route, *rsets, *rules;
-	struct sb_ipset_session sess;
+	struct sb_ipset_session *sess = NULL;
 	int i, n, ok = 0;
 
 	s->ipset_flags = 0;
@@ -1207,47 +1286,36 @@ static void sb_ipset_prepare(struct sb_instance *s)
 	route = sb_jget(cfg, "route");
 	rsets = sb_jget(route, "rule_set");
 	rules = sb_jget(route, "rules");
-	if (sb_ipset_start(&sess, s->v6) != 0)
+	sess = calloc(1, sizeof(*sess));
+	if (!sess || sb_ipset_start(sess, s->v6) != 0)
 		goto done;
 
 	ok = 1;
 	n = (int)json_object_array_length(rules);
 	for (i = 0; i < n && ok; i++) {
 		struct json_object *rule = json_object_array_get_idx(rules, i);
-		const char *action, *outbound;
-		int is_direct;
+		const char *outbound;
 
-		if (!sb_rule_applies_tproxy(rule))
-			continue;
-		action = sb_jstr(rule, "action");
-		if (action && (!strcmp(action, "resolve") || !strcmp(action, "sniff") ||
-		               !strcmp(action, "reject")))
+		if (!sb_rule_is_pure_ip_tproxy(rule))
 			continue;
 		outbound = sb_jstr(rule, "outbound");
-		if (!outbound)
-			continue;
-		is_direct = !strcmp(outbound, "direct");
-		if (is_direct && (sb_rule_has_domain_match(rule) ||
-		                  (sb_jget(rule, "invert") && json_object_get_boolean(sb_jget(rule, "invert"))) ||
-		                  (!sb_jget(rule, "ip_cidr") && !sb_jget(rule, "rule_set")) ||
-		                  (sb_jget(rule, "ip_cidr") && sb_jget(rule, "rule_set"))))
-			continue;
-		sess.cur_proxy = !is_direct;
-		if (sb_stream_rule_item(&sess, rsets, rule) != 0)
+		sess->cur_proxy = (strcmp(outbound, "direct") != 0);
+		if (sb_stream_rule_item(sess, rsets, rule) != 0)
 			ok = 0;
 	}
-	if (ok && (sess.cnt_d4 > 0 || (s->v6 && sess.cnt_d6 > 0)) &&
-	    sb_ipset_commit(&sess, 1) == 0) {
-		if (sess.cnt_d4) s->ipset_flags |= SB_IPSET_D4;
-		if (s->v6 && sess.cnt_d6) s->ipset_flags |= SB_IPSET_D6;
-		if (sess.cnt_p4) s->ipset_flags |= SB_IPSET_P4;
-		if (s->v6 && sess.cnt_p6) s->ipset_flags |= SB_IPSET_P6;
+	if (ok && (sess->cnt_d4 > 0 || (s->v6 && sess->cnt_d6 > 0)) &&
+	    sb_ipset_commit(sess, 1) == 0) {
+		if (sess->cnt_d4) s->ipset_flags |= SB_IPSET_D4;
+		if (s->v6 && sess->cnt_d6) s->ipset_flags |= SB_IPSET_D6;
+		if (sess->cnt_p4) s->ipset_flags |= SB_IPSET_P4;
+		if (s->v6 && sess->cnt_p6) s->ipset_flags |= SB_IPSET_P6;
 	} else {
-		sb_ipset_commit(&sess, 0);
+		sb_ipset_commit(sess, 0);
 		sb_ipset_destroy_all();
 		s->ipset_flags = 0;
 	}
 done:
+	free(sess);
 	if (cfg)
 		json_object_put(cfg);
 }
@@ -1431,15 +1499,20 @@ static void sb_terminate(pid_t pid, const char *config);
 void bt10_singbox_reapply(const char *path)
 {
 	struct sb_instance s;
-	int v4 = !strcmp(path, "/tmp/filter_rules") || !strcmp(path, "/tmp/filter.default");
-	int v6 = !strcmp(path, "/tmp/filter_rules_ipv6") || !strcmp(path, "/tmp/filter_ipv6.default");
-	int all = !strcmp(path, "firewall");
-	int routes = !strcmp(path, "routes");
-	int lock;
+	int v4, v6, m4, m6, all, routes, lock;
+
+	if (!path)
+		return;
+	v4 = !strcmp(path, "/tmp/filter_rules") || !strcmp(path, "/tmp/filter.default");
+	v6 = !strcmp(path, "/tmp/filter_rules_ipv6") || !strcmp(path, "/tmp/filter_ipv6.default");
+	m4 = !strcmp(path, "/tmp/mangle_rules");
+	m6 = !strcmp(path, "/tmp/mangle_rules_ipv6");
+	all = !strcmp(path, "firewall");
+	routes = !strcmp(path, "routes");
 
 	if (all || v4 || routes)
 		srv_reapply();
-	if ((!all && !v4 && !v6 && !routes) || (lock = file_lock(SB_LOCK)) < 0)
+	if ((!all && !v4 && !v6 && !m4 && !m6 && !routes) || (lock = file_lock(SB_LOCK)) < 0)
 		return;
 	if (!sb_read(&s) || !sb_process(s.pid, SB_CONFIG))
 		goto done;
@@ -1449,9 +1522,10 @@ void bt10_singbox_reapply(const char *path)
 		goto done;
 	}
 	if (all ? (sb_apply(&s, 0, 0) || sb_apply(&s, 1, 0) ||
-	            sb_apply(&s, 0, 1) || sb_apply(&s, 1, 1)) : sb_apply(&s, v6, 0)) {
+	            sb_apply(&s, 0, 1) || sb_apply(&s, 1, 1)) :
+	    (m4 || m6) ? sb_apply(&s, m6, 1) : sb_apply(&s, v6, 0)) {
 		/* A filter reload may already have removed the mixed port ACL. */
-		if (s.bypass.count && (s.mode & SB_MIXED))
+		if ((all || v4 || v6) && s.bypass.count && (s.mode & SB_MIXED))
 			sb_terminate(s.pid, SB_CONFIG);
 		f_write_string(SB_RETRY, "1", 0, 0600);
 	}
@@ -1604,7 +1678,11 @@ void start_bt10_singbox(void)
 		goto error;
 	/* Cold boots can contend with ASUS services for several seconds. */
 	for (i = 0; i < 100 && !sb_ready(s); ++i) {
-		if (waitpid(s->pid, NULL, WNOHANG) == s->pid || kill(s->pid, 0))
+		pid_t wr;
+		do {
+			wr = waitpid(s->pid, NULL, WNOHANG);
+		} while (wr < 0 && errno == EINTR);
+		if (wr == s->pid || kill(s->pid, 0))
 			break;
 		usleep(50000);
 	}

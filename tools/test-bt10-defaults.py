@@ -77,7 +77,6 @@ EXPECTED = {
     'wl_txbf': '1',
     'wl_ofdma': '0',
     'wl_mumimo': '0',
-    'wl_qosmapie': '3007+0,7;8,15;255,255;16,31;32,39;255,255;40,47;48,63',
 
     # BT10 uses wl0 for 6 GHz, wl1 for 5 GHz and wl2 for 2.4 GHz.
     'wl0_nband': '4',

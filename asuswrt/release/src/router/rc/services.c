@@ -5918,25 +5918,40 @@ reload_syslogd(void)
 }
 
 #ifdef BT10
-static int bt10_effective_console_loglevel(void)
+static int bt10_read_printk_console_level(void)
+{
+	char buf[32];
+	int cur = -1;
+
+	if (f_read_string("/proc/sys/kernel/printk", buf, sizeof(buf)) > 0 &&
+	    sscanf(buf, "%d", &cur) == 1 && cur >= 0 && cur <= 8)
+		return cur;
+	return -1;
+}
+
+static int bt10_effective_console_loglevel(int cur_override)
 {
 	int level = nvram_get_int("console_loglevel");
+	int cur;
 
 	if (access("/tmp/bt10_uart_debug", F_OK) == 0)
 		return level;
 	if (level <= 0 || level > 4)
-		return 4;
+		level = 4;
+	cur = (cur_override >= 0) ? cur_override : bt10_read_printk_console_level();
+	if (cur >= 1 && cur <= 3 && cur < level)
+		return cur;
 	return level;
 }
 
-static void bt10_clamp_console_loglevel(void)
+static void bt10_clamp_console_loglevel(int cur_override)
 {
 	int level;
 	char buf[8];
 
 	if (access("/tmp/bt10_uart_debug", F_OK) == 0)
 		return;
-	level = bt10_effective_console_loglevel();
+	level = bt10_effective_console_loglevel(cur_override);
 	klogctl(8, NULL, level);
 	snprintf(buf, sizeof(buf), "%d\n", level);
 	f_write_string("/proc/sys/kernel/printk", buf, 0, 0);
@@ -5953,6 +5968,7 @@ start_klogd(void)
 	};
 #ifdef BT10
 	char level_buf[8];
+	int cur_level = bt10_read_printk_console_level();
 	int ret;
 #endif
 
@@ -5960,7 +5976,7 @@ start_klogd(void)
 
 #ifdef BT10
 	if (access("/tmp/bt10_uart_debug", F_OK) != 0) {
-		snprintf(level_buf, sizeof(level_buf), "%d", bt10_effective_console_loglevel());
+		snprintf(level_buf, sizeof(level_buf), "%d", bt10_effective_console_loglevel(cur_level));
 		klogd_argv[argc++] = "-c";
 		klogd_argv[argc++] = level_buf;
 	} else
@@ -5972,7 +5988,7 @@ start_klogd(void)
 
 #ifdef BT10
 	ret = _eval(klogd_argv, NULL, 0, NULL);
-	bt10_clamp_console_loglevel();
+	bt10_clamp_console_loglevel(cur_level);
 	return ret;
 #else
 	return _eval(klogd_argv, NULL, 0, NULL);
@@ -5982,10 +5998,13 @@ start_klogd(void)
 void
 stop_klogd(void)
 {
+#ifdef BT10
+	int prev_level = bt10_read_printk_console_level();
+#endif
 	if (pids("klogd"))
 		killall_tk("klogd");
 #ifdef BT10
-	bt10_clamp_console_loglevel();
+	bt10_clamp_console_loglevel(prev_level);
 #endif
 }
 #endif

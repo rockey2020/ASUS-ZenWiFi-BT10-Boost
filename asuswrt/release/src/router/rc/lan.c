@@ -627,9 +627,20 @@ static void bt10_apply_all_wifi_rps(void)
 #endif
 
 #ifdef BT10
+static int bt10_read_printk_console_level(void)
+{
+	char buf[32];
+	int cur = -1;
+
+	if (f_read_string("/proc/sys/kernel/printk", buf, sizeof(buf)) > 0 &&
+	    sscanf(buf, "%d", &cur) == 1 && cur >= 0 && cur <= 8)
+		return cur;
+	return -1;
+}
+
 static void bt10_clamp_printk_console(void)
 {
-	int level;
+	int level, cur;
 	char buf[8];
 
 	if (access("/tmp/bt10_uart_debug", F_OK) == 0)
@@ -637,6 +648,9 @@ static void bt10_clamp_printk_console(void)
 	level = nvram_get_int("console_loglevel");
 	if (level <= 0 || level > 4)
 		level = 4;
+	cur = bt10_read_printk_console_level();
+	if (cur >= 1 && cur <= 3 && cur < level)
+		return;
 	klogctl(8, NULL, level);
 	snprintf(buf, sizeof(buf), "%d\n", level);
 	f_write_string("/proc/sys/kernel/printk", buf, 0, 0);
@@ -645,10 +659,11 @@ static void bt10_clamp_printk_console(void)
 static void bt10_tune_sched_rt(void)
 {
 	if (f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0) < 0) {
-		f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0);
-		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0);
+		if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0) >= 0)
+			f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0);
 	} else {
-		f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0);
+		if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "100000", 0, 0) < 0)
+			f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);
 	}
 }
 
@@ -826,8 +841,14 @@ static int bt10_qdisc_should_graft(unsigned ifindex)
 	pfd.events = POLLIN;
 	if (pfd.fd < 0)
 		goto out;
-	if (sendto(pfd.fd, &req, req.h.nlmsg_len, 0, (struct sockaddr *)&peer, sizeof(peer)) != (ssize_t)req.h.nlmsg_len)
-		goto out;
+	{
+		ssize_t sr;
+		do {
+			sr = sendto(pfd.fd, &req, req.h.nlmsg_len, 0, (struct sockaddr *)&peer, sizeof(peer));
+		} while (sr < 0 && errno == EINTR);
+		if (sr != (ssize_t)req.h.nlmsg_len)
+			goto out;
+	}
 	for (;;) {
 		socklen_t slen = sizeof(peer);
 		struct nlmsghdr *h;
@@ -845,7 +866,12 @@ static int bt10_qdisc_should_graft(unsigned ifindex)
 			continue;
 		if (pr != 1 || !(pfd.revents & POLLIN))
 			break;
-		n = (int)recvfrom(pfd.fd, buf, 32768, MSG_TRUNC, (struct sockaddr *)&peer, &slen);
+		do {
+			slen = sizeof(peer);
+			n = (int)recvfrom(pfd.fd, buf, 32768, MSG_TRUNC, (struct sockaddr *)&peer, &slen);
+		} while (n < 0 && errno == EINTR);
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			continue;
 		if (n <= 0 || n > 32768 || slen != sizeof(peer) || peer.nl_pid != 0)
 			break;
 		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
@@ -880,7 +906,10 @@ static void bt10_graft_if_fq_codel(const char *ifname)
 	ifidx = if_nametoindex(ifname);
 	if (!ifidx || !bt10_qdisc_should_graft(ifidx))
 		return;
-	if (eval("/usr/sbin/tc", "qdisc", "replace", "dev", (char *)ifname,
+	/* Atomic tc qdisc add: succeeds only on implicit handle 0: default qdisc;
+	 * returns -EEXIST if a concurrent non-zero root qdisc (e.g. 1: htb or
+	 * b710:) appeared after the netlink check, never overwriting it. */
+	if (eval("/usr/sbin/tc", "qdisc", "add", "dev", (char *)ifname,
 		 "root", "handle", "8001:", "fq_codel") == 0) {
 		eval("/usr/sbin/tc", "qdisc", "del", "dev", (char *)ifname,
 		     "root", "handle", "8001:");
