@@ -508,6 +508,7 @@ static int d_serve_mumimo(struct diag_peer *p,const char hdr[D_REQ],long long un
     }
     nvram_commit();
     committed=1;
+    until=d_now()+1500;
     ok=d_io(p,1,"OK:1\n",5,until);
 out:
     OPENSSL_cleanse(secret,sizeof(secret));

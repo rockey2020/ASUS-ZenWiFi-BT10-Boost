@@ -35,6 +35,9 @@
 #ifndef BT10_MUMIMO_BACKOFF_SEC
 #define BT10_MUMIMO_BACKOFF_SEC 120LL
 #endif
+#ifndef BT10_MUMIMO_PASS_BUDGET_MS
+#define BT10_MUMIMO_PASS_BUDGET_MS 32000LL
+#endif
 #ifndef BT10_MUMIMO_MAX_UNITS
 #define BT10_MUMIMO_MAX_UNITS 16
 #endif
@@ -65,6 +68,14 @@ static long long bt10_mu_mono_sec(void)
 {
 	struct timespec ts;
 	return clock_gettime(CLOCK_MONOTONIC, &ts) ? 0 : (long long)ts.tv_sec;
+}
+
+static long long bt10_mu_mono_ms(void) __attribute__((noinline, unused));
+static long long bt10_mu_mono_ms(void)
+{
+	struct timespec ts;
+	return clock_gettime(CLOCK_MONOTONIC, &ts) ? 0 :
+	       (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
 }
 
 static long long bt10_mu_uptime_sec(void) __attribute__((noinline, unused));
@@ -139,7 +150,7 @@ static int bt10_mu_cap_eligible(void)
 		return 0;
 	if (!strcmp(bt10_mu_nv("no_service"), "1"))
 		return 0;
-	if (!strcmp(bt10_mu_nv("restore_defaults_g"), "1"))
+	if (!strcmp(bt10_mu_nv("restore_defaults"), "1"))
 		return 0;
 	const char *sw = bt10_mu_nv("sw_mode");
 	if (strcmp(sw, "1") != 0) {
@@ -262,63 +273,72 @@ static int bt10_mu_collect_online_res(struct bt10_mu_node *nodes, int max_nodes)
 	int fd, id, n = 0;
 	long long now = bt10_mu_uptime_sec();
 	if (!nodes || max_nodes <= 0)
-		return 0;
+		return -1;
 	fd = open(BT10_MUMIMO_CFG_LOCK, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
-		return 0;
+		return -1;
 	if (fcntl(fd, F_SETLK, &lock) != 0) {
 		close(fd);
-		return 0;
+		return -1;
 	}
 	id = shmget(KEY_SHM_CFG, sizeof(CM_CLIENT_TABLE), 0);
-	if (id >= 0 && !shmctl(id, IPC_STAT, &st) && st.shm_segsz == sizeof(CM_CLIENT_TABLE)) {
-		CM_CLIENT_TABLE *c = shmat(id, NULL, SHM_RDONLY);
-		if (c != (void *)-1) {
-			if (c->count >= 2 && c->count <= CFG_CLIENT_NUM) {
-				for (int i = 1; i < c->count && n < max_nodes; i++) {
-					if (c->reportStartTime[i] <= 0 ||
-					    c->reportStartTime[i] > now ||
-					    (now - c->reportStartTime[i]) >= OFFLINE_THRESHOLD)
-						continue;
-					if (!memcmp(c->realMacAddr[i], c->realMacAddr[0], 6))
-						continue;
-					char raw_mac[18], norm_mac[18];
-					snprintf(raw_mac, sizeof(raw_mac),
-						 "%02X:%02X:%02X:%02X:%02X:%02X",
-						 c->realMacAddr[i][0], c->realMacAddr[i][1],
-						 c->realMacAddr[i][2], c->realMacAddr[i][3],
-						 c->realMacAddr[i][4], c->realMacAddr[i][5]);
-					if (!bt10_probe_mac(raw_mac, norm_mac))
-						continue;
-					uint32_t ip = 0;
-					memcpy(&ip, c->ipAddr[i], 4);
-					if (!bt10_private_ip(ntohl(ip)))
-						continue;
-					int dup = 0;
-					for (int j = 0; j < c->count; j++) {
-						if (j == i)
-							continue;
-						if (!memcmp(c->ipAddr[i], c->ipAddr[j], 4) ||
-						    !memcmp(c->realMacAddr[i], c->realMacAddr[j], 6)) {
-							dup = 1;
-							break;
-						}
-					}
-					if (dup)
-						continue;
-					struct bt10_mu_node *dst = &nodes[n];
-					memset(dst, 0, sizeof(*dst));
-					memcpy(dst->mac, norm_mac, 18);
-					dst->ip = ip;
-					if (!inet_ntop(AF_INET, &ip, dst->ip_str, sizeof(dst->ip_str)))
-						continue;
-					bt10_mu_sanitize_fwver(c->fwVer[i], sizeof(c->fwVer[i]), dst->fwver);
-					n++;
+	if (id < 0 || shmctl(id, IPC_STAT, &st) != 0 || st.shm_segsz != sizeof(CM_CLIENT_TABLE)) {
+		close(fd);
+		return -1;
+	}
+	CM_CLIENT_TABLE *c = shmat(id, NULL, SHM_RDONLY);
+	if (c == (void *)-1) {
+		close(fd);
+		return -1;
+	}
+	if (c->count < 0 || c->count > CFG_CLIENT_NUM) {
+		shmdt(c);
+		close(fd);
+		return -1;
+	}
+	if (c->count >= 2) {
+		for (int i = 1; i < c->count && n < max_nodes; i++) {
+			if (c->reportStartTime[i] <= 0 ||
+			    c->reportStartTime[i] > now ||
+			    (now - c->reportStartTime[i]) >= OFFLINE_THRESHOLD)
+				continue;
+			if (!memcmp(c->realMacAddr[i], c->realMacAddr[0], 6))
+				continue;
+			char raw_mac[18], norm_mac[18];
+			snprintf(raw_mac, sizeof(raw_mac),
+				 "%02X:%02X:%02X:%02X:%02X:%02X",
+				 c->realMacAddr[i][0], c->realMacAddr[i][1],
+				 c->realMacAddr[i][2], c->realMacAddr[i][3],
+				 c->realMacAddr[i][4], c->realMacAddr[i][5]);
+			if (!bt10_probe_mac(raw_mac, norm_mac))
+				continue;
+			uint32_t ip = 0;
+			memcpy(&ip, c->ipAddr[i], 4);
+			if (!bt10_private_ip(ntohl(ip)))
+				continue;
+			int dup = 0;
+			for (int j = 0; j < c->count; j++) {
+				if (j == i)
+					continue;
+				if (!memcmp(c->ipAddr[i], c->ipAddr[j], 4) ||
+				    !memcmp(c->realMacAddr[i], c->realMacAddr[j], 6)) {
+					dup = 1;
+					break;
 				}
 			}
-			shmdt(c);
+			if (dup)
+				continue;
+			struct bt10_mu_node *dst = &nodes[n];
+			memset(dst, 0, sizeof(*dst));
+			memcpy(dst->mac, norm_mac, 18);
+			dst->ip = ip;
+			if (!inet_ntop(AF_INET, &ip, dst->ip_str, sizeof(dst->ip_str)))
+				continue;
+			bt10_mu_sanitize_fwver(c->fwVer[i], sizeof(c->fwVer[i]), dst->fwver);
+			n++;
 		}
 	}
+	shmdt(c);
 	close(fd);
 	return n;
 }
@@ -363,6 +383,8 @@ static int bt10_mu_load_state(struct bt10_mu_state *st)
 		char mac[24], ip[24], fw[FWVER_LEN], status[16];
 		long long ts = 0;
 		if (sscanf(line, "node %23s %23s %64s %15s %lld", mac, ip, fw, status, &ts) != 5)
+			continue;
+		if (ts < 0)
 			continue;
 		char norm_mac[18];
 		if (!bt10_probe_mac(mac, norm_mac))
@@ -441,30 +463,34 @@ static int bt10_mu_entry_fresh(const struct bt10_mu_state *st, const char *spec,
 			continue;
 		if (strcmp(e->ip_str, node->ip_str) != 0 || strcmp(e->fwver, node->fwver) != 0)
 			return 0;
+		if (e->mono_s < 0)
+			return 0;
 		if (out_ok)
 			*out_ok = e->ok;
 		if (out_ts)
 			*out_ts = e->mono_s;
 		if (e->ok)
 			return 1;
-		return (now_s >= e->mono_s && (now_s - e->mono_s) < BT10_MUMIMO_BACKOFF_SEC) ? 1 : 0;
+		return (e->mono_s >= 0 && now_s >= e->mono_s &&
+			(uint64_t)(now_s - e->mono_s) < (uint64_t)BT10_MUMIMO_BACKOFF_SEC) ? 1 : 0;
 	}
 	return 0;
 }
 
-/* Returns 1 if any online RE needs sync, 0 if all online REs are already fresh
- * in the state cache (steady-state zero-fork fast path). Prunes departed REs so
- * offline->online reconnects trigger a fresh sync. */
+/* Pure read-only steady-state check: returns 1 if any online RE needs sync, 0
+ * if all online REs are already fresh in the state cache (zero-write, zero-fork
+ * fast path). Never writes or unlinks BT10_MUMIMO_STATE_FILE; sets *has_stale_out
+ * if departed RE entries remain for locked pruning. */
 static int bt10_mu_state_needs_sync(const char *spec, const struct bt10_mu_node *nodes,
-				    int n_nodes, long long now_s)
+				    int n_nodes, long long now_s, int *has_stale_out)
 	__attribute__((noinline, unused));
 static int bt10_mu_state_needs_sync(const char *spec, const struct bt10_mu_node *nodes,
-				    int n_nodes, long long now_s)
+				    int n_nodes, long long now_s, int *has_stale_out)
 {
-	if (n_nodes <= 0) {
-		unlink(BT10_MUMIMO_STATE_FILE);
+	if (has_stale_out)
+		*has_stale_out = 0;
+	if (n_nodes <= 0)
 		return 0;
-	}
 	struct bt10_mu_state *st = calloc(1, sizeof(*st));
 	if (!st)
 		return 1;
@@ -479,28 +505,60 @@ static int bt10_mu_state_needs_sync(const char *spec, const struct bt10_mu_node 
 			return 1;
 		}
 	}
-	/* All currently online REs are fresh. Prune any departed REs so reconnect re-syncs. */
-	if (st->count > n_nodes) {
-		struct bt10_mu_state *pruned = calloc(1, sizeof(*pruned));
-		if (pruned) {
-			snprintf(pruned->spec, sizeof(pruned->spec), "%s", st->spec);
-			for (int i = 0; i < st->count && pruned->count < CFG_CLIENT_NUM; i++) {
-				int online = 0;
-				for (int j = 0; j < n_nodes; j++) {
-					if (!strcmp(st->entries[i].mac, nodes[j].mac)) {
-						online = 1;
-						break;
-					}
+	if (has_stale_out && st->count > n_nodes) {
+		for (int i = 0; i < st->count; i++) {
+			int online = 0;
+			for (int j = 0; j < n_nodes; j++) {
+				if (!strcmp(st->entries[i].mac, nodes[j].mac)) {
+					online = 1;
+					break;
 				}
-				if (online)
-					pruned->entries[pruned->count++] = st->entries[i];
 			}
-			bt10_mu_save_state(pruned);
-			free(pruned);
+			if (!online) {
+				*has_stale_out = 1;
+				break;
+			}
 		}
 	}
 	free(st);
 	return 0;
+}
+
+/* Prune departed REs from BT10_MUMIMO_STATE_FILE. Caller MUST hold
+ * flock(LOCK_EX) on BT10_MUMIMO_LOCK_FILE. */
+static void bt10_mu_prune_state_under_lock(const char *spec, const struct bt10_mu_node *nodes,
+					   int n_nodes)
+	__attribute__((noinline, unused));
+static void bt10_mu_prune_state_under_lock(const char *spec, const struct bt10_mu_node *nodes,
+					   int n_nodes)
+{
+	if (!spec || !*spec || !nodes || n_nodes <= 0)
+		return;
+	struct bt10_mu_state *st = calloc(1, sizeof(*st));
+	struct bt10_mu_state *pruned = calloc(1, sizeof(*pruned));
+	if (!st || !pruned) {
+		free(st);
+		free(pruned);
+		return;
+	}
+	if (bt10_mu_load_state(st) && strcmp(st->spec, spec) == 0 && st->count > n_nodes) {
+		snprintf(pruned->spec, sizeof(pruned->spec), "%s", st->spec);
+		for (int i = 0; i < st->count && pruned->count < CFG_CLIENT_NUM; i++) {
+			int online = 0;
+			for (int j = 0; j < n_nodes; j++) {
+				if (!strcmp(st->entries[i].mac, nodes[j].mac)) {
+					online = 1;
+					break;
+				}
+			}
+			if (online)
+				pruned->entries[pruned->count++] = st->entries[i];
+		}
+		if (pruned->count < st->count)
+			bt10_mu_save_state(pruned);
+	}
+	free(st);
+	free(pruned);
 }
 
 #endif

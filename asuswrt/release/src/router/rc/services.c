@@ -6454,7 +6454,7 @@ static void bt10_acsd_guard(void)
 	unsigned int seen = 0;
 	int count = 0;
 
-	if (restore_defaults_g || nvram_match("restore_defaults_g", "1") ||
+	if (restore_defaults_g || nvram_match("restore_defaults", "1") ||
 	    nvram_match("acsd_ctrl", "1"))
 		return;
 
@@ -13044,7 +13044,7 @@ void check_bt10_mumimo_sync(int force)
 {
 	char spec[192];
 	struct bt10_mu_node *nodes = NULL;
-	int n_nodes, lock_fd;
+	int n_nodes, lock_fd, has_stale = 0;
 	pid_t pid;
 
 	if (restore_defaults_g || !bt10_mu_cap_eligible())
@@ -13056,13 +13056,40 @@ void check_bt10_mumimo_sync(int force)
 	if (!nodes)
 		return;
 	n_nodes = bt10_mu_collect_online_res(nodes, CFG_CLIENT_NUM);
-	if (n_nodes <= 0) {
-		if (f_exists(BT10_MUMIMO_STATE_FILE))
-			unlink(BT10_MUMIMO_STATE_FILE);
+	if (n_nodes < 0) {
 		free(nodes);
 		return;
 	}
-	if (!force && !bt10_mu_state_needs_sync(spec, nodes, n_nodes, bt10_mu_mono_sec())) {
+	if (n_nodes == 0) {
+		if (f_exists(BT10_MUMIMO_STATE_FILE)) {
+			lock_fd = open(BT10_MUMIMO_LOCK_FILE, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+			if (lock_fd >= 0) {
+				if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+					int cur_n = bt10_mu_collect_online_res(nodes, CFG_CLIENT_NUM);
+					if (cur_n == 0)
+						unlink(BT10_MUMIMO_STATE_FILE);
+				}
+				close(lock_fd);
+			}
+		}
+		free(nodes);
+		return;
+	}
+	if (!force && !f_exists(BT10_MUMIMO_DIRTY_FILE) &&
+	    !bt10_mu_state_needs_sync(spec, nodes, n_nodes, bt10_mu_mono_sec(), &has_stale)) {
+		if (has_stale) {
+			lock_fd = open(BT10_MUMIMO_LOCK_FILE, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+			if (lock_fd >= 0) {
+				if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+					int cur_n = bt10_mu_collect_online_res(nodes, CFG_CLIENT_NUM);
+					if (cur_n == 0)
+						unlink(BT10_MUMIMO_STATE_FILE);
+					else if (cur_n > 0)
+						bt10_mu_prune_state_under_lock(spec, nodes, cur_n);
+				}
+				close(lock_fd);
+			}
+		}
 		free(nodes);
 		return;
 	}

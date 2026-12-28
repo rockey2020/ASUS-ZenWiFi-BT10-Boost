@@ -420,6 +420,7 @@ static void irq_line(FILE *out,const char *tag,const char *src,const char *tail)
     }
     if(n) fprintf(out,"%s %s\n",tag,clean);
 }
+static int irq_read_row(FILE *in,char *row,size_t row_cap,char *tail,size_t tail_cap,int *tail_match) __attribute__((noinline));
 static int irq_read_row(FILE *in,char *row,size_t row_cap,char *tail,size_t tail_cap,int *tail_match)
 {
     if(tail && tail_cap) tail[0]=0;
@@ -545,6 +546,8 @@ struct iface_rt_work {
     char raw[48];
     char tok[32];
     char kind[24];
+    struct sockaddr_nl nl_local;
+    socklen_t nl_local_len;
 };
 
 static int iface_rt_digits_dots(const char *p,int require_dot) __attribute__((noinline));
@@ -630,28 +633,34 @@ static void iface_rt_read_rps(struct iface_rt_work *w,struct iface_rt_entry *e)
     e->rps_cpus[0]=0;
     for(int i=0;i<nq;i++){
         snprintf(w->path,sizeof(w->path),DIAG_SYS_NET "/%.15s/queues/rx-%u/rps_cpus",e->dev,w->qnums[i]);
-        snprintf(w->tok,sizeof(w->tok),"-");
+        w->tok[0]='-';
+        w->tok[1]='\0';
         FILE *in=fopen(w->path,"r");
         if(in){
-            if(fgets(w->raw,sizeof(w->raw),in)){
-                const char *p=w->raw;
-                while(*p==' ' || *p=='\t') p++;
-                size_t tl=0;
-                int valid=1;
-                while(*p && *p!='\n' && *p!='\r' && *p!=' ' && *p!='\t'){
-                    unsigned char c=(unsigned char)*p;
-                    if((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')||c==','){
-                        if(tl+1<sizeof(w->tok)) w->tok[tl++]=(char)c;
-                        else { valid=0; break; }
-                    } else { valid=0; break; }
-                    p++;
-                }
-                if(valid && tl>0) w->tok[tl]=0;
-            }
+            memset(w->raw,0,sizeof(w->raw));
+            size_t nr=fread(w->raw,1,sizeof(w->raw),in);
+            int extra=(nr==sizeof(w->raw) && fgetc(in)!=EOF);
+            int ferr=ferror(in);
             fclose(in);
+            if(!ferr && !extra && nr>0){
+                while(nr>0 && (w->raw[nr-1]=='\n' || w->raw[nr-1]=='\r')) nr--;
+                int valid=(nr>=1 && nr<=31);
+                for(size_t k=0;valid && k<nr;k++){
+                    unsigned char c=(unsigned char)w->raw[k];
+                    if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')))
+                        valid=0;
+                }
+                if(valid){
+                    memcpy(w->tok,w->raw,nr);
+                    w->tok[nr]='\0';
+                }
+            }
         }
         int n=snprintf(e->rps_cpus+used,sizeof(e->rps_cpus)-used,"%s%s",i?",":"",w->tok);
-        if(n<=0 || (size_t)n>=sizeof(e->rps_cpus)-used) break;
+        if(n<0 || (size_t)n>=sizeof(e->rps_cpus)-used){
+            e->rps_cpus[used]='\0';
+            break;
+        }
         used+=(size_t)n;
     }
     if(!used) snprintf(e->rps_cpus,sizeof(e->rps_cpus),"-");
@@ -697,27 +706,48 @@ static int iface_rt_parse_kind(const struct nlmsghdr *nh,const struct tcmsg *tm,
 {
     size_t hdr_len=NLMSG_LENGTH(sizeof(*tm));
     snprintf(kind,24,"-");
-    if(nh->nlmsg_len<=hdr_len) return 0;
-    int rtalen=(int)(nh->nlmsg_len-hdr_len);
-    const struct rtattr *rta=(const struct rtattr *)((const char *)tm+NLMSG_ALIGN(sizeof(*tm)));
-    for(;rtalen>=(int)sizeof(struct rtattr) && RTA_OK(rta,rtalen);rta=RTA_NEXT(rta,rtalen)){
-        if(rta->rta_len<sizeof(struct rtattr) || rta->rta_len>(unsigned)rtalen) break;
-        if(rta->rta_type!=TCA_KIND) continue;
-        size_t pl=RTA_PAYLOAD(rta);
-        const char *raw=(const char *)RTA_DATA(rta);
-        size_t sl=strnlen(raw,pl);
-        if(!sl || sl>=24) return 0;
-        size_t k=0;
-        for(size_t j=0;j<sl;j++){
-            unsigned char c=(unsigned char)raw[j];
-            if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.')
-                kind[k++]=(char)c;
-            else { snprintf(kind,24,"-"); return 0; }
+    if((size_t)nh->nlmsg_len<=hdr_len) return 0;
+    size_t rta_total=(size_t)nh->nlmsg_len-hdr_len;
+    const unsigned char *base=(const unsigned char *)tm+NLMSG_ALIGN(sizeof(*tm));
+    size_t roff=0;
+    while(rta_total-roff>=sizeof(struct rtattr)){
+        const struct rtattr *rta=(const struct rtattr *)(base+roff);
+        if(rta->rta_len<sizeof(struct rtattr) || (size_t)rta->rta_len>rta_total-roff) break;
+        if(rta->rta_type==TCA_KIND){
+            size_t pl=RTA_PAYLOAD(rta);
+            const char *raw=(const char *)RTA_DATA(rta);
+            size_t sl=strnlen(raw,pl);
+            if(!sl || sl>=24) return 0;
+            size_t k=0;
+            for(size_t j=0;j<sl;j++){
+                unsigned char c=(unsigned char)raw[j];
+                if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.')
+                    kind[k++]=(char)c;
+                else { snprintf(kind,24,"-"); return 0; }
+            }
+            kind[k]=0;
+            return k>0;
         }
-        kind[k]=0;
-        return k>0;
+        size_t rstep=RTA_ALIGN((size_t)rta->rta_len);
+        if(rstep<sizeof(struct rtattr) || rstep>rta_total-roff) break;
+        roff+=rstep;
     }
     return 0;
+}
+
+static void iface_rt_reset_qdiscs(struct iface_rt_work *w) __attribute__((noinline));
+static void iface_rt_reset_qdiscs(struct iface_rt_work *w)
+{
+    for(int i=0;i<w->n_ents;i++){
+        struct iface_rt_entry *e=&w->ents[i];
+        e->has_root=0;
+        e->root_handle=0;
+        e->qdisc[0]=0;
+        e->handle_str[0]=0;
+        e->has_leaf=0;
+        e->leaf_kind[0]=0;
+        e->leaf_handle_str[0]=0;
+    }
 }
 
 static void iface_rt_query_qdiscs(struct iface_rt_work *w) __attribute__((noinline));
@@ -731,10 +761,14 @@ static void iface_rt_query_qdiscs(struct iface_rt_work *w)
     struct timeval tv={.tv_sec=1,.tv_usec=0};
     setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
     setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
-    struct sockaddr_nl local;
-    memset(&local,0,sizeof(local));
-    local.nl_family=AF_NETLINK;
-    if(bind(fd,(struct sockaddr *)&local,sizeof(local))<0) goto out;
+    memset(&w->nl_local,0,sizeof(w->nl_local));
+    w->nl_local.nl_family=AF_NETLINK;
+    if(bind(fd,(struct sockaddr *)&w->nl_local,sizeof(w->nl_local))<0) goto out;
+    w->nl_local_len=sizeof(w->nl_local);
+    if(getsockname(fd,(struct sockaddr *)&w->nl_local,&w->nl_local_len)<0 ||
+       w->nl_local_len<(socklen_t)sizeof(w->nl_local) || w->nl_local.nl_family!=AF_NETLINK)
+        goto out;
+    uint32_t local_nl_pid=w->nl_local.nl_pid;
 
     struct {
         struct nlmsghdr nh;
@@ -756,8 +790,8 @@ static void iface_rt_query_qdiscs(struct iface_rt_work *w)
         goto out;
 
     long long deadline=mono_ms()+1000;
-    int done=0;
-    for(int iter=0;iter<64 && !done;iter++){
+    int done=0, aborted=0;
+    for(int iter=0;iter<64 && !done && !aborted;iter++){
         if(mono_ms()>=deadline) break;
         struct sockaddr_nl peer;
         socklen_t peer_len=sizeof(peer);
@@ -770,42 +804,67 @@ static void iface_rt_query_qdiscs(struct iface_rt_work *w)
         if(n==0) break;
         if(peer_len<(socklen_t)sizeof(peer) || peer.nl_family!=AF_NETLINK || peer.nl_pid!=0)
             continue;
-        size_t avail=(size_t)n>IFACE_RT_NL_BUF ? IFACE_RT_NL_BUF : (size_t)n;
-        const struct nlmsghdr *nh=(const struct nlmsghdr *)nlbuf;
-        size_t rem=avail;
-        while(rem>=sizeof(struct nlmsghdr) && NLMSG_OK(nh,rem)){
-            if(nh->nlmsg_len<sizeof(struct nlmsghdr) || nh->nlmsg_len>rem) break;
-            if(nh->nlmsg_seq!=seq){
-                nh=NLMSG_NEXT(nh,rem);
-                continue;
-            }
-            if(nh->nlmsg_flags & NLM_F_DUMP_INTR){ done=1; break; }
-            if(nh->nlmsg_type==NLMSG_DONE || nh->nlmsg_type==NLMSG_ERROR){ done=1; break; }
-            if(nh->nlmsg_type==RTM_NEWQDISC && nh->nlmsg_len>=NLMSG_LENGTH(sizeof(struct tcmsg))){
-                const struct tcmsg *tm=(const struct tcmsg *)NLMSG_DATA(nh);
-                if(tm->tcm_ifindex>0 && tm->tcm_parent!=TC_H_INGRESS &&
-                   (tm->tcm_parent==TC_H_ROOT || tm->tcm_parent==BT10_BHD_LEAF_PARENT)){
-                    for(int i=0;i<w->n_ents;i++){
-                        struct iface_rt_entry *e=&w->ents[i];
-                        if(e->ifindex!=tm->tcm_ifindex) continue;
-                        int kind_ok=iface_rt_parse_kind(nh,tm,w->kind);
-                        if(tm->tcm_parent==TC_H_ROOT){
-                            e->has_root=1;
-                            e->root_handle=tm->tcm_handle;
-                            snprintf(e->qdisc,sizeof(e->qdisc),"%s",kind_ok?w->kind:"-");
-                            iface_rt_fmt_handle(tm->tcm_handle,e->handle_str);
-                        } else if(kind_ok){
-                            e->has_leaf=1;
-                            snprintf(e->leaf_kind,sizeof(e->leaf_kind),"%s",w->kind);
-                            iface_rt_fmt_handle(tm->tcm_handle,e->leaf_handle_str);
-                        }
+        if((size_t)n>IFACE_RT_NL_BUF){
+            aborted=1;
+            break;
+        }
+        size_t avail=(size_t)n;
+        size_t off=0;
+        while(avail-off>=sizeof(struct nlmsghdr)){
+            const struct nlmsghdr *nh=(const struct nlmsghdr *)(nlbuf+off);
+            if(nh->nlmsg_len<sizeof(struct nlmsghdr) || (size_t)nh->nlmsg_len>avail-off)
+                break;
+            int pid_ok=(nh->nlmsg_pid==0 || (local_nl_pid!=0 && nh->nlmsg_pid==local_nl_pid));
+            if(nh->nlmsg_seq==seq && pid_ok){
+                if(nh->nlmsg_flags & NLM_F_DUMP_INTR){
+                    aborted=1;
+                    break;
+                }
+                if(nh->nlmsg_type==NLMSG_DONE){
+                    done=1;
+                    break;
+                }
+                if(nh->nlmsg_type==NLMSG_ERROR){
+                    if(nh->nlmsg_len<NLMSG_LENGTH(sizeof(struct nlmsgerr))){
+                        aborted=1;
                         break;
+                    }
+                    const struct nlmsgerr *ne=(const struct nlmsgerr *)NLMSG_DATA(nh);
+                    if(ne->error!=0){
+                        aborted=1;
+                        break;
+                    }
+                } else if(nh->nlmsg_type==RTM_NEWQDISC &&
+                          nh->nlmsg_len>=NLMSG_LENGTH(sizeof(struct tcmsg))){
+                    const struct tcmsg *tm=(const struct tcmsg *)NLMSG_DATA(nh);
+                    if(tm->tcm_ifindex>0 && tm->tcm_parent!=TC_H_INGRESS &&
+                       (tm->tcm_parent==TC_H_ROOT || tm->tcm_parent==BT10_BHD_LEAF_PARENT)){
+                        for(int i=0;i<w->n_ents;i++){
+                            struct iface_rt_entry *e=&w->ents[i];
+                            if(e->ifindex!=tm->tcm_ifindex) continue;
+                            int kind_ok=iface_rt_parse_kind(nh,tm,w->kind);
+                            if(tm->tcm_parent==TC_H_ROOT){
+                                e->has_root=1;
+                                e->root_handle=tm->tcm_handle;
+                                snprintf(e->qdisc,sizeof(e->qdisc),"%s",kind_ok?w->kind:"-");
+                                iface_rt_fmt_handle(tm->tcm_handle,e->handle_str);
+                            } else if(kind_ok){
+                                e->has_leaf=1;
+                                snprintf(e->leaf_kind,sizeof(e->leaf_kind),"%s",w->kind);
+                                iface_rt_fmt_handle(tm->tcm_handle,e->leaf_handle_str);
+                            }
+                            break;
+                        }
                     }
                 }
             }
-            nh=NLMSG_NEXT(nh,rem);
+            size_t step=NLMSG_ALIGN((size_t)nh->nlmsg_len);
+            if(step<sizeof(struct nlmsghdr) || step>avail-off)
+                break;
+            off+=step;
         }
     }
+    if(aborted) iface_rt_reset_qdiscs(w);
 out:
     close(fd);
     free(nlbuf);
@@ -1452,8 +1511,32 @@ static void expire(int fd,const char *job)
     }
 }
 
-static int bt10_sync_mumimo_pass(int force) __attribute__((noinline));
-static int bt10_sync_mumimo_pass(int force)
+static void bt10_close_inherited_fds(void) __attribute__((noinline));
+static void bt10_close_inherited_fds(void)
+{
+    DIR *dir=opendir("/proc/self/fd");
+    if(dir){
+        int dfd=dirfd(dir);
+        struct dirent64 *ent;
+        while((ent=readdir64(dir))){
+            const char *s=ent->d_name;
+            if(s[0]<'0' || s[0]>'9') continue;
+            int fd=0, valid=1;
+            for(const char *p=s;*p;p++){
+                if(*p<'0' || *p>'9'){ valid=0; break; }
+                if(fd>1000000){ valid=0; break; }
+                fd=fd*10+(*p-'0');
+            }
+            if(valid && fd>=3 && fd!=dfd) close(fd);
+        }
+        closedir(dir);
+        return;
+    }
+    for(int fd=3;fd<=255;fd++) close(fd);
+}
+
+static int bt10_sync_mumimo_pass(int force,long long start_ms) __attribute__((noinline));
+static int bt10_sync_mumimo_pass(int force,long long start_ms)
 {
     char spec[192];
     if(!bt10_mu_cap_eligible()) return 0;
@@ -1466,7 +1549,11 @@ static int bt10_sync_mumimo_pass(int force)
         return 0;
     }
     int n_nodes=bt10_mu_collect_online_res(nodes,CFG_CLIENT_NUM);
-    if(n_nodes<=0){
+    if(n_nodes<0){
+        free(nodes); free(old_st); free(new_st);
+        return 0;
+    }
+    if(n_nodes==0){
         unlink(BT10_MUMIMO_STATE_FILE);
         free(nodes); free(old_st); free(new_st);
         return 0;
@@ -1475,19 +1562,26 @@ static int bt10_sync_mumimo_pass(int force)
     snprintf(new_st->spec,sizeof(new_st->spec),"%s",spec);
     long long now_s=bt10_mu_mono_sec();
     for(int i=0;i<n_nodes && new_st->count<CFG_CLIENT_NUM;i++){
-        struct bt10_mu_state_entry *dst=&new_st->entries[new_st->count++];
         int prev_ok=0;
         long long prev_ts=0;
-        memcpy(dst->mac,nodes[i].mac,18);
-        snprintf(dst->ip_str,sizeof(dst->ip_str),"%s",nodes[i].ip_str);
-        snprintf(dst->fwver,sizeof(dst->fwver),"%s",nodes[i].fwver);
         if(have_old && bt10_mu_entry_fresh(old_st,spec,&nodes[i],now_s,&prev_ok,&prev_ts)){
+            struct bt10_mu_state_entry *dst=&new_st->entries[new_st->count++];
+            memcpy(dst->mac,nodes[i].mac,18);
+            snprintf(dst->ip_str,sizeof(dst->ip_str),"%s",nodes[i].ip_str);
+            snprintf(dst->fwver,sizeof(dst->fwver),"%s",nodes[i].fwver);
             dst->ok=prev_ok;
             dst->mono_s=prev_ts;
             continue;
         }
+        long long now_ms=bt10_mu_mono_ms();
+        if(now_ms>=start_ms && (now_ms-start_ms)>=BT10_MUMIMO_PASS_BUDGET_MS)
+            break;
         int applied=0;
         int rc=diag_peer_sync_mumimo(nodes[i].mac,nodes[i].ip,spec,&applied);
+        struct bt10_mu_state_entry *dst=&new_st->entries[new_st->count++];
+        memcpy(dst->mac,nodes[i].mac,18);
+        snprintf(dst->ip_str,sizeof(dst->ip_str),"%s",nodes[i].ip_str);
+        snprintf(dst->fwver,sizeof(dst->fwver),"%s",nodes[i].fwver);
         dst->ok=(rc>=0);
         dst->mono_s=bt10_mu_mono_sec();
     }
@@ -1506,11 +1600,16 @@ static int bt10_sync_mumimo_worker(int force)
         if(lock_fd>=0) close(lock_fd);
         return 0;
     }
+    long long start_ms=bt10_mu_mono_ms();
     int cur_force=force;
     for(int pass=0;pass<2;pass++){
-        unlink(BT10_MUMIMO_DIRTY_FILE);
-        bt10_sync_mumimo_pass(cur_force);
-        if(pass==0 && !access(BT10_MUMIMO_DIRTY_FILE,F_OK)){
+        if(unlink(BT10_MUMIMO_DIRTY_FILE)==0)
+            cur_force=1;
+        bt10_sync_mumimo_pass(cur_force,start_ms);
+        long long now_ms=bt10_mu_mono_ms();
+        if(pass==0 && now_ms>=start_ms &&
+           (now_ms-start_ms)<BT10_MUMIMO_PASS_BUDGET_MS &&
+           unlink(BT10_MUMIMO_DIRTY_FILE)==0){
             cur_force=1;
             continue;
         }
@@ -1550,6 +1649,7 @@ int main(int argc,char **argv)
             dup2(sink,STDERR_FILENO);
             if(sink>2) close(sink);
         }
+        bt10_close_inherited_fds();
         return bt10_sync_mumimo_worker(argc==3);
     }
     if((argc!=3 && argc!=4) || !bt10_probe_mac(argv[1],mac) || strcmp(mac,argv[1]) ||

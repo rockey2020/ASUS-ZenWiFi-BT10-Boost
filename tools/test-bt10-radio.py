@@ -143,6 +143,7 @@ static size_t fake_strlcpy(char *dst, const char *src, size_t n) {
     }
     return len;
 }
+#undef strlcpy
 #define strlcpy fake_strlcpy
 #define MAX_NVPARSE 16
 #define foreach(word,wordlist,next) \
@@ -419,16 +420,20 @@ static void test_radio(void) {
         assert(start_acsd() == 0);
         assert(nvram_match("wl1_acs_boot_only", "1") && nvram_match("wl3_acs_boot_only", "1"));
 
-        /* 4. restore_defaults_g (global AND NVRAM) bypasses bt10_acsd_guard completely */
+        /* 4. [P1-2] restore_defaults_g (C global) AND restore_defaults (NVRAM) bypass bt10_acsd_guard completely */
         nvram_set("wl_ifnames", "wl0 wl1 wl2");
         nvram_set("wl0_acs_boot_only", "0");
         restore_defaults_g = 1;
         int writes_rd = set_writes;
         assert(start_acsd() == 0 && set_writes == writes_rd && nvram_match("wl0_acs_boot_only", "0"));
         restore_defaults_g = 0;
-        nvram_set("restore_defaults_g", "1");
+        nvram_set("restore_defaults", "1");
         writes_rd = set_writes;
         assert(start_acsd() == 0 && set_writes == writes_rd && nvram_match("wl0_acs_boot_only", "0"));
+        nvram_set("restore_defaults", "0");
+        /* Confirm non-existent restore_defaults_g NVRAM key alone does NOT suppress guard */
+        nvram_set("restore_defaults_g", "1");
+        assert(start_acsd() == 0 && nvram_match("wl0_acs_boot_only", "1"));
         nvram_set("restore_defaults_g", "0");
         nvram_set("wl_ifnames", "wl2 wl1 wl0");
     }

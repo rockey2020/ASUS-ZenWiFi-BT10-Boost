@@ -25,7 +25,7 @@ def extract_check_mumimo_sync() -> str:
 
 def extract_sync_worker() -> str:
     txt = DIAG_C.read_text(encoding="latin1")
-    start = txt.index("static int bt10_sync_mumimo_pass(int force)")
+    start = txt.index("static void bt10_close_inherited_fds(void)")
     end = txt.index("\nint main(int argc,char **argv)", start)
     return txt[start:end]
 
@@ -60,8 +60,10 @@ HARNESS_TEMPLATE = r"""
 #endif
 #include <arpa/inet.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,6 +99,9 @@ static int restore_defaults_g;
 static CM_CLIENT_TABLE g_table;
 static int g_eval_calls;
 static char g_eval_last_arg2[64];
+static int g_slow_commit_ms;
+static int g_fail_shmget, g_fail_shmat;
+static long long g_worker_sync_step_sec;
 
 static void log_ev(const char *ev) {
     size_t cur = strlen(event_log);
@@ -136,6 +141,8 @@ int nvram_set(const char *k, const char *v) {
 }
 
 int nvram_commit(void) {
+    if (g_slow_commit_ms > 0)
+        usleep((useconds_t)g_slow_commit_ms * 1000U);
     commit_calls++;
     log_ev("commit");
     return 0;
@@ -173,7 +180,7 @@ static int fake_sysinfo(struct sysinfo *si) {
 }
 static int fake_shmget(key_t k, size_t sz, int fl) {
     assert(k == KEY_SHM_CFG && sz == sizeof(CM_CLIENT_TABLE) && fl == 0);
-    return 99;
+    return g_fail_shmget ? -1 : 99;
 }
 static int fake_shmctl(int id, int cmd, struct shmid_ds *st) {
     assert(id == 99 && cmd == IPC_STAT);
@@ -182,7 +189,7 @@ static int fake_shmctl(int id, int cmd, struct shmid_ds *st) {
 }
 static void *fake_shmat(int id, const void *addr, int fl) {
     assert(id == 99 && addr == NULL && fl == SHM_RDONLY);
-    return &g_table;
+    return g_fail_shmat ? (void *)-1 : &g_table;
 }
 static int fake_shmdt(const void *ptr) {
     assert(ptr == &g_table);
@@ -207,6 +214,8 @@ static int g_worker_sync_calls, g_worker_sync_ret, g_worker_touch_dirty_on_first
 static int mock_worker_sync_mumimo(const char *mac, uint32_t ipv4, const char *spec, int *applied) {
     (void)mac; (void)ipv4; (void)spec;
     g_worker_sync_calls++;
+    if (g_worker_sync_step_sec > 0)
+        g_mono_sec += g_worker_sync_step_sec;
     if (g_worker_touch_dirty_on_first) {
         g_worker_touch_dirty_on_first = 0;
         int dfd = open(BT10_MUMIMO_DIRTY_FILE, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -319,7 +328,7 @@ static int run_mu1_exchange(const char *spec, const char *raw_hdr, const char *r
     close(rp[1]);
     p_cli.fd = sp[0];
     int applied = -1, rc = -1;
-    long long until = d_now() + 3500;
+    long long until = d_now() + (g_slow_commit_ms > 0 ? g_slow_commit_ms + 2000 : D_MU_SYNC_MS);
     if (raw_hdr || raw_payload) {
         if (d_tls(&p_cli, 0, until)) {
             char hdr[D_REQ];
@@ -529,7 +538,7 @@ static void test_security_and_fail_closed(void) {
             _exit(0);
         }
         close(sp[1]); p.fd = sp[0];
-        long long until = d_now() + 3500;
+        long long until = d_now() + (g_slow_commit_ms > 0 ? g_slow_commit_ms + 2000 : D_MU_SYNC_MS);
         assert(d_tls(&p, 0, until) && d_io(&p, 1, p.mac, D_REQ, until));
         char *buf = calloc(1, DIAG_RE_LIMIT + 1);
         const char *why = NULL;
@@ -645,18 +654,28 @@ static void test_cap_trigger_and_state_cache(void) {
     close(lfd);
     unlink(BT10_MUMIMO_DIRTY_FILE);
 
-    /* 8. Role gates: RE mode, repeater, media bridge, restore_defaults_g -> 0 work; AP-mode CAP -> eligible */
+    /* 8. Role gates: RE mode, repeater, media bridge, restore_defaults_g (global) AND restore_defaults (NVRAM) -> 0 work; AP-mode CAP -> eligible */
     nv_put("re_mode", "1"); check_bt10_mumimo_sync(1); assert(g_eval_calls == 6);
     nv_put("re_mode", "0"); nv_put("sw_mode", "2"); check_bt10_mumimo_sync(1); assert(g_eval_calls == 6);
     nv_put("sw_mode", "3"); nv_put("wlc_psta", "1"); check_bt10_mumimo_sync(1); assert(g_eval_calls == 6);
     nv_put("wlc_psta", "0"); restore_defaults_g = 1; check_bt10_mumimo_sync(1); assert(g_eval_calls == 6);
-    restore_defaults_g = 0; check_bt10_mumimo_sync(1); assert(g_eval_calls == 7); /* AP-mode CAP eligible! */
+    restore_defaults_g = 0;
+    /* [P1-2] NVRAM restore_defaults="1" with restore_defaults_g==0 blocks both check & worker */
+    nv_put("restore_defaults", "1");
+    assert(bt10_mu_cap_eligible() == 0);
+    check_bt10_mumimo_sync(1); assert(g_eval_calls == 6);
+    g_worker_sync_calls = 0; g_worker_sync_ret = 1;
+    assert(bt10_sync_mumimo_worker(1) == 0 && g_worker_sync_calls == 0);
+    nv_put("restore_defaults", "0");
+    assert(bt10_mu_cap_eligible() == 1);
+    check_bt10_mumimo_sync(1); assert(g_eval_calls == 7); /* AP-mode CAP eligible! */
 
     /* 9. Exercise bt10_sync_mumimo_worker() end-to-end: failure->backoff->skip, success->ok->skip, dirty->2nd forced pass! */
     setup_cap_nvram();
     g_worker_sync_calls = 0;
     g_worker_sync_ret = -1; /* Simulate older RE rejecting MU1: */
     g_worker_touch_dirty_on_first = 0;
+    g_worker_sync_step_sec = 0;
     assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 1);
     /* Within 120s backoff, check_bt10_mumimo_sync(0) does 0 fork and worker(0) does 0 calls! */
     g_mono_sec = 1050;
@@ -673,8 +692,242 @@ static void test_cap_trigger_and_state_cache(void) {
     check_bt10_mumimo_sync(0);
     assert(g_eval_calls == 0);
     assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 3);
+
+    /* 10. [P1-3] cfg_mnt.lock write-lock busy & SHM failure -> return -1 and preserve mu.state! */
+    {
+        setup_cap_nvram();
+        assert(bt10_mu_save_state(st));
+        assert(f_exists(BT10_MUMIMO_STATE_FILE));
+        int p_ready[2], p_done[2];
+        assert(!pipe(p_ready) && !pipe(p_done));
+        pid_t holder = fork();
+        assert(holder >= 0);
+        if (!holder) {
+            close(p_ready[0]); close(p_done[1]);
+            int cfd = open(BT10_MUMIMO_CFG_LOCK, O_RDWR);
+            assert(cfd >= 0);
+            struct flock wl = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+            assert(fcntl(cfd, F_SETLK, &wl) == 0);
+            assert(write(p_ready[1], "1", 1) == 1);
+            char b;
+            (void)read(p_done[0], &b, 1);
+            close(cfd);
+            _exit(0);
+        }
+        close(p_ready[1]); close(p_done[0]);
+        char b = 0;
+        assert(read(p_ready[0], &b, 1) == 1);
+        struct bt10_mu_node tmp_nodes[CFG_CLIENT_NUM];
+        assert(bt10_mu_collect_online_res(tmp_nodes, CFG_CLIENT_NUM) == -1);
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 0 && f_exists(BT10_MUMIMO_STATE_FILE));
+        g_worker_sync_calls = 0;
+        assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 0 && f_exists(BT10_MUMIMO_STATE_FILE));
+        assert(write(p_done[1], "x", 1) == 1);
+        close(p_ready[0]); close(p_done[1]);
+        int ws = 0;
+        assert(waitpid(holder, &ws, 0) == holder && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+        /* Also SHM failures (shmget / shmat) return -1 and preserve state file */
+        g_fail_shmget = 1;
+        assert(bt10_mu_collect_online_res(tmp_nodes, CFG_CLIENT_NUM) == -1);
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 0 && f_exists(BT10_MUMIMO_STATE_FILE));
+        g_fail_shmget = 0;
+        g_fail_shmat = 1;
+        assert(bt10_mu_collect_online_res(tmp_nodes, CFG_CLIENT_NUM) == -1);
+        assert(bt10_sync_mumimo_worker(0) == 0 && f_exists(BT10_MUMIMO_STATE_FILE));
+        g_fail_shmat = 0;
+    }
+
+    /* 11. [P1-4] Concurrent force=0 grabbing lock consumes .dirty & upgrades cur_force=1; orphan .dirty wakes check(0) */
+    {
+        setup_cap_nvram();
+        st->entries[0].ok = 1;
+        st->entries[0].mono_s = 1000;
+        assert(bt10_mu_save_state(st));
+        /* Plant .dirty as if concurrent force=1 raced with force=0 worker */
+        int dfd = open(BT10_MUMIMO_DIRTY_FILE, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+        assert(dfd >= 0); close(dfd);
+        /* Orphan .dirty MUST prevent check_bt10_mumimo_sync(0) from skipping steady-state! */
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 1);
+        /* Worker started with force=0 MUST atomically unlink .dirty and upgrade cur_force=1! */
+        g_worker_sync_calls = 0;
+        g_worker_sync_ret = 1;
+        assert(bt10_sync_mumimo_worker(0) == 0 && g_worker_sync_calls == 1);
+        assert(!f_exists(BT10_MUMIMO_DIRTY_FILE));
+        /* Once .dirty is consumed, check_bt10_mumimo_sync(0) returns to 0-fork steady state */
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 1);
+    }
+
+    /* 12. [P2-4] Lockless steady-state 0-write & no lockless pruning/unlink while lock held */
+    {
+        setup_cap_nvram();
+        /* Add a second online RE */
+        g_table.count = 3;
+        unsigned char re2_mac[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02 };
+        memcpy(g_table.realMacAddr[2], re2_mac, 6);
+        memcpy(g_table.ipAddr[2], (unsigned char[]){ 192, 168, 50, 3 }, 4);
+        g_table.reportStartTime[2] = 995;
+        snprintf(g_table.fwVer[2], sizeof(g_table.fwVer[2]), "3.0.0.6.102_39437-sb11410-asus-2026.19");
+
+        struct bt10_mu_state *st2 = calloc(1, sizeof(*st2));
+        assert(st2);
+        strcpy(st2->spec, spec);
+        st2->count = 2;
+        st2->entries[0] = st->entries[0];
+        st2->entries[0].ok = 1; st2->entries[0].mono_s = 1000;
+        strcpy(st2->entries[1].mac, "02:AA:BB:CC:DD:02");
+        strcpy(st2->entries[1].ip_str, "192.168.50.3");
+        strcpy(st2->entries[1].fwver, "3.0.0.6.102_39437-sb11410-asus-2026.19");
+        st2->entries[1].ok = 1; st2->entries[1].mono_s = 1000;
+        assert(bt10_mu_save_state(st2));
+
+        /* Steady state: 0 writes (same inode), 0 forks, 0 lock creation */
+        struct stat sb_before, sb_after;
+        assert(!stat(BT10_MUMIMO_STATE_FILE, &sb_before));
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 0);
+        assert(!stat(BT10_MUMIMO_STATE_FILE, &sb_after) && sb_before.st_ino == sb_after.st_ino);
+        assert(!f_exists(BT10_MUMIMO_LOCK_FILE));
+
+        /* RE2 departs while worker holds mu.lock -> MUST NOT prune or unlink without lock! */
+        g_table.reportStartTime[2] = 100; /* offline */
+        int wlfd = open(BT10_MUMIMO_LOCK_FILE, O_CREAT | O_RDWR, 0600);
+        assert(wlfd >= 0 && !flock(wlfd, LOCK_EX | LOCK_NB));
+        /* Pure read-only bt10_mu_state_needs_sync reports has_stale=1 without rewriting file */
+        struct bt10_mu_node cur_nodes[CFG_CLIENT_NUM];
+        int cn = bt10_mu_collect_online_res(cur_nodes, CFG_CLIENT_NUM);
+        assert(cn == 1);
+        int has_stale = 0;
+        assert(bt10_mu_state_needs_sync(spec, cur_nodes, cn, 1000, &has_stale) == 0 && has_stale == 1);
+        assert(!stat(BT10_MUMIMO_STATE_FILE, &sb_after) && sb_before.st_ino == sb_after.st_ino);
+        /* check_bt10_mumimo_sync(0) sees lock busy -> does NOT overwrite state file */
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 0);
+        assert(!stat(BT10_MUMIMO_STATE_FILE, &sb_after) && sb_before.st_ino == sb_after.st_ino);
+        assert(bt10_mu_load_state(st2) && st2->count == 2);
+        /* Even when all REs go offline (n_nodes == 0) while lock held -> MUST NOT unlink state file */
+        g_table.reportStartTime[1] = 100;
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 0 && f_exists(BT10_MUMIMO_STATE_FILE));
+        close(wlfd);
+
+        /* Once lock is free: RE1 online + RE2 offline -> prunes under lock to count=1 (0 forks) */
+        g_table.reportStartTime[1] = 995;
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 0 && bt10_mu_load_state(st2) && st2->count == 1 &&
+               !strcmp(st2->entries[0].mac, "02:AA:BB:CC:DD:01"));
+        /* All REs offline with lock free -> unlinks under lock (0 forks) */
+        g_table.reportStartTime[1] = 100;
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 0 && !f_exists(BT10_MUMIMO_STATE_FILE));
+        free(st2);
+    }
+
+    /* 13. [P2-3 / DEF-3B-003] Negative timestamps (-50 and LLONG_MIN): 0 UBSan overflow, rejected & no permanent backoff */
+    {
+        setup_cap_nvram();
+        FILE *sf = fopen(BT10_MUMIMO_STATE_FILE, "w");
+        assert(sf);
+        assert(!fchmod(fileno(sf), 0600));
+        fprintf(sf, "spec=%s\n", spec);
+        fprintf(sf, "node 02:AA:BB:CC:DD:01 192.168.50.2 3.0.0.6.102_39437-sb11410-asus-2026.19 backoff -50\n");
+        fprintf(sf, "node 02:AA:BB:CC:DD:02 192.168.50.3 3.0.0.6.102_39437-sb11410-asus-2026.19 backoff %lld\n", (long long)LLONG_MIN);
+        fprintf(sf, "node 02:AA:BB:CC:DD:03 192.168.50.4 3.0.0.6.102_39437-sb11410-asus-2026.19 ok -1\n");
+        fclose(sf);
+        struct bt10_mu_state *neg_st = calloc(1, sizeof(*neg_st));
+        assert(neg_st);
+        assert(bt10_mu_load_state(neg_st) == 1 && neg_st->count == 0);
+        /* Not in permanent backoff: check_bt10_mumimo_sync(0) triggers sync! */
+        check_bt10_mumimo_sync(0);
+        assert(g_eval_calls == 1);
+        /* Direct bt10_mu_entry_fresh() call with in-memory -50 & LLONG_MIN -> 0 UBSan overflow, returns 0 */
+        struct bt10_mu_node n1 = { .mac = "02:AA:BB:CC:DD:01", .ip_str = "192.168.50.2",
+                                   .fwver = "3.0.0.6.102_39437-sb11410-asus-2026.19" };
+        strcpy(neg_st->spec, spec);
+        neg_st->count = 1;
+        strcpy(neg_st->entries[0].mac, n1.mac);
+        strcpy(neg_st->entries[0].ip_str, n1.ip_str);
+        strcpy(neg_st->entries[0].fwver, n1.fwver);
+        neg_st->entries[0].ok = 0; neg_st->entries[0].mono_s = -50;
+        assert(bt10_mu_entry_fresh(neg_st, spec, &n1, 1000, NULL, NULL) == 0);
+        neg_st->entries[0].ok = 0; neg_st->entries[0].mono_s = LLONG_MIN;
+        assert(bt10_mu_entry_fresh(neg_st, spec, &n1, 1000, NULL, NULL) == 0);
+        neg_st->entries[0].ok = 1; neg_st->entries[0].mono_s = LLONG_MIN;
+        assert(bt10_mu_entry_fresh(neg_st, spec, &n1, 1000, NULL, NULL) == 0);
+        free(neg_st);
+    }
+
+    /* 14. [P2-5] 32s pass duration budget stops loop early, persists processed nodes, and preserves .dirty */
+    {
+        setup_cap_nvram();
+        g_table.count = 13; /* 12 online REs */
+        for (int i = 1; i < 13; i++) {
+            unsigned char rmac[6] = { 0x02, 0xAA, 0xBB, 0xCC, 0xDD, (unsigned char)i };
+            memcpy(g_table.realMacAddr[i], rmac, 6);
+            unsigned char rip[4] = { 192, 168, 50, (unsigned char)(10 + i) };
+            memcpy(g_table.ipAddr[i], rip, 4);
+            g_table.reportStartTime[i] = 995;
+            snprintf(g_table.fwVer[i], sizeof(g_table.fwVer[i]), "3.0.0.6.102_39437-sb11410-asus-2026.19");
+        }
+        g_worker_sync_calls = 0;
+        g_worker_sync_ret = -1;
+        g_worker_sync_step_sec = 4; /* 8 calls * 4s = 32s >= BT10_MUMIMO_PASS_BUDGET_MS */
+        g_worker_touch_dirty_on_first = 1;
+        assert(bt10_sync_mumimo_worker(0) == 0);
+        assert(g_worker_sync_calls == 8);
+        /* Budget exhausted -> pass 1 skipped & .dirty preserved for next fresh worker! */
+        assert(f_exists(BT10_MUMIMO_DIRTY_FILE));
+        struct bt10_mu_state *bst = calloc(1, sizeof(*bst));
+        assert(bst && bt10_mu_load_state(bst) == 1 && bst->count == 8);
+        for (int i = 0; i < 8; i++)
+            assert(bst->entries[i].ok == 0 && bst->entries[i].mono_s > 1000);
+        free(bst);
+        g_worker_sync_step_sec = 0;
+        unlink(BT10_MUMIMO_DIRTY_FILE);
+    }
+
+    /* 15. [P2-6] bt10_close_inherited_fds() closes inherited fd >= 3 (including >255 via /proc/self/fd) */
+    {
+        int devnull = open("/dev/null", O_RDONLY);
+        assert(devnull >= 0);
+        int fd_lo = fcntl(devnull, F_DUPFD, 17);
+        assert(fd_lo >= 17);
+        int fd_hi = fcntl(devnull, F_DUPFD, 300);
+        pid_t ch = fork();
+        assert(ch >= 0);
+        if (!ch) {
+            bt10_close_inherited_fds();
+            assert(fcntl(0, F_GETFD) >= 0 && fcntl(1, F_GETFD) >= 0 && fcntl(2, F_GETFD) >= 0);
+            assert(fcntl(devnull, F_GETFD) == -1 && errno == EBADF);
+            assert(fcntl(fd_lo, F_GETFD) == -1 && errno == EBADF);
+            if (fd_hi >= 300) assert(fcntl(fd_hi, F_GETFD) == -1 && errno == EBADF);
+            _exit(0);
+        }
+        int ws = 0;
+        assert(waitpid(ch, &ws, 0) == ch && WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+        close(fd_lo);
+        if (fd_hi >= 0) close(fd_hi);
+        close(devnull);
+    }
+
     free(st);
-    puts("PASS CAP MU-MIMO trigger: 0-fork cache hit, force=1, spec/fwver/offline invalidation, 120s backoff, lock+dirty & role gates");
+    puts("PASS CAP MU-MIMO trigger: 0-fork cache hit, force=1, spec/fwver/offline invalidation, 120s backoff, lock+dirty, P1-2/3/4 & P2-3/4/5/6 hardening");
+}
+
+static void test_slow_nvram_commit_reply(void) {
+    /* [P2-7] Slow NAND nvram_commit() (>3000ms initial handshake budget) MUST refresh until and still send OK:1 */
+    struct srv_stats st;
+    setup_base_re_nvram();
+    nv_put("wl0_mumimo", "1");
+    g_slow_commit_ms = 3100;
+    int rc = run_mu1_exchange("0:4=0,1:1=1,2:2=1", NULL, NULL, 0, 0, 0, 0, &st);
+    g_slow_commit_ms = 0;
+    assert(rc == 1 && st.served == 1 && st.set_calls == 1 && st.commit_calls == 1 && st.restart_calls == 1);
+    assert(!strcmp(st.mu0, "0") && !strcmp(st.ev_log, "set,commit,restart"));
+    puts("PASS MU1 [P2-7]: slow nvram_commit (>3s) refreshes reply deadline and delivers OK:1");
 }
 
 int main(void) {
@@ -684,6 +937,7 @@ int main(void) {
     test_heterogeneous_band_mapping();
     test_security_and_fail_closed();
     test_cap_trigger_and_state_cache();
+    test_slow_nvram_commit_reply();
     puts("PASS ALL BT10 MU-MIMO sync tests");
     return 0;
 }
