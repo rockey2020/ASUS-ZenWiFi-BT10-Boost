@@ -2872,6 +2872,7 @@ extern void create_passwd(void);
 extern int start_services(void);
 #ifdef BT10
 extern void check_bt10_diag(void);
+extern void check_bt10_mumimo_sync(int force);
 extern void check_bt10_bh_qos(void);
 extern void start_bt10_bh_qos(void);
 extern void stop_bt10_bh_qos(void);

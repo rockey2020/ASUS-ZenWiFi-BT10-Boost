@@ -11524,6 +11524,7 @@ void watchdog(int sig)
 	if ((watchdog_period % 5) == 0) {
 		check_bt10_adguard();
 		check_bt10_diag();
+		check_bt10_mumimo_sync(0);
 		check_bt10_bh_qos();
 		check_bt10_singbox();
 	}

@@ -134,11 +134,51 @@ static int proxy, psta, eligible;
 #define add_interface_for_acsd(unit) eligible
 #define wl_ioctl(ifname,op,ptr,len) (*(ptr) = (ifname)[2] - '0')
 #define strcat_r(prefix,key,tmp) strcat(strcpy(tmp,prefix),key)
-#define strlcpy(dst,src,n) strcpy(dst,src)
-#define foreach(word,list,next) for (char *word = strtok(strcpy(buf,list)," "); word; word = strtok(NULL," "))
+static size_t fake_strlcpy(char *dst, const char *src, size_t n) {
+    size_t len = strlen(src);
+    if (n) {
+        size_t copy = len < n - 1 ? len : n - 1;
+        memcpy(dst, src, copy);
+        dst[copy] = '\0';
+    }
+    return len;
+}
+#define strlcpy fake_strlcpy
+#define MAX_NVPARSE 16
+#define foreach(word,wordlist,next) \
+    for (next = &wordlist[strspn(wordlist, " ")], \
+            strncpy(word, next, sizeof(word)), \
+            word[sizeof(word) - 1] = '\0', \
+            word[strcspn(word, " ")] = '\0', \
+            next = strchr(next, ' '); \
+            strlen(word); \
+            next = next ? &next[strspn(next, " ")] : "", \
+            strncpy(word, next, sizeof(word)), \
+            word[sizeof(word) - 1] = '\0', \
+            word[strcspn(word, " ")] = '\0', \
+            next = strchr(next, ' '))
+static int fake_num_wl_if = 3;
+static int num_of_wl_if(void) { return fake_num_wl_if; }
+static int get_ifname_unit(const char *ifname, int *unit, int *subunit) {
+    if (unit) *unit = -1;
+    if (subunit) *subunit = -1;
+    if (!ifname || strncmp(ifname, "wl", 2) || ifname[2] < '0' || ifname[2] > '9') return -1;
+    char *end = NULL;
+    long u = strtol(ifname + 2, &end, 10);
+    if (!end || u < 0 || u >= MAX_NVPARSE) return -1;
+    if (unit) *unit = (int)u;
+    if (*end == '.') {
+        char *sub_end = NULL;
+        long sub = strtol(end + 1, &sub_end, 10);
+        if (!sub_end || sub_end == end + 1 || *sub_end != '\0' || sub < 0) return -1;
+        if (subunit) *subunit = (int)sub;
+        return 0;
+    }
+    return *end == '\0' ? 0 : -1;
+}
 #define init_cfg_excl(...) ((void)0)
 static void collect(void) {
-    char buf[64], prefix[32], tmp[128], tmp2[128], wlvif[16], *cfg_excl;
+    char word[64], *next, prefix[32], tmp[128], tmp2[128], wlvif[16], *cfg_excl;
     char acs_ifnames[64] = "", acs_ifnames2[128] = "";
     int unit, ifnum = 0;
     /* ACS_LIST */
@@ -333,6 +373,65 @@ static void test_radio(void) {
     assert(nvram_match("wl0_acs_ignore_txfail","0") && nvram_match("wl0_acs_cs_scan_timer","1800") && nvram_match("wl0_acs_ci_scan_timeout","600"));
     assert(nvram_match("wl0_acs_bgdfs_enab","1") && nvram_match("wl0_acs_bgdfs_ahead","1") && nvram_match("wl0_acs_boot_only","0"));
     nvram_set("acsd_ctrl","0");
+
+    /* asus-2026.19 Stage 2: bt10_acsd_guard runs BEFORE no_need_acsd() (RE mode)
+     * and dynamically enumerates wl_ifnames (zero u < 3 hardcoding) with dedup + fallback. */
+    {
+        /* 1. RE mode with no_need_acsd()==1 (acs_ifnames="" & re_mode=1): acsd2 NOT started,
+         *    yet bt10_acsd_guard() still converges all bands in wl_ifnames (including 4th band wl3)! */
+        int starts_before = starts, stops_before = stops;
+        nvram_set("re_mode", "1");
+        nvram_set("acs_ifnames", "");
+        nvram_set("wl_ifnames", "wl0 wl1 wl2 wl3 wl0.1");
+        nvram_set("wl0_acs_cs_scan_timer", "900"); nvram_set("wl0_acs_ci_scan_timeout", "300");
+        nvram_set("wl0_acs_ignore_txfail", "0"); nvram_set("wl0_acs_bgdfs_enab", "1");
+        nvram_set("wl0_acs_bgdfs_ahead", "1"); nvram_set("wl0_acs_boot_only", "0");
+        nvram_set("wl3_acs_cs_scan_timer", "1800"); nvram_set("wl3_acs_ci_scan_timeout", "600");
+        nvram_set("wl3_acs_ignore_txfail", "0"); nvram_set("wl3_acs_bgdfs_enab", "1");
+        nvram_set("wl3_acs_bgdfs_ahead", "1"); nvram_set("wl3_acs_boot_only", "0");
+        assert(no_need_acsd() == 1);
+        assert(start_acsd() == 0 && starts == starts_before && stops == stops_before);
+        assert(nvram_match("wl0_acs_cs_scan_timer", "0") && nvram_match("wl0_acs_ci_scan_timeout", "0") &&
+               nvram_match("wl0_acs_ignore_txfail", "1") && nvram_match("wl0_acs_bgdfs_enab", "0") &&
+               nvram_match("wl0_acs_bgdfs_ahead", "0") && nvram_match("wl0_acs_boot_only", "1"));
+        assert(nvram_match("wl3_acs_cs_scan_timer", "0") && nvram_match("wl3_acs_ci_scan_timeout", "0") &&
+               nvram_match("wl3_acs_ignore_txfail", "1") && nvram_match("wl3_acs_bgdfs_enab", "0") &&
+               nvram_match("wl3_acs_bgdfs_ahead", "0") && nvram_match("wl3_acs_boot_only", "1"));
+        int writes_idem = set_writes;
+        assert(start_acsd() == 0 && set_writes == writes_idem);
+
+        /* 2. Duplicate/non-contiguous wl_ifnames ("wl0 wl0.1 wl2"): deduplicates unit 0 and skips wl1 */
+        nvram_set("wl_ifnames", "wl0 wl0.1 wl2");
+        nvram_set("wl0_acs_boot_only", "0");
+        nvram_set("wl1_acs_boot_only", "0");
+        nvram_set("wl2_acs_boot_only", "0");
+        int writes_dedup = set_writes;
+        assert(start_acsd() == 0);
+        assert(set_writes == writes_dedup + 2);
+        assert(nvram_match("wl0_acs_boot_only", "1") && nvram_match("wl1_acs_boot_only", "0") &&
+               nvram_match("wl2_acs_boot_only", "1"));
+
+        /* 3. Empty wl_ifnames falls back to num_of_wl_if() (e.g. 4 units) */
+        nvram_set("wl_ifnames", "");
+        fake_num_wl_if = 4;
+        nvram_set("wl1_acs_boot_only", "0");
+        nvram_set("wl3_acs_boot_only", "0");
+        assert(start_acsd() == 0);
+        assert(nvram_match("wl1_acs_boot_only", "1") && nvram_match("wl3_acs_boot_only", "1"));
+
+        /* 4. restore_defaults_g (global AND NVRAM) bypasses bt10_acsd_guard completely */
+        nvram_set("wl_ifnames", "wl0 wl1 wl2");
+        nvram_set("wl0_acs_boot_only", "0");
+        restore_defaults_g = 1;
+        int writes_rd = set_writes;
+        assert(start_acsd() == 0 && set_writes == writes_rd && nvram_match("wl0_acs_boot_only", "0"));
+        restore_defaults_g = 0;
+        nvram_set("restore_defaults_g", "1");
+        writes_rd = set_writes;
+        assert(start_acsd() == 0 && set_writes == writes_rd && nvram_match("wl0_acs_boot_only", "0"));
+        nvram_set("restore_defaults_g", "0");
+        nvram_set("wl_ifnames", "wl2 wl1 wl0");
+    }
 }
 static void test_sync(void) {
     nvram_set("w_Setting","1"); nvram_set("lan_state_t","2");

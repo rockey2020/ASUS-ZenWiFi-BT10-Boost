@@ -39,6 +39,9 @@
 #include <sys/reboot.h>
 #ifdef BT10
 #include <sys/klog.h>
+#include <sys/file.h>
+#include <sys/shm.h>
+#include <sys/sysinfo.h>
 #endif
 #include <errno.h>
 #include <sys/stat.h>
@@ -146,6 +149,9 @@ int mkdir_if_none(const char *path)
 #include <amas_lib.h>
 int init_x_Setting = -1;
 void start_amas_lldpd(void);
+#endif
+#ifdef BT10
+#include "bt10_mumimo_sync.h"
 #endif
 
 #ifdef RTCONFIG_AMAS_WGN
@@ -6417,7 +6423,7 @@ int no_need_acsd()
 }
 
 #if defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
-static void bt10_acsd_guard(void)
+static void bt10_acsd_guard_unit(int u)
 {
 	static const struct {
 		const char *suffix;
@@ -6431,16 +6437,60 @@ static void bt10_acsd_guard(void)
 		{ "acs_boot_only", "1" },
 	};
 	char key[40];
-	unsigned u, i;
+	unsigned i;
 
-	if (nvram_match("acsd_ctrl", "1"))
+	if (u < 0 || u >= MAX_NVPARSE)
 		return;
-	for (u = 0; u < 3; u++) {
-		for (i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
-			snprintf(key, sizeof(key), "wl%u_%s", u, rules[i].suffix);
-			if (!nvram_match(key, rules[i].want))
-				nvram_set(key, rules[i].want);
+	for (i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+		snprintf(key, sizeof(key), "wl%d_%s", u, rules[i].suffix);
+		if (!nvram_match(key, rules[i].want))
+			nvram_set(key, rules[i].want);
+	}
+}
+
+static void bt10_acsd_guard(void)
+{
+	char wl_buf[128], word[64], *next;
+	unsigned int seen = 0;
+	int count = 0;
+
+	if (restore_defaults_g || nvram_match("restore_defaults_g", "1") ||
+	    nvram_match("acsd_ctrl", "1"))
+		return;
+
+	strlcpy(wl_buf, nvram_safe_get("wl_ifnames"), sizeof(wl_buf));
+	foreach(word, wl_buf, next) {
+		int unit = -1, subunit = -1;
+		if (!strncmp(word, "wl", 2)) {
+			if (get_ifname_unit(word, &unit, &subunit) < 0)
+				continue;
+		} else {
+			int k;
+			for (k = 0; k < MAX_NVPARSE; k++) {
+				char ifk[24];
+				snprintf(ifk, sizeof(ifk), "wl%d_ifname", k);
+				if (nvram_match(ifk, word)) {
+					unit = k;
+					break;
+				}
+			}
 		}
+		if (unit < 0 || unit >= MAX_NVPARSE || unit >= 32)
+			continue;
+		if (seen & (1U << (unsigned)unit))
+			continue;
+		seen |= (1U << (unsigned)unit);
+		bt10_acsd_guard_unit(unit);
+		count++;
+	}
+
+	if (!count) {
+		int n = num_of_wl_if();
+		int u;
+		if (n > MAX_NVPARSE)
+			n = MAX_NVPARSE;
+		for (u = 0; u < n; u++)
+			bt10_acsd_guard_unit(u);
 	}
 }
 
@@ -6459,6 +6509,10 @@ start_acsd()
 	int pid;
 #endif
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
+	bt10_acsd_guard();
+#endif
+
 	if (no_need_acsd())
 		return 0;
 
@@ -6473,7 +6527,6 @@ start_acsd()
 #elif defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
 		/* Only acsd2 ships on BT10. Older configurations may still
 		 * select acsd, which the HND watchdog cannot supervise. */
-		bt10_acsd_guard();
 		ret = eval("/usr/sbin/acsd2");
 		if (ret)
 			logmessage("acsd2", "Failed to start (status %d)", ret);
@@ -12985,6 +13038,59 @@ void check_bt10_diag(void)
 		_eval(argv, NULL, 0, &pid);
 }
 
+/* Lightweight CAP-side MU-MIMO sync trigger. Steady state with all online REs
+ * cached in /var/run/bt10-mumimo-sync.state performs 0 fork and 0 socket ops. */
+void check_bt10_mumimo_sync(int force)
+{
+	char spec[192];
+	struct bt10_mu_node *nodes = NULL;
+	int n_nodes, lock_fd;
+	pid_t pid;
+
+	if (restore_defaults_g || !bt10_mu_cap_eligible())
+		return;
+	if (!bt10_mu_build_cap_spec(spec, sizeof(spec)))
+		return;
+
+	nodes = calloc(CFG_CLIENT_NUM, sizeof(*nodes));
+	if (!nodes)
+		return;
+	n_nodes = bt10_mu_collect_online_res(nodes, CFG_CLIENT_NUM);
+	if (n_nodes <= 0) {
+		if (f_exists(BT10_MUMIMO_STATE_FILE))
+			unlink(BT10_MUMIMO_STATE_FILE);
+		free(nodes);
+		return;
+	}
+	if (!force && !bt10_mu_state_needs_sync(spec, nodes, n_nodes, bt10_mu_mono_sec())) {
+		free(nodes);
+		return;
+	}
+	free(nodes);
+
+	if (force) {
+		int dfd = open(BT10_MUMIMO_DIRTY_FILE, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (dfd >= 0)
+			close(dfd);
+	}
+
+	lock_fd = open(BT10_MUMIMO_LOCK_FILE, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (lock_fd >= 0) {
+		int busy = flock(lock_fd, LOCK_EX | LOCK_NB) != 0;
+		close(lock_fd);
+		if (busy)
+			return;
+	}
+
+	if (force) {
+		char *argv[] = { "/usr/sbin/bt10-diag", "--sync-mumimo", "--force", NULL };
+		_eval(argv, NULL, 0, &pid);
+	} else {
+		char *argv[] = { "/usr/sbin/bt10-diag", "--sync-mumimo", NULL };
+		_eval(argv, NULL, 0, &pid);
+	}
+}
+
 /* The service owns only verified wireless egress queues on CAP and RE.
  * Keep the shutdown interlock across the watchdog's asynchronous checks. */
 void check_bt10_bh_qos(void)
@@ -13066,6 +13172,9 @@ start_services(void)
 #ifdef CONFIG_BCMWL5
 	start_eapd();
 	start_acsd();
+#ifdef BT10
+	check_bt10_mumimo_sync(0);
+#endif
 	start_nas();
 #elif defined(RTCONFIG_RALINK) || defined(RTCONFIG_REALTEK)
 	start_8021x();

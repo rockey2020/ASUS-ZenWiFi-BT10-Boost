@@ -11,6 +11,9 @@ enum { OK, PARTIAL, BAD_SECRET, BAD_MAC, ROTATED, BAD_SOURCE, EMPTY_REPLY, LONG_
 _Static_assert(D_REPLY_MS == 9000, "CAP/RE reply timeout alignment");
 uint32_t diag_peer_table_cap(const char *m){ (void)m;return 0; }
 char *get_lan_hwaddr(void){ return node; }
+int nvram_set(const char *k,const char *v){ (void)k;(void)v;abort(); }
+int nvram_commit(void){ abort(); }
+int notify_rc(const char *ev){ (void)ev;abort(); }
 char *nvram_get(const char *name)
 {
     if(!strcmp(name,"cfg_group")) return group;

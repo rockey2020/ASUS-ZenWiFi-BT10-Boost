@@ -12,4 +12,5 @@ int diag_peer_finish(struct diag_peer *p, char *buf, const char **reason);
 uint32_t diag_peer_table_cap(const char *mac);
 int diag_peer_daemon(void);
 int diag_peer_sample(const char *mac, char *buf);
+int diag_peer_sync_mumimo(const char *mac, uint32_t ipv4, const char *spec, int *applied);
 #endif

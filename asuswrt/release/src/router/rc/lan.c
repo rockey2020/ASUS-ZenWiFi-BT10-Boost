@@ -7469,6 +7469,9 @@ void restart_wireless(void)
 #ifdef CONFIG_BCMWL5
 	start_eapd();
 	start_acsd();
+#ifdef BT10
+	check_bt10_mumimo_sync(1);
+#endif
 	start_nas();
 #elif defined(RTCONFIG_RALINK) || defined(RTCONFIG_REALTEK)
 	start_8021x();

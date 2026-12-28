@@ -26,6 +26,9 @@
 #include <linux/sockios.h>
 #include <linux/ethtool.h>
 #include <linux/if_bridge.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/pkt_sched.h>
 #include <dirent.h>
 #ifndef OFFSETOF
 #define OFFSETOF(T,M) offsetof(T,M)
@@ -49,6 +52,21 @@ static int bt10_wl_drvinfo_ok(const char *name) { (void)name; return 1; }
 #endif
 #include "bt10_diag_radio.h"
 #include "bt10_diag_runtime.h"
+#include "bt10_mumimo_sync.h"
+
+#ifndef TC_H_ROOT
+#define TC_H_ROOT 0xFFFFFFFFU
+#endif
+#ifndef TC_H_INGRESS
+#define TC_H_INGRESS 0xFFFFFFF1U
+#endif
+#ifndef NLM_F_DUMP_INTR
+#define NLM_F_DUMP_INTR 0x10
+#endif
+#define IFACE_RT_MAX 48
+#define IFACE_RT_NL_BUF 16384
+#define BT10_BHD_ROOT_HANDLE 0xb7200000U
+#define BT10_BHD_LEAF_PARENT 0xb7200001U
 
 #ifdef __arm__
 typedef char diag_cfg_abi[sizeof(CM_CLIENT_TABLE)==20348 ? 1 : -1];
@@ -290,6 +308,44 @@ static int proc_int(const char *path)
 {
     return bdrt_read_proc_int(path);
 }
+static int proc_long(const char *path,long *out_val) __attribute__((noinline));
+static int proc_long(const char *path,long *out_val)
+{
+    if(!path || !out_val || strstr(path,"pktfwd")) return 0;
+    FILE *in=fopen(path,"r");
+    if(!in) return 0;
+    char raw[48];
+    int ok=0;
+    if(fgets(raw,sizeof(raw),in)){
+        char *p=raw, *end=NULL;
+        while(*p==' ' || *p=='\t') p++;
+        errno=0;
+        long v=strtol(p,&end,10);
+        if(!errno && end && end!=p){
+            while(*end==' ' || *end=='\t' || *end=='\r' || *end=='\n') end++;
+            if(*end=='\0'){ *out_val=v; ok=1; }
+        }
+    }
+    fclose(in);
+    return ok;
+}
+static int proc_flags_up(const char *path) __attribute__((noinline));
+static int proc_flags_up(const char *path)
+{
+    if(!path || strstr(path,"pktfwd")) return -1;
+    FILE *in=fopen(path,"r");
+    if(!in) return -1;
+    char raw[48];
+    int res=-1;
+    if(fgets(raw,sizeof(raw),in)){
+        char *end=NULL;
+        errno=0;
+        unsigned long fl=strtoul(raw,&end,0);
+        if(!errno && end && end!=raw) res=((fl & 0x1UL) != 0) ? 1 : 0;
+    }
+    fclose(in);
+    return res;
+}
 static void proc_token(const char *path,char *dst,size_t cap)
 {
     if(!cap) return;
@@ -440,10 +496,18 @@ static int irq_read_row(FILE *in,char *row,size_t row_cap,char *tail,size_t tail
 }
 static void irq_snapshot(FILE *out,int include_budget)
 {
-    if(include_budget)
-        fprintf(out,"NETDEV_BUDGET budget=%d usecs=%d\n",
+    if(include_budget){
+        long backlog=0;
+        char bl_str[24];
+        if(proc_long("/proc/sys/net/core/netdev_max_backlog",&backlog) && backlog>=0)
+            snprintf(bl_str,sizeof(bl_str),"%ld",backlog);
+        else
+            snprintf(bl_str,sizeof(bl_str),"-");
+        fprintf(out,"NETDEV_BUDGET budget=%d usecs=%d max_backlog=%s\n",
                 proc_int("/proc/sys/net/core/netdev_budget"),
-                proc_int("/proc/sys/net/core/netdev_budget_usecs"));
+                proc_int("/proc/sys/net/core/netdev_budget_usecs"),
+                bl_str);
+    }
     FILE *in=fopen("/proc/interrupts","r");
     if(!in){ fputs("IRQ unavailable\n",out); return; }
     char row[512], tail[64];
@@ -456,6 +520,331 @@ static void irq_snapshot(FILE *out,int include_budget)
     }
     if(!shown) fputs("IRQ none_matched\n",out);
     fclose(in);
+}
+
+struct iface_rt_entry {
+    char dev[16];
+    int ifindex;
+    int up;
+    long txqlen;
+    char rps_cpus[64];
+    int has_root;
+    uint32_t root_handle;
+    char qdisc[24];
+    char handle_str[20];
+    int has_leaf;
+    char leaf_kind[24];
+    char leaf_handle_str[20];
+};
+struct iface_rt_work {
+    struct iface_rt_entry ents[IFACE_RT_MAX];
+    struct iface_rt_entry sort_tmp;
+    int n_ents;
+    unsigned qnums[16];
+    char path[192];
+    char raw[48];
+    char tok[32];
+    char kind[24];
+};
+
+static int iface_rt_digits_dots(const char *p,int require_dot) __attribute__((noinline));
+static int iface_rt_digits_dots(const char *p,int require_dot)
+{
+    int dots=0, seg_digits=0;
+    if(!p || *p<'0' || *p>'9') return 0;
+    for(;*p;p++){
+        if(*p>='0' && *p<='9'){ seg_digits++; }
+        else if(*p=='.'){
+            if(!seg_digits) return 0;
+            dots++;
+            seg_digits=0;
+        } else return 0;
+    }
+    if(!seg_digits) return 0;
+    return require_dot ? (dots>=1) : 1;
+}
+
+static int iface_rt_wanted(const char *name) __attribute__((noinline));
+static int iface_rt_wanted(const char *name)
+{
+    if(!name || !*name || strlen(name)>=16) return 0;
+    if(!strncmp(name,"eth",3)) return iface_rt_digits_dots(name+3,0);
+    if(!strncmp(name,"wl",2))  return iface_rt_digits_dots(name+2,0);
+    if(!strncmp(name,"wds",3)) return iface_rt_digits_dots(name+3,1);
+    if(!strncmp(name,"br",2)){
+        const char *p=name+2;
+        if(*p<'0' || *p>'9') return 0;
+        while(*p>='0' && *p<='9') p++;
+        return *p=='\0';
+    }
+    return 0;
+}
+
+static void iface_rt_fmt_handle(uint32_t h,char dst[20]) __attribute__((noinline));
+static void iface_rt_fmt_handle(uint32_t h,char dst[20])
+{
+    unsigned maj=(h>>16)&0xffffU, min=h&0xffffU;
+    if(!min) snprintf(dst,20,"%x:",maj);
+    else snprintf(dst,20,"%x:%x",maj,min);
+}
+
+static void iface_rt_read_rps(struct iface_rt_work *w,struct iface_rt_entry *e) __attribute__((noinline));
+static void iface_rt_read_rps(struct iface_rt_work *w,struct iface_rt_entry *e)
+{
+    snprintf(e->rps_cpus,sizeof(e->rps_cpus),"-");
+    snprintf(w->path,sizeof(w->path),DIAG_SYS_NET "/%.15s/queues",e->dev);
+    DIR *dir=opendir(w->path);
+    if(!dir) return;
+    int nq=0;
+    struct dirent64 *ent;
+    for(int iter=0;iter<64 && nq<16 && (ent=readdir64(dir));iter++){
+        const char *nm=ent->d_name;
+        if(strncmp(nm,"rx-",3) || nm[3]<'0' || nm[3]>'9') continue;
+        unsigned q=0;
+        const char *p=nm+3;
+        int ok=1;
+        while(*p){
+            if(*p<'0' || *p>'9'){ ok=0; break; }
+            q=q*10+(unsigned)(*p-'0');
+            if(q>255){ ok=0; break; }
+            p++;
+        }
+        if(!ok) continue;
+        int dup=0;
+        for(int k=0;k<nq;k++) if(w->qnums[k]==q){ dup=1; break; }
+        if(!dup) w->qnums[nq++]=q;
+    }
+    closedir(dir);
+    if(!nq) return;
+    /* Inline insertion sort by ascending queue index (zero qsort / indirect call). */
+    for(int i=1;i<nq;i++){
+        unsigned key=w->qnums[i];
+        int j=i-1;
+        while(j>=0 && w->qnums[j]>key){
+            w->qnums[j+1]=w->qnums[j];
+            j--;
+        }
+        w->qnums[j+1]=key;
+    }
+    size_t used=0;
+    e->rps_cpus[0]=0;
+    for(int i=0;i<nq;i++){
+        snprintf(w->path,sizeof(w->path),DIAG_SYS_NET "/%.15s/queues/rx-%u/rps_cpus",e->dev,w->qnums[i]);
+        snprintf(w->tok,sizeof(w->tok),"-");
+        FILE *in=fopen(w->path,"r");
+        if(in){
+            if(fgets(w->raw,sizeof(w->raw),in)){
+                const char *p=w->raw;
+                while(*p==' ' || *p=='\t') p++;
+                size_t tl=0;
+                int valid=1;
+                while(*p && *p!='\n' && *p!='\r' && *p!=' ' && *p!='\t'){
+                    unsigned char c=(unsigned char)*p;
+                    if((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')||c==','){
+                        if(tl+1<sizeof(w->tok)) w->tok[tl++]=(char)c;
+                        else { valid=0; break; }
+                    } else { valid=0; break; }
+                    p++;
+                }
+                if(valid && tl>0) w->tok[tl]=0;
+            }
+            fclose(in);
+        }
+        int n=snprintf(e->rps_cpus+used,sizeof(e->rps_cpus)-used,"%s%s",i?",":"",w->tok);
+        if(n<=0 || (size_t)n>=sizeof(e->rps_cpus)-used) break;
+        used+=(size_t)n;
+    }
+    if(!used) snprintf(e->rps_cpus,sizeof(e->rps_cpus),"-");
+}
+
+static void iface_rt_scan_sysfs(struct iface_rt_work *w) __attribute__((noinline));
+static void iface_rt_scan_sysfs(struct iface_rt_work *w)
+{
+    DIR *dir=opendir(DIAG_SYS_NET);
+    if(!dir) return;
+    struct dirent64 *ent;
+    for(int iter=0;iter<256 && w->n_ents<IFACE_RT_MAX && (ent=readdir64(dir));iter++){
+        const char *dev=ent->d_name;
+        if(!iface_rt_wanted(dev)) continue;
+        struct iface_rt_entry *e=&w->ents[w->n_ents];
+        memset(e,0,sizeof(*e));
+        snprintf(e->dev,sizeof(e->dev),"%.15s",dev);
+        long val=0;
+        snprintf(w->path,sizeof(w->path),DIAG_SYS_NET "/%.15s/ifindex",dev);
+        e->ifindex=(proc_long(w->path,&val) && val>0 && val<=0x7fffffffL) ? (int)val : -1;
+        snprintf(w->path,sizeof(w->path),DIAG_SYS_NET "/%.15s/flags",dev);
+        e->up=proc_flags_up(w->path);
+        snprintf(w->path,sizeof(w->path),DIAG_SYS_NET "/%.15s/tx_queue_len",dev);
+        e->txqlen=(proc_long(w->path,&val) && val>=0) ? val : -1;
+        iface_rt_read_rps(w,e);
+        w->n_ents++;
+    }
+    closedir(dir);
+    /* Inline lexicographical insertion sort by dev (zero qsort / indirect call). */
+    for(int i=1;i<w->n_ents;i++){
+        w->sort_tmp=w->ents[i];
+        int j=i-1;
+        while(j>=0 && strcmp(w->ents[j].dev,w->sort_tmp.dev)>0){
+            w->ents[j+1]=w->ents[j];
+            j--;
+        }
+        w->ents[j+1]=w->sort_tmp;
+    }
+}
+
+static int iface_rt_parse_kind(const struct nlmsghdr *nh,const struct tcmsg *tm,char kind[24]) __attribute__((noinline));
+static int iface_rt_parse_kind(const struct nlmsghdr *nh,const struct tcmsg *tm,char kind[24])
+{
+    size_t hdr_len=NLMSG_LENGTH(sizeof(*tm));
+    snprintf(kind,24,"-");
+    if(nh->nlmsg_len<=hdr_len) return 0;
+    int rtalen=(int)(nh->nlmsg_len-hdr_len);
+    const struct rtattr *rta=(const struct rtattr *)((const char *)tm+NLMSG_ALIGN(sizeof(*tm)));
+    for(;rtalen>=(int)sizeof(struct rtattr) && RTA_OK(rta,rtalen);rta=RTA_NEXT(rta,rtalen)){
+        if(rta->rta_len<sizeof(struct rtattr) || rta->rta_len>(unsigned)rtalen) break;
+        if(rta->rta_type!=TCA_KIND) continue;
+        size_t pl=RTA_PAYLOAD(rta);
+        const char *raw=(const char *)RTA_DATA(rta);
+        size_t sl=strnlen(raw,pl);
+        if(!sl || sl>=24) return 0;
+        size_t k=0;
+        for(size_t j=0;j<sl;j++){
+            unsigned char c=(unsigned char)raw[j];
+            if((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.')
+                kind[k++]=(char)c;
+            else { snprintf(kind,24,"-"); return 0; }
+        }
+        kind[k]=0;
+        return k>0;
+    }
+    return 0;
+}
+
+static void iface_rt_query_qdiscs(struct iface_rt_work *w) __attribute__((noinline));
+static void iface_rt_query_qdiscs(struct iface_rt_work *w)
+{
+    if(!w || w->n_ents<=0) return;
+    unsigned char *nlbuf=calloc(1,IFACE_RT_NL_BUF);
+    if(!nlbuf) return;
+    int fd=socket(AF_NETLINK,SOCK_RAW|SOCK_CLOEXEC,NETLINK_ROUTE);
+    if(fd<0){ free(nlbuf); return; }
+    struct timeval tv={.tv_sec=1,.tv_usec=0};
+    setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
+    setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
+    struct sockaddr_nl local;
+    memset(&local,0,sizeof(local));
+    local.nl_family=AF_NETLINK;
+    if(bind(fd,(struct sockaddr *)&local,sizeof(local))<0) goto out;
+
+    struct {
+        struct nlmsghdr nh;
+        struct tcmsg tm;
+    } req;
+    memset(&req,0,sizeof(req));
+    uint32_t seq=(uint32_t)(mono_ms()^(long long)getpid())|1U;
+    req.nh.nlmsg_len=NLMSG_LENGTH(sizeof(req.tm));
+    req.nh.nlmsg_type=RTM_GETQDISC;
+    req.nh.nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP;
+    req.nh.nlmsg_seq=seq;
+    req.tm.tcm_family=AF_UNSPEC;
+
+    struct sockaddr_nl dst;
+    memset(&dst,0,sizeof(dst));
+    dst.nl_family=AF_NETLINK;
+    dst.nl_pid=0;
+    if(sendto(fd,&req,req.nh.nlmsg_len,0,(struct sockaddr *)&dst,sizeof(dst))!=(ssize_t)req.nh.nlmsg_len)
+        goto out;
+
+    long long deadline=mono_ms()+1000;
+    int done=0;
+    for(int iter=0;iter<64 && !done;iter++){
+        if(mono_ms()>=deadline) break;
+        struct sockaddr_nl peer;
+        socklen_t peer_len=sizeof(peer);
+        memset(&peer,0,sizeof(peer));
+        ssize_t n=recvfrom(fd,nlbuf,IFACE_RT_NL_BUF,MSG_TRUNC,(struct sockaddr *)&peer,&peer_len);
+        if(n<0){
+            if(errno==EINTR) continue;
+            break;
+        }
+        if(n==0) break;
+        if(peer_len<(socklen_t)sizeof(peer) || peer.nl_family!=AF_NETLINK || peer.nl_pid!=0)
+            continue;
+        size_t avail=(size_t)n>IFACE_RT_NL_BUF ? IFACE_RT_NL_BUF : (size_t)n;
+        const struct nlmsghdr *nh=(const struct nlmsghdr *)nlbuf;
+        size_t rem=avail;
+        while(rem>=sizeof(struct nlmsghdr) && NLMSG_OK(nh,rem)){
+            if(nh->nlmsg_len<sizeof(struct nlmsghdr) || nh->nlmsg_len>rem) break;
+            if(nh->nlmsg_seq!=seq){
+                nh=NLMSG_NEXT(nh,rem);
+                continue;
+            }
+            if(nh->nlmsg_flags & NLM_F_DUMP_INTR){ done=1; break; }
+            if(nh->nlmsg_type==NLMSG_DONE || nh->nlmsg_type==NLMSG_ERROR){ done=1; break; }
+            if(nh->nlmsg_type==RTM_NEWQDISC && nh->nlmsg_len>=NLMSG_LENGTH(sizeof(struct tcmsg))){
+                const struct tcmsg *tm=(const struct tcmsg *)NLMSG_DATA(nh);
+                if(tm->tcm_ifindex>0 && tm->tcm_parent!=TC_H_INGRESS &&
+                   (tm->tcm_parent==TC_H_ROOT || tm->tcm_parent==BT10_BHD_LEAF_PARENT)){
+                    for(int i=0;i<w->n_ents;i++){
+                        struct iface_rt_entry *e=&w->ents[i];
+                        if(e->ifindex!=tm->tcm_ifindex) continue;
+                        int kind_ok=iface_rt_parse_kind(nh,tm,w->kind);
+                        if(tm->tcm_parent==TC_H_ROOT){
+                            e->has_root=1;
+                            e->root_handle=tm->tcm_handle;
+                            snprintf(e->qdisc,sizeof(e->qdisc),"%s",kind_ok?w->kind:"-");
+                            iface_rt_fmt_handle(tm->tcm_handle,e->handle_str);
+                        } else if(kind_ok){
+                            e->has_leaf=1;
+                            snprintf(e->leaf_kind,sizeof(e->leaf_kind),"%s",w->kind);
+                            iface_rt_fmt_handle(tm->tcm_handle,e->leaf_handle_str);
+                        }
+                        break;
+                    }
+                }
+            }
+            nh=NLMSG_NEXT(nh,rem);
+        }
+    }
+out:
+    close(fd);
+    free(nlbuf);
+}
+
+static void sched_rt_snapshot(FILE *out) __attribute__((noinline));
+static void sched_rt_snapshot(FILE *out)
+{
+    long period=0, runtime=0;
+    char p_str[24], r_str[24];
+    if(proc_long("/proc/sys/kernel/sched_rt_period_us",&period))
+        snprintf(p_str,sizeof(p_str),"%ld",period);
+    else
+        snprintf(p_str,sizeof(p_str),"-");
+    if(proc_long("/proc/sys/kernel/sched_rt_runtime_us",&runtime))
+        snprintf(r_str,sizeof(r_str),"%ld",runtime);
+    else
+        snprintf(r_str,sizeof(r_str),"-");
+    fprintf(out,"SCHED_RT period_us=%s runtime_us=%s\n",p_str,r_str);
+}
+
+static void iface_rt_snapshot(FILE *out) __attribute__((noinline));
+static void iface_rt_snapshot(FILE *out)
+{
+    struct iface_rt_work *w=calloc(1,sizeof(*w));
+    if(!w) return;
+    iface_rt_scan_sysfs(w);
+    iface_rt_query_qdiscs(w);
+    for(int i=0;i<w->n_ents;i++){
+        const struct iface_rt_entry *e=&w->ents[i];
+        fprintf(out,"IFACE_RT dev=%s ifindex=%d up=%d txqlen=%ld rps_cpus=%s qdisc=%s handle=%s",
+                e->dev,e->ifindex,e->up,e->txqlen,e->rps_cpus,
+                e->has_root?e->qdisc:"-",
+                e->has_root?e->handle_str:"-");
+        if(e->has_root && e->root_handle==BT10_BHD_ROOT_HANDLE && e->has_leaf)
+            fprintf(out," leaf=%s@%s",e->leaf_kind,e->leaf_handle_str);
+        fputc('\n',out);
+    }
+    free(w);
 }
 
 static void configuration(FILE *out)
@@ -496,6 +885,8 @@ static void configuration(FILE *out)
     }
     fputc('\n',out);
     bt10_diag_runtime(out);
+    sched_rt_snapshot(out);
+    iface_rt_snapshot(out);
 }
 
 struct cpu_sample {
@@ -1061,6 +1452,74 @@ static void expire(int fd,const char *job)
     }
 }
 
+static int bt10_sync_mumimo_pass(int force) __attribute__((noinline));
+static int bt10_sync_mumimo_pass(int force)
+{
+    char spec[192];
+    if(!bt10_mu_cap_eligible()) return 0;
+    if(!bt10_mu_build_cap_spec(spec,sizeof(spec))) return 0;
+    struct bt10_mu_node *nodes=calloc(CFG_CLIENT_NUM,sizeof(*nodes));
+    struct bt10_mu_state *old_st=calloc(1,sizeof(*old_st));
+    struct bt10_mu_state *new_st=calloc(1,sizeof(*new_st));
+    if(!nodes || !old_st || !new_st){
+        free(nodes); free(old_st); free(new_st);
+        return 0;
+    }
+    int n_nodes=bt10_mu_collect_online_res(nodes,CFG_CLIENT_NUM);
+    if(n_nodes<=0){
+        unlink(BT10_MUMIMO_STATE_FILE);
+        free(nodes); free(old_st); free(new_st);
+        return 0;
+    }
+    int have_old=!force && bt10_mu_load_state(old_st);
+    snprintf(new_st->spec,sizeof(new_st->spec),"%s",spec);
+    long long now_s=bt10_mu_mono_sec();
+    for(int i=0;i<n_nodes && new_st->count<CFG_CLIENT_NUM;i++){
+        struct bt10_mu_state_entry *dst=&new_st->entries[new_st->count++];
+        int prev_ok=0;
+        long long prev_ts=0;
+        memcpy(dst->mac,nodes[i].mac,18);
+        snprintf(dst->ip_str,sizeof(dst->ip_str),"%s",nodes[i].ip_str);
+        snprintf(dst->fwver,sizeof(dst->fwver),"%s",nodes[i].fwver);
+        if(have_old && bt10_mu_entry_fresh(old_st,spec,&nodes[i],now_s,&prev_ok,&prev_ts)){
+            dst->ok=prev_ok;
+            dst->mono_s=prev_ts;
+            continue;
+        }
+        int applied=0;
+        int rc=diag_peer_sync_mumimo(nodes[i].mac,nodes[i].ip,spec,&applied);
+        dst->ok=(rc>=0);
+        dst->mono_s=bt10_mu_mono_sec();
+    }
+    bt10_mu_save_state(new_st);
+    free(nodes);
+    free(old_st);
+    free(new_st);
+    return 1;
+}
+
+static int bt10_sync_mumimo_worker(int force) __attribute__((noinline));
+static int bt10_sync_mumimo_worker(int force)
+{
+    int lock_fd=open(BT10_MUMIMO_LOCK_FILE,O_CREAT|O_NOFOLLOW|O_CLOEXEC|O_RDWR,0600);
+    if(lock_fd<0 || flock(lock_fd,LOCK_EX|LOCK_NB)){
+        if(lock_fd>=0) close(lock_fd);
+        return 0;
+    }
+    int cur_force=force;
+    for(int pass=0;pass<2;pass++){
+        unlink(BT10_MUMIMO_DIRTY_FILE);
+        bt10_sync_mumimo_pass(cur_force);
+        if(pass==0 && !access(BT10_MUMIMO_DIRTY_FILE,F_OK)){
+            cur_force=1;
+            continue;
+        }
+        break;
+    }
+    close(lock_fd);
+    return 0;
+}
+
 int main(int argc,char **argv)
 {
     char mac[18];
@@ -1075,6 +1534,23 @@ int main(int argc,char **argv)
         signal(SIGTERM,SIG_DFL);
         alarm(0);
         return diag_peer_daemon();
+    }
+    if((argc==2 && !strcmp(argv[1],"--sync-mumimo")) ||
+       (argc==3 && !strcmp(argv[1],"--sync-mumimo") && !strcmp(argv[2],"--force"))){
+        umask(077);
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK,&empty,NULL);
+        signal(SIGALRM,SIG_DFL);
+        signal(SIGTERM,SIG_DFL);
+        alarm(45);
+        int sink=open("/dev/null",O_RDWR);
+        if(sink>=0){
+            dup2(sink,STDIN_FILENO);
+            dup2(sink,STDOUT_FILENO);
+            dup2(sink,STDERR_FILENO);
+            if(sink>2) close(sink);
+        }
+        return bt10_sync_mumimo_worker(argc==3);
     }
     if((argc!=3 && argc!=4) || !bt10_probe_mac(argv[1],mac) || strcmp(mac,argv[1]) ||
        !bt10_diag_job(argv[2])) return 2;
