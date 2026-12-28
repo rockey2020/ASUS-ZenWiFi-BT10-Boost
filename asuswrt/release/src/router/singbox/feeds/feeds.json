@@ -1,13 +1,13 @@
 {
-  "revision": 6,
+  "revision": 7,
   "files": {
     "dw-cn.srs": {
       "size": 427344,
       "sha256": "56faad526591854d3edfa8c5eb9eb8cb7042e9e0b0b036b26ed687362c0b4efc"
     },
     "dw-cnip.srs": {
-      "size": 38645,
-      "sha256": "c7740bd09c7deae153bc937c6b0b7ee19526432f83b33951fca51cafdfd16e88"
+      "size": 38733,
+      "sha256": "e9c7ee6878e67fde20138f95420a12c2ef04e6d834f6a937d2d59abfc90d3b0f"
     },
     "dw-proxy.srs": {
       "size": 155394,
