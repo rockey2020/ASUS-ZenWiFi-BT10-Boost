@@ -1504,30 +1504,20 @@ bt10_set_wifi_rps()
         [ "${#dev}" -ge 3 ] && [ "${#dev}" -le 15 ] || continue
         rps_mask=""
         case "$dev" in
-            wl0) rps_mask=8 ;;
-            wl1) rps_mask=c ;;
-            wl2) rps_mask=9 ;;
+            wl0|wl1|wl2) rps_mask=8 ;;
             wl0.*|wl1.*|wl2.*)
                 suf="${dev#*.}"
                 case "$suf" in
                     ''|*[!0-9]*) continue ;;
                 esac
-                case "$dev" in
-                    wl0.*) rps_mask=8 ;;
-                    wl1.*) rps_mask=c ;;
-                    wl2.*) rps_mask=9 ;;
-                esac
+                rps_mask=8
                 ;;
             wds0.*|wds1.*|wds2.*)
                 suf="${dev#*.}"
                 case "$suf" in
                     ''|.*|*.|*..*|*[!0-9.]*) continue ;;
                 esac
-                case "$dev" in
-                    wds0.*) rps_mask=8 ;;
-                    wds1.*) rps_mask=c ;;
-                    wds2.*) rps_mask=9 ;;
-                esac
+                rps_mask=8
                 ;;
             *) continue ;;
         esac
@@ -1569,11 +1559,7 @@ set_default_affinity_priority_xBow()
 
         # /* bind WLAN processes to CPU{x} */
         affinity=$((1 << cpu))
-        if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
-            priority=4
-        else
-            priority=5
-        fi
+        priority=5
         for ctl_item in $WLDRV_PROC_LIST
         do
             proc_name=$(get_process_name $ctl_item $radio);

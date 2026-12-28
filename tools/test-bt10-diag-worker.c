@@ -39,8 +39,10 @@ static char *test_wl0_ifname;
 static char *test_wl_pktfwd, *test_dhd_pktfwd;
 static char *test_taf_nv[3];
 static const char *test_nv_radio[3];
-static const char *test_nv_acs_dfs, *test_nv_psc6g;
+static const char *test_nv_acs_dfs, *test_nv_psc6g, *test_nv_acsd_ctrl, *test_nv_acs_ifnames;
 static const char *test_nv_user_rssi[3], *test_nv_wl_acs_dfs[3];
+static const char *test_nv_wl_acs_cs[3], *test_nv_wl_acs_ci[3], *test_nv_wl_acs_txfail[3];
+static const char *test_nv_wl_acs_bgdfs_enab[3], *test_nv_wl_acs_bgdfs_ahead[3], *test_nv_wl_acs_boot_only[3];
 static int test_re_standby_1a;
 static char *test_nv_wl_ifnames, *test_nv_wl_vifs[3], *test_nv_sta_phy;
 static const char *test_nv_re_mode, *test_nv_mlo_map, *test_nv_amas_ifname, *test_nv_sta_ifnames;
@@ -168,12 +170,23 @@ char *nvram_get(const char *name)
     if(!strcmp(name,"wl2_radio")) return (char *)test_nv_radio[2];
     if(!strcmp(name,"acs_dfs")) return (char *)test_nv_acs_dfs;
     if(!strcmp(name,"psc6g")) return (char *)test_nv_psc6g;
+    if(!strcmp(name,"acsd_ctrl")) return (char *)test_nv_acsd_ctrl;
+    if(!strcmp(name,"acs_ifnames")) return (char *)test_nv_acs_ifnames;
     if(!strcmp(name,"wl0_user_rssi")) return (char *)test_nv_user_rssi[0];
     if(!strcmp(name,"wl1_user_rssi")) return (char *)test_nv_user_rssi[1];
     if(!strcmp(name,"wl2_user_rssi")) return (char *)test_nv_user_rssi[2];
     if(!strcmp(name,"wl0_acs_dfs")) return (char *)test_nv_wl_acs_dfs[0];
     if(!strcmp(name,"wl1_acs_dfs")) return (char *)test_nv_wl_acs_dfs[1];
     if(!strcmp(name,"wl2_acs_dfs")) return (char *)test_nv_wl_acs_dfs[2];
+    for(int u=0;u<3;u++){
+        char k[40];
+        snprintf(k,sizeof(k),"wl%d_acs_cs_scan_timer",u); if(!strcmp(name,k)) return (char *)test_nv_wl_acs_cs[u];
+        snprintf(k,sizeof(k),"wl%d_acs_ci_scan_timeout",u); if(!strcmp(name,k)) return (char *)test_nv_wl_acs_ci[u];
+        snprintf(k,sizeof(k),"wl%d_acs_ignore_txfail",u); if(!strcmp(name,k)) return (char *)test_nv_wl_acs_txfail[u];
+        snprintf(k,sizeof(k),"wl%d_acs_bgdfs_enab",u); if(!strcmp(name,k)) return (char *)test_nv_wl_acs_bgdfs_enab[u];
+        snprintf(k,sizeof(k),"wl%d_acs_bgdfs_ahead",u); if(!strcmp(name,k)) return (char *)test_nv_wl_acs_bgdfs_ahead[u];
+        snprintf(k,sizeof(k),"wl%d_acs_boot_only",u); if(!strcmp(name,k)) return (char *)test_nv_wl_acs_boot_only[u];
+    }
     for(size_t i=0;i<sizeof(test_nv_modes)/sizeof(test_nv_modes[0]);i++){
         if(!test_nv_modes[i].dev) continue;
         char k[32];
@@ -586,9 +599,13 @@ static void reset_case(void)
     test_wl_pktfwd=test_dhd_pktfwd=NULL;
     test_taf_nv[0]=test_taf_nv[1]=test_taf_nv[2]=NULL;
     test_nv_radio[0]=test_nv_radio[1]=test_nv_radio[2]=NULL;
-    test_nv_acs_dfs=test_nv_psc6g=NULL;
+    test_nv_acs_dfs=test_nv_psc6g=test_nv_acsd_ctrl=test_nv_acs_ifnames=NULL;
     test_nv_user_rssi[0]=test_nv_user_rssi[1]=test_nv_user_rssi[2]=NULL;
     test_nv_wl_acs_dfs[0]=test_nv_wl_acs_dfs[1]=test_nv_wl_acs_dfs[2]=NULL;
+    for(int u=0;u<3;u++){
+        test_nv_wl_acs_cs[u]=test_nv_wl_acs_ci[u]=test_nv_wl_acs_txfail[u]=NULL;
+        test_nv_wl_acs_bgdfs_enab[u]=test_nv_wl_acs_bgdfs_ahead[u]=test_nv_wl_acs_boot_only[u]=NULL;
+    }
     test_re_standby_1a=0;
     test_nv_wl_ifnames=test_nv_wl_vifs[0]=test_nv_wl_vifs[1]=test_nv_wl_vifs[2]=test_nv_sta_phy=NULL;
     test_nv_re_mode=test_nv_mlo_map=test_nv_amas_ifname=test_nv_sta_ifnames=NULL;
@@ -1917,8 +1934,13 @@ int main(void)
             test_nv_wl_ifnames="wl0 wl1 wl2";
             test_nv_wl_vifs[0]="wl0.1";
             test_nv_acs_dfs="1"; test_nv_psc6g="1";
+            test_nv_acsd_ctrl="0"; test_nv_acs_ifnames="wl1 wl0";
             test_nv_user_rssi[0]="-70"; test_nv_user_rssi[1]="-65"; test_nv_user_rssi[2]="0";
             test_nv_wl_acs_dfs[0]="2"; test_nv_wl_acs_dfs[1]="1"; test_nv_wl_acs_dfs[2]="0";
+            for(int u=0;u<3;u++){
+                test_nv_wl_acs_cs[u]="0"; test_nv_wl_acs_ci[u]="0"; test_nv_wl_acs_txfail[u]="1";
+                test_nv_wl_acs_bgdfs_enab[u]="0"; test_nv_wl_acs_bgdfs_ahead[u]="0"; test_nv_wl_acs_boot_only[u]="0";
+            }
             memcpy(table.sta5g[1],candidate(1).octet,6);
             memcpy(table.sta2g[1],candidate(2).octet,6);
             memcpy(table.pap6g[1],key(60).octet,6);
@@ -1928,10 +1950,13 @@ int main(void)
             o=bt10_diag_read();
             assert(o && !strcmp(value(o,"state"),"done"));
             const char *rep=value(o,"report");
-            assert(strstr(rep," acs_dfs=1 psc6g=1") &&
+            assert(strstr(rep," acs_dfs=1 psc6g=1 acsd_ctrl=0 acs_ifnames=wl1 wl0") &&
                    strstr(rep," wl0_user_rssi=-70 wl0_acs_dfs=2 ") &&
                    strstr(rep," wl1_user_rssi=-65 wl1_acs_dfs=1 ") &&
                    strstr(rep," wl2_user_rssi=0 wl2_acs_dfs=0 ") &&
+                   strstr(rep," wl0_acs_cs_scan_timer=0 wl0_acs_ci_scan_timeout=0 wl0_acs_ignore_txfail=1 wl0_acs_bgdfs_enab=0 wl0_acs_bgdfs_ahead=0 wl0_acs_boot_only=0") &&
+                   strstr(rep," wl1_acs_cs_scan_timer=0 wl1_acs_ci_scan_timeout=0 wl1_acs_ignore_txfail=1 wl1_acs_bgdfs_enab=0 wl1_acs_bgdfs_ahead=0 wl1_acs_boot_only=0") &&
+                   strstr(rep," wl2_acs_cs_scan_timer=0 wl2_acs_ci_scan_timeout=0 wl2_acs_ignore_txfail=1 wl2_acs_bgdfs_enab=0 wl2_acs_bgdfs_ahead=0 wl2_acs_boot_only=0") &&
                    !strstr(rep,"_roam_rssi=") && !strstr(rep,"wl0_dfs=") &&
                    !strstr(rep,"wl1_dfs=") && !strstr(rep,"wl2_dfs=") &&
                    strstr(rep,"RADIO done GETs=") && strstr(rep," partial=0\n"));

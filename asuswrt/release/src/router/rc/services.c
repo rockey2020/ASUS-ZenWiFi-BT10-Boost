@@ -6351,27 +6351,27 @@ int no_need_acsd()
 #if defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
 static void bt10_acsd_guard(void)
 {
+	static const struct {
+		const char *suffix;
+		const char *want;
+	} rules[] = {
+		{ "acs_ignore_txfail", "1" },
+		{ "acs_cs_scan_timer", "0" },
+		{ "acs_ci_scan_timeout", "0" },
+		{ "acs_bgdfs_enab", "0" },
+		{ "acs_bgdfs_ahead", "0" },
+	};
 	char key[40];
-	const char *v;
-	unsigned u;
+	unsigned u, i;
 
 	if (nvram_match("acsd_ctrl", "1"))
 		return;
 	for (u = 0; u < 3; u++) {
-		snprintf(key, sizeof(key), "wl%u_acs_ignore_txfail", u);
-		v = nvram_get(key);
-		if (!v || !v[0] || strcmp(v, "0") == 0)
-			nvram_set(key, "1");
-
-		snprintf(key, sizeof(key), "wl%u_acs_cs_scan_timer", u);
-		v = nvram_get(key);
-		if (!v || !v[0] || strcmp(v, "900") == 0)
-			nvram_set(key, "0");
-
-		snprintf(key, sizeof(key), "wl%u_acs_ci_scan_timeout", u);
-		v = nvram_get(key);
-		if (!v || !v[0] || strcmp(v, "300") == 0 || strcmp(v, "900") == 0)
-			nvram_set(key, "0");
+		for (i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+			snprintf(key, sizeof(key), "wl%u_%s", u, rules[i].suffix);
+			if (!nvram_match(key, rules[i].want))
+				nvram_set(key, rules[i].want);
+		}
 	}
 }
 

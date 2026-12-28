@@ -405,16 +405,21 @@ getPidByName() {
 extra_cpu_for_xBow
 [ "$extra_cpu_affinity" = 4 ] && [ "$xbow_fwq_unit" = 1 ] || exit 16
 
-# Verify [P1-1] + [2026.16] WLDRV_PROC_LIST & dhd_rxf bind CPU + RT prio 4 on BT10 4-core
-# (strictly below ksoftirqd/bcmsw_rx prio 5, above xbow_fwq/stq prio 1), and non-BT10 stays 5.
+# Verify [2026.17] WLDRV_PROC_LIST & dhd_rxf bind CPU + RT prio 5 on BT10 4-core
+# (eliminating priority inversion vs RR 5 threads while RPS isolates Wi-Fi NET_RX to CPU3),
+# xbow_fwq stays prio 1, and non-BT10 also stays prio 5.
 (
     WLDRV_PROC_LIST="dhd wl"
+    PLTDRV_PROC_CPU_LIST="xbow_fwq"
     getPidByName() {
         case "$1" in
             dhd0_dpc) echo 1100 ;;
             dhd_rxf) echo 4321 ;;
             wl1-kthrd) echo 1101 ;;
             wl2-kthrd) echo 1102 ;;
+            xbow_wlan_0_fwq) echo 1200 ;;
+            xbow_wlan_1_fwq) echo 1201 ;;
+            xbow_wlan_2_fwq) echo 1202 ;;
             *) echo 0 ;;
         esac
     }
@@ -424,7 +429,7 @@ extra_cpu_for_xBow
     set_default_affinity_priority_xBow
     wait
 )
-[ "$(cat proc_log)" = "$(printf 'aff:dhd0_dpc:1100:2\nprio:dhd0_dpc:1100:4\naff:dhd_rxf:4321:2\nprio:dhd_rxf:4321:4\naff:wl1-kthrd:1101:4\nprio:wl1-kthrd:1101:4\naff:wl2-kthrd:1102:1\nprio:wl2-kthrd:1102:4')" ] || exit 17
+[ "$(cat proc_log)" = "$(printf 'aff:dhd0_dpc:1100:2\nprio:dhd0_dpc:1100:5\naff:dhd_rxf:4321:2\nprio:dhd_rxf:4321:5\naff:xbow_wlan_0_fwq:1200:2\nprio:xbow_wlan_0_fwq:1200:1\naff:wl1-kthrd:1101:4\nprio:wl1-kthrd:1101:5\naff:xbow_wlan_1_fwq:1201:4\nprio:xbow_wlan_1_fwq:1201:1\naff:wl2-kthrd:1102:1\nprio:wl2-kthrd:1102:5\naff:xbow_wlan_2_fwq:1202:1\nprio:xbow_wlan_2_fwq:1202:1')" ] || exit 17
 
 # Verify non-BT10 keeps priority=5 and skips bt10_set_wifi_rps
 (
@@ -439,20 +444,20 @@ extra_cpu_for_xBow
 )
 [ "$(cat proc_other)" = "$(printf 'aff:wl1-kthrd:2201:4\nprio:wl1-kthrd:2201:5')" ] || exit 60
 
-# Verify bt10_set_wifi_rps writes 8/c/9 for strict whitelist wl[0-2], wl[0-2].<digits>,
+# Verify bt10_set_wifi_rps writes pure CPU3 (8) for strict whitelist wl[0-2], wl[0-2].<digits>,
 # wds[0-2].<digits>[.<digits>] and strictly rejects malformed / oversized / injection names
 [ "$(cat net/wl0/queues/rx-0/rps_cpus)" = "8" ] || exit 61
 [ "$(cat net/wl0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 62
 [ "$(cat net/wds0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 80
 [ "$(cat net/wds0.0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 63
-[ "$(cat net/wl1/queues/rx-0/rps_cpus)" = "c" ] || exit 64
-[ "$(cat net/wl1.1/queues/rx-0/rps_cpus)" = "c" ] || exit 65
-[ "$(cat net/wds1.1/queues/rx-0/rps_cpus)" = "c" ] || exit 81
-[ "$(cat net/wds1.0.1/queues/rx-0/rps_cpus)" = "c" ] || exit 66
-[ "$(cat net/wl2/queues/rx-0/rps_cpus)" = "9" ] || exit 67
-[ "$(cat net/wl2.1/queues/rx-0/rps_cpus)" = "9" ] || exit 68
-[ "$(cat net/wds2.1/queues/rx-0/rps_cpus)" = "9" ] || exit 82
-[ "$(cat net/wds2.0.1/queues/rx-0/rps_cpus)" = "9" ] || exit 69
+[ "$(cat net/wl1/queues/rx-0/rps_cpus)" = "8" ] || exit 64
+[ "$(cat net/wl1.1/queues/rx-0/rps_cpus)" = "8" ] || exit 65
+[ "$(cat net/wds1.1/queues/rx-0/rps_cpus)" = "8" ] || exit 81
+[ "$(cat net/wds1.0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 66
+[ "$(cat net/wl2/queues/rx-0/rps_cpus)" = "8" ] || exit 67
+[ "$(cat net/wl2.1/queues/rx-0/rps_cpus)" = "8" ] || exit 68
+[ "$(cat net/wds2.1/queues/rx-0/rps_cpus)" = "8" ] || exit 82
+[ "$(cat net/wds2.0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 69
 for bad_dev in eth0 wl3 wl0foo "wl0." "wds0." "wl0.abc" wl00foo wl10 wl00 wds0 wds00 wds10 \
     "wl0.1abc" "wl0..1" "wl0.1.2" "wds0.0." "wds0..1" "wl0.1;touch _pwn" \
     "wl0.111111111111111111111111111111111111111111111111111111111111"; do
@@ -692,8 +697,8 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
 
     def test_lan_rps_and_pspretend(self):
         lan = (ROOT / "asuswrt/release/src/router/rc/lan.c").read_text(encoding="latin1")
-        self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget", "384", 0, 0);', lan)
-        self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget_usecs", "2000", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);', lan)
         self.assertIn('f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);', lan)
         self.assertEqual(lan.count("bt10_vif_pspretend(ifname, unit, subunit);"), 2)
         self.assertEqual(lan.count("bt10_apply_all_wifi_rps();"), 3)
@@ -802,11 +807,11 @@ static void assert_rps(const char *dev, const char *expect) {
     assert(!strcmp(buf, expect));
 }
 int main(void) {
-    /* 1. RPS mapping + strict whitelist rejection (3A P2-1 & 3B DEF-01/02) */
+    /* 1. RPS pure-CPU3 mapping + strict whitelist rejection (3A P2-1 & 3B DEF-01/02 & 2026.17) */
     bt10_apply_all_wifi_rps();
     assert_rps("wl0", "8"); assert_rps("wl0.1", "8"); assert_rps("wds0.1", "8"); assert_rps("wds0.0.1", "8");
-    assert_rps("wl1", "c"); assert_rps("wl1.1", "c"); assert_rps("wds1.1", "c"); assert_rps("wds1.0.1", "c");
-    assert_rps("wl2", "9"); assert_rps("wl2.1", "9"); assert_rps("wds2.1", "9"); assert_rps("wds2.0.1", "9");
+    assert_rps("wl1", "8"); assert_rps("wl1.1", "8"); assert_rps("wds1.1", "8"); assert_rps("wds1.0.1", "8");
+    assert_rps("wl2", "8"); assert_rps("wl2.1", "8"); assert_rps("wds2.1", "8"); assert_rps("wds2.0.1", "8");
     static const char *const bad_devs[] = {
         "eth0", "wl3", "wl0foo", "wds0bar",
         "wl0.", "wds0.", "wl0.abc", "wl00foo", "wl10", "wl00",

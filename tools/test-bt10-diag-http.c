@@ -277,6 +277,101 @@ int main(void)
 	post(STATUS, query, "expired");
 	json_object_put(post(START, FORM, NULL));
 	assert(calls == 4);
-	puts("PASS diagnostic CGI origin/port/POST, session, node, job, lock race, atomic JSON, report size, privacy, expiry");
+
+	/* [2026.17] Client &req=<32hex> lockless idempotency, peer binding & strict validation */
+	{
+		const char *req1 = "abcdef0123456789abcdef0123456789";
+		const char *req2 = "11112222333344445555666677778888";
+		char start_enc[96], start_rev[96], start_alt[96], bad[128], adopted[33];
+		/* 69-byte %3A-encoded form (matches jQuery $.ajax({node, req}) wire format) */
+		snprintf(start_enc, sizeof(start_enc), "%s&req=%s", FORM, req1);
+		assert(strlen(start_enc) == 69);
+		snprintf(start_rev, sizeof(start_rev), "req=%s&%s", req1, FORM);
+		snprintf(start_alt, sizeof(start_alt), "%s&req=%s", ALT, req1);
+		/* Reject malformed, uppercase, short, duplicate, trailing-&, unknown keys */
+		snprintf(bad, sizeof(bad), "%s&req=", FORM); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=ABCDEF0123456789abcdef0123456789", FORM); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=abcdef0123456789", FORM); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=%s&req=%s", FORM, req1, req1); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=%s&%s", FORM, req1, ALT); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=%s&foo=bar", FORM, req1); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=%s&", FORM, req1); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "&req=%s&%s", req1, FORM); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "req=%s", req1); post(START, bad, "invalid");
+		/* Failed _eval must not populate bt10_diag_last_req */
+		tick = 320; clients.reportStartTime[1] = 315; clients.reportStartTime[2] = 315;
+		source = "192.168.8.10";
+		fail = 1; post(START, start_enc, "unavailable"); fail = 0;
+		assert(calls == 5 && !bt10_diag_read());
+		/* Start with 69-byte node=...&req=... -> server-generated job != req1 */
+		o = post(START, start_enc, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), token) && strcmp(token, req1) != 0);
+		strcpy(adopted, token);
+		json_object_put(o);
+		/* Hold BT10_DIAG_LOCK to prove retry adoption is completely lockless */
+		fd = open(BT10_DIAG_LOCK, O_RDWR);
+		assert(fd >= 0 && !flock(fd, LOCK_EX|LOCK_NB));
+		/* Same peer + same node + same req (both param orders) -> adopts while "running" */
+		o = post(START, start_enc, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		o = post(START, start_rev, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		/* Legacy no-req start still gets "busy" while running/locked */
+		post(START, FORM, "busy");
+		/* Different peer IP or missing peer MUST NOT adopt -> "busy" while locked */
+		source = "192.168.8.11"; post(START, start_enc, "busy");
+		source = NULL; post(START, start_enc, "busy");
+		source = "192.168.8.10";
+		/* Different node with same req & peer MUST NOT adopt -> "busy" while locked */
+		post(START, start_alt, "busy");
+		/* Different req with same node & peer MUST NOT adopt -> "busy" while locked */
+		snprintf(bad, sizeof(bad), "%s&req=%s", FORM, req2);
+		post(START, bad, "busy");
+		/* Adopts seamlessly in "done" and "partial" states too (even while lock held) */
+		assert(bt10_diag_write(NODE, adopted, "done", 3, "CAP\nPEER state=done reason=ok\n", tick));
+		o = post(START, start_enc, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		assert(bt10_diag_write(NODE, adopted, "partial", 2, "CAP\nPEER state=partial reason=ok\n", tick));
+		o = post(START, start_enc, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		/* "error" state MUST NOT adopt -> once lock released, starts a fresh job */
+		assert(bt10_diag_write(NODE, adopted, "error", 1, NULL, tick));
+		close(fd);
+		o = post(START, start_enc, NULL);
+		assert(calls == 7 && strcmp(bt10_diag_str(o, "job"), adopted) != 0);
+		strcpy(adopted, token);
+		json_object_put(o);
+		/* Expired snapshot MUST NOT adopt -> starts a fresh job */
+		tick = 400; clients.reportStartTime[1] = 395;
+		o = post(START, start_enc, NULL);
+		assert(calls == 8 && strcmp(bt10_diag_str(o, "job"), adopted) != 0);
+		strcpy(adopted, token);
+		json_object_put(o);
+		/* Legacy no-req launch clears bt10_diag_last_req so stale req1 cannot adopt */
+		tick = 460; clients.reportStartTime[1] = 455;
+		o = post(START, FORM, NULL);
+		assert(calls == 9 && strcmp(bt10_diag_str(o, "job"), adopted) != 0);
+		json_object_put(o);
+		post(START, start_enc, "busy");
+		/* Peerless unit-test context (source == NULL on both start and retry) adopts cleanly,
+		 * while a subsequent LAN peer request cannot adopt a peerless cache entry. */
+		tick = 520; clients.reportStartTime[1] = 515;
+		source = NULL;
+		snprintf(bad, sizeof(bad), "%s&req=%s", FORM, req2);
+		o = post(START, bad, NULL);
+		assert(calls == 10);
+		strcpy(adopted, token);
+		json_object_put(o);
+		o = post(START, bad, NULL);
+		assert(calls == 10 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		source = "192.168.8.10";
+		post(START, bad, "busy");
+	}
+	puts("PASS diagnostic CGI origin/port/POST, session, node, job, lock race, atomic JSON, report size, privacy, expiry, and &req idempotency");
 	return 0;
 }

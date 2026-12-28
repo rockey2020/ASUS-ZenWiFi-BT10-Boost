@@ -449,11 +449,13 @@ static void configuration(FILE *out)
         "sh_algo_anchor_band","sh_algo_cycle_ms","sh_algo_min_cnt","sh_algo_min_cycle",
         "sh_algo_txop_lo","sh_algo_txop_hi","sh_algo_retry","bt10_bh_qos","qos_enable",
         "qos_type","qos_ibw","qos_obw","ctf_disable","fc_disable","runner_disable",
-        "acs_dfs","psc6g",NULL};
+        "acs_dfs","psc6g","acsd_ctrl","acs_ifnames",NULL};
     static const char *const wl[]={
         "radio","ifname","chanspec","bw","bw_160","bw_320","nmode_x","11ax","11be",
         "dtim","bcn","wme","wme_apsd","ampdu","amsdu","txbf","mumimo","ofdma",
-        "atf","twt","txpower","frameburst","user_rssi","acs_dfs","reg_mode","country_code",NULL};
+        "atf","twt","txpower","frameburst","user_rssi","acs_dfs","reg_mode","country_code",
+        "acs_cs_scan_timer","acs_ci_scan_timeout","acs_ignore_txfail",
+        "acs_bgdfs_enab","acs_bgdfs_ahead","acs_boot_only",NULL};
     struct utsname u;
     if(!uname(&u)) fprintf(out,"SYSTEM kernel=%s arch=%s\n",u.release,u.machine);
     fprintf(out,"ACCEL archer_module=%d pktflow_module=%d module_presence_only=1\n",

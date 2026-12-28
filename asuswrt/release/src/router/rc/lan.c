@@ -553,13 +553,13 @@ static void bt10_apply_wifi_rps(const char *ifname)
 	if (ifname[0] == 'w' && ifname[1] == 'l' &&
 	    ifname[2] >= '0' && ifname[2] <= '2') {
 		if (len == 3) {
-			mask = (ifname[2] == '0') ? "8" : (ifname[2] == '1') ? "c" : "9";
+			mask = "8";
 		} else if (ifname[3] == '.' && ifname[4] != '\0') {
 			for (i = 4; i < len; i++) {
 				if (ifname[i] < '0' || ifname[i] > '9')
 					return;
 			}
-			mask = (ifname[2] == '0') ? "8" : (ifname[2] == '1') ? "c" : "9";
+			mask = "8";
 		}
 	} else if (len >= 6 && ifname[0] == 'w' && ifname[1] == 'd' &&
 		   ifname[2] == 's' && ifname[3] >= '0' && ifname[3] <= '2' &&
@@ -575,7 +575,7 @@ static void bt10_apply_wifi_rps(const char *ifname)
 				return;
 			}
 		}
-		mask = (ifname[3] == '0') ? "8" : (ifname[3] == '1') ? "c" : "9";
+		mask = "8";
 	}
 	if (!mask)
 		return;
@@ -1638,8 +1638,8 @@ void start_lan(void)
 
 #if defined(BT10)
 	/* Runtime softirq & backlog tuning for multi-gigabit Wi-Fi 7 forwarding (CAP + RE). */
-	f_write_string("/proc/sys/net/core/netdev_budget", "384", 0, 0);
-	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "2000", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);
 	f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);
 #endif
 

@@ -54,6 +54,8 @@ EXPECTED = {
     'wl0_acs_ci_scan_timeout': '0',
     'wl0_acs_ignore_txfail': '1',
     'wl0_acs_ignore_txfail_on_far_sta': '1',
+    'wl0_acs_bgdfs_enab': '0',
+    'wl0_acs_bgdfs_ahead': '0',
     'wl1_acs_chan_dwell_time': '300',
     'wl1_acs_chan_flop_period': '900',
     'wl1_acs_ci_scan_timer': '20',
@@ -61,9 +63,13 @@ EXPECTED = {
     'wl1_acs_ci_scan_timeout': '0',
     'wl1_acs_ignore_txfail': '1',
     'wl1_acs_ignore_txfail_on_far_sta': '1',
+    'wl1_acs_bgdfs_enab': '0',
+    'wl1_acs_bgdfs_ahead': '0',
     'wl2_acs_cs_scan_timer': '0',
     'wl2_acs_ci_scan_timeout': '0',
     'wl2_acs_ignore_txfail': '1',
+    'wl2_acs_bgdfs_enab': '0',
+    'wl2_acs_bgdfs_ahead': '0',
 
     # BT10 uses wl0 for 6 GHz, wl1 for 5 GHz and wl2 for 2.4 GHz.
     'wl0_nband': '4',
