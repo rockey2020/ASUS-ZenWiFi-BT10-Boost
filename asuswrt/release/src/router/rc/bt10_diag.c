@@ -961,24 +961,30 @@ static void wlpid_rt_fill(struct wlpid_rt_work *w,struct wlpid_rt_entry *e,long 
                     char saved=*p;
                     *p='\0';
                     if(field==16){
-                        char *ep=NULL;
-                        errno=0;
-                        long nv=strtol(tok,&ep,10);
-                        if(!errno && ep && ep!=tok && *ep=='\0' && nv>=-20 && nv<=19)
-                            snprintf(e->nice_str,sizeof(e->nice_str),"%ld",nv);
+                        if(isdigit((unsigned char)tok[0]) || (tok[0]=='-' && isdigit((unsigned char)tok[1]))){
+                            char *ep=NULL;
+                            errno=0;
+                            long nv=strtol(tok,&ep,10);
+                            if(!errno && ep && ep!=tok && *ep=='\0' && nv>=-20 && nv<=19)
+                                snprintf(e->nice_str,sizeof(e->nice_str),"%ld",nv);
+                        }
                     } else if(field==37){
-                        char *ep=NULL;
-                        errno=0;
-                        unsigned long rv=strtoul(tok,&ep,10);
-                        if(!errno && ep && ep!=tok && *ep=='\0' && rv<=99UL)
-                            snprintf(e->prio,sizeof(e->prio),"%lu",rv);
+                        if(isdigit((unsigned char)tok[0])){
+                            char *ep=NULL;
+                            errno=0;
+                            unsigned long rv=strtoul(tok,&ep,10);
+                            if(!errno && ep && ep!=tok && *ep=='\0' && rv<=99UL)
+                                snprintf(e->prio,sizeof(e->prio),"%lu",rv);
+                        }
                     } else if(field==38){
-                        char *ep=NULL;
-                        errno=0;
-                        unsigned long pv=strtoul(tok,&ep,10);
-                        if(!errno && ep && ep!=tok && *ep=='\0' && pv<=64UL){
-                            char tmp[16];
-                            snprintf(e->policy,sizeof(e->policy),"%s",wlpid_policy_name(pv,tmp));
+                        if(isdigit((unsigned char)tok[0])){
+                            char *ep=NULL;
+                            errno=0;
+                            unsigned long pv=strtoul(tok,&ep,10);
+                            if(!errno && ep && ep!=tok && *ep=='\0' && pv<=64UL){
+                                char tmp[16];
+                                snprintf(e->policy,sizeof(e->policy),"%s",wlpid_policy_name(pv,tmp));
+                            }
                         }
                     }
                     *p=saved;

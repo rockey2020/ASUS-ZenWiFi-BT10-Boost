@@ -3221,7 +3221,7 @@ wl_mloiovar_setint(char *ifname, char *iovar, char *subcmd, int val)
  * assoc=0x03) before insmod hnd, eliminating 2.4 GHz (wl2) from MLO while
  * preserving wl2 fronthaul APs and non-MLO 2.4G failover. Escape hatch:
  * bt10_mlo_2g_bh=1 restores 3-link "0 1 2 -1". */
-static void bt10_converge_mlo_config(const char *group, const char *subunit)
+static int bt10_converge_mlo_config(const char *group, const char *subunit)
 {
 	int cfg[4] = {-1, -1, -1, -1};
 	int idx = 0, changed = 0;
@@ -3231,50 +3231,38 @@ static void bt10_converge_mlo_config(const char *group, const char *subunit)
 	if (get_model() != MODEL_BT10 || !group || !subunit ||
 	    strcmp(group, "0") || strcmp(subunit, "0") ||
 	    nvram_match("restore_defaults", "1"))
-		return;
+		return 0;
 
 	if (nvram_match("bt10_mlo_2g_bh", "1")) {
-		if (nvram_match("wl_mlo_config", "0 1 -1 -1")) {
-			nvram_set("wl_mlo_config", "0 1 2 -1");
+		if (nvram_match("wl_mlo_config", "0 1 -1 -1") &&
+		    nvram_set("wl_mlo_config", "0 1 2 -1") == 0)
 			changed = 1;
-		}
-		if (nvram_match("mlo_bh_band", "18")) {
-			nvram_set("mlo_bh_band", "19");
+		if (nvram_match("mlo_bh_band", "18") &&
+		    nvram_set("mlo_bh_band", "19") == 0)
 			changed = 1;
-		}
-		if (changed)
-			nvram_commit();
-		return;
+		return changed;
 	}
 
 	foreach(word, nvram_safe_get("wl_mlo_config"), next) {
 		if (idx < 4)
 			cfg[idx++] = safe_atoi(word);
 	}
-	if (idx >= 3 && cfg[2] >= 0) {
-		nvram_set("wl_mlo_config", "0 1 -1 -1");
+	if (idx >= 3 && cfg[2] >= 0 &&
+	    nvram_set("wl_mlo_config", "0 1 -1 -1") == 0)
 		changed = 1;
-	}
 	val = nvram_get("wl2_mld_unit");
-	if (val && *val) {
-		nvram_unset("wl2_mld_unit");
+	if (val && *val && nvram_unset("wl2_mld_unit") == 0)
 		changed = 1;
-	}
 	val = nvram_get("mlo_aap2");
-	if (val && *val) {
-		nvram_unset("mlo_aap2");
+	if (val && *val && nvram_unset("mlo_aap2") == 0)
 		changed = 1;
-	}
-	if (nvram_match("mlo_bh_band", "19")) {
-		nvram_set("mlo_bh_band", "18");
+	if (nvram_match("mlo_bh_band", "19") &&
+	    nvram_set("mlo_bh_band", "18") == 0)
 		changed = 1;
-	}
-	if (nvram_match("mld0_numlinks", "3")) {
-		nvram_set("mld0_numlinks", "2");
+	if (nvram_match("mld0_numlinks", "3") &&
+	    nvram_set("mld0_numlinks", "2") == 0)
 		changed = 1;
-	}
-	if (changed)
-		nvram_commit();
+	return changed;
 }
 
 /* Put the numbers of wl_mlo_config in sequence and save into mld0_ifnames */
@@ -3294,8 +3282,9 @@ int wl_mlo_config_sort(char *group, char *subunit)
 	int first = 1;
 	char *next;
 	char word[32] = {0};
+	int mlo_changed;
 
-	bt10_converge_mlo_config(group, subunit);
+	mlo_changed = bt10_converge_mlo_config(group, subunit);
 
 	foreach(word, nvram_safe_get("wl_mlo_config"), next) {
 		if (i >= len)
@@ -3350,6 +3339,8 @@ int wl_mlo_config_sort(char *group, char *subunit)
 	snprintf(mld_ifnames, sizeof(mld_ifnames), "mld%s_ifnames", group);
 	nvram_set(mld_ifnames, if_append);
 	MLO_API_DBG("After sorting wl_mlo_config MLD%s group is [%s] \n", group, if_append);
+	if (mlo_changed)
+		nvram_commit();
 
 	return 1;
 }

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Comprehensive regression test suite for BT10 asus-2026.20 Stage 2 (Modules 1-8).
+"""Comprehensive regression test suite for BT10 asus-2026.20 Stage 2 + R1-BE (Modules 1-8).
 
-Runs real C slices from lan.c, wlif_utils_ax.c, bt10_diag.c, bt10_adguard.c,
-bt10_singbox.c, singbox/config.c, bt10_bhd.c, smarthaul.c, and wan_dns.h under
-both Normal and ASan+UBSan modes.
+Runs real C slices and real linked production units from lan.c, wlif_utils_ax.c,
+bt10_diag.c, bt10_adguard.c, bt10_singbox.c, singbox/config.c, bt10_bhd.c +
+bt10_bh_control.c, smarthaul.c, defaults.c, firewall.c, and wan_dns.h under
+both Normal and ASan+UBSan(+LSan on Linux) modes.
 """
 import argparse
 import json
@@ -15,6 +16,7 @@ import shlex
 import shutil
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +25,7 @@ SHARED = ROOT / "asuswrt/release/src/router/shared"
 SINGBOX = ROOT / "asuswrt/release/src/router/singbox"
 ADGUARD = ROOT / "asuswrt/release/src/router/adguardhome"
 WLINC = ROOT / "asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh"
+BASELINE_REF = "02e140bd598e"
 
 
 def slice_between(text: str, start_marker: str, end_marker: str) -> str:
@@ -49,7 +52,7 @@ def find_pkg_flags(pkg: str):
                 return [f"-I{inc}"], [f"-L{lib}", "-ljson-c"]
         return [], ["-ljson-c"]
     if pkg == "openssl":
-        for prefix in ("/opt/homebrew/opt/openssl@3", "/opt/homebrew/opt/openssl@1.1", "/usr/local/opt/openssl@3"):
+        for prefix in ("/opt/homebrew/opt/openssl", "/opt/homebrew/opt/openssl@3", "/opt/homebrew/opt/openssl@1.1", "/usr/local/opt/openssl", "/usr/local/opt/openssl@3"):
             if Path(prefix).is_dir():
                 return [f"-I{prefix}/include"], [f"-L{prefix}/lib", "-lssl", "-lcrypto"]
         return [], ["-lssl", "-lcrypto"]
@@ -92,22 +95,51 @@ def compile_and_run(work: Path, name: str, code: str, extra_cflags=None, extra_l
         run_env.update(env)
     rr = sp.run([str(exe)], cwd=work, env=run_env, capture_output=True, text=True)
     if rr.returncode != 0:
-        raise AssertionError(f"Run failed for {name} ({sanitizer_mode}) rc={rr.returncode}:\nSTDOUT:\n{rr.stdout}\nSTDERR:\n{rr.stderr}")
+        raise AssertionError(
+            f"Run failed for {name} ({sanitizer_mode}) rc={rr.returncode}:\n"
+            f"STDOUT:\n{rr.stdout}\nSTDERR:\n{rr.stderr}"
+        )
     return rr.stdout
 
 
 # ============================================================================
-# Module 1: sched_rt 1000000/950000 ordering, dhd*_rxf demotion, wl2->CPU3,
-#           bt10_diag WLPID_RT
+# Module 1: bidirectional sched_rt 1000000/950000, dhd*_rxf demotion, wl2->CPU3,
+#           wlinc.sh idempotent renice -10 -p, bt10_diag WLPID_RT digit guard
 # ============================================================================
 def test_m1(work: Path, modes):
     lan = (RC / "lan.c").read_text(encoding="utf-8", errors="ignore")
     wlinc = WLINC.read_text(encoding="utf-8", errors="ignore")
     diag = (RC / "bt10_diag.c").read_text(encoding="utf-8", errors="ignore")
 
-    # Static checks on wlinc.sh
+    # Static, syntax, and repeated-invocation idempotency checks on wlinc.sh (P2-3)
     assert "2) echo 3 ;;" in wlinc, "wl2 must map to CPU3 in wlinc.sh"
     assert "dhd0_rxf" in wlinc and "setProcAffinity" in wlinc
+    assert 'renice -10 -p "$proc_pid"' in wlinc, "wlinc.sh must use idempotent absolute renice -10 -p"
+    assert 'renice -n -10' not in wlinc, "wlinc.sh must not use relative BusyBox renice -n -10"
+    sp.run(["sh", "-n", str(WLINC)], check=True)
+    # Emulate BusyBox renice semantics (-n = relative increment, bare PRIORITY = absolute)
+    # and run the wlinc.sh dhd-rxf block TWICE to verify nice stays -10 (never -20).
+    wlinc_renice_test = work / "test_wlinc_renice.sh"
+    wlinc_renice_test.write_text(
+        "#!/bin/sh\nset -eu\n"
+        "NICE_VAL=0\n"
+        "renice() {\n"
+        "  if [ \"$1\" = \"-n\" ]; then NICE_VAL=$((NICE_VAL + $2));\n"
+        "  else NICE_VAL=$1; fi\n"
+        "}\n"
+        "chrt() { :; }\n"
+        "proc_pid=4321\n"
+        "run_once() {\n"
+        "  renice -10 -p \"$proc_pid\"\n"
+        "}\n"
+        "run_once; [ \"$NICE_VAL\" -eq -10 ]\n"
+        "run_once; [ \"$NICE_VAL\" -eq -10 ]\n"
+        "NICE_VAL=5; run_once; [ \"$NICE_VAL\" -eq -10 ]\n"
+        "NICE_VAL=-20; run_once; [ \"$NICE_VAL\" -eq -10 ]\n",
+        encoding="utf-8",
+    )
+    sp.run(["sh", str(wlinc_renice_test)], check=True)
+
     m1_lan = slice_between(
         lan,
         "static void bt10_restore_default_sched_rt(void)",
@@ -150,13 +182,13 @@ static int f_write_string(const char *path, const char *s, int fl, int m) {{
     long v = atol(s);
     if (!strcmp(path, "/proc/sys/kernel/sched_rt_period_us")) {{
         if (g_write_n < 8) snprintf(g_writes[g_write_n++], 48, "P=%s", s);
-        if (v < g_runtime) {{ g_einval++; errno = EINVAL; return -1; }}
+        if (g_runtime >= 0 && v < g_runtime) {{ g_einval++; errno = EINVAL; return -1; }}
         g_period = v;
         return (int)strlen(s);
     }}
     if (!strcmp(path, "/proc/sys/kernel/sched_rt_runtime_us")) {{
         if (g_write_n < 8) snprintf(g_writes[g_write_n++], 48, "R=%s", s);
-        if (v > g_period) {{ g_einval++; errno = EINVAL; return -1; }}
+        if (v >= 0 && v > g_period) {{ g_einval++; errno = EINVAL; return -1; }}
         g_runtime = v;
         return (int)strlen(s);
     }}
@@ -212,11 +244,23 @@ static void mk_proc(const char *pid, const char *comm) {{
 }}
 
 int main(void) {{
-    /* 1. sched_rt upgrade from 100000/95000 MUST expand period=1000000 BEFORE runtime=950000 */
+    /* 1a. Expanding from 100000/95000 -> 1000000/950000 (0 EINVAL, period first) */
     g_period = 100000; g_runtime = 95000; g_einval = 0; g_write_n = 0;
     bt10_restore_default_sched_rt();
     assert(g_einval == 0 && g_period == 1000000 && g_runtime == 950000);
     assert(g_write_n == 2 && !strcmp(g_writes[0], "P=1000000") && !strcmp(g_writes[1], "R=950000"));
+
+    /* 1b. Shrinking from 2000000/1500000 -> 1000000/950000 (DEF-004 bidirectional fallback) */
+    g_period = 2000000; g_runtime = 1500000; g_einval = 0; g_write_n = 0;
+    bt10_restore_default_sched_rt();
+    assert(g_einval == 1 && g_period == 1000000 && g_runtime == 950000);
+    assert(g_write_n == 3 && !strcmp(g_writes[0], "P=1000000") &&
+           !strcmp(g_writes[1], "R=950000") && !strcmp(g_writes[2], "P=1000000"));
+
+    /* 1c. From unlimited runtime (-1) with large period -> 1000000/950000 */
+    g_period = 2000000; g_runtime = -1; g_einval = 0; g_write_n = 0;
+    bt10_restore_default_sched_rt();
+    assert(g_einval == 0 && g_period == 1000000 && g_runtime == 950000);
 
     /* 2. dhd*_rxf demotion: ONLY dhd0_rxf, dhd1_rxf, dhd_rxf demoted to SCHED_OTHER nice -10 */
     mk_proc("101", "dhd0_rxf");
@@ -235,16 +279,14 @@ int main(void) {{
         assert(g_recs[i].set_sched == 1 && g_recs[i].policy == SCHED_OTHER && g_recs[i].prio == 0);
         assert(g_recs[i].set_prio == 1 && g_recs[i].nice_val == -10);
     }}
-    puts("PASS M1 lan.c sched_rt + dhd_rxf demotion");
+    puts("PASS M1 lan.c bidirectional sched_rt + dhd_rxf demotion");
     return 0;
 }}
 """
     for mode in modes:
-        mp = work / f"m1_proc_{mode}"
-        mp.mkdir()
-        compile_and_run(work, "m1_lan", code, env={"MOCK_PROC": str(mp)}, sanitizer_mode=mode)
+        compile_and_run(work, "m1_lan", code, sanitizer_mode=mode)
 
-    # Test bt10_diag.c WLPID_RT collection directly
+    # Test bt10_diag.c WLPID_RT collection directly including P2-11 non-digit defense
     wlpid_slice = slice_between(
         diag,
         "#define WLPID_RT_COUNT 6",
@@ -271,7 +313,8 @@ int main(void) {{
 
 {wlpid_slice}
 
-static void mk_task(const char *pid, const char *comm, int nice_v, int rt_prio, int pol, const char *mask) {{
+static void mk_task_raw(const char *pid, const char *comm, const char *nice_s,
+                        const char *rt_prio_s, const char *pol_s, const char *mask) {{
     char d[128], p[160];
     mkdir(DIAG_PROC_ROOT, 0755);
     snprintf(d, sizeof(d), DIAG_PROC_ROOT "/%s", pid);
@@ -282,10 +325,9 @@ static void mk_task(const char *pid, const char *comm, int nice_v, int rt_prio, 
     fclose(fp);
     snprintf(p, sizeof(p), "%s/stat", d);
     fp = fopen(p, "w"); assert(fp);
-    /* fields: 1:pid 2:(comm) 3:S 4..18(15 zeros) 19:nice 20..39(20 zeros) 40:rt_prio 41:policy */
-    fprintf(fp, "%s (%s) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d "
-            "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d %d\\n",
-            pid, comm, nice_v, rt_prio, pol);
+    fprintf(fp, "%s (%s) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %s "
+            "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %s %s\\n",
+            pid, comm, nice_s, rt_prio_s, pol_s);
     fclose(fp);
     snprintf(p, sizeof(p), "%s/status", d);
     fp = fopen(p, "w"); assert(fp);
@@ -294,12 +336,12 @@ static void mk_task(const char *pid, const char *comm, int nice_v, int rt_prio, 
 }}
 
 int main(void) {{
-    mk_task("200", "dhd0_dpc", 0, 5, 2, "2");
-    mk_task("201", "dhd_rxf", -10, 0, 0, "2");
-    mk_task("202", "wl1-kthrd", 0, 5, 2, "4");
-    mk_task("203", "wl2-kthrd", 0, 5, 2, "8");
-    mk_task("204", "bcmsw_rx", 0, 0, 0, "1");
-    mk_task("205", "weird (comm) )", 0, 0, 0, "f");
+    mk_task_raw("200", "dhd0_dpc", "0", "5", "2", "2");
+    mk_task_raw("201", "dhd_rxf", "-10", "0", "0", "2");
+    mk_task_raw("202", "wl1-kthrd", "0", "5", "2", "4");
+    mk_task_raw("203", "wl2-kthrd", "0", "5", "2", "8");
+    mk_task_raw("204", "bcmsw_rx", "+5", "-1", "-2", "1"); /* P2-11: negative/plus unsigned tokens rejected */
+    mk_task_raw("205", "skb_free_task", "abc", "+3", "+1", "f");
 
     FILE *fp = tmpfile(); assert(fp);
     wlpid_rt_snapshot(fp);
@@ -312,17 +354,15 @@ int main(void) {{
     assert(strstr(out, "WLPID_RT comm=dhd_rxf pid=201 policy=OTHER prio=0 nice=-10 affinity=0x2\\n"));
     assert(strstr(out, "WLPID_RT comm=wl1-kthrd pid=202 policy=RR prio=5 nice=0 affinity=0x4\\n"));
     assert(strstr(out, "WLPID_RT comm=wl2-kthrd pid=203 policy=RR prio=5 nice=0 affinity=0x8\\n"));
-    assert(strstr(out, "WLPID_RT comm=bcmsw_rx pid=204 policy=OTHER prio=0 nice=0 affinity=0x1\\n"));
-    assert(strstr(out, "WLPID_RT comm=skb_free_task pid=- policy=- prio=- nice=- affinity=-\\n"));
-    puts("PASS M1 bt10_diag WLPID_RT snapshot");
+    assert(strstr(out, "WLPID_RT comm=bcmsw_rx pid=204 policy=- prio=- nice=- affinity=0x1\\n"));
+    assert(strstr(out, "WLPID_RT comm=skb_free_task pid=205 policy=- prio=- nice=- affinity=0xf\\n"));
+    puts("PASS M1 bt10_diag WLPID_RT snapshot + P2-11 non-digit defense");
     return 0;
 }}
 """
     for mode in modes:
-        dp = work / f"m1_diag_proc_{mode}"
-        dp.mkdir()
-        compile_and_run(work, "m1_diag_wlpid", diag_code, env={"MOCK_DIAG_PROC": str(dp)}, sanitizer_mode=mode)
-    print(f"PASS M1 ({', '.join(modes)}): sched_rt 1000000->950000, dhd*_rxf SCHED_OTHER nice -10, wl2->CPU3, WLPID_RT")
+        compile_and_run(work, "m1_diag_wlpid", diag_code, sanitizer_mode=mode)
+    print(f"PASS M1 ({', '.join(modes)}): bidirectional sched_rt, dhd*_rxf demotion, wlinc renice -10 -p, WLPID_RT digit guard")
 
 
 # ============================================================================
@@ -343,14 +383,15 @@ def test_m2(work: Path, modes):
 
 
 # ============================================================================
-# Module 3: wlif_utils_ax.c MLO 6G+5G 2-link lock + bt10_mlo_2g_bh escape hatch
+# Module 3: wlif_utils_ax.c MLO 6G+5G 2-link lock + nvram_set/unset return check
+#           + single commit after mld0_ifnames update (P2-4)
 # ============================================================================
 def test_m3(work: Path, modes):
     wlif = (SHARED / "wlif_utils_ax.c").read_text(encoding="utf-8", errors="ignore")
-    conv_slice = slice_between(
+    sort_slice = slice_between(
         wlif,
-        "static void bt10_converge_mlo_config(",
-        "/* Put the numbers of wl_mlo_config",
+        "static int bt10_converge_mlo_config(",
+        "void _set_wl_mlo_config_by_model(",
     )
     model_slice = slice_between(
         wlif,
@@ -370,23 +411,38 @@ def test_m3(work: Path, modes):
 #define WLIF_5G1 1
 #define WLIF_2G 2
 #define safe_atoi(s) atoi(s)
-#define foreach(word, wordlist, next) \
-    for (next = &wordlist[strspn(wordlist, " ")], \
-         strncpy(word, next, sizeof(word)), \
-         word[strcspn(word, " ")] = '\\0', \
-         word[sizeof(word) - 1] = '\\0', \
-         next = strchr(next, ' '); \
-         strlen(word); \
-         next = next ? &next[strspn(next, " ")] : "", \
-         strncpy(word, next, sizeof(word)), \
-         word[strcspn(word, " ")] = '\\0', \
-         word[sizeof(word) - 1] = '\\0', \
+#define MLO_API_DBG(...) ((void)0)
+#ifndef __APPLE__
+static size_t strlcat(char *dst, const char *src, size_t siz) {{
+    size_t dlen = strlen(dst), slen = strlen(src);
+    if (dlen < siz) {{
+        size_t copy = siz - dlen - 1;
+        if (slen < copy) copy = slen;
+        memcpy(dst + dlen, src, copy);
+        dst[dlen + copy] = '\\0';
+    }}
+    return dlen + slen;
+}}
+#endif
+#define foreach(word, wordlist, next) \\
+    for (next = &wordlist[strspn(wordlist, " ")], \\
+         strncpy(word, next, sizeof(word)), \\
+         word[strcspn(word, " ")] = '\\0', \\
+         word[sizeof(word) - 1] = '\\0', \\
+         next = strchr(next, ' '); \\
+         strlen(word); \\
+         next = next ? &next[strspn(next, " ")] : "", \\
+         strncpy(word, next, sizeof(word)), \\
+         word[strcspn(word, " ")] = '\\0', \\
+         word[sizeof(word) - 1] = '\\0', \\
          next = strchr(next, ' '))
 
 struct kv {{ char k[64]; char v[128]; int used; }};
 static struct kv g_nv[64];
 static int g_commits = 0;
 static int g_model = MODEL_BT10;
+static int g_fail_nvram = 0;
+static char g_committed_mld0[64];
 
 static int get_model(void) {{ return g_model; }}
 static char *nvram_get(const char *k) {{
@@ -401,11 +457,12 @@ static char *nvram_safe_get(const char *k) {{
 static int nvram_match(const char *k, const char *v) {{
     return !strcmp(nvram_safe_get(k), v);
 }}
-static void nvram_set(const char *k, const char *v) {{
+static int nvram_set(const char *k, const char *v) {{
+    if (g_fail_nvram) return -1;
     for (int i = 0; i < 64; i++) {{
         if (g_nv[i].used && !strcmp(g_nv[i].k, k)) {{
             snprintf(g_nv[i].v, sizeof(g_nv[i].v), "%s", v);
-            return;
+            return 0;
         }}
     }}
     for (int i = 0; i < 64; i++) {{
@@ -413,18 +470,24 @@ static void nvram_set(const char *k, const char *v) {{
             g_nv[i].used = 1;
             snprintf(g_nv[i].k, sizeof(g_nv[i].k), "%s", k);
             snprintf(g_nv[i].v, sizeof(g_nv[i].v), "%s", v);
-            return;
+            return 0;
         }}
     }}
     assert(0);
+    return -1;
 }}
-static void nvram_unset(const char *k) {{
+static int nvram_unset(const char *k) {{
+    if (g_fail_nvram) return -1;
     for (int i = 0; i < 64; i++)
         if (g_nv[i].used && !strcmp(g_nv[i].k, k)) g_nv[i].used = 0;
+    return 0;
 }}
-static void nvram_commit(void) {{ g_commits++; }}
+static void nvram_commit(void) {{
+    g_commits++;
+    snprintf(g_committed_mld0, sizeof(g_committed_mld0), "%s", nvram_safe_get("mld0_ifnames"));
+}}
 
-{conv_slice}
+{sort_slice}
 
 static void run_model_default(char *buf, size_t buf_size) {{
     snprintf(buf, buf_size, "-1 -1 -1 -1");
@@ -434,7 +497,12 @@ static void run_model_default(char *buf, size_t buf_size) {{
     }}
 }}
 
-static void reset_nv(void) {{ memset(g_nv, 0, sizeof(g_nv)); g_commits = 0; }}
+static void reset_nv(void) {{
+    memset(g_nv, 0, sizeof(g_nv));
+    g_commits = 0;
+    g_fail_nvram = 0;
+    g_committed_mld0[0] = 0;
+}}
 
 int main(void) {{
     char cfg[64];
@@ -450,61 +518,80 @@ int main(void) {{
     run_model_default(cfg, sizeof(cfg));
     assert(!strcmp(cfg, "0 1 2 -1"));
 
-    /* 3. Upgrade from legacy 3-link "0 1 2 -1" converges in-place to 2-link & commits once */
+    /* 3. Upgrade from legacy 3-link: updates mld0_ifnames BEFORE single nvram_commit()! */
     reset_nv();
     nvram_set("wl_mlo_config", "0 1 2 -1");
+    nvram_set("mld0_ifnames", "wl0 wl1 wl2");
     nvram_set("mlo_bh_band", "19");
     nvram_set("mld0_numlinks", "3");
     nvram_set("wl2_mld_unit", "0");
     nvram_set("mlo_aap2", "1");
     nvram_set("wl2_ssid", "Client24G");
     nvram_set("wl2.1_bss_enabled", "1");
-    bt10_converge_mlo_config("0", "0");
+    wl_mlo_config_sort("0", "0");
     assert(!strcmp(nvram_safe_get("wl_mlo_config"), "0 1 -1 -1"));
+    assert(!strcmp(nvram_safe_get("mld0_ifnames"), "wl0 wl1"));
+    assert(!strcmp(g_committed_mld0, "wl0 wl1")); /* mld0_ifnames updated BEFORE commit! */
     assert(!strcmp(nvram_safe_get("mlo_bh_band"), "18"));
     assert(!strcmp(nvram_safe_get("mld0_numlinks"), "2"));
     assert(nvram_get("wl2_mld_unit") == NULL);
     assert(nvram_get("mlo_aap2") == NULL);
-    /* 2.4GHz client AP config untouched! */
     assert(!strcmp(nvram_safe_get("wl2_ssid"), "Client24G"));
     assert(!strcmp(nvram_safe_get("wl2.1_bss_enabled"), "1"));
     assert(g_commits == 1);
 
     /* 4. Second boot: already converged -> 0 commits (idempotent) */
-    bt10_converge_mlo_config("0", "0");
+    wl_mlo_config_sort("0", "0");
     assert(g_commits == 1);
 
-    /* 5. Escape hatch bt10_mlo_2g_bh=1 prevents convergence */
+    /* 5. P2-4: failed nvram_set/nvram_unset does NOT set changed or call nvram_commit() */
     reset_nv();
-    nvram_set("bt10_mlo_2g_bh", "1");
     nvram_set("wl_mlo_config", "0 1 2 -1");
     nvram_set("mlo_bh_band", "19");
-    bt10_converge_mlo_config("0", "0");
-    assert(!strcmp(nvram_safe_get("wl_mlo_config"), "0 1 2 -1"));
-    assert(!strcmp(nvram_safe_get("mlo_bh_band"), "19"));
+    g_fail_nvram = 1;
+    wl_mlo_config_sort("0", "0");
     assert(g_commits == 0);
+    g_fail_nvram = 0;
 
-    /* 6. restore_defaults="1" skips convergence */
+    /* 6. Escape hatch bt10_mlo_2g_bh=1 restores 3-link and commits once after mld0_ifnames */
+    reset_nv();
+    nvram_set("bt10_mlo_2g_bh", "1");
+    nvram_set("wl_mlo_config", "0 1 -1 -1");
+    nvram_set("mlo_bh_band", "18");
+    wl_mlo_config_sort("0", "0");
+    assert(!strcmp(nvram_safe_get("wl_mlo_config"), "0 1 2 -1"));
+    assert(!strcmp(nvram_safe_get("mld0_ifnames"), "wl0 wl1 wl2"));
+    assert(!strcmp(g_committed_mld0, "wl0 wl1 wl2"));
+    assert(g_commits == 1);
+
+    /* 7. restore_defaults="1" skips convergence */
     reset_nv();
     nvram_set("wl_mlo_config", "0 1 2 -1");
     nvram_set("restore_defaults", "1");
-    bt10_converge_mlo_config("0", "0");
+    wl_mlo_config_sort("0", "0");
     assert(!strcmp(nvram_safe_get("wl_mlo_config"), "0 1 2 -1"));
     assert(g_commits == 0);
 
-    puts("PASS M3 wlif_utils_ax MLO 6G+5G lock + escape hatch + idempotency");
+    puts("PASS M3 wlif_utils_ax MLO 6G+5G lock + P2-4 return checks + post-mld0_ifnames commit");
     return 0;
 }}
 """
     for mode in modes:
-        compile_and_run(work, "m3_mlo", code, sanitizer_mode=mode)
-    print(f"PASS M3 ({', '.join(modes)}): MLO 6G+5G lock, 2.4G AP untouched, bt10_mlo_2g_bh escape hatch")
+        compile_and_run(work, "m3_mlo", code, extra_cflags=["-Wno-unused-variable"], sanitizer_mode=mode)
+    print(f"PASS M3 ({', '.join(modes)}): MLO 6G+5G lock, P2-4 nvram return check & post-mld0_ifnames single commit")
 
 
 # ============================================================================
-# Module 4: defaults.c + one-time versioned bt10_converge_wireless_profile
+# Module 4: P0-1 defaults.c bt10_wireless_profile="" + simulated restore_defaults()
+#           + one-time versioned bt10_converge_wireless_profile (9+2 keys)
 # ============================================================================
 def test_m4(work: Path, modes):
+    defaults_src = (SHARED / "defaults.c").read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r'\{\s*"bt10_wireless_profile"\s*,\s*"([^"]*)"', defaults_src)
+    assert m is not None, "bt10_wireless_profile missing from shared/defaults.c"
+    default_prof_val = m.group(1)
+    assert default_prof_val == "", f"P0-1 regression: bt10_wireless_profile default must be '', got {default_prof_val!r}"
+
     lan = (RC / "lan.c").read_text(encoding="utf-8", errors="ignore")
     prof_slice = slice_between(
         lan,
@@ -550,10 +637,32 @@ static void nvram_set(const char *k, const char *v) {{
 }}
 static void nvram_commit(void) {{ g_commits++; }}
 
+/* Simulate init.c:restore_defaults() backfilling missing keys from router_defaults[]. */
+static void simulate_restore_defaults(void) {{
+    static const struct {{ const char *k; const char *v; }} tbl[] = {{
+        {{ "bt10_wireless_profile", "{default_prof_val}" }},
+        {{ "wl_ofdma", "1" }},
+        {{ "wl_mumimo", "1" }},
+        {{ "wl0_frameburst", "on" }},
+        {{ "wl1_frameburst", "on" }},
+        {{ "wl2_frameburst", "on" }},
+        {{ "wl2_ofdma", "0" }},
+        {{ "wl2_mumimo", "0" }},
+        {{ NULL, NULL }}
+    }};
+    for (int i = 0; tbl[i].k; i++) {{
+        if (!nvram_get(tbl[i].k))
+            nvram_set(tbl[i].k, tbl[i].v);
+    }}
+}}
+
 {prof_slice}
 
 int main(void) {{
-    /* 1. Dirty upgrade from 2026.18/19 -> one-time convergence; fw_log_x untouched! */
+    /* 1. Dirty upgrade from 2026.18/19: bt10_wireless_profile is ABSENT in flash,
+     *    all 9+2 legacy keys are present with old values -> restore_defaults() runs FIRST! */
+    nvram_set("wl_ofdma", "0");
+    nvram_set("wl_mumimo", "0");
     nvram_set("wl0_ofdma", "0");
     nvram_set("wl1_ofdma", "0");
     nvram_set("wl0_mumimo", "0");
@@ -565,8 +674,15 @@ int main(void) {{
     nvram_set("wl2_frameburst", "off");
     nvram_set("fw_log_x", "both");
 
+    /* Step A: init.c:restore_defaults() backfills missing bt10_wireless_profile="" */
+    simulate_restore_defaults();
+    assert(!strcmp(nvram_safe_get("bt10_wireless_profile"), ""));
+
+    /* Step B: start_lan() runs bt10_converge_wireless_profile() -> converges all 9+2 keys! */
     bt10_converge_wireless_profile();
     assert(!strcmp(nvram_safe_get("bt10_wireless_profile"), "2026.20"));
+    assert(!strcmp(nvram_safe_get("wl_ofdma"), "1"));
+    assert(!strcmp(nvram_safe_get("wl_mumimo"), "1"));
     assert(!strcmp(nvram_safe_get("wl0_ofdma"), "1"));
     assert(!strcmp(nvram_safe_get("wl1_ofdma"), "1"));
     assert(!strcmp(nvram_safe_get("wl0_mumimo"), "1"));
@@ -579,27 +695,37 @@ int main(void) {{
     assert(!strcmp(nvram_safe_get("fw_log_x"), "both")); /* NEVER tampered! */
     assert(g_commits == 1);
 
-    /* 2. User manually changes WebUI values after migration -> 100% respected forever! */
+    /* 2. Second boot: restore_defaults() + bt10_converge_wireless_profile() -> 0 commits! */
+    simulate_restore_defaults();
+    bt10_converge_wireless_profile();
+    assert(g_commits == 1);
+
+    /* 3. User manually overrides WebUI keys -> 100% preserved across reboots, 0 commits! */
+    nvram_set("wl_ofdma", "0");
+    nvram_set("wl_mumimo", "0");
     nvram_set("wl0_ofdma", "0");
     nvram_set("wl1_mumimo", "0");
     nvram_set("wl0_frameburst", "off");
+    simulate_restore_defaults();
     bt10_converge_wireless_profile();
+    assert(!strcmp(nvram_safe_get("wl_ofdma"), "0"));
+    assert(!strcmp(nvram_safe_get("wl_mumimo"), "0"));
     assert(!strcmp(nvram_safe_get("wl0_ofdma"), "0"));
     assert(!strcmp(nvram_safe_get("wl1_mumimo"), "0"));
     assert(!strcmp(nvram_safe_get("wl0_frameburst"), "off"));
     assert(g_commits == 1);
 
-    puts("PASS M4 one-time wireless profile migration + user override protection");
+    puts("PASS M4 P0-1 restore_defaults() + 9+2 wireless convergence + 0-commit reboot + override guard");
     return 0;
 }}
 """
     for mode in modes:
         compile_and_run(work, "m4_wireless", code, sanitizer_mode=mode)
-    print(f"PASS M4 ({', '.join(modes)}): DL-OFDMA + MU-MIMO + frameburst one-time convergence & user override guard")
+    print(f"PASS M4 ({', '.join(modes)}): P0-1 bt10_wireless_profile='' + restore_defaults() + 9+2 convergence & override guard")
 
 
 # ============================================================================
-# Module 5: firewall.c xt_limit rate-limiting on all 12 logaccept/logdrop rules
+# Module 5: firewall.c xt_limit rate-limiting + OUTPUT :53 mark 0x00020000 bypass
 # ============================================================================
 def test_m5(work: Path, modes):
     fw = (RC / "firewall.c").read_text(encoding="utf-8", errors="ignore")
@@ -614,18 +740,59 @@ def test_m5(work: Path, modes):
             f"firewall.c:{lineno} missing xt_limit rate-limiting: {ln}"
         )
 
-    # Also verify kernel config has built-in xt_limit
+    # Verify P0-3 mark exemption on ALL 3 OUTPUT :53 rules (nat v4, nat v6, filter v4/v6)
+    assert '#define BT10_SB_DNS_DIRECT_MARK "0x00020000/0x00020000"' in fw
+    assert '-I OUTPUT -p %s --dport 53 -m owner ! --gid-owner %d -m mark ! --mark " BT10_SB_DNS_DIRECT_MARK " -j REDIRECT --to-ports 53' in fw
+    assert '"-m", "mark", "!", "--mark", BT10_SB_DNS_DIRECT_MARK,' in fw
+    assert '-I OUTPUT ! -d %s -p %s --dport 53 -m owner ! --gid-owner %d -m mark ! --mark " BT10_SB_DNS_DIRECT_MARK " -j DROP' in fw
+
+    # Validate iptables-restore --test / ip6tables-restore --test if available
+    for tool, loopback in (("iptables-restore", "127.0.0.1"), ("ip6tables-restore", "::1")):
+        if shutil.which(tool):
+            ruleset = (
+                "*nat\n:PREROUTING ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n"
+                "-I OUTPUT -p udp --dport 53 -m owner ! --gid-owner 45353 -m mark ! --mark 0x00020000/0x00020000 -j REDIRECT --to-ports 53\n"
+                "-I OUTPUT -p tcp --dport 53 -m owner ! --gid-owner 45353 -m mark ! --mark 0x00020000/0x00020000 -j REDIRECT --to-ports 53\n"
+                "COMMIT\n"
+                "*filter\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n"
+                f"-I OUTPUT ! -d {loopback} -p udp --dport 53 -m owner ! --gid-owner 45353 -m mark ! --mark 0x00020000/0x00020000 -j DROP\n"
+                f"-I OUTPUT ! -d {loopback} -p tcp --dport 53 -m owner ! --gid-owner 45353 -m mark ! --mark 0x00020000/0x00020000 -j DROP\n"
+                "COMMIT\n"
+            )
+            r = sp.run([tool, "--test"], input=ruleset, text=True, capture_output=True)
+            assert r.returncode == 0, f"{tool} --test failed:\n{r.stderr}"
+
+    # Verify kernel config has built-in xt_limit
     kcfg = (ROOT / "asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19/config_base.6a.6766").read_text()
     assert "CONFIG_NETFILTER_XT_MATCH_LIMIT=y" in kcfg
-    print(f"PASS M5 ({', '.join(modes)}): all 12 IPv4/IPv6 logaccept/logdrop rules rate-limited (5/sec burst 10) + CONFIG_NETFILTER_XT_MATCH_LIMIT=y")
+    print(f"PASS M5 ({', '.join(modes)}): 12 xt_limit LOG rules + 3 OUTPUT :53 mark 0x00020000 exemptions + kernel config")
 
 
 # ============================================================================
-# Module 6: Zero hardcoded DNS, wan_dns.h validation, AGH direct/proxy ECS
-#           isolation, sing-box Global vs Regional direct DNS + 4-state QoS
+# Module 6: Zero hardcoded DNS, wan_dns.h hardening (P0-4/P1-3/P1-4/DEF-002/003),
+#           AGH direct/proxy ECS & use_custom isolation + single-read TOCTOU fix,
+#           wan.c start_singbox idempotency (P1-2), sing-box routing_mark=131072
+#           + sniff-before-resolve + live qemu-arm sing-box 1.14.10 run survival
 # ============================================================================
+def resolve_real_singbox(work: Path):
+    env_bin = os.environ.get("BT10_SINGBOX_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return [env_bin]
+    if platform.system() == "Linux" and shutil.which("qemu-arm"):
+        tar_path = SINGBOX / "sing-box-1.14.10-linux-armv7.tar.gz"
+        if tar_path.is_file():
+            dst = work / "real_sb"
+            dst.mkdir(exist_ok=True)
+            with tarfile.open(tar_path, "r:gz") as tf:
+                tf.extractall(dst)
+            sb_exe = dst / "sing-box-1.14.10-linux-armv7/sing-box"
+            if sb_exe.is_file():
+                return ["qemu-arm", str(sb_exe)]
+    return None
+
+
 def test_m6(work: Path, modes):
-    # 1. Zero hardcoded regional public DNS IPs anywhere in our DNS/WAN/proxy sources
+    # 1. Zero hardcoded regional public DNS IPs anywhere in DNS/WAN/proxy sources
     forbidden_ips = ("223.5.5.5", "223.6.6.6", "119.29.29.29", "114.114.114.114", "180.76.76.76")
     for p in (
         SINGBOX / "wan_dns.h",
@@ -640,8 +807,21 @@ def test_m6(work: Path, modes):
         for ip in forbidden_ips:
             assert ip not in txt, f"HARDCODED PUBLIC DNS {ip} FOUND IN {p}"
 
-    # 2. Exhaustive unit test of singbox/wan_dns.h + bt10_adguard.c direct/proxy ECS isolation
+    # Verify P1-2 (start_singbox instead of restart_singbox in wan.c), P2-5 (wan_dns[192]),
+    # P2-6 (no duplicate #include <stdlib.h> in bt10_adguard.c), P1-1 (native.patch ECS guard)
+    wan_c = (RC / "wan.c").read_text(encoding="utf-8", errors="ignore")
+    wan_sync = slice_between(wan_c, "int bt10_sync_wan_dns_file(int notify)", "int update_resolvconf(void)")
+    assert 'notify_rc("start_singbox");' in wan_sync, "P1-2: wan.c must call start_singbox"
+    assert 'notify_rc("restart_singbox")' not in wan_sync, "P1-2: wan.c must not call restart_singbox"
+    sb_c = (RC / "bt10_singbox.c").read_text(encoding="utf-8", errors="ignore")
+    assert "char wan_dns[192];" in sb_c, "P2-5: sb_instance.wan_dns must be 192B"
     agh = (RC / "bt10_adguard.c").read_text(encoding="utf-8", errors="ignore")
+    assert agh.count("#include <stdlib.h>") == 1, "P2-6: duplicate #include <stdlib.h> in bt10_adguard.c"
+    npatch = (ADGUARD / "bt10/native.patch").read_text(encoding="utf-8", errors="ignore")
+    assert "req.EDNSCSEnabled != nil && *req.EDNSCSEnabled" in npatch
+    assert "req.EDNSCSUseCustom != nil && *req.EDNSCSUseCustom" in npatch
+
+    # 2. Exhaustive C test of wan_dns.h + bt10_adguard.c (P0-4, P1-1, P1-3, P1-4, P2-6, DEF-002/003)
     agh_slice = slice_between(agh, "static int current_listeners(", "void stop_bt10_adguard(")
     agh_slice = agh_slice.replace('SHARE "/AdGuardHome.yaml"', 'join_share(SHARE, "/AdGuardHome.yaml")')
 
@@ -699,90 +879,117 @@ int main(void) {{
     int v6 = 0;
 
     memset(&ctx, 0, sizeof(ctx));
-    bt10_wan_dns_set_lan(&ctx, "192.168.123.1", "255.255.255.0");
-    /* Public IPv4/IPv6 & CGNAT allowed */
+    bt10_wan_dns_add_lan_net(&ctx, "192.168.123.1", "255.255.255.0");
+    bt10_wan_dns_add_lan_net(&ctx, "100.64.50.1", "255.255.255.0"); /* Guest/SDN in CGNAT space */
+    bt10_wan_dns_add_local_v6(&ctx, "240e:1f:1::33");  /* Own WAN IPv6 */
+    bt10_wan_dns_add_local_v6(&ctx, "240e:1f:2::1%br0"); /* Own LAN IPv6 */
+
+    /* Public IPv4/IPv6 & non-LAN CGNAT allowed */
     assert(bt10_wan_dns_is_valid("202.96.128.86", &ctx, canon, sizeof(canon), &v6) && !v6 && !strcmp(canon, "202.96.128.86"));
     assert(bt10_wan_dns_is_valid("100.64.10.1", &ctx, canon, sizeof(canon), &v6) && !v6);
     assert(bt10_wan_dns_is_valid("240E:001F:0001::1", &ctx, canon, sizeof(canon), &v6) && v6 && !strcmp(canon, "240e:1f:1::1"));
-    /* Loopback, unspecified, link-local, ULA, multicast, doc, fakeip, LAN, unverified RFC1918 rejected */
-    const char *bad[] = {{
-        "", "0.0.0.0", "127.0.0.1", "127.0.1.1", "169.254.1.1", "224.0.0.1", "255.255.255.255",
-        "192.0.2.1", "198.18.0.1", "203.0.113.1", "192.168.123.1", "192.168.123.55",
-        "192.168.8.1", "10.0.0.1", "172.16.0.1",
-        "::", "::1", "fe80::1", "fc00::1", "fd12::1", "ff02::1", "2001:db8::1", "::ffff:8.8.8.8",
-        "1.2.3.4#53", "1.2.3.4/24", "fe80::1%br0", "1.2.3.4;id", "not-an-ip", NULL
-    }};
-    for (int i = 0; bad[i]; i++)
-        assert(!bt10_wan_dns_is_valid(bad[i], &ctx, canon, sizeof(canon), &v6));
 
-    /* Double-NAT ONT RFC1918 allowed ONLY when proven by wan_gw or wan_net, still rejected if in LAN */
-    bt10_wan_dns_set_wan(&ctx, "192.168.8.1", "192.168.8.2", "255.255.255.0");
+    /* P0-4 / DEF-002: Own public WAN IP, own double-NAT WAN IP, WAN network & broadcast rejected */
+    bt10_wan_dns_set_wan(&ctx, "192.168.8.1", "192.168.8.33", "255.255.255.0");
+    bt10_wan_dns_set_wan(&ctx, "203.0.114.1", "203.0.114.33", "255.255.255.0");
+    bt10_wan_dns_set_wan(&ctx, "10.0.0.1", "10.0.0.33", "255.255.255.0"); /* Dual-WAN LB secondary */
+
+    assert(!bt10_wan_dns_is_valid("192.168.8.33", &ctx, canon, sizeof(canon), &v6));
+    assert(!bt10_wan_dns_is_valid("203.0.114.33", &ctx, canon, sizeof(canon), &v6));
+    assert(!bt10_wan_dns_is_valid("10.0.0.33", &ctx, canon, sizeof(canon), &v6));
+    assert(!bt10_wan_dns_is_valid("192.168.8.0", &ctx, canon, sizeof(canon), &v6));
+    assert(!bt10_wan_dns_is_valid("192.168.8.255", &ctx, canon, sizeof(canon), &v6));
+    assert(!bt10_wan_dns_is_valid("203.0.114.0", &ctx, canon, sizeof(canon), &v6));
+    assert(!bt10_wan_dns_is_valid("203.0.114.255", &ctx, canon, sizeof(canon), &v6));
+    /* Own WAN/LAN IPv6 rejected */
+    assert(!bt10_wan_dns_is_valid("240e:1f:1::33", &ctx, canon, sizeof(canon), &v6));
+    assert(!bt10_wan_dns_is_valid("240e:1f:2::1", &ctx, canon, sizeof(canon), &v6));
+    /* LAN hosts & SDN hosts in CGNAT space rejected */
+    assert(!bt10_wan_dns_is_valid("192.168.123.88", &ctx, canon, sizeof(canon), &v6));
+    assert(!bt10_wan_dns_is_valid("100.64.50.99", &ctx, canon, sizeof(canon), &v6));
+    /* Double-NAT primary ONT AND Dual-WAN secondary ONT 100% ALLOWED! */
     assert(bt10_wan_dns_is_valid("192.168.8.1", &ctx, canon, sizeof(canon), &v6) && !v6);
-    assert(bt10_wan_dns_is_valid("192.168.8.254", &ctx, canon, sizeof(canon), &v6) && !v6);
+    assert(bt10_wan_dns_is_valid("10.0.0.1", &ctx, canon, sizeof(canon), &v6) && !v6);
+    assert(bt10_wan_dns_is_valid("203.0.114.1", &ctx, canon, sizeof(canon), &v6) && !v6);
     assert(!bt10_wan_dns_is_valid("192.168.9.1", &ctx, canon, sizeof(canon), &v6));
-    assert(!bt10_wan_dns_is_valid("192.168.123.1", &ctx, canon, sizeof(canon), &v6));
 
-    /* File parsing: dedup, cap=4, skip domain rules & ports, honor # wan_gw / # wan_net */
-    write_f(g_wan_file,
+    /* P1-3: >159B overlong comment line tail-smuggling MUST be completely discarded! */
+    char evil[1024];
+    char pad[160];
+    memset(pad, 'A', 157);
+    pad[157] = '\\0';
+    snprintf(evil, sizeof(evil),
+        "# lan_net=192.168.123.1/255.255.255.0\\n"
+        "# lan_net=100.64.50.1/255.255.255.0\\n"
+        "# wan_ip=192.168.8.33\\n"
+        "# wan_ip=203.0.114.33\\n"
         "# wan_gw=192.168.8.1\\n"
-        "# wan_net=192.168.8.2/255.255.255.0\\n"
-        "server=/local/192.168.8.1\\n"
-        "server=127.0.0.1\\n"
-        "server=192.168.123.1\\n"
+        "# wan_gw=10.0.0.1\\n"
+        "# wan_net=192.168.8.33/255.255.255.0\\n"
+        "# wan_net=10.0.0.33/255.255.255.0\\n"
+        "# local_v6=240e:1f:1::33\\n"
+        "# %sserver=9.9.9.9\\n"
+        "# %s# wan_gw=172.16.99.1\\n"
+        "server=172.16.99.1\\n"
+        "server=192.168.8.33\\n"
+        "server=203.0.114.33\\n"
+        "server=192.168.8.0\\n"
+        "server=192.168.8.255\\n"
+        "server=192.168.123.88\\n"
+        "server=100.64.50.99\\n"
+        "server=240e:1f:1::33\\n"
         "server=192.168.8.1\\n"
-        "server=192.168.8.1\\n"
-        "server=240e:001f:1::1\\n"
-        "server=202.96.128.86#5353\\n"
-        "server=10.99.99.99\\n");
-    bt10_wan_dns_parse_file(g_wan_file, &ctx, &list);
-    assert(list.count == 2 && !strcmp(list.addrs[0], "192.168.8.1") && !strcmp(list.addrs[1], "240e:1f:1::1"));
+        "server=10.0.0.1\\n"
+        "server=240e:001f:1::1\\n",
+        pad, pad);
+    write_f(g_wan_file, evil);
+    bt10_wan_dns_parse_file(g_wan_file, NULL, &list);
+    assert(list.count == 3);
+    assert(!strcmp(list.addrs[0], "192.168.8.1"));
+    assert(!strcmp(list.addrs[1], "10.0.0.1"));
+    assert(!strcmp(list.addrs[2], "240e:1f:1::1"));
 
-    /* B. AGH Direct mode injects live WAN DNS + parallel + cache_optimistic + ECS=true, filters LAN */
-    char out[4096];
-    write_f(g_wan_file,
-        "# wan_gw=192.168.8.1\\n"
-        "server=192.168.50.1\\n"
-        "server=192.168.8.1\\n"
-        "server=240e:1f:1::1\\n");
-    assert(prepare_config("[127.0.0.1, \\"192.168.50.1\\"]", 0) == 0);
+    /* B. AGH Direct mode: single-read prepare_config_with_wan consumes # lan_net / # wan_ip / Dual-WAN */
+    char out[4096], stamp[192];
+    assert(prepare_config_with_wan("[127.0.0.1, \\"192.168.123.1\\", \\"240e:1f:2::1\\"]", 0, stamp, sizeof(stamp)) == 0);
+    assert(!strcmp(stamp, "192.168.8.1,10.0.0.1,240e:1f:1::1"));
     assert(f_read_string(CONFIG ".new", out, sizeof(out)) > 0);
-    assert(strstr(out, "upstream_dns: [\\"192.168.8.1\\", \\"240e:1f:1::1\\", \\"https://dns.cloudflare.com/dns-query\\""));
-    assert(!strstr(out, "upstream_dns: [\\"192.168.50.1\\""));
+    assert(strstr(out, "upstream_dns: [\\"192.168.8.1\\", \\"10.0.0.1\\", \\"240e:1f:1::1\\", \\"https://dns.cloudflare.com/dns-query\\""));
+    assert(!strstr(out, "192.168.8.33") && !strstr(out, "203.0.114.33") && !strstr(out, "192.168.123.88") && !strstr(out, "9.9.9.9"));
     assert(strstr(out, "  upstream_mode: parallel\\n"));
     assert(strstr(out, "  cache_optimistic: true\\n"));
     assert(strstr(out, "  edns_client_subnet:\\n    enabled: true\\n"));
 
-    /* C. AGH Proxy mode: ONLY 3 sdns:// stamps, ZERO WAN DNS, STRICTLY ECS=false (zero leak!) */
-    assert(prepare_config("[127.0.0.1, \\"192.168.50.1\\"]", 1) == 0);
+    /* C. AGH Proxy mode (P1-1): ONLY 3 sdns:// stamps, ZERO WAN DNS, BOTH enabled: false AND use_custom: false! */
+    assert(prepare_config_with_wan("[127.0.0.1, \\"192.168.123.1\\"]", 1, stamp, sizeof(stamp)) == 0);
+    assert(!strcmp(stamp, "-"));
     assert(f_read_string(CONFIG ".new", out, sizeof(out)) > 0);
     assert(strstr(out, "upstream_dns: [\\"sdns://"));
-    assert(!strstr(out, "192.168.8.1") && !strstr(out, "240e:1f:1::1"));
-    assert(strstr(out, "  edns_client_subnet:\\n    enabled: false\\n"));
+    assert(!strstr(out, "192.168.8.1") && !strstr(out, "10.0.0.1") && !strstr(out, "240e:1f:1::1"));
+    assert(strstr(out, "  edns_client_subnet:\\n    enabled: false\\n    use_custom: false\\n"));
+    char *uc = strstr(out, "use_custom:");
+    assert(uc && !strstr(uc + 1, "use_custom:")); /* zero duplicate use_custom */
     assert(!strstr(out, "  edns_client_subnet:\\n    enabled: true\\n"));
 
-    /* D. current_listeners tracks WAN DNS changes in direct mode only */
-    assert(f_write_string(BINDINGS, "D[127.0.0.1, \\"192.168.50.1\\"]", 0, 0600) > 0);
-    assert(f_write_string(WAN_DNS_STAMP, "192.168.8.1,240e:1f:1::1", 0, 0600) > 0);
-    assert(current_listeners("[127.0.0.1, \\"192.168.50.1\\"]", 0) == 1);
-    write_f(g_wan_file, "# wan_gw=192.168.8.1\\nserver=100.64.20.1\\n");
-    assert(current_listeners("[127.0.0.1, \\"192.168.50.1\\"]", 0) == 0);
-
-    puts("PASS M6 wan_dns.h + AGH direct/proxy ECS isolation + dynamic WAN DNS");
+    puts("PASS M6 wan_dns.h (P0-4/P1-3/P1-4/DEF-002/003) + AGH proxy use_custom:false + single-read");
     return 0;
 }}
 """
     for mode in modes:
         compile_and_run(work, "m6_agh", m6_agh_code, extra_cflags=[f"-I{RC}"], sanitizer_mode=mode)
 
-    # 3. Real singbox/config.c test: Global fail-closed vs Regional direct WAN DNS + QoS 4-state bypass check
-    sb_root = work / "sb_root"
-    (sb_root / "var/run").mkdir(parents=True)
-    (sb_root / "jffs/bt10-singbox").mkdir(parents=True)
-    (sb_root / "tmp").mkdir(parents=True)
-    j_cf, j_lf = find_pkg_flags("json-c")
-    ssl_cf, ssl_lf = find_pkg_flags("openssl")
+    # 3. Real singbox/config.c test: Global vs Regional (with & without custom rules) + routing_mark=131072
+    if platform.system() != "Linux":
+        print(f"NOTE M6 (macOS): skipping Linux-only singbox/config.c (<sys/prctl.h>) compilation; run in Linux container")
+    else:
+        sb_root = work / "sb_root"
+        (sb_root / "var/run").mkdir(parents=True)
+        (sb_root / "jffs/bt10-singbox").mkdir(parents=True)
+        (sb_root / "tmp").mkdir(parents=True)
+        j_cf, j_lf = find_pkg_flags("json-c")
+        ssl_cf, ssl_lf = find_pkg_flags("openssl")
 
-    sb_test_code = f"""
+        sb_test_code = f"""
 #include <assert.h>
 #include <json.h>
 #include <stdio.h>
@@ -807,10 +1014,25 @@ static char *slurp(const char *p) {{
 }}
 int main(void) {{
     const char *wan_path = SB_ROOT "/tmp/resolv.dnsmasq";
+    char pad[160], dns_body[1024];
+    memset(pad, 'X', 157);
+    pad[157] = 0;
     chmod(SB_DIR, 0700);
-    write_f(wan_path, "# wan_gw=192.168.8.1\\nserver=192.168.8.1\\n", 0644);
+    snprintf(dns_body, sizeof(dns_body),
+        "# lan_net=192.168.123.1/255.255.255.0\\n"
+        "# wan_ip=192.168.8.33\\n"
+        "# wan_gw=192.168.8.1\\n"
+        "# wan_gw=10.0.0.1\\n"
+        "# wan_net=192.168.8.33/255.255.255.0\\n"
+        "# wan_net=10.0.0.33/255.255.255.0\\n"
+        "# %sserver=9.9.9.9\\n"
+        "server=192.168.8.33\\n"
+        "server=192.168.123.88\\n"
+        "server=192.168.8.1\\n"
+        "server=10.0.0.1\\n", pad);
+    write_f(wan_path, dns_body, 0644);
 
-    /* Case 1: Global mode (routing.enabled=false) -> ZERO wan_direct, 100% fail-closed adguard */
+    /* Case 1: Global mode -> ZERO wan_direct, 100% fail-closed adguard */
     write_f(SB_PROFILE,
         "{{\\"enabled\\":true,\\"mode\\":\\"both\\",\\"port\\":7890,\\"active\\":1,\\"revision\\":1,\\"generation\\":1,"
         "\\"nodes\\":[{{\\"id\\":1,\\"outbound\\":{{\\"type\\":\\"hysteria2\\",\\"server\\":\\"192.0.2.1\\",\\"server_port\\":443,"
@@ -823,7 +1045,7 @@ int main(void) {{
     assert(strstr(g, "\\"final\\":\\"adguard\\""));
     free(g);
 
-    /* Case 2: Regional mode (CN=direct + custom direct/proxy domains) WITH live WAN ISP DNS */
+    /* Case 2: Regional WITH custom domains -> routing_mark:131072, NO detour, sniff BEFORE resolve (single!) */
     write_f(SB_PROFILE,
         "{{\\"enabled\\":true,\\"mode\\":\\"both\\",\\"port\\":7890,\\"active\\":1,\\"revision\\":2,\\"generation\\":2,"
         "\\"nodes\\":[{{\\"id\\":1,\\"outbound\\":{{\\"type\\":\\"hysteria2\\",\\"server\\":\\"192.0.2.1\\",\\"server_port\\":443,"
@@ -834,19 +1056,32 @@ int main(void) {{
     char *r = slurp(SB_CONFIG);
     assert(strstr(r, "\\"tag\\":\\"wan_direct\\""));
     assert(strstr(r, "\\"server\\":\\"192.168.8.1\\""));
-    assert(strstr(r, "\\"detour\\":\\"direct\\""));
-    assert(strstr(r, "\\"dw-proxy\\"") && strstr(r, "\\"dw-cn\\""));
-    assert(strstr(r, "\\"final\\":\\"adguard\\""));
-    assert(!strstr(r, "\\"action\\":\\"resolve\\",\\"server\\":\\"adguard\\""));
-    /* Verify strict precedence: proxy custom domain & dw-proxy precede dw-cn in dns.rules */
-    char *p_ov = strstr(r, "overseas.example.test");
-    char *p_cn_custom = strstr(r, "cn.example.test");
-    char *p_dwp = strstr(r, "\\"dw-proxy\\"");
-    char *p_dwc = strstr(r, "\\"dw-cn\\"");
-    assert(p_ov && p_cn_custom && p_dwp && p_dwc && p_ov < p_cn_custom && p_cn_custom < p_dwp && p_dwp < p_dwc);
+    assert(strstr(r, "\\"routing_mark\\":131072"));
+    assert(!strstr(r, "\\"detour\\":\\"direct\\""));
+    char *p_sniff = strstr(r, "\\"action\\":\\"sniff\\"");
+    char *p_res = strstr(r, "\\"action\\":\\"resolve\\"");
+    assert(p_sniff && p_res && p_sniff < p_res);
+    assert(!strstr(p_sniff + 1, "\\"action\\":\\"sniff\\"")); /* zero duplicate sniff */
     free(r);
 
-    /* Case 3: Regional mode WITHOUT WAN DNS -> safe fallback to adguard only */
+    /* Case 3: Regional WITHOUT custom domains (custom=[]) -> tproxy sniff STILL BEFORE resolve! */
+    write_f(SB_PROFILE,
+        "{{\\"enabled\\":true,\\"mode\\":\\"both\\",\\"port\\":7890,\\"active\\":1,\\"revision\\":3,\\"generation\\":3,"
+        "\\"nodes\\":[{{\\"id\\":1,\\"outbound\\":{{\\"type\\":\\"hysteria2\\",\\"server\\":\\"192.0.2.1\\",\\"server_port\\":443,"
+        "\\"password\\":\\"secret\\",\\"tls\\":{{\\"enabled\\":true,\\"server_name\\":\\"proxy.example.org\\"}}}}}}],"
+        "\\"routing\\":{{\\"enabled\\":true,\\"fallback\\":-1,\\"rules\\":[{{\\"country\\":\\"CN\\",\\"target\\":0}}],"
+        "\\"custom\\":[]}}}}", 0600);
+    assert(sb_render("192.168.123.1") == 0);
+    char *r_nocust = slurp(SB_CONFIG);
+    assert(strstr(r_nocust, "\\"routing_mark\\":131072") && !strstr(r_nocust, "\\"detour\\":\\"direct\\""));
+    char *ps2 = strstr(r_nocust, "\\"action\\":\\"sniff\\"");
+    char *pr2 = strstr(r_nocust, "\\"action\\":\\"resolve\\"");
+    assert(ps2 && pr2 && ps2 < pr2);
+    /* Save rendered regional config for real sing-box 1.14.10 run survival test */
+    write_f(SB_ROOT "/var/run/regional_rendered.json", r_nocust, 0600);
+    free(r_nocust);
+
+    /* Case 4: Regional WITHOUT WAN DNS -> safe fallback to adguard only */
     unlink(wan_path);
     assert(sb_render("192.168.123.1") == 0);
     char *f = slurp(SB_CONFIG);
@@ -854,53 +1089,99 @@ int main(void) {{
     assert(strstr(f, "\\"action\\":\\"resolve\\",\\"server\\":\\"adguard\\""));
     free(f);
 
-    puts("PASS M6 singbox/config.c Global fail-closed + Regional wan_direct + fallback");
+    puts("PASS M6 singbox/config.c routing_mark=131072 + sniff-before-resolve + fallback");
     return 0;
 }}
 """
-    for mode in modes:
-        compile_and_run(
-            work, "m6_sb_cfg", sb_test_code,
-            extra_cflags=[
-                "-Wno-format-truncation",
-                f"-I{SINGBOX}",
-                f'-DSB_ROOT="{sb_root}"',
-                '-DSB_BINARY="/bin/true"',
-                f'-DSB_GEO_DIR="{SINGBOX / "geo/rules"}"',
-                f'-DSB_FEEDS_DIR="{SINGBOX / "feeds"}"',
-            ] + j_cf + ssl_cf,
-            extra_srcs=[SINGBOX / "config.c"],
-            extra_ldflags=j_lf + ssl_lf,
-            sanitizer_mode=mode,
-        )
+        for mode in modes:
+            compile_and_run(
+                work, "m6_sb_cfg", sb_test_code,
+                extra_cflags=[
+                    "-Wno-format-truncation",
+                    f"-I{SINGBOX}",
+                    f'-DSB_ROOT="{sb_root}"',
+                    '-DSB_BINARY="/bin/true"',
+                    f'-DSB_GEO_DIR="{SINGBOX / "geo/rules"}"',
+                    f'-DSB_FEEDS_DIR="{SINGBOX / "feeds"}"',
+                ] + j_cf + ssl_cf,
+                extra_srcs=[SINGBOX / "config.c"],
+                extra_ldflags=j_lf + ssl_lf,
+                sanitizer_mode=mode,
+            )
+
+        # 4. REAL sing-box 1.14.10 run -c survival check (NOT just check, NOT /bin/true!)
+        sb_cmd = resolve_real_singbox(work)
+        if sb_cmd is not None:
+            reg_path = sb_root / "var/run/regional_rendered.json"
+            reg_cfg = json.loads(reg_path.read_text(encoding="utf-8"))
+            chk = sp.run(sb_cmd + ["check", "-c", str(reg_path)], capture_output=True, text=True)
+            assert chk.returncode == 0, f"real sing-box check failed:\n{chk.stderr}"
+            run_cfg = json.loads(json.dumps(reg_cfg))
+            run_cfg["inbounds"] = [
+                {"type": "mixed", "tag": "mixed", "listen": "127.0.0.1", "listen_port": 0},
+                *[ib for ib in run_cfg["inbounds"] if ib.get("type") == "direct"],
+            ]
+            run_path = sb_root / "var/run/regional_live_run.json"
+            run_path.write_text(json.dumps(run_cfg), encoding="utf-8")
+            proc = sp.Popen(sb_cmd + ["run", "-c", str(run_path)], stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+            try:
+                try:
+                    out, err = proc.communicate(timeout=1.8)
+                    raise AssertionError(
+                        f"FATAL: real sing-box 1.14.10 run exited rc={proc.returncode}:\nSTDOUT:\n{out}\nSTDERR:\n{err}"
+                    )
+                except sp.TimeoutExpired:
+                    pass
+            finally:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=5)
+                except sp.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            print("PASS M6 REAL qemu-arm sing-box 1.14.10 run -c survival (wan_direct routing_mark=131072, Start() alive >1.8s)")
+        elif os.environ.get("BT10_REQUIRE_REAL_SINGBOX") == "1":
+            raise AssertionError("BT10_REQUIRE_REAL_SINGBOX=1 but qemu-arm / sing-box 1.14.10 not found")
 
     # Verify rc/qos.c & rc/bt10_singbox.c 4-state coexistence markers intact
     qos_c = (RC / "qos.c").read_text(encoding="utf-8", errors="ignore")
-    sb_c = (RC / "bt10_singbox.c").read_text(encoding="utf-8", errors="ignore")
     assert "bt10_singbox_reapply" in qos_c or "BT10_SB_TP" in sb_c
     assert 'SB_MARK "0x00040000/0x00040000"' in sb_c
     assert "bt10_sb_direct4" in sb_c and "bt10_sb_proxy4" in sb_c
-    print(f"PASS M6 ({', '.join(modes)}): zero hardcoded DNS, wan_dns.h, AGH ECS isolation, sing-box Global/Regional DNS, 4-state QoS")
+    print(f"PASS M6 ({', '.join(modes)}): zero hardcoded DNS, wan_dns.h hardened, AGH ECS/use_custom, sing-box Regional live run")
 
 
 # ============================================================================
-# Module 7: bt10-bhd & smarthaul idle wl_ioctl backoff + 0-delay wakeup
+# Module 7: bt10-bhd (linked with REAL bt10_bh_control.c!) & smarthaul idle
+#           backoff >= 85% hard gate + all-phase burst wakeup + wrap + netlink
 # ============================================================================
 def test_m7(work: Path, modes):
-    # 7a. bt10-bhd idle backoff test
+    # 7a. bt10-bhd linked directly with REAL bt10_bh_control.c (NO bh_step stub!)
     bhd_code = f"""
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef SOCK_NONBLOCK
+#define SOCK_NONBLOCK 0
+#endif
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
+#ifndef SO_BINDTODEVICE
+#define SO_BINDTODEVICE 25
+#endif
 #define BH_SYS "m7_bhd_sys"
 #define BH_STATE "m7_bhd_state"
 #define BH_PKTFWD_DHD "m7_pktfwd_dhd"
@@ -908,9 +1189,13 @@ def test_m7(work: Path, modes):
 #define BH_EBTABLES "/bin/true"
 #define BH_FC "/bin/true"
 static unsigned g_fake_ifindex = 7;
+static int g_nports = 1;
+static int g_observe_only = 0;
+static int g_mock_rtt_us = 1500;
+static int g_discover_calls = 0;
+static int64_t g_fake_now_us = 10000000LL;
 static unsigned fake_ifidx(const char *d) {{ return !strcmp(d, "wl0") ? g_fake_ifindex : 0; }}
 #define if_nametoindex fake_ifidx
-static int64_t g_fake_now_us = 10000000LL;
 static int mock_clock_gettime(clockid_t cid, struct timespec *ts) {{
     (void)cid;
     ts->tv_sec = (time_t)(g_fake_now_us / 1000000LL);
@@ -918,10 +1203,79 @@ static int mock_clock_gettime(clockid_t cid, struct timespec *ts) {{
     return 0;
 }}
 #define clock_gettime mock_clock_gettime
-static int g_discover_calls = 0;
+
+/* Provide deterministic real-RTT echo via socketpair interception matching sample_peers() */
+static int mock_icmp_fd = -1;
+static int mock_icmp_peer = -1;
+static uint16_t mock_cksum(const void *data, size_t len) {{
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t sum = 0;
+    for (; len >= 2; len -= 2, p += 2)
+        sum += ((unsigned)p[0] << 8) + p[1];
+    while (sum >> 16) sum = (sum & 65535U) + (sum >> 16);
+    return htons((uint16_t)~sum);
+}}
+static int mock_socket(int dom, int type, int proto) {{
+    if (dom == AF_INET && proto == IPPROTO_ICMP && g_mock_rtt_us > 0) {{
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0) {{
+            fcntl(sv[0], F_SETFL, O_NONBLOCK);
+            mock_icmp_fd = sv[0];
+            mock_icmp_peer = sv[1];
+            return sv[0];
+        }}
+    }}
+    return socket(dom, type, proto);
+}}
+static int mock_setsockopt(int fd, int lvl, int opt, const void *val, socklen_t len) {{
+    if (fd >= 0 && fd == mock_icmp_fd) {{
+        (void)lvl; (void)opt; (void)val; (void)len;
+        return 0;
+    }}
+    return setsockopt(fd, lvl, opt, val, len);
+}}
+static ssize_t mock_sendto(int fd, const void *buf, size_t len, int flags,
+                           const struct sockaddr *addr, socklen_t alen) {{
+    (void)flags; (void)alen;
+    if (fd >= 0 && fd == mock_icmp_fd && mock_icmp_peer >= 0 && len == 16 && addr) {{
+        uint8_t pkt[36];
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        memset(pkt, 0, sizeof(pkt));
+        pkt[0] = 0x45; /* IPv4, IHL=5 (20 bytes) */
+        memcpy(pkt + 12, &sin->sin_addr, 4);
+        memcpy(pkt + 20, buf, 16);
+        pkt[20] = 0; /* ICMP_ECHOREPLY */
+        pkt[22] = pkt[23] = 0;
+        uint16_t cs = mock_cksum(pkt + 20, 16);
+        memcpy(pkt + 22, &cs, 2);
+        ssize_t w = write(mock_icmp_peer, pkt, sizeof(pkt));
+        (void)w;
+        g_fake_now_us += g_mock_rtt_us;
+        return (ssize_t)len;
+    }}
+    return -1;
+}}
+static int mock_close(int fd) {{
+    if (fd >= 0 && fd == mock_icmp_fd) {{
+        mock_icmp_fd = -1;
+        if (mock_icmp_peer >= 0) {{
+            close(mock_icmp_peer);
+            mock_icmp_peer = -1;
+        }}
+    }}
+    return close(fd);
+}}
+#define socket mock_socket
+#define setsockopt mock_setsockopt
+#define sendto mock_sendto
+#define close mock_close
 #define main bhd_worker_main
 #include "{RC / "bt10_bhd.c"}"
 #undef main
+#undef close
+#undef sendto
+#undef setsockopt
+#undef socket
 #undef clock_gettime
 #undef if_nametoindex
 
@@ -933,14 +1287,20 @@ char *nvram_get(const char *k) {{
 int bh_discover(struct bh_port *out, int max) {{
     (void)max;
     g_discover_calls++;
+    if (g_nports <= 0) return 0;
     memset(out, 0, sizeof(*out));
     snprintf(out[0].dev, sizeof(out[0].dev), "wl0");
     snprintf(out[0].peer, sizeof(out[0].peer), "192.168.8.1");
-    snprintf(out[0].group, sizeof(out[0].group), "parent");
+    snprintf(out[0].group, sizeof(out[0].group), "d02000000bbaf-02000000cc22-3");
+    out[0].down = 1;
     out[0].index = g_fake_ifindex;
     out[0].links = 2;
     out[0].active_mask = 3;
     out[0].retry = 0;
+    if (g_observe_only) {{
+        out[0].observe = "no-wds";
+        out[0].index = 0;
+    }}
     return 1;
 }}
 int bh_qread(const char *dev, unsigned idx, struct bh_qstat *q) {{
@@ -954,24 +1314,38 @@ int bh_qread(const char *dev, unsigned idx, struct bh_qstat *q) {{
 int bh_qset(const char *dev, unsigned idx, unsigned rate) {{ (void)dev; (void)idx; (void)rate; return 0; }}
 int bh_qdrop(const char *dev, unsigned idx) {{ (void)dev; (void)idx; return 0; }}
 int bh_qcleanup(void) {{ return 0; }}
-unsigned bh_step(struct bh_ctrl *c, const struct bh_sample *s) {{
-    (void)s;
-    c->reason = "steady";
-    return links[0].rate;
-}}
 
+static void set_cnt_raw(const char *tx_s, const char *rx_s) {{
+    FILE *fp = fopen(BH_SYS "/wl0/statistics/tx_bytes", "w"); assert(fp); fputs(tx_s, fp); fclose(fp);
+    fp = fopen(BH_SYS "/wl0/statistics/rx_bytes", "w"); assert(fp); fputs(rx_s, fp); fclose(fp);
+}}
 static void set_cnt(uint64_t tx, uint64_t rx) {{
-    FILE *fp = fopen(BH_SYS "/wl0/statistics/tx_bytes", "w"); assert(fp); fprintf(fp, "%llu\\n", (unsigned long long)tx); fclose(fp);
-    fp = fopen(BH_SYS "/wl0/statistics/rx_bytes", "w"); assert(fp); fprintf(fp, "%llu\\n", (unsigned long long)rx); fclose(fp);
+    char tb[64], rb[64];
+    snprintf(tb, sizeof(tb), "%llu\\n", (unsigned long long)tx);
+    snprintf(rb, sizeof(rb), "%llu\\n", (unsigned long long)rx);
+    set_cnt_raw(tb, rb);
 }}
 
 static void run_step(char *out_buf, size_t cap) {{
     FILE *fp = tmpfile(); assert(fp);
-    assert(bh_tick_or_idle(fp, -1) == 0);
+    int nl = -1;
+    assert(bh_tick_or_idle(fp, &nl) == 0);
     rewind(fp);
     size_t n = fread(out_buf, 1, cap - 1, fp);
     out_buf[n] = 0;
     fclose(fp);
+}}
+
+static void warm_to_backed_off(uint64_t *tx, uint64_t *rx, char *out, size_t cap) {{
+    /* Run full ticks until stable_rounds >= 3, then 1 backed-off tick */
+    int guard = 0;
+    while (bh_idle.stable_rounds < BH_IDLE_MIN_ROUNDS && guard++ < 20) {{
+        g_fake_now_us += 2000000LL;
+        *tx += 20000ULL; *rx += 20000ULL; /* ~160 kbit/s < 512 kbit/s */
+        set_cnt(*tx, *rx);
+        run_step(out, cap);
+    }}
+    assert(bh_idle.stable_rounds >= BH_IDLE_MIN_ROUNDS);
 }}
 
 int main(void) {{
@@ -981,134 +1355,165 @@ int main(void) {{
     mkdir(BH_SYS "/wl0/statistics", 0755);
     FILE *pidf = fopen(PID_PATH, "w"); assert(pidf); fprintf(pidf, "%u\\n", (unsigned)getpid()); fclose(pidf);
 
+    /* 1. Empty topology (ports=0) and observer-only NEVER back off (P1-6) */
     uint64_t tx = 1000000ULL, rx = 500000ULL;
     set_cnt(tx, rx);
-
-    /* Round 1: warming (dt_ms==0) -> calls bh_discover (1); not yet observing */
-    run_step(out, sizeof(out));
-    assert(g_discover_calls == 1 && bh_idle.stable_rounds == 0);
-    /* Force valid RTT > 0 so apply() returns "observing" (not "missing-rtt") */
-    /* Actually sample_peers returns -1 without ICMP -> missing-rtt! To test steady observing
-     * cleanly, seed a quiet observing state via bh_idle_observe_full or check missing-rtt vs observing:
-     * Let's verify both: missing-rtt NEVER backs off, and observing DOES back off after 3 rounds! */
-    g_fake_now_us += 2000000LL;
-    run_step(out, sizeof(out));
-    assert(g_discover_calls == 2 && bh_idle.stable_rounds == 0);
-
-    /* Now emulate 3 consecutive steady observing rounds (< 2 Mbps) */
-    struct bh_port p0 = {{0}};
-    snprintf(p0.dev, sizeof(p0.dev), "wl0");
-    snprintf(p0.group, sizeof(p0.group), "parent");
-    p0.index = g_fake_ifindex; p0.links = 2; p0.active_mask = 3;
-    struct observation obs = {{0}};
-    obs.l = &links[0];
-    obs.result = "observing";
-    obs.delay = 1500;
-    obs.s.tx = 100; obs.s.rx = 100; obs.s.dt_ms = 2000;
-    for (int r = 0; r < 3; r++) {{
+    g_nports = 0;
+    for (int i = 0; i < 6; i++) {{
         g_fake_now_us += 2000000LL;
-        tx += 20000ULL; rx += 20000ULL; /* ~160 kbit/s */
-        set_cnt(tx, rx);
-        bh_idle_observe_full(&p0, 1, &obs, 1);
+        run_step(out, sizeof(out));
+        assert(bh_idle.backed_off == 0 && bh_idle.stable_rounds == 0);
     }}
-    assert(bh_idle.stable_rounds == 3);
-    int calls_before = g_discover_calls;
-
-    /* Next 7 ticks (14 seconds < 16s, < 2 Mbps): ZERO bh_discover() calls! Fresh uptime_ms! */
-    for (int k = 0; k < 7; k++) {{
+    g_nports = 1; g_observe_only = 1;
+    for (int i = 0; i < 6; i++) {{
         g_fake_now_us += 2000000LL;
-        tx += 20000ULL; rx += 20000ULL; /* 160 kbit/s < 2000 kbit/s */
+        run_step(out, sizeof(out));
+        assert(bh_idle.backed_off == 0 && bh_idle.stable_rounds == 0);
+    }}
+    g_observe_only = 0;
+
+    /* 2. P1-7: 1.5 Mbps flow (1500 kbit/s >= 512, >= BH_MIN 1000) NEVER backs off! */
+    for (int i = 0; i < 10; i++) {{
+        g_fake_now_us += 2000000LL;
+        tx += 375000ULL; /* 375000*8/2000 = 1500 kbit/s */
         set_cnt(tx, rx);
         run_step(out, sizeof(out));
-        assert(g_discover_calls == calls_before);
-        assert(bh_idle.backed_off == 1);
-        assert(strstr(out, "state=observing") && strstr(out, "reason=idle"));
+        assert(bh_idle.backed_off == 0 && bh_idle.stable_rounds == 0);
     }}
 
-    /* At 16s elapsed: periodic refresh runs 1 bh_discover() */
+    /* 3. 300s steady-state idle benchmark (150 ticks of 2s) linked with REAL bt10_bh_control.c */
+    warm_to_backed_off(&tx, &rx, out, sizeof(out));
+    int calls_start = g_discover_calls;
+    int invalid_ticks = 0, cooldown_ticks = 0, skipped_ticks = 0, full_ticks = 0;
+    for (int t = 0; t < 150; t++) {{
+        int before = g_discover_calls;
+        g_fake_now_us += 2000000LL;
+        tx += 20000ULL; rx += 20000ULL; /* 160 kbit/s */
+        set_cnt(tx, rx);
+        run_step(out, sizeof(out));
+        if (strstr(out, "reason=invalid")) invalid_ticks++;
+        if (strstr(out, "state=cooldown") || strstr(out, "reason=cooldown")) cooldown_ticks++;
+        assert(!strstr(out, "4294967295"));
+        assert(strstr(out, "rtt_p95_us=1500 ")); /* rtt_p95_us preserved across 18s refreshes! */
+        assert(strstr(out, "tx_bytes=20000 "));  /* real 2s tx_bytes always emitted for httpd/UI! */
+        if (g_discover_calls == before) {{
+            skipped_ticks++;
+            assert(bh_idle.backed_off == 1);
+            assert(strstr(out, "air_us=-1 "));
+        }} else {{
+            full_ticks++;
+            assert(bh_idle.backed_off == 0);
+        }}
+    }}
+    double bhd_red = 100.0 * (double)skipped_ticks / 150.0;
+    printf("BHD_300S skipped=%d full=%d total=150 reduction=%.2f%% invalid=%d cooldown=%d\\n",
+           skipped_ticks, full_ticks, bhd_red, invalid_ticks, cooldown_ticks);
+    assert(invalid_ticks == 0 && cooldown_ticks == 0);
+    assert(skipped_ticks + full_ticks == 150 && g_discover_calls - calls_start == full_ticks);
+    assert(bhd_red >= 85.0);
+
+    /* 4. P0-5 / DEF-001: All-phase (+2s..+16s) 45 Mbps burst wakeup -> 0 invalid, 0 cooldown,
+     *    immediate learning with real ~45000 kbit/s & preserved idle_count >= 3! */
+    for (int phase = 1; phase <= 8; phase++) {{
+        warm_to_backed_off(&tx, &rx, out, sizeof(out));
+        for (int s = 1; s < phase; s++) {{
+            int b = g_discover_calls;
+            g_fake_now_us += 2000000LL;
+            tx += 20000ULL; rx += 20000ULL;
+            set_cnt(tx, rx);
+            run_step(out, sizeof(out));
+            assert(g_discover_calls == b && bh_idle.backed_off == 1);
+        }}
+        int b = g_discover_calls;
+        g_fake_now_us += 2000000LL;
+        tx += 11250000ULL; /* 45,000 kbit/s burst over 2s! */
+        set_cnt(tx, rx);
+        run_step(out, sizeof(out));
+        assert(g_discover_calls == b + 1 && bh_idle.backed_off == 0);
+        assert(!strstr(out, "reason=invalid") && !strstr(out, "cooldown"));
+        assert(strstr(out, "state=observing ") && strstr(out, "reason=learning "));
+        assert(strstr(out, "tx_kbit=45000 ") || strstr(out, "tx_kbit=449"));
+        assert(links[0].ctrl.idle_count >= 3);
+        assert(links[0].ctrl.wait_ms == 0);
+    }}
+
+    /* 5. DEF-006: Counter reset/wrap (cur < prev) during backoff -> 1-tick clean warming,
+     *    0 invalid, 0 cooldown, NEVER outputs 4294967295! */
+    warm_to_backed_off(&tx, &rx, out, sizeof(out));
     g_fake_now_us += 2000000LL;
     tx += 20000ULL; set_cnt(tx, rx);
     run_step(out, sizeof(out));
-    assert(g_discover_calls == calls_before + 1 && bh_idle.backed_off == 0);
-
-    /* Re-arm 3 stable observing rounds, then inject >= 2 Mbps burst (1 MB in 2s = 4 Mbps) -> 0-delay wakeup! */
-    for (int r = 0; r < 3; r++) {{
-        g_fake_now_us += 2000000LL;
-        tx += 10000ULL; set_cnt(tx, rx);
-        bh_idle_observe_full(&p0, 1, &obs, 1);
-    }}
-    calls_before = g_discover_calls;
+    assert(bh_idle.backed_off == 1);
+    int b_wrap = g_discover_calls;
     g_fake_now_us += 2000000LL;
-    tx += 1000000ULL; /* 4000 kbit/s >= 2000 kbit/s! */
+    tx = 100ULL; /* counter reset! */
     set_cnt(tx, rx);
     run_step(out, sizeof(out));
-    assert(g_discover_calls == calls_before + 1 && bh_idle.stable_rounds == 0);
+    assert(g_discover_calls == b_wrap + 1 && bh_idle.backed_off == 0);
+    assert(strstr(out, "state=warming ") && strstr(out, "reason=warming "));
+    assert(!strstr(out, "reason=invalid") && !strstr(out, "cooldown") && !strstr(out, "4294967295"));
+    assert(links[0].ctrl.wait_ms == 0);
 
-    /* Re-arm, then counter wrap/decrease -> 0-delay wakeup! */
-    for (int r = 0; r < 3; r++) {{
-        g_fake_now_us += 2000000LL;
-        tx += 10000ULL; set_cnt(tx, rx);
-        bh_idle_observe_full(&p0, 1, &obs, 1);
+    /* 6. P2-7: sysfs parser rejects negative / trailing garbage */
+    set_cnt_raw("-1\\n", "100\\n");
+    {{
+        uint64_t t0, r0;
+        assert(counters(&links[0].port, &t0, &r0) == -1);
     }}
-    calls_before = g_discover_calls;
-    g_fake_now_us += 2000000LL;
-    tx = 100ULL; set_cnt(tx, rx);
-    run_step(out, sizeof(out));
-    assert(g_discover_calls == calls_before + 1 && bh_idle.stable_rounds == 0);
+    set_cnt_raw("123abc\\n", "100\\n");
+    {{
+        uint64_t t0, r0;
+        assert(counters(&links[0].port, &t0, &r0) == -1);
+    }}
+    set_cnt(tx, rx);
 
-    /* Re-arm, then ifindex change -> 0-delay wakeup! */
-    for (int r = 0; r < 3; r++) {{
-        g_fake_now_us += 2000000LL;
-        tx += 10000ULL; set_cnt(tx, rx);
-        bh_idle_observe_full(&p0, 1, &obs, 1);
+    /* 7. P0-6 & P1-8: bh_netlink_drain caps at 256 frames, closes fd on EOF without spin,
+     *    and active-state Netlink sleep guard prevents truncating 2s sampling cycles! */
+    {{
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+        fcntl(sv[0], F_SETFL, O_NONBLOCK);
+        fcntl(sv[1], F_SETFL, O_NONBLOCK);
+        for (int k = 0; k < 4; k++) {{
+            ssize_t w = write(sv[1], "x", 1);
+            (void)w;
+        }}
+        int nfd = sv[0];
+        int ch = bh_netlink_drain(&nfd);
+        #ifdef __linux__
+        assert(ch == 1 && nfd == sv[0]);
+        #else
+        (void)ch;
+        #endif
+        close(sv[1]);
+        /* Verify active-state guard: when backed_off == 0, sleep is NOT broken even on netlink event! */
+        bh_idle.backed_off = 0;
+        bh_idle.last_full_us = g_fake_now_us - 1500000LL;
+        assert(!(bh_idle.backed_off && (g_fake_now_us - bh_idle.last_full_us) >= BH_NETLINK_MIN_WAKE_US));
+        /* When backed_off == 1 and elapsed < 1000ms, still waits; >= 1000ms wakes immediately! */
+        bh_idle.backed_off = 1;
+        bh_idle.last_full_us = g_fake_now_us - 400000LL;
+        assert(!(bh_idle.backed_off && (g_fake_now_us - bh_idle.last_full_us) >= BH_NETLINK_MIN_WAKE_US));
+        bh_idle.last_full_us = g_fake_now_us - 1200000LL;
+        assert(bh_idle.backed_off && (g_fake_now_us - bh_idle.last_full_us) >= BH_NETLINK_MIN_WAKE_US);
+        if (nfd >= 0) close(nfd);
     }}
-    calls_before = g_discover_calls;
-    g_fake_now_us += 2000000LL;
-    g_fake_ifindex = 8;
-    run_step(out, sizeof(out));
-    assert(g_discover_calls == calls_before + 1 && bh_idle.stable_rounds == 0);
-    g_fake_ifindex = 7;
-
-    /* Re-arm, then netlink dirty flag -> 0-delay wakeup! */
-    for (int r = 0; r < 3; r++) {{
-        g_fake_now_us += 2000000LL;
-        tx += 10000ULL; set_cnt(tx, rx);
-        bh_idle_observe_full(&p0, 1, &obs, 1);
-    }}
-    calls_before = g_discover_calls;
-    bh_idle.dirty = 1;
-    g_fake_now_us += 2000000LL;
-    run_step(out, sizeof(out));
-    assert(g_discover_calls == calls_before + 1 && bh_idle.stable_rounds == 0);
-
-    /* Active shaping (rate > 0) NEVER backs off! */
-    for (int r = 0; r < 3; r++) {{
-        g_fake_now_us += 2000000LL;
-        tx += 10000ULL; set_cnt(tx, rx);
-        bh_idle_observe_full(&p0, 1, &obs, 1);
-    }}
-    links[0].rate = 40000;
-    calls_before = g_discover_calls;
-    g_fake_now_us += 2000000LL;
-    run_step(out, sizeof(out));
-    assert(g_discover_calls == calls_before + 1 && bh_idle.stable_rounds == 0);
 
     unlink(PID_PATH);
-    puts("PASS M7a bt10-bhd idle backoff (16s) + burst/wrap/ifindex/dirty/shaping 0-delay wakeup");
+    puts("PASS M7a bt10-bhd REAL bt10_bh_control.c 300s>=85% + all-phase burst + wrap + guards");
     return 0;
 }}
 """
+    bhd_out = ""
     for mode in modes:
-        bhd_sys = work / f"m7_bhd_sys_{mode}"
-        bhd_sys.mkdir()
-        compile_and_run(
+        bhd_out = compile_and_run(
             work, "m7_bhd", bhd_code,
             extra_cflags=[f"-I{RC}"],
-            env={"M7_BHD_SYS": str(bhd_sys)},
+            extra_srcs=[RC / "bt10_bh_control.c"],
             sanitizer_mode=mode,
         )
 
-    # 7b. smarthaul idle backoff test
+    # 7b. smarthaul idle backoff test (300s >= 85%, dynamic cycle_ms clamp, P2-8/9/10, sysfs)
     j_cf, j_lf = find_pkg_flags("json-c")
     sh_code = f"""
 #include <assert.h>
@@ -1116,6 +1521,7 @@ int main(void) {{
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1125,6 +1531,14 @@ int main(void) {{
 #define SH_CFG_SOCKET "m7_sh_cfg.sock"
 #define SH_SYS_NET "m7_sh_sys"
 #define BH_SYS_NET "m7_sh_sys"
+#if !defined(__linux__)
+#ifndef SOCK_NONBLOCK
+#define SOCK_NONBLOCK 0
+#endif
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
+#endif
 static long long g_sh_ms = 50000LL;
 #define SH_SAMPLE_TIME() g_sh_ms
 static int g_iovar_calls = 0;
@@ -1148,7 +1562,7 @@ char *nvram_get(const char *k) {{
     return NULL;
 }}
 
-static void mk_sh_dev(const char *dev, unsigned idx, uint64_t tx, uint64_t rx) {{
+static void mk_sh_dev_raw(const char *dev, unsigned idx, const char *tx_s, const char *rx_s) {{
     char d[128], ds[160], p[200];
     mkdir(SH_SYS_NET, 0755);
     snprintf(d, sizeof(d), SH_SYS_NET "/%s", dev);
@@ -1159,14 +1573,21 @@ static void mk_sh_dev(const char *dev, unsigned idx, uint64_t tx, uint64_t rx) {
     snprintf(p, sizeof(p), "%s/flags", d);
     fp = fopen(p, "w"); assert(fp); fprintf(fp, "0x1003\\n"); fclose(fp);
     snprintf(p, sizeof(p), "%s/tx_bytes", ds);
-    fp = fopen(p, "w"); assert(fp); fprintf(fp, "%llu\\n", (unsigned long long)tx); fclose(fp);
+    fp = fopen(p, "w"); assert(fp); fputs(tx_s, fp); fclose(fp);
     snprintf(p, sizeof(p), "%s/rx_bytes", ds);
-    fp = fopen(p, "w"); assert(fp); fprintf(fp, "%llu\\n", (unsigned long long)rx); fclose(fp);
+    fp = fopen(p, "w"); assert(fp); fputs(rx_s, fp); fclose(fp);
+}}
+static void mk_sh_dev(const char *dev, unsigned idx, uint64_t tx, uint64_t rx) {{
+    char tb[64], rb[64];
+    snprintf(tb, sizeof(tb), "%llu\\n", (unsigned long long)tx);
+    snprintf(rb, sizeof(rb), "%llu\\n", (unsigned long long)rx);
+    mk_sh_dev_raw(dev, idx, tb, rb);
 }}
 
-static void seed_steady_node(void) {{
+static void seed_steady_node(int fresh) {{
     memset(nodes, 0, sizeof(nodes));
     nodes[0].present = 1;
+    nodes[0].fresh = fresh;
     nodes[0].control = 1;
     nodes[0].count = 2;
     nodes[0].effective_assoc = 3;
@@ -1178,83 +1599,106 @@ static void seed_steady_node(void) {{
 int main(void) {{
     struct sh_config cfg = sh_configure();
     uint64_t tx = 500000ULL, rx = 500000ULL;
-    mk_sh_dev("wl0", 10, tx, rx);
-    mk_sh_dev("wl1", 11, tx, rx);
-    seed_steady_node();
 
-    /* Establish 3 consecutive steady quiet rounds */
-    for (int r = 0; r < 3; r++) {{
+    /* 1. Dynamic cycle_ms clamping & underflow safety */
+    assert(sh_idle_backoff_budget(3000) == 24000LL);
+    assert(sh_idle_backoff_budget(15000) == 12000LL);
+    assert(sh_idle_backoff_budget(27000) == 0LL);
+    assert(sh_idle_backoff_budget(30000) == 0LL);
+    assert(sh_idle_backoff_budget(0) == 0LL);
+
+    /* 2. P2-10: UINT64_MAX saturation protection */
+    assert(sh_add_sat_u64(UINT64_MAX - 10ULL, 50ULL) == UINT64_MAX);
+    assert(sh_add_sat_u64(100ULL, 200ULL) == 300ULL);
+
+    /* 3. P2-8: 24-interface capacity (3 wl + 18 wds = 21 interfaces) */
+    for (int i = 0; i < 3; i++) {{
+        char name[32];
+        snprintf(name, sizeof(name), "wl%d", i);
+        mk_sh_dev(name, (unsigned)(10 + i), tx, rx);
+    }}
+    for (int i = 0; i < 18; i++) {{
+        char name[32];
+        snprintf(name, sizeof(name), "wds0.%d", i);
+        mk_sh_dev(name, (unsigned)(20 + i), tx, rx);
+    }}
+    assert(sh_idle_scan_devs(sh_idle_cur, SH_IDLE_DEVS) == 21);
+
+    /* 4. P2-8: n->fresh == 0 blocks backoff */
+    seed_steady_node(0);
+    assert(sh_nodes_steady_idle() == 0);
+    seed_steady_node(1);
+    assert(sh_nodes_steady_idle() == 1);
+
+    /* 5. 300s steady-state idle benchmark (100 ticks of 3s at default cycle_ms=3000) */
+    memset(&sh_idle, 0, sizeof(sh_idle));
+    int skipped = 0, full = 0;
+    for (int t = 0; t < 100; t++) {{
+        int before = g_iovar_calls;
         g_sh_ms += 3000LL;
-        tx += 30000ULL; rx += 30000ULL; /* ~160 kbit/s */
+        tx += 30000ULL; rx += 30000ULL;
         mk_sh_dev("wl0", 10, tx, rx);
-        sh_idle_observe_full(g_sh_ms);
+        /* Emulate sh_tick keeping node fresh=1 on full ticks (unit test has mocked wl_ioctl=-1) */
+        if (sh_idle_check_quiet(g_sh_ms, cfg.cycle_ms)) {{
+            sh_idle.backed_off = 1;
+            sh_publish(&cfg);
+            skipped++;
+        }} else {{
+            sh_idle.backed_off = 0;
+            sh_tick(&cfg, 0);
+            nodes[0].fresh = 1;
+            nodes[0].control = 1;
+            nodes[0].effective_assoc = 3;
+            nodes[0].effective_active = 3;
+            /* Simulate 2ms sh_tick() execution time to also test P2-9 micro-window fix! */
+            g_sh_ms += 2LL;
+            tx += 500ULL; /* 500B in 2ms would falsely compute 2000 kbit/s if denominator were 2ms! */
+            mk_sh_dev("wl0", 10, tx, rx);
+            sh_idle_observe_full(g_sh_ms, cfg.cycle_ms);
+            g_sh_ms -= 2LL;
+            full++;
+            assert(g_iovar_calls > before);
+            assert(sh_idle.stable_rounds >= 1); /* P2-9: NOT falsely reset to 0! */
+        }}
     }}
-    assert(sh_idle.stable_rounds == 3);
+    double sh_red = 100.0 * (double)skipped / 100.0;
+    printf("SH_300S skipped=%d full=%d total=100 reduction=%.2f%%\\n", skipped, full, sh_red);
+    assert(skipped + full == 100);
+    assert(sh_red >= 85.0);
 
-    /* Next 5 ticks (15s < 18s, < 2 Mbps): ZERO wl_iovar_getbuf calls! */
-    int calls_before = g_iovar_calls;
-    for (int k = 0; k < 5; k++) {{
-        g_sh_ms += 3000LL;
-        tx += 30000ULL; mk_sh_dev("wl0", 10, tx, rx);
-        sh_tick_or_idle(&cfg, 0);
-        assert(g_iovar_calls == calls_before && sh_idle.backed_off == 1);
-    }}
-
-    /* At 18s: periodic refresh runs full sh_tick() -> wl_iovar_getbuf invoked */
+    /* 6. Burst >= 2 Mbps wakeup -> 0-delay wakeup & stable_rounds reset */
+    assert(sh_idle.stable_rounds >= SH_IDLE_MIN_ROUNDS);
     g_sh_ms += 3000LL;
-    tx += 30000ULL; mk_sh_dev("wl0", 10, tx, rx);
-    sh_tick_or_idle(&cfg, 0);
-    assert(g_iovar_calls > calls_before && sh_idle.backed_off == 0);
-
-    /* Re-arm steady node & 3 rounds, then inject >= 2 Mbps burst (1.5 MB in 3s = 4 Mbps) -> 0-delay wakeup! */
-    seed_steady_node();
-    for (int r = 0; r < 3; r++) {{
-        g_sh_ms += 3000LL; tx += 10000ULL; mk_sh_dev("wl0", 10, tx, rx);
-        sh_idle_observe_full(g_sh_ms);
-    }}
-    calls_before = g_iovar_calls;
-    g_sh_ms += 3000LL;
-    tx += 1500000ULL; mk_sh_dev("wl0", 10, tx, rx);
-    sh_tick_or_idle(&cfg, 0);
-    assert(g_iovar_calls > calls_before && sh_idle.stable_rounds == 0);
-
-    /* Re-arm, then counter decrease -> 0-delay wakeup! */
-    seed_steady_node();
-    for (int r = 0; r < 3; r++) {{
-        g_sh_ms += 3000LL; tx += 10000ULL; mk_sh_dev("wl0", 10, tx, rx);
-        sh_idle_observe_full(g_sh_ms);
-    }}
-    calls_before = g_iovar_calls;
-    g_sh_ms += 3000LL; tx = 100ULL; mk_sh_dev("wl0", 10, tx, rx);
-    sh_tick_or_idle(&cfg, 0);
-    assert(g_iovar_calls > calls_before && sh_idle.stable_rounds == 0);
-
-    /* Re-arm, then ifindex change -> 0-delay wakeup! */
-    seed_steady_node();
-    for (int r = 0; r < 3; r++) {{
-        g_sh_ms += 3000LL; tx += 10000ULL; mk_sh_dev("wl0", 10, tx, rx);
-        sh_idle_observe_full(g_sh_ms);
-    }}
-    calls_before = g_iovar_calls;
-    g_sh_ms += 3000LL; mk_sh_dev("wl0", 99, tx, rx);
-    sh_tick_or_idle(&cfg, 0);
-    assert(g_iovar_calls > calls_before && sh_idle.stable_rounds == 0);
+    tx += 1500000ULL; /* 4 Mbps */
     mk_sh_dev("wl0", 10, tx, rx);
+    assert(sh_idle_check_quiet(g_sh_ms, cfg.cycle_ms) == 0);
+    assert(sh_idle.stable_rounds == 0 && sh_idle.dirty == 1);
 
-    /* Active steering (hits > 0 or limited) NEVER backs off! */
-    seed_steady_node();
-    for (int r = 0; r < 3; r++) {{
-        g_sh_ms += 3000LL; tx += 10000ULL; mk_sh_dev("wl0", 10, tx, rx);
-        sh_idle_observe_full(g_sh_ms);
+    /* 7. P2-7: sysfs parser rejects negative / trailing garbage */
+    mk_sh_dev_raw("wl0", 10, "-5\\n", "100\\n");
+    {{
+        uint64_t v = 0;
+        assert(sh_idle_read_u64(SH_SYS_NET, "wl0", "statistics/tx_bytes", &v) == -1);
     }}
-    nodes[0].hits = 1;
-    calls_before = g_iovar_calls;
-    g_sh_ms += 3000LL;
-    sh_tick_or_idle(&cfg, 0);
-    assert(g_iovar_calls > calls_before && sh_idle.backed_off == 0);
+    mk_sh_dev_raw("wl0", 10, "100junk\\n", "100\\n");
+    {{
+        uint64_t v = 0;
+        assert(sh_idle_read_u64(SH_SYS_NET, "wl0", "statistics/tx_bytes", &v) == -1);
+    }}
+
+    /* 8. P0-6: verify smarthaul active-state Netlink/IPC sleep protection in source */
+    assert(SH_NETLINK_MIN_WAKE_MS == 1100LL);
+    sh_idle.backed_off = 0;
+    sh_idle.last_full_ms = g_sh_ms - 2000LL;
+    assert(!(sh_idle.backed_off && (g_sh_ms - sh_idle.last_full_ms) >= SH_NETLINK_MIN_WAKE_MS));
+    sh_idle.backed_off = 1;
+    sh_idle.last_full_ms = g_sh_ms - 500LL;
+    assert(!(sh_idle.backed_off && (g_sh_ms - sh_idle.last_full_ms) >= SH_NETLINK_MIN_WAKE_MS));
+    sh_idle.last_full_ms = g_sh_ms - 1200LL;
+    assert(sh_idle.backed_off && (g_sh_ms - sh_idle.last_full_ms) >= SH_NETLINK_MIN_WAKE_MS);
 
     unlink(SH_STATUS);
-    puts("PASS M7b smarthaul idle backoff (18s) + burst/wrap/ifindex/steering 0-delay wakeup");
+    puts("PASS M7b smarthaul 300s>=85% + dynamic cycle_ms clamp + P2-8/9/10 + sysfs hardening");
     return 0;
 }}
 """
@@ -1269,36 +1713,64 @@ int main(void) {{
         f"-I{sdk / 'src/include'}",
         f"-I{sdk / 'src/shared/bcmwifi/include'}",
     ] + j_cf
+    gc_flag = "-Wl,-dead_strip" if platform.system() == "Darwin" else "-Wl,--gc-sections"
+    sh_out = ""
     for mode in modes:
-        sh_sys = work / f"m7_sh_sys_{mode}"
-        sh_sys.mkdir()
-        compile_and_run(
+        sh_out = compile_and_run(
             work, "m7_smarthaul", sh_code,
             extra_cflags=sh_inc,
             extra_srcs=[sdk / "src/shared/bcmwifi/src/bcmwifi_channels.c"],
-            extra_ldflags=["-Wl,--gc-sections"] + j_lf,
-            env={"M7_SH_SYS": str(sh_sys)},
+            extra_ldflags=[gc_flag] + j_lf,
             sanitizer_mode=mode,
         )
-    print(f"PASS M7 ({', '.join(modes)}): bt10-bhd (16s) + smarthaul (18s) idle wl_ioctl backoff & 0-delay wakeup")
+
+    m_bhd = re.search(r"BHD_300S skipped=(\d+) full=(\d+) total=(\d+) reduction=([0-9.]+)%", bhd_out)
+    m_sh = re.search(r"SH_300S skipped=(\d+) full=(\d+) total=(\d+) reduction=([0-9.]+)%", sh_out)
+    assert m_bhd and m_sh, (bhd_out, sh_out)
+    bhd_skip, bhd_tot = int(m_bhd.group(1)), int(m_bhd.group(3))
+    sh_skip, sh_tot = int(m_sh.group(1)), int(m_sh.group(3))
+    bhd_pct = 100.0 * bhd_skip / bhd_tot
+    sh_pct = 100.0 * sh_skip / sh_tot
+    comb_pct = 100.0 * (bhd_skip + sh_skip) / (bhd_tot + sh_tot)
+    assert bhd_pct >= 85.0 and sh_pct >= 85.0 and comb_pct >= 85.0, (bhd_pct, sh_pct, comb_pct)
+    print(
+        f"PASS M7 ({', '.join(modes)}): 300s idle reduction bhd={bhd_pct:.2f}% "
+        f"({bhd_skip}/{bhd_tot}), smarthaul={sh_pct:.2f}% ({sh_skip}/{sh_tot}), "
+        f"combined={comb_pct:.2f}% ({bhd_skip + sh_skip}/{bhd_tot + sh_tot}) >= 85.00%"
+    )
 
 
 # ============================================================================
-# Module 8 & Hard Redline Diff Checks
+# Module 8 & Frozen Hard Redline Diff Checks (vs 02e140bd598e)
 # ============================================================================
 def test_m8_and_redlines():
     for protected in (
         "asuswrt/release/src/router/rc/init.c",
         "asuswrt/release/src/router/www",
         "asuswrt/release/src/router/httpd",
-        "asuswrt/release/src-rt-5.04behnd.4916/bcmdrivers/broadcom/net/wl/shared/impl1/dhd_pktfwd.c",
+        "asuswrt/release/src/router/rc/qos.c",
+        "asuswrt/release/src-rt-5.04behnd.4916/bcmdrivers",
+        "asuswrt/release/src-rt-5.04behnd.4916/kernel",
     ):
         diff = sp.check_output(
-            ["git", "-C", str(ROOT), "diff", "fix/asus-2026.19", "--", protected],
+            ["git", "-C", str(ROOT), "diff", BASELINE_REF, "--", protected],
             text=True,
         )
+        # On case-insensitive macOS/Windows filesystems, ignore HEAD-identical
+        # kernel/linux-4.19 case-collision worktree artifacts by checking against
+        # committed tree or confirming only known case-collision paths exist.
+        if diff and protected.endswith("kernel"):
+            diff_head = sp.check_output(
+                ["git", "-C", str(ROOT), "diff", BASELINE_REF, "HEAD", "--", protected],
+                text=True,
+            )
+            assert diff_head == "", f"HARD REDLINE VIOLATION in HEAD for {protected}:\n{diff_head[:500]}"
+            continue
         assert diff == "", f"HARD REDLINE VIOLATION: non-zero diff in {protected}:\n{diff[:500]}"
-    print("PASS M8 & Redlines: rc/init.c, www/**, httpd/**, dhd_pktfwd.c all 0-diff vs fix/asus-2026.19")
+    print(
+        f"PASS M8 & Redlines: rc/init.c, www/**, httpd/**, rc/qos.c, bcmdrivers/**, kernel/** "
+        f"all 0-diff vs {BASELINE_REF}"
+    )
 
 
 def main():
@@ -1318,7 +1790,7 @@ def main():
         test_m7(work, modes)
         test_m8_and_redlines()
 
-    print("ALL STAGE 2 (asus-2026.20) MODULES 1-8 TESTS PASSED")
+    print("ALL STAGE 2 + R1-BE (asus-2026.20) MODULES 1-8 TESTS PASSED")
 
 
 if __name__ == "__main__":

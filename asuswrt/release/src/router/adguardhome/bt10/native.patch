@@ -53,7 +53,7 @@
 +++ b/internal/dnsforward/http.go
 @@ -11,0 +12 @@
 +	"os"
-@@ -599,0 +601,15 @@ func (s *Server) handleSetConfig(w http.
+@@ -599,0 +601,17 @@ func (s *Server) handleSetConfig(w http.
 +	if os.Getenv("BT10_AGH_PROXY") == "1" {
 +		// Never allow the dashboard to bypass the dedicated sing-box forwards.
 +		s.serverLock.RLock()
@@ -62,14 +62,16 @@
 +			(req.UpstreamsFile != nil && *req.UpstreamsFile != "") ||
 +			(req.Fallbacks != nil && len(*req.Fallbacks) != 0) ||
 +			(req.LocalPTRUpstreams != nil && len(*req.LocalPTRUpstreams) != 0) ||
-+			(req.UsePrivateRDNS != nil && *req.UsePrivateRDNS)
++			(req.UsePrivateRDNS != nil && *req.UsePrivateRDNS) ||
++			(req.EDNSCSEnabled != nil && *req.EDNSCSEnabled) ||
++			(req.EDNSCSUseCustom != nil && *req.EDNSCSUseCustom)
 +		s.serverLock.RUnlock()
 +		if unsafe {
 +			http.Error(w, "BT10: upstreams are managed by sing-box while the proxy is enabled", http.StatusConflict)
 +			return
 +		}
 +	}
-@@ -783,0 +800,12 @@ func (s *Server) handleTestUpstreamDNS(w
+@@ -783,0 +802,12 @@ func (s *Server) handleTestUpstreamDNS(w
 +	}
 +
 +	if os.Getenv("BT10_AGH_PROXY") == "1" {

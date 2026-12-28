@@ -1584,8 +1584,10 @@ set_default_affinity_priority_xBow()
                 if command -v chrt >/dev/null 2>&1; then
                     chrt -o -p 0 "$proc_pid" >/dev/null 2>&1 || true
                 fi
+                # BusyBox renice -n is a relative increment (would accumulate -10 -> -20);
+                # pass absolute priority -10 -p so repeated calls stay idempotently at -10.
                 if command -v renice >/dev/null 2>&1; then
-                    renice -n -10 "$proc_pid" >/dev/null 2>&1 || true
+                    renice -10 -p "$proc_pid" >/dev/null 2>&1 || true
                 fi
             fi
         fi

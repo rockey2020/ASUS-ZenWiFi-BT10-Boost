@@ -77,7 +77,7 @@ EXPECTED = {
     'wl_txbf': '1',
     'wl_ofdma': '1',
     'wl_mumimo': '1',
-    'bt10_wireless_profile': '2026.20',
+    'bt10_wireless_profile': '',
 
     # BT10 uses wl0 for 6 GHz, wl1 for 5 GHz and wl2 for 2.4 GHz.
     'wl0_nband': '4',

@@ -1231,6 +1231,10 @@ void write_yandexdns_filter6(FILE *fp, char *lan_if, char *lan_ip)
  * Use the LAN IP on point-to-point and IPsec paths: their incoming interface
  * may have no local IPv4 address, or (for IPsec) may be a WAN interface. */
 static char bt10_dns_proto[][4] = { "udp", "tcp" };
+/* Orthogonal skb->mark bit 17 (BCM6766 free zone [17:11], outside A.QoS [2:0],
+ * Limiter [10:5], SB_MARK [18], IQPRIO [19], Multi-WAN/Switch [31:20]).
+ * Exempts sing-box regional wan_direct DNS queries from local :53 hijacking. */
+#define BT10_SB_DNS_DIRECT_MARK "0x00020000/0x00020000"
 
 #ifdef RTCONFIG_IPSEC_SERVER
 static int bt10_ipsec_dns_enabled(void)
@@ -1284,7 +1288,7 @@ static void bt10_dns_nat(FILE *fp)
 		if (lan)
 			for (j = 0; j < count; j++)
 				fprintf(fp, "-I PREROUTING %s -p %s --dport 53 -j DNAT --to-destination %s\n", vpn[j], proto, lan);
-		fprintf(fp, "-I OUTPUT -p %s --dport 53 -m owner ! --gid-owner %d -j REDIRECT --to-ports 53\n", proto, BT10_AGH_GID);
+		fprintf(fp, "-I OUTPUT -p %s --dport 53 -m owner ! --gid-owner %d -m mark ! --mark " BT10_SB_DNS_DIRECT_MARK " -j REDIRECT --to-ports 53\n", proto, BT10_AGH_GID);
 	}
 }
 
@@ -1316,7 +1320,9 @@ static void bt10_dns_nat6(void)
 		}
 #endif
 		if (eval("ip6tables", "-t", "nat", "-I", "OUTPUT", "-p", proto, "--dport", "53",
-		         "-m", "owner", "!", "--gid-owner", gid, "-j", "REDIRECT", "--to-ports", "53"))
+		         "-m", "owner", "!", "--gid-owner", gid,
+		         "-m", "mark", "!", "--mark", BT10_SB_DNS_DIRECT_MARK,
+		         "-j", "REDIRECT", "--to-ports", "53"))
 			syslog(LOG_ERR, "BT10: failed to redirect local IPv6 %s DNS", proto);
 	}
 }
@@ -1346,7 +1352,7 @@ static void bt10_dns_filter(FILE *fp, int ipv6)
 		const char *proto = bt10_dns_proto[i];
 		/* After OUTPUT REDIRECT the hook may retain the original egress
 		 * device. Inspect the translated destination, not the device. */
-		fprintf(fp, "-I OUTPUT ! -d %s -p %s --dport 53 -m owner ! --gid-owner %d -j DROP\n",
+		fprintf(fp, "-I OUTPUT ! -d %s -p %s --dport 53 -m owner ! --gid-owner %d -m mark ! --mark " BT10_SB_DNS_DIRECT_MARK " -j DROP\n",
 			ipv6 ? "::1" : "127.0.0.1", proto, BT10_AGH_GID);
 		fprintf(fp, "-I OUTPUT ! -o lo -p %s --dport 853 -m owner ! --gid-owner %d -j DROP\n", proto, BT10_AGH_GID);
 		fprintf(fp, "-I INPUT -p %s --dport 53 -j DROP\n", proto);

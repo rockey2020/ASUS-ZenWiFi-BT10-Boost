@@ -26,7 +26,7 @@ static inline int bt10_doh_proxy_config(char *buf, size_t size)
 	/* Never forward client EDNS Client Subnet to proxied DoH resolvers. */
 	{
 		static const char ecs_on[] = "\n  edns_client_subnet:\n    enabled: true\n";
-		static const char ecs_off[] = "\n  edns_client_subnet:\n    enabled: false\n";
+		static const char ecs_off[] = "\n  edns_client_subnet:\n    enabled: false\n    use_custom: false\n";
 		char *ecs = strstr(buf, ecs_on);
 		if (ecs) {
 			size_t tail = strlen(ecs + sizeof(ecs_on) - 1) + 1;

@@ -659,9 +659,14 @@ static void bt10_restore_default_sched_rt(void)
 {
 	/* Restore Linux kernel default RT bandwidth (1000000 / 950000 us).
 	 * Expand sched_rt_period_us FIRST so setting runtime=950000 never fails
-	 * with EINVAL if a prior hot-restart left period at 100000 us. */
-	f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0);
-	f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);
+	 * with EINVAL if a prior hot-restart left period at 100000 us; if shrinking
+	 * from a larger period/runtime, lower runtime first then period. */
+	if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0) < 0) {
+		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);
+		f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0);
+	} else {
+		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);
+	}
 }
 
 #ifndef BT10_PROC_ROOT
@@ -741,6 +746,10 @@ static void bt10_converge_wireless_profile(void)
 		return;
 	if (nvram_match("bt10_wireless_profile", "2026.20"))
 		return;
+	if (nvram_match("wl_ofdma", "0"))
+		nvram_set("wl_ofdma", "1");
+	if (nvram_match("wl_mumimo", "0"))
+		nvram_set("wl_mumimo", "1");
 	if (nvram_match("wl0_ofdma", "0"))
 		nvram_set("wl0_ofdma", "1");
 	if (nvram_match("wl1_ofdma", "0"))

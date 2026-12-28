@@ -429,3 +429,55 @@ with tempfile.TemporaryDirectory() as tmp:
     print("PASS first-hop DNS ports, lost profile, damaged profile explicit stop and reboot guard")
     assert profile.read_text() == '{"nodes":[]}'
     print("PASS 32 relay pairs, 64 rules and protection against overwriting an unreadable profile")
+
+    # Regional wan_direct live sing-box run -c survival test (proves routing_mark=131072
+    # passes Start() without InitializeDetour empty-direct crash, and tproxy sniff
+    # precedes resolve even with empty custom rules).
+    profile.write_bytes(snapshot)
+    (root / "tmp").mkdir(exist_ok=True)
+    (root / "tmp/resolv.dnsmasq").write_text(
+        "# lan_net=192.168.123.1/255.255.255.0\n"
+        "# wan_ip=192.168.8.33\n"
+        "# wan_gw=192.168.8.1\n"
+        "# wan_net=192.168.8.33/255.255.255.0\n"
+        "server=192.168.8.33\n"
+        "server=192.168.123.88\n"
+        "server=192.168.8.1\n",
+        encoding="utf-8",
+    )
+    request(routes(32, enabled=True, fallback=-1,
+                   rules=[dict(country="CN", target=0)], custom=[]), notify=1)
+    sp.run([cli, "render"], check=True)
+    reg_cfg = json.loads(runtime.read_bytes())
+    sp.run([EXE, "check", "-c", runtime], check=True)
+    wan_srvs = [s for s in reg_cfg["dns"]["servers"] if s.get("tag") == "wan_direct"]
+    assert len(wan_srvs) == 1, reg_cfg["dns"]["servers"]
+    assert wan_srvs[0]["server"] == "192.168.8.1", wan_srvs[0]
+    assert wan_srvs[0].get("routing_mark") == 131072 and "detour" not in wan_srvs[0], wan_srvs[0]
+    rrules = reg_cfg["route"]["rules"]
+    sniff_idxs = [i for i, r in enumerate(rrules) if r.get("action") == "sniff" and r.get("inbound") == "tproxy"]
+    resolve_idxs = [i for i, r in enumerate(rrules) if r.get("action") == "resolve"]
+    assert len(sniff_idxs) == 1 and len(resolve_idxs) == 1 and sniff_idxs[0] < resolve_idxs[0], (sniff_idxs, resolve_idxs)
+    # Run the REAL sing-box binary (not just check!) to prove Start() succeeds and stays alive.
+    run_cfg = json.loads(json.dumps(reg_cfg))
+    run_cfg["inbounds"] = [
+        {"type": "mixed", "tag": "mixed", "listen": "127.0.0.1", "listen_port": 0},
+        *[ib for ib in run_cfg["inbounds"] if ib.get("type") == "direct"],
+    ]
+    run_path = root / "var/run/bt10-singbox/run-test.json"
+    run_path.write_text(json.dumps(run_cfg), encoding="utf-8")
+    proc = sp.Popen([str(EXE), "run", "-c", str(run_path)], stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+    try:
+        try:
+            out, err = proc.communicate(timeout=1.5)
+            raise AssertionError(f"sing-box run exited prematurely rc={proc.returncode}:\nSTDOUT:\n{out}\nSTDERR:\n{err}")
+        except sp.TimeoutExpired:
+            pass
+    finally:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=5)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+    print("PASS Regional wan_direct routing_mark=131072 + tproxy sniff before resolve + live sing-box run survival")

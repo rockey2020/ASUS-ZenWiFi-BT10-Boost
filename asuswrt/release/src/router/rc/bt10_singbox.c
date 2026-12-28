@@ -61,7 +61,7 @@ struct sb_instance {
 	struct in_addr ip, mask;
 	struct sb_bypass bypass;
 	int ipset_flags;
-	char wan_dns[128];
+	char wan_dns[192];
 };
 
 static int sb_read(struct sb_instance *s)
@@ -137,6 +137,8 @@ static int sb_wanted(struct sb_instance *s)
 	    !sb_lan(&s->ip, &s->mask))
 		return 0;
 	if (!s->revision) s->revision = st.st_ino; /* Legacy single-node profile. */
+	if (!sb_addresses(s))
+		return 0;
 	s->wan_dns[0] = '\0';
 	if (s->geo_version) {
 		struct {
@@ -144,15 +146,18 @@ static int sb_wanted(struct sb_instance *s)
 			struct bt10_wan_dns_list list;
 		} *w = calloc(1, sizeof(*w));
 		if (w) {
-			w->ctx.has_lan_net = 1;
-			w->ctx.lan_ip = ntohl(s->ip.s_addr);
-			w->ctx.lan_mask = ntohl(s->mask.s_addr);
+			int i;
+			bt10_wan_dns_add_lan_net_u32(&w->ctx,
+			                             ntohl(s->ip.s_addr),
+			                             ntohl(s->mask.s_addr));
+			for (i = 0; i < s->count; i++)
+				bt10_wan_dns_add_local_v6(&w->ctx, s->prefix[i]);
 			bt10_wan_dns_parse_file(SB_ROOT "/tmp/resolv.dnsmasq", &w->ctx, &w->list);
 			bt10_wan_dns_format(&w->list, s->wan_dns, sizeof(s->wan_dns));
 			free(w);
 		}
 	}
-	return sb_addresses(s);
+	return 1;
 }
 
 static int sb_same(const struct sb_instance *a, const struct sb_instance *b)

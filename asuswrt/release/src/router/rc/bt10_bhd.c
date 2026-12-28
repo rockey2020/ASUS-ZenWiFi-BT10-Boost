@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -44,8 +45,12 @@
 #define BH_SKIP_CHAIN "BT10_BH_SKIP"
 #define PERIOD 2000
 #define BH_IDLE_MIN_ROUNDS 3U
-#define BH_IDLE_BW_KBIT 2000U
-#define BH_IDLE_BACKOFF_US 16000000LL
+#define BH_IDLE_BW_KBIT 512U
+#define BH_IDLE_BACKOFF_US 18000000LL
+#define BH_IDLE_RTT_GAP_US (BH_IDLE_BACKOFF_US + 6000000LL)
+#define BH_IDLE_RTT_WIN_US (5LL * BH_IDLE_BACKOFF_US + 30000000LL)
+#define BH_NETLINK_MIN_WAKE_US 1000000LL
+#define BH_NETLINK_DRAIN_MAX 256
 #define PID_PATH BH_STATE ".auto.pid"
 #define REPORT BH_STATE ".status"
 #define RECOVERY BH_STATE ".recover"
@@ -685,17 +690,20 @@ struct rtt_series {
 	int delay[RTT_DEPTH], pos;
 };
 static struct rtt_series series[BH_PORTS];
+static int bh_idle_wake_active;
 
 static __attribute__((noinline)) int rtt_tail(const struct bh_port *p, int delay, int64_t now, int *count)
 {
 	int i, j, slot = 0, v[RTT_DEPTH], n = 0;
+	int64_t gap_lim = bh_idle_wake_active ? BH_IDLE_RTT_GAP_US : 6000000LL;
+	int64_t win_lim = bh_idle_wake_active ? BH_IDLE_RTT_WIN_US : 30000000LL;
 	struct rtt_series *r;
 	for (i = 0; i < BH_PORTS; i++) {
 		if (series[i].last && continuous(&series[i].key, p)) { slot = i; break; }
 		if (series[i].last < series[slot].last) slot = i;
 	}
 	r = &series[slot];
-	if (i == BH_PORTS || r->last > now || now - r->last > 6000000) {
+	if (i == BH_PORTS || r->last > now || now - r->last > gap_lim) {
 		memset(r, 0, sizeof(*r));
 	}
 	r->key = *p;
@@ -706,7 +714,7 @@ static __attribute__((noinline)) int rtt_tail(const struct bh_port *p, int delay
 	}
 	r->last = now;
 	for (i = 0; i < RTT_DEPTH && n < RTT_DEPTH; i++) {
-		if (!r->time[i] || now-r->time[i] > 30000000) continue;
+		if (!r->time[i] || now-r->time[i] > win_lim) continue;
 		for (j=n; j && j<RTT_DEPTH && v[j-1]>r->delay[i]; j--) v[j] = v[j-1];
 		if ((unsigned)j < RTT_DEPTH) v[j] = r->delay[i];
 		n++;
@@ -716,19 +724,35 @@ static __attribute__((noinline)) int rtt_tail(const struct bh_port *p, int delay
 	i = 95*(n-1);
 	return v[i/100] + (v[i/100+1]-v[i/100])*(i%100)/100;
 }
+static int parse_u64_line(const char *path, uint64_t *out)
+{
+	char buf[64];
+	char *end = NULL;
+	unsigned long long v;
+	FILE *f = fopen(path, "r");
+	if (!f) return -1;
+	if (!fgets(buf, sizeof(buf), f)) { fclose(f); return -1; }
+	fclose(f);
+	if (!isdigit((unsigned char)buf[0])) return -1;
+	errno = 0;
+	v = strtoull(buf, &end, 10);
+	if (errno || !end || end == buf) return -1;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+		end++;
+	if (*end != '\0') return -1;
+	*out = (uint64_t)v;
+	return 0;
+}
 static int counters(const struct bh_port *p, uint64_t *tx, uint64_t *rx)
 {
 	int i;
 	if (if_nametoindex(p->dev) != p->index) return -1;
 	for (i = 0; i <= 1; ++i) {
-		unsigned long long v;
+		uint64_t v = 0;
 		char path[160];
-		FILE *f;
-		snprintf(path, sizeof(path), BH_SYS "/%s/statistics/%cx_bytes", p->dev, i ? 'r' : 't');
-		f = fopen(path, "r");
-		if (!f) return -1;
-		if (fscanf(f, "%llu", &v) != 1) { fclose(f); return -1; }
-		fclose(f);
+		int len = snprintf(path, sizeof(path), BH_SYS "/%s/statistics/%cx_bytes", p->dev, i ? 'r' : 't');
+		if (len <= 0 || (size_t)len >= sizeof(path)) return -1;
+		if (parse_u64_line(path, &v) != 0) return -1;
 		if (i) *rx = v; else *tx = v;
 	}
 	return 0;
@@ -1010,14 +1034,18 @@ struct bh_idle_state {
 	int active_ports;
 	int qos;
 	struct bh_port ports[BH_PORTS];
+	uint64_t prev_tx[BH_PORTS];
+	uint64_t prev_rx[BH_PORTS];
 	uint64_t last_tx[BH_PORTS];
 	uint64_t last_rx[BH_PORTS];
+	int64_t last_delta_tx[BH_PORTS];
 	unsigned tx_kbit[BH_PORTS];
 	unsigned rx_kbit[BH_PORTS];
 	unsigned dt_ms[BH_PORTS];
 	int rtt_us[BH_PORTS];
 	int rtt_tail[BH_PORTS];
 	int rtt_n[BH_PORTS];
+	int64_t prev_check_us;
 	int64_t last_check_us;
 	int64_t last_full_us;
 	unsigned stable_rounds;
@@ -1047,27 +1075,40 @@ static int bh_netlink_open(void)
 #endif
 }
 
-static int bh_netlink_drain(int nl_fd) __attribute__((noinline));
-static int bh_netlink_drain(int nl_fd)
+static int bh_netlink_drain(int *nl_fd) __attribute__((noinline));
+static int bh_netlink_drain(int *nl_fd)
 {
 	int changed = 0;
 #ifdef __linux__
 	char buf[256];
-	ssize_t n;
-	if (nl_fd < 0)
+	int frames = 0;
+	if (!nl_fd || *nl_fd < 0)
 		return 0;
-	for (;;) {
-		n = recv(nl_fd, buf, sizeof(buf), MSG_DONTWAIT);
+	while (frames < BH_NETLINK_DRAIN_MAX) {
+		ssize_t n = recv(*nl_fd, buf, sizeof(buf), MSG_DONTWAIT);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			if (errno == ENOBUFS)
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			if (errno == ENOBUFS) {
 				changed = 1;
+				frames++;
+				continue;
+			}
+			close(*nl_fd);
+			*nl_fd = -1;
+			changed = 1;
 			break;
 		}
-		if (n == 0)
+		if (n == 0) {
+			close(*nl_fd);
+			*nl_fd = -1;
+			changed = 1;
 			break;
+		}
 		changed = 1;
+		frames++;
 	}
 #else
 	(void)nl_fd;
@@ -1096,18 +1137,18 @@ static int bh_idle_same_topo(const struct bh_port *p, int n)
 }
 
 static void bh_idle_observe_full(const struct bh_port *p, int n, const struct observation *rows,
-                                 int ports) __attribute__((noinline));
+                                 int ports, int64_t now) __attribute__((noinline));
 static void bh_idle_observe_full(const struct bh_port *p, int n, const struct observation *rows,
-                                 int ports)
+                                 int ports, int64_t now)
 {
-	int i, quiet = !accel_bypass_active;
+	int i, quiet = (!accel_bypass_active && ports > 0);
 	uint64_t total_kbit = 0;
 	int same_topo = bh_idle_same_topo(p, n);
-	int64_t now = now_us();
 
 	for (i = 0; i < BH_PORTS && quiet; i++) {
 		if (links[i].port.index &&
-		    (links[i].rate != 0 || links[i].ctrl.wait_ms != 0 || links[i].flush_grace != 0))
+		    (links[i].rate != 0 || links[i].ctrl.wait_ms != 0 || links[i].flush_grace != 0 ||
+		     links[i].ctrl.count != 0 || links[i].ctrl.evidence != 0))
 			quiet = 0;
 	}
 	for (i = 0; i < n && quiet; i++) {
@@ -1115,7 +1156,11 @@ static void bh_idle_observe_full(const struct bh_port *p, int n, const struct ob
 		if (p[i].observe || !r->l)
 			continue;
 		if (!r->result || strcmp(r->result, "observing") != 0 ||
-		    r->s.tx == UINT_MAX || r->s.rx == UINT_MAX) {
+		    r->s.tx == UINT_MAX || r->s.rx == UINT_MAX ||
+		    r->samples < 5 || r->l->ctrl.idle_count < 3 ||
+		    r->l->ctrl.count != 0 || r->l->ctrl.evidence != 0 ||
+		    r->l->ctrl.wait_ms != 0 || !r->l->ctrl.reason ||
+		    strcmp(r->l->ctrl.reason, "idle") != 0) {
 			quiet = 0;
 			break;
 		}
@@ -1127,6 +1172,7 @@ static void bh_idle_observe_full(const struct bh_port *p, int n, const struct ob
 	bh_idle.cached_n = n;
 	bh_idle.active_ports = ports;
 	for (i = 0; i < n; i++) {
+		uint64_t tx_v = 0, rx_v = 0;
 		bh_idle.ports[i] = p[i];
 		bh_idle.rtt_us[i] = rows[i].delay;
 		bh_idle.rtt_tail[i] = rows[i].tail;
@@ -1134,15 +1180,20 @@ static void bh_idle_observe_full(const struct bh_port *p, int n, const struct ob
 		bh_idle.tx_kbit[i] = rows[i].s.tx == UINT_MAX ? 0 : rows[i].s.tx;
 		bh_idle.rx_kbit[i] = rows[i].s.rx == UINT_MAX ? 0 : rows[i].s.rx;
 		bh_idle.dt_ms[i] = rows[i].s.dt_ms ? rows[i].s.dt_ms : PERIOD;
-		if (p[i].index && !p[i].observe &&
-		    counters(&p[i], &bh_idle.last_tx[i], &bh_idle.last_rx[i]) == 0) {
-			/* stored directly in static bh_idle */
-		} else {
-			bh_idle.last_tx[i] = 0;
-			bh_idle.last_rx[i] = 0;
-			if (p[i].index && !p[i].observe)
+		bh_idle.last_delta_tx[i] = (rows[i].l && rows[i].l->tx_bytes >= 0) ? rows[i].l->tx_bytes : 0;
+		if (p[i].index && !p[i].observe) {
+			if (rows[i].l && rows[i].l->last > 0) {
+				tx_v = rows[i].l->tx;
+				rx_v = rows[i].l->rx;
+			} else if (counters(&p[i], &tx_v, &rx_v) != 0) {
 				quiet = 0;
+				tx_v = rx_v = 0;
+			}
 		}
+		bh_idle.prev_tx[i] = tx_v;
+		bh_idle.prev_rx[i] = rx_v;
+		bh_idle.last_tx[i] = tx_v;
+		bh_idle.last_rx[i] = rx_v;
 	}
 	if (quiet && !bh_idle.dirty) {
 		if (same_topo) {
@@ -1154,22 +1205,27 @@ static void bh_idle_observe_full(const struct bh_port *p, int n, const struct ob
 	} else {
 		bh_idle.stable_rounds = 0U;
 	}
+	bh_idle.prev_check_us = now;
 	bh_idle.last_check_us = now;
 	bh_idle.last_full_us = now;
 	bh_idle.backed_off = 0;
 	bh_idle.dirty = 0;
 }
 
-static int bh_idle_check_quiet(int64_t now) __attribute__((noinline));
-static int bh_idle_check_quiet(int64_t now)
+static int bh_idle_check_quiet(int64_t now, int *wrap_detected) __attribute__((noinline));
+static int bh_idle_check_quiet(int64_t now, int *wrap_detected)
 {
-	static uint64_t cur_tx, cur_rx;
+	static uint64_t cur_tx[BH_PORTS], cur_rx[BH_PORTS];
+	static unsigned cur_tk[BH_PORTS], cur_rk[BH_PORTS];
 	uint64_t total_kbit = 0;
 	int64_t dt_us;
 	unsigned dt_ms;
 	int i;
 
-	if (bh_idle.dirty || bh_idle.stable_rounds < BH_IDLE_MIN_ROUNDS || accel_bypass_active)
+	if (wrap_detected)
+		*wrap_detected = 0;
+	if (bh_idle.dirty || bh_idle.stable_rounds < BH_IDLE_MIN_ROUNDS ||
+	    accel_bypass_active || bh_idle.active_ports <= 0)
 		return 0;
 	if (now < bh_idle.last_check_us || now < bh_idle.last_full_us) {
 		bh_idle.dirty = 1;
@@ -1178,7 +1234,8 @@ static int bh_idle_check_quiet(int64_t now)
 	}
 	for (i = 0; i < BH_PORTS; i++) {
 		if (links[i].port.index &&
-		    (links[i].rate != 0 || links[i].ctrl.wait_ms != 0 || links[i].flush_grace != 0)) {
+		    (links[i].rate != 0 || links[i].ctrl.wait_ms != 0 || links[i].flush_grace != 0 ||
+		     links[i].ctrl.count != 0 || links[i].ctrl.evidence != 0)) {
 			bh_idle.dirty = 1;
 			bh_idle.stable_rounds = 0U;
 			return 0;
@@ -1189,27 +1246,31 @@ static int bh_idle_check_quiet(int64_t now)
 	for (i = 0; i < bh_idle.cached_n; i++) {
 		const struct bh_port *p = &bh_idle.ports[i];
 		unsigned tk, rk;
+		cur_tx[i] = cur_rx[i] = 0;
+		cur_tk[i] = cur_rk[i] = 0;
 		if (!p->index || p->observe)
 			continue;
-		cur_tx = cur_rx = 0;
-		if (counters(p, &cur_tx, &cur_rx) != 0 ||
-		    cur_tx < bh_idle.last_tx[i] || cur_rx < bh_idle.last_rx[i]) {
+		if (counters(p, &cur_tx[i], &cur_rx[i]) != 0) {
 			bh_idle.dirty = 1;
 			bh_idle.stable_rounds = 0U;
 			return 0;
 		}
-		tk = speed(bh_idle.last_tx[i], cur_tx, dt_ms);
-		rk = speed(bh_idle.last_rx[i], cur_rx, dt_ms);
-		bh_idle.last_tx[i] = cur_tx;
-		bh_idle.last_rx[i] = cur_rx;
+		if (cur_tx[i] < bh_idle.last_tx[i] || cur_rx[i] < bh_idle.last_rx[i]) {
+			if (wrap_detected)
+				*wrap_detected = 1;
+			bh_idle.dirty = 1;
+			bh_idle.stable_rounds = 0U;
+			return 0;
+		}
+		tk = speed(bh_idle.last_tx[i], cur_tx[i], dt_ms);
+		rk = speed(bh_idle.last_rx[i], cur_rx[i], dt_ms);
 		if (tk == UINT_MAX || rk == UINT_MAX) {
 			bh_idle.dirty = 1;
 			bh_idle.stable_rounds = 0U;
 			return 0;
 		}
-		bh_idle.tx_kbit[i] = tk;
-		bh_idle.rx_kbit[i] = rk;
-		bh_idle.dt_ms[i] = dt_ms;
+		cur_tk[i] = tk;
+		cur_rk[i] = rk;
 		total_kbit += (uint64_t)tk + (uint64_t)rk;
 		if (total_kbit >= BH_IDLE_BW_KBIT) {
 			bh_idle.dirty = 1;
@@ -1217,10 +1278,80 @@ static int bh_idle_check_quiet(int64_t now)
 			return 0;
 		}
 	}
-	bh_idle.last_check_us = now;
 	if ((now - bh_idle.last_full_us) >= BH_IDLE_BACKOFF_US)
-		return 0; /* clean periodic refresh: keep stable_rounds */
+		return 0; /* clean periodic refresh: keep stable_rounds and last_check_us for 2s rebase */
+	for (i = 0; i < bh_idle.cached_n; i++) {
+		const struct bh_port *p = &bh_idle.ports[i];
+		if (!p->index || p->observe)
+			continue;
+		bh_idle.prev_tx[i] = bh_idle.last_tx[i];
+		bh_idle.prev_rx[i] = bh_idle.last_rx[i];
+		bh_idle.last_delta_tx[i] = (int64_t)(cur_tx[i] - bh_idle.last_tx[i]);
+		bh_idle.last_tx[i] = cur_tx[i];
+		bh_idle.last_rx[i] = cur_rx[i];
+		bh_idle.tx_kbit[i] = cur_tk[i];
+		bh_idle.rx_kbit[i] = cur_rk[i];
+		bh_idle.dt_ms[i] = dt_ms;
+	}
+	bh_idle.prev_check_us = bh_idle.last_check_us;
+	bh_idle.last_check_us = now;
 	return 1;
+}
+
+static void bh_idle_rebase_links(int64_t now, int was_backed_off, int wrap_detected) __attribute__((noinline));
+static void bh_idle_rebase_links(int64_t now, int was_backed_off, int wrap_detected)
+{
+	int k, i;
+	if (!was_backed_off && !wrap_detected)
+		return;
+	for (k = 0; k < BH_PORTS; k++) {
+		struct link *l = &links[k];
+		uint64_t cur_tx = 0, cur_rx = 0;
+		if (!l->port.index || l->rate)
+			continue;
+		if (was_backed_off) {
+			int matched = -1;
+			for (i = 0; i < bh_idle.cached_n; i++) {
+				if (bh_idle.ports[i].index == l->port.index &&
+				    !bh_idle.ports[i].observe &&
+				    strcmp(bh_idle.ports[i].dev, l->port.dev) == 0) {
+					matched = i;
+					break;
+				}
+			}
+			if (matched >= 0 && counters(&l->port, &cur_tx, &cur_rx) == 0) {
+				int64_t dt_last = now - bh_idle.last_check_us;
+				int64_t dt_prev = now - bh_idle.prev_check_us;
+				if (dt_last >= 500000LL && dt_last <= 6000000LL) {
+					if (cur_tx >= bh_idle.last_tx[matched] &&
+					    cur_rx >= bh_idle.last_rx[matched]) {
+						l->tx = bh_idle.last_tx[matched];
+						l->rx = bh_idle.last_rx[matched];
+						l->last = bh_idle.last_check_us;
+					} else {
+						l->last = 0;
+					}
+				} else if (dt_prev >= 500000LL && dt_prev <= 6000000LL) {
+					if (cur_tx >= bh_idle.prev_tx[matched] &&
+					    cur_rx >= bh_idle.prev_rx[matched]) {
+						l->tx = bh_idle.prev_tx[matched];
+						l->rx = bh_idle.prev_rx[matched];
+						l->last = bh_idle.prev_check_us;
+					} else {
+						l->last = 0;
+					}
+				} else {
+					l->last = 0;
+				}
+			} else {
+				l->last = 0;
+			}
+		} else if (wrap_detected) {
+			if (counters(&l->port, &cur_tx, &cur_rx) != 0 ||
+			    cur_tx < l->tx || cur_rx < l->rx)
+				l->last = 0;
+		}
+	}
 }
 
 static int bh_idle_write_cached_report(FILE *out, int64_t now) __attribute__((noinline));
@@ -1230,6 +1361,8 @@ static int bh_idle_write_cached_report(FILE *out, int64_t now)
 	fprintf(out, "uptime_ms=%llu ports=%d\n", (unsigned long long)(now / 1000), bh_idle.active_ports);
 	for (i = 0; i < bh_idle.cached_n; i++) {
 		const struct bh_port *p = &bh_idle.ports[i];
+		long long out_tx_bytes;
+		unsigned out_tk, out_rk;
 		if (p->observe) {
 			if (p->down) {
 				fprintf(out, "node mac=%s reason=%s rtt_us=%d rtt_p95_us=%d rtt_n=%d qos=%d",
@@ -1247,14 +1380,17 @@ static int bh_idle_write_cached_report(FILE *out, int64_t now)
 		}
 		if (!p->index)
 			continue;
+		out_tx_bytes = bh_idle.last_delta_tx[i] >= 0 ? (long long)bh_idle.last_delta_tx[i] : 0LL;
+		out_tk = bh_idle.tx_kbit[i] == UINT_MAX ? 0U : bh_idle.tx_kbit[i];
+		out_rk = bh_idle.rx_kbit[i] == UINT_MAX ? 0U : bh_idle.rx_kbit[i];
 		fprintf(out, "%s dev=%s links=%u group=%s state=observing tx_kbit=%u rx_kbit=%u "
 			"q_kbit=0 rtt_us=%d backlog=0 drops=0 dt_ms=%u retry=-1 prev_kbit=0 rate_kbit=0 air_busy=-1 saved_kbit=0 "
 			"coverage_pct=-1 reason=idle active_mask=%u rtt_p95_us=%d rtt_n=%d local_busy=-1 "
-			"tx_bytes=-1 q_bytes=-1 air_us=%d qos=%d coexist=1 cov30=-1 cov_n=0 share_pct=-1 filled=%u direct=-1\n",
+			"tx_bytes=%lld q_bytes=-1 air_us=-1 qos=%d coexist=1 cov30=-1 cov_n=0 share_pct=-1 filled=%u direct=-1\n",
 			p->down ? "down" : "up", p->dev, p->links, p->group,
-			bh_idle.tx_kbit[i], bh_idle.rx_kbit[i], bh_idle.rtt_us[i],
+			out_tk, out_rk, bh_idle.rtt_us[i],
 			bh_idle.dt_ms[i], p->active_mask, bh_idle.rtt_tail[i], bh_idle.rtt_n[i],
-			p->air_us, bh_idle.qos, p->filled);
+			out_tx_bytes, bh_idle.qos, p->filled);
 	}
 	return ferror(out) ? -1 : 0;
 }
@@ -1369,7 +1505,13 @@ static int tick(FILE *out)
 			"coverage_pct=%d reason=%s active_mask=%u rtt_p95_us=%d rtt_n=%d local_busy=%d "
 			"tx_bytes=%lld q_bytes=%lld air_us=%d qos=%d coexist=%d cov30=%d cov_n=%d share_pct=%d filled=%u direct=%lld\n",
 			p[i].down ? "down" : "up", p[i].dev, p[i].links, p[i].group,
-			result, s.tx, s.rx, s.qtx, delay[i], s.backlog, s.drops, s.dt_ms, s.retry, s.rate, l->rate,
+			result,
+			s.tx == UINT_MAX ? 0U : s.tx,
+			s.rx == UINT_MAX ? 0U : s.rx,
+			s.qtx == UINT_MAX ? 0U : s.qtx,
+			delay[i], s.backlog,
+			s.drops == UINT_MAX ? 0U : s.drops,
+			s.dt_ms, s.retry, s.rate, l->rate,
 			s.air_busy, l->ctrl.safe, l->coverage, reason, p[i].active_mask,
 			r->tail, r->samples, l->local_busy, l->tx_bytes, l->q_bytes, p[i].air_us,
 			qos, coexist(r,reason), l->cov.percent, l->cov.count, r->share, p[i].filled, l->bypass);
@@ -1377,26 +1519,35 @@ static int tick(FILE *out)
 	for (i = 0; i < BH_PORTS; i++)
 		if (series[i].last != now) series[i].last = 0;
 	bh_idle.qos = qos;
-	bh_idle_observe_full(p, n, rows, ports);
+	bh_idle_observe_full(p, n, rows, ports, now);
 	rc = 0;
 done:
 	free(tb);
 	return rc;
 }
 
-static int bh_tick_or_idle(FILE *out, int nl_fd) __attribute__((noinline));
-static int bh_tick_or_idle(FILE *out, int nl_fd)
+static int bh_tick_or_idle(FILE *out, int *nl_fd) __attribute__((noinline));
+static int bh_tick_or_idle(FILE *out, int *nl_fd)
 {
 	int64_t now;
-	if (nl_fd >= 0 && bh_netlink_drain(nl_fd))
+	int was_backed_off = bh_idle.backed_off;
+	int wrap_detected = 0;
+	int rc;
+	if (nl_fd && *nl_fd >= 0 && bh_netlink_drain(nl_fd)) {
 		bh_idle.dirty = 1;
+		bh_idle.stable_rounds = 0U;
+	}
 	now = now_us();
-	if (bh_idle_check_quiet(now)) {
+	if (bh_idle_check_quiet(now, &wrap_detected)) {
 		bh_idle.backed_off = 1;
 		return bh_idle_write_cached_report(out, now);
 	}
 	bh_idle.backed_off = 0;
-	return tick(out);
+	bh_idle_rebase_links(now, was_backed_off, wrap_detected);
+	bh_idle_wake_active = was_backed_off;
+	rc = tick(out);
+	bh_idle_wake_active = 0;
+	return rc;
 }
 static int lease(void)
 {
@@ -1445,7 +1596,7 @@ int main(int argc, char **argv)
 		alarm(12);
 		out = fopen(REPORT ".new", "w");
 		if (!out) { rc = 1; break; }
-		rc = bh_tick_or_idle(out, nl_fd);
+		rc = bh_tick_or_idle(out, &nl_fd);
 		if (fclose(out) || rc || rename(REPORT ".new", REPORT)) { rc = 1; break; }
 		while (running()) {
 			int64_t left = next - now_us();
@@ -1455,9 +1606,20 @@ int main(int argc, char **argv)
 			if (nl_fd >= 0) {
 				struct pollfd pfd = { .fd = nl_fd, .events = POLLIN };
 				int pr = poll(&pfd, 1, wait_ms);
-				if (pr > 0 && bh_netlink_drain(nl_fd)) {
-					bh_idle.dirty = 1;
-					break;
+				if (pr > 0) {
+					if (pfd.revents & (POLLHUP | POLLNVAL)) {
+						close(nl_fd);
+						nl_fd = -1;
+						bh_idle.dirty = 1;
+						bh_idle.stable_rounds = 0U;
+					} else if ((pfd.revents & (POLLIN | POLLERR)) &&
+					           bh_netlink_drain(&nl_fd)) {
+						bh_idle.dirty = 1;
+						bh_idle.stable_rounds = 0U;
+						if (bh_idle.backed_off &&
+						    (now_us() - bh_idle.last_full_us) >= BH_NETLINK_MIN_WAKE_US)
+							break;
+					}
 				}
 			} else {
 				poll(NULL, 0, wait_ms);

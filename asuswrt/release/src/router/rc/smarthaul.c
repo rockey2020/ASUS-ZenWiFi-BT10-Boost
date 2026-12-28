@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <errno.h>
 #include <signal.h>
@@ -52,8 +53,10 @@ extern int sh_set_cap_tidmap(int, int, uint8 *, struct ether_addr *);
 #endif
 #define SH_IDLE_MIN_ROUNDS 3U
 #define SH_IDLE_BW_KBIT 2000U
-#define SH_IDLE_BACKOFF_MS 18000LL
-#define SH_IDLE_DEVS 16
+#define SH_IDLE_BACKOFF_MS 24000LL
+#define SH_IDLE_DEVS 24
+#define SH_NETLINK_MIN_WAKE_MS 1100LL
+#define SH_NETLINK_DRAIN_MAX 256
 #ifndef SH_SAMPLE_TIME
 #define SH_SAMPLE_TIME() sh_time()
 #endif
@@ -1740,21 +1743,49 @@ static int sh_idle_dev_match(const char *name)
 
 static int sh_idle_read_u64(const char *dir, const char *dev, const char *leaf, uint64_t *out)
 {
-	char path[96];
+	char path[96], buf[64];
+	char *end = NULL;
 	unsigned long long v = 0;
+	int len;
 	FILE *fp;
-	if (snprintf(path, sizeof(path), "%s/%s/%s", dir, dev, leaf) >= (int)sizeof(path))
+	len = snprintf(path, sizeof(path), "%s/%s/%s", dir, dev, leaf);
+	if (len <= 0 || (size_t)len >= sizeof(path))
 		return -1;
 	fp = fopen(path, "r");
 	if (!fp)
 		return -1;
-	if (fscanf(fp, "%llu", &v) != 1) {
+	if (!fgets(buf, sizeof(buf), fp)) {
 		fclose(fp);
 		return -1;
 	}
 	fclose(fp);
+	if (!isdigit((unsigned char)buf[0]))
+		return -1;
+	errno = 0;
+	v = strtoull(buf, &end, 10);
+	if (errno || !end || end == buf)
+		return -1;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+		end++;
+	if (*end != '\0')
+		return -1;
 	*out = (uint64_t)v;
 	return 0;
+}
+
+static uint64_t sh_add_sat_u64(uint64_t a, uint64_t b)
+{
+	return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+static long long sh_idle_backoff_budget(int cycle_ms)
+{
+	long long guard = (long long)cycle_ms + 3000LL;
+	long long limit;
+	if (cycle_ms <= 0 || (long long)SH_SAMPLE_MAX_MS <= guard)
+		return 0;
+	limit = (long long)SH_SAMPLE_MAX_MS - guard;
+	return limit < SH_IDLE_BACKOFF_MS ? limit : SH_IDLE_BACKOFF_MS;
 }
 
 static int sh_idle_scan_devs(struct sh_idle_dev *out, int max_out) __attribute__((noinline));
@@ -1801,7 +1832,7 @@ static int sh_nodes_steady_idle(void)
 		if (!n->present)
 			continue;
 		present++;
-		if (!n->control || n->owned || n->pending || n->limited ||
+		if (!n->fresh || !n->control || n->owned || n->pending || n->limited ||
 		    n->requested || n->reopen || n->hits || n->wait)
 			return 0;
 		if (!n->effective_assoc || n->effective_active != n->effective_assoc)
@@ -1810,14 +1841,16 @@ static int sh_nodes_steady_idle(void)
 	return present > 0;
 }
 
-static int sh_idle_check_quiet(long long now) __attribute__((noinline));
-static int sh_idle_check_quiet(long long now)
+static int sh_idle_check_quiet(long long now, int cycle_ms) __attribute__((noinline));
+static int sh_idle_check_quiet(long long now, int cycle_ms)
 {
+	long long budget = sh_idle_backoff_budget(cycle_ms);
 	uint64_t delta_bytes = 0, kbit;
 	long long dt_ms;
 	int n, i;
 
-	if (sh_idle.dirty || sh_idle.stable_rounds < SH_IDLE_MIN_ROUNDS || !sh_nodes_steady_idle())
+	if (budget <= 0 || sh_idle.dirty || sh_idle.stable_rounds < SH_IDLE_MIN_ROUNDS ||
+	    !sh_nodes_steady_idle())
 		return 0;
 	if (now < sh_idle.last_check_ms || now < sh_idle.last_full_ms) {
 		sh_idle.dirty = 1;
@@ -1839,31 +1872,32 @@ static int sh_idle_check_quiet(long long now)
 			sh_idle.stable_rounds = 0U;
 			return 0;
 		}
-		delta_bytes += (sh_idle_cur[i].tx - sh_idle.dev[i].tx) +
-		               (sh_idle_cur[i].rx - sh_idle.dev[i].rx);
+		delta_bytes = sh_add_sat_u64(delta_bytes, sh_idle_cur[i].tx - sh_idle.dev[i].tx);
+		delta_bytes = sh_add_sat_u64(delta_bytes, sh_idle_cur[i].rx - sh_idle.dev[i].rx);
 	}
 	dt_ms = now - sh_idle.last_check_ms;
 	if (dt_ms <= 0)
 		dt_ms = 1;
 	kbit = (delta_bytes > (UINT64_MAX / 8ULL)) ? UINT64_MAX : (delta_bytes * 8ULL) / (uint64_t)dt_ms;
-	memcpy(sh_idle.dev, sh_idle_cur, (size_t)n * sizeof(sh_idle.dev[0]));
-	sh_idle.last_check_ms = now;
 	if (kbit >= SH_IDLE_BW_KBIT) {
 		sh_idle.dirty = 1;
 		sh_idle.stable_rounds = 0U;
 		return 0;
 	}
-	if ((now - sh_idle.last_full_ms) >= SH_IDLE_BACKOFF_MS)
-		return 0; /* clean periodic refresh: keep stable_rounds */
+	if ((now - sh_idle.last_full_ms) >= budget)
+		return 0; /* clean periodic refresh: keep stable_rounds & last_check_ms for real cycle_ms denominator */
+	memcpy(sh_idle.dev, sh_idle_cur, (size_t)n * sizeof(sh_idle.dev[0]));
+	sh_idle.last_check_ms = now;
 	return 1;
 }
 
-static void sh_idle_observe_full(long long now) __attribute__((noinline));
-static void sh_idle_observe_full(long long now)
+static void sh_idle_observe_full(long long now, int cycle_ms) __attribute__((noinline));
+static void sh_idle_observe_full(long long now, int cycle_ms)
 {
 	int n = sh_idle_scan_devs(sh_idle_cur, SH_IDLE_DEVS);
 	int steady = (n > 0) && sh_nodes_steady_idle() && !sh_idle.dirty;
 	int same = steady && (n == sh_idle.count) && (now >= sh_idle.last_check_ms);
+	long long min_dt = cycle_ms >= 500 ? 500LL : 1LL;
 	uint64_t delta_bytes = 0;
 	int i;
 
@@ -1876,18 +1910,21 @@ static void sh_idle_observe_full(long long now)
 				same = 0;
 				break;
 			}
-			delta_bytes += (sh_idle_cur[i].tx - sh_idle.dev[i].tx) +
-			               (sh_idle_cur[i].rx - sh_idle.dev[i].rx);
+			delta_bytes = sh_add_sat_u64(delta_bytes, sh_idle_cur[i].tx - sh_idle.dev[i].tx);
+			delta_bytes = sh_add_sat_u64(delta_bytes, sh_idle_cur[i].rx - sh_idle.dev[i].rx);
 		}
 	}
 	if (same) {
 		long long dt_ms = now - sh_idle.last_check_ms;
-		uint64_t kbit;
-		if (dt_ms <= 0)
-			dt_ms = 1;
-		kbit = (delta_bytes > (UINT64_MAX / 8ULL)) ? UINT64_MAX : (delta_bytes * 8ULL) / (uint64_t)dt_ms;
-		if (kbit >= SH_IDLE_BW_KBIT)
-			steady = 0;
+		if (dt_ms < min_dt) {
+			/* Avoid micro-window division when sampling intervals collapse. */
+			same = 0;
+		} else {
+			uint64_t kbit = (delta_bytes > (UINT64_MAX / 8ULL))
+				? UINT64_MAX : (delta_bytes * 8ULL) / (uint64_t)dt_ms;
+			if (kbit >= SH_IDLE_BW_KBIT)
+				steady = 0;
+		}
 	}
 	if (n > 0) {
 		memcpy(sh_idle.dev, sh_idle_cur, (size_t)n * sizeof(sh_idle.dev[0]));
@@ -1920,14 +1957,14 @@ static void sh_tick_or_idle(const struct sh_config *c, int reset)
 		sh_idle.stable_rounds = 0U;
 	}
 	now = SH_SAMPLE_TIME();
-	if (!reset && sh_idle_check_quiet(now)) {
+	if (!reset && sh_idle_check_quiet(now, c->cycle_ms)) {
 		sh_idle.backed_off = 1;
 		sh_publish(c);
 		return;
 	}
 	sh_idle.backed_off = 0;
 	sh_tick(c, reset);
-	sh_idle_observe_full(SH_SAMPLE_TIME());
+	sh_idle_observe_full(SH_SAMPLE_TIME(), c->cycle_ms);
 }
 
 static int sh_netlink_open(void) __attribute__((noinline));
@@ -1951,27 +1988,40 @@ static int sh_netlink_open(void)
 #endif
 }
 
-static int sh_netlink_drain(int nl_fd) __attribute__((noinline));
-static int sh_netlink_drain(int nl_fd)
+static int sh_netlink_drain(int *nl_fd) __attribute__((noinline));
+static int sh_netlink_drain(int *nl_fd)
 {
 	int changed = 0;
 #ifdef __linux__
 	char buf[256];
-	ssize_t n;
-	if (nl_fd < 0)
+	int frames = 0;
+	if (!nl_fd || *nl_fd < 0)
 		return 0;
-	for (;;) {
-		n = recv(nl_fd, buf, sizeof(buf), MSG_DONTWAIT);
+	while (frames < SH_NETLINK_DRAIN_MAX) {
+		ssize_t n = recv(*nl_fd, buf, sizeof(buf), MSG_DONTWAIT);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			if (errno == ENOBUFS)
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			if (errno == ENOBUFS) {
 				changed = 1;
+				frames++;
+				continue;
+			}
+			close(*nl_fd);
+			*nl_fd = -1;
+			changed = 1;
 			break;
 		}
-		if (n == 0)
+		if (n == 0) {
+			close(*nl_fd);
+			*nl_fd = -1;
+			changed = 1;
 			break;
+		}
 		changed = 1;
+		frames++;
 	}
 #else
 	(void)nl_fd;
@@ -2034,16 +2084,33 @@ int smarthaul_main(void)
 				sh_receive(fd);
 				close(fd);
 				sh_idle.dirty = 1;
-				due = 0;
+				sh_idle.stable_rounds = 0U;
+				if (sh_idle.backed_off &&
+				    (sh_time() - sh_idle.last_full_ms) >= SH_NETLINK_MIN_WAKE_MS)
+					due = 0;
 			} else if (errno != EAGAIN && errno != EINTR) {
 				ret = 1;
 				break;
 			}
 		}
-		if (ready > 0 && nfds > 1 && (pfds[1].revents & (POLLIN | POLLERR))) {
-			if (sh_netlink_drain(nl_fd)) {
+		if (ready > 0 && nfds > 1) {
+			if (pfds[1].revents & (POLLHUP | POLLNVAL)) {
+				close(nl_fd);
+				nl_fd = -1;
+				nfds = 1;
 				sh_idle.dirty = 1;
-				due = 0;
+				sh_idle.stable_rounds = 0U;
+			} else if (pfds[1].revents & (POLLIN | POLLERR)) {
+				int nl_changed = sh_netlink_drain(&nl_fd);
+				if (nl_fd < 0)
+					nfds = 1;
+				if (nl_changed) {
+					sh_idle.dirty = 1;
+					sh_idle.stable_rounds = 0U;
+					if (sh_idle.backed_off &&
+					    (sh_time() - sh_idle.last_full_ms) >= SH_NETLINK_MIN_WAKE_MS)
+						due = 0;
+				}
 			}
 		}
 	}

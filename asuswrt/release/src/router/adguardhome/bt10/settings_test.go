@@ -2,13 +2,20 @@ package home
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/AdguardTeam/AdGuardHome/internal/aghtls"
 	"github.com/AdguardTeam/AdGuardHome/internal/configmgr"
+	"github.com/AdguardTeam/AdGuardHome/internal/dnsforward"
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
+	"github.com/AdguardTeam/dnsproxy/proxy"
 	yaml "go.yaml.in/yaml/v4"
 )
 
@@ -115,7 +122,26 @@ func bt10LegacySettingsYAML(t *testing.T, customUpstream bool) []byte {
 	return b
 }
 
-func bt10ResetGlobals(dir string, proxy bool, cfg *configuration) {
+func bt10ResetGlobals(t *testing.T, dir string, proxy bool, cfg *configuration) {
+	t.Helper()
+	origDir := bt10Dir
+	origProxy := bt10Proxy
+	origSavedDirect := bt10SavedDirect
+	origTemplateUpstreams := bt10TemplateUpstreams
+	origPendingPaths := bt10PendingPaths
+	origPendingData := bt10PendingData
+	origReadOnly := bt10ReadOnly
+	origConfig := config
+	t.Cleanup(func() {
+		bt10Dir = origDir
+		bt10Proxy = origProxy
+		bt10SavedDirect = origSavedDirect
+		bt10TemplateUpstreams = origTemplateUpstreams
+		bt10PendingPaths = origPendingPaths
+		bt10PendingData = origPendingData
+		bt10ReadOnly = origReadOnly
+		config = origConfig
+	})
 	bt10Dir = dir
 	bt10Proxy = proxy
 	bt10SavedDirect = make(map[string]any)
@@ -138,7 +164,7 @@ func TestBT10OneTimeDNSMigrationAndUserOverride(t *testing.T) {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	bt10ResetGlobals(dir, false, bt10TestTemplate(t, false))
+	bt10ResetGlobals(t, dir, false, bt10TestTemplate(t, false))
 	if err := bt10Load(logger); err != nil {
 		t.Fatalf("bt10Load legacy failed: %v", err)
 	}
@@ -190,7 +216,7 @@ func TestBT10OneTimeDNSMigrationAndUserOverride(t *testing.T) {
 	}
 
 	// Next boot: bt10_dns_ver == 202620 -> migration MUST NOT overwrite user's manual edits!
-	bt10ResetGlobals(dir, false, bt10TestTemplate(t, false))
+	bt10ResetGlobals(t, dir, false, bt10TestTemplate(t, false))
 	if err := bt10Load(logger); err != nil {
 		t.Fatalf("bt10Load post-override failed: %v", err)
 	}
@@ -218,7 +244,7 @@ func TestBT10LegacyCustomUpstreamsPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	bt10ResetGlobals(dir, false, bt10TestTemplate(t, false))
+	bt10ResetGlobals(t, dir, false, bt10TestTemplate(t, false))
 	if err := bt10Load(logger); err != nil {
 		t.Fatalf("bt10Load custom legacy failed: %v", err)
 	}
@@ -238,7 +264,7 @@ func TestBT10ProxyModeECSIsolationAndDirectRetention(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
 	// Save direct-mode settings with ECS enabled and custom upstream.
-	bt10ResetGlobals(dir, false, bt10TestTemplate(t, false))
+	bt10ResetGlobals(t, dir, false, bt10TestTemplate(t, false))
 	config.DNS.EDNSClientSubnet.Enabled = true
 	config.DNS.UpstreamDNS = []string{"https://direct-only.example/dns-query"}
 	rawDirect, err := yaml.Marshal(config)
@@ -250,7 +276,7 @@ func TestBT10ProxyModeECSIsolationAndDirectRetention(t *testing.T) {
 	}
 
 	// Boot in proxy mode: ECS MUST stay false (no client subnet leak to proxy DoH!).
-	bt10ResetGlobals(dir, true, bt10TestTemplate(t, true))
+	bt10ResetGlobals(t, dir, true, bt10TestTemplate(t, true))
 	if err := bt10Load(logger); err != nil {
 		t.Fatalf("bt10Load proxy failed: %v", err)
 	}
@@ -279,7 +305,7 @@ func TestBT10ProxyModeECSIsolationAndDirectRetention(t *testing.T) {
 	}
 
 	// Switch back to direct mode -> ECS=true, custom upstream, AND filter edit all preserved!
-	bt10ResetGlobals(dir, false, bt10TestTemplate(t, false))
+	bt10ResetGlobals(t, dir, false, bt10TestTemplate(t, false))
 	if err := bt10Load(logger); err != nil {
 		t.Fatalf("bt10Load direct restore failed: %v", err)
 	}
@@ -302,7 +328,7 @@ func TestBT10UnchangedFilterSaveDoesNotFreezeDynamicWANDNS(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
 	// Boot 1 with ISP DNS 192.168.8.1; user adds a filter rule without touching upstream_dns.
-	bt10ResetGlobals(dir, false, bt10TestTemplate(t, false))
+	bt10ResetGlobals(t, dir, false, bt10TestTemplate(t, false))
 	if err := bt10Load(logger); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +344,7 @@ func TestBT10UnchangedFilterSaveDoesNotFreezeDynamicWANDNS(t *testing.T) {
 	// Boot 2 with a NEW ISP DNS 100.64.20.1 from rc template: AGH must adopt the new ISP DNS!
 	tpl2 := bt10TestTemplate(t, false)
 	tpl2.DNS.UpstreamDNS[0] = "100.64.20.1"
-	bt10ResetGlobals(dir, false, tpl2)
+	bt10ResetGlobals(t, dir, false, tpl2)
 	if err := bt10Load(logger); err != nil {
 		t.Fatal(err)
 	}
@@ -327,5 +353,61 @@ func TestBT10UnchangedFilterSaveDoesNotFreezeDynamicWANDNS(t *testing.T) {
 	}
 	if len(config.UserRules) != 1 || config.UserRules[0] != "||ad.example^" {
 		t.Fatalf("expected filter rule preserved, got %v", config.UserRules)
+	}
+}
+
+type bt10TestRegistrar map[string]http.HandlerFunc
+
+func (r bt10TestRegistrar) Register(method, path string, h http.HandlerFunc) {
+	r[method+" "+path] = h
+}
+
+func TestBT10ProxyModeRejectsECSConfigAPI(t *testing.T) {
+	storeGlobals(t)
+	t.Setenv("BT10_AGH_PROXY", "1")
+
+	reg := make(bt10TestRegistrar)
+	srv, err := dnsforward.NewServer(dnsforward.DNSCreateParams{
+		Logger:     testLogger,
+		TLSManager: aghtls.EmptyManager{},
+	})
+	if err != nil {
+		t.Fatalf("dnsforward.NewServer: %v", err)
+	}
+	err = srv.Prepare(context.Background(), &dnsforward.ServerConfig{
+		TLSConf:          &dnsforward.TLSConfig{},
+		HTTPReg:          reg,
+		UpstreamMode:     proxy.UpstreamModeParallel,
+		UpstreamDNS:      []string{"sdns://AgAAAAAAAAAACjEyNy4wLjAuMTEAEmRucy5jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5"},
+		BootstrapDNS:     []string{"127.0.0.1:17900"},
+		EDNSClientSubnet: &dnsforward.EDNSClientSubnet{Enabled: false, UseCustom: false},
+		ClientsContainer: dnsforward.EmptyClientsContainer{},
+		ServePlainDNS:    true,
+	})
+	if err != nil {
+		t.Fatalf("srv.Prepare: %v", err)
+	}
+	h, ok := reg[http.MethodPost+" /control/dns_config"]
+	if !ok {
+		t.Fatalf("POST /control/dns_config handler was not registered")
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"edns_cs_enabled", `{"edns_cs_enabled":true}`},
+		{"edns_cs_use_custom", `{"edns_cs_use_custom":true,"edns_cs_custom_ip":"203.0.113.1"}`},
+		{"both_ecs_flags", `{"edns_cs_enabled":true,"edns_cs_use_custom":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/control/dns_config", strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			h(rec, req)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("expected 409 Conflict for %s in proxy mode, got %d (%s)",
+					tc.name, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

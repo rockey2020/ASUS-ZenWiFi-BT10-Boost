@@ -96,11 +96,15 @@ fi
 BUILD_TMP=$(mktemp -d /tmp/bt10-build.XXXXXX)
 OUT_TMP_PKGTB=""
 OUT_TMP_SHA=""
+AGH_TMP=""
+AGH_WORK=""
 cleanup() {
     local rc=$?
     rm -rf "${BUILD_TMP:-}" || true
     if [[ -n "${OUT_TMP_PKGTB:-}" ]]; then rm -f "$OUT_TMP_PKGTB" || true; fi
     if [[ -n "${OUT_TMP_SHA:-}" ]]; then rm -f "$OUT_TMP_SHA" || true; fi
+    if [[ -n "${AGH_TMP:-}" ]]; then rm -f "$AGH_TMP" || true; fi
+    if [[ -n "${AGH_WORK:-}" ]]; then rm -rf "$AGH_WORK" || true; fi
     return "$rc"
 }
 trap cleanup EXIT
@@ -450,6 +454,7 @@ COVERED_EXACT = {
     "httpd/Makefile",
     "adguardhome/credentials.h",
     "adguardhome/AdGuardHome.yaml",
+    "adguardhome/bt10/native.patch",
     "adguardhome/bt10/settings.go",
     "singbox/feeds/install.sh",
     "singbox/feeds/NOTICE.txt",
@@ -652,6 +657,24 @@ echo "==> [phase] source sync ($SOURCE_MODE $SRC_REV -> $FW_VER, epoch=$SOURCE_D
 # ---------------------------------------------------------------------------
 T_COMP_START=$(date +%s)
 cd "$SDK_RT"
+# Guarantee singbox/wan_dns.h changes force rebuild of httpd/bt10_singbox_config.o
+# and rc consumers without modifying frozen httpd/Makefile.
+WAN_DNS_H="$SDK_ROUTER/singbox/wan_dns.h"
+WAN_DNS_H_SHA=""
+if [[ -f "$WAN_DNS_H" ]]; then
+    WAN_DNS_H_SHA=$(sha256sum "$WAN_DNS_H" | awk '{print $1}')
+    LAST_WAN_DNS_SHA=$(cat "$SDK_DIR/.wan_dns_h.sha256" 2>/dev/null || true)
+    for obj in \
+        "$SDK_ROUTER/httpd/bt10_singbox_config.o" \
+        "$SDK_ROUTER/rc/bt10_singbox_config.o" \
+        "$SDK_ROUTER/rc/bt10_adguard.o" \
+        "$SDK_ROUTER/rc/bt10_singbox.o" \
+        "$SDK_ROUTER/rc/wan.o"; do
+        if [[ -f "$obj" ]] && { [[ "$WAN_DNS_H_SHA" != "$LAST_WAN_DNS_SHA" ]] || [[ "$WAN_DNS_H" -nt "$obj" ]]; }; then
+            rm -f "$obj"
+        fi
+    done
+fi
 ccache -z >/dev/null
 run_make() {
     local target="$1"
@@ -663,6 +686,9 @@ run_make() {
 run_make bt10-fast-shared
 run_make bt10-fast-rc
 run_make bt10-fast-httpd
+if [[ -n "$WAN_DNS_H_SHA" ]]; then
+    printf '%s\n' "$WAN_DNS_H_SHA" > "$SDK_DIR/.wan_dns_h.sha256"
+fi
 rm -f "$MAKE_LOG"
 T_COMP_END=$(date +%s)
 echo "==> [phase] incremental cross-compile (shared + rc + bt10-* + httpd): $((T_COMP_END - T_COMP_START))s"
@@ -670,12 +696,19 @@ ccache -s | grep -E 'Hits:|Misses:|Cacheable calls:|Cache size' || true
 
 # 2b. Managed BT10 AdGuard Home ARMv7 binary (Go 1.27.5 + Node 24.14.1, deterministic path & hash)
 AGH_SRC="$SRC_SNAP/asuswrt/release/src/router/adguardhome"
-AGH_HASH=$( (cd "$AGH_SRC" && sha256sum \
-    AdGuardHome-1.0.3.tar.gz \
-    build-bt10.sh \
-    bt10/native.patch \
-    bt10/settings.go \
-    bt10/subscriptions.go) | sha256sum | awk '{print $1}' )
+AGH_GO_VER="go1.27.5"
+AGH_NODE_VER="node-v24.14.1"
+AGH_VER_PKG="github.com/AdguardTeam/AdGuardHome/internal/version"
+AGH_LDFLAGS="-s -w -buildid= -X ${AGH_VER_PKG}.version=v1.0.3 -X ${AGH_VER_PKG}.channel=release -X ${AGH_VER_PKG}.goarm=7"
+AGH_HASH=$( (
+    printf 'go=%s\nnode=%s\nldflags=%s\n' "$AGH_GO_VER" "$AGH_NODE_VER" "$AGH_LDFLAGS"
+    cd "$AGH_SRC" && sha256sum \
+        AdGuardHome-1.0.3.tar.gz \
+        build-bt10.sh \
+        bt10/native.patch \
+        bt10/settings.go \
+        bt10/subscriptions.go
+) | sha256sum | awk '{print $1}' )
 AGH_BIN="/cache/agh/AdGuardHome.${AGH_HASH}"
 mkdir -p /cache/agh /cache/tools /cache/gopath /cache/gocache /cache/npm-cache
 if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
@@ -698,7 +731,7 @@ if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
             ;;
         *) echo "ERROR: Unsupported arch $ARCH_TAG for Go/Node bootstrap" >&2; exit 1 ;;
     esac
-    GO_ROOT="/cache/tools/go-1.27.5"
+    GO_ROOT="/cache/tools/go-1.27.5-${ARCH_TAG}"
     if [[ ! -x "$GO_ROOT/bin/go" ]]; then
         echo "==> [bootstrap] Downloading pinned Go 1.27.5 ($GO_TGZ)..."
         curl -fL --retry 3 -o "$BUILD_TMP/$GO_TGZ" "https://go.dev/dl/$GO_TGZ"
@@ -741,12 +774,12 @@ if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
             npm run build-prod >/dev/null
         )
         test -s build/static/login.html && test -s build/static/index.html
-        v=github.com/AdguardTeam/AdGuardHome/internal/version
         CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -mod=readonly -buildvcs=false -trimpath \
-            -ldflags="-s -w -buildid= -X $v.version=v1.0.3 -X $v.channel=release -X $v.goarm=7" \
+            -ldflags="$AGH_LDFLAGS" \
             -o "$AGH_TMP" .
     )
     rm -rf "$AGH_WORK"
+    AGH_WORK=""
     grep -aqF 'BT10_AGH_CLOCK' "$AGH_TMP" &&
         grep -aqF 'BT10_AGH_PROXY' "$AGH_TMP" &&
         grep -aqF 'BT10_AGH_DIR' "$AGH_TMP" &&
@@ -754,11 +787,13 @@ if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
         grep -aqF 'BT10 settings recovered from backup' "$AGH_TMP" &&
         grep -aqF 'incomplete BT10 settings' "$AGH_TMP" || {
         rm -f "$AGH_TMP"
+        AGH_TMP=""
         echo "ERROR: Built AdGuardHome binary missing required BT10 markers" >&2
         exit 1
     }
     chmod 0755 "$AGH_TMP"
     mv -f "$AGH_TMP" "$AGH_BIN"
+    AGH_TMP=""
     T_AGH_END=$(date +%s)
     echo "==> [phase] AdGuard Home ARMv7 build: $((T_AGH_END - T_AGH_START))s ($(stat -c%s "$AGH_BIN") bytes)"
 else

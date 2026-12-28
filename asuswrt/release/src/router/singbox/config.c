@@ -632,19 +632,62 @@ static int is_network(const char *value)
 	return strchr(value,'/') || literal_ip(value);
 }
 
+/* Insert tproxy sniff strictly BEFORE route resolve so TPROXY flows acquire
+ * sniffed SNI/Host domains before regional DNS rules evaluate. Avoids duplicate
+ * sniff entries when custom domain rules also exist. */
+static int ensure_tproxy_sniff_before_resolve(Json *route)
+{
+	Json *old = get(route, "rules");
+	Json *rules, *sniff;
+	int i, inserted = 0;
+
+	if (!old)
+		return 0;
+	for (i = 0; i < count(old); ++i) {
+		Json *r = json_object_array_get_idx(old, i);
+		if (!strcmp(str(r, "action"), "sniff") && !strcmp(str(r, "inbound"), "tproxy"))
+			return 1;
+	}
+	rules = json_object_new_array();
+	sniff = parse("{\"inbound\":\"tproxy\",\"action\":\"sniff\","
+	              "\"sniffer\":[\"http\",\"tls\",\"quic\"],\"timeout\":\"300ms\"}");
+	if (!rules || !sniff) {
+		if (rules) json_object_put(rules);
+		if (sniff) json_object_put(sniff);
+		return 0;
+	}
+	for (i = 0; i < count(old); ++i) {
+		Json *r = json_object_array_get_idx(old, i);
+		if (!inserted && !strcmp(str(r, "action"), "resolve")) {
+			json_object_array_add(rules, sniff);
+			inserted = 1;
+		}
+		json_object_array_add(rules, json_object_get(r));
+	}
+	if (!inserted)
+		json_object_array_add(rules, sniff);
+	json_object_object_add(route, "rules", rules);
+	return 1;
+}
+
 /* These rules follow the forced DoH route, DNS/private guards and AGH lookup.
  * Sniff metadata on transparent flows only. Never rewrite the destination or
  * trust an HTTP Host header in place of the explicit mixed-proxy address. */
-static int custom_routes(Json *root, Json *profile, Json *custom, int *direct)
+static int custom_routes(Json *root, Json *profile, Json *custom, int *direct, int regional)
 {
-	Json *rules=get(get(root,"route"),"rules");
+	Json *route=get(root,"route"), *rules=get(route,"rules");
 	if (mode_of(profile)&SB_TRANSPARENT) {
 		for (int i=0; i<count(custom); ++i) {
 			if (is_network(str(json_object_array_get_idx(custom,i),"value"))) continue;
-			Json *sniff=parse("{\"inbound\":\"tproxy\",\"action\":\"sniff\","
-			                  "\"sniffer\":[\"http\",\"tls\",\"quic\"],\"timeout\":\"300ms\"}");
-			if (!sniff) return 0;
-			json_object_array_add(rules,sniff);
+			if (regional) {
+				if (!ensure_tproxy_sniff_before_resolve(route)) return 0;
+				rules = get(route, "rules");
+			} else {
+				Json *sniff=parse("{\"inbound\":\"tproxy\",\"action\":\"sniff\","
+				                  "\"sniffer\":[\"http\",\"tls\",\"quic\"],\"timeout\":\"300ms\"}");
+				if (!sniff) return 0;
+				json_object_array_add(rules,sniff);
+			}
 			break;
 		}
 	}
@@ -676,9 +719,12 @@ static int custom_routes(Json *root, Json *profile, Json *custom, int *direct)
 /* Regional split-tunnel direct DNS: resolve explicitly direct domains via
  * the router's live WAN ISP DNS (bypassing proxy DoH) so domestic CDN targets
  * return optimal local IPs and hit kernel bt10_sb_direct4/6 ipset bypass.
+ * Uses orthogonal routing_mark=131072 (0x00020000, bit 17) instead of
+ * detour="direct" (sing-box 1.14.10 rejects detour to an empty direct outbound
+ * at Start()) and bypasses firewall.c OUTPUT :53 local redirection.
  * Global mode never calls this; fallback stays fail-closed on "adguard". */
 static int add_regional_direct_dns(Json *root, Json *custom, int cn, int fallback,
-                                   const char *lan_ip)
+                                   const char *lan_ip, int transparent)
 {
 	struct {
 		struct bt10_wan_dns_ctx ctx;
@@ -687,6 +733,7 @@ static int add_regional_direct_dns(Json *root, Json *custom, int cn, int fallbac
 	const char *wan_ip;
 	Json *dns = get(root, "dns");
 	Json *servers = get(dns, "servers");
+	Json *route = get(root, "route");
 	Json *drules, *srv, *rrules;
 	int i, has_custom_direct_dom = 0;
 
@@ -711,7 +758,7 @@ static int add_regional_direct_dns(Json *root, Json *custom, int cn, int fallbac
 		return 1;
 	}
 
-	srv = parse("{\"type\":\"udp\",\"tag\":\"wan_direct\",\"server_port\":53,\"detour\":\"direct\"}");
+	srv = parse("{\"type\":\"udp\",\"tag\":\"wan_direct\",\"server_port\":53,\"routing_mark\":131072}");
 	if (!srv) {
 		free(w);
 		return 0;
@@ -765,8 +812,13 @@ static int add_regional_direct_dns(Json *root, Json *custom, int cn, int fallbac
 	}
 	json_object_object_add(dns, "rules", drules);
 
+	/* Ensure TPROXY traffic sniffs domain before route resolve evaluates dns.rules,
+	 * even when no custom domain rules are configured. */
+	if (transparent && !ensure_tproxy_sniff_before_resolve(route))
+		return 0;
+
 	/* Allow route resolve action to evaluate dns.rules (dns.final stays "adguard"). */
-	rrules = get(get(root, "route"), "rules");
+	rrules = get(route, "rules");
 	for (i = 0; i < count(rrules); ++i) {
 		Json *r = json_object_array_get_idx(rrules, i);
 		if (!strcmp(str(r, "action"), "resolve")) {
@@ -786,7 +838,7 @@ static int add_routes(Json *root, Json *profile, const char *lan_ip)
 	char tag[32];
 	int regional=json_object_get_boolean(get(policy,"enabled"));
 	int needs_direct=regional && referenced(policy,0);
-	if (!custom_routes(root,profile,get(policy,"custom"),&needs_direct)) return 0;
+	if (!custom_routes(root,profile,get(policy,"custom"),&needs_direct,regional)) return 0;
 	if (needs_direct) {
 		Json *direct = parse("{\"type\":\"direct\",\"tag\":\"direct\"}");
 		if (!direct) return 0;
@@ -826,7 +878,8 @@ static int add_routes(Json *root, Json *profile, const char *lan_ip)
 		if ((fallback==0)==direct && !set_route(route,active,fallback,SB_PROXY_FEED,extra)) return 0;
 	}
 	if (get(profile,"nodes") && json_object_get_boolean(get(profile,"enabled")) && needs_direct) {
-		if (!add_regional_direct_dns(root, get(policy,"custom"), cn, fallback, lan_ip))
+		if (!add_regional_direct_dns(root, get(policy,"custom"), cn, fallback, lan_ip,
+		                             (mode_of(profile) & SB_TRANSPARENT) != 0))
 			return 0;
 	}
 	return 1;
