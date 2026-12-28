@@ -47,8 +47,8 @@ case " $available " in
     *" bbr "*) ;;
     *) echo "BBR is unavailable" >&2; exit 1 ;;
 esac
-if [ "$cc" != bbr ] || [ "$qdisc" != fq ]; then
-    echo "Active defaults differ from the kernel configuration" >&2
+if [ "$cc" != bbr ] || { [ "$qdisc" != fq ] && [ "$qdisc" != fq_codel ]; }; then
+    echo "Active defaults differ from the expected BBR + fq/fq_codel configuration" >&2
     exit 1
 fi
 echo "Active defaults OK"

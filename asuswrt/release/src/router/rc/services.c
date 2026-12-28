@@ -37,6 +37,9 @@
 #include <time.h>
 #include <sys/time.h>
 #include <sys/reboot.h>
+#ifdef BT10
+#include <sys/klog.h>
+#endif
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -5914,6 +5917,32 @@ reload_syslogd(void)
 		kill_pidfile_s("/var/run/syslogd.pid", SIGHUP);
 }
 
+#ifdef BT10
+static int bt10_effective_console_loglevel(void)
+{
+	int level = nvram_get_int("console_loglevel");
+
+	if (access("/tmp/bt10_uart_debug", F_OK) == 0)
+		return level;
+	if (level <= 0 || level > 4)
+		return 4;
+	return level;
+}
+
+static void bt10_clamp_console_loglevel(void)
+{
+	int level;
+	char buf[8];
+
+	if (access("/tmp/bt10_uart_debug", F_OK) == 0)
+		return;
+	level = bt10_effective_console_loglevel();
+	klogctl(8, NULL, level);
+	snprintf(buf, sizeof(buf), "%d\n", level);
+	f_write_string("/proc/sys/kernel/printk", buf, 0, 0);
+}
+#endif
+
 int
 start_klogd(void)
 {
@@ -5922,15 +5951,32 @@ start_klogd(void)
 		NULL, NULL,				/* -c console_loglevel */
 		NULL
 	};
+#ifdef BT10
+	char level_buf[8];
+	int ret;
+#endif
 
 	for (argc = 0; klogd_argv[argc]; argc++);
 
+#ifdef BT10
+	if (access("/tmp/bt10_uart_debug", F_OK) != 0) {
+		snprintf(level_buf, sizeof(level_buf), "%d", bt10_effective_console_loglevel());
+		klogd_argv[argc++] = "-c";
+		klogd_argv[argc++] = level_buf;
+	} else
+#endif
 	if (nvram_invmatch("console_loglevel", "")) {
 		klogd_argv[argc++] = "-c";
 		klogd_argv[argc++] = nvram_safe_get("console_loglevel");
 	}
 
+#ifdef BT10
+	ret = _eval(klogd_argv, NULL, 0, NULL);
+	bt10_clamp_console_loglevel();
+	return ret;
+#else
 	return _eval(klogd_argv, NULL, 0, NULL);
+#endif
 }
 
 void
@@ -5938,6 +5984,9 @@ stop_klogd(void)
 {
 	if (pids("klogd"))
 		killall_tk("klogd");
+#ifdef BT10
+	bt10_clamp_console_loglevel();
+#endif
 }
 #endif
 
@@ -6360,6 +6409,7 @@ static void bt10_acsd_guard(void)
 		{ "acs_ci_scan_timeout", "0" },
 		{ "acs_bgdfs_enab", "0" },
 		{ "acs_bgdfs_ahead", "0" },
+		{ "acs_boot_only", "1" },
 	};
 	char key[40];
 	unsigned u, i;

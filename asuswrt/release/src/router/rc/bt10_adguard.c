@@ -1,4 +1,7 @@
 /* AdGuard Home on the BT10 gateway. PID 1 serializes service changes. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "rc.h"
 #include "../singbox/config.h"
 #include "bt10_doh.h"
@@ -7,6 +10,10 @@
 #include <ifaddrs.h>
 #include <sys/stat.h>
 #include <errno.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
+#include <sys/resource.h>
 
 #define SHARE "/usr/share/adguardhome"
 #define WORK  "/var/run/adguardhome"
@@ -161,11 +168,12 @@ static int prepare_config(const char *hosts, int proxy)
 		    f_write_string(WORK "/account", account, 0, 0600) < 0)
 			return -1;
 	}
+	const char *opt_cache = strstr(dns, "\n  cache_optimistic:") ? "" : "\n  cache_optimistic: true";
 	*user = *pos = 0;
 	if (!(fp = fopen(CONFIG ".new", "w")))
 		return -1;
-	ok = fprintf(fp, "%s\nusers:\n  - name: '%s'\n    password: '%s'%s  bind_hosts: %s%s",
-	             buf, name, hash, dns, hosts, pos + strlen(key)) > 0;
+	ok = fprintf(fp, "%s\nusers:\n  - name: '%s'\n    password: '%s'%s  bind_hosts: %s%s%s",
+	             buf, name, hash, dns, hosts, opt_cache, pos + strlen(key)) > 0;
 	if (fclose(fp) || !ok || chmod(CONFIG ".new", 0600))
 		return -1;
 	return 0;
@@ -186,8 +194,19 @@ int bt10_adguard_exec(void)
 	    (state[0] != 'P' && state[0] != 'D') ||
 	    setenv("BT10_AGH_DIR", AGH_CREDENTIAL_DIR, 1) ||
 	    setenv("BT10_AGH_CLOCK", WORK "/clock-ready", 1) ||
-	    setenv("BT10_AGH_PROXY", state[0] == 'P' ? "1" : "0", 1))
+	    setenv("BT10_AGH_PROXY", state[0] == 'P' ? "1" : "0", 1) ||
+	    setenv("GOMAXPROCS", "2", 1))
 		return 1;
+#ifdef __linux__
+	{
+		cpu_set_t set;
+		CPU_ZERO(&set);
+		CPU_SET(0, &set);
+		CPU_SET(3, &set);
+		(void)sched_setaffinity(0, sizeof(set), &set);
+	}
+#endif
+	(void)setpriority(PRIO_PROCESS, 0, -5);
 	if (setgid(BT10_AGH_GID) == 0)
 		execl("/usr/sbin/AdGuardHome", "AdGuardHome", "-c", CONFIG, "-w", WORK,
 		      "--no-check-update", (char *)NULL);

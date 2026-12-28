@@ -3183,10 +3183,10 @@ start_default_filter(int lanunit)
 	}
 #endif
 
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 
@@ -3256,10 +3256,10 @@ start_default_filter(int lanunit)
 		fprintf(fp, "-A FORWARD -i %s -o %s -j ACCEPT\n", "lo", "lo");
 	}
 
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 
@@ -6012,23 +6012,23 @@ TRACE_PT("write wl filter\n");
 	fprintf(fp, "-A SECURITY -j RETURN\n");
 
 	// logaccept chain
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #endif
 
 	// logdrop chain
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #endif
@@ -7896,24 +7896,24 @@ TRACE_PT("write wl filter\n");
 	fprintf(fp, "-A SECURITY -j RETURN\n");
 
 	// logaccept chain
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #endif
 
 	// logdrop chain
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #endif
@@ -8403,9 +8403,25 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 	strlcpy(wan_ifname, get_wan_ifname(wan_primary_ifunit()), sizeof(wan_ifname));
+#ifdef BT10
+	{
+		const char *sk_lan_ip = nvram_safe_get("lan_ipaddr");
+		const char *sk_https_port = nvram_safe_get("https_lanport");
+		if (sk_lan_ip[0] != '\0') {
+			eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-d", (char *)sk_lan_ip, "-p", "tcp", "--dport", "80", "-j", "SKIPLOG");
+			if (nvram_get_int("http_enable") && sk_https_port[0] != '\0')
+				eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-d", (char *)sk_lan_ip, "-p", "tcp", "--dport", (char *)sk_https_port, "-j", "SKIPLOG");
+		} else {
+			eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", "80", "-j", "SKIPLOG");
+			if (nvram_get_int("http_enable") && sk_https_port[0] != '\0')
+				eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", (char *)sk_https_port, "-j", "SKIPLOG");
+		}
+	}
+#else
 	eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", "80", "-j", "SKIPLOG");
 	if(nvram_get_int("http_enable"))
 		eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", nvram_safe_get("https_lanport"), "-j", "SKIPLOG");
+#endif
 	if(nvram_get_int("misc_http_x"))
 		eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", wan_ifname, "-p", "tcp", "--dport", nvram_safe_get("misc_httpsport_x"), "-j", "SKIPLOG");
 	if (nvram_get_int("webdav_aidisk"))

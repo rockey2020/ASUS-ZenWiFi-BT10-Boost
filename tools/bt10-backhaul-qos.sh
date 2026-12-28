@@ -155,7 +155,7 @@ plain() {
     local q
     q=$(tc qdisc show dev "$1") || return 1
     echo "$q" | awk '
-      NR == 1 && $1 == "qdisc" && ($2 == "fq" || $2 == "noqueue") &&
+      NR == 1 && $1 == "qdisc" && ($2 == "fq" || $2 == "fq_codel" || $2 == "pfifo_fast" || $2 == "noqueue") &&
           $3 == "0:" && $4 == "root" {kind=$2}
       END { if (NR != 1 || !kind) exit 1; print kind }'
 }
@@ -207,13 +207,14 @@ probe() {
 # Count the leaf only. Root and leaf count the same traffic. Do arithmetic
 # in awk because ARM sh arithmetic may wrap large byte counters.
 snapshot() {
-    local bytes stats t
+    local bytes stats t scope
+    scope=${2:-root}
     t=$(now) || return 1
     bytes=$(cat "$net/$dev/statistics/tx_bytes") || return 1
     stats=$(tc -s qdisc show dev "$dev") || return 1
-    echo "$stats" | awk -v tx="$bytes" -v kind="$1" -v t="$t" '
-      /^qdisc / {pick=($2 == kind && ((kind=="fq_codel" && $3=="b711:" && $4=="parent" && $5=="b710:1") ||
-                (kind!="fq_codel" && $3=="0:" && $4=="root"))); next}
+    echo "$stats" | awk -v tx="$bytes" -v kind="$1" -v scope="$scope" -v t="$t" '
+      /^qdisc / {pick=($2 == kind && ((scope=="leaf" && $3=="b711:" && $4=="parent" && $5=="b710:1") ||
+                (scope!="leaf" && $3=="0:" && $4=="root"))); next}
       pick && $1=="Sent" && $2~/^[0-9]+$/ && $3=="bytes" {sent=$2; n++; pick=0}
       END {if(tx !~ /^[0-9]+$/ || t !~ /^[0-9]+([.][0-9]+)?$/ || n!=1) exit 1
            print t,tx,sent}'
@@ -241,7 +242,7 @@ egress() {
       $1=="qdisc" && $4=="root" {
          roots++
          if($2=="htb" && $3=="b710:") ours=1
-         if($3=="0:" && ($2=="fq" || $2=="noqueue")) kind=$2
+         if($3=="0:" && ($2=="fq" || $2=="fq_codel" || $2=="pfifo_fast" || $2=="noqueue")) kind=$2
          next
       }
       $1=="qdisc" && $4=="parent" && $5=="b710:1" &&
@@ -435,9 +436,9 @@ while still_ours; do
     [ "$left" -gt 0 ] || break
     if [ "$left" -le 4 ]; then sleep 1; continue; fi
     kill -0 "$watch" 2>/dev/null || fail "watchdog stopped"
-    first=$(snapshot fq_codel) || fail "missing trial counters"
+    first=$(snapshot fq_codel leaf) || fail "missing trial counters"
     avg=$(probe) || fail "gateway packet loss"
-    last=$(snapshot fq_codel) || fail "missing trial counters"
+    last=$(snapshot fq_codel leaf) || fail "missing trial counters"
     guard || fail "role, gateway or QoS changed"
     echo "avg_ms=$avg"
     awk -v a="$avg" -v b="$baseline" 'BEGIN {exit (a>b*2+5 || a>b+20)}' || fail "RTT regression"

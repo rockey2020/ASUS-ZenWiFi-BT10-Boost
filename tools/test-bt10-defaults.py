@@ -18,6 +18,7 @@ EXPECTED = {
     'fw_enable_x': '1',
     'fw_dos_x': '1',
     'fw_log_x': 'both',
+    'console_loglevel': '5',
     'misc_ping_x': '1',
     'fw_wl_enable_x': '1',
     'qos_enable': '1',
@@ -56,6 +57,7 @@ EXPECTED = {
     'wl0_acs_ignore_txfail_on_far_sta': '1',
     'wl0_acs_bgdfs_enab': '0',
     'wl0_acs_bgdfs_ahead': '0',
+    'wl0_acs_boot_only': '1',
     'wl1_acs_chan_dwell_time': '300',
     'wl1_acs_chan_flop_period': '900',
     'wl1_acs_ci_scan_timer': '20',
@@ -65,11 +67,17 @@ EXPECTED = {
     'wl1_acs_ignore_txfail_on_far_sta': '1',
     'wl1_acs_bgdfs_enab': '0',
     'wl1_acs_bgdfs_ahead': '0',
+    'wl1_acs_boot_only': '1',
     'wl2_acs_cs_scan_timer': '0',
     'wl2_acs_ci_scan_timeout': '0',
     'wl2_acs_ignore_txfail': '1',
     'wl2_acs_bgdfs_enab': '0',
     'wl2_acs_bgdfs_ahead': '0',
+    'wl2_acs_boot_only': '1',
+    'wl_txbf': '1',
+    'wl_ofdma': '0',
+    'wl_mumimo': '0',
+    'wl_qosmapie': '3007+0,7;8,15;255,255;16,31;32,39;255,255;40,47;48,63',
 
     # BT10 uses wl0 for 6 GHz, wl1 for 5 GHz and wl2 for 2.4 GHz.
     'wl0_nband': '4',
@@ -99,8 +107,8 @@ EXPECTED = {
     # The Professional page submits both values for each of these controls.
     'wl2_plcphdr': '0',
     'wl2_rateset': 'ofdm',
-    'wl2_ofdma': '3',
-    'wl2_mumimo': '1',
+    'wl2_ofdma': '0',
+    'wl2_mumimo': '0',
 }
 
 

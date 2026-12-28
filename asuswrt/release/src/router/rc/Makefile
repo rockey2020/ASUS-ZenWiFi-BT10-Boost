@@ -409,6 +409,8 @@ OBJS := rc.o init.o interface.o lan.o wireless.o $(if $(RTCONFIG_SOFTWIRE46), s4
 OBJS += firewall.o ppp.o services.o common.o conn_diag_log.o
 ifeq ($(BUILD_NAME),BT10)
 OBJS += bt10_adguard.o bt10_singbox.o bt10_singbox_config.o
+CFLAGS += -I$(TOP)/zlib
+LDFLAGS += -L$(TOP)/zlib -lz
 endif
 OBJS += watchdog.o check_watchdog.o fwupg_flashing.o ntp.o udhcpc.o ate.o
 ifeq ($(RTCONFIG_MULTIWAN_IF),y)

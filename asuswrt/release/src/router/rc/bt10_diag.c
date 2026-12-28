@@ -290,6 +290,24 @@ static int proc_int(const char *path)
 {
     return bdrt_read_proc_int(path);
 }
+static void proc_token(const char *path,char *dst,size_t cap)
+{
+    if(!cap) return;
+    snprintf(dst,cap,"-");
+    if(!path || strstr(path,"pktfwd")) return;
+    FILE *in=fopen(path,"r");
+    if(!in) return;
+    char raw[40];
+    if(fgets(raw,sizeof(raw),in)){
+        size_t n=strcspn(raw," \t\r\n");
+        if(n>0 && n<cap &&
+           strspn(raw,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")==n){
+            memcpy(dst,raw,n);
+            dst[n]=0;
+        }
+    }
+    fclose(in);
+}
 static int irq_wanted(const char *line)
 {
     static const char *const keys[]={"wl","dhd","crossbow_socket","archer",NULL};
@@ -449,7 +467,7 @@ static void configuration(FILE *out)
         "sh_algo_anchor_band","sh_algo_cycle_ms","sh_algo_min_cnt","sh_algo_min_cycle",
         "sh_algo_txop_lo","sh_algo_txop_hi","sh_algo_retry","bt10_bh_qos","qos_enable",
         "qos_type","qos_ibw","qos_obw","ctf_disable","fc_disable","runner_disable",
-        "acs_dfs","psc6g","acsd_ctrl","acs_ifnames",NULL};
+        "acs_dfs","psc6g","acsd_ctrl","acs_ifnames","fw_log_x",NULL};
     static const char *const wl[]={
         "radio","ifname","chanspec","bw","bw_160","bw_320","nmode_x","11ax","11be",
         "dtim","bcn","wme","wme_apsd","ampdu","amsdu","txbf","mumimo","ofdma",
@@ -457,7 +475,12 @@ static void configuration(FILE *out)
         "acs_cs_scan_timer","acs_ci_scan_timeout","acs_ignore_txfail",
         "acs_bgdfs_enab","acs_bgdfs_ahead","acs_boot_only",NULL};
     struct utsname u;
-    if(!uname(&u)) fprintf(out,"SYSTEM kernel=%s arch=%s\n",u.release,u.machine);
+    char qdisc[32];
+    int printk_con=proc_int("/proc/sys/kernel/printk");
+    proc_token("/proc/sys/net/core/default_qdisc",qdisc,sizeof(qdisc));
+    if(!uname(&u)) fprintf(out,"SYSTEM kernel=%s arch=%s printk_console=%d default_qdisc=%s\n",
+                           u.release,u.machine,printk_con,qdisc);
+    else fprintf(out,"SYSTEM printk_console=%d default_qdisc=%s\n",printk_con,qdisc);
     fprintf(out,"ACCEL archer_module=%d pktflow_module=%d module_presence_only=1\n",
             !access("/sys/module/archer",F_OK),!access("/sys/module/pktflow",F_OK));
     irq_snapshot(out,1);

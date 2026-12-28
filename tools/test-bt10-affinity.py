@@ -129,6 +129,8 @@ tc)
         elif [ "$CASE" = conflict ]; then echo 'qdisc htb b710: root'
         elif [ "$CASE" = ingress ]; then echo 'qdisc fq 0: root'; echo 'qdisc clsact ffff:'
         elif [ "$CASE" = offload ]; then echo 'qdisc fq 0: root'; tx=0
+        elif [ "$CASE" = fq_codel_root ]; then echo 'qdisc fq_codel 0: root'
+        elif [ "$CASE" = pfifo_root ]; then echo 'qdisc pfifo_fast 0: root'
         else echo 'qdisc noqueue 0: root'; tx=0; fi
         if [ "$stats" = 1 ]; then echo " Sent $tx bytes 100 pkt (dropped 0, overlimits 0 requeues 0)"; fi
         exit 0
@@ -246,6 +248,16 @@ class Lab(unittest.TestCase):
         self.assertIn("avg_ms=", out)
         self.assertEqual(self.calls().count("qdisc del"), 1)
         self.assertFalse((self.d/"active").exists())
+
+    def test_fq_codel_and_pfifo_root_plain(self):
+        for case, want in (("fq_codel_root", "qdisc=fq_codel"), ("pfifo_root", "qdisc=pfifo_fast")):
+            with self.subTest(case=case):
+                (self.d/"calls").write_text("")
+                out = self.invoke(case, *TRIAL, ok=True)
+                self.assertIn(want, out)
+                self.assertIn("Trial active", out)
+                self.assertEqual(self.calls().count("qdisc del"), 1)
+                self.assertFalse((self.d/"active").exists())
 
     def test_mlo_multilink(self):
         # 2-link MLO (mld_enable=1): wl1 forwarding + wl0 non-forwarding aux with distinct BSSID
@@ -444,24 +456,27 @@ extra_cpu_for_xBow
 )
 [ "$(cat proc_other)" = "$(printf 'aff:wl1-kthrd:2201:4\nprio:wl1-kthrd:2201:5')" ] || exit 60
 
-# Verify bt10_set_wifi_rps writes pure CPU3 (8) for strict whitelist wl[0-2], wl[0-2].<digits>,
-# wds[0-2].<digits>[.<digits>] and strictly rejects malformed / oversized / injection names
-[ "$(cat net/wl0/queues/rx-0/rps_cpus)" = "8" ] || exit 61
-[ "$(cat net/wl0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 62
-[ "$(cat net/wds0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 80
-[ "$(cat net/wds0.0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 63
-[ "$(cat net/wl1/queues/rx-0/rps_cpus)" = "8" ] || exit 64
-[ "$(cat net/wl1.1/queues/rx-0/rps_cpus)" = "8" ] || exit 65
-[ "$(cat net/wds1.1/queues/rx-0/rps_cpus)" = "8" ] || exit 81
-[ "$(cat net/wds1.0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 66
-[ "$(cat net/wl2/queues/rx-0/rps_cpus)" = "8" ] || exit 67
-[ "$(cat net/wl2.1/queues/rx-0/rps_cpus)" = "8" ] || exit 68
-[ "$(cat net/wds2.1/queues/rx-0/rps_cpus)" = "8" ] || exit 82
-[ "$(cat net/wds2.0.1/queues/rx-0/rps_cpus)" = "8" ] || exit 69
+# Verify [2026.18] bt10_set_wifi_rps clears RPS to 0 for strict whitelist wl[0-2],
+# wl[0-2].<digits>, wds[0-2].<digits>[.<digits>] (including multiple rx-* queues)
+# to liberate CPU3 while strictly rejecting malformed / oversized / injection names
+# (seeded with "8" so untouched bad names prove zero writes!).
+[ "$(cat net/wl0/queues/rx-0/rps_cpus)" = "0" ] || exit 61
+[ "$(cat net/wl0/queues/rx-1/rps_cpus)" = "0" ] || exit 83
+[ "$(cat net/wl0.1/queues/rx-0/rps_cpus)" = "0" ] || exit 62
+[ "$(cat net/wds0.1/queues/rx-0/rps_cpus)" = "0" ] || exit 80
+[ "$(cat net/wds0.0.1/queues/rx-0/rps_cpus)" = "0" ] || exit 63
+[ "$(cat net/wl1/queues/rx-0/rps_cpus)" = "0" ] || exit 64
+[ "$(cat net/wl1.1/queues/rx-0/rps_cpus)" = "0" ] || exit 65
+[ "$(cat net/wds1.1/queues/rx-0/rps_cpus)" = "0" ] || exit 81
+[ "$(cat net/wds1.0.1/queues/rx-0/rps_cpus)" = "0" ] || exit 66
+[ "$(cat net/wl2/queues/rx-0/rps_cpus)" = "0" ] || exit 67
+[ "$(cat net/wl2.1/queues/rx-0/rps_cpus)" = "0" ] || exit 68
+[ "$(cat net/wds2.1/queues/rx-0/rps_cpus)" = "0" ] || exit 82
+[ "$(cat net/wds2.0.1/queues/rx-0/rps_cpus)" = "0" ] || exit 69
 for bad_dev in eth0 wl3 wl0foo "wl0." "wds0." "wl0.abc" wl00foo wl10 wl00 wds0 wds00 wds10 \
     "wl0.1abc" "wl0..1" "wl0.1.2" "wds0.0." "wds0..1" "wl0.1;touch _pwn" \
     "wl0.111111111111111111111111111111111111111111111111111111111111"; do
-    [ "$(cat "net/$bad_dev/queues/rx-0/rps_cpus")" = "0" ] || { echo "UNEXPECTED RPS WRITE on $bad_dev" >&2; exit 70; }
+    [ "$(cat "net/$bad_dev/queues/rx-0/rps_cpus")" = "8" ] || { echo "UNEXPECTED RPS WRITE on $bad_dev" >&2; exit 70; }
 done
 [ ! -e "_pwn" ] || exit 71
 
@@ -670,7 +685,10 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
                     "wds0.0.", "wds0..1", "wl0.1;touch _pwn", "wl0." + "1" * 60):
             rp = self.d / "net" / dev / "queues/rx-0/rps_cpus"
             rp.parent.mkdir(parents=True, exist_ok=True)
-            rp.write_text("0\n")
+            rp.write_text("8\n")
+        rp1 = self.d / "net" / "wl0" / "queues/rx-1/rps_cpus"
+        rp1.parent.mkdir(parents=True, exist_ok=True)
+        rp1.write_text("8\n")
         # Real BCM6766 /proc/interrupts format with :<hwirq> suffix from archer_gpl.c
         (self.d / "interrupts").write_text(
             "           CPU0       CPU1       CPU2       CPU3\n"
@@ -699,7 +717,9 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
         lan = (ROOT / "asuswrt/release/src/router/rc/lan.c").read_text(encoding="latin1")
         self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);', lan)
         self.assertIn('f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);', lan)
-        self.assertIn('f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/net/core/netdev_max_backlog", "1024", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/net/core/default_qdisc", "fq_codel\\n", 0, 0);', lan)
+        self.assertIn('f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "95000", 0, 0)', lan)
         self.assertEqual(lan.count("bt10_vif_pspretend(ifname, unit, subunit);"), 2)
         self.assertEqual(lan.count("bt10_apply_all_wifi_rps();"), 3)
         self.assertEqual(lan.count("bt10_apply_wifi_rps(interface);"), 1)
@@ -807,11 +827,18 @@ static void assert_rps(const char *dev, const char *expect) {
     assert(!strcmp(buf, expect));
 }
 int main(void) {
-    /* 1. RPS pure-CPU3 mapping + strict whitelist rejection (3A P2-1 & 3B DEF-01/02 & 2026.17) */
+    /* 1. [2026.18] RPS reset to 0 (CPU3 clean core) + strict whitelist rejection */
     bt10_apply_all_wifi_rps();
-    assert_rps("wl0", "8"); assert_rps("wl0.1", "8"); assert_rps("wds0.1", "8"); assert_rps("wds0.0.1", "8");
-    assert_rps("wl1", "8"); assert_rps("wl1.1", "8"); assert_rps("wds1.1", "8"); assert_rps("wds1.0.1", "8");
-    assert_rps("wl2", "8"); assert_rps("wl2.1", "8"); assert_rps("wds2.1", "8"); assert_rps("wds2.0.1", "8");
+    assert_rps("wl0", "0"); assert_rps("wl0.1", "0"); assert_rps("wds0.1", "0"); assert_rps("wds0.0.1", "0");
+    assert_rps("wl1", "0"); assert_rps("wl1.1", "0"); assert_rps("wds1.1", "0"); assert_rps("wds1.0.1", "0");
+    assert_rps("wl2", "0"); assert_rps("wl2.1", "0"); assert_rps("wds2.1", "0"); assert_rps("wds2.0.1", "0");
+    {
+        char buf[16] = {0};
+        FILE *f = fopen("./sysnet/wl0/queues/rx-1/rps_cpus", "r");
+        assert(f && fgets(buf, sizeof(buf), f));
+        fclose(f);
+        assert(!strcmp(buf, "0"));
+    }
     static const char *const bad_devs[] = {
         "eth0", "wl3", "wl0foo", "wds0bar",
         "wl0.", "wds0.", "wl0.abc", "wl00foo", "wl10", "wl00",
@@ -820,9 +847,9 @@ int main(void) {
         "wl0.111111111111111111111111111111111111111111111111111111111111"
     };
     for (size_t i = 0; i < sizeof(bad_devs) / sizeof(bad_devs[0]); i++) {
-        assert_rps(bad_devs[i], "0");
+        assert_rps(bad_devs[i], "8");
         bt10_apply_wifi_rps(bad_devs[i]);
-        assert_rps(bad_devs[i], "0");
+        assert_rps(bad_devs[i], "8");
     }
     assert(access("_pwn", F_OK) != 0);
     bt10_apply_wifi_rps(NULL);
@@ -897,7 +924,10 @@ int main(void) {
                     "wds0.0.", "wds0..1", "wl0.1;touch _pwn", "wl0." + "1" * 60):
             rp = self.d / "sysnet" / dev / "queues/rx-0/rps_cpus"
             rp.parent.mkdir(parents=True, exist_ok=True)
-            rp.write_text("0")
+            rp.write_text("8")
+        rp1 = self.d / "sysnet" / "wl0" / "queues/rx-1/rps_cpus"
+        rp1.parent.mkdir(parents=True, exist_ok=True)
+        rp1.write_text("8")
         src = self.d / "lan_guard.c"
         src.write_text(code)
         cc = shlex.split(os.getenv("CC", "cc"))

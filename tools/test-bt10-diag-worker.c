@@ -40,6 +40,7 @@ static char *test_wl_pktfwd, *test_dhd_pktfwd;
 static char *test_taf_nv[3];
 static const char *test_nv_radio[3];
 static const char *test_nv_acs_dfs, *test_nv_psc6g, *test_nv_acsd_ctrl, *test_nv_acs_ifnames;
+static const char *test_nv_fw_log_x;
 static const char *test_nv_user_rssi[3], *test_nv_wl_acs_dfs[3];
 static const char *test_nv_wl_acs_cs[3], *test_nv_wl_acs_ci[3], *test_nv_wl_acs_txfail[3];
 static const char *test_nv_wl_acs_bgdfs_enab[3], *test_nv_wl_acs_bgdfs_ahead[3], *test_nv_wl_acs_boot_only[3];
@@ -72,6 +73,8 @@ static const char *file_path(const char *path)
     if(!strcmp(path,"/proc/interrupts")) return "interrupts";
     if(!strcmp(path,"/proc/sys/net/core/netdev_budget")) return "netdev_budget";
     if(!strcmp(path,"/proc/sys/net/core/netdev_budget_usecs")) return "netdev_budget_usecs";
+    if(!strcmp(path,"/proc/sys/kernel/printk")) return "printk";
+    if(!strcmp(path,"/proc/sys/net/core/default_qdisc")) return "default_qdisc";
     if(!strcmp(path,"/proc/pktfwd_wl/enable")) return "pktfwd_wl";
     if(!strcmp(path,"/proc/pktfwd_dhd/enable")) return "pktfwd_dhd";
     if(test_re_mlo_mode){
@@ -172,6 +175,7 @@ char *nvram_get(const char *name)
     if(!strcmp(name,"psc6g")) return (char *)test_nv_psc6g;
     if(!strcmp(name,"acsd_ctrl")) return (char *)test_nv_acsd_ctrl;
     if(!strcmp(name,"acs_ifnames")) return (char *)test_nv_acs_ifnames;
+    if(!strcmp(name,"fw_log_x")) return (char *)test_nv_fw_log_x;
     if(!strcmp(name,"wl0_user_rssi")) return (char *)test_nv_user_rssi[0];
     if(!strcmp(name,"wl1_user_rssi")) return (char *)test_nv_user_rssi[1];
     if(!strcmp(name,"wl2_user_rssi")) return (char *)test_nv_user_rssi[2];
@@ -600,6 +604,7 @@ static void reset_case(void)
     test_taf_nv[0]=test_taf_nv[1]=test_taf_nv[2]=NULL;
     test_nv_radio[0]=test_nv_radio[1]=test_nv_radio[2]=NULL;
     test_nv_acs_dfs=test_nv_psc6g=test_nv_acsd_ctrl=test_nv_acs_ifnames=NULL;
+    test_nv_fw_log_x=NULL;
     test_nv_user_rssi[0]=test_nv_user_rssi[1]=test_nv_user_rssi[2]=NULL;
     test_nv_wl_acs_dfs[0]=test_nv_wl_acs_dfs[1]=test_nv_wl_acs_dfs[2]=NULL;
     for(int u=0;u<3;u++){
@@ -637,6 +642,8 @@ static void reset_case(void)
     write_sample("softnet","00000100 00000001 00000002\n");
     write_sample("netdev_budget","600\n");
     write_sample("netdev_budget_usecs","4000\n");
+    write_sample("printk","4\t4\t1\t7\n");
+    write_sample("default_qdisc","fq_codel\n");
     write_pktfwd_trap("pktfwd_wl");
     write_pktfwd_trap("pktfwd_dhd");
     write_sample("interrupts",
@@ -1935,11 +1942,12 @@ int main(void)
             test_nv_wl_vifs[0]="wl0.1";
             test_nv_acs_dfs="1"; test_nv_psc6g="1";
             test_nv_acsd_ctrl="0"; test_nv_acs_ifnames="wl1 wl0";
+            test_nv_fw_log_x="both";
             test_nv_user_rssi[0]="-70"; test_nv_user_rssi[1]="-65"; test_nv_user_rssi[2]="0";
             test_nv_wl_acs_dfs[0]="2"; test_nv_wl_acs_dfs[1]="1"; test_nv_wl_acs_dfs[2]="0";
             for(int u=0;u<3;u++){
                 test_nv_wl_acs_cs[u]="0"; test_nv_wl_acs_ci[u]="0"; test_nv_wl_acs_txfail[u]="1";
-                test_nv_wl_acs_bgdfs_enab[u]="0"; test_nv_wl_acs_bgdfs_ahead[u]="0"; test_nv_wl_acs_boot_only[u]="0";
+                test_nv_wl_acs_bgdfs_enab[u]="0"; test_nv_wl_acs_bgdfs_ahead[u]="0"; test_nv_wl_acs_boot_only[u]="1";
             }
             memcpy(table.sta5g[1],candidate(1).octet,6);
             memcpy(table.sta2g[1],candidate(2).octet,6);
@@ -1950,13 +1958,14 @@ int main(void)
             o=bt10_diag_read();
             assert(o && !strcmp(value(o,"state"),"done"));
             const char *rep=value(o,"report");
-            assert(strstr(rep," acs_dfs=1 psc6g=1 acsd_ctrl=0 acs_ifnames=wl1 wl0") &&
+            assert(strstr(rep," printk_console=4 default_qdisc=fq_codel\n") &&
+                   strstr(rep," acs_dfs=1 psc6g=1 acsd_ctrl=0 acs_ifnames=wl1 wl0 fw_log_x=both") &&
                    strstr(rep," wl0_user_rssi=-70 wl0_acs_dfs=2 ") &&
                    strstr(rep," wl1_user_rssi=-65 wl1_acs_dfs=1 ") &&
                    strstr(rep," wl2_user_rssi=0 wl2_acs_dfs=0 ") &&
-                   strstr(rep," wl0_acs_cs_scan_timer=0 wl0_acs_ci_scan_timeout=0 wl0_acs_ignore_txfail=1 wl0_acs_bgdfs_enab=0 wl0_acs_bgdfs_ahead=0 wl0_acs_boot_only=0") &&
-                   strstr(rep," wl1_acs_cs_scan_timer=0 wl1_acs_ci_scan_timeout=0 wl1_acs_ignore_txfail=1 wl1_acs_bgdfs_enab=0 wl1_acs_bgdfs_ahead=0 wl1_acs_boot_only=0") &&
-                   strstr(rep," wl2_acs_cs_scan_timer=0 wl2_acs_ci_scan_timeout=0 wl2_acs_ignore_txfail=1 wl2_acs_bgdfs_enab=0 wl2_acs_bgdfs_ahead=0 wl2_acs_boot_only=0") &&
+                   strstr(rep," wl0_acs_cs_scan_timer=0 wl0_acs_ci_scan_timeout=0 wl0_acs_ignore_txfail=1 wl0_acs_bgdfs_enab=0 wl0_acs_bgdfs_ahead=0 wl0_acs_boot_only=1") &&
+                   strstr(rep," wl1_acs_cs_scan_timer=0 wl1_acs_ci_scan_timeout=0 wl1_acs_ignore_txfail=1 wl1_acs_bgdfs_enab=0 wl1_acs_bgdfs_ahead=0 wl1_acs_boot_only=1") &&
+                   strstr(rep," wl2_acs_cs_scan_timer=0 wl2_acs_ci_scan_timeout=0 wl2_acs_ignore_txfail=1 wl2_acs_bgdfs_enab=0 wl2_acs_bgdfs_ahead=0 wl2_acs_boot_only=1") &&
                    !strstr(rep,"_roam_rssi=") && !strstr(rep,"wl0_dfs=") &&
                    !strstr(rep,"wl1_dfs=") && !strstr(rep,"wl2_dfs=") &&
                    strstr(rep,"RADIO done GETs=") && strstr(rep," partial=0\n"));

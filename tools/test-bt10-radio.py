@@ -29,13 +29,13 @@ def production(lib=None):
     keys += ['bt10_radio_rev', 'wl0_acs_chan_dwell_time', 'wl0_acs_chan_flop_period',
              'wl0_acs_ci_scan_timer', 'wl0_acs_cs_scan_timer', 'wl0_acs_ci_scan_timeout',
              'wl0_acs_ignore_txfail', 'wl0_acs_ignore_txfail_on_far_sta',
-             'wl0_acs_bgdfs_enab', 'wl0_acs_bgdfs_ahead',
+             'wl0_acs_bgdfs_enab', 'wl0_acs_bgdfs_ahead', 'wl0_acs_boot_only',
              'wl1_acs_chan_dwell_time', 'wl1_acs_chan_flop_period',
              'wl1_acs_ci_scan_timer', 'wl1_acs_cs_scan_timer', 'wl1_acs_ci_scan_timeout',
              'wl1_acs_ignore_txfail', 'wl1_acs_ignore_txfail_on_far_sta',
-             'wl1_acs_bgdfs_enab', 'wl1_acs_bgdfs_ahead',
+             'wl1_acs_bgdfs_enab', 'wl1_acs_bgdfs_ahead', 'wl1_acs_boot_only',
              'wl2_acs_cs_scan_timer', 'wl2_acs_ci_scan_timeout', 'wl2_acs_ignore_txfail',
-             'wl2_acs_bgdfs_enab', 'wl2_acs_bgdfs_ahead',
+             'wl2_acs_bgdfs_enab', 'wl2_acs_bgdfs_ahead', 'wl2_acs_boot_only',
              'wl0_dtim', 'wl0_wme_apsd', 'wl0_frameburst', 'wl0_mbo_enable',
              'wl1_dtim', 'wl1_wme_apsd', 'wl1_frameburst', 'wl1_mbo_enable']
     # Ignore the earlier non-Broadcom bandwidth profile.
@@ -194,6 +194,7 @@ static void test_upgrade(void) {
     assert(nvram_match("wl0_acs_ci_scan_timeout","0") && nvram_match("wl1_acs_ci_scan_timeout","0") && nvram_match("wl2_acs_ci_scan_timeout","0"));
     assert(nvram_match("wl0_acs_bgdfs_enab","0") && nvram_match("wl1_acs_bgdfs_enab","0") && nvram_match("wl2_acs_bgdfs_enab","0"));
     assert(nvram_match("wl0_acs_bgdfs_ahead","0") && nvram_match("wl1_acs_bgdfs_ahead","0") && nvram_match("wl2_acs_bgdfs_ahead","0"));
+    assert(nvram_match("wl0_acs_boot_only","1") && nvram_match("wl1_acs_boot_only","1") && nvram_match("wl2_acs_boot_only","1"));
     for (int i=0;i<5;i++) {
         used=0;
         nvram_set("wl0_chanspec",i==1?"6g37/320-2":"0");
@@ -307,12 +308,14 @@ static void test_radio(void) {
         nvram_set("wl0_acs_ci_scan_timeout","300"); nvram_set("wl1_acs_ci_scan_timeout","3600"); nvram_set("wl2_acs_ci_scan_timeout","120");
         nvram_set("wl0_acs_bgdfs_enab","1"); nvram_set("wl1_acs_bgdfs_enab","1"); nvram_set("wl2_acs_bgdfs_enab","");
         nvram_set("wl0_acs_bgdfs_ahead","1"); nvram_set("wl1_acs_bgdfs_ahead","2"); nvram_set("wl2_acs_bgdfs_ahead","1");
+        nvram_set("wl0_acs_boot_only","0"); nvram_set("wl1_acs_boot_only",""); nvram_set("wl2_acs_boot_only","2");
         assert(start_acsd() == 0 && logs == 2);
         assert(nvram_match("wl0_acs_ignore_txfail","1") && nvram_match("wl1_acs_ignore_txfail","1") && nvram_match("wl2_acs_ignore_txfail","1"));
         assert(nvram_match("wl0_acs_cs_scan_timer","0") && nvram_match("wl1_acs_cs_scan_timer","0") && nvram_match("wl2_acs_cs_scan_timer","0"));
         assert(nvram_match("wl0_acs_ci_scan_timeout","0") && nvram_match("wl1_acs_ci_scan_timeout","0") && nvram_match("wl2_acs_ci_scan_timeout","0"));
         assert(nvram_match("wl0_acs_bgdfs_enab","0") && nvram_match("wl1_acs_bgdfs_enab","0") && nvram_match("wl2_acs_bgdfs_enab","0"));
         assert(nvram_match("wl0_acs_bgdfs_ahead","0") && nvram_match("wl1_acs_bgdfs_ahead","0") && nvram_match("wl2_acs_bgdfs_ahead","0"));
+        assert(nvram_match("wl0_acs_boot_only","1") && nvram_match("wl1_acs_boot_only","1") && nvram_match("wl2_acs_boot_only","1"));
         /* Idempotent re-run must perform 0 nvram_set writes when already clamped. */
         int before_writes = set_writes;
         assert(start_acsd() == 0 && logs == 2 && set_writes == before_writes);
@@ -324,10 +327,11 @@ static void test_radio(void) {
     nvram_set("wl0_acs_ci_scan_timeout","600");
     nvram_set("wl0_acs_bgdfs_enab","1");
     nvram_set("wl0_acs_bgdfs_ahead","1");
+    nvram_set("wl0_acs_boot_only","0");
     int before_bypass = set_writes;
     assert(start_acsd() == 0 && logs == 2 && set_writes == before_bypass);
     assert(nvram_match("wl0_acs_ignore_txfail","0") && nvram_match("wl0_acs_cs_scan_timer","1800") && nvram_match("wl0_acs_ci_scan_timeout","600"));
-    assert(nvram_match("wl0_acs_bgdfs_enab","1") && nvram_match("wl0_acs_bgdfs_ahead","1"));
+    assert(nvram_match("wl0_acs_bgdfs_enab","1") && nvram_match("wl0_acs_bgdfs_ahead","1") && nvram_match("wl0_acs_boot_only","0"));
     nvram_set("acsd_ctrl","0");
 }
 static void test_sync(void) {

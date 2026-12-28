@@ -1365,7 +1365,7 @@ set_default_affinity_Archer_NRCPUS4()
 #   CPU0 (1): ENET + wl2 (2.4 GHz) + crossbow_socket[2] + wl2-kthrd / xbow_wlan_2_fwq
 #   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + dhd0_dpc / dhd_rxf / xbow_wlan_0_fwq
 #   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd / xbow_wlan_1_fwq
-#   CPU3 (8): crossbow_socket[4] (GDX) / [3] + tri-band Wi-Fi RPS offload (bcm_archer_us uses kernel default affinity)
+#   CPU3 (8): clean core for crossbow_socket[4] (GDX) / [3] + user-space proxy/DNS (0 Wi-Fi IRQ, 0 Wi-Fi RPS)
 bt10_radio_cpu()
 {
     if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
@@ -1504,28 +1504,29 @@ bt10_set_wifi_rps()
         [ "${#dev}" -ge 3 ] && [ "${#dev}" -le 15 ] || continue
         rps_mask=""
         case "$dev" in
-            wl0|wl1|wl2) rps_mask=8 ;;
+            wl0|wl1|wl2) rps_mask=0 ;;
             wl0.*|wl1.*|wl2.*)
                 suf="${dev#*.}"
                 case "$suf" in
                     ''|*[!0-9]*) continue ;;
                 esac
-                rps_mask=8
+                rps_mask=0
                 ;;
             wds0.*|wds1.*|wds2.*)
                 suf="${dev#*.}"
                 case "$suf" in
                     ''|.*|*.|*..*|*[!0-9.]*) continue ;;
                 esac
-                rps_mask=8
+                rps_mask=0
                 ;;
             *) continue ;;
         esac
         [ -n "$rps_mask" ] || continue
-        rps_file="$net_path/queues/rx-0/rps_cpus"
-        if [ -w "$rps_file" ]; then
-            echo "$rps_mask" > "$rps_file" 2>/dev/null || true
-        fi
+        for rps_file in "$net_path"/queues/rx-*/rps_cpus; do
+            if [ -w "$rps_file" ]; then
+                echo "$rps_mask" > "$rps_file" 2>/dev/null || true
+            fi
+        done
     done
 }
 
