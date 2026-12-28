@@ -1,6 +1,9 @@
 #ifndef BT10_DIAG_HTTP_H
 #define BT10_DIAG_HTTP_H
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include "bt10_diag_request.h"
 #include "../shared/bt10_diag.h"
 
@@ -58,8 +61,52 @@ static struct {
 	char req[33];
 	char node[18];
 	char job[33];
-	char peer[INET_ADDRSTRLEN];
+	char peer[INET6_ADDRSTRLEN];
 } bt10_diag_last_req;
+
+/* Full-protocol raw socket peer identity for &req= idempotency binding
+ * (LAN IPv4, VPN IPv4, native IPv6, with ::ffff:a.b.c.d normalized to IPv4).
+ * Distinct from bt10_request_peer(), which remains strictly LAN-only for --peer. */
+static int bt10_diag_idemp_peer(FILE *stream, const char *ip, char out[INET6_ADDRSTRLEN])
+{
+	struct sockaddr_storage ss;
+	socklen_t len = sizeof(ss);
+	int fd = stream ? fileno(stream) : -1;
+	out[0] = '\0';
+#ifdef RTCONFIG_HTTPS
+	if (do_ssl) fd = ssl_stream_fd;
+#endif
+	if (fd >= 0 && getpeername(fd, (struct sockaddr *)&ss, &len) == 0) {
+		if (ss.ss_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
+			return inet_ntop(AF_INET, &((struct sockaddr_in *)&ss)->sin_addr,
+			                 out, INET6_ADDRSTRLEN) != NULL;
+		}
+		if (ss.ss_family == AF_INET6 && len >= (socklen_t)sizeof(struct sockaddr_in6)) {
+			const struct in6_addr *a6 = &((struct sockaddr_in6 *)&ss)->sin6_addr;
+			if (IN6_IS_ADDR_V4MAPPED(a6)) {
+				struct in_addr v4;
+				memcpy(&v4, &a6->s6_addr[12], sizeof(v4));
+				return inet_ntop(AF_INET, &v4, out, INET6_ADDRSTRLEN) != NULL;
+			}
+			return inet_ntop(AF_INET6, a6, out, INET6_ADDRSTRLEN) != NULL;
+		}
+		return 0;
+	}
+	if (ip && ip[0]) {
+		struct in_addr v4;
+		struct in6_addr v6;
+		if (inet_pton(AF_INET, ip, &v4) == 1)
+			return inet_ntop(AF_INET, &v4, out, INET6_ADDRSTRLEN) != NULL;
+		if (inet_pton(AF_INET6, ip, &v6) == 1) {
+			if (IN6_IS_ADDR_V4MAPPED(&v6)) {
+				memcpy(&v4, &v6.s6_addr[12], sizeof(v4));
+				return inet_ntop(AF_INET, &v4, out, INET6_ADDRSTRLEN) != NULL;
+			}
+			return inet_ntop(AF_INET6, &v6, out, INET6_ADDRSTRLEN) != NULL;
+		}
+	}
+	return 0;
+}
 
 static int bt10_diag_start_form(char *body, char mac[18], char req_out[33])
 {
@@ -95,6 +142,7 @@ static const char *bt10_diag_launch(FILE *stream, char mac[18], char job[33],
                                     const char *ip, const char *req)
 {
 	char client[INET_ADDRSTRLEN];
+	char idemp_peer[INET6_ADDRSTRLEN];
 	char *args[] = { BT10_DIAG_WORKER, mac, job, NULL, NULL };
 	const char *error = "unavailable";
 	struct stat st;
@@ -102,15 +150,18 @@ static const char *bt10_diag_launch(FILE *stream, char mac[18], char job[33],
 	pid_t pid = 0;
 	int has_client, fd;
 	memset(client, 0, sizeof(client));
+	memset(idemp_peer, 0, sizeof(idemp_peer));
 	has_client = bt10_request_peer(stream, ip, client);
 	if (!has_client)
 		memset(client, 0, sizeof(client));
+	if (!bt10_diag_idemp_peer(stream, NULL, idemp_peer))
+		memset(idemp_peer, 0, sizeof(idemp_peer));
 	/* Lockless idempotent retry adoption before taking BT10_DIAG_LOCK. */
 	if (req && req[0] && bt10_diag_last_req.req[0] &&
 	    !strcmp(req, bt10_diag_last_req.req) &&
 	    !strcmp(mac, bt10_diag_last_req.node) &&
-	    ((!bt10_diag_last_req.peer[0] && !client[0]) ||
-	     (bt10_diag_last_req.peer[0] && client[0] && !strcmp(client, bt10_diag_last_req.peer)))) {
+	    ((!bt10_diag_last_req.peer[0] && !idemp_peer[0]) ||
+	     (bt10_diag_last_req.peer[0] && idemp_peer[0] && !strcmp(idemp_peer, bt10_diag_last_req.peer)))) {
 		o = bt10_diag_read();
 		if (o) {
 			const char *state = bt10_diag_str(o, "state");
@@ -156,7 +207,7 @@ static const char *bt10_diag_launch(FILE *stream, char mac[18], char job[33],
 			memcpy(bt10_diag_last_req.req, req, 33);
 			memcpy(bt10_diag_last_req.node, mac, 18);
 			memcpy(bt10_diag_last_req.job, job, 33);
-			memcpy(bt10_diag_last_req.peer, client, sizeof(bt10_diag_last_req.peer));
+			memcpy(bt10_diag_last_req.peer, idemp_peer, sizeof(bt10_diag_last_req.peer));
 		} else {
 			memset(&bt10_diag_last_req, 0, sizeof(bt10_diag_last_req));
 		}

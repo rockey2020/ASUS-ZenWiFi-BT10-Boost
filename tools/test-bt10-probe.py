@@ -62,6 +62,9 @@ struct mock_shared {
     volatile int tail_scan_active;
     volatile unsigned tail_scan_vifs;
     volatile int extra_vifs_enabled;
+    volatile pid_t tail_scan_child_pid;
+    volatile int force_child_sigterm_ign;
+    volatile int child_in_sleep;
 };
 static struct mock_shared *sh;
 static pid_t parent_test_pid;
@@ -76,6 +79,16 @@ static int delayed_valid=0;
 static int64_t delayed_deliver_at=0;
 static const unsigned char client_ea[6]={0x02,0x11,0x22,0x33,0x44,0x55};
 static unsigned last_read_ap_slot_disable_fired=0;
+static unsigned poll_tail_calls=0, poll_tail_zero_calls=0;
+static int p1_2_frozen_captured=0;
+static pid_t p1_2_saved_wpid=-1;
+static int64_t p2_3_tail_start_us=0;
+
+static int64_t real_monotonic_us(void) {
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts)==0);
+    return (int64_t)ts.tv_sec*1000000LL + ts.tv_nsec/1000LL;
+}
 
 static int is_worker_child(void) { return getpid()!=parent_test_pid; }
 
@@ -133,9 +146,37 @@ static void record_wl_ioctl(const char *dev, unsigned long req) {
 static int ioctl_fake(int fd, unsigned long req, ...);
 static unsigned current_client_slot(void);
 static int worker_is_busy(void);
+static int worker_has_pre_for(unsigned slot);
+static pid_t worker_pid_now(void);
+static void p1_2_capture_frozen(void);
 static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
+    if(n==1) {
+        assert(timeout>=0 && timeout<=1500);
+        int64_t r0=real_monotonic_us();
+        if(sh->active_scn==32 && sh->tail_scan_active && !p2_3_tail_start_us && sh->in_120s_loop)
+            p2_3_tail_start_us=r0;
+        int pr=poll(events, 1, timeout);
+        int64_t r1=real_monotonic_us();
+        if(pr==0 && r1>r0)
+            sh->tick += (r1 - r0);
+        return pr;
+    }
     assert((n==2 || n==3) && timeout>=0 && timeout<=1000);
     sh->in_120s_loop=1;
+    if(sh->active_scn==29 && current_client_slot()>=120) {
+        poll_tail_calls++;
+        if(timeout==0) poll_tail_zero_calls++;
+        assert(poll_tail_calls < 200);
+    }
+    if(sh->active_scn==30 && events[1].fd>=0 && worker_pid_now()>0)
+        p1_2_saved_wpid=worker_pid_now();
+    if(sh->active_scn==30 && events[1].fd<0 && !p1_2_frozen_captured) {
+        assert(n==3 && events[2].fd==-1 && !worker_is_active());
+        p1_2_capture_frozen();
+        p1_2_frozen_captured=1;
+        /* Advance virtual clock past child's 2.5s slow block while fake-ping stays alive */
+        sh->tick += 3000000;
+    }
     events[1].revents=0;
     if(n==3) events[2].revents=0;
 
@@ -158,7 +199,8 @@ static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
 
     int r=0;
     if(events[0].fd>=0) {
-        int pr=poll(events,1,5);
+        int ping_wait=(sh->active_scn==30 && events[1].fd<0) ? timeout : 5;
+        int pr=poll(events,1,ping_wait);
         assert(pr>=0);
         r+=pr;
     }
@@ -181,13 +223,22 @@ static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
         r++;
     } else if(!r) {
         int64_t step_us = (int64_t)timeout*1000;
+        int64_t target = sh->tick + step_us;
+        int wake_delayed = 0;
         if(delayed_valid && events[1].fd>=0 && sh->tick < delayed_deliver_at &&
-           sh->tick + step_us >= delayed_deliver_at) {
-            sh->tick = delayed_deliver_at;
+           delayed_deliver_at <= target) {
+            target = delayed_deliver_at;
+            wake_delayed = 1;
+        }
+        if(n==3 && events[2].fd>=0 && sh->slow_block_active &&
+           sh->tick < sh->slow_block_until && sh->slow_block_until <= target) {
+            target = sh->slow_block_until;
+            wake_delayed = (delayed_valid && events[1].fd>=0 && delayed_deliver_at <= target);
+        }
+        sh->tick = target;
+        if(wake_delayed) {
             events[1].revents=POLLIN;
             r++;
-        } else {
-            sh->tick += step_us;
         }
         /* After advancing virtual tick, wake any child whose simulated D-state
          * slow block just expired! */
@@ -228,6 +279,16 @@ static int poll_fake(struct pollfd *events,nfds_t n,int timeout) {
         if(sh->active_scn==28 && sent_calls==17) {
             /* Hijack while worker is blocked in 6.5s D-state ioctl on slot 15! */
             arp("192.168.8.6 0x1 0x2 02:11:22:33:44:99 * br0\n");
+        }
+        if(sh->active_scn==30 && sent_calls==10) {
+            /* [P1-2] Hijack at slot 10 while worker has a 2.5s slow PRE(9) in flight! */
+            arp("192.168.8.6 0x1 0x2 02:11:22:33:44:99 * br0\n");
+        }
+        if(sh->active_scn==31 && current_client_slot()==20 && worker_has_pre_for(20) && !queued) {
+            /* [P1-3] Fast PRE(20) received at due(20)-15ms; inject 410ms parent delay past due(20)
+             * so sample-to-send gap is 425,000 us (> 25ms) while slot is still <= 500ms late! */
+            sh->tick += 410000;
+            sh->active_scn=310;
         }
         if(sh->active_scn==15 && sent_calls==5 && !queued) {
             /* Fatal POLLNVAL must abort with reason="error" and err_no=EBADF. */
@@ -332,6 +393,10 @@ static ssize_t send_fake(int fd,const void *buf,size_t size,int flags);
 static unsigned current_client_slot(void) { return client.slot; }
 static int worker_is_busy(void) { return acc_worker.active && acc_worker.busy; }
 static int worker_is_active(void) { return acc_worker.active; }
+static int worker_has_pre_for(unsigned slot) { return acc_worker.active && acc_worker.pre_valid && acc_worker.pre_seq==slot; }
+static pid_t worker_pid_now(void) { return acc_worker.pid; }
+static struct access_path p1_2_frozen_snap;
+static void p1_2_capture_frozen(void) { p1_2_frozen_snap = client; }
 
 static int mock_wl_iovar_getint(const char *dev,const char *name,int *v){
     if(!strcmp(name,"ap")){
@@ -346,6 +411,13 @@ static int mock_wl_iovar_getint(const char *dev,const char *name,int *v){
 static int mock_wl_ioctl(const char *dev,int cmd,void *v,int len){
     if(cmd==WLC_GET_UP){
         assert(len==4);
+        if(sh->active_scn==32 && probe_band_has_start && sh->tail_scan_active) {
+            /* [P2-3] Simulate single D-state blocking ioctl (6.5s) on first tail-scan VIF */
+            sh->tail_scan_child_pid=getpid();
+            __sync_synchronize();
+            struct timespec ts={6, 500000000L};
+            nanosleep(&ts, NULL);
+        }
         *(int *)v=1;
         return 0;
     }
@@ -646,15 +718,33 @@ static int mock_wl_iovar_getbuf(const char *dev,const char *key,const void *in,i
             else if(sh->active_scn==3 && cur_slot==15) child_simulate_block(650000);
             else if((sh->active_scn==24 || sh->active_scn==28) && cur_slot==15) child_simulate_block(6500000);
             else if(sh->active_scn==25) child_simulate_block(5000000);
+            else if(sh->active_scn==30 && cur_slot==9) {
+                child_simulate_block(2500000);
+                sh->unit=2; sh->bss=2; sh->aid=77; sh->age=1;
+            }
+            else if(sh->active_scn==33) {
+                if(sh->force_child_sigterm_ign) signal(SIGTERM, SIG_IGN);
+                sh->child_in_sleep=1;
+                __sync_synchronize();
+                struct timespec ts={5, 0};
+                nanosleep(&ts, NULL);
+            }
             else child_clock_bias += 500;
             sh->age++;
         } else if(is_post) {
-            child_clock_bias += 500;
+            if(sh->active_scn==29 && cur_slot==119) {
+                child_simulate_block(300000);
+            } else {
+                child_clock_bias += 500;
+            }
             if(sh->active_scn==0 && cur_slot==10) sh->psm=1;
             else if(sh->active_scn==0 && cur_slot==11) sh->psm=0;
             else sh->psm=(int)(cur_slot%2);
         } else {
-            child_clock_bias += 500;
+            if(sh->active_scn==29 && probe_req_buf.kind==ACC_REQ_FINAL)
+                child_simulate_block(300000);
+            else
+                child_clock_bias += 500;
         }
         v->aid=sh->aid; v->in=sh->age;
         v->ver=WL_STA_VER_8; v->len=sizeof(*v);
@@ -753,6 +843,26 @@ static void reset_shared(int scn, int init_unit) {
     wire=-1; queued=0; sent_calls=0; inject_eintr_done=0; fake_soerr=0;
     delayed_valid=0; delayed_deliver_at=0;
     last_read_ap_slot_disable_fired=0;
+    poll_tail_calls=0; poll_tail_zero_calls=0;
+    p1_2_frozen_captured=0; p1_2_saved_wpid=-1;
+    p2_3_tail_start_us=0;
+    memset(&p1_2_frozen_snap, 0, sizeof(p1_2_frozen_snap));
+}
+static void assert_pid_not_zombie(pid_t pid) {
+    char ppath[64], buf[256];
+    int st=0;
+    assert(pid > 0);
+    pid_t wr=waitpid(pid, &st, WNOHANG);
+    assert(wr == -1 && errno == ECHILD);
+    snprintf(ppath, sizeof(ppath), "/proc/%d/stat", (int)pid);
+    FILE *fp=fopen(ppath, "r");
+    if(fp) {
+        size_t nr=fread(buf, 1, sizeof(buf)-1, fp);
+        fclose(fp);
+        buf[nr]='\0';
+        char *rp=strrchr(buf, ')');
+        assert(rp && rp[1]==' ' && rp[2]!='Z');
+    }
 }
 static void run_scenario(const char *tag, int scn, int init_unit)
 {
@@ -760,12 +870,17 @@ static void run_scenario(const char *tag, int scn, int init_unit)
     char *args[]={"worker",mac,"192.168.8.5","192.168.8.6",NULL};
     char outpath[64];
     reset_shared(scn, init_unit);
-    drop_seq=-1;
+    drop_seq=(scn==29) ? 5 : -1;
     if(scn==27) { sh->extra_vifs_enabled=1; sh->tail_scan_active=1; }
+    if(scn==32) { sh->tail_scan_active=1; }
+    if(scn==30) setenv("BT10_FAKE_PING_SLOW", "1", 1);
     arp("192.168.8.6 0x1 0x2 02:11:22:33:44:55 * br0\n");
     int64_t t_start=sh->tick;
+    int64_t w_start=real_monotonic_us();
     assert(worker(4,args)==0);
+    int64_t w_end=real_monotonic_us();
     int64_t t_end=sh->tick;
+    if(scn==30) unsetenv("BT10_FAKE_PING_SLOW");
     assert(sh->parent_loop_ioctl_hits==0);
     if(scn==4) assert(min_send_gap_us>=900000);
     if(scn>=20 && scn<=23) {
@@ -780,9 +895,100 @@ static void run_scenario(const char *tag, int scn, int init_unit)
         assert(sh->tail_scan_vifs>=2 && sh->tail_scan_vifs<=4);
         assert(t_end - t_start <= 125000000LL);
     }
+    if(scn==29) {
+        /* [P1-1] Tail poll() calls after slow POST > 25ms must stay bounded (< 50, zero busy-spin) */
+        assert(poll_tail_calls < 50 && poll_tail_zero_calls <= 2);
+    }
+    if(scn==30) {
+        /* [P1-2] After finish_access("changed") with 1.5s live fake-ping, client.* stays 100% frozen */
+        assert(p1_2_frozen_captured==1);
+        assert(p1_2_saved_wpid > 0);
+        assert_pid_not_zombie(p1_2_saved_wpid);
+        assert(memcmp(&client, &p1_2_frozen_snap, sizeof(client))==0);
+        assert(w_end - w_start >= 1300000LL);
+    }
+    if(scn==32) {
+        /* [P2-3] 6.5s D-state tail scan ioctl must cut off cleanly at 1.5s wall-clock (<= 1.8s) */
+        assert(p2_3_tail_start_us > 0);
+        int64_t tail_wall = w_end - p2_3_tail_start_us;
+        assert(tail_wall >= 1450000LL && tail_wall <= 1800000LL);
+        assert(sh->tail_scan_child_pid > 0);
+        assert_pid_not_zombie(sh->tail_scan_child_pid);
+    }
     sh->in_120s_loop=0;
     snprintf(outpath,sizeof(outpath),"scn_%s.json",tag);
     assert(rename("probe",outpath)==0);
+}
+static void test_p1_2_drain_freeze(void)
+{
+    /* [P1-2] Direct hard-guard test: drain_access_worker() after client.reason is frozen
+     * MUST discard queued PRE/POST responses and leave client.* 100% byte-identical. */
+    struct pollfd pf={-1,0,0};
+    struct access_worker w;
+    for(int mode=0; mode<2; mode++) {
+        reset_shared(0, 1);
+        memset(&client,0,sizeof(client));
+        strcpy(client.ea,"02:11:22:33:44:55");
+        client.unit=1; client.bss=1; client.aid=11; client.age=100;
+        client.iface_verified=1; client.samples=5; client.ioctl_max_us=1234;
+        client.reason="running";
+        assert(start_access_worker(&w,&pf,-1,-1,-1)==1);
+        pid_t wpid=w.pid;
+        if(mode==0) {
+            sh->unit=2; sh->bss=1; sh->aid=44; sh->age=2;
+            assert(dispatch_access_req(&w,&pf,ACC_REQ_PRE,5)==1);
+        } else {
+            w.post_waiting=1; w.post_seq=4; w.post_pre_ps=1; w.post_sent_us=sh->tick;
+            sh->psm=0;
+            assert(dispatch_access_req(&w,&pf,ACC_REQ_POST,4)==1);
+        }
+        /* Wait until response is actually sitting unread in w.resp_fd */
+        struct pollfd wp={w.resp_fd, POLLIN, 0};
+        assert(poll(&wp, 1, 1000) > 0 && (wp.revents & POLLIN));
+        /* Freeze client report BEFORE drain_access_worker runs */
+        client.reason = (mode==0) ? "changed" : "error";
+        struct access_path frozen = client;
+        drain_access_worker(&w, &pf);
+        assert(memcmp(&client, &frozen, sizeof(client)) == 0);
+        assert(!w.active && w.pid==-1 && pf.fd==-1);
+        assert_pid_not_zombie(wpid);
+    }
+}
+static void test_p2_4_sigterm_ign_no_zombie(void)
+{
+    /* [P2-4] Parent inherits signal(SIGTERM, SIG_IGN) + blocked SIGTERM:
+     * 1) Worker resets SIGTERM to SIG_DFL & unblocks mask -> dies promptly on SIGTERM, 0 zombie.
+     * 2) Even if child re-ignores SIGTERM -> SIGKILL + bounded 5x10ms WNOHANG reaps with 0 zombie. */
+    void (*old_term)(int) = signal(SIGTERM, SIG_IGN);
+    sigset_t blk, old_mask;
+    sigemptyset(&blk);
+    sigaddset(&blk, SIGTERM);
+    assert(sigprocmask(SIG_BLOCK, &blk, &old_mask)==0);
+
+    for(int force_ign=0; force_ign<2; force_ign++) {
+        struct pollfd pf={-1,0,0};
+        struct access_worker w;
+        reset_shared(33, 1);
+        sh->force_child_sigterm_ign = force_ign;
+        memset(&client,0,sizeof(client));
+        strcpy(client.ea,"02:11:22:33:44:55");
+        client.unit=1; client.bss=1; client.aid=11; client.age=100;
+        client.iface_verified=1; client.samples=1;
+        assert(start_access_worker(&w,&pf,-1,-1,-1)==1);
+        pid_t wpid=w.pid;
+        assert(dispatch_access_req(&w,&pf,ACC_REQ_PRE,0)==1);
+        for(int k=0;k<200 && !sh->child_in_sleep;k++) usleep(1000);
+        assert(sh->child_in_sleep==1);
+        int64_t t0=real_monotonic_us();
+        stop_access_worker(&w,&pf);
+        int64_t dt=real_monotonic_us()-t0;
+        assert(!w.active && w.pid==-1 && pf.fd==-1);
+        if(!force_ign) assert(dt < 100000LL); /* SIGTERM killed child promptly without 150ms wait */
+        assert_pid_not_zombie(wpid);
+    }
+
+    assert(sigprocmask(SIG_SETMASK, &old_mask, NULL)==0);
+    signal(SIGTERM, old_term);
 }
 static void test_lock_non_inherit(void)
 {
@@ -1017,6 +1223,13 @@ int main(void) {
     run_scenario("delayed_echo_5800ms", 26, 1);
     run_scenario("slow_tail_scan_5s", 27, 1);
     run_scenario("hijack_during_slow_ioctl", 28, 1);
+    /* [2026.17 R1-BE] Stage 3A red-team regression PoCs: P1-1, P1-2, P1-3, P2-3, P2-4 */
+    run_scenario("p1_1_post_tail_no_spin", 29, 1);
+    run_scenario("p1_2_finish_freeze", 30, 1);
+    test_p1_2_drain_freeze();
+    run_scenario("p1_3_pre_wall_freshness", 31, 1);
+    run_scenario("p2_3_tail_scan_dstate_6500ms", 32, 1);
+    test_p2_4_sigterm_ign_no_zombie();
     /* [P2-6] emit_bands reconnect counter rollback + single-core softdrops_cpu rollback -> zero underflow */
     {
         struct sample s_rb={0};
@@ -1079,6 +1292,9 @@ case "$8" in
 esac
 echo "$8" >> targets
 echo "64 bytes from $8: seq=$seq ttl=64 time=3.120 ms"
+if [ "${BT10_FAKE_PING_SLOW:-0}" = "1" ]; then
+    sleep 1.5
+fi
 echo "120 packets transmitted, 1 packets received, 99% packet loss"
 """)
     ping.chmod(0o700)
@@ -1247,10 +1463,27 @@ echo "120 packets transmitted, 1 packets received, 99% packet loss"
     s28=load_scn('hijack_during_slow_ioctl')
     assert s28['reason']=='changed' and s28['sent']==17 and s28['tx_sent']==17
     assert s28['ioctl_max_us']>=2000000
+    # 29. [R1-BE P1-1] Slot 119 slow POST (300ms) + missing echo tail -> poll() calls < 50 (0 busy-spin)
+    s29=load_scn('p1_1_post_tail_no_spin'); assert_done_invariants(s29)
+    assert s29['tx_sent']==120 and s29['received']==119 and s29['ioctl_max_us']>=300000
+    assert s29['ps_history'][119] is None and s29['ps_history'][118] in (0, 1)
+    # 30. [R1-BE P1-2] finish_access("changed") stops worker immediately & freezes client.* across 1.5s ping tail
+    s30=load_scn('p1_2_finish_freeze')
+    assert s30['reason']=='changed' and s30['unit']==1 and s30['bss']==1 and s30['roam_count']==0
+    assert s30['ps_transition']==0 and s30['sent']==10 and s30['tx_sent']==10
+    # 31. [R1-BE P1-3] Fast PRE (0.5ms) + 425ms parent send delay -> ps_history[20]=None & ps_max_us>=420000
+    s31=load_scn('p1_3_pre_wall_freshness'); assert_done_invariants(s31)
+    assert s31['tx_sent']==120 and s31['skipped']==0 and s31['ps_history'][20] is None
+    assert s31['ps_max_us']>=420000 and s31['ioctl_max_us']<25000
+    assert all(s31['ps_history'][k] in (0, 1) for k in range(120) if k != 20)
+    # 32. [R1-BE P2-3] Tail scan 1st wl_ioctl D-state sleep 6.5s -> hard 1.5s cutoff (<=1.8s) & no distorted bands
+    s32_full=json.loads((pathlib.Path(tmp)/'scn_p2_3_tail_scan_dstate_6500ms.json').read_text())
+    assert_done_invariants(s32_full['access'])
+    assert 'bands' not in s32_full
     # [P2-6] emit_bands reconnect counter rollback + single-core softdrops_cpu rollback -> zero underflow
     rb=json.loads((pathlib.Path(tmp)/'scn_rollback.json').read_text())
     assert rb['softdrops']==8 and rb['squeeze_cpu']==[1,3] and 'softdrops_cpu' not in rb
     assert len(rb['bands'])==3
     for u in range(3):
         assert (rb['bands'][u]['tx_ok'],rb['bands'][u]['tx_ret'],rb['bands'][u]['tx_exh'])==(0,0,0)
-    print("PASS pre-send PS cohorts, BSS readback, ICMP 10s window (5.8s delayed echo), async fork+pipe STA worker (6.5s D-state ioctl 0-block, BT10_PROBE_LOCK non-inheritance, 0-ioctl steady-state fast path, 1.5s tail-scan cutoff, hijack-while-blocked), Stage 2+R1-BE+R2-BE+2026.17 27-scenario fault suite, softdrops_cpu, 15 CAP requests and status")
+    print("PASS pre-send PS cohorts, BSS readback, ICMP 10s window (5.8s delayed echo), async fork+pipe STA worker (6.5s D-state ioctl 0-block, BT10_PROBE_LOCK non-inheritance, 0-ioctl steady-state fast path, 1.5s bounded fork+pipe tail-scan cutoff, hijack-while-blocked, R1-BE P1-1/P1-2/P1-3/P2-3/P2-4 red-team PoCs), Stage 2+R1-BE+R2-BE+2026.17 31-scenario fault suite, softdrops_cpu, 15 CAP requests and status")
