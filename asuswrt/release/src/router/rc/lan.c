@@ -22,6 +22,7 @@
 
 */
 
+#ifndef BT10_TIER0_LAN_ONLY
 #include <shared.h>
 #include <rc.h>
 #if defined(BT10) && defined(RTCONFIG_AMAS)
@@ -87,6 +88,7 @@ typedef u_int8_t u8;
 #endif /* HND_ROUTER */
 #ifdef BT10
 #include <sched.h>
+#include <sys/file.h>
 #include <sys/klog.h>
 #include <sys/resource.h>
 #endif
@@ -1847,6 +1849,221 @@ static void set_ai_vlan_itf(void) {
 }
 #endif
 
+#endif /* !BT10_TIER0_LAN_ONLY */
+
+#if defined(BT10)
+#ifndef BT10_TIER0_LOCK_PATH
+#define BT10_TIER0_LOCK_PATH "/var/lock/bt10-tier0.lock"
+#endif
+#ifndef BT10_TIER0_SYS_MOD
+#define BT10_TIER0_SYS_MOD "/sys/module"
+#endif
+#ifndef BT10_TIER0_MOD_BASE
+#define BT10_TIER0_MOD_BASE "/lib/modules/4.19.294"
+#endif
+#ifndef BT10_TIER0_PROC_AVAIL_CC
+#define BT10_TIER0_PROC_AVAIL_CC "/proc/sys/net/ipv4/tcp_available_congestion_control"
+#endif
+#ifndef BT10_TIER0_PROC_CC
+#define BT10_TIER0_PROC_CC "/proc/sys/net/ipv4/tcp_congestion_control"
+#endif
+#ifndef BT10_TIER0_MODPROBE
+#define BT10_TIER0_MODPROBE(name) modprobe((char *)(name))
+#endif
+#ifndef BT10_TIER0_INSMOD
+#define BT10_TIER0_INSMOD(path) eval("/sbin/insmod", (char *)(path))
+#endif
+
+static int bt10_has_token(const char *buf, const char *tok)
+{
+	size_t toklen;
+	const char *p;
+
+	if (!buf || !tok || !*tok)
+		return 0;
+	toklen = strlen(tok);
+	p = buf;
+	while (*p) {
+		const char *start;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		if (!*p)
+			break;
+		start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+			p++;
+		if ((size_t)(p - start) == toklen && memcmp(start, tok, toklen) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+static __attribute__((noinline)) ssize_t bt10_tier0_read_file(const char *path, char *buf, size_t cap)
+{
+	int fd;
+	size_t total = 0;
+
+	if (!path || !buf || cap < 2)
+		return -1;
+	do {
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0) {
+		buf[0] = '\0';
+		return -1;
+	}
+	while (total < cap - 1) {
+		ssize_t n = read(fd, buf + total, (cap - 1) - total);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			buf[0] = '\0';
+			return -1;
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
+	close(fd);
+	buf[total] = '\0';
+	return (ssize_t)total;
+}
+
+static __attribute__((noinline)) int bt10_tier0_write_file(const char *path, const char *val)
+{
+	int fd;
+	size_t len, written = 0;
+
+	if (!path || !val)
+		return -1;
+	len = strlen(val);
+	do {
+		fd = open(path, O_WRONLY | O_CLOEXEC);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0)
+		return -1;
+	while (written < len) {
+		ssize_t n = write(fd, val + written, len - written);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		if (n == 0) {
+			close(fd);
+			return -1;
+		}
+		written += (size_t)n;
+	}
+	if (close(fd) != 0)
+		return -1;
+	return 0;
+}
+
+static __attribute__((noinline)) int bt10_tier0_cur_cc_is(const char *want)
+{
+	char cur[32];
+	ssize_t n = bt10_tier0_read_file(BT10_TIER0_PROC_CC, cur, sizeof(cur));
+	const char *p = cur;
+	size_t len;
+
+	if (n <= 0 || !want)
+		return 0;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	len = strcspn(p, " \t\r\n");
+	return len == strlen(want) && memcmp(p, want, len) == 0;
+}
+
+static __attribute__((noinline)) int bt10_tier0_lock(void)
+{
+	int fd, rc;
+
+	do {
+		fd = open(BT10_TIER0_LOCK_PATH, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0)
+		return -1;
+	do {
+		rc = flock(fd, LOCK_EX);
+	} while (rc < 0 && errno == EINTR);
+	if (rc < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static __attribute__((noinline)) void bt10_tier0_unlock(int fd)
+{
+	if (fd < 0)
+		return;
+	while (flock(fd, LOCK_UN) < 0 && errno == EINTR)
+		;
+	close(fd);
+}
+
+static __attribute__((noinline)) void bt10_tier0_load_modules(void)
+{
+	static const struct {
+		const char *name;
+		const char *path;
+	} tier0_mods[] = {
+		{ "tcp_bbr3",   BT10_TIER0_MOD_BASE "/kernel/net/ipv4/tcp_bbr3.ko" },
+		{ "tcp_roccet", BT10_TIER0_MOD_BASE "/kernel/net/ipv4/tcp_roccet.ko" },
+		{ "sch_cake",   BT10_TIER0_MOD_BASE "/kernel/net/sched/sch_cake.ko" },
+	};
+	char sys_path[64];
+	size_t i;
+
+	for (i = 0; i < sizeof(tier0_mods) / sizeof(tier0_mods[0]); i++) {
+		int r = snprintf(sys_path, sizeof(sys_path), "%s/%s",
+				 BT10_TIER0_SYS_MOD, tier0_mods[i].name);
+		if (r > 0 && (size_t)r < sizeof(sys_path) && access(sys_path, F_OK) == 0)
+			continue;
+		if (BT10_TIER0_MODPROBE(tier0_mods[i].name) == 0)
+			continue;
+		if (BT10_TIER0_INSMOD(tier0_mods[i].path) == 0)
+			continue;
+		logmessage("bt10-tier0", "module %s load failed (fallback active)",
+			   tier0_mods[i].name);
+	}
+}
+
+static __attribute__((noinline)) void bt10_tier0_select_cc(void)
+{
+	char avail[256];
+	ssize_t n = bt10_tier0_read_file(BT10_TIER0_PROC_AVAIL_CC, avail, sizeof(avail));
+
+	if (n > 0 && bt10_has_token(avail, "bbr3")) {
+		if (bt10_tier0_cur_cc_is("bbr3"))
+			return;
+		if (bt10_tier0_write_file(BT10_TIER0_PROC_CC, "bbr3\n") == 0 &&
+		    bt10_tier0_cur_cc_is("bbr3"))
+			return;
+	}
+	if (!bt10_tier0_cur_cc_is("bbr"))
+		(void)bt10_tier0_write_file(BT10_TIER0_PROC_CC, "bbr\n");
+	logmessage("bt10-tier0", "bbr3 unavailable; keeping built-in bbr");
+}
+
+/* Idempotent, lock-serialized Tier 0 kernel module loader and BBRv3 default CC
+ * activator (CAP + RE). Never attaches sch_cake to any interface and falls back
+ * cleanly to built-in bbr without blocking start_lan(). */
+static __attribute__((noinline)) void bt10_init_tier0_net(void)
+{
+	int lock_fd = bt10_tier0_lock();
+
+	bt10_tier0_load_modules();
+	bt10_tier0_select_cc();
+	bt10_tier0_unlock(lock_fd);
+}
+#endif
+
+#ifndef BT10_TIER0_LAN_ONLY
 void start_lan(void)
 {
 	char *lan_ifname;
@@ -1905,6 +2122,7 @@ void start_lan(void)
 	f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);
 	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);
 	f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);
+	bt10_init_tier0_net();
 #endif
 
 #if defined(RTCONFIG_AMAS) && defined(RTCONFIG_PSR_GUEST) && !defined(RTCONFIG_HND_ROUTER_BE_4916)
@@ -8021,3 +8239,4 @@ void set_onboarding_vif_status()
 		nvram_set_int("obvif_bss", 0);
 }
 #endif
+#endif /* !BT10_TIER0_LAN_ONLY */

@@ -55,6 +55,10 @@ static struct { const char *dev; const char *val; } test_nv_modes[6];
 static struct { const char *dev; const char *val; } test_nv_bss_en[6];
 static const char *test_bss_down_dev, *test_drvinfo_reject_dev;
 static int test_strict_gate, test_scn5a, test_short_sta_len, test_re_mlo_mode, test_dwb_cap_mlo_mode;
+static unsigned test_tier0_mod_mask;
+static const char *test_re_report_override;
+static int test_uname_override;
+static char test_uname_version[128];
 static unsigned test_gate_assoc_hits, test_scn5a_blocked_hits;
 static unsigned test_drvinfo_blocked_hits, test_scn5a_ap_blocked_hits;
 static const char *const *test_scn5a_blocked_list;
@@ -82,6 +86,9 @@ static const char *file_path(const char *path)
     if(!strcmp(path,"/proc/sys/kernel/sched_rt_runtime_us")) return "sched_rt_runtime_us";
     if(!strcmp(path,"/proc/sys/kernel/printk")) return "printk";
     if(!strcmp(path,"/proc/sys/net/core/default_qdisc")) return "default_qdisc";
+    if(!strcmp(path,"/proc/version")) return "proc_version";
+    if(!strcmp(path,"/proc/sys/net/ipv4/tcp_congestion_control")) return "tcp_cc";
+    if(!strcmp(path,"/proc/sys/net/ipv4/tcp_available_congestion_control")) return "tcp_avail_cc";
     if(!strcmp(path,"/proc/pktfwd_wl/enable")) return "pktfwd_wl";
     if(!strcmp(path,"/proc/pktfwd_dhd/enable")) return "pktfwd_dhd";
     if(test_re_mlo_mode){
@@ -111,6 +118,9 @@ static int fake_mkstemp(char *p){assert(!strcmp(p,"/tmp/bt10-diag.json.XXXXXX"))
 static int fake_unlink(const char *p){return unlink(!strncmp(p,"tmp.",4)?p:file_path(p));}
 static int fake_access(const char *p,int mode){
     assert(mode==F_OK);
+    if(!strcmp(p,"/sys/module/tcp_bbr3")) return (test_tier0_mod_mask & 1u) ? 0 : -1;
+    if(!strcmp(p,"/sys/module/tcp_roccet")) return (test_tier0_mod_mask & 2u) ? 0 : -1;
+    if(!strcmp(p,"/sys/module/sch_cake")) return (test_tier0_mod_mask & 4u) ? 0 : -1;
     if(!strcmp(p,"/proc/pktfwd_wl/enable") || !strcmp(p,"/proc/pktfwd_dhd/enable"))
         return access(file_path(p),mode);
     if(test_scn5a && !strncmp(p,"/sys/class/net/br0/brif/",24)){
@@ -137,6 +147,15 @@ static int test_drvinfo_ok(const char *dev)
     if(test_drvinfo_reject_dev && !strcmp(dev,test_drvinfo_reject_dev))
         return 0;
     return 1;
+}
+static int fake_uname(struct utsname *u){
+    int rc=uname(u);
+    if(!rc && test_uname_override){
+        snprintf(u->release,sizeof(u->release),"4.19.294");
+        snprintf(u->machine,sizeof(u->machine),"armv7l");
+        snprintf(u->version,sizeof(u->version),"%.*s",(int)(sizeof(u->version)-1),test_uname_version);
+    }
+    return rc;
 }
 static int fake_sysinfo(struct sysinfo *info){memset(info,0,sizeof(*info));info->uptime=sec;return 0;}
 static int fake_clock(clockid_t id,struct timespec *v){assert(id==CLOCK_MONOTONIC);v->tv_sec=sec;v->tv_nsec=0;return 0;}
@@ -676,6 +695,7 @@ static int fake_close(int fd){
 #define mkstemp fake_mkstemp
 #define unlink fake_unlink
 #define access fake_access
+#define uname fake_uname
 #define clock_gettime fake_clock
 #define sysinfo(i) fake_sysinfo(i)
 #define shmget fake_shmget
@@ -697,6 +717,7 @@ static int fake_close(int fd){
 #undef fopen
 #undef open
 #undef access
+#undef uname
 /* Transport has independent socket and TLS tests. Only stub the handoff. */
 static int peer_failure;
 struct diag_peer {int running;};
@@ -714,7 +735,10 @@ int diag_peer_finish(struct diag_peer *p,char *buf,const char **reason)
     p->running=0;
     if(!buf) return -1;
     *reason="ok";
-    strcpy(buf,"source=RE node=02:AA:BB:CC:DD:00\n");
+    if(test_re_report_override)
+        snprintf(buf,DIAG_RE_LIMIT+1,"%s",test_re_report_override);
+    else
+        strcpy(buf,"source=RE node=02:AA:BB:CC:DD:00\n");
     return 0;
 }
 int diag_peer_daemon(void){ abort(); }
@@ -731,6 +755,13 @@ static const char mac[]="02:AA:BB:CC:DD:00",job[]="1234567890abcdef1234567890abc
 static void reset_case(void)
 {
     sec=1000;which=ZERO;calls=map_gets=0;offline=remote_replaced=sleep_count=0;
+    test_tier0_mod_mask=0;
+    test_re_report_override=NULL;
+    test_uname_override=0;
+    test_uname_version[0]=0;
+    remove("proc_version");
+    remove("tcp_cc");
+    remove("tcp_avail_cc");
     test_wl_pktfwd=test_dhd_pktfwd=NULL;
     test_taf_nv[0]=test_taf_nv[1]=test_taf_nv[2]=NULL;
     test_nv_radio[0]=test_nv_radio[1]=test_nv_radio[2]=NULL;
@@ -2952,6 +2983,157 @@ int main(void)
             test_clients_mode=0;
         }
         puts("PASS asus-2026.13 + asus-2026.14 Stage 2 + asus-2026.16 R1-BE worker: CONFIG new keys, RE standby 1A+chspec partial=0, SOFTNET_DELTA_CPU 4-core+rollback, BAND_CLIENTS rollback+OOM, TID isolation, PAN 0200 pktfwd, 0-ioctl pregates");
+    }
+    /* asus-2026.22 Stage 2 Wave 2: KERNEL_TIER0 observability, sanitization, PAN guard & CAP+RE passthrough */
+    {
+        char kbuf[4096];
+        FILE *kf;
+        struct utsname fake_u;
+        memset(&fake_u,0,sizeof(fake_u));
+        snprintf(fake_u.release,sizeof(fake_u.release),"4.19.294");
+        snprintf(fake_u.machine,sizeof(fake_u.machine),"armv7l");
+
+        /* 1. Normal patched kernel + bbr3 + 3 Tier 0 modules */
+        reset_case();
+        write_sample("proc_version","Linux version 4.19.294 (root@asus) (gcc version 10.3.0) #1 SMP PREEMPT bt10-2026.22-p161 2026-12-30T04:00:00Z\n");
+        write_sample("tcp_cc","bbr3\n");
+        write_sample("tcp_avail_cc","reno cubic bbr bbr3 roccet\n");
+        test_tier0_mod_mask=7u;
+        memset(kbuf,0,sizeof(kbuf));
+        kf=fmemopen(kbuf,sizeof(kbuf),"w"); assert(kf);
+        kernel_tier0_snapshot(kf,&fake_u); fclose(kf);
+        assert(!strcmp(kbuf,"KERNEL_TIER0 kpatch=bt10-2026.22-p161 tcp_cc=bbr3 tcp_avail_cc=reno,cubic,bbr,bbr3,roccet tier0_mods=tcp_bbr3,tcp_roccet,sch_cake\n"));
+
+        /* 2. Stock fallback (no bt10- in /proc/version or uname), no modules -> none */
+        reset_case();
+        write_sample("proc_version","Linux version 4.19.294 (root@asus) #1 SMP PREEMPT Thu Dec 24 18:50:29 +07 2026\n");
+        snprintf(fake_u.version,sizeof(fake_u.version),"#1 SMP PREEMPT Thu Dec 24 18:50:29 +07 2026");
+        write_sample("tcp_cc","bbr\n");
+        write_sample("tcp_avail_cc","reno cubic bbr\n");
+        test_tier0_mod_mask=0u;
+        memset(kbuf,0,sizeof(kbuf));
+        kf=fmemopen(kbuf,sizeof(kbuf),"w"); assert(kf);
+        kernel_tier0_snapshot(kf,&fake_u); fclose(kf);
+        assert(!strcmp(kbuf,"KERNEL_TIER0 kpatch=stock tcp_cc=bbr tcp_avail_cc=reno,cubic,bbr tier0_mods=none\n"));
+
+        /* 3. Fallback to uname(&u) when /proc/version missing; reject injected bt10-bad;rm & empty bt10- */
+        reset_case();
+        write_sample("proc_version","Linux bt10- bt10-bad;rm\n");
+        snprintf(fake_u.version,sizeof(fake_u.version),"#1 SMP PREEMPT bt10-2026.22-p161 2026-12-30T04:00:00Z");
+        test_tier0_mod_mask=5u; /* tcp_bbr3 + sch_cake */
+        memset(kbuf,0,sizeof(kbuf));
+        kf=fmemopen(kbuf,sizeof(kbuf),"w"); assert(kf);
+        kernel_tier0_snapshot(kf,&fake_u); fclose(kf);
+        assert(!strcmp(kbuf,"KERNEL_TIER0 kpatch=bt10-2026.22-p161 tcp_cc=- tcp_avail_cc=- tier0_mods=tcp_bbr3,sch_cake\n"));
+
+        /* 4. Overlong kpatch (>31 chars) truncated safely to 31 chars */
+        reset_case();
+        write_sample("proc_version","Linux bt10-0123456789012345678901234567890123456789\n");
+        memset(kbuf,0,sizeof(kbuf));
+        kf=fmemopen(kbuf,sizeof(kbuf),"w"); assert(kf);
+        kernel_tier0_snapshot(kf,NULL); fclose(kf);
+        assert(strstr(kbuf,"KERNEL_TIER0 kpatch=bt10-01234567890123456789012345 "));
+
+        /* 5. Malformed tcp_cc & tcp_avail_cc with control bytes, injection chars, newlines, >96B truncation */
+        reset_case();
+        write_sample("tcp_cc",";;;\x01\x07\n");
+        write_sample("tcp_avail_cc",
+            "  reno\x07;rm  \t \x01cubic|x=1\n"
+            "alpha01234567890 beta012345678901 gamma01234567890 delta01234567890 epsilon01234567890 zeta01234567890\n");
+        memset(kbuf,0,sizeof(kbuf));
+        kf=fmemopen(kbuf,sizeof(kbuf),"w"); assert(kf);
+        kernel_tier0_snapshot(kf,NULL); fclose(kf);
+        assert(strstr(kbuf,"KERNEL_TIER0 kpatch=stock tcp_cc=- tcp_avail_cc="));
+        {
+            const char *av=strstr(kbuf,"tcp_avail_cc=");
+            assert(av);
+            av+=13;
+            const char *sp=strchr(av,' ');
+            assert(sp);
+            size_t avlen=(size_t)(sp-av);
+            assert(avlen>0 && avlen<=96);
+            assert(av[avlen-1]!=',');
+            for(size_t i=0;i<avlen;i++){
+                unsigned char c=(unsigned char)av[i];
+                assert((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.'||c==',');
+            }
+            assert(!strstr(kbuf,";") && !strstr(kbuf,"|") && !strstr(kbuf,"x=1"));
+        }
+
+        /* 6. PAN guard: tier0_read_proc refuses /proc/pktfwd* without invoking open() */
+        {
+            char pbuf[32];
+            assert(tier0_read_proc("/proc/pktfwd_wl/enable",pbuf,sizeof(pbuf))==-1);
+            assert(tier0_read_proc("/proc/pktfwd_dhd/enable",pbuf,sizeof(pbuf))==-1);
+        }
+
+        /* 7. End-to-end CAP + RE merged report: both CAP & RE emit KERNEL_TIER0, partial=0, state=done */
+        reset_case();
+        test_re_mlo_mode=1;
+        test_re_standby_1a=1;
+        test_nv_re_mode="1";
+        test_nv_amas_ifname="wl0";
+        test_nv_mlo_map="wl0";
+        test_nv_sta_ifnames="wl0 wl1 wl2";
+        test_nv_sta_phy="wl2 wl1 wl0";
+        test_nv_wl_ifnames="wl0 wl1 wl2";
+        test_nv_wl_vifs[0]="wl0.1";
+        test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="1";
+        test_nv_modes[0].dev="wl0"; test_nv_modes[0].val="wet";
+        test_nv_modes[1].dev="wl1"; test_nv_modes[1].val="wet";
+        test_nv_modes[2].dev="wl2"; test_nv_modes[2].val="wet";
+        test_nv_modes[3].dev="wl0.1"; test_nv_modes[3].val="ap";
+        write_sample("sysnet/wl0/flags","0x1003\n");
+        write_sample("sysnet/wl1/flags","0x1003\n");
+        write_sample("sysnet/wl2/flags","0x1003\n");
+        write_sample("sysnet/re_wl0_port_no","1\n");
+        write_sample("sysnet/re_wl0_state","3\n");
+        write_sample("sysnet/re_wl0_ifindex","10\n");
+        write_sample("qos",
+            "uptime_ms=1000000 ports=1\n"
+            "up dev=wl0 links=2 group=u02aabbccdd09-02aabbccdd09-3 state=regulating "
+            "coverage_pct=85 reason=hold dt_ms=2000 active_mask=3\n");
+        write_sample("proc_version","Linux version 4.19.294 (root@asus) #1 SMP PREEMPT bt10-2026.22-p161 2026-12-30T04:00:00Z\n");
+        write_sample("tcp_cc","bbr3\n");
+        write_sample("tcp_avail_cc","reno cubic bbr bbr3 roccet\n");
+        test_tier0_mod_mask=7u;
+        char *re_full=calloc(1,DIAG_RE_LIMIT+1);
+        assert(re_full);
+        assert(diag_peer_sample(mac,re_full)==0);
+        assert(strstr(re_full,"KERNEL_TIER0 kpatch=bt10-2026.22-p161 tcp_cc=bbr3 tcp_avail_cc=reno,cubic,bbr,bbr3,roccet tier0_mods=tcp_bbr3,tcp_roccet,sch_cake\n"));
+        assert(count_prefix(re_full,"RE_END partial=0")==BT10_DIAG_ROUNDS && !strstr(re_full,"RE_END partial=1"));
+
+        /* Now run CAP collect() merging the real RE report via diag_peer_finish() */
+        reset_case();
+        which=TWO_LINK_MLO;
+        test_nv_re_mode="0";
+        test_nv_wl_ifnames="wl0 wl1 wl2";
+        test_nv_wl_vifs[0]="wl0.1";
+        test_nv_radio[0]="1"; test_nv_radio[1]="1"; test_nv_radio[2]="1";
+        write_sample("proc_version","Linux version 4.19.294 (root@asus) #1 SMP PREEMPT bt10-2026.22-p161 2026-12-30T04:00:00Z\n");
+        write_sample("tcp_cc","bbr3\n");
+        write_sample("tcp_avail_cc","reno cubic bbr bbr3 roccet\n");
+        test_tier0_mod_mask=7u;
+        test_re_report_override=re_full;
+        memcpy(table.sta5g[1],candidate(1).octet,6);
+        memcpy(table.sta2g[1],candidate(2).octet,6);
+        memcpy(table.pap6g[1],key(60).octet,6);
+        memcpy(table.pap5g[1],key(61).octet,6);
+        memset(table.pap2g[1],0,6);
+        assert(collect(mac,job,"192.168.8.10"));
+        json_object *o=bt10_diag_read();
+        assert(o && !strcmp(value(o,"state"),"done"));
+        const char *merged=value(o,"report");
+        const char *cap_kt=strstr(merged,"KERNEL_TIER0 kpatch=bt10-2026.22-p161 tcp_cc=bbr3 tcp_avail_cc=reno,cubic,bbr,bbr3,roccet tier0_mods=tcp_bbr3,tcp_roccet,sch_cake\n");
+        const char *peer_hdr=strstr(merged,"\nPEER state=done reason=ok transport=TLS1.3 authenticated_report=1\n");
+        assert(cap_kt && peer_hdr && cap_kt < peer_hdr);
+        const char *re_kt=strstr(peer_hdr,"KERNEL_TIER0 kpatch=bt10-2026.22-p161 tcp_cc=bbr3 tcp_avail_cc=reno,cubic,bbr,bbr3,roccet tier0_mods=tcp_bbr3,tcp_roccet,sch_cake\n");
+        assert(re_kt != NULL);
+        assert(strstr(merged," printk_console=4 default_qdisc=fq_codel\n") != NULL);
+        assert(!strstr(merged,"RE_END partial=1") && !strstr(merged,"incomplete=1"));
+        json_object_put(o);
+        free(re_full);
+        puts("PASS asus-2026.22 KERNEL_TIER0: normal, stock/uname fallback, injection/truncation sanitization, PAN guard, CAP+RE passthrough partial=0");
     }
     puts("PASS full worker: filtered snapshots, paired access, three rounds, raw identities, counter deltas, partial reads, topology changes, expiry and job replacement");
     return 0;

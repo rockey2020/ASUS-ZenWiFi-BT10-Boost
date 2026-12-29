@@ -1,0 +1,407 @@
+# Upstream-Reference: google/bbr bbr-v3-2026-09-16-01 (674859761ded9f32690c7bdaf22ef585531452ed)
+# Subsystem: net/ipv4
+# Apply-Mode: ZERO_KABI_HOOKS
+---
+Subject: net/ipv4: add zero-offset BBRv3 rate_sample, skb_cb[72..79], and ops_ext hooks
+
+Implements Option 2 zero-offset kernel hooks for independent tcp_bbr3.ko on
+BT10 Linux 4.19.294 without altering sizeof/offsetof of any KABI structure
+(sk_buff, tcp_skb_cb, tcp_congestion_ops, inet_connection_sock, tcp_sock,
+tcp_bbr_info all 0-diff; rate_sample tail-extended only).
+---
+
+diff --git a/include/net/tcp.h b/include/net/tcp.h
+index f59aaa3..8367da2 100644
+--- a/include/net/tcp.h
++++ b/include/net/tcp.h
+@@ -940,6 +940,11 @@ static inline u32 tcp_stamp_us_delta(u64 t1, u64 t0)
+ 	return max_t(s64, t1 - t0, 0);
+ }
+ 
++static inline u32 tcp_stamp32_us_delta(u32 t1, u32 t0)
++{
++	return max_t(s32, (s32)(t1 - t0), 0);
++}
++
+ static inline u32 tcp_skb_timestamp(const struct sk_buff *skb)
+ {
+ 	return div_u64(skb->skb_mstamp, USEC_PER_SEC / TCP_TS_HZ);
+@@ -1046,6 +1051,22 @@ struct tcp_skb_cb {
+ 
+ #define TCP_SKB_CB(__skb)	((struct tcp_skb_cb *)&((__skb)->cb[0]))
+ 
++/* Zero-offset BBRv3 per-skb transmit metadata parked in unused skb->cb[72..79]
++ * (CONFIG_BCM_KF_MPTCP enlarges sk_buff.cb to 80B while tcp_skb_cb is 72B).
++ * Preserves 0-diff layout of struct sk_buff and struct tcp_skb_cb.
++ */
++#define TCPCB_IN_FLIGHT_BITS	20
++#define TCPCB_IN_FLIGHT_MAX	((1U << TCPCB_IN_FLIGHT_BITS) - 1U)
++
++struct tcp_skb_bbr_cb {
++	u32	tx_in_flight:20,	/* packets in flight at transmit */
++		unused:12;
++	u32	tx_lost;		/* tp->lost snapshot at transmit */
++};
++
++#define TCP_SKB_BBR_CB(__skb) \
++	((struct tcp_skb_bbr_cb *)&((__skb)->cb[sizeof(struct tcp_skb_cb)]))
++
+ static inline void bpf_compute_data_end_sk_skb(struct sk_buff *skb)
+ {
+ 	TCP_SKB_CB(skb)->bpf.data_end = skb->data + skb_headlen(skb);
+@@ -1137,6 +1158,7 @@ enum tcp_ca_event {
+ 	CA_EVENT_LOSS,		/* loss timeout */
+ 	CA_EVENT_ECN_NO_CE,	/* ECT set, but not CE marked */
+ 	CA_EVENT_ECN_IS_CE,	/* received CE marked IP packet */
++	CA_EVENT_TLP_RECOVERY,	/* a lost segment was repaired by TLP probe */
+ };
+ 
+ /* Information about inbound ACK, passed to cong_ops->in_ack_event() */
+@@ -1159,6 +1181,10 @@ enum tcp_ca_ack_event_flags {
+ #define TCP_CONG_NON_RESTRICTED 0x1
+ /* Requires ECN/ECT set on all packets */
+ #define TCP_CONG_NEEDS_ECN	0x2
++/* Skip rwin check in __tcp_ack_snd_check() for fast ACK generation */
++#define TCP_CONG_FAST_ACK_MODE	0x8
++/* ops is embedded as first member of struct tcp_congestion_ops_ext */
++#define TCP_CONG_HAS_EXT_OPS	0x10
+ 
+ union tcp_cc_info;
+ 
+@@ -1190,6 +1216,12 @@ struct rate_sample {
+ 	bool is_app_limited;	/* is sample from packet with bubble in pipe? */
+ 	bool is_retrans;	/* is sample from retransmission? */
+ 	bool is_ack_delayed;	/* is this (likely) a delayed ACK? */
++	/* Tail-appended BBRv3 rate_sample fields (original 13 offsets 0-diff) */
++	u32  prior_lost;	/* tp->lost at "prior_mstamp" */
++	u32  tx_in_flight;	/* packets in flight at starting timestamp */
++	s32  lost;		/* number of packets lost over interval */
++	bool is_acking_tlp_retrans_seq; /* ACKed a TLP retransmit sequence? */
++	bool is_ece;		/* did this ACK have ECN marked? */
+ };
+ 
+ struct tcp_congestion_ops {
+@@ -1232,6 +1264,23 @@ struct tcp_congestion_ops {
+ 	struct module 	*owner;
+ };
+ 
++/* Zero-offset extended CC ops wrapper (keeps struct tcp_congestion_ops 88B 0-diff
++ * for frozen prebuilt tcp_bic/tcp_htcp/tcp_westwood.ko modules).
++ */
++struct tcp_congestion_ops_ext {
++	struct tcp_congestion_ops ops; /* MUST be first member */
++	void (*skb_marked_lost)(struct sock *sk, const struct sk_buff *skb);
++	void (*tlp_probe_sent)(struct sock *sk, bool is_app_limited);
++};
++
++static inline const struct tcp_congestion_ops_ext *
++tcp_ca_ext_ops(const struct tcp_congestion_ops *ca_ops)
++{
++	return (ca_ops->flags & TCP_CONG_HAS_EXT_OPS) ?
++		container_of(ca_ops, const struct tcp_congestion_ops_ext, ops) :
++		NULL;
++}
++
+ int tcp_register_congestion_control(struct tcp_congestion_ops *type);
+ void tcp_unregister_congestion_control(struct tcp_congestion_ops *type);
+ 
+@@ -1289,6 +1338,7 @@ static inline void tcp_ca_event(struct sock *sk, const enum tcp_ca_event event)
+ }
+ 
+ /* From tcp_rate.c */
++void tcp_set_tx_in_flight(struct sock *sk, struct sk_buff *skb);
+ void tcp_rate_skb_sent(struct sock *sk, struct sk_buff *skb);
+ void tcp_rate_skb_delivered(struct sock *sk, struct sk_buff *skb,
+ 			    struct rate_sample *rs);
+@@ -1296,6 +1346,13 @@ void tcp_rate_gen(struct sock *sk, u32 delivered, u32 lost,
+ 		  bool is_sack_reneg, struct rate_sample *rs);
+ void tcp_rate_check_app_limited(struct sock *sk);
+ 
++static inline bool tcp_skb_tx_in_flight_is_suspicious(u32 skb_pcount,
++						      u32 skb_sacked_flags,
++						      u32 tx_in_flight)
++{
++	return (skb_pcount > tx_in_flight) && !(skb_sacked_flags & TCPCB_LOST);
++}
++
+ /* These functions determine how the current flow behaves in respect of SACK
+  * handling. SACK is negotiated with the peer, and therefore it can vary
+  * between different flows.
+diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+index b58e787..ea285ef 100644
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -1001,8 +1001,15 @@ static void tcp_sum_lost(struct tcp_sock *tp, struct sk_buff *skb)
+ 	__u8 sacked = TCP_SKB_CB(skb)->sacked;
+ 
+ 	if (!(sacked & TCPCB_LOST) ||
+-	    ((sacked & TCPCB_LOST) && (sacked & TCPCB_SACKED_RETRANS)))
++	    ((sacked & TCPCB_LOST) && (sacked & TCPCB_SACKED_RETRANS))) {
++		struct sock *sk = (struct sock *)tp;
++		const struct tcp_congestion_ops_ext *ext =
++			tcp_ca_ext_ops(inet_csk(sk)->icsk_ca_ops);
++
+ 		tp->lost += tcp_skb_pcount(skb);
++		if (unlikely(ext && ext->skb_marked_lost))
++			ext->skb_marked_lost(sk, skb);
++	}
+ }
+ 
+ static void tcp_skb_mark_lost(struct tcp_sock *tp, struct sk_buff *skb)
+@@ -1379,6 +1386,19 @@ static bool tcp_shifted_skb(struct sock *sk, struct sk_buff *prev,
+ 	WARN_ON_ONCE(tcp_skb_pcount(skb) < pcount);
+ 	tcp_skb_pcount_add(skb, -pcount);
+ 
++	/* Adjust BBR tx_in_flight as pcount is shifted from skb to prev. */
++	if (WARN_ONCE(TCP_SKB_BBR_CB(skb)->tx_in_flight < (u32)pcount,
++		      "prev in_flight: %u skb in_flight: %u pcount: %u",
++		      TCP_SKB_BBR_CB(prev)->tx_in_flight,
++		      TCP_SKB_BBR_CB(skb)->tx_in_flight,
++		      pcount))
++		TCP_SKB_BBR_CB(skb)->tx_in_flight = 0;
++	else
++		TCP_SKB_BBR_CB(skb)->tx_in_flight -= pcount;
++	TCP_SKB_BBR_CB(prev)->tx_in_flight =
++		min_t(u32, TCP_SKB_BBR_CB(prev)->tx_in_flight + pcount,
++		      TCPCB_IN_FLIGHT_MAX);
++
+ 	/* When we're adding to gso_segs == 1, gso_size will be zero,
+ 	 * in theory this shouldn't be necessary but as long as DSACK
+ 	 * code can come after this skb later on it's better to keep
+@@ -3647,7 +3667,8 @@ static void tcp_replace_ts_recent(struct tcp_sock *tp, u32 seq)
+ /* This routine deals with acks during a TLP episode and ends an episode by
+  * resetting tlp_high_seq. Ref: TLP algorithm in draft-ietf-tcpm-rack
+  */
+-static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
++static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag,
++				struct rate_sample *rs)
+ {
+ 	struct tcp_sock *tp = tcp_sk(sk);
+ 
+@@ -3664,6 +3685,7 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
+ 		/* ACK advances: there was a loss, so reduce cwnd. Reset
+ 		 * tlp_high_seq in tcp_init_cwnd_reduction()
+ 		 */
++		tcp_ca_event(sk, CA_EVENT_TLP_RECOVERY);
+ 		tcp_init_cwnd_reduction(sk);
+ 		tcp_set_ca_state(sk, TCP_CA_CWR);
+ 		tcp_end_cwnd_reduction(sk);
+@@ -3674,6 +3696,9 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
+ 			     FLAG_NOT_DUP | FLAG_DATA_SACKED))) {
+ 		/* Pure dupack: original and TLP probe arrived; no loss */
+ 		tp->tlp_high_seq = 0;
++	} else {
++		/* This ACK matches a TLP retransmit. */
++		rs->is_acking_tlp_retrans_seq = 1;
+ 	}
+ }
+ 
+@@ -3786,6 +3811,7 @@ static int tcp_ack(struct sock *sk, struct sk_buff *skb, int flag)
+ 
+ 	prior_fack = tcp_is_sack(tp) ? tcp_highest_sack_seq(tp) : tp->snd_una;
+ 	rs.prior_in_flight = tcp_packets_in_flight(tp);
++	tcp_rate_check_app_limited(sk);
+ 
+ 	/* ts_recent update must be made after we are sure that the packet
+ 	 * is in window.
+@@ -3867,7 +3893,7 @@ static int tcp_ack(struct sock *sk, struct sk_buff *skb, int flag)
+ 
+ #endif
+ 	if (tp->tlp_high_seq)
+-		tcp_process_tlp_ack(sk, ack, flag);
++		tcp_process_tlp_ack(sk, ack, flag, &rs);
+ 
+ 	if (tcp_ack_is_dubious(sk, flag)) {
+ 		if (!(flag & (FLAG_SND_UNA_ADVANCED | FLAG_NOT_DUP))) {
+@@ -3890,6 +3916,7 @@ static int tcp_ack(struct sock *sk, struct sk_buff *skb, int flag)
+ 	delivered = tcp_newly_delivered(sk, delivered, flag);
+ 	lost = tp->lost - lost;			/* freshly marked lost */
+ 	rs.is_ack_delayed = !!(flag & FLAG_ACK_MAYBE_DELAYED);
++	rs.is_ece = !!(flag & FLAG_ECE);
+ 	tcp_rate_gen(sk, delivered, lost, is_sack_reneg, sack_state.rate);
+ 	tcp_cong_control(sk, ack, delivered, flag, sack_state.rate);
+ 	tcp_xmit_recovery(sk, rexmit);
+@@ -3909,7 +3936,7 @@ no_queue:
+ 	tcp_ack_probe(sk);
+ 
+ 	if (tp->tlp_high_seq)
+-		tcp_process_tlp_ack(sk, ack, flag);
++		tcp_process_tlp_ack(sk, ack, flag, &rs);
+ 	return 1;
+ 
+ invalid_ack:
+@@ -5532,17 +5559,18 @@ static void __tcp_ack_snd_check(struct sock *sk, int ofo_possible)
+ 
+ 	    /* More than one full frame received... */
+ 	if (((tp->rcv_nxt - tp->rcv_wup) > inet_csk(sk)->icsk_ack.rcv_mss &&
++	     ((inet_csk(sk)->icsk_ca_ops->flags & TCP_CONG_FAST_ACK_MODE) ||
+ 	     /* ... and right edge of window advances far enough.
+ 	      * (tcp_recvmsg() will send ACK otherwise).
+ 	      * If application uses SO_RCVLOWAT, we want send ack now if
+ 	      * we have not received enough bytes to satisfy the condition.
+ 	      */
+ #if !defined(CONFIG_BCM_KF_MPTCP) || !defined(CONFIG_BCM_MPTCP)
+-	    (tp->rcv_nxt - tp->copied_seq < sk->sk_rcvlowat ||
+-	     __tcp_select_window(sk) >= tp->rcv_wnd)) ||
++	      (tp->rcv_nxt - tp->copied_seq < sk->sk_rcvlowat ||
++	       __tcp_select_window(sk) >= tp->rcv_wnd))) ||
+ #else
+-	    (meta_tp->rcv_nxt - meta_tp->copied_seq < meta_sk->sk_rcvlowat ||
+-	     tp->ops->__select_window(sk) >= tp->rcv_wnd)) ||
++	      (meta_tp->rcv_nxt - meta_tp->copied_seq < meta_sk->sk_rcvlowat ||
++	       tp->ops->__select_window(sk) >= tp->rcv_wnd))) ||
+ #endif
+ 	    /* We ACK each frame or... */
+ 	    tcp_in_quickack_mode(sk) ||
+diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
+index e6b674b..7b6b8c3 100644
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -1452,7 +1452,7 @@ int tcp_fragment(struct sock *sk, enum tcp_queue tcp_queue,
+ {
+ 	struct tcp_sock *tp = tcp_sk(sk);
+ 	struct sk_buff *buff;
+-	int nsize, old_factor;
++	int nsize, old_factor, inflight_prev;
+ 	long limit;
+ 	int nlen;
+ 	u8 flags;
+@@ -1519,6 +1519,7 @@ int tcp_fragment(struct sock *sk, enum tcp_queue tcp_queue,
+ 
+ 	/* Update delivered info for the new segment */
+ 	TCP_SKB_CB(buff)->tx = TCP_SKB_CB(skb)->tx;
++	*TCP_SKB_BBR_CB(buff) = *TCP_SKB_BBR_CB(skb);
+ 
+ 	/* If this packet has been sent out already, we must
+ 	 * adjust the various packet counters.
+@@ -1529,6 +1530,33 @@ int tcp_fragment(struct sock *sk, enum tcp_queue tcp_queue,
+ 
+ 		if (diff)
+ 			tcp_adjust_pcount(sk, skb, diff);
++
++		inflight_prev = (int)TCP_SKB_BBR_CB(skb)->tx_in_flight -
++				old_factor;
++		if (inflight_prev < 0) {
++			WARN_ONCE(tcp_skb_tx_in_flight_is_suspicious(
++					  old_factor,
++					  TCP_SKB_CB(skb)->sacked,
++					  TCP_SKB_BBR_CB(skb)->tx_in_flight),
++				  "inconsistent: tx_in_flight: %u "
++				  "old_factor: %d mss: %u sacked: %u "
++				  "1st pcount: %d 2nd pcount: %d "
++				  "1st len: %u 2nd len: %u ",
++				  TCP_SKB_BBR_CB(skb)->tx_in_flight,
++				  old_factor, mss_now,
++				  TCP_SKB_CB(skb)->sacked,
++				  tcp_skb_pcount(skb), tcp_skb_pcount(buff),
++				  skb->len, buff->len);
++			inflight_prev = 0;
++		}
++		/* Set 1st tx_in_flight as if 1st were sent by itself: */
++		TCP_SKB_BBR_CB(skb)->tx_in_flight =
++			min_t(u32, inflight_prev + tcp_skb_pcount(skb),
++			      TCPCB_IN_FLIGHT_MAX);
++		/* Set 2nd tx_in_flight with new 1st and 2nd pcounts: */
++		TCP_SKB_BBR_CB(buff)->tx_in_flight =
++			min_t(u32, inflight_prev + tcp_skb_pcount(skb) +
++			      tcp_skb_pcount(buff), TCPCB_IN_FLIGHT_MAX);
+ 	}
+ 
+ 	/* Link BUFF into the send queue. */
+@@ -2602,6 +2630,7 @@ bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
+ 		if (unlikely(tp->repair) && tp->repair_queue == TCP_SEND_QUEUE) {
+ 			/* "skb_mstamp" is used as a start point for the retransmit timer */
+ 			tcp_update_skb_after_send(tp, skb);
++			tcp_set_tx_in_flight(sk, skb);
+ 			goto repair; /* Skip network transmission */
+ 		}
+ 
+@@ -2816,6 +2845,14 @@ void tcp_send_loss_probe(struct sock *sk)
+ 	if (WARN_ON(!skb || !tcp_skb_pcount(skb)))
+ 		goto rearm_timer;
+ 
++	{
++		const struct tcp_congestion_ops_ext *ext =
++			tcp_ca_ext_ops(inet_csk(sk)->icsk_ca_ops);
++		if (unlikely(ext && ext->tlp_probe_sent))
++			ext->tlp_probe_sent(sk,
++					    TCP_SKB_CB(skb)->tx.is_app_limited);
++	}
++
+ 	if (__tcp_retransmit_skb(sk, skb, 1))
+ 		goto rearm_timer;
+ 
+diff --git a/net/ipv4/tcp_rate.c b/net/ipv4/tcp_rate.c
+index 4dff40d..47b12a5 100644
+--- a/net/ipv4/tcp_rate.c
++++ b/net/ipv4/tcp_rate.c
+@@ -33,6 +33,27 @@
+  * ready to send in the write queue.
+  */
+ 
++void tcp_set_tx_in_flight(struct sock *sk, struct sk_buff *skb)
++{
++	struct tcp_sock *tp = tcp_sk(sk);
++	u32 in_flight;
++
++	BUILD_BUG_ON(sizeof(struct tcp_skb_cb) + sizeof(struct tcp_skb_bbr_cb) >
++		     sizeof(((struct sk_buff *)0)->cb));
++
++	/* Check, sanitize, and record packets in flight after skb was sent. */
++	in_flight = tcp_packets_in_flight(tp) + tcp_skb_pcount(skb);
++	if (WARN_ONCE(in_flight > TCPCB_IN_FLIGHT_MAX,
++		      "insane in_flight %u cc %s mss %u "
++		      "cwnd %u pif %u %u %u %u\n",
++		      in_flight, inet_csk(sk)->icsk_ca_ops->name,
++		      tp->mss_cache, tp->snd_cwnd,
++		      tp->packets_out, tp->retrans_out,
++		      tp->sacked_out, tp->lost_out))
++		in_flight = TCPCB_IN_FLIGHT_MAX;
++	TCP_SKB_BBR_CB(skb)->tx_in_flight = in_flight;
++}
++
+ /* Snapshot the current delivery information in the skb, to generate
+  * a rate sample later when the skb is (s)acked in tcp_rate_skb_delivered().
+  */
+@@ -63,6 +84,8 @@ void tcp_rate_skb_sent(struct sock *sk, struct sk_buff *skb)
+ 	TCP_SKB_CB(skb)->tx.delivered_mstamp	= tp->delivered_mstamp;
+ 	TCP_SKB_CB(skb)->tx.delivered		= tp->delivered;
+ 	TCP_SKB_CB(skb)->tx.is_app_limited	= tp->app_limited ? 1 : 0;
++	TCP_SKB_BBR_CB(skb)->tx_lost		= tp->lost;
++	tcp_set_tx_in_flight(sk, skb);
+ }
+ 
+ /* When an skb is sacked or acked, we fill in the rate sample with the (prior)
+@@ -83,10 +106,12 @@ void tcp_rate_skb_delivered(struct sock *sk, struct sk_buff *skb,
+ 
+ 	if (!rs->prior_delivered ||
+ 	    after(scb->tx.delivered, rs->prior_delivered)) {
++		rs->prior_lost       = TCP_SKB_BBR_CB(skb)->tx_lost;
+ 		rs->prior_delivered  = scb->tx.delivered;
+ 		rs->prior_mstamp     = scb->tx.delivered_mstamp;
+ 		rs->is_app_limited   = scb->tx.is_app_limited;
+ 		rs->is_retrans	     = scb->sacked & TCPCB_RETRANS;
++		rs->tx_in_flight     = TCP_SKB_BBR_CB(skb)->tx_in_flight;
+ 
+ 		/* Find the duration of the "send phase" of this window: */
+ 		rs->interval_us      = tcp_stamp_us_delta(
+@@ -135,6 +160,7 @@ void tcp_rate_gen(struct sock *sk, u32 delivered, u32 lost,
+ 		return;
+ 	}
+ 	rs->delivered   = tp->delivered - rs->prior_delivered;
++	rs->lost        = tp->lost - rs->prior_lost;
+ 
+ 	/* Model sending data and receiving ACKs as separate pipeline phases
+ 	 * for a window. Usually the ACK phase is longer, but with ACK
+diff --git a/net/ipv4/tcp_timer.c b/net/ipv4/tcp_timer.c
+index 2784035..50e3d66 100644
+--- a/net/ipv4/tcp_timer.c
++++ b/net/ipv4/tcp_timer.c
+@@ -681,6 +681,7 @@ void tcp_write_timer_handler(struct sock *sk)
+ 		goto out;
+ 	}
+ 
++	tcp_rate_check_app_limited(sk);
+ 	tcp_mstamp_refresh(tcp_sk(sk));
+ 	event = icsk->icsk_pending;
+ 

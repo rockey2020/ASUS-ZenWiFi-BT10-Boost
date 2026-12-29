@@ -95,11 +95,12 @@ def compile_and_run(work: Path, name: str, code: str, extra_cflags=None, extra_l
 # ============================================================================
 def test_track1_static():
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver == "asus-2026.21", f"Expected VERSION=asus-2026.21, got {ver!r}"
+    m_ver = re.fullmatch(r"asus-([0-9]{4})\.([1-9][0-9]*)", ver)
+    assert m_ver and (int(m_ver.group(1)), int(m_ver.group(2))) >= (2026, 21), f"Expected VERSION>=asus-2026.21, got {ver!r}"
     ext = sp.check_output(
         [sys.executable, str(ROOT / "tools/bt10-version.py"), "extendno"], text=True
     ).strip()
-    assert ext == "39437-sb11410-asus-2026.21", f"Unexpected extendno: {ext!r}"
+    assert ext == f"39437-sb11410-{ver}", f"Unexpected extendno: {ext!r}"
 
     shared_h = (SHARED / "shared.h").read_text(encoding="utf-8", errors="ignore")
     assert "extern void bt10_converge_bh_sta_policy(void);" in shared_h

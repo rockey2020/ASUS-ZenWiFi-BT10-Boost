@@ -1,0 +1,35 @@
+# Upstream-Stable-Commit: 3b2531ba780099c8cfde73d2b426ae52e6afbff1
+# Stable-Version: 4.19.295
+# Subsystem: core_fs_mm_unix
+# Apply-Mode: CLEAN
+---
+From: Wang Ming <machel@vivo.com>
+Date: Thu, 13 Jul 2023 20:05:42 +0800
+Subject: fs: Fix error checking for d_hash_and_lookup()
+
+[ Upstream commit 0d5a4f8f775ff990142cdc810a84eae078589d27 ]
+
+The d_hash_and_lookup() function returns error pointers or NULL.
+Most incorrect error checks were fixed, but the one in int path_pts()
+was forgotten.
+
+Fixes: eedf265aa003 ("devpts: Make each mount of devpts an independent filesystem.")
+Signed-off-by: Wang Ming <machel@vivo.com>
+Message-Id: <20230713120555.7025-1-machel@vivo.com>
+Signed-off-by: Christian Brauner <brauner@kernel.org>
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+---
+
+diff --git a/fs/namei.c b/fs/namei.c
+index 0dbe38af..60b57e0b 100644
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -2613,7 +2613,7 @@ int path_pts(struct path *path)
+ 	this.name = "pts";
+ 	this.len = 3;
+ 	child = d_hash_and_lookup(parent, &this);
+-	if (!child)
++	if (IS_ERR_OR_NULL(child))
+ 		return -ENOENT;
+ 
+ 	path->dentry = child;

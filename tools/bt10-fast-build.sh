@@ -9,7 +9,7 @@ set -euo pipefail
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 IMAGE_NAME="${BT10_BUILDER_IMAGE:-bt10-builder:local}"
 CACHE_VOLUME="${BT10_BUILD_CACHE:-bt10-build-cache}"
-OUT_DIR="$REPO_ROOT/out-fast"
+OUT_DIR="${BT10_OUTPUT_DIR:-${BT10_OUT_DIR:-$REPO_ROOT/out-fast}}"
 SOURCE_MODE="head"
 BOOTSTRAP_ONLY=0
 REBUILD_IMAGE=0
@@ -57,50 +57,110 @@ case "$HOST_ARCH" in
     *) echo "Unsupported host architecture: $HOST_ARCH" >&2; exit 1 ;;
 esac
 
-if [[ $REBUILD_IMAGE -eq 1 ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
-    echo "==> Building persistent Docker image $IMAGE_NAME ($DOCKER_PLATFORM)..."
-    docker build --platform "$DOCKER_PLATFORM" \
-        -f "$REPO_ROOT/tools/bt10-builder.Dockerfile" \
-        -t "$IMAGE_NAME" "$REPO_ROOT/tools"
+run_builder_body() { :; }
+if [[ -f /.dockerenv || "${BT10_IN_CONTAINER:-0}" == "1" ]]; then
+    RUNNER=(env \
+        "BT10_CONTAINER_WORK_SRC=$REPO_ROOT" \
+        "BT10_CONTAINER_OUT_ROOT=$OUT_DIR" \
+        "SOURCE_MODE=$SOURCE_MODE" \
+        "BOOTSTRAP_ONLY=$BOOTSTRAP_ONLY" \
+        "SKIP_VERIFY=$SKIP_VERIFY" \
+        "HOST_SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-}" \
+        "BT10_REBUILD_AGH=${BT10_REBUILD_AGH:-0}" \
+        "BT10_ISOLATED_BUILD=${BT10_ISOLATED_BUILD:-0}" \
+        "BT10_WORK_DIR=${BT10_WORK_DIR:-}" \
+        "BT10_CONTAINER_AUDIT_DIR=${BT10_EXPORT_AUDIT_DIR:-}" \
+        bash -s)
+else
+    if [[ $REBUILD_IMAGE -eq 1 ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
+        echo "==> Building persistent Docker image $IMAGE_NAME ($DOCKER_PLATFORM)..."
+        docker build --platform "$DOCKER_PLATFORM" \
+            -f "$REPO_ROOT/tools/bt10-builder.Dockerfile" \
+            -t "$IMAGE_NAME" "$REPO_ROOT/tools"
+    fi
+
+    if ! docker volume inspect "$CACHE_VOLUME" >/dev/null 2>&1; then
+        echo "==> Creating persistent Docker cache volume $CACHE_VOLUME..."
+        docker volume create "$CACHE_VOLUME" >/dev/null
+    fi
+
+    CACHE_MOUNT="$CACHE_VOLUME:/cache"
+    ISOLATED_FLAG="${BT10_ISOLATED_BUILD:-0}"
+    if [[ "${BT10_DOCKER_CACHE_RO:-0}" == "1" ]]; then
+        CACHE_MOUNT="$CACHE_VOLUME:/cache:ro"
+        ISOLATED_FLAG="1"
+    fi
+
+    DOCKER_EXTRA_ARGS=()
+    if [[ -n "${BT10_EXPORT_AUDIT_DIR:-}" ]]; then
+        mkdir -p "$BT10_EXPORT_AUDIT_DIR"
+        AUDIT_HOST_DIR=$(cd "$BT10_EXPORT_AUDIT_DIR" && pwd -P)
+        DOCKER_EXTRA_ARGS+=(-v "$AUDIT_HOST_DIR:/audit" -e "BT10_CONTAINER_AUDIT_DIR=/audit")
+    fi
+
+    RUNNER=(docker run -i --rm --platform "$DOCKER_PLATFORM" \
+        -v "$REPO_ROOT:/work:ro" \
+        -v "$CACHE_MOUNT" \
+        -v "$OUT_DIR:/out" \
+        "${DOCKER_EXTRA_ARGS[@]}" \
+        -e "SOURCE_MODE=$SOURCE_MODE" \
+        -e "BOOTSTRAP_ONLY=$BOOTSTRAP_ONLY" \
+        -e "SKIP_VERIFY=$SKIP_VERIFY" \
+        -e "HOST_SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-}" \
+        -e "BT10_REBUILD_AGH=${BT10_REBUILD_AGH:-0}" \
+        -e "BT10_ISOLATED_BUILD=$ISOLATED_FLAG" \
+        -e "BT10_WORK_DIR=${BT10_WORK_DIR:-}" \
+        "$IMAGE_NAME" bash -s)
 fi
 
-if ! docker volume inspect "$CACHE_VOLUME" >/dev/null 2>&1; then
-    echo "==> Creating persistent Docker cache volume $CACHE_VOLUME..."
-    docker volume create "$CACHE_VOLUME" >/dev/null
-fi
-
-# Run inside persistent native container with persistent /cache volume.
-exec docker run -i --rm --platform "$DOCKER_PLATFORM" \
-    -v "$REPO_ROOT:/work:ro" \
-    -v "$CACHE_VOLUME:/cache" \
-    -v "$OUT_DIR:/out" \
-    -e "SOURCE_MODE=$SOURCE_MODE" \
-    -e "BOOTSTRAP_ONLY=$BOOTSTRAP_ONLY" \
-    -e "SKIP_VERIFY=$SKIP_VERIFY" \
-    -e "HOST_SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-}" \
-    -e "BT10_REBUILD_AGH=${BT10_REBUILD_AGH:-0}" \
-    "$IMAGE_NAME" bash -s <<'CONTAINER_EOF'
+exec "${RUNNER[@]}" <<'CONTAINER_EOF'
 set -euo pipefail
 
 T_TOTAL_START=$(date +%s)
 NPROC=$(nproc)
+WORK_SRC="${BT10_CONTAINER_WORK_SRC:-/work}"
+OUT_ROOT="${BT10_CONTAINER_OUT_ROOT:-/out}"
 
-# Serialize concurrent fast builds sharing /cache (sdk, sysroot-libs, ccache).
-mkdir -p /cache
-exec 9>/cache/.build.lock
-if ! flock -n 9; then
-    echo "==> [lock] Waiting for exclusive lock on /cache/.build.lock..."
+# Auto-detect read-only /cache (e.g. /cache:ro) or explicit isolated build mode.
+CACHE_WRITABLE=0
+if [[ "${BT10_ISOLATED_BUILD:-0}" != "1" ]] && [[ -w /cache || ( ! -e /cache && -w / ) ]]; then
+    if mkdir -p /cache 2>/dev/null && touch /cache/.write_probe.$$ 2>/dev/null; then
+        rm -f /cache/.write_probe.$$
+        CACHE_WRITABLE=1
+    fi
+fi
+
+if [[ -n "${BT10_WORK_DIR:-}" ]]; then
+    mkdir -p "$BT10_WORK_DIR"
+    BUILD_TMP="$BT10_WORK_DIR"
+    BUILD_TMP_OWNED=1
+else
+    BUILD_TMP=$(mktemp -d /tmp/bt10-build.XXXXXX)
+    BUILD_TMP_OWNED=1
+fi
+
+# Serialize concurrent fast builds sharing writable /cache; in :ro / isolated mode lock inside BUILD_TMP.
+if [[ "$CACHE_WRITABLE" -eq 1 ]]; then
+    exec 9>/cache/.build.lock
+    if ! flock -n 9; then
+        echo "==> [lock] Waiting for exclusive lock on /cache/.build.lock..."
+        flock -x 9
+    fi
+else
+    echo "==> [mode] Read-only /cache or isolated build detected; all mutable state under $BUILD_TMP"
+    exec 9>"$BUILD_TMP/.build.lock"
     flock -x 9
 fi
 
-BUILD_TMP=$(mktemp -d /tmp/bt10-build.XXXXXX)
 OUT_TMP_PKGTB=""
 OUT_TMP_SHA=""
 AGH_TMP=""
 AGH_WORK=""
 cleanup() {
     local rc=$?
-    rm -rf "${BUILD_TMP:-}" || true
+    if [[ "${BUILD_TMP_OWNED:-1}" -eq 1 && -n "${BUILD_TMP:-}" ]]; then
+        rm -rf "${BUILD_TMP}" || true
+    fi
     if [[ -n "${OUT_TMP_PKGTB:-}" ]]; then rm -f "$OUT_TMP_PKGTB" || true; fi
     if [[ -n "${OUT_TMP_SHA:-}" ]]; then rm -f "$OUT_TMP_SHA" || true; fi
     if [[ -n "${AGH_TMP:-}" ]]; then rm -f "$AGH_TMP" || true; fi
@@ -124,37 +184,59 @@ BASELINE_URL="https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/dow
 BASELINE_SHA="6d9326ffe833867de98da936f80c590845f1861fffe5b75c0d202c54d9b72611"
 BASELINE_DIR="/cache/baseline/${BASELINE_VER}"
 BASELINE_PKGTB="${BASELINE_DIR}/${BASELINE_NAME}"
+FROZEN_BASE_REF="57c90e072eec1571cfb032c15c15eb43feae1bb14d2db0a1b98e3cc72347e65a"
 MAX_PKGTB_BYTES=67108864
+MAX_VMLINUX_BIN_BYTES=32473088
 
 TC_DIR="/cache/am-toolchains"
 TC_SHA="534d20bd56e90838e4aeeacfcd9cb80199545ac1"
 TC_SUFFIX="gcc-10.3-linux-4.19-glibc-2.32-binutils-2.36.1"
 TC_BIN="${TC_DIR}/brcm-arm-hnd/crosstools-arm_softfp-${TC_SUFFIX}/usr/bin"
+KTC_BIN="${TC_DIR}/brcm-arm-hnd/crosstools-arm-${TC_SUFFIX}/usr/bin"
 
-SDK_DIR="/cache/sdk"
+if [[ "$CACHE_WRITABLE" -eq 1 ]]; then
+    SDK_DIR="/cache/sdk"
+    SYSROOT_LIBS="/cache/sysroot-libs"
+    CCACHE_BIN="/cache/ccache-bin"
+    MKSQ_DIR="/cache/bin"
+    KERNEL_WORK="/cache/kernel-bt10"
+    KABI_BASE_CACHE="/cache/kabi-baseline"
+    export CCACHE_DIR="/cache/ccache"
+    mkdir -p "$BASELINE_DIR" "$MKSQ_DIR" "$CCACHE_DIR" "$CCACHE_BIN" "$KERNEL_WORK" "$KABI_BASE_CACHE"
+else
+    SDK_DIR="$BUILD_TMP/sdk-work"
+    SYSROOT_LIBS="/cache/sysroot-libs"
+    [[ "$(cat "$SYSROOT_LIBS/.ready" 2>/dev/null || true)" == "$BASELINE_SHA" ]] || SYSROOT_LIBS="$BUILD_TMP/sysroot-libs"
+    CCACHE_BIN="$BUILD_TMP/ccache-bin"
+    MKSQ_DIR="$BUILD_TMP/bin"
+    KERNEL_WORK="$BUILD_TMP/kernel-bt10"
+    KABI_BASE_CACHE="$BUILD_TMP/kabi-baseline"
+    export CCACHE_DIR="$BUILD_TMP/ccache"
+    mkdir -p "$MKSQ_DIR" "$CCACHE_DIR" "$CCACHE_BIN" "$KERNEL_WORK" "$KABI_BASE_CACHE"
+fi
+
 SDK_RT="${SDK_DIR}/asuswrt/release/src-rt-5.04behnd.4916"
 SDK_ROUTER="${SDK_DIR}/asuswrt/release/src/router"
-SYSROOT_LIBS="/cache/sysroot-libs"
-CCACHE_BIN="/cache/ccache-bin"
-export CCACHE_DIR="/cache/ccache"
-export LC_ALL=C LANG=C CONFIG_SHELL=/bin/bash
+export LC_ALL=C LANG=C TZ=UTC ZERO_AR_DATE=1 CONFIG_SHELL=/bin/bash
 
 if [[ "$SOURCE_MODE" == "head" ]]; then
-    SOURCE_DATE_EPOCH=$(git -C /work log -1 --format=%ct HEAD)
+    SOURCE_DATE_EPOCH=$(git -C "$WORK_SRC" log -1 --format=%ct HEAD)
 else
-    SOURCE_DATE_EPOCH="${HOST_SOURCE_DATE_EPOCH:-$(git -C /work log -1 --format=%ct HEAD)}"
+    SOURCE_DATE_EPOCH="${HOST_SOURCE_DATE_EPOCH:-$(git -C "$WORK_SRC" log -1 --format=%ct HEAD)}"
 fi
 export SOURCE_DATE_EPOCH
 
-mkdir -p "$BASELINE_DIR" /cache/bin "$CCACHE_DIR" "$CCACHE_BIN"
-
 # ---------------------------------------------------------------------------
-# Phase 0: One-time persistent bootstrap (skipped in <1s when warm)
+# Phase 0: One-time persistent bootstrap (skipped in <1s when warm or :ro)
 # ---------------------------------------------------------------------------
 T_BOOT_START=$(date +%s)
 
 # 0a. Baseline .pkgtb, boot.itb, rootfs-template, and baseline-pinned sysroot libs
 if [[ ! -f "$BASELINE_PKGTB" ]] || ! echo "$BASELINE_SHA  $BASELINE_PKGTB" | sha256sum -c --status -; then
+    if [[ "$CACHE_WRITABLE" -ne 1 ]]; then
+        echo "ERROR: Baseline ${BASELINE_PKGTB} missing or invalid under read-only /cache" >&2
+        exit 1
+    fi
     echo "==> [bootstrap] Downloading baseline ${BASELINE_NAME}..."
     curl -fL --retry 3 -o "${BASELINE_PKGTB}.part" "$BASELINE_URL"
     echo "$BASELINE_SHA  ${BASELINE_PKGTB}.part" | sha256sum -c -
@@ -163,6 +245,10 @@ if [[ ! -f "$BASELINE_PKGTB" ]] || ! echo "$BASELINE_SHA  $BASELINE_PKGTB" | sha
 fi
 
 if [[ ! -f "$BASELINE_DIR/boot.itb" || ! -d "$BASELINE_DIR/rootfs-template/www" ]]; then
+    if [[ "$CACHE_WRITABLE" -ne 1 ]]; then
+        echo "ERROR: Extracted baseline boot.itb / rootfs-template missing under read-only /cache" >&2
+        exit 1
+    fi
     echo "==> [bootstrap] Extracting baseline boot.itb and rootfs-template..."
     dumpimage -T flat_dt -p 0 -o "$BASELINE_DIR/boot.itb" "$BASELINE_PKGTB" >/dev/null
     dumpimage -T flat_dt -p 1 -o "$BASELINE_DIR/rootfs.img" "$BASELINE_PKGTB" >/dev/null
@@ -193,17 +279,26 @@ if [[ "$(cat "$SYSROOT_LIBS/.ready" 2>/dev/null || true)" != "$BASELINE_SHA" ]];
     printf '%s\n' "$BASELINE_SHA" > "$SYSROOT_LIBS/.ready"
 fi
 
-# 0b. Native bt10-mksquashfs (rebuilt only if source hash changes)
-MKSQ_SRC="/work/asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs"
+# 0b. Native bt10-mksquashfs (reuse /cache/bin read-only when valid)
+MKSQ_SRC="${WORK_SRC}/asuswrt/release/src-rt-5.04behnd.4916/hostTools/bt10-squashfs"
 MKSQ_HASH=$(sha256sum "$MKSQ_SRC/build.sh" "$MKSQ_SRC/bt10-xz.h" "$MKSQ_SRC/squashfs-tools-4.6.1.tar.gz" | sha256sum | awk '{print $1}')
-if [[ ! -x /cache/bin/bt10-mksquashfs ]] || [[ "$(cat /cache/bin/bt10-mksquashfs.hash 2>/dev/null || true)" != "$MKSQ_HASH" ]]; then
-    echo "==> [bootstrap] Compiling native $(uname -m) bt10-mksquashfs..."
-    "$MKSQ_SRC/build.sh" /cache/bin
-    echo "$MKSQ_HASH" > /cache/bin/bt10-mksquashfs.hash
+if [[ -x /cache/bin/bt10-mksquashfs ]] && [[ "$(cat /cache/bin/bt10-mksquashfs.hash 2>/dev/null || true)" == "$MKSQ_HASH" ]]; then
+    MKSQ_BIN="/cache/bin/bt10-mksquashfs"
+else
+    if [[ ! -x "$MKSQ_DIR/bt10-mksquashfs" ]] || [[ "$(cat "$MKSQ_DIR/bt10-mksquashfs.hash" 2>/dev/null || true)" != "$MKSQ_HASH" ]]; then
+        echo "==> [bootstrap] Compiling native $(uname -m) bt10-mksquashfs..."
+        "$MKSQ_SRC/build.sh" "$MKSQ_DIR"
+        echo "$MKSQ_HASH" > "$MKSQ_DIR/bt10-mksquashfs.hash"
+    fi
+    MKSQ_BIN="$MKSQ_DIR/bt10-mksquashfs"
 fi
 
-# 0c. Pinned am-toolchains + ccache/sysroot compiler wrappers
-if [[ ! -x "$TC_BIN/arm-buildroot-linux-gnueabi-gcc" ]]; then
+# 0c. Pinned am-toolchains + deterministic ccache/sysroot compiler wrappers
+if [[ ! -x "$TC_BIN/arm-buildroot-linux-gnueabi-gcc" || ! -x "$KTC_BIN/arm-buildroot-linux-gnueabi-gcc" ]]; then
+    if [[ "$CACHE_WRITABLE" -ne 1 ]]; then
+        echo "ERROR: Pinned am-toolchains missing under read-only /cache" >&2
+        exit 1
+    fi
     echo "==> [bootstrap] Sparse-cloning pinned am-toolchains (${TC_SHA:0:12})..."
     rm -rf "$TC_DIR"
     git init "$TC_DIR" >/dev/null
@@ -223,17 +318,21 @@ ccache -o hash_dir=false >/dev/null
 for tool in arm-buildroot-linux-gnueabi-gcc arm-linux-gcc arm-linux-gnueabi-gcc; do
     cat > "$CCACHE_BIN/$tool" <<EOF
 #!/bin/sh
-export CCACHE_DIR=/cache/ccache
+export CCACHE_DIR="$CCACHE_DIR"
+compiling=0
 linking=1
 for a in "\$@"; do
   case "\$a" in
-    -c|-E|-S|-M|-MM|-dumpmachine|-dumpversion|--version|-v) linking=0; break ;;
+    -c|-S) compiling=1; linking=0 ;;
+    -E|-M|-MM|-dumpmachine|-dumpversion|--version|-v) linking=0 ;;
   esac
 done
-if [ "\$linking" = 1 ]; then
-  exec "$TC_BIN/$tool" "\$@" -L/cache/sysroot-libs -Wl,-rpath-link,/cache/sysroot-libs
+if [ "\$compiling" = 1 ]; then
+  exec /usr/bin/ccache "$TC_BIN/$tool" -frandom-seed=bt10 -ffile-prefix-map="$SDK_DIR"=. -fdebug-prefix-map="$SDK_DIR"=. -fmacro-prefix-map="$SDK_DIR"=. -Wa,--debug-prefix-map="$SDK_DIR"=. "\$@"
+elif [ "\$linking" = 1 ]; then
+  exec "$TC_BIN/$tool" "\$@" -L"$SYSROOT_LIBS" -Wl,-rpath-link,"$SYSROOT_LIBS"
 else
-  exec /usr/bin/ccache "$TC_BIN/$tool" "\$@"
+  exec "$TC_BIN/$tool" "\$@"
 fi
 EOF
     chmod +x "$CCACHE_BIN/$tool"
@@ -242,11 +341,11 @@ done
 export TOOLCHAIN_BASE="${TC_DIR}/brcm-arm-hnd"
 export PATH="${CCACHE_BIN}:${SDK_DIR}/.hostbin:${PATH}:${TC_BIN}:${TOOLCHAIN_BASE}/crosstools-aarch64-${TC_SUFFIX}/usr/bin"
 
-# 0d. Persistent case-sensitive Linux SDK tree + one-time headers
+# 0d. Case-sensitive Linux SDK tree + one-time headers
 if [[ ! -x "$SDK_DIR/bt10-make" ]]; then
-    echo "==> [bootstrap] Preparing persistent case-sensitive Linux SDK in $SDK_DIR..."
+    echo "==> [bootstrap] Preparing case-sensitive Linux SDK in $SDK_DIR..."
     rm -rf "$SDK_DIR"
-    /work/tools/prepare-bt10.sh "$SDK_DIR" "$TOOLCHAIN_BASE"
+    "${WORK_SRC}/tools/prepare-bt10.sh" "$SDK_DIR" "$TOOLCHAIN_BASE"
 fi
 
 cat > "$SDK_DIR/bt10-prep.mak" <<'EOF'
@@ -263,42 +362,42 @@ bin:
 	@$(MAKE) cfe_sysdep wl_sysdep rt_ver
 EOF
 
-cat > "$SDK_DIR/bt10-top-fast.mak" <<'EOF'
+cat > "$SDK_DIR/bt10-top-fast.mak" <<EOF
 include Makefile
 bt10-fast-run:
-	@$(MAKE) -C router -f /cache/sdk/bt10-router-fast.mak $(FAST_TARGET)
+	@\$(MAKE) -C router -f "${SDK_DIR}/bt10-router-fast.mak" \$(FAST_TARGET)
 bt10-fast-rtver: rt_ver
 EOF
 
-cat > "$SDK_DIR/bt10-router-fast.mak" <<'EOF'
+cat > "$SDK_DIR/bt10-router-fast.mak" <<EOF
 include Makefile
-FAST_CC := /cache/ccache-bin/arm-buildroot-linux-gnueabi-gcc
+FAST_CC := ${CCACHE_BIN}/arm-buildroot-linux-gnueabi-gcc
 bt10-fast-hdrs:
-	@ln -sfn $(OPENSSL) openssl
-	@$(MAKE) $(OPENSSL)/Makefile json-c/stamp-h1 zlib/stamp-h1
+	@ln -sfn \$(OPENSSL) openssl
+	@\$(MAKE) \$(OPENSSL)/Makefile json-c/stamp-h1 zlib/stamp-h1
 bt10-fast-shared:
-	+$(MAKE) -C shared -j$(NPROC) CC="$(FAST_CC)" LD="$(FAST_CC)"
+	+\$(MAKE) -C shared -j\$(NPROC) CC="\$(FAST_CC)" LD="\$(FAST_CC)"
 bt10-fast-rc:
 	@if [ -d rc/prebuild ]; then rsync -rlc rc/prebuild/ rc/; fi
-	+$(MAKE) -C rc -j$(NPROC) CC="$(FAST_CC)" LD="$(FAST_CC)" bt10-geo-update bt10-core bt10-probe bt10-diag bt10-bhd rc
+	+\$(MAKE) -C rc -j\$(NPROC) CC="\$(FAST_CC)" LD="\$(FAST_CC)" bt10-geo-update bt10-core bt10-probe bt10-diag bt10-bhd rc
 bt10-fast-httpd:
-	@cd httpd && for pair in \
-		"wlioctl.h:$(SRCBASE_DHD)/../components/wlioctl/include/wlioctl.h" \
-		"bcmwifi_rates.h:$(SRCBASE_DHD)/shared/bcmwifi/include/bcmwifi_rates.h" \
-		"wlioctl_defs.h:$(SRCBASE_DHD)/../components/wlioctl/include/wlioctl_defs.h"; do \
-		name=$${pair%%:*}; target=$${pair#*:}; \
-		if [ ! -L "$$name" ] || [ "$$(readlink "$$name")" != "$$target" ]; then \
-			ln -sfn "$$target" "$$name"; \
-		fi; \
+	@cd httpd && for pair in \\
+		"wlioctl.h:\$(SRCBASE_DHD)/../components/wlioctl/include/wlioctl.h" \\
+		"bcmwifi_rates.h:\$(SRCBASE_DHD)/shared/bcmwifi/include/bcmwifi_rates.h" \\
+		"wlioctl_defs.h:\$(SRCBASE_DHD)/../components/wlioctl/include/wlioctl_defs.h"; do \\
+		name=\$\${pair%%:*}; target=\$\${pair#*:}; \\
+		if [ ! -L "\$\$name" ] || [ "\$\$(readlink "\$\$name")" != "\$\$target" ]; then \\
+			ln -sfn "\$\$target" "\$\$name"; \\
+		fi; \\
 	done
-	+$(MAKE) -C httpd -j$(NPROC) CC="$(FAST_CC)" LD="$(FAST_CC)"
+	+\$(MAKE) -C httpd -j\$(NPROC) CC="\$(FAST_CC)" LD="\$(FAST_CC)"
 EOF
 
 if [[ ! -f "$SDK_RT/router/.config" || ! -f "$SDK_RT/router/shared/rtconfig.h" ]]; then
     echo "==> [bootstrap] Running one-time BT10 profile/config setup..."
     cd "$SDK_RT"
     rm -f chip_profile.tmp
-    INIT_EXTENDNO=$(python3 /work/tools/bt10-version.py extendno)
+    INIT_EXTENDNO=$(python3 "${WORK_SRC}/tools/bt10-version.py" extendno)
     make -f "$SDK_DIR/bt10-prep.mak" SHELL=/bin/bash RCNO= EXTENDNO="$INIT_EXTENDNO" bt10 >/dev/null || true
     [[ -f "$SDK_RT/router/.config" && -f "$SDK_RT/router/shared/rtconfig.h" ]]
 fi
@@ -319,18 +418,23 @@ fi
 rsync -rlc "$SDK_ROUTER/bwdpi_source/include/tdts/sysdeps/bcm6766-tmcfg.h" "$SDK_ROUTER/bwdpi_source/include/tdts/tmcfg.h"
 rsync -rlc "$SDK_ROUTER/bwdpi_source/include/udb/sysdeps/bcm6766-tmcfg_udb.h" "$SDK_ROUTER/bwdpi_source/include/udb/tmcfg_udb.h"
 
-# One-time migration on warm /cache/sdk: rebuild compiled (non-prebuilt) rc/*.o
-# and BT10 binaries once so every object has a live .d header dependency file.
-if [[ ! -f "$SDK_DIR/.rc-mmd-v1" ]]; then
-    echo "==> [bootstrap] Seeding automatic .d header dependency tracking for rc/..."
-    for obj in "$SDK_ROUTER/rc"/*.o; do
-        [[ -e "$obj" ]] || continue
-        base=$(basename "$obj")
-        [[ -e "$SDK_ROUTER/rc/prebuild/$base" ]] && continue
-        rm -f "$obj"
+# One-time migration on warm /cache/sdk: ensure non-prebuilt objects are compiled
+# with deterministic -ffile-prefix-map & .d dependency tracking so warm and cold :ro
+# builds produce 100% bit-for-bit identical user-space binaries.
+if [[ ! -f "$SDK_DIR/.repro-prefix-v2" ]]; then
+    echo "==> [bootstrap] Refreshing non-prebuilt objects for deterministic prefix-map parity..."
+    for sub in shared rc httpd; do
+        for obj in "$SDK_ROUTER/$sub"/*.o "$SDK_ROUTER/$sub"/sysdeps/broadcom/*.o; do
+            [[ -e "$obj" ]] || continue
+            base=$(basename "$obj")
+            [[ "$sub" == "rc" && -e "$SDK_ROUTER/rc/prebuild/$base" ]] && continue
+            rm -f "$obj"
+        done
     done
-    rm -f "$SDK_ROUTER/rc/bt10-probe" "$SDK_ROUTER/rc/bt10-diag" "$SDK_ROUTER/rc/bt10-bhd"
-    touch "$SDK_DIR/.rc-mmd-v1"
+    rm -f "$SDK_ROUTER/shared/libshared.so" "$SDK_ROUTER/rc/rc" "$SDK_ROUTER/httpd/httpd" \
+        "$SDK_ROUTER/rc/bt10-geo-update" "$SDK_ROUTER/rc/bt10-core" \
+        "$SDK_ROUTER/rc/bt10-probe" "$SDK_ROUTER/rc/bt10-diag" "$SDK_ROUTER/rc/bt10-bhd"
+    touch "$SDK_DIR/.rc-mmd-v1" "$SDK_DIR/.repro-prefix-v2"
 fi
 
 T_BOOT_END=$(date +%s)
@@ -341,16 +445,17 @@ echo "==> [phase] bootstrap check: $((T_BOOT_END - T_BOOT_START))s"
 # ---------------------------------------------------------------------------
 T_SYNC_START=$(date +%s)
 
-# Anti-silent-drop gate: inspect every change under asuswrt/release/src/router/
-# relative to BASELINE_VER (works for both --source head and --source worktree).
-python3 - "$BASELINE_VER" "$SOURCE_MODE" <<'PYEOF'
+# Anti-silent-drop gate + asus-2026.21 frozen redline blocker:
+# Inspect every change under asuswrt/ relative to BASELINE_VER AND verify
+# zero changes on all frozen paths relative to FROZEN_BASE_REF.
+python3 - "$WORK_SRC" "$BASELINE_VER" "$FROZEN_BASE_REF" "$SOURCE_MODE" <<'PYEOF'
 import fnmatch
 import hashlib
 import os
 import subprocess
 import sys
 
-baseline_ver, source_mode = sys.argv[1], sys.argv[2]
+work_src, baseline_ver, frozen_base_ref, source_mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 prefix = "asuswrt/release/src/router/"
 
 
@@ -363,7 +468,7 @@ def git_blob_oid(data: bytes, use_sha256: bool) -> str:
 
 
 def parse_name_status(args):
-    out = subprocess.check_output(["git", "-C", "/work"] + args)
+    out = subprocess.check_output(["git", "-C", work_src] + args)
     items = []
     parts = out.split(b"\0")
     i = 0
@@ -390,7 +495,7 @@ def parse_name_status(args):
 
 
 def collect_case_siblings(tree_prefix: str):
-    tree_out = subprocess.check_output(["git", "-C", "/work", "ls-tree", "-r", "-z", "HEAD", "--", tree_prefix])
+    tree_out = subprocess.check_output(["git", "-C", work_src, "ls-tree", "-r", "-z", "HEAD", "--", tree_prefix])
     by_lower = {}
     blob_of = {}
     for entry in tree_out.split(b"\0"):
@@ -410,16 +515,16 @@ def collect_case_siblings(tree_prefix: str):
     return blob_of, case_siblings
 
 
-def collect_tree_changes(tree_prefix: str, handle_case_collisions: bool):
+def collect_tree_changes(base_ref: str, tree_prefix: str, handle_case_collisions: bool):
     tree_changed = {}
-    for st, p in parse_name_status(["diff", "-z", "--name-status", f"{baseline_ver}..HEAD", "--", tree_prefix]):
+    for st, p in parse_name_status(["diff", "-z", "--name-status", f"{base_ref}..HEAD", "--", tree_prefix]):
         tree_changed[p] = st
     if source_mode == "worktree":
         blob_of, case_siblings = collect_case_siblings(tree_prefix) if handle_case_collisions else ({}, {})
         use_sha256 = any(len(sha) == 64 for sha in blob_of.values())
         for st, p in parse_name_status(["diff", "-z", "--name-status", "HEAD", "--", tree_prefix]):
             if handle_case_collisions and st == "M" and p in case_siblings:
-                disk = os.path.join("/work", p)
+                disk = os.path.join(work_src, p)
                 if os.path.isfile(disk) and not os.path.islink(disk):
                     with open(disk, "rb") as f:
                         disk_oid = git_blob_oid(f.read(), use_sha256)
@@ -427,7 +532,7 @@ def collect_tree_changes(tree_prefix: str, handle_case_collisions: bool):
                         continue
             tree_changed[p] = st
         untracked = subprocess.check_output(
-            ["git", "-C", "/work", "ls-files", "-z", "--others", "--exclude-standard", "--", tree_prefix]
+            ["git", "-C", work_src, "ls-files", "-z", "--others", "--exclude-standard", "--", tree_prefix]
         )
         for p_b in untracked.split(b"\0"):
             if not p_b:
@@ -439,13 +544,7 @@ def collect_tree_changes(tree_prefix: str, handle_case_collisions: bool):
     return tree_changed
 
 
-# Identify macOS/Windows case-collision sibling blobs in HEAD across the ENTIRE
-# asuswrt/ tree so checkout overwrite artifacts under iptables-* and
-# kernel/linux-4.19 do not false-fail --source worktree, while ANY real edit or
-# committed change anywhere under asuswrt/ (router/, router-sysdep/, kernel/,
-# bcmdrivers/, userspace/, targets/, shared/, bootloaders/, rdp/, data-model/,
-# etc.) outside explicit Phase 1-4 coverage rules is 100% intercepted.
-all_changed = collect_tree_changes("asuswrt/", handle_case_collisions=True)
+all_changed = collect_tree_changes(baseline_ver, "asuswrt/", handle_case_collisions=True)
 
 # Explicit coverage rules matching Phase 1-4 of bt10-fast-build.sh.
 COVERED_EXACT = {
@@ -565,11 +664,41 @@ print(
     f"==> [gate] diff coverage check PASS ({len(all_changed)} asuswrt/ changed paths vs {baseline_ver}: "
     f"{router_cnt} router + {sysdep_cnt} router-sysdep + {other_cnt} other, 0 uncovered)"
 )
+
+# Hard frozen redline check vs asus-2026.21 baseline commit
+frozen_prefixes = (
+    "asuswrt/release/src-rt-5.04behnd.4916/",
+    "asuswrt/release/src/router/www/",
+    "asuswrt/release/src/router/httpd/",
+)
+frozen_exact = {
+    "asuswrt/release/src-rt/Makefile",
+    "asuswrt/release/src/router/rc/init.c",
+    "asuswrt/release/src/router/rc/qos.c",
+    "asuswrt/release/src/router/rc/bt10_bh_topology.c",
+    "asuswrt/release/src/router/rc/smarthaul.c",
+    "asuswrt/release/src/router/rc/watchdog.c",
+    "asuswrt/release/src/router/shared/defaults.c",
+}
+if subprocess.run(["git", "-C", work_src, "rev-parse", "--verify", f"{frozen_base_ref}^{{commit}}"], capture_output=True).returncode == 0:
+    since_21 = collect_tree_changes(frozen_base_ref, "asuswrt/", handle_case_collisions=True)
+    frozen_hits = [
+        f"  [{st}] {p}" for p, st in sorted(since_21.items())
+        if p in frozen_exact or any(p.startswith(pref) for pref in frozen_prefixes)
+    ]
+    if frozen_hits:
+        sys.stderr.write(
+            f"ERROR: Frozen redline path(s) modified relative to {frozen_base_ref[:12]}:\n"
+            + "\n".join(frozen_hits) + "\n"
+        )
+        sys.exit(1)
+    print(f"==> [gate] frozen redline check PASS vs {frozen_base_ref[:12]} (0 frozen paths modified)")
 PYEOF
 
 SYNC_PATHS=(
     VERSION
     tools
+    patches/kernel-4.19
     asuswrt/release/src-rt-5.04behnd.4916/router-sysdep/wlan/scripts/wlinc.sh
     asuswrt/release/src/router/shared
     asuswrt/release/src/router/rc
@@ -580,28 +709,29 @@ SYNC_PATHS=(
 )
 
 if [[ "$SOURCE_MODE" == "head" ]]; then
-    SRC_REV=$(git -C /work rev-parse --short HEAD)
+    SRC_REV=$(git -C "$WORK_SRC" rev-parse --short HEAD)
     echo "==> [sync] Exporting BT10 sources from git HEAD ($SRC_REV)..."
-    git -C /work archive HEAD "${SYNC_PATHS[@]}" | tar -xf - -C "$SRC_SNAP"
+    git -C "$WORK_SRC" archive HEAD "${SYNC_PATHS[@]}" | tar -xf - -C "$SRC_SNAP"
 else
-    SRC_REV="worktree-$(git -C /work rev-parse --short HEAD)"
+    SRC_REV="worktree-$(git -C "$WORK_SRC" rev-parse --short HEAD)"
     echo "==> [sync] Exporting git-tracked & non-ignored BT10 sources from working tree ($SRC_REV)..."
-    python3 - "$SRC_SNAP" "${SYNC_PATHS[@]}" <<'PYEOF'
+    python3 - "$WORK_SRC" "$SRC_SNAP" "${SYNC_PATHS[@]}" <<'PYEOF'
 import os
 import shutil
 import subprocess
 import sys
 
-dst_root = sys.argv[1]
-paths = sys.argv[2:]
+work_src = sys.argv[1]
+dst_root = sys.argv[2]
+paths = sys.argv[3:]
 out = subprocess.check_output(
-    ["git", "-C", "/work", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"] + paths
+    ["git", "-C", work_src, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"] + paths
 )
 for rel_b in out.split(b"\0"):
     if not rel_b:
         continue
     rel = rel_b.decode("utf-8", "surrogateescape")
-    src = os.path.join("/work", rel)
+    src = os.path.join(work_src, rel)
     if not os.path.lexists(src):
         continue
     dst = os.path.join(dst_root, rel)
@@ -641,12 +771,17 @@ EXTENDNO=$(python3 "$SRC_SNAP/tools/bt10-version.py" extendno)
 FW_VER=$(tr -d '\r\n ' < "$SRC_SNAP/VERSION")
 PKGTB_NAME="BT10_3.0.0.6_102_${EXTENDNO}_nand_squashfs.pkgtb"
 
-# Update version.h ONLY when EXTENDNO changes so version.o/libshared.so aren't needlessly dirtied.
-if [[ "$(cat "$SDK_DIR/.last-extendno" 2>/dev/null || true)" != "$EXTENDNO" ]]; then
-    echo "==> [sync] Updating version.h for EXTENDNO=$EXTENDNO..."
+# Update version.h deterministically (pin RT_BUILD_INFO to SOURCE_DATE_EPOCH + root@asus
+# so warm, cold :ro, and cross-path builds produce bit-for-bit identical libshared.so).
+VER_STAMP="${EXTENDNO}:${SOURCE_DATE_EPOCH}"
+if [[ "$(cat "$SDK_DIR/.last-extendno" 2>/dev/null || true)" != "$VER_STAMP" ]]; then
+    echo "==> [sync] Updating version.h deterministically for EXTENDNO=$EXTENDNO (epoch=$SOURCE_DATE_EPOCH)..."
     cd "$SDK_RT"
     make -f "$SDK_DIR/bt10-top-fast.mak" SHELL=/bin/bash RCNO= EXTENDNO="$EXTENDNO" bt10-fast-rtver >/dev/null
-    echo "$EXTENDNO" > "$SDK_DIR/.last-extendno"
+    RT_BUILD_TS=$(TZ=UTC LC_ALL=C date -u -d "@${SOURCE_DATE_EPOCH}" '+%a %b %e %H:%M:%S UTC %Y')
+    sed -i "s|^#define RT_BUILD_INFO .*|#define RT_BUILD_INFO \"${RT_BUILD_TS} root@asus\"|" "$SDK_ROUTER/shared/version.h"
+    rm -f "$SDK_ROUTER/shared/version.o"
+    echo "$VER_STAMP" > "$SDK_DIR/.last-extendno"
 fi
 
 T_SYNC_END=$(date +%s)
@@ -723,9 +858,26 @@ AGH_HASH=$( (
         bt10/settings.go \
         bt10/subscriptions.go
 ) | sha256sum | awk '{print $1}' )
-AGH_BIN="/cache/agh/AdGuardHome.${AGH_HASH}"
-mkdir -p /cache/agh /cache/tools /cache/gopath /cache/gocache /cache/npm-cache
-if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
+AGH_CACHE_BIN="/cache/agh/AdGuardHome.${AGH_HASH}"
+if [[ "${BT10_REBUILD_AGH:-0}" != "1" && -x "$AGH_CACHE_BIN" ]]; then
+    AGH_BIN="$AGH_CACHE_BIN"
+    echo "==> [phase] AdGuard Home ARMv7 cache hit (${AGH_HASH:0:12}, $(stat -c%s "$AGH_BIN") bytes)"
+else
+    if [[ "$CACHE_WRITABLE" -eq 1 ]]; then
+        AGH_BIN="$AGH_CACHE_BIN"
+        AGH_TOOLS_DIR="/cache/tools"
+        AGH_GOPATH="/cache/gopath"
+        AGH_GOCACHE="/cache/gocache"
+        AGH_NPMCACHE="/cache/npm-cache"
+        mkdir -p /cache/agh "$AGH_TOOLS_DIR" "$AGH_GOPATH" "$AGH_GOCACHE" "$AGH_NPMCACHE"
+    else
+        AGH_BIN="$BUILD_TMP/agh/AdGuardHome.${AGH_HASH}"
+        AGH_TOOLS_DIR="$BUILD_TMP/tools"
+        AGH_GOPATH="$BUILD_TMP/gopath"
+        AGH_GOCACHE="$BUILD_TMP/gocache"
+        AGH_NPMCACHE="$BUILD_TMP/npm-cache"
+        mkdir -p "$BUILD_TMP/agh" "$AGH_TOOLS_DIR" "$AGH_GOPATH" "$AGH_GOCACHE" "$AGH_NPMCACHE"
+    fi
     T_AGH_START=$(date +%s)
     ARCH_TAG=$(uname -m)
     case "$ARCH_TAG" in
@@ -734,18 +886,21 @@ if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
             GO_SHA="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
             NODE_TXZ="node-v24.14.1-linux-arm64.tar.xz"
             NODE_SHA="71e427e28b78846f201d4d5ecc30cb13d1508ca099ef3871889a1256c7d6f67e"
-            NODE_DIR="/cache/tools/node-v24.14.1-linux-arm64"
+            NODE_REL="node-v24.14.1-linux-arm64"
             ;;
         x86_64|amd64)
             GO_TGZ="go1.27.5.linux-amd64.tar.gz"
             GO_SHA="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
             NODE_TXZ="node-v24.14.1-linux-x64.tar.xz"
             NODE_SHA="84d38715d449447117d05c3e71acd78daa49d5b1bfa8aacf610303920c3322be"
-            NODE_DIR="/cache/tools/node-v24.14.1-linux-x64"
+            NODE_REL="node-v24.14.1-linux-x64"
             ;;
         *) echo "ERROR: Unsupported arch $ARCH_TAG for Go/Node bootstrap" >&2; exit 1 ;;
     esac
     GO_ROOT="/cache/tools/go-1.27.5-${ARCH_TAG}"
+    [[ -x "$GO_ROOT/bin/go" ]] || GO_ROOT="${AGH_TOOLS_DIR}/go-1.27.5-${ARCH_TAG}"
+    NODE_DIR="/cache/tools/${NODE_REL}"
+    [[ -x "$NODE_DIR/bin/node" ]] || NODE_DIR="${AGH_TOOLS_DIR}/${NODE_REL}"
     if [[ ! -x "$GO_ROOT/bin/go" ]]; then
         echo "==> [bootstrap] Downloading pinned Go 1.27.5 ($GO_TGZ)..."
         curl -fL --retry 3 -o "$BUILD_TMP/$GO_TGZ" "https://go.dev/dl/$GO_TGZ"
@@ -768,13 +923,13 @@ if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
     fi
     echo "==> [phase] Building managed BT10 AdGuard Home ARMv7 (${AGH_HASH:0:12})..."
     AGH_TMP="${AGH_BIN}.tmp.$$"
-    AGH_WORK="/tmp/bt10-agh-build"
+    AGH_WORK="$BUILD_TMP/agh-build"
     rm -rf "$AGH_WORK" && mkdir -p "$AGH_WORK"
     (
         set -eu
         export PATH="${GO_ROOT}/bin:${NODE_DIR}/bin:${PATH}"
-        export GOROOT="$GO_ROOT" GOPATH=/cache/gopath GOCACHE=/cache/gocache
-        export NPM_CONFIG_CACHE=/cache/npm-cache GOTOOLCHAIN=local TZ=UTC LC_ALL=C
+        export GOROOT="$GO_ROOT" GOPATH="$AGH_GOPATH" GOCACHE="$AGH_GOCACHE"
+        export NPM_CONFIG_CACHE="$AGH_NPMCACHE" GOTOOLCHAIN=local TZ=UTC LC_ALL=C
         cd "$AGH_SRC"
         grep '  AdGuardHome-1.0.3.tar.gz$' SHA256SUMS | sha256sum -c - >/dev/null
         tar -xzf AdGuardHome-1.0.3.tar.gz -C "$AGH_WORK"
@@ -810,9 +965,408 @@ if [[ "${BT10_REBUILD_AGH:-0}" == "1" || ! -x "$AGH_BIN" ]]; then
     AGH_TMP=""
     T_AGH_END=$(date +%s)
     echo "==> [phase] AdGuard Home ARMv7 build: $((T_AGH_END - T_AGH_START))s ($(stat -c%s "$AGH_BIN") bytes)"
-else
-    echo "==> [phase] AdGuard Home ARMv7 cache hit (${AGH_HASH:0:12}, $(stat -c%s "$AGH_BIN") bytes)"
 fi
+
+# ---------------------------------------------------------------------------
+# Phase 2c: Deterministic Linux 4.19.294 patched kernel + 3 Tier 0 .ko + 57-struct DWARF probe
+# ---------------------------------------------------------------------------
+T_KERN_START=$(date +%s)
+KPATCH_META=$(python3 - "$SRC_SNAP/tools/bt10-kernel-patches.json" <<'PYEOF'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+print(d["kpatch_tag"], d["bundle_sha256"])
+PYEOF
+)
+KPATCH_TAG=$(awk '{print $1}' <<<"$KPATCH_META")
+KPATCH_BUNDLE_SHA=$(awk '{print $2}' <<<"$KPATCH_META")
+BASE_KSRC_TREE_SHA=$(git -C "$WORK_SRC" rev-parse "HEAD:asuswrt/release/src-rt-5.04behnd.4916")
+KABI_BASE_OBJ="${KABI_BASE_CACHE}/${BASE_KSRC_TREE_SHA}/kabi_baseline.o"
+KERNEL_OUT="${KERNEL_WORK}/out"
+KERNEL_CACHE_KEY="${BASE_KSRC_TREE_SHA}:${KPATCH_BUNDLE_SHA}:${SOURCE_DATE_EPOCH}:${KPATCH_TAG}"
+
+write_kabi_probe_src() {
+    local dst_dir="$1"
+    mkdir -p "$dst_dir"
+    cat > "$dst_dir/Kbuild" <<'KBE'
+obj-m := kabi_probe.o
+ccflags-y += -g -fno-eliminate-unused-debug-types
+KBE
+    cat > "$dst_dir/kabi_probe.c" <<'KPC'
+#include <linux/module.h>
+#include <linux/skbuff.h>
+#include <linux/nbuff.h>
+#include <linux/blog.h>
+#include <linux/netdevice.h>
+#include <linux/fs.h>
+#include <linux/dcache.h>
+#include <linux/mm.h>
+#include <linux/bio.h>
+#include <linux/buffer_head.h>
+#include <linux/sched.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/slub_def.h>
+#include <linux/workqueue.h>
+#include <linux/inet_diag.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter/x_tables.h>
+#include <uapi/linux/pkt_sched.h>
+#include <net/sock.h>
+#include <net/inet_sock.h>
+#include <net/inet_connection_sock.h>
+#include <net/inet_timewait_sock.h>
+#include <net/request_sock.h>
+#include <net/tcp.h>
+#include <net/sch_generic.h>
+#include <net/net_namespace.h>
+#include <net/dst.h>
+#include <net/route.h>
+#include <net/neighbour.h>
+#include <net/netfilter/nf_conntrack.h>
+#include <net/xfrm.h>
+#include <net/cfg80211.h>
+
+struct bt10_kabi_probe_anchor {
+	struct sk_buff *p01;
+	struct skb_shared_info *p02;
+	struct net_device *p03;
+	struct bcm_netdev_ext *p04;
+	struct nf_conn *p05;
+	struct bcm_nf_conn_ext *p06;
+	struct blog_t *p07;
+	struct fkbuff *p08;
+	struct sock *p09;
+	struct inet_sock *p10;
+	struct inet_connection_sock *p11;
+	struct tcp_sock *p12;
+	struct tcp_congestion_ops *p13;
+	struct tcp_skb_cb *p14;
+	struct Qdisc *p15;
+	struct Qdisc_ops *p16;
+	struct inode *p17;
+	struct super_block *p18;
+	struct file *p19;
+	struct dentry *p20;
+	struct page *p21;
+	struct vm_area_struct *p22;
+	struct mm_struct *p23;
+	struct address_space *p24;
+	struct bio *p25;
+	struct buffer_head *p26;
+	struct task_struct *p27;
+	struct thread_info *p28;
+	struct mutex *p29;
+	struct spinlock *p30;
+	struct kmem_cache *p31;
+	struct net *p32;
+	struct dst_entry *p33;
+	struct rtable *p34;
+	struct wiphy *p35;
+	struct wireless_dev *p36;
+	struct cfg80211_bss *p37;
+	struct module *p38;
+	struct work_struct *p39;
+	struct sock_common *p40;
+	struct nf_conntrack_tuple_hash *p41;
+	struct raw_spinlock *p42;
+	struct net_device_ops *p43;
+	struct tcp_bbr_info *p44;
+	struct tcp_options_received *p45;
+	struct request_sock *p46;
+	struct inet_timewait_sock *p47;
+	struct netdev_queue *p48;
+	struct qdisc_skb_cb *p49;
+	struct netns_ipv4 *p50;
+	struct neighbour *p51;
+	struct nf_conntrack *p52;
+	struct nf_hook_state *p53;
+	struct xt_action_param *p54;
+	struct xfrm_state *p55;
+	struct cfg80211_ops *p56;
+	struct file_operations *p57;
+	struct rate_sample *p58;
+	struct tc_fq_qd_stats *p59;
+};
+
+const size_t __used bt10_kabi_probe_sizes[] = {
+	sizeof(struct bt10_kabi_probe_anchor),
+	sizeof(struct sk_buff),
+	sizeof(struct skb_shared_info),
+	sizeof(struct net_device),
+	sizeof(struct bcm_netdev_ext),
+	sizeof(struct nf_conn),
+	sizeof(struct bcm_nf_conn_ext),
+	sizeof(struct blog_t),
+	sizeof(struct fkbuff),
+	sizeof(struct sock),
+	sizeof(struct inet_sock),
+	sizeof(struct inet_connection_sock),
+	sizeof(struct tcp_sock),
+	sizeof(struct tcp_congestion_ops),
+	sizeof(struct tcp_skb_cb),
+	sizeof(struct Qdisc),
+	sizeof(struct Qdisc_ops),
+	sizeof(struct inode),
+	sizeof(struct super_block),
+	sizeof(struct file),
+	sizeof(struct dentry),
+	sizeof(struct page),
+	sizeof(struct vm_area_struct),
+	sizeof(struct mm_struct),
+	sizeof(struct address_space),
+	sizeof(struct bio),
+	sizeof(struct buffer_head),
+	sizeof(struct task_struct),
+	sizeof(struct thread_info),
+	sizeof(struct mutex),
+	sizeof(struct spinlock),
+	sizeof(struct kmem_cache),
+	sizeof(struct net),
+	sizeof(struct dst_entry),
+	sizeof(struct rtable),
+	sizeof(struct wiphy),
+	sizeof(struct wireless_dev),
+	sizeof(struct cfg80211_bss),
+	sizeof(struct module),
+	sizeof(struct work_struct),
+	sizeof(struct sock_common),
+	sizeof(struct nf_conntrack_tuple_hash),
+	sizeof(struct raw_spinlock),
+	sizeof(struct net_device_ops),
+	sizeof(struct tcp_bbr_info),
+	sizeof(struct tcp_options_received),
+	sizeof(struct request_sock),
+	sizeof(struct inet_timewait_sock),
+	sizeof(struct netdev_queue),
+	sizeof(struct qdisc_skb_cb),
+	sizeof(struct netns_ipv4),
+	sizeof(struct neighbour),
+	sizeof(struct nf_conntrack),
+	sizeof(struct nf_hook_state),
+	sizeof(struct xt_action_param),
+	sizeof(struct xfrm_state),
+	sizeof(struct cfg80211_ops),
+	sizeof(struct file_operations),
+	sizeof(struct rate_sample),
+	sizeof(struct tc_fq_qd_stats),
+};
+KPC
+}
+
+if [[ "$CACHE_WRITABLE" -eq 1 ]] &&
+   [[ "$(cat "$KERNEL_WORK/.kernel-build.key" 2>/dev/null || true)" == "$KERNEL_CACHE_KEY" ]] &&
+   [[ -f "$KABI_BASE_OBJ" ]] &&
+   [[ -f "$KERNEL_OUT/vmlinux" && -f "$KERNEL_OUT/vmlinux.bin" && -f "$KERNEL_OUT/vmlinux.bin.lzma" &&
+      -f "$KERNEL_OUT/Module.symvers" && -f "$KERNEL_OUT/kabi_patched.o" &&
+      -f "$KERNEL_OUT/tcp_bbr3.ko" && -f "$KERNEL_OUT/tcp_roccet.ko" && -f "$KERNEL_OUT/sch_cake.ko" ]]; then
+    echo "==> [phase] kernel 4.19.294 + Tier 0 .ko cache hit (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8})"
+else
+    echo "==> [phase] Building deterministic Linux 4.19.294 (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8})..."
+    rm -rf "$KERNEL_WORK/tree" "$KERNEL_OUT"
+    mkdir -p "$KERNEL_WORK/tree" "$KERNEL_OUT" "$(dirname "$KABI_BASE_OBJ")"
+
+    git -C "$WORK_SRC" archive HEAD \
+        asuswrt/release/src-rt-5.04behnd.4916 \
+        asuswrt/release/src-rt \
+        asuswrt/release/src/router/fltr | tar -xf - -C "$KERNEL_WORK/tree"
+
+    KWORK_RT="${KERNEL_WORK}/tree/asuswrt/release/src-rt-5.04behnd.4916"
+    KDIR="${KWORK_RT}/kernel/linux-4.19"
+    K_BRCMDRIVERS="${KWORK_RT}/bcmdrivers"
+    K_SRCBASE="${K_BRCMDRIVERS}/broadcom/net/wl/bcm96766/main/src"
+
+    # Extract real 4,600-line IKCONFIG from baseline boot.itb
+    dumpimage -T flat_dt -p 3 -o "$BUILD_TMP/base_kernel.lzma" "$BASELINE_DIR/boot.itb" >/dev/null
+    xz -dc --format=lzma "$BUILD_TMP/base_kernel.lzma" > "$BUILD_TMP/base_kernel.bin"
+    "$KDIR/scripts/extract-ikconfig" "$BUILD_TMP/base_kernel.bin" > "$BUILD_TMP/baseline.config"
+    rm -f "$BUILD_TMP/base_kernel.lzma" "$BUILD_TMP/base_kernel.bin"
+
+    # Generate deterministic bcm_swversion.h & sorted bcmdrivers/{Kconfig,Makefile}.autogen
+    cat > "$KDIR/include/linux/bcm_swversion.h" <<'SWVER_EOF'
+/* IGNORE_BCM_KF_EXCEPTION */
+/* this file is automatically generated from top level Makefile */
+#ifndef __BCM_SWVERSION_H__
+#define __BCM_SWVERSION_H__
+#define BCM_REL_VERSION 5
+#define BCM_REL_RELEASE 4
+#define BCM_REL_PATCH 4
+#define BCM_SW_VERSIONCODE (5*65536+4*256+4)
+#define BCM_SW_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))
+#endif
+SWVER_EOF
+
+    (
+        cd "$K_BRCMDRIVERS"
+        printf '\n# Automatically generated file -- do not modify manually\n\n\n' > Kconfig.autogen
+        printf '\n# Automatically generated file -- do not modify manually\n\n\n\n$(info READING AG MAKEFILE)\n\n\n' > Makefile.autogen
+        while IFS= read -r autodetect; do
+            dir="${autodetect%/*}"
+            driver=$(grep -i '^DRIVER\|FEATURE:' "$autodetect" | awk -F ': *' '{ print $2 }' | head -n 1 || true)
+            [[ -n "$driver" ]] || driver="${dir##*/}"
+            DRIVER=$(printf '%s' "$driver" | tr '[:lower:]' '[:upper:]')
+            printf '$(eval $(call LN_RULE_AG, CONFIG_BCM_%s, %s, $(LN_NAME)))\n' "$DRIVER" "$dir" >> Makefile.autogen
+            if [[ -e "$dir/Kconfig.autodetect" ]]; then
+                printf 'menu "%s"\nsource "../../bcmdrivers/%s/Kconfig.autodetect"\nendmenu \n\n' "$DRIVER" "$dir" >> Kconfig.autogen
+            fi
+        done < <(LC_ALL=C find * -type f -name autodetect | LC_ALL=C sort)
+    )
+
+    rm -rf "$K_BRCMDRIVERS/broadcom/net/wl/bcm96766"
+    ln -s impl103 "$K_BRCMDRIVERS/broadcom/net/wl/bcm96766"
+    ln -sf "$K_BRCMDRIVERS/broadcom/net/wl/Makefile" "$K_BRCMDRIVERS/broadcom/net/wl/bcm96766/Makefile"
+    mkdir -p "$KERNEL_WORK/tree/asuswrt/release/src/router"
+    touch "$KWORK_RT/router/.config" "$K_SRCBASE/.config"
+
+    K_BUILD_VER="1 ${KPATCH_TAG}"
+    K_BUILD_TS="$(TZ=UTC LC_ALL=C date -u -d "@${SOURCE_DATE_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ')"
+    K_PREFIX_FLAGS="-frandom-seed=bt10 -ffile-prefix-map=${KWORK_RT}=. -fdebug-prefix-map=${KWORK_RT}=. -fmacro-prefix-map=${KWORK_RT}=. -Wa,--debug-prefix-map=${KWORK_RT}=."
+    K_APREFIX_FLAGS="-Wa,--debug-prefix-map=${KWORK_RT}=."
+
+    run_kmake() {
+        local target="$1"
+        env -u CFLAGS -u LDFLAGS \
+            BUILD_DIR="$KWORK_RT" \
+            PROFILE="96766GW" \
+            PROFILE_DIR="${KWORK_RT}/targets/96766GW" \
+            BUILD_NAME="BT10" \
+            BRCM_CHIP="6766" \
+            BCM_CHIP="6766" \
+            BRCM_BOARD="bcm963xx" \
+            BCM_KF="y" \
+            PROFILE_KERNEL_VER="LINUX_4_19_0" \
+            LINUX_VER_STR="4.19.294" \
+            KERNEL_DIR="$KDIR" \
+            LINUXDIR="$KDIR" \
+            SHARED_DIR="${KWORK_RT}/shared" \
+            BRCMDRIVERS_DIR="$K_BRCMDRIVERS" \
+            HOSTTOOLS_DIR="${KWORK_RT}/hostTools" \
+            INC_KERNEL_BASE="${KWORK_RT}/kernel" \
+            HND_SRC="$KWORK_RT" \
+            SRCBASE="$K_SRCBASE" \
+            TOOLCHAIN_BASE="$TOOLCHAIN_BASE" \
+            ARCH="arm" \
+            KARCH="arm" \
+            CROSS_COMPILE="${KTC_BIN}/arm-buildroot-linux-gnueabi-" \
+            KCROSS_COMPILE="${KTC_BIN}/arm-buildroot-linux-gnueabi-" \
+            KBUILD_BUILD_VERSION="$K_BUILD_VER" \
+            KBUILD_BUILD_USER="root" \
+            KBUILD_BUILD_HOST="asus" \
+            KBUILD_BUILD_TIMESTAMP="$K_BUILD_TS" \
+            SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            KCFLAGS="$K_PREFIX_FLAGS" \
+            KAFLAGS="$K_APREFIX_FLAGS" \
+            LC_ALL="C" LANG="C" TZ="UTC" ZERO_AR_DATE="1" CONFIG_SHELL="/bin/bash" \
+            PATH="${SDK_DIR}/.hostbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${KTC_BIN}" \
+            make -C "$KWORK_RT/build" -f Bcmkernel.mk -j"$NPROC" \
+                BUILD_DIR="$KWORK_RT" PROFILE="96766GW" BUILD_NAME="BT10" \
+                TOOLCHAIN_BASE="$TOOLCHAIN_BASE" KERN_TARGET="$target"
+    }
+
+    run_kmake_bcm_headers() {
+        env -u CFLAGS -u LDFLAGS \
+            BUILD_DIR="$KWORK_RT" \
+            PROFILE="96766GW" \
+            PROFILE_DIR="${KWORK_RT}/targets/96766GW" \
+            BUILD_NAME="BT10" \
+            BRCM_CHIP="6766" \
+            BCM_CHIP="6766" \
+            BRCM_BOARD="bcm963xx" \
+            BCM_KF="y" \
+            PROFILE_KERNEL_VER="LINUX_4_19_0" \
+            LINUX_VER_STR="4.19.294" \
+            KERNEL_DIR="$KDIR" \
+            LINUXDIR="$KDIR" \
+            SHARED_DIR="${KWORK_RT}/shared" \
+            BRCMDRIVERS_DIR="$K_BRCMDRIVERS" \
+            HOSTTOOLS_DIR="${KWORK_RT}/hostTools" \
+            INC_KERNEL_BASE="${KWORK_RT}/kernel" \
+            HND_SRC="$KWORK_RT" \
+            SRCBASE="$K_SRCBASE" \
+            TOOLCHAIN_BASE="$TOOLCHAIN_BASE" \
+            ARCH="arm" \
+            KARCH="arm" \
+            CROSS_COMPILE="${KTC_BIN}/arm-buildroot-linux-gnueabi-" \
+            KCROSS_COMPILE="${KTC_BIN}/arm-buildroot-linux-gnueabi-" \
+            LC_ALL="C" LANG="C" TZ="UTC" ZERO_AR_DATE="1" CONFIG_SHELL="/bin/bash" \
+            PATH="${SDK_DIR}/.hostbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${KTC_BIN}" \
+            make -C "$KWORK_RT/build" -f Bcmkernel.mk \
+                BUILD_DIR="$KWORK_RT" PROFILE="96766GW" BUILD_NAME="BT10" \
+                TOOLCHAIN_BASE="$TOOLCHAIN_BASE" bcm_headers_install
+    }
+
+    # Step 2c-1: Build unpatched 57-struct DWARF baseline probe (if not cached)
+    if [[ ! -f "$KABI_BASE_OBJ" ]]; then
+        cp "$BUILD_TMP/baseline.config" "$KDIR/.config"
+        run_kmake olddefconfig >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+        run_kmake prepare_bcm_driver >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+        run_kmake_bcm_headers >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+        run_kmake version_info >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+        run_kmake modules_prepare >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+        write_kabi_probe_src "$KDIR/.kabi_probe_base"
+        (cd "$KDIR" && run_kmake "M=.kabi_probe_base kabi_probe.o") >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+        cp "$KDIR/.kabi_probe_base/kabi_probe.o" "$KABI_BASE_OBJ"
+        rm -rf "$KDIR/.kabi_probe_base"
+    fi
+
+    # Step 2c-2: Preflight (--check-only) & apply all 161 patches + 2 Tier 0 .c sources
+    python3 "$SRC_SNAP/tools/apply-bt10-kernel-patches.py" \
+        --repo-root "$SRC_SNAP" --kernel-dir "$KDIR" --check-only >/dev/null
+    python3 "$SRC_SNAP/tools/apply-bt10-kernel-patches.py" \
+        --repo-root "$SRC_SNAP" --kernel-dir "$KDIR" \
+        --summary-json "$KERNEL_OUT/patch_apply_summary.json" >/dev/null
+
+    # Step 2c-3: Inject ONLY 3 Tier 0 =m modules into baseline IKCONFIG
+    cp "$BUILD_TMP/baseline.config" "$KDIR/.config"
+    "$KDIR/scripts/config" --file "$KDIR/.config" \
+        --module TCP_CONG_BBR3 \
+        --module TCP_CONG_ROCCET \
+        --module NET_SCH_CAKE
+    run_kmake olddefconfig >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+    sh "$SRC_SNAP/tools/check-bt10-bbr.sh" "$KDIR/.config" >/dev/null
+    grep -Fxq 'CONFIG_LOCALVERSION=""' "$KDIR/.config"
+    grep -Fxq '# CONFIG_DEBUG_INFO is not set' "$KDIR/.config"
+
+    run_kmake prepare_bcm_driver >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+    run_kmake_bcm_headers >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+    run_kmake version_info >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+
+    # Step 2c-4: Compile production vmlinux, Module.symvers, and 3 Tier 0 .ko (relative paths, race-free!)
+    (cd "$KDIR" && run_kmake "vmlinux Image") >"$MAKE_LOG" 2>&1 || { tail -n 80 "$MAKE_LOG" >&2; exit 1; }
+    "$KDIR/scripts/mod/modpost" -o "$KDIR/Module.symvers" -S -w "$KDIR/vmlinux.o"
+    cp "$KDIR/Module.symvers" "$KERNEL_OUT/Module.symvers"
+    for ko_rel in net/ipv4/tcp_bbr3.ko net/ipv4/tcp_roccet.ko net/sched/sch_cake.ko; do
+        (cd "$KDIR" && run_kmake "KBUILD_MODPOST_WARN=0 $ko_rel") >"$MAKE_LOG" 2>&1 || { tail -n 80 "$MAKE_LOG" >&2; exit 1; }
+    done
+
+    # Step 2c-5: Compile patched 57-struct DWARF probe without touching production .config
+    write_kabi_probe_src "$KDIR/.kabi_probe_patched"
+    (cd "$KDIR" && run_kmake "M=.kabi_probe_patched kabi_probe.o") >"$MAKE_LOG" 2>&1 || { tail -n 60 "$MAKE_LOG" >&2; exit 1; }
+    cp "$KDIR/.kabi_probe_patched/kabi_probe.o" "$KERNEL_OUT/kabi_patched.o"
+    rm -rf "$KDIR/.kabi_probe_patched"
+
+    # Step 2c-6: Extract deterministic vmlinux.bin & vmlinux.bin.lzma + stripped Tier 0 .ko
+    grep -Fxq '#define UTS_RELEASE "4.19.294"' "$KDIR/include/generated/utsrelease.h"
+    cp "$KDIR/vmlinux" "$KERNEL_OUT/vmlinux"
+    cp "$KDIR/vmlinux" "$KERNEL_OUT/vmlinux.stripped"
+    "${KTC_BIN}/arm-buildroot-linux-gnueabi-strip" --remove-section=.note --remove-section=.comment "$KERNEL_OUT/vmlinux.stripped"
+    "${KTC_BIN}/arm-buildroot-linux-gnueabi-objcopy" -O binary "$KERNEL_OUT/vmlinux.stripped" "$KERNEL_OUT/vmlinux.bin"
+    VMLINUX_BIN_BYTES=$(stat -c%s "$KERNEL_OUT/vmlinux.bin")
+    if [[ "$VMLINUX_BIN_BYTES" -gt "$MAX_VMLINUX_BIN_BYTES" ]]; then
+        echo "ERROR: vmlinux.bin size ${VMLINUX_BIN_BYTES} > ${MAX_VMLINUX_BIN_BYTES}" >&2
+        exit 1
+    fi
+    xz --format=lzma -f --stdout -e "$KERNEL_OUT/vmlinux.bin" > "$KERNEL_OUT/vmlinux.bin.lzma"
+
+    for ko_rel in net/ipv4/tcp_bbr3.ko net/ipv4/tcp_roccet.ko net/sched/sch_cake.ko; do
+        ko_bn=$(basename "$ko_rel")
+        cp "$KDIR/$ko_rel" "$KERNEL_OUT/$ko_bn"
+        "${KTC_BIN}/arm-buildroot-linux-gnueabi-strip" --strip-debug --enable-deterministic-archives "$KERNEL_OUT/$ko_bn"
+    done
+    rm -f "$MAKE_LOG"
+    printf '%s\n' "$KERNEL_CACHE_KEY" > "$KERNEL_WORK/.kernel-build.key"
+fi
+T_KERN_END=$(date +%s)
+echo "==> [phase] kernel 4.19.294 + 3 Tier 0 .ko + DWARF probe: $((T_KERN_END - T_KERN_START))s (vmlinux.bin=$(stat -c%s "$KERNEL_OUT/vmlinux.bin") B, lzma=$(stat -c%s "$KERNEL_OUT/vmlinux.bin.lzma") B)"
 
 if [[ $BOOTSTRAP_ONLY -eq 1 ]]; then
     echo "==> Bootstrap complete in $(($(date +%s) - T_TOTAL_START))s."
@@ -872,7 +1426,8 @@ install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/www/js/bt10-wireless-diag.
 #   1) Advanced_SingBox.asp
 #   2) require/menuTrees/menuTree.js -> require/modules/menuTree.js (with BT10 adGuard strip)
 #   3) aimesh/aimesh_topology.html (BT10_BACKHAUL_BEGIN..END merge + outside-block drift guard)
-python3 - "$BASELINE_VER" \
+python3 - "$WORK_SRC" \
+           "$BASELINE_VER" \
            "$SRC_SNAP/asuswrt/release/src/router/www" \
            "$BASELINE_DIR/rootfs-template/www" \
            "$STAGE_ROOTFS/www" <<'PYEOF'
@@ -882,15 +1437,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-baseline_ver = sys.argv[1]
-src_www = Path(sys.argv[2])
-base_www = Path(sys.argv[3])
-stage_www = Path(sys.argv[4])
+work_src = sys.argv[1]
+baseline_ver = sys.argv[2]
+src_www = Path(sys.argv[3])
+base_www = Path(sys.argv[4])
+stage_www = Path(sys.argv[5])
 
 
 def git_show_text(rel: str) -> str:
     return subprocess.check_output(
-        ["git", "-C", "/work", "show", f"{baseline_ver}:asuswrt/release/src/router/www/{rel}"]
+        ["git", "-C", work_src, "show", f"{baseline_ver}:asuswrt/release/src/router/www/{rel}"]
     ).decode("utf-8-sig")
 
 
@@ -1011,18 +1567,56 @@ perl -CSD -pi -e 's/^\x{feff}//; s/([^\x00-\x7f])/sprintf("\\u%04x",ord($1))/ge'
 
 chmod 4755 "$STAGE_ROOTFS/bin/busybox"
 
+# Phase 3b: Install ONLY the 3 new Tier 0 .ko modules (never touch existing 136 .ko)
+# and deterministically update modules.dep + modules.order.
+MOD_ROOT="$STAGE_ROOTFS/lib/modules/4.19.294"
+install -m 0644 "$KERNEL_OUT/tcp_bbr3.ko" "$MOD_ROOT/kernel/net/ipv4/tcp_bbr3.ko"
+install -m 0644 "$KERNEL_OUT/tcp_roccet.ko" "$MOD_ROOT/kernel/net/ipv4/tcp_roccet.ko"
+install -m 0644 "$KERNEL_OUT/sch_cake.ko" "$MOD_ROOT/kernel/net/sched/sch_cake.ko"
+python3 - "$MOD_ROOT" <<'PYEOF'
+from pathlib import Path
+import sys
+
+mod_root = Path(sys.argv[1])
+dep_entries = [
+    "kernel/net/ipv4/tcp_bbr3.ko:",
+    "kernel/net/ipv4/tcp_roccet.ko:",
+    "kernel/net/sched/sch_cake.ko:",
+]
+order_entries = [
+    "kernel/net/ipv4/tcp_bbr3.ko",
+    "kernel/net/ipv4/tcp_roccet.ko",
+    "kernel/net/sched/sch_cake.ko",
+]
+
+dep_f = mod_root / "modules.dep"
+lines = dep_f.read_text(encoding="utf-8", errors="replace").splitlines()
+for e in dep_entries:
+    if not any(ln.startswith(e) for ln in lines):
+        lines.append(e)
+dep_f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+ord_f = mod_root / "modules.order"
+if ord_f.is_file():
+    olines = ord_f.read_text(encoding="utf-8", errors="replace").splitlines()
+    for e in order_entries:
+        if e not in olines:
+            olines.append(e)
+    ord_f.write_text("\n".join(olines) + "\n", encoding="utf-8")
+PYEOF
+
 # Clamp all staged timestamps deterministically to SOURCE_DATE_EPOCH.
 find "$STAGE_ROOTFS" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
 T_STAGE_END=$(date +%s)
-echo "==> [phase] rootfs staging: $((T_STAGE_END - T_STAGE_START))s"
+echo "==> [phase] rootfs staging (+3 Tier 0 .ko): $((T_STAGE_END - T_STAGE_START))s"
 
 # ---------------------------------------------------------------------------
-# Phase 4: Native multi-core deterministic SquashFS 1 MiB XZ/ARM + local FIT .pkgtb
+# Phase 4: Native multi-core deterministic SquashFS 1 MiB XZ/ARM + boot.itb repack + FIT .pkgtb
 # ---------------------------------------------------------------------------
 T_SQ_START=$(date +%s)
 python3 "$SRC_SNAP/asuswrt/release/src/router/singbox/squash-order.py" "$STAGE_ROOTFS" > "$SORT_FILE"
-env -u SOURCE_DATE_EPOCH /cache/bin/bt10-mksquashfs "$STAGE_ROOTFS" "$ROOTFS_IMG" \
+env -u SOURCE_DATE_EPOCH "$MKSQ_BIN" "$STAGE_ROOTFS" "$ROOTFS_IMG" \
     -noappend -all-root -reproducible \
     -mkfs-time "$SOURCE_DATE_EPOCH" -all-time "$SOURCE_DATE_EPOCH" -root-time "$SOURCE_DATE_EPOCH" \
     -comp xz -b 1M -Xbcj arm -always-use-fragments \
@@ -1031,7 +1625,246 @@ env -u SOURCE_DATE_EPOCH /cache/bin/bt10-mksquashfs "$STAGE_ROOTFS" "$ROOTFS_IMG
 T_SQ_END=$(date +%s)
 echo "==> [phase] native $(uname -m) bt10-mksquashfs (${NPROC} cores): $((T_SQ_END - T_SQ_START))s ($(stat -c%s "$ROOTFS_IMG") bytes)"
 
+# Phase 4b: Replace ONLY /images/kernel in boot.itb + deterministic RFC 8017 RSASSA-PSS-SHA256 FITS sign
 T_FIT_START=$(date +%s)
+BOOT_WORK="$BUILD_TMP/boot_repack"
+mkdir -p "$BOOT_WORK"
+dumpimage -T flat_dt -p 0 -o "$BOOT_WORK/atf.bin" "$BASELINE_DIR/boot.itb" >/dev/null
+dumpimage -T flat_dt -p 1 -o "$BOOT_WORK/uboot.bin" "$BASELINE_DIR/boot.itb" >/dev/null
+dumpimage -T flat_dt -p 2 -o "$BOOT_WORK/fdt_uboot.dtb" "$BASELINE_DIR/boot.itb" >/dev/null
+dumpimage -T flat_dt -p 4 -o "$BOOT_WORK/fdt_96766.dtb" "$BASELINE_DIR/boot.itb" >/dev/null
+dumpimage -T flat_dt -p 5 -o "$BOOT_WORK/fdt_BT10.dtb" "$BASELINE_DIR/boot.itb" >/dev/null
+
+cat > "$BOOT_WORK/boot.its" <<EOF
+/dts-v1/;
+
+/ {
+    description = "Simple image with ATF and optional OP-TEE support";
+    #address-cells = <1>;
+    ident_1 = "@(#) \$imageversion:  \$";
+    ident_2 = "@(#) \$imageversion:  \$";
+    ident_3 = "@(#) \$imgversion: 5.04L.04p3 \$";
+    ident_4 = "@(#) \$imgversion: 5.04L.04p3 \$";
+
+    images {
+        atf {
+            description = "ATF";
+            data = /incbin/("${BOOT_WORK}/atf.bin");
+            type = "firmware";
+            arch = "arm";
+            os = "arm-trusted-firmware";
+            compression = "none";
+            load = <0x00004000>;
+            entry = <0x00004000>;
+            hash-1 {
+                algo = "sha256";
+            };
+        };
+
+        uboot {
+            description = "U-Boot";
+            data = /incbin/("${BOOT_WORK}/uboot.bin");
+            os = "U-Boot";
+            arch = "arm";
+            compression = "none";
+            load = <0x01000000>;
+            entry = <0x01000000>;
+            hash-1 {
+                algo = "sha256";
+            };
+        };
+
+        fdt_uboot {
+            description = "dtb";
+            data = /incbin/("${BOOT_WORK}/fdt_uboot.dtb");
+            type = "flat_dt";
+            compression = "none";
+            hash-1 {
+                algo = "sha256";
+            };
+        };
+
+        kernel {
+            description = "Linux kernel";
+            data = /incbin/("${KERNEL_OUT}/vmlinux.bin.lzma");
+            type = "kernel";
+            os = "linux";
+            arch = "arm";
+            compression = "lzma";
+            load = <0x00108000>;
+            entry = <0x00108000>;
+            hash-1 {
+                algo = "sha256";
+            };
+        };
+
+        fdt_96766 {
+            description = "dtb";
+            data = /incbin/("${BOOT_WORK}/fdt_96766.dtb");
+            arch = "arm";
+            type = "flat_dt";
+            compression = "none";
+            hash-1 {
+                algo = "sha256";
+            };
+        };
+
+        fdt_BT10 {
+            description = "dtb";
+            data = /incbin/("${BOOT_WORK}/fdt_BT10.dtb");
+            arch = "arm";
+            type = "flat_dt";
+            compression = "none";
+            hash-1 {
+                algo = "sha256";
+            };
+        };
+    };
+
+    configurations {
+        default = "conf_uboot";
+
+        conf_uboot {
+            description = "BRCM 63xxx with uboot";
+            fdt = "fdt_uboot";
+            loadables = "atf", "uboot";
+        };
+
+        conf_linux {
+            description = "BRCM 63xxx linux";
+            kernel = "kernel";
+            fdt = "fdt_96766";
+        };
+
+        conf_lx_96766 {
+            description = "BRCM 63xxx linux";
+            kernel = "kernel";
+            fdt = "fdt_96766";
+        };
+
+        conf_ub_96766 {
+            description = "96766";
+            fdt = "fdt_96766";
+            loadables = "atf", "uboot";
+        };
+
+        conf_lx_BT10 {
+            description = "BRCM 63xxx linux";
+            kernel = "kernel";
+            fdt = "fdt_BT10";
+        };
+
+        conf_ub_BT10 {
+            description = "BT10";
+            fdt = "fdt_BT10";
+            loadables = "atf", "uboot";
+        };
+    };
+};
+EOF
+
+FIT_HDR_TOOL="${WORK_SRC}/asuswrt/release/src-rt-5.04behnd.4916/bootloaders/build/work/fit_header_tool"
+KROT_PEM="${WORK_SRC}/asuswrt/release/src-rt-5.04behnd.4916/targets/keys/demo/GEN3/Krot-fld.pem"
+BOOT_ITB="${BUILD_TMP}/boot.itb"
+
+mkimage -f "$BOOT_WORK/boot.its" -E "$BOOT_WORK/tmp_fit.itb" >/dev/null
+FITPAD_HEX=$(perl "$FIT_HDR_TOOL" --hex --pad 1280 "$BOOT_WORK/tmp_fit.itb")
+mkimage -p "$FITPAD_HEX" -f "$BOOT_WORK/boot.its" -E "$BOOT_ITB" >/dev/null
+
+# Deterministic RFC 8017 §8.1.1 RSASSA-PSS-SHA256 FITS signing (zero random salt drift!)
+python3 - "$BOOT_ITB" "$KROT_PEM" "$BOOT_WORK" <<'PYEOF'
+import hashlib
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+boot_path = Path(sys.argv[1])
+key_pem = Path(sys.argv[2])
+work_dir = Path(sys.argv[3])
+
+data = bytearray(boot_path.read_bytes())
+if data[:4] != b"\xd0\x0d\xfe\xed":
+    raise SystemExit("ERROR: boot.itb missing FDT magic")
+totalsize = struct.unpack(">I", data[4:8])[0]
+hdr = bytes(data[:totalsize])
+
+# Extract RSA modulus (n) and private exponent (d) via openssl rsa -text -noout
+txt = subprocess.check_output(["openssl", "rsa", "-in", str(key_pem), "-text", "-noout"], text=True, stderr=subprocess.DEVNULL)
+
+def parse_hex_block(label: str) -> int:
+    m = re.search(rf"{re.escape(label)}:\s*\n((?:\s+[0-9a-fA-F:]+\n)+)", txt)
+    if not m:
+        raise SystemExit(f"ERROR: failed parsing {label} from {key_pem}")
+    hex_str = re.sub(r"[^0-9a-fA-F]", "", m.group(1))
+    return int(hex_str, 16)
+
+n = parse_hex_block("modulus")
+d = parse_hex_block("privateExponent")
+mod_bits = n.bit_length()
+em_bits = mod_bits - 1
+em_len = (em_bits + 7) // 8
+if mod_bits != 2048 or em_len != 256:
+    raise SystemExit(f"ERROR: expected RSA-2048 key, got {mod_bits} bits")
+
+# RFC 8017 §8.1.1 EMSA-PSS-ENCODE with SHA-256, MGF1-SHA256, deterministic sLen=32
+m_hash = hashlib.sha256(hdr).digest()
+salt = hashlib.sha256(b"BT10-FITS-PSS-v1\x00" + m_hash).digest()
+h_len = 32
+s_len = 32
+m_prime = b"\x00" * 8 + m_hash + salt
+h = hashlib.sha256(m_prime).digest()
+ps = b"\x00" * (em_len - s_len - h_len - 2)
+db = ps + b"\x01" + salt
+db_len = em_len - h_len - 1
+
+def mgf1_sha256(seed: bytes, mask_len: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < mask_len:
+        out.extend(hashlib.sha256(seed + struct.pack(">I", counter)).digest())
+        counter += 1
+    return bytes(out[:mask_len])
+
+db_mask = mgf1_sha256(h, db_len)
+masked_db = bytearray(a ^ b for a, b in zip(db, db_mask))
+unused_bits = 8 * em_len - em_bits
+masked_db[0] &= (0xFF >> unused_bits)
+em = bytes(masked_db) + h + b"\xbc"
+
+em_int = int.from_bytes(em, "big")
+sig_int = pow(em_int, d, n)
+sig = sig_int.to_bytes(em_len, "big")
+
+# Write FITS magic (0x46495453 LE = b"STIF") + 256B signature at offset = totalsize
+if totalsize + 4 + len(sig) > len(data):
+    raise SystemExit("ERROR: boot.itb header pad too small for FITS signature")
+data[totalsize : totalsize + 4] = struct.pack("<I", 0x46495453)
+data[totalsize + 4 : totalsize + 4 + len(sig)] = sig
+boot_path.write_bytes(data)
+
+# Immediate cryptographic self-verify via openssl dgst -verify
+hdr_f = work_dir / "verify_hdr.bin"
+sig_f = work_dir / "verify_sig.bin"
+pub_f = work_dir / "krot_pub.pem"
+hdr_f.write_bytes(hdr)
+sig_f.write_bytes(sig)
+subprocess.run(["openssl", "rsa", "-in", str(key_pem), "-pubout", "-out", str(pub_f)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ver = subprocess.run(
+    [
+        "openssl", "dgst", "-verify", str(pub_f), "-sha256",
+        "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:-1",
+        "-signature", str(sig_f), str(hdr_f),
+    ],
+    capture_output=True,
+    text=True,
+)
+if ver.returncode != 0 or "Verified OK" not in ver.stdout:
+    raise SystemExit(f"ERROR: deterministic FITS signature self-verify failed: {ver.stdout} {ver.stderr}")
+print(f"==> [sign] boot.itb deterministic FITS RSA-2048 PSS-SHA256 Verified OK (totalsize=0x{totalsize:x}, size={len(data)} B)")
+PYEOF
+
 cat > "$OUTER_ITS" <<EOF
 /dts-v1/;
 
@@ -1043,7 +1876,7 @@ cat > "$OUTER_ITS" <<EOF
     images {
         bootfs_6766_a0+ {
             description = "bootfs";
-            data = /incbin/("${BASELINE_DIR}/boot.itb");
+            data = /incbin/("${BOOT_ITB}");
             type = "multi";
             compression = "none";
             hash-1 {
@@ -1079,7 +1912,7 @@ STAGED_PKGTB="${BUILD_TMP}/${PKGTB_NAME}.verified"
 mkimage -E -f "$OUTER_ITS" "$STAGED_PKGTB" >/dev/null
 PKGTB_BYTES=$(stat -c%s "$STAGED_PKGTB")
 T_FIT_END=$(date +%s)
-echo "==> [phase] outer FIT mkimage (local /tmp): $((T_FIT_END - T_FIT_START))s (${PKGTB_BYTES} bytes)"
+echo "==> [phase] boot.itb repack/FITS sign + outer FIT mkimage: $((T_FIT_END - T_FIT_START))s (${PKGTB_BYTES} bytes)"
 
 # ---------------------------------------------------------------------------
 # Phase 5: Secondary two-layer FIT + SquashFS + QEMU + Web verification (pre-publish)
@@ -1102,7 +1935,7 @@ if [[ $SKIP_VERIFY -eq 0 ]]; then
     dumpimage -l "$STAGED_PKGTB" >/dev/null
     dumpimage -T flat_dt -p 0 -o "$VERIFY_DIR/boot.itb" "$STAGED_PKGTB" >/dev/null
     dumpimage -T flat_dt -p 1 -o "$VERIFY_DIR/rootfs.img" "$STAGED_PKGTB" >/dev/null
-    cmp -s "$VERIFY_DIR/boot.itb" "$BASELINE_DIR/boot.itb"
+    cmp -s "$VERIFY_DIR/boot.itb" "$BOOT_ITB"
     cmp -s "$VERIFY_DIR/rootfs.img" "$ROOTFS_IMG"
 
     python3 - "$STAGED_PKGTB" "$VERIFY_DIR/boot.itb" "$VERIFY_DIR/rootfs.img" <<'PYEOF'
@@ -1153,8 +1986,9 @@ PYEOF
         awk '$2 != "0/0"' "$SQ_LIST" | head -n 20 >&2
         exit 1
     fi
-    if [[ "$NEW_ENTRIES" -ne "$BASE_ENTRIES" ]]; then
-        echo "ERROR: Entry count mismatch: got ${NEW_ENTRIES}, expected ${BASE_ENTRIES}" >&2
+    EXPECTED_ENTRIES=$((BASE_ENTRIES + 3))
+    if [[ "$NEW_ENTRIES" -ne "$EXPECTED_ENTRIES" ]]; then
+        echo "ERROR: Entry count mismatch: got ${NEW_ENTRIES}, expected ${EXPECTED_ENTRIES} (base ${BASE_ENTRIES} + 3 Tier 0 .ko)" >&2
         exit 1
     fi
 
@@ -1185,13 +2019,13 @@ PYEOF
         [[ "$(stat -c '%a' "$R/usr/sbin/$b")" == "500" ]]
     done
 
-    for sym in /proc/sys/net/core/netdev_budget /proc/sys/net/core/netdev_budget_usecs /proc/sys/net/core/netdev_max_backlog expected_count ext_busy; do
+    for sym in /proc/sys/net/core/netdev_budget /proc/sys/net/core/netdev_budget_usecs /proc/sys/net/core/netdev_max_backlog expected_count ext_busy /var/lock/bt10-tier0.lock tcp_bbr3 tcp_roccet sch_cake /proc/sys/net/ipv4/tcp_congestion_control; do
         grep -Fqa "$sym" "$R/sbin/rc" || { echo "ERROR: Missing '$sym' in unpacked /sbin/rc" >&2; exit 1; }
     done
     for sym in BT10_BH_SKIP /var/run/bt10-backhaul-qos.accel /proc/pktfwd_dhd/enable /proc/pktfwd_wl/enable "uplink dev=" bt10-bhq. fq_codel learning coverage; do
         grep -Fqa "$sym" "$R/usr/sbin/bt10-bhd" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-bhd" >&2; exit 1; }
     done
-    for sym in not-in-mlo CLIENTS_DELTA RADIO_RT PKTFWD ACS_RT WLPID_RT RT_THREAD RT_THREAD_SUMMARY; do
+    for sym in not-in-mlo CLIENTS_DELTA RADIO_RT PKTFWD ACS_RT WLPID_RT RT_THREAD RT_THREAD_SUMMARY KERNEL_TIER0 tcp_avail_cc tier0_mods; do
         grep -Fqa "$sym" "$R/usr/sbin/bt10-diag" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-diag" >&2; exit 1; }
     done
     grep -Fqa "ps_transition" "$R/usr/sbin/bt10-probe" || { echo "ERROR: Missing 'ps_transition' in unpacked /usr/sbin/bt10-probe" >&2; exit 1; }
@@ -22296,18 +23130,96 @@ PYEOF
     node "$SRC_SNAP/tools/test-bt10-menu.cjs" "$R/www" >/dev/null
     node "$SRC_SNAP/tools/test-bt10-wireless-diag.cjs" "$R/www" >/dev/null
 
+    # 8. Mandatory 4-gate KABI / 139 .ko / FIT+FITS / frozen redline blocker
+    KABI_REPORT="$VERIFY_DIR/kabi_guard.json"
+    python3 "$SRC_SNAP/tools/test-bt10-kabi-guard.py" \
+        --pkgtb "$STAGED_PKGTB" \
+        --baseline-boot-itb "$BASELINE_DIR/boot.itb" \
+        --baseline-rootfs "$BASELINE_DIR/rootfs-template" \
+        --vmlinux "$KERNEL_OUT/vmlinux" \
+        --module-symvers "$KERNEL_OUT/Module.symvers" \
+        --baseline-dwarf "$KABI_BASE_OBJ" \
+        --patched-dwarf "$KERNEL_OUT/kabi_patched.o" \
+        --repo-root "$WORK_SRC" \
+        --base-ref "$FROZEN_BASE_REF" \
+        --key-pem "$KROT_PEM" \
+        --toolchain-bin "$KTC_BIN" \
+        --source-mode "$SOURCE_MODE" \
+        --expected-kpatch "$KPATCH_TAG" \
+        --json-report "$KABI_REPORT"
+
+    # 9. Verify new Tier 0 user-space functions (lan.o + bt10_diag.o) stack frames < 512 B
+    python3 - "$OBJDUMP" "$SDK_ROUTER/rc/lan.o" "$SDK_ROUTER/rc/bt10_diag.o" <<'PYEOF'
+import re, subprocess, sys
+
+objdump = sys.argv[1]
+targets = {
+    sys.argv[2]: [
+        "bt10_init_tier0_net", "bt10_tier0_lock", "bt10_tier0_unlock",
+        "bt10_tier0_load_modules", "bt10_tier0_select_cc",
+        "bt10_tier0_read_file", "bt10_tier0_write_file", "bt10_tier0_cur_cc_is",
+    ],
+    sys.argv[3]: [
+        "kernel_tier0_snapshot", "tier0_read_proc", "tier0_extract_kpatch",
+        "tier0_read_kpatch", "tier0_read_cc", "tier0_read_avail_cc", "tier0_read_mods",
+    ],
+}
+for obj, funcs in targets.items():
+    out = subprocess.check_output([objdump, "-d", obj], text=True, errors="replace")
+    blocks = {}
+    cur = None
+    for line in out.splitlines():
+        m = re.match(r"^[0-9a-f]+\s+<([^>]+)>:", line)
+        if m:
+            cur = m.group(1)
+            blocks[cur] = []
+        elif cur:
+            blocks[cur].append(line)
+    for fn in funcs:
+        matched = [k for k in blocks if k == fn or k.startswith(fn + ".")]
+        if not matched:
+            raise SystemExit(f"ERROR: expected function {fn} not found in {obj}")
+        for k in matched:
+            frame = 0
+            for ln in blocks[k]:
+                sm = re.search(r"\bsub\s+sp,\s+sp,\s+#(0x[0-9a-fA-F]+|\d+)", ln)
+                if sm:
+                    frame += int(sm.group(1), 0)
+                pm = re.search(r"\bpush\s+\{([^}]+)\}", ln)
+                if pm:
+                    frame += 4 * (pm.group(1).count(",") + 1)
+            if frame >= 512:
+                raise SystemExit(f"ERROR: {k} stack frame {frame} B >= 512 B limit")
+            print(f"==> [gate] Tier 0 ARM32 stack frame OK: {k} = {frame} B (< 512 B)")
+PYEOF
+
+    if [[ -n "${BT10_CONTAINER_AUDIT_DIR:-}" && -d "${BT10_CONTAINER_AUDIT_DIR}" ]]; then
+        cp -f "$KABI_REPORT" "${BT10_CONTAINER_AUDIT_DIR}/kabi_guard.json"
+        cp -f "$KERNEL_OUT/vmlinux" "${BT10_CONTAINER_AUDIT_DIR}/vmlinux"
+        cp -f "$KERNEL_OUT/vmlinux.bin" "${BT10_CONTAINER_AUDIT_DIR}/vmlinux.bin"
+        cp -f "$KERNEL_OUT/vmlinux.bin.lzma" "${BT10_CONTAINER_AUDIT_DIR}/vmlinux.bin.lzma"
+        cp -f "$KERNEL_OUT/Module.symvers" "${BT10_CONTAINER_AUDIT_DIR}/Module.symvers"
+        cp -f "$KERNEL_OUT/tcp_bbr3.ko" "${BT10_CONTAINER_AUDIT_DIR}/tcp_bbr3.ko"
+        cp -f "$KERNEL_OUT/tcp_roccet.ko" "${BT10_CONTAINER_AUDIT_DIR}/tcp_roccet.ko"
+        cp -f "$KERNEL_OUT/sch_cake.ko" "${BT10_CONTAINER_AUDIT_DIR}/sch_cake.ko"
+        cp -f "$KABI_BASE_OBJ" "${BT10_CONTAINER_AUDIT_DIR}/kabi_baseline.o"
+        cp -f "$KERNEL_OUT/kabi_patched.o" "${BT10_CONTAINER_AUDIT_DIR}/kabi_patched.o"
+        cp -f "$SDK_ROUTER/rc/lan.o" "${BT10_CONTAINER_AUDIT_DIR}/lan.o"
+        cp -f "$SDK_ROUTER/rc/bt10_diag.o" "${BT10_CONTAINER_AUDIT_DIR}/bt10_diag.o"
+    fi
+
     T_VER_END=$(date +%s)
-    echo "==> [phase] unpack & verification (${NEW_ENTRIES} entries, 0 non-0/0, <64MiB, FIT hash-1 DTB match, 0 non-ASCII/BOM, QEMU ld, defaults, UI): $((T_VER_END - T_VER_START))s"
+    echo "==> [phase] unpack & verification (${NEW_ENTRIES} entries, 0 non-0/0, <64MiB, FIT hash-1 DTB match, KABI 4-gates PASS, 0 non-ASCII/BOM, QEMU ld, defaults, UI): $((T_VER_END - T_VER_START))s"
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 6: Atomic publish to /out (only reached after all verifications pass)
+# Phase 6: Atomic publish to $OUT_ROOT (only reached after all verifications pass)
 # ---------------------------------------------------------------------------
 PKGTB_SHA=$(sha256sum "$STAGED_PKGTB" | awk '{print $1}')
-OUT_PKGTB="/out/${PKGTB_NAME}"
-OUT_SHA="/out/${PKGTB_NAME}.sha256"
-OUT_TMP_PKGTB="/out/.${PKGTB_NAME}.tmp.$$"
-OUT_TMP_SHA="/out/.${PKGTB_NAME}.sha256.tmp.$$"
+OUT_PKGTB="${OUT_ROOT}/${PKGTB_NAME}"
+OUT_SHA="${OUT_ROOT}/${PKGTB_NAME}.sha256"
+OUT_TMP_PKGTB="${OUT_ROOT}/.${PKGTB_NAME}.tmp.$$"
+OUT_TMP_SHA="${OUT_ROOT}/.${PKGTB_NAME}.sha256.tmp.$$"
 
 cp -f "$STAGED_PKGTB" "$OUT_TMP_PKGTB"
 printf '%s  %s\n' "$PKGTB_SHA" "$PKGTB_NAME" > "$OUT_TMP_SHA"
@@ -22316,7 +23228,7 @@ OUT_TMP_PKGTB=""
 mv -f "$OUT_TMP_SHA" "$OUT_SHA"
 OUT_TMP_SHA=""
 
-(cd /out && sha256sum -c "${PKGTB_NAME}.sha256")
+(cd "$OUT_ROOT" && sha256sum -c "${PKGTB_NAME}.sha256")
 
 T_TOTAL_END=$(date +%s)
 echo "==================================================================="
@@ -22324,6 +23236,6 @@ echo "FAST BUILD COMPLETE: ${PKGTB_NAME}"
 echo "  Size:   ${PKGTB_BYTES} bytes (< ${MAX_PKGTB_BYTES})"
 echo "  SHA256: ${PKGTB_SHA}"
 echo "  Epoch:  ${SOURCE_DATE_EPOCH}"
-echo "  Total:  $((T_TOTAL_END - T_TOTAL_START))s (bootstrap $((T_BOOT_END - T_BOOT_START))s, sync $((T_SYNC_END - T_SYNC_START))s, compile $((T_COMP_END - T_COMP_START))s, stage $((T_STAGE_END - T_STAGE_START))s, squashfs $((T_SQ_END - T_SQ_START))s, mkimage $((T_FIT_END - T_FIT_START))s)"
+echo "  Total:  $((T_TOTAL_END - T_TOTAL_START))s (bootstrap $((T_BOOT_END - T_BOOT_START))s, sync $((T_SYNC_END - T_SYNC_START))s, compile $((T_COMP_END - T_COMP_START))s, kernel $((T_KERN_END - T_KERN_START))s, stage $((T_STAGE_END - T_STAGE_START))s, squashfs $((T_SQ_END - T_SQ_START))s, mkimage $((T_FIT_END - T_FIT_START))s)"
 echo "==================================================================="
 CONTAINER_EOF

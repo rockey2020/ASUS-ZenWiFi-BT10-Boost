@@ -1349,6 +1349,165 @@ static void iface_rt_snapshot(FILE *out)
     free(w);
 }
 
+static int tier0_char_ok(unsigned char c)
+{
+    return (c>='a' && c<='z') || (c>='A' && c<='Z') ||
+           (c>='0' && c<='9') || c=='_' || c=='-' || c=='.';
+}
+
+static ssize_t tier0_read_proc(const char *path,char *buf,size_t cap) __attribute__((noinline));
+static ssize_t tier0_read_proc(const char *path,char *buf,size_t cap)
+{
+    size_t total=0;
+    int fd;
+    if(!path || !buf || cap<2 || strstr(path,"pktfwd")) return -1;
+    do {
+        fd=open(path,O_RDONLY|O_CLOEXEC);
+    } while(fd<0 && errno==EINTR);
+    if(fd<0){ buf[0]=0; return -1; }
+    while(total<cap-1){
+        ssize_t n=read(fd,buf+total,(cap-1)-total);
+        if(n<0){
+            if(errno==EINTR) continue;
+            close(fd);
+            buf[0]=0;
+            return -1;
+        }
+        if(n==0) break;
+        total+=(size_t)n;
+    }
+    close(fd);
+    buf[total]=0;
+    return (ssize_t)total;
+}
+
+static int tier0_extract_kpatch(const char *src,char *dst,size_t cap) __attribute__((noinline));
+static int tier0_extract_kpatch(const char *src,char *dst,size_t cap)
+{
+    const char *p=src;
+    if(!src || !dst || cap<8) return 0;
+    while(*p){
+        const char *start;
+        size_t len, max_len=cap-1;
+        while(*p==' ' || *p=='\t' || *p=='\r' || *p=='\n') p++;
+        if(!*p) break;
+        start=p;
+        while(*p && *p!=' ' && *p!='\t' && *p!='\r' && *p!='\n') p++;
+        len=(size_t)(p-start);
+        if(len<=5 || memcmp(start,"bt10-",5)!=0) continue;
+        if(max_len>31) max_len=31;
+        size_t valid=0;
+        for(size_t i=0;i<len;i++){
+            if(!tier0_char_ok((unsigned char)start[i])){ valid=0; break; }
+            if(valid<max_len) dst[valid++]=start[i];
+        }
+        if(valid>5){
+            dst[valid]=0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void tier0_read_kpatch(const struct utsname *u,char dst[32]) __attribute__((noinline));
+static void tier0_read_kpatch(const struct utsname *u,char dst[32])
+{
+    char ver[256];
+    snprintf(dst,32,"stock");
+    if(tier0_read_proc("/proc/version",ver,sizeof(ver))>0 &&
+       tier0_extract_kpatch(ver,dst,32))
+        return;
+    if(u && tier0_extract_kpatch(u->version,dst,32))
+        return;
+    snprintf(dst,32,"stock");
+}
+
+static void tier0_read_cc(char dst[32]) __attribute__((noinline));
+static void tier0_read_cc(char dst[32])
+{
+    char raw[64];
+    size_t out_n=0;
+    snprintf(dst,32,"-");
+    if(tier0_read_proc("/proc/sys/net/ipv4/tcp_congestion_control",raw,sizeof(raw))<=0)
+        return;
+    const char *p=raw;
+    while(*p==' ' || *p=='\t' || *p=='\r' || *p=='\n') p++;
+    while(*p && *p!=' ' && *p!='\t' && *p!='\r' && *p!='\n' && out_n<31){
+        if(tier0_char_ok((unsigned char)*p))
+            dst[out_n++]=*p;
+        p++;
+    }
+    if(out_n>0) dst[out_n]=0;
+}
+
+static void tier0_read_avail_cc(char dst[97]) __attribute__((noinline));
+static void tier0_read_avail_cc(char dst[97])
+{
+    char raw[256];
+    size_t used=0;
+    snprintf(dst,97,"-");
+    if(tier0_read_proc("/proc/sys/net/ipv4/tcp_available_congestion_control",raw,sizeof(raw))<=0)
+        return;
+    const char *p=raw;
+    while(*p){
+        const char *tok_start;
+        size_t tlen=0, copied=0;
+        while(*p==' ' || *p=='\t' || *p=='\r' || *p=='\n') p++;
+        if(!*p) break;
+        tok_start=p;
+        while(*p && *p!=' ' && *p!='\t' && *p!='\r' && *p!='\n'){
+            if(tier0_char_ok((unsigned char)*p) && tlen<31)
+                tlen++;
+            p++;
+        }
+        if(!tlen) continue;
+        size_t need=(used?1:0)+tlen;
+        if(used+need>96) break;
+        if(used) dst[used++]=',';
+        for(const char *q=tok_start;q<p && copied<tlen;q++){
+            if(tier0_char_ok((unsigned char)*q)){
+                dst[used++]=*q;
+                copied++;
+            }
+        }
+    }
+    if(used>0) dst[used]=0;
+}
+
+static void tier0_read_mods(char dst[48]) __attribute__((noinline));
+static void tier0_read_mods(char dst[48])
+{
+    static const struct { const char *name; const char *path; } mods[]={
+        {"tcp_bbr3","/sys/module/tcp_bbr3"},
+        {"tcp_roccet","/sys/module/tcp_roccet"},
+        {"sch_cake","/sys/module/sch_cake"},
+    };
+    size_t used=0;
+    for(size_t i=0;i<sizeof(mods)/sizeof(mods[0]);i++){
+        if(access(mods[i].path,F_OK)!=0) continue;
+        size_t nlen=strlen(mods[i].name);
+        size_t need=(used?1:0)+nlen;
+        if(used+need>=48) break;
+        if(used) dst[used++]=',';
+        memcpy(dst+used,mods[i].name,nlen);
+        used+=nlen;
+    }
+    if(used>0) dst[used]=0;
+    else snprintf(dst,48,"none");
+}
+
+static void kernel_tier0_snapshot(FILE *out,const struct utsname *u) __attribute__((noinline));
+static void kernel_tier0_snapshot(FILE *out,const struct utsname *u)
+{
+    char kpatch[32], tcp_cc[32], avail[97], mods[48];
+    tier0_read_kpatch(u,kpatch);
+    tier0_read_cc(tcp_cc);
+    tier0_read_avail_cc(avail);
+    tier0_read_mods(mods);
+    fprintf(out,"KERNEL_TIER0 kpatch=%s tcp_cc=%s tcp_avail_cc=%s tier0_mods=%s\n",
+            kpatch,tcp_cc,avail,mods);
+}
+
 static void configuration(FILE *out)
 {
     static const char *const keys[]={
@@ -1369,10 +1528,12 @@ static void configuration(FILE *out)
     struct utsname u;
     char qdisc[32];
     int printk_con=proc_int("/proc/sys/kernel/printk");
+    int have_uname=(uname(&u)==0);
     proc_token("/proc/sys/net/core/default_qdisc",qdisc,sizeof(qdisc));
-    if(!uname(&u)) fprintf(out,"SYSTEM kernel=%s arch=%s printk_console=%d default_qdisc=%s\n",
+    if(have_uname) fprintf(out,"SYSTEM kernel=%s arch=%s printk_console=%d default_qdisc=%s\n",
                            u.release,u.machine,printk_con,qdisc);
     else fprintf(out,"SYSTEM printk_console=%d default_qdisc=%s\n",printk_con,qdisc);
+    kernel_tier0_snapshot(out,have_uname?&u:NULL);
     fprintf(out,"ACCEL archer_module=%d pktflow_module=%d module_presence_only=1\n",
             !access("/sys/module/archer",F_OK),!access("/sys/module/pktflow",F_OK));
     irq_snapshot(out,1);
