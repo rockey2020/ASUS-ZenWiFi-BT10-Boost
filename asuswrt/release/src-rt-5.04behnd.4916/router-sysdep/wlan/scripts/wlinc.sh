@@ -1532,16 +1532,23 @@ bt10_set_wifi_rps()
 
 bt10_set_cfs_nice()
 {
-    local pid="$1" nice_val="$2"
-    [ "${pid:-0}" -gt 0 ] || return 0
-    if type chrt >/dev/null 2>&1; then
-        chrt -o -p 0 "$pid" >/dev/null 2>&1 || true
-    fi
-    # BusyBox renice -n is a relative increment (would accumulate);
-    # pass absolute priority "$nice_val" -p so repeated calls stay idempotent.
-    if type renice >/dev/null 2>&1; then
-        renice "$nice_val" -p "$pid" >/dev/null 2>&1 || true
-    fi
+    local pids="$1"
+    local nice_val="$2"
+    local pid
+    for pid in $pids; do
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        [ "$pid" -gt 1 ] 2>/dev/null || continue
+        if type chrt >/dev/null 2>&1; then
+            chrt -o -p 0 "$pid" >/dev/null 2>&1 || true
+        fi
+        # BusyBox renice -n is a relative increment (would accumulate);
+        # pass absolute priority "$nice_val" -p so repeated calls stay idempotent.
+        if type renice >/dev/null 2>&1; then
+            renice "$nice_val" -p "$pid" >/dev/null 2>&1 || true
+        fi
+    done
 }
 
 # All SDK housekeeping processes:                      CPU0

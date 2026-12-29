@@ -137,6 +137,8 @@ def test_track1_wlif_bh_policy(work: Path, modes):
 #define BT10 1
 #define RTCONFIG_MLO 1
 #include <assert.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -290,7 +292,7 @@ int main(void) {{
     bt10_converge_bh_sta_policy();
     assert(g_sets == 0 && g_unsets == 0 && g_commits == 0);
 
-    /* 3. Token filtering edge cases: leading/middle wl2, preserve wl2.1, refuse empty result */
+    /* 3. Token filtering edge cases: leading/middle wl2, preserve wl2.1, only_wl2 & "wl2 wl2" -> "" */
     nvram_set("dpsr_wpasupp_ifnames", "wl2 wl0 wl1");
     bt10_converge_bh_sta_policy();
     assert(!strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), "wl0 wl1"));
@@ -299,10 +301,38 @@ int main(void) {{
     bt10_converge_bh_sta_policy();
     assert(!strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), "wl0 wl1 wl2.1"));
 
+    /* DEF-202621-002: only "wl2" / "  wl2  " / "wl2 wl2" clears to "" and stays idempotent */
+    nvram_set("dpsr_wpasupp_ifnames", "wl2");
+    g_sets = 0;
+    bt10_converge_bh_sta_policy();
+    assert(g_sets == 1 && !strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), ""));
+    g_sets = 0;
+    bt10_converge_bh_sta_policy();
+    assert(g_sets == 0 && !strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), ""));
+
     nvram_set("dpsr_wpasupp_ifnames", "  wl2  ");
     g_sets = 0;
     bt10_converge_bh_sta_policy();
-    assert(g_sets == 0 && !strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), "  wl2  "));
+    assert(g_sets == 1 && !strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), ""));
+
+    nvram_set("dpsr_wpasupp_ifnames", "wl2 wl2");
+    g_sets = 0;
+    bt10_converge_bh_sta_policy();
+    assert(g_sets == 1 && !strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), ""));
+
+    /* Symmetric recovery from "" when switching back to !want_2link (bt10_mlo_2g_bh=1) */
+    nvram_set("bt10_mlo_2g_bh", "1");
+    g_sets = g_unsets = g_commits = 0;
+    bt10_converge_bh_sta_policy();
+    assert(!strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), "wl0 wl1 wl2"));
+    assert(!strcmp(nvram_safe_get("sta_priority"), "6 2 2 1 5 1 3 1 2 0 4 1"));
+    assert(nvram_get("wl2_ap_scan") == NULL);
+    assert(g_commits == 0);
+    nvram_unset("bt10_mlo_2g_bh");
+    bt10_converge_bh_sta_policy();
+    assert(!strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), "wl0 wl1"));
+    assert(!strcmp(nvram_safe_get("sta_priority"), "6 2 2 1 5 1 3 1 2 0 4 0"));
+    assert(!strcmp(nvram_safe_get("wl2_ap_scan"), "0"));
 
     /* 4. Symmetric reversal when escape hatch bt10_mlo_2g_bh=1 */
     nvram_set("dpsr_wpasupp_ifnames", "wl0 wl1");
@@ -330,23 +360,60 @@ int main(void) {{
     assert(!strcmp(nvram_safe_get("dpsr_wpasupp_ifnames"), "wl0 wl1"));
     assert(g_sets == 0 && g_unsets == 0 && g_commits == 0);
 
-    /* 5. Malformed & oversized sta_priority / dpsr_wpasupp_ifnames fail closed */
+    /* 5. Malformed, integer-overflow, control-whitespace & oversized inputs fail closed (0 writes) */
     reset_nv();
     nvram_set("re_mode", "1");
     nvram_set("mld_enable", "1");
     nvram_set("wl_mlo_config", "0 1 -1 -1");
     const char *bad_sp[] = {{
+        "",
+        "   \t  ",
         "6 2 2 1 5 1 3 1 2 0 4 1 garbage",
         "6 2 2 1 5 1 3 1 2 0 4 1x",
+        "6 2 2 1 5 1 3 1 2 0 4 1abc",
+        "6 2a 2 1 2 0 4 1",
         "6 2 2 1 5 1 3 1 2 0 4",
+        "2 0 4 ",
+        "2 0",
+        "2",
+        "+ 0 4 1",
+        "- 0 4 1",
         "bad",
+        /* 3A P2-1 + DEF-202621-001: integer overflow (INT_MAX+1 / INT_MIN-1 / >64-bit) */
+        "2147483648 0 0 1 2 0 4 1",
+        "6 2147483648 2 1 2 0 4 1",
+        "2 0 4 2147483648",
+        "-2147483649 0 0 1 2 0 4 1",
+        "2 -2147483649 4 1",
+        "99999999999999999999 0 0 1 2 0 4 1",
+        "-99999999999999999999 0 0 1 2 0 4 1",
+        /* Control whitespace injection: \\n, \\r, \\v, \\f */
+        "\\n2 0 4 1",
+        "2\\n0 4 1",
+        "2 0\\r4 1",
+        "2 0 4\\v1",
+        "2 0 4 1\\f",
+        "6 2 2 1\\n2 0 4 1",
+        "6 2 2 1 \\r2 0 4 1",
+        "6 2 2 1 \\v2 0 4 1",
+        "6 2 2 1 \\f2 0 4 1",
+        "2 0 4 1\\n",
+        "2 0 4 1 \\r",
         NULL
     }};
     for (int i = 0; bad_sp[i]; i++) {{
         nvram_set("sta_priority", bad_sp[i]);
+        g_sets = 0;
         assert(bt10_rewrite_sta_priority_band(2, 0) == 0);
+        assert(g_sets == 0);
         assert(!strcmp(nvram_safe_get("sta_priority"), bad_sp[i]));
     }}
+    /* Exact INT_MAX / INT_MIN + tab delimiters remain valid */
+    nvram_set("sta_priority", "2147483647 -2147483648 0 1\\t2 0 4 1");
+    g_sets = 0;
+    assert(bt10_rewrite_sta_priority_band(2, 0) == 1);
+    assert(g_sets == 1);
+    assert(!strcmp(nvram_safe_get("sta_priority"), "2147483647 -2147483648 0 1 2 0 4 0"));
     char huge[200];
     memset(huge, 'a', sizeof(huge) - 1);
     huge[sizeof(huge) - 1] = '\\0';
@@ -618,7 +685,11 @@ enum re_case {
     RE_FAIL_BAD_MODE_AP,
     RE_FAIL_BAD_LINK_ADDR,
     RE_FAIL_NUM_LINKS_2,
-    RE_FAIL_FORWARDING
+    RE_FAIL_FORWARDING,
+    RE_FAIL_CORRUPT_ROOT_MLI_LINKID,   /* 3A P2-2: root->mli has unit=2 with link_id=9 (>=8) */
+    RE_FAIL_CORRUPT_ROOT_MLI_COLLIDE,  /* 3A P2-2: root->mli has unit=2 colliding link_id=0 */
+    RE_FAIL_CORRUPT_ROOT_MLI_DUP_UNIT, /* 3A P2-2: root->mli has duplicate unit=2 entries */
+    RE_FAIL_ASSOC_MASK_ZERO_EXCL       /* 3A P2-3: assoc_mask==0 blocks excl_nonmlo exemption */
 };
 static enum re_case g_case;
 
@@ -670,9 +741,14 @@ int wl_ioctl(char *dev, int cmd, void *buf, int len) {
     case WLC_GET_INSTANCE: *(int *)buf = u; return 0;
     case WLC_GET_AP: *(int *)buf = 1; return 0;
     case WLC_GET_BSSID:
-        if (u < 2) { *(bdr_mac *)buf = mk_mac((uint8_t)(0x60 + u)); return 0; }
+        if (u < 2) {
+            if (g_case == RE_FAIL_CORRUPT_ROOT_MLI_DUP_UNIT && u == 1) { memset(buf, 0, 6); return 0; }
+            *(bdr_mac *)buf = mk_mac((uint8_t)(0x60 + u));
+            return 0;
+        }
         if (g_case == RE_FAIL_SHADOW_ASSOC) { *(bdr_mac *)buf = mk_mac(0x62); return 0; }
-        if (g_case == RE_CLEAN_NL1_ASSOC_UNSUP || g_case == RE_FAIL_FORWARDING) { errno = EINVAL; return -EINVAL; }
+        if (g_case == RE_CLEAN_NL1_ASSOC_UNSUP || g_case == RE_FAIL_FORWARDING ||
+            g_case == RE_FAIL_ASSOC_MASK_ZERO_EXCL) { errno = EINVAL; return -EINVAL; }
         memset(buf, 0, 6);
         return 0;
     case WLC_GET_ASSOCLIST:
@@ -732,14 +808,50 @@ int wl_iovar_getbuf(char *dev, char *name, void *input, int size, void *out, int
                 m->mli[i].mode = WL_MLO_LINK_MODE_STA;
                 m->mli[i].link_addr = mk_mac((uint8_t)(0x10 + i));
             }
+            if (g_case == RE_FAIL_CORRUPT_ROOT_MLI_LINKID) {
+                m->num_links = 3;
+                m->mli[2].link_id = 9; /* corrupt link_id >= 8 */
+                m->mli[2].wlc_unit = 2;
+                m->mli[2].bsscfg_unit = 0;
+                m->mli[2].mode = WL_MLO_LINK_MODE_STA;
+                m->mli[2].link_addr = mk_mac(0x12);
+            } else if (g_case == RE_FAIL_CORRUPT_ROOT_MLI_COLLIDE) {
+                m->num_links = 3;
+                m->mli[2].link_id = 0; /* collides with unit 0 link_id=0 */
+                m->mli[2].wlc_unit = 2;
+                m->mli[2].bsscfg_unit = 0;
+                m->mli[2].mode = WL_MLO_LINK_MODE_STA;
+                m->mli[2].link_addr = mk_mac(0x12);
+            } else if (g_case == RE_FAIL_CORRUPT_ROOT_MLI_DUP_UNIT) {
+                if (u == 0) {
+                    m->num_links = 3;
+                    m->mli[1].link_id = 1; m->mli[1].wlc_unit = 2; m->mli[1].link_addr = mk_mac(0x12);
+                    m->mli[2].link_id = 2; m->mli[2].wlc_unit = 2; m->mli[2].link_addr = mk_mac(0x13);
+                } else {
+                    m->mlo_active = 0; m->num_links = 0; m->no_of_mlo_scb = 0;
+                    m->len = (uint16_t)offsetof(bdr_info, msi);
+                    return 0;
+                }
+            }
             m->no_of_mlo_scb = 1;
             m->msi[0].ea = mk_mac((uint8_t)(0x60 + u));
             m->msi[0].peer_mld_addr = mk_mac(0x50);
             m->msi[0].scb_link_id = (uint8_t)u;
-            m->msi[0].assoc_linkid_bmp = 0x03;
-            m->msi[0].active_link_map = 0x03;
+            m->msi[0].assoc_linkid_bmp = (g_case == RE_FAIL_CORRUPT_ROOT_MLI_DUP_UNIT) ? 0x01 : 0x03;
+            m->msi[0].active_link_map = m->msi[0].assoc_linkid_bmp;
             m->msi[0].aid = 0xc02b;
-            m->len = (uint16_t)(offsetof(bdr_info, msi) + sizeof(bdr_row));
+            if (g_case == RE_FAIL_ASSOC_MASK_ZERO_EXCL && u == 0) {
+                /* 3A P2-3: root->msi[] has conflicting assoc_linkid_bmp across peer_mld rows,
+                 * so dre_root_anchor() matches msi[0] (ea==wl0) while bdr_peer_assoc_mask() returns 0. */
+                m->no_of_mlo_scb = 2;
+                m->msi[1].ea = mk_mac(0x61);
+                m->msi[1].peer_mld_addr = mk_mac(0x50);
+                m->msi[1].scb_link_id = 1;
+                m->msi[1].assoc_linkid_bmp = 0x01;
+                m->msi[1].active_link_map = 0x01;
+                m->msi[1].aid = 0xc02b;
+            }
+            m->len = (uint16_t)(offsetof(bdr_info, msi) + m->no_of_mlo_scb * sizeof(bdr_row));
         } else {
             m->mld_unit = (g_case == RE_FAIL_SAME_MLD_UNIT) ? 0 : 254;
             m->mlo_active = (g_case == RE_FAIL_MLO_ACTIVE) ? 1 : 0;
@@ -787,7 +899,7 @@ static void init_re_sysnet(void) {
 
 int main(void) {
     init_re_sysnet();
-    for (int c = RE_CLEAN_NL1_ZERO; c <= RE_FAIL_FORWARDING; c++) {
+    for (int c = RE_CLEAN_NL1_ZERO; c <= RE_FAIL_ASSOC_MASK_ZERO_EXCL; c++) {
         g_case = (enum re_case)c;
         FILE *fp = tmpfile(); assert(fp);
         int rc = diag_re_snapshot(fp, 1);
@@ -802,10 +914,19 @@ int main(void) {
             if (c == RE_CLEAN_NL1_ASSOC_UNSUP)
                 assert(strstr(buf, "PARENT unit=2 status=not-in-mlo\n"));
         } else {
-            assert(rc != 0 || bdr.partial != 0);
+            assert(rc != 0 && bdr.partial == 1);
+            if (c >= RE_FAIL_CORRUPT_ROOT_MLI_LINKID) {
+                assert(bdr.not_in_mlo[2] == 0);
+                assert(!strstr(buf, "PARENT unit=2 status=not-in-mlo\n"));
+            }
+            if (c == RE_FAIL_CORRUPT_ROOT_MLI_LINKID ||
+                c == RE_FAIL_CORRUPT_ROOT_MLI_COLLIDE ||
+                c == RE_FAIL_CORRUPT_ROOT_MLI_DUP_UNIT) {
+                assert(!strstr(buf, "reason=excluded_non_mlo\n"));
+            }
         }
     }
-    puts("PASS Track 1 RE bt10_diag_re excluded_non_mlo positives + 9 fail-closed negatives");
+    puts("PASS Track 1 RE bt10_diag_re excluded_non_mlo positives + 13 fail-closed negatives (incl. P2-2/P2-3)");
     return 0;
 }
 """
@@ -860,28 +981,48 @@ def test_track2_wlinc_and_hooks(work: Path):
         "#!/bin/sh\nset -eu\n"
         + fn_match.group() + "\n"
         + """
-NICE_VAL=0
-POL="RR"
-chrt() { [ "$1" = "-o" ] && [ "$2" = "-p" ] && [ "$3" = "0" ] && POL="OTHER"; }
+LOG=""
+chrt() {
+    [ "$1" = "-o" ] && [ "$2" = "-p" ] && [ "$3" = "0" ] || exit 97
+    LOG="${LOG}chrt:$4;"
+}
 renice() {
     case "$1" in -n) echo "FORBIDDEN -n" >&2; exit 99 ;; esac
     [ "$2" = "-p" ] || exit 98
-    NICE_VAL="$1"
+    LOG="${LOG}renice:$1:$3;"
 }
 for want in -12 -10 -5; do
-    POL="RR"; NICE_VAL=0
+    LOG=""
     bt10_set_cfs_nice 1234 "$want"
-    [ "$POL" = "OTHER" ] && [ "$NICE_VAL" = "$want" ]
+    [ "$LOG" = "chrt:1234;renice:${want}:1234;" ]
     # Idempotency on 2nd call (must NOT accumulate)
+    LOG=""
     bt10_set_cfs_nice 1234 "$want"
-    [ "$POL" = "OTHER" ] && [ "$NICE_VAL" = "$want" ]
+    [ "$LOG" = "chrt:1234;renice:${want}:1234;" ]
 done
+# 3A P2-5 + DEF-202621-004: empty / whitespace / non-numeric / pid=0 / pid=1 -> 0 calls, 0 stderr
+for bad in "" "   " "abc" "0" "1" "-5" "12a" "1 0 abc"; do
+    LOG=""
+    bt10_set_cfs_nice "$bad" -10
+    [ -z "$LOG" ]
+done
+# Multi-PID splitting & mixed valid/invalid filtering
+LOG=""
+bt10_set_cfs_nice "123 456" -12
+[ "$LOG" = "chrt:123;renice:-12:123;chrt:456;renice:-12:456;" ]
+LOG=""
+bt10_set_cfs_nice "701 abc 702" -5
+[ "$LOG" = "chrt:701;renice:-5:701;chrt:702;renice:-5:702;" ]
+LOG=""
+bt10_set_cfs_nice "1 701 0 702" -10
+[ "$LOG" = "chrt:701;renice:-10:701;chrt:702;renice:-10:702;" ]
 """,
         encoding="utf-8",
     )
     sp.run(["sh", "-n", str(WLINC)], check=True)
-    sp.run(["sh", str(sh_test)], check=True)
-    print("PASS Track 2 wlinc.sh + lan.c/services.c hooks: bt10_set_cfs_nice (-12/-10/-5) idempotent, 5+1 C hooks")
+    rr = sp.run(["sh", str(sh_test)], capture_output=True, text=True, check=True)
+    assert rr.stderr == "", f"Unexpected stderr from bt10_set_cfs_nice: {rr.stderr!r}"
+    print("PASS Track 2 wlinc.sh + lan.c/services.c hooks: bt10_set_cfs_nice (-12/-10/-5, multi-PID, pid>1, 0 stderr), 5+1 C hooks")
 
 
 def test_track2_tune_rt_threads(work: Path, modes):
@@ -1189,18 +1330,21 @@ def test_track3_adguard_and_singbox(work: Path, modes):
     assert "bt10_dns_rc_busy()" in agh
     assert "bt10_sb_rc_busy()" in sb
 
-    # 1. bt10_adguard.c: delayed startup, early exit, SIGTERM clean exit, SIGKILL fallback, rc_service busy
+    # 1. bt10_adguard.c mocked: delayed startup, early exit (pid & ECHILD), ECHILD+alive race,
+    #    SIGTERM graceful exit under EINTR, SIGKILL bounded WNOHANG (incl. D-state), pid<=1 guard, rc_service busy
     agh_slice = slice_between(agh, "static int current_listeners(", "int bt10_adguard_exec(") + "\n" + agh[agh.index("void start_bt10_adguard("):]
     agh_code = f"""
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "bt10_doh.h"
 #define AGH_CREDENTIAL_DIR "t3_cred"
@@ -1216,8 +1360,13 @@ def test_track3_adguard_and_singbox(work: Path, modes):
 static int g_proxy = 0, g_sb_ready = 0, g_agh_pid = 0, g_polls = 0, g_notifies = 0;
 static int g_appear_on_poll = 0; /* >0: appear after N pids() polls */
 static int g_exit_on_wait = 0;   /* >0: waitpid returns pid on poll N */
-static int g_die_on_term = 0;    /* 1: SIGTERM exits child cleanly before SIGKILL */
-static int g_terms = 0, g_kills = 0, g_waits = 0, g_usleeps = 0;
+static int g_echild_on_wait = 0; /* >0: waitpid returns -1/ECHILD on poll N */
+static int g_echild_also_alive = 0;
+static int g_die_on_term_ms = -1; /* >=0: SIGTERM exits child after N ms */
+static int g_d_state = 0;        /* 1: waitpid always returns 0 even after SIGKILL */
+static int g_terms = 0, g_kills = 0, g_waits = 0, g_sleeps = 0, g_eintr_left = 0;
+static int g_clock_fail = 0;
+static uint64_t g_now_ms = 50000ULL, g_term_ms = 0ULL;
 static pid_t g_child = 7777;
 static const char *g_rc_service = "";
 
@@ -1258,34 +1407,70 @@ static int _eval(char **argv, char *path, int timeout, pid_t *pid) {{
 }}
 static pid_t mock_waitpid(pid_t pid, int *st, int opt) {{
     (void)st;
-    assert(pid == g_child);
+    assert(pid > 1 && pid == g_child);
+    assert((opt & WNOHANG) != 0); /* NEVER blocking waitpid(..., 0) */
     g_waits++;
+    if (g_echild_on_wait > 0 && g_waits >= g_echild_on_wait) {{
+        if (g_echild_also_alive) g_agh_pid = 9999;
+        errno = ECHILD;
+        return -1;
+    }}
     if (g_exit_on_wait > 0 && g_waits >= g_exit_on_wait) return pid;
-    if (g_die_on_term && g_terms > 0) return pid;
+    if (g_die_on_term_ms >= 0 && g_terms > 0 && g_now_ms >= g_term_ms + (uint64_t)g_die_on_term_ms) return pid;
+    if (g_d_state) return 0;
     if (g_kills > 0) return pid;
-    return (opt & WNOHANG) ? 0 : pid;
+    return 0;
 }}
 static int mock_kill(pid_t pid, int sig) {{
-    assert(pid == g_child);
-    if (sig == SIGTERM) g_terms++;
+    assert(pid > 1 && pid == g_child);
+    if (sig == SIGTERM) {{ g_terms++; g_term_ms = g_now_ms; }}
     else if (sig == SIGKILL) g_kills++;
     return 0;
 }}
-static int mock_usleep(useconds_t u) {{ (void)u; g_usleeps++; return 0; }}
+static int mock_clock_gettime(clockid_t clk, struct timespec *ts) {{
+    assert(clk == CLOCK_MONOTONIC);
+    if (g_clock_fail) {{ errno = EINVAL; return -1; }}
+    ts->tv_sec = (time_t)(g_now_ms / 1000ULL);
+    ts->tv_nsec = (long)((g_now_ms % 1000ULL) * 1000000ULL);
+    return 0;
+}}
+static int mock_nanosleep(const struct timespec *req, struct timespec *rem) {{
+    g_sleeps++;
+    uint64_t ms = (uint64_t)req->tv_sec * 1000ULL + (uint64_t)(req->tv_nsec / 1000000L);
+    if (g_eintr_left > 0 && ms > 3) {{
+        g_eintr_left--;
+        g_now_ms += 3;
+        if (rem) {{
+            uint64_t left = ms - 3;
+            rem->tv_sec = (time_t)(left / 1000ULL);
+            rem->tv_nsec = (long)((left % 1000ULL) * 1000000L);
+        }}
+        errno = EINTR;
+        return -1;
+    }}
+    g_now_ms += ms;
+    return 0;
+}}
 #define lstat owned_lstat
 #define waitpid mock_waitpid
 #define kill mock_kill
-#define usleep mock_usleep
+#define clock_gettime mock_clock_gettime
+#define nanosleep mock_nanosleep
 
 {agh_slice}
 
 static void reset_state(void) {{
-    g_agh_pid = g_polls = g_notifies = g_appear_on_poll = g_exit_on_wait = g_die_on_term = 0;
-    g_terms = g_kills = g_waits = g_usleeps = 0;
+    g_agh_pid = g_polls = g_notifies = g_appear_on_poll = g_exit_on_wait = 0;
+    g_echild_on_wait = g_echild_also_alive = g_d_state = g_clock_fail = 0;
+    g_die_on_term_ms = -1;
+    g_terms = g_kills = g_waits = g_sleeps = g_eintr_left = 0;
+    g_child = 7777;
     g_rc_service = "";
 }}
 
 int main(void) {{
+    uint64_t t0;
+
     /* 1. Delayed appearance on poll #5 succeeds & preserves BINDINGS/WAN_DNS_STAMP */
     reset_state();
     g_appear_on_poll = 5;
@@ -1293,25 +1478,61 @@ int main(void) {{
     assert(g_agh_pid == 9999 && g_terms == 0 && g_kills == 0);
     assert(access(BINDINGS, F_OK) == 0 && access(WAN_DNS_STAMP, F_OK) == 0);
 
-    /* 2. Early child exit: breaks immediately, 0 SIGTERM/SIGKILL, cleans BINDINGS/WAN_DNS_STAMP */
+    /* 2. Early child exit (wr==pid): breaks immediately, 0 SIGTERM/SIGKILL, cleans stamps */
     reset_state();
     g_exit_on_wait = 2;
+    t0 = g_now_ms;
     start_bt10_adguard();
-    assert(g_agh_pid == 0 && g_waits == 2 && g_terms == 0 && g_kills == 0);
+    assert(g_agh_pid == 0 && g_waits == 2 && g_terms == 0 && g_kills == 0 && g_now_ms - t0 == 20);
     assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
 
-    /* 3. Timeout with clean SIGTERM exit: sends SIGTERM, skips SIGKILL, cleans stamps */
+    /* 2b. Early child exit already reaped by handle_reap (ECHILD): instant cleanup (<30ms) */
     reset_state();
-    g_die_on_term = 1;
+    g_echild_on_wait = 1;
+    t0 = g_now_ms;
     start_bt10_adguard();
-    assert(g_terms == 1 && g_kills == 0 && g_usleeps == 101);
+    assert(g_agh_pid == 0 && g_waits == 1 && g_terms == 0 && g_kills == 0 && g_now_ms == t0);
     assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
 
-    /* 4. Timeout with hung child: SIGTERM -> 100ms -> SIGKILL + blocking waitpid, cleans stamps */
+    /* 2c. ECHILD race where AdGuardHome already launched before final pids() check */
     reset_state();
+    g_echild_on_wait = 1; g_echild_also_alive = 1;
     start_bt10_adguard();
-    assert(g_terms == 1 && g_kills == 1 && g_usleeps == 101);
+    assert(g_agh_pid == 9999 && g_waits == 1 && g_terms == 0 && g_kills == 0);
+    assert(access(BINDINGS, F_OK) == 0 && access(WAN_DNS_STAMP, F_OK) == 0);
+
+    /* 3. Timeout with graceful SIGTERM exit at 50ms under EINTR storm: skips SIGKILL */
+    reset_state();
+    g_die_on_term_ms = 50; g_eintr_left = 20;
+    t0 = g_now_ms;
+    start_bt10_adguard();
+    assert(g_terms == 1 && g_kills == 0 && g_eintr_left == 0 && g_now_ms - t0 == 2050);
     assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
+
+    /* 4. Timeout with hung child: SIGTERM -> 100ms -> SIGKILL + WNOHANG, cleans stamps */
+    reset_state();
+    t0 = g_now_ms;
+    start_bt10_adguard();
+    assert(g_terms == 1 && g_kills == 1 && g_now_ms - t0 == 2100);
+    assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
+
+    /* 4b. D-state child after SIGKILL: bounded 5x WNOHANG (no blocking hang!) */
+    reset_state();
+    g_d_state = 1;
+    t0 = g_now_ms;
+    start_bt10_adguard();
+    assert(g_terms == 1 && g_kills == 1 && g_now_ms - t0 == 2150);
+    assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
+
+    /* 4c. pid <= 1 guard: pid in {{0, 1, -1}} never calls waitpid() or kill() */
+    pid_t bad_pids[] = {{ 0, 1, -1 }};
+    for (int i = 0; i < 3; i++) {{
+        reset_state();
+        g_child = bad_pids[i];
+        start_bt10_adguard();
+        assert(g_waits == 0 && g_terms == 0 && g_kills == 0);
+        assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
+    }}
 
     /* 5. Watchdog rc_service race backoff */
     reset_state();
@@ -1321,12 +1542,224 @@ int main(void) {{
     g_rc_service = "restart_adguardhome"; check_bt10_adguard(); assert(g_notifies == 0);
     g_rc_service = "start_adguardhome"; check_bt10_adguard(); assert(g_notifies == 0);
     g_rc_service = "restart_firewall"; check_bt10_adguard(); assert(g_notifies == 1);
-    puts("PASS Track 3 bt10_adguard bounded wait + SIGTERM/SIGKILL + rc_service backoff");
+    puts("PASS Track 3 bt10_adguard mocked (ECHILD/EINTR/monotonic/WNOHANG/pid>1/rc_busy)");
     return 0;
 }}
 """
     for mode in modes:
         compile_and_run(work, "t3_adguard", agh_code, extra_cflags=[f"-I{RC}"], sanitizer_mode=mode)
+
+    # 1b. REAL-OS fork() + signal(SIGCHLD, handle_reap) + SIGCHLD storm + real nanosleep/clock_gettime probes!
+    agh_real_code = f"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "bt10_doh.h"
+#define AGH_CREDENTIAL_DIR "t3r_cred"
+#include "../adguardhome/credentials.h"
+#define SHARE "{ADGUARD}"
+#define WORK "t3r_agh"
+#define CONFIG WORK "/AdGuardHome.yaml"
+#define BINDINGS WORK "/listeners"
+#define ALIVE_FLAG "t3r_alive.flag"
+#define TERM_FLAG "t3r_term.flag"
+#ifndef LOG_ERR
+#define LOG_ERR 3
+#endif
+
+static volatile sig_atomic_t g_reap_hits = 0;
+static volatile sig_atomic_t g_child_got_term = 0;
+static int g_real_mode = 0; /* 1: immediate exit, 2: 350ms healthy, 3: 50ms SIGTERM graceful, 4: ignore SIGTERM -> SIGKILL */
+static pid_t g_last_forked = 0;
+
+static void handle_reap(int sig) {{
+    int saved = errno;
+    (void)sig;
+    g_reap_hits++;
+    while (waitpid(-1, NULL, WNOHANG) > 0) {{}}
+    errno = saved;
+}}
+
+static void child_term_handler(int sig) {{
+    (void)sig;
+    g_child_got_term = 1;
+}}
+
+static uint64_t real_now_ms(void) {{
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}}
+
+static int bt10_adguard_enabled(void) {{ return 1; }}
+static int sb_dns_mode(void) {{ return 0; }}
+static int bt10_singbox_dns_ready(void) {{ return 0; }}
+static int f_exists(const char *p) {{ return access(p, F_OK) == 0; }}
+static void syslog(int pri, const char *fmt, ...) {{ (void)pri; (void)fmt; }}
+static int nvram_match(const char *k, const char *v) {{ (void)k; (void)v; return 0; }}
+static const char *nvram_safe_get(const char *k) {{
+    if (!strcmp(k, "lan_ipaddr")) return "192.168.50.1";
+    if (!strcmp(k, "lan_netmask")) return "255.255.255.0";
+    return "";
+}}
+static int listeners(char *out, size_t sz) {{ return snprintf(out, sz, "[127.0.0.1]") < (int)sz ? 0 : -1; }}
+static void notify_rc(const char *s) {{ (void)s; }}
+static int pids(const char *name) {{
+    assert(!strcmp(name, "AdGuardHome"));
+    return access(ALIVE_FLAG, F_OK) == 0 ? 12345 : 0;
+}}
+static void killall_tk(const char *name) {{ (void)name; unlink(ALIVE_FLAG); }}
+static int owned_lstat(const char *p, struct stat *st) {{ if (lstat(p, st)) return -1; st->st_uid = 0; return 0; }}
+static int f_read_string(const char *f, char *out, size_t n) {{
+    FILE *fp = fopen(f, "r"); if (!fp) return -1;
+    size_t r = fread(out, 1, n - 1, fp); out[r] = 0; fclose(fp); return (int)r;
+}}
+static int f_write_string(const char *f, const char *s, int fl, int m) {{
+    (void)fl; FILE *fp = fopen(f, "w"); if (!fp) return -1;
+    fputs(s, fp); fclose(fp); chmod(f, (mode_t)m); return (int)strlen(s);
+}}
+static void child_sleep_ms(unsigned int ms) {{
+    struct timespec req, rem;
+    req.tv_sec = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&req, &rem) < 0 && errno == EINTR)
+        req = rem;
+}}
+static int _eval(char **argv, char *path, int timeout, pid_t *pid) {{
+    (void)argv; (void)path; (void)timeout;
+    pid_t c = fork();
+    assert(c >= 0);
+    if (c == 0) {{
+        signal(SIGCHLD, SIG_DFL);
+        if (g_real_mode == 1) {{
+            _exit(1);
+        }} else if (g_real_mode == 2) {{
+            child_sleep_ms(350);
+            int fd = open(ALIVE_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) close(fd);
+            _exit(0);
+        }} else if (g_real_mode == 3) {{
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = child_term_handler;
+            sigaction(SIGTERM, &sa, NULL);
+            while (!g_child_got_term) pause();
+            child_sleep_ms(50);
+            int fd = open(TERM_FLAG, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) {{
+                ssize_t w = write(fd, "TERM_GRACEFUL", 13);
+                (void)w;
+                close(fd);
+            }}
+            _exit(0);
+        }} else {{
+            signal(SIGTERM, SIG_IGN);
+            for (;;) pause();
+        }}
+    }}
+    g_last_forked = c;
+    if (pid) *pid = c;
+    return 0;
+}}
+#define lstat owned_lstat
+
+{agh_slice}
+
+static pid_t start_sigchld_storm(void) {{
+    pid_t parent = getpid();
+    pid_t storm = fork();
+    assert(storm >= 0);
+    if (storm == 0) {{
+        signal(SIGCHLD, SIG_DFL);
+        for (int i = 0; i < 600; i++) {{
+            if (kill(parent, SIGCHLD) < 0) _exit(0);
+            child_sleep_ms(5);
+        }}
+        _exit(0);
+    }}
+    return storm;
+}}
+
+static void stop_sigchld_storm(pid_t storm) {{
+    if (storm > 1) {{
+        kill(storm, SIGKILL);
+        for (int i = 0; i < 20; i++) {{
+            if (kill(storm, 0) < 0 && errno == ESRCH) break;
+            bt10_sleep_ms(5);
+        }}
+    }}
+}}
+
+int main(void) {{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_reap;
+    sa.sa_flags = 0; /* No SA_RESTART: exercise real EINTR on both nanosleep & waitpid */
+    assert(sigaction(SIGCHLD, &sa, NULL) == 0);
+
+    /* Probe 3: real fork() + handle_reap immediate child exit -> returns in <100ms (never 2000ms) */
+    unlink(ALIVE_FLAG); unlink(TERM_FLAG);
+    g_real_mode = 1;
+    uint64_t t0 = real_now_ms();
+    start_bt10_adguard();
+    uint64_t dt = real_now_ms() - t0;
+    assert(dt < 100);
+    assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
+
+    /* Probe 4a: high-frequency SIGCHLD storm + 350ms healthy startup -> 0 false kills */
+    unlink(ALIVE_FLAG); unlink(TERM_FLAG);
+    g_real_mode = 2;
+    g_reap_hits = 0;
+    pid_t storm = start_sigchld_storm();
+    t0 = real_now_ms();
+    start_bt10_adguard();
+    dt = real_now_ms() - t0;
+    stop_sigchld_storm(storm);
+    assert(g_reap_hits >= 10);
+    assert(dt >= 300 && dt < 1800);
+    assert(access(ALIVE_FLAG, F_OK) == 0 && access(BINDINGS, F_OK) == 0 && access(WAN_DNS_STAMP, F_OK) == 0);
+
+    /* Probe 4b: high-frequency SIGCHLD storm + 50ms graceful SIGTERM exit (no premature SIGKILL) */
+    unlink(ALIVE_FLAG); unlink(TERM_FLAG);
+    g_real_mode = 3;
+    g_reap_hits = 0;
+    storm = start_sigchld_storm();
+    t0 = real_now_ms();
+    start_bt10_adguard();
+    dt = real_now_ms() - t0;
+    stop_sigchld_storm(storm);
+    assert(g_reap_hits >= 50);
+    assert(dt >= 1950 && dt < 2600);
+    assert(access(TERM_FLAG, F_OK) == 0);
+    assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
+
+    /* Probe 5: real SIGTERM-ignoring child terminated via SIGKILL + bounded WNOHANG */
+    unlink(ALIVE_FLAG); unlink(TERM_FLAG);
+    g_real_mode = 4;
+    t0 = real_now_ms();
+    start_bt10_adguard();
+    dt = real_now_ms() - t0;
+    assert(dt >= 2050 && dt < 2800);
+    assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
+    for (int i = 0; i < 20 && kill(g_last_forked, 0) == 0; i++) bt10_sleep_ms(10);
+    assert(kill(g_last_forked, 0) < 0 && errno == ESRCH);
+
+    puts("PASS Track 3 REAL fork+handle_reap+SIGCHLD-storm (ECHILD<100ms, 350ms healthy, 50ms SIGTERM, SIGKILL)");
+    return 0;
+}}
+"""
+    for mode in modes:
+        compile_and_run(work, "t3_adguard_real", agh_real_code, extra_cflags=[f"-I{RC}"], sanitizer_mode=mode)
 
     # 2. bt10_singbox.c: bt10_sb_rc_busy (excludes adguardhome!), CORE_REQUEST guard,
     #    SB_RETRY write ok -> start_singbox, write fail -> restart_singbox, L1765 -> start_singbox

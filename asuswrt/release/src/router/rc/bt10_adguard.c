@@ -12,7 +12,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define SHARE "/usr/share/adguardhome"
 #define WORK  "/var/run/adguardhome"
@@ -502,6 +504,27 @@ void stop_bt10_adguard(void)
 		killall_tk("AdGuardHome");
 }
 
+static void bt10_sleep_ms(unsigned int ms)
+{
+	struct timespec req, rem;
+
+	req.tv_sec = (time_t)(ms / 1000u);
+	req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+	while (nanosleep(&req, &rem) < 0 && errno == EINTR)
+		req = rem;
+}
+
+static uint64_t bt10_mono_ms(void)
+{
+	struct timespec ts;
+	static uint64_t fallback_ms = 0;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0)
+		return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+	fallback_ms += 10ULL;
+	return fallback_ms;
+}
+
 /* Never change PID 1's group or exempt every uid 0 process from filtering. */
 int bt10_adguard_exec(void)
 {
@@ -525,7 +548,8 @@ void start_bt10_adguard(void)
 	static char *argv[] = { "/sbin/rc", "--bt10-adguard", NULL };
 	pid_t pid = 0;
 	char *state = NULL, *hosts, *wan_stamp = NULL;
-	int proxy, i, alive = 0, reaped = 0;
+	int proxy, iter, alive = 0;
+	uint64_t deadline;
 
 	if (!bt10_adguard_enabled())
 		return;
@@ -555,43 +579,73 @@ void start_bt10_adguard(void)
 	    f_write_string(WAN_DNS_STAMP, wan_stamp, 0, 0600) < 0 ||
 	    _eval(argv, NULL, 0, &pid))
 		goto error;
-	/* Bounded wait (100 * 20ms = 2.0s) for launcher exec -> AdGuardHome. */
-	for (i = 0; i < 100; ++i) {
-		pid_t wr;
+	/* Bounded 2.0s monotonic wait for launcher exec -> AdGuardHome. */
+	deadline = bt10_mono_ms() + 2000ULL;
+	for (iter = 0; iter < 500; ++iter) {
 		if (pids("AdGuardHome")) {
 			alive = 1;
 			break;
 		}
-		if (pid > 0) {
+		if (pid > 1) {
+			pid_t wr;
 			do {
+				errno = 0;
 				wr = waitpid(pid, NULL, WNOHANG);
 			} while (wr < 0 && errno == EINTR);
-			if (wr == pid) {
-				reaped = 1;
-				break;
+			if (wr == pid || (wr < 0 && errno == ECHILD)) {
+				pid = 0;
+				if (pids("AdGuardHome")) {
+					alive = 1;
+					break;
+				}
+				goto error;
 			}
 		}
-		usleep(20000);
+		if (bt10_mono_ms() >= deadline)
+			break;
+		bt10_sleep_ms(20);
 	}
 	if (!alive && pids("AdGuardHome"))
 		alive = 1;
 	if (!alive) {
-		if (pid > 0 && !reaped) {
+		if (pid > 1) {
 			pid_t wr;
 			do {
+				errno = 0;
 				wr = waitpid(pid, NULL, WNOHANG);
 			} while (wr < 0 && errno == EINTR);
-			if (wr == 0) {
+			if (wr == pid || (wr < 0 && errno == ECHILD)) {
+				pid = 0;
+			} else if (wr == 0) {
+				uint64_t grace_deadline;
 				kill(pid, SIGTERM);
-				usleep(100000);
-				do {
-					wr = waitpid(pid, NULL, WNOHANG);
-				} while (wr < 0 && errno == EINTR);
-				if (wr == 0) {
-					kill(pid, SIGKILL);
+				grace_deadline = bt10_mono_ms() + 100ULL;
+				for (iter = 0; iter < 50; ++iter) {
+					bt10_sleep_ms(10);
 					do {
-						wr = waitpid(pid, NULL, 0);
+						errno = 0;
+						wr = waitpid(pid, NULL, WNOHANG);
 					} while (wr < 0 && errno == EINTR);
+					if (wr == pid || (wr < 0 && errno == ECHILD)) {
+						pid = 0;
+						break;
+					}
+					if (bt10_mono_ms() >= grace_deadline)
+						break;
+				}
+				if (pid > 1) {
+					kill(pid, SIGKILL);
+					for (iter = 0; iter < 5; ++iter) {
+						do {
+							errno = 0;
+							wr = waitpid(pid, NULL, WNOHANG);
+						} while (wr < 0 && errno == EINTR);
+						if (wr == pid || (wr < 0 && errno == ECHILD)) {
+							pid = 0;
+							break;
+						}
+						bt10_sleep_ms(10);
+					}
 				}
 			}
 		}

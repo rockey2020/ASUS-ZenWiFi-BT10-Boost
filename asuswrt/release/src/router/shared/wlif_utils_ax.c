@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <signal.h>
@@ -3219,7 +3220,8 @@ wl_mloiovar_setint(char *ifname, char *iovar, char *subcmd, int val)
 
 /* Rewrite the `used` bit of `target_band` in space-separated 4-tuples
  * "<band> <idx> <prio> <used>" of NVRAM `sta_priority`. Fail closed on
- * malformed/truncated input without altering the existing value. */
+ * malformed, overflowing, control-whitespace, or truncated input without
+ * altering the existing value. */
 static int bt10_rewrite_sta_priority_band(int target_band, int target_used)
 {
 	const char *in = nvram_safe_get("sta_priority");
@@ -3232,28 +3234,44 @@ static int bt10_rewrite_sta_priority_band(int target_band, int target_used)
 		return 0;
 	p = in;
 	while (*p) {
-		int band = 0, idx = 0, prio = 0, used = 0, n = 0;
-		int wrote;
+		int vals[4];
+		int k, wrote;
 
 		while (*p == ' ' || *p == '\t')
 			p++;
 		if (!*p)
 			break;
-		if (sscanf(p, " %d %d %d %d%n", &band, &idx, &prio, &used, &n) != 4 || n <= 0)
+		for (k = 0; k < 4; k++) {
+			char *end = NULL;
+			long v;
+
+			if (k > 0) {
+				if (*p != ' ' && *p != '\t')
+					return 0;
+				while (*p == ' ' || *p == '\t')
+					p++;
+			}
+			if (!((*p >= '0' && *p <= '9') || *p == '-' || *p == '+'))
+				return 0;
+			errno = 0;
+			v = strtol(p, &end, 10);
+			if (errno != 0 || end == p || v < INT_MIN || v > INT_MAX)
+				return 0;
+			vals[k] = (int)v;
+			p = end;
+		}
+		if (*p != '\0' && *p != ' ' && *p != '\t')
 			return 0;
-		if (p[n] != '\0' && p[n] != ' ' && p[n] != '\t')
-			return 0;
-		if (band == target_band && used != target_used) {
-			used = target_used;
+		if (vals[0] == target_band && vals[3] != target_used) {
+			vals[3] = target_used;
 			modified = 1;
 		}
 		wrote = snprintf(out + pos, sizeof(out) - pos, "%s%d %d %d %d",
-		                 tuples ? " " : "", band, idx, prio, used);
+		                 tuples ? " " : "", vals[0], vals[1], vals[2], vals[3]);
 		if (wrote < 0 || (size_t)wrote >= sizeof(out) - pos)
 			return 0;
 		pos += (size_t)wrote;
 		tuples++;
-		p += n;
 	}
 	if (!tuples || !modified || strcmp(in, out) == 0)
 		return 0;
@@ -3261,8 +3279,8 @@ static int bt10_rewrite_sta_priority_band(int target_band, int target_used)
 }
 
 /* Remove exact whitespace-delimited token `drop_tok` from NVRAM `key` using a
- * writable stack copy (no -Wcast-qual). Never leaves leading/trailing spaces
- * and never overwrites with an empty string. */
+ * writable stack copy (no -Wcast-qual). Never leaves leading/trailing spaces;
+ * clears the value to "" if every token matched `drop_tok`. */
 static int bt10_filter_ifname_token(const char *key, const char *drop_tok)
 {
 	const char *in;
@@ -3290,7 +3308,8 @@ static int bt10_filter_ifname_token(const char *key, const char *drop_tok)
 			return 0;
 		pos += (size_t)wrote;
 	}
-	if (!removed || pos == 0 || strcmp(in, out) == 0)
+	out[pos] = '\0';
+	if (!removed || strcmp(in, out) == 0)
 		return 0;
 	return nvram_set(key, out) == 0 ? 1 : 0;
 }

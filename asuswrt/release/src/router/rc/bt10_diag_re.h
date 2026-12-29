@@ -207,6 +207,16 @@ static int dre_root_anchor(const struct dre_path *p,const bdr_mac *parent_mld,
     return 1;
 }
 
+static int dre_unit_in_mli(const wl_mlo_info_v1_t *m, int u)
+{
+    int lim;
+    if(!m || u<0) return 0;
+    lim=m->num_links<MAX_MLO_LINKS ? m->num_links : MAX_MLO_LINKS;
+    for(int i=0;i<lim;i++)
+        if(m->mli[i].wlc_unit==(unsigned)u) return 1;
+    return 0;
+}
+
 static int dre_root_link_id(const bdr_info *root,int u)
 {
     int id=-1;
@@ -278,7 +288,7 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
     int has_anchor=dre_root_anchor(p,parent_mld,&root,&assoc_mask,&s_star,&active_anchor,&aid_anchor);
     int uid=has_anchor ? dre_root_link_id(root,u) : -1;
     int is_nonmember=has_anchor && uid>=0 && !(assoc_mask & (1u << uid));
-    int is_excluded_nonmlo = has_anchor && uid<0 && m->mlo_active==0 &&
+    int is_excluded_nonmlo = has_anchor && uid<0 && !dre_unit_in_mli(root,u) && m->mlo_active==0 &&
         m->mld_unit!=root->mld_unit && m->no_of_mlo_scb==0 &&
         bdr_valid(&m->self_mld_addr) && !bdr_eq(&m->self_mld_addr,&root->self_mld_addr) &&
         (m->num_links==0 ||
@@ -674,7 +684,8 @@ static int diag_re_snapshot(FILE *out,int round)
             for(int u=0;u<3;u++){
                 if(u==p.primary || !(p.eligible&(1u<<u)) || (p.connected&(1u<<u))) continue;
                 int uid=dre_root_link_id(fb_root,u);
-                if(uid<0 || !(fb_assoc & (1u << uid)))
+                if((uid<0 && !dre_unit_in_mli(fb_root,u)) ||
+                   (uid>=0 && !(fb_assoc & (1u << uid))))
                     nonmember_units|=1u<<u;
             }
         }
@@ -737,7 +748,7 @@ static int diag_re_snapshot(FILE *out,int round)
                (p.forwarding&(1u<<u)) || !(p.msi_checked_empty&(1u<<u))) continue;
             int uid=bdr_link_id(u);
             const bdr_info *um=bdr.tab[u].m, *pm=bdr.tab[p.map].m;
-            int excl_nonmlo = uid<0 && um && pm && um->mlo_active==0 &&
+            int excl_nonmlo = uid<0 && pm && !dre_unit_in_mli(pm,u) && um && um->mlo_active==0 &&
                 um->mld_unit!=pm->mld_unit && um->no_of_mlo_scb==0 &&
                 bdr_valid(&um->self_mld_addr) &&
                 !bdr_eq(&um->self_mld_addr,&pm->self_mld_addr) &&
@@ -745,7 +756,7 @@ static int diag_re_snapshot(FILE *out,int round)
                  (um->num_links==1 && um->mli[0].wlc_unit==(unsigned)u &&
                   um->mli[0].bsscfg_unit==0 && um->mli[0].mode==WL_MLO_LINK_MODE_STA &&
                   bdr_eq(&um->mli[0].link_addr,&um->self_mld_addr)));
-            if((uid>=0 && assoc_mask && !(assoc_mask & (1u << uid))) || excl_nonmlo){
+            if(assoc_mask && ((uid>=0 && !(assoc_mask & (1u << uid))) || excl_nonmlo)){
                 p.bssid_err&=~(1u<<u);
                 bdr.not_in_mlo[u]=1;
                 fprintf(out,"PARENT unit=%d status=not-in-mlo\n",u);

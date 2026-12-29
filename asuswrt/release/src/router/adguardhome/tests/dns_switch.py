@@ -14,10 +14,12 @@ def fixture():
 #include <assert.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "bt10_doh.h"
 #define AGH_CREDENTIAL_DIR "profile"
@@ -36,9 +38,13 @@ def fixture():
 #define syslog(...) ((void)0)
 static int mode, ready, agh_running, pending, starts, rebooting, flip, bad_template, launch_error;
 static int ntp_ready, sync_writes;
-static int launch_mode; /* 0: immediate alive, 1: early exit, 2: hang timeout */
-static int waitpid_calls, kill_terms, kill_kills;
+static int launch_mode; /* 0: immediate alive, 1: early exit (pid), 2: hang->SIGKILL, 3: ECHILD early exit, 4: ECHILD+late alive, 5: SIGTERM graceful 50ms, 6: D-state after SIGKILL, 7: pid<=1 guard */
+static int waitpid_calls, kill_terms, kill_kills, nanosleep_calls, eintr_inject;
+static int mock_clock_fail;
+static uint64_t mock_now_ms = 10000;
 static pid_t last_child_pid;
+static pid_t forced_child_pid;
+static uint64_t term_sent_ms;
 static const char *rc_service_val = "";
 static int nvram_match(const char *key, const char *value) {
     assert(!strcmp(key, "ntp_ready") && !strcmp(value, "1"));
@@ -53,25 +59,56 @@ static const char *nvram_safe_get(const char *key) {
 static pid_t mock_waitpid(pid_t pid, int *status, int options) {
     (void)status;
     ++waitpid_calls;
-    assert(pid > 0 && pid == last_child_pid);
+    assert(pid > 1 && pid == last_child_pid);
+    assert((options & WNOHANG) != 0);
     if (launch_mode == 1) return pid;
+    if (launch_mode == 3) { errno = ECHILD; return -1; }
+    if (launch_mode == 4) { agh_running = 1; errno = ECHILD; return -1; }
+    if (launch_mode == 5) {
+        if (kill_terms > 0 && mock_now_ms >= term_sent_ms + 50) return pid;
+        return 0;
+    }
+    if (launch_mode == 6) return 0; /* D-state: never reaped even after SIGKILL */
     if (launch_mode == 2) {
         if (kill_kills > 0) return pid;
-        if (options & WNOHANG) return 0;
-        return pid;
+        return 0;
     }
     return 0;
 }
 static int mock_kill(pid_t pid, int sig) {
-    assert(pid > 0 && pid == last_child_pid);
-    if (sig == SIGTERM) ++kill_terms;
+    assert(pid > 1 && pid == last_child_pid);
+    if (sig == SIGTERM) { ++kill_terms; term_sent_ms = mock_now_ms; }
     else if (sig == SIGKILL) ++kill_kills;
     return 0;
 }
-static int mock_usleep(useconds_t usec) { (void)usec; return 0; }
+static int mock_clock_gettime(clockid_t clk, struct timespec *ts) {
+    assert(clk == CLOCK_MONOTONIC);
+    if (mock_clock_fail) { errno = EINVAL; return -1; }
+    ts->tv_sec = (time_t)(mock_now_ms / 1000ULL);
+    ts->tv_nsec = (long)((mock_now_ms % 1000ULL) * 1000000ULL);
+    return 0;
+}
+static int mock_nanosleep(const struct timespec *req, struct timespec *rem) {
+    ++nanosleep_calls;
+    uint64_t ms = (uint64_t)req->tv_sec * 1000ULL + (uint64_t)(req->tv_nsec / 1000000L);
+    if (eintr_inject > 0 && ms > 2) {
+        --eintr_inject;
+        mock_now_ms += 2;
+        if (rem) {
+            uint64_t left = ms - 2;
+            rem->tv_sec = (time_t)(left / 1000ULL);
+            rem->tv_nsec = (long)((left % 1000ULL) * 1000000L);
+        }
+        errno = EINTR;
+        return -1;
+    }
+    mock_now_ms += ms;
+    return 0;
+}
 #define waitpid mock_waitpid
 #define kill mock_kill
-#define usleep mock_usleep
+#define clock_gettime mock_clock_gettime
+#define nanosleep mock_nanosleep
 static const char *addresses = "[127.0.0.1, \"192.168.50.1\"]";
 static int listeners(char *out, size_t size) {
     return snprintf(out, size, "%s", addresses) < (int)size ? 0 : -1;
@@ -131,7 +168,7 @@ static int _eval(char **argv, char *path, int timeout, pid_t *pid) {
     }
     if (launch_error) return -1;
     ++starts;
-    last_child_pid = 4000 + starts;
+    last_child_pid = (launch_mode == 7) ? forced_child_pid : (4000 + starts);
     if (pid) *pid = last_child_pid;
     if (launch_mode == 0) agh_running = 1;
     return 0;
@@ -253,21 +290,81 @@ int main(void) {
 
     /* Bounded launcher wait: early child exit cleans BINDINGS & WAN_DNS_STAMP without SIGTERM */
     agh_running = 0;
-    launch_mode = 1; waitpid_calls = kill_terms = kill_kills = 0;
+    launch_mode = 1; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
     start_bt10_adguard();
     expect_stopped();
     assert(access(WAN_DNS_STAMP, F_OK) != 0);
-    assert(waitpid_calls == 1 && kill_terms == 0 && kill_kills == 0);
+    assert(waitpid_calls == 1 && kill_terms == 0 && kill_kills == 0 && nanosleep_calls == 0);
     puts("PASS early launcher exit cleans bindings without signaling reaped PID");
 
-    /* Bounded launcher wait: hung child receives SIGTERM -> SIGKILL + waitpid and cleans bindings */
-    launch_mode = 2; waitpid_calls = kill_terms = kill_kills = 0;
+    /* Early child exit already reaped by SIGCHLD handle_reap (ECHILD) -> instant exit */
+    agh_running = 0;
+    launch_mode = 3; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
+    uint64_t t0 = mock_now_ms;
     start_bt10_adguard();
     expect_stopped();
     assert(access(WAN_DNS_STAMP, F_OK) != 0);
-    assert(kill_terms == 1 && kill_kills == 1 && waitpid_calls >= 102);
+    assert(waitpid_calls == 1 && kill_terms == 0 && kill_kills == 0 && mock_now_ms == t0);
+    puts("PASS ECHILD from handle_reap triggers instant fail-closed cleanup");
+
+    /* ECHILD race where AdGuardHome came up before final pids() check -> succeeds */
+    agh_running = 0;
+    launch_mode = 4; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
+    start_bt10_adguard();
+    assert(agh_running == 1 && access(BINDINGS, F_OK) == 0 && access(WAN_DNS_STAMP, F_OK) == 0);
+    assert(waitpid_calls == 1 && kill_terms == 0 && kill_kills == 0);
+    puts("PASS ECHILD final pids() recheck preserves live daemon");
+
+    /* SIGTERM graceful exit at 50ms under EINTR storm skips SIGKILL */
+    agh_running = 0;
+    launch_mode = 5; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
+    eintr_inject = 15;
+    t0 = mock_now_ms;
+    start_bt10_adguard();
+    expect_stopped();
+    assert(kill_terms == 1 && kill_kills == 0 && eintr_inject == 0);
+    assert(mock_now_ms - t0 == 2050);
+    puts("PASS SIGTERM graceful exit at 50ms under EINTR skips SIGKILL");
+
+    /* Bounded launcher wait: hung child receives SIGTERM -> SIGKILL + WNOHANG and cleans bindings */
+    launch_mode = 2; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
+    t0 = mock_now_ms;
+    start_bt10_adguard();
+    expect_stopped();
+    assert(access(WAN_DNS_STAMP, F_OK) != 0);
+    assert(kill_terms == 1 && kill_kills == 1 && mock_now_ms - t0 == 2100);
+    puts("PASS hung launcher terminates via SIGTERM->SIGKILL (WNOHANG) and cleans bindings");
+
+    /* D-state child after SIGKILL: bounded 5x WNOHANG (no blocking waitpid) */
+    launch_mode = 6; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
+    t0 = mock_now_ms;
+    start_bt10_adguard();
+    expect_stopped();
+    assert(kill_terms == 1 && kill_kills == 1 && mock_now_ms - t0 == 2150);
+    puts("PASS D-state child after SIGKILL exits cleanly via bounded 5x WNOHANG");
+
+    /* pid <= 1 guard: pid in {0, 1, -1} must NEVER call waitpid() or kill() */
+    pid_t bad_pids[] = { 0, 1, -1 };
+    for (int i = 0; i < 3; ++i) {
+        agh_running = 0;
+        launch_mode = 7; forced_child_pid = bad_pids[i];
+        waitpid_calls = kill_terms = kill_kills = 0;
+        start_bt10_adguard();
+        expect_stopped();
+        assert(waitpid_calls == 0 && kill_terms == 0 && kill_kills == 0);
+    }
+    puts("PASS pid <= 1 guard prevents waitpid/kill on 0, 1, -1");
+
+    /* clock_gettime failure degrades monotonically without hanging */
+    agh_running = 0;
+    launch_mode = 2; mock_clock_fail = 1;
+    waitpid_calls = kill_terms = kill_kills = 0;
+    start_bt10_adguard();
+    expect_stopped();
+    assert(kill_terms == 1 && kill_kills == 1);
+    mock_clock_fail = 0;
     launch_mode = 0;
-    puts("PASS hung launcher terminates via SIGTERM->SIGKILL and cleans bindings");
+    puts("PASS clock_gettime failure degrades monotonically without hang");
 
     /* Watchdog rc_service race guard: singbox / sbcore / adguardhome suppress notification */
     agh_running = 0;
