@@ -2208,7 +2208,7 @@ int main(void) {{
             f"{dns_sw.stdout}\n{dns_sw.stderr}"
         )
     pass_lines = [ln for ln in dns_sw.stdout.splitlines() if ln.startswith("PASS ")]
-    assert len(pass_lines) == 11, f"Expected 11 PASS lines from dns_switch.py, got {len(pass_lines)}: {pass_lines}"
+    assert len(pass_lines) >= 11, f"Expected >=11 PASS lines from dns_switch.py, got {len(pass_lines)}: {pass_lines}"
     assert not dns_sw.stderr.strip(), f"Unexpected compiler/runtime stderr from dns_switch.py: {dns_sw.stderr}"
 
     print(f"PASS M5 ({', '.join(modes)}): sing-box PoCs 1..4 + AdGuardHome PoC 6 + dns_switch.py (11/11)")

@@ -585,16 +585,22 @@ static void bdr_emit_discover(int u, const struct bdr_disc *d)
 		bdr_put("SEARCH u=%d io_errors=%u invalid_or_short=%u wrong_EA=%u other=%u uncertain=%d\n",
 			u,d->errors,d->short_peer,d->wrong_ea,d->other,d->uncertain);
 	}
-	/* Two-phase adjudication for an unassociated non-member aux link
-	 * (e.g., standby 2.4 GHz on a healthy 2-link 6+5 GHz MLO node).
-	 * Never exempt if in assoc_mask, pap[u] is set, I/O error occurred,
-	 * or any stray MSI/associated STA exists for this MLD. */
+	/* Two-phase adjudication for an unassociated non-member aux link or an
+	 * excluded non-MLO radio on its own separate inactive MLD (e.g., 2.4 GHz
+	 * on a healthy 2-link 6+5 GHz MLO node). Never exempt if in assoc_mask,
+	 * pap[u] is set, I/O error occurred, any non-MLO STA is present on an
+	 * excluded radio (d->count > 0), or any stray MSI/associated STA exists. */
 	int sta_assoc = !s->rc && bdr_valid(&s->ea) && BDR_HAS(&s->v, peer_mld) &&
 		(s->v.aid & 0x3fff) && bdr_eq(&s->v.peer_mld, &bdr.mld) &&
 		(s->v.flags & WL_STA_ASSOC);
+	int unassoc_mli_link = bdr.tab[u].id>=0 && bdr.peer_assoc_mask &&
+		!(bdr.peer_assoc_mask & (1u << bdr.tab[u].id));
+	int excluded_radio = bdr.primary>=0 && bdr.tab[bdr.primary].m &&
+		!bdr_unit_in_mli(u) && bdr.tab[u].m &&
+		bdr.tab[u].m->mld_unit != bdr.tab[bdr.primary].m->mld_unit &&
+		!bdr.tab[u].m->mlo_active && d->count==0;
 	if (!sta_assoc && u!=bdr.primary &&
-	    bdr.tab[u].id>=0 && bdr.peer_assoc_mask &&
-	    !(bdr.peer_assoc_mask & (1u << bdr.tab[u].id)) &&
+	    (unassoc_mli_link || excluded_radio) &&
 	    bdr.has_pap && bdr_zero(&bdr.pap[u]) &&
 	    (bdr_zero(&bdr.cfg[u]) || bdr.defer_partial[u]) &&
 	    d->scan_lists && d->hits==0 && !d->uncertain &&

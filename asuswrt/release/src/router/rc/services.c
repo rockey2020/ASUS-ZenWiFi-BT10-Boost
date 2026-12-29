@@ -13162,6 +13162,10 @@ void stop_bt10_bh_qos(void)
 int
 start_services(void)
 {
+#ifdef BT10
+	/* Demote Broadcom rtpolicy auto ALL RT-promoted threads to high-weight CFS. */
+	bt10_tune_rt_threads();
+#endif
 	if(nvram_match("no_service", "1")) {
 		start_telnetd();
 		return 0;
@@ -20508,6 +20512,9 @@ retry_wps_enr:
 
 		if(action & RC_SERVICE_START) 
 		{
+#if defined(BT10) && defined(RTCONFIG_MLO)
+			bt10_converge_bh_sta_policy();
+#endif
 			start_hapd_wpasupp(2);	// skip hostapd
 		}
 	}
@@ -20523,6 +20530,9 @@ retry_wps_enr:
 		if (action & RC_SERVICE_START) 
 		{
 			if (!nvram_match("hapd_enable", "0")) {
+#if defined(BT10) && defined(RTCONFIG_MLO)
+				bt10_converge_bh_sta_policy();
+#endif
 				start_hapd_wpasupp(0);
 			}
 		}
@@ -22534,6 +22544,9 @@ void start_amas_wlcconnect(void)
 
 	killall("amas_wlcconnect", SIGTERM);
 
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 	_eval(amas_wlcconnect_argv, NULL, 0, &pid);
 	nvram_set_int("amas_wlcconnect_service_ready", 1);
 #endif /* RTCONFIG_SW_HW_AUTH */
@@ -22615,6 +22628,9 @@ void start_amas_status(void)
 
 	killall("amas_status", SIGTERM);
 
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 	_eval(amas_status_argv, NULL, 0, &pid);
 	nvram_set_int("amas_status_service_ready", 1);
 #endif /* RTCONFIG_SW_HW_AUTH */
@@ -22697,6 +22713,9 @@ void start_amas_bhctrl(void)
 
 	killall("amas_bhctrl", SIGTERM);
 
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 	_eval(amas_bhctrl_argv, NULL, 0, &pid);
 	nvram_set_int("amas_bhctrl_service_ready", 1);
 #endif /* RTCONFIG_SW_HW_AUTH */

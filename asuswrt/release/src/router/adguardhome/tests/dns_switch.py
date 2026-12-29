@@ -13,9 +13,11 @@ def fixture():
     code = r"""
 #include <assert.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "bt10_doh.h"
 #define AGH_CREDENTIAL_DIR "profile"
@@ -34,6 +36,10 @@ def fixture():
 #define syslog(...) ((void)0)
 static int mode, ready, agh_running, pending, starts, rebooting, flip, bad_template, launch_error;
 static int ntp_ready, sync_writes;
+static int launch_mode; /* 0: immediate alive, 1: early exit, 2: hang timeout */
+static int waitpid_calls, kill_terms, kill_kills;
+static pid_t last_child_pid;
+static const char *rc_service_val = "";
 static int nvram_match(const char *key, const char *value) {
     assert(!strcmp(key, "ntp_ready") && !strcmp(value, "1"));
     return ntp_ready;
@@ -41,8 +47,31 @@ static int nvram_match(const char *key, const char *value) {
 static const char *nvram_safe_get(const char *key) {
     if (!strcmp(key, "lan_ipaddr")) return "192.168.50.1";
     if (!strcmp(key, "lan_netmask")) return "255.255.255.0";
+    if (!strcmp(key, "rc_service")) return rc_service_val;
     return "";
 }
+static pid_t mock_waitpid(pid_t pid, int *status, int options) {
+    (void)status;
+    ++waitpid_calls;
+    assert(pid > 0 && pid == last_child_pid);
+    if (launch_mode == 1) return pid;
+    if (launch_mode == 2) {
+        if (kill_kills > 0) return pid;
+        if (options & WNOHANG) return 0;
+        return pid;
+    }
+    return 0;
+}
+static int mock_kill(pid_t pid, int sig) {
+    assert(pid > 0 && pid == last_child_pid);
+    if (sig == SIGTERM) ++kill_terms;
+    else if (sig == SIGKILL) ++kill_kills;
+    return 0;
+}
+static int mock_usleep(useconds_t usec) { (void)usec; return 0; }
+#define waitpid mock_waitpid
+#define kill mock_kill
+#define usleep mock_usleep
 static const char *addresses = "[127.0.0.1, \"192.168.50.1\"]";
 static int listeners(char *out, size_t size) {
     return snprintf(out, size, "%s", addresses) < (int)size ? 0 : -1;
@@ -102,7 +131,9 @@ static int _eval(char **argv, char *path, int timeout, pid_t *pid) {
     }
     if (launch_error) return -1;
     ++starts;
-    agh_running = 1;
+    last_child_pid = 4000 + starts;
+    if (pid) *pid = last_child_pid;
+    if (launch_mode == 0) agh_running = 1;
     return 0;
 }
 """
@@ -219,6 +250,35 @@ int main(void) {
     start_bt10_adguard();
     assert(agh_running && starts == 11 && sync_writes == 2);
     puts("PASS already synchronized clock signaled before launch");
+
+    /* Bounded launcher wait: early child exit cleans BINDINGS & WAN_DNS_STAMP without SIGTERM */
+    agh_running = 0;
+    launch_mode = 1; waitpid_calls = kill_terms = kill_kills = 0;
+    start_bt10_adguard();
+    expect_stopped();
+    assert(access(WAN_DNS_STAMP, F_OK) != 0);
+    assert(waitpid_calls == 1 && kill_terms == 0 && kill_kills == 0);
+    puts("PASS early launcher exit cleans bindings without signaling reaped PID");
+
+    /* Bounded launcher wait: hung child receives SIGTERM -> SIGKILL + waitpid and cleans bindings */
+    launch_mode = 2; waitpid_calls = kill_terms = kill_kills = 0;
+    start_bt10_adguard();
+    expect_stopped();
+    assert(access(WAN_DNS_STAMP, F_OK) != 0);
+    assert(kill_terms == 1 && kill_kills == 1 && waitpid_calls >= 102);
+    launch_mode = 0;
+    puts("PASS hung launcher terminates via SIGTERM->SIGKILL and cleans bindings");
+
+    /* Watchdog rc_service race guard: singbox / sbcore / adguardhome suppress notification */
+    agh_running = 0;
+    rc_service_val = "restart_singbox"; watchdog(0);
+    rc_service_val = "start_sbcore"; watchdog(0);
+    rc_service_val = "start_adguardhome"; watchdog(0);
+    rc_service_val = "restart_wireless"; watchdog(1);
+    assert(agh_running);
+    rc_service_val = "";
+    puts("PASS watchdog backs off during singbox/sbcore/adguardhome rc_service");
+
     rebooting = 1;
     agh_running = 0;
     watchdog(0);

@@ -3217,6 +3217,123 @@ wl_mloiovar_setint(char *ifname, char *iovar, char *subcmd, int val)
 		printf("[MLO_API][%s:(%d)] "fmt, __FUNCTION__, __LINE__, ##args); \
 	}
 
+/* Rewrite the `used` bit of `target_band` in space-separated 4-tuples
+ * "<band> <idx> <prio> <used>" of NVRAM `sta_priority`. Fail closed on
+ * malformed/truncated input without altering the existing value. */
+static int bt10_rewrite_sta_priority_band(int target_band, int target_used)
+{
+	const char *in = nvram_safe_get("sta_priority");
+	const char *p;
+	char out[128];
+	size_t pos = 0;
+	int tuples = 0, modified = 0;
+
+	if (!in || !*in)
+		return 0;
+	p = in;
+	while (*p) {
+		int band = 0, idx = 0, prio = 0, used = 0, n = 0;
+		int wrote;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (!*p)
+			break;
+		if (sscanf(p, " %d %d %d %d%n", &band, &idx, &prio, &used, &n) != 4 || n <= 0)
+			return 0;
+		if (p[n] != '\0' && p[n] != ' ' && p[n] != '\t')
+			return 0;
+		if (band == target_band && used != target_used) {
+			used = target_used;
+			modified = 1;
+		}
+		wrote = snprintf(out + pos, sizeof(out) - pos, "%s%d %d %d %d",
+		                 tuples ? " " : "", band, idx, prio, used);
+		if (wrote < 0 || (size_t)wrote >= sizeof(out) - pos)
+			return 0;
+		pos += (size_t)wrote;
+		tuples++;
+		p += n;
+	}
+	if (!tuples || !modified || strcmp(in, out) == 0)
+		return 0;
+	return nvram_set("sta_priority", out) == 0 ? 1 : 0;
+}
+
+/* Remove exact whitespace-delimited token `drop_tok` from NVRAM `key` using a
+ * writable stack copy (no -Wcast-qual). Never leaves leading/trailing spaces
+ * and never overwrites with an empty string. */
+static int bt10_filter_ifname_token(const char *key, const char *drop_tok)
+{
+	const char *in;
+	char copy[128], out[128];
+	char *p, *tok, *saveptr = NULL;
+	size_t pos = 0;
+	int removed = 0;
+
+	if (!key || !drop_tok || !*drop_tok)
+		return 0;
+	in = nvram_safe_get(key);
+	if (!in || !*in || strlen(in) >= sizeof(copy))
+		return 0;
+	strlcpy(copy, in, sizeof(copy));
+	out[0] = '\0';
+	for (p = copy; (tok = strtok_r(p, " \t", &saveptr)) != NULL; p = NULL) {
+		int wrote;
+
+		if (strcmp(tok, drop_tok) == 0) {
+			removed = 1;
+			continue;
+		}
+		wrote = snprintf(out + pos, sizeof(out) - pos, "%s%s", pos ? " " : "", tok);
+		if (wrote < 0 || (size_t)wrote >= sizeof(out) - pos)
+			return 0;
+		pos += (size_t)wrote;
+	}
+	if (!removed || pos == 0 || strcmp(in, out) == 0)
+		return 0;
+	return nvram_set(key, out) == 0 ? 1 : 0;
+}
+
+/* BT10 RE pure-RAM idempotent backhaul STA policy convergence:
+ * When 6G+5G 2-link MLO backhaul is active on RE, exclude 2.4 GHz (wl2) from
+ * sta_priority / dpsr_wpasupp_ifnames and disable wl2_ap_scan so closed-source
+ * amas_bhctrl / wpa_supplicant never brings up a shadow non-MLO wds2.0.1 link.
+ * Never touches CAP (re_mode!=1), never calls nvram_commit(), and never alters
+ * sta_ifnames / sta_phy_ifnames. Symmetrically reversible when 2-link is off. */
+void bt10_converge_bh_sta_policy(void)
+{
+	int want_2link;
+
+	if (get_model() != MODEL_BT10 ||
+	    nvram_match("restore_defaults", "1") ||
+	    nvram_get_int("re_mode") != 1)
+		return;
+
+	want_2link = !nvram_match("bt10_mlo_2g_bh", "1") &&
+	             nvram_get_int("mld_enable") == 1 &&
+	             nvram_match("wl_mlo_config", "0 1 -1 -1");
+
+	if (want_2link) {
+		(void)bt10_rewrite_sta_priority_band(2, 0);
+		(void)bt10_filter_ifname_token("dpsr_wpasupp_ifnames", "wl2");
+		if (!nvram_match("wl2_ap_scan", "0"))
+			(void)nvram_set("wl2_ap_scan", "0");
+	} else {
+		(void)bt10_rewrite_sta_priority_band(2, 1);
+		if (dpsr_mode()) {
+			const char *dpsr = nvram_safe_get("dpsr_wpasupp_ifnames");
+			const char *wl_ifs = nvram_safe_get("wl_ifnames");
+			if (*wl_ifs && !find_in_list(dpsr, "wl2") &&
+			    find_in_list(wl_ifs, "wl2") &&
+			    strcmp(dpsr, wl_ifs) != 0)
+				(void)nvram_set("dpsr_wpasupp_ifnames", wl_ifs);
+		}
+		if (nvram_match("wl2_ap_scan", "0"))
+			(void)nvram_unset("wl2_ap_scan");
+	}
+}
+
 /* BT10: deterministically lock MLO backhaul to 6 GHz + 5 GHz (wl0 + wl1,
  * assoc=0x03) before insmod hnd, eliminating 2.4 GHz (wl2) from MLO while
  * preserving wl2 fronthaul APs and non-MLO 2.4G failover. Escape hatch:
@@ -3239,6 +3356,9 @@ static int bt10_converge_mlo_config(const char *group, const char *subunit)
 			changed = 1;
 		if (nvram_match("mlo_bh_band", "18") &&
 		    nvram_set("mlo_bh_band", "19") == 0)
+			changed = 1;
+		if (nvram_match("mld0_numlinks", "2") &&
+		    nvram_set("mld0_numlinks", "3") == 0)
 			changed = 1;
 		return changed;
 	}
@@ -3341,6 +3461,10 @@ int wl_mlo_config_sort(char *group, char *subunit)
 	MLO_API_DBG("After sorting wl_mlo_config MLD%s group is [%s] \n", group, if_append);
 	if (mlo_changed)
 		nvram_commit();
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	if (group && subunit && !strcmp(group, "0") && !strcmp(subunit, "0"))
+		bt10_converge_bh_sta_policy();
+#endif
 
 	return 1;
 }

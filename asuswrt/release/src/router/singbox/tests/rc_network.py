@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
         flags = sp.check_output(['pkg-config', '--cflags', '--libs', 'json-c'], text=True)
     run('cc', '-Wall', '-Werror', '-Wno-sign-compare', '-I', HERE, '-I', SOURCE.parent / 'rc',
         f'-DSB_ROOT="{work}"', f'-DSB_BINARY="{binary}"', '-x', 'c', '-', '-x', 'none', SOURCE / 'config.c',
-        *shlex.split(flags), "-lssl", "-lcrypto", '-o', work / 'controller', input=code, text=True)
+        *shlex.split(flags), "-lssl", "-lcrypto", "-lz", '-o', work / 'controller', input=code, text=True)
 
 
 def peer(stack, name, subnet):
@@ -289,7 +289,7 @@ def main(work, original):
             ('iptables','-t','mangle','-F'),
         ]:
             run(*command)
-            assert rc('check') == 'restart_singbox', command
+            assert rc('check') == 'start_singbox', command
             rc('start')
             assert not rc('check') and rc('pid'), command
             for family in ('-4','-6'):
@@ -300,11 +300,14 @@ def main(work, original):
         pid = rc('pid')
         os.kill(int(pid), signal.SIGKILL)
         time.sleep(.2)
-        assert rc('check') == 'restart_singbox'
+        assert not rc('check', RC_SERVICE='restart_singbox')
+        assert not rc('check', RC_SERVICE='start_sbcore')
+        assert rc('check', RC_SERVICE='start_adguardhome') == 'start_singbox'
+        assert rc('check') == 'start_singbox'
         rc('start')
         assert rc('pid') != pid and rc('pid')
         save('mixed')
-        assert rc('check') == 'restart_singbox'
+        assert rc('check') == 'start_singbox'
         rc('start')
         assert MARK+'TP' not in view()
         check(lan, LAN,7890,'mixed')
@@ -338,7 +341,7 @@ def main(work, original):
         def devices(exceptions):
             policy = dict(enabled=False, fallback=-1, rules=[], bypass=exceptions)
             server_api(1, action='routing', routing=policy, revision=server_api()['revision'])
-            assert rc('check') == 'restart_singbox'
+            assert rc('check') == 'start_singbox'
             rc('start')
             assert rc('pid') and not rc('check')
         def paths(enabled):
@@ -369,7 +372,7 @@ def main(work, original):
         devices([mac, alias] + [f'02:11:22:33:44:{i:02X}' for i in range(62)])
         paths(False)
         rc('/tmp/filter_rules', FAIL_RESTORE='1')
-        assert not rc('pid') and rc('check') == 'restart_singbox'
+        assert not rc('pid') and rc('check') == 'start_singbox'
         rc('start')
         paths(False)
         devices([])
@@ -383,7 +386,7 @@ def main(work, original):
         check(lan, LAN, 7890, 'blocked')
         for chain in ('BT10_SB_IN', 'BT10_SB_ACL'):
             run('iptables', '-F', chain)
-            assert rc('check') == 'restart_singbox', chain
+            assert rc('check') == 'start_singbox', chain
             rc('start')
             assert rc('pid') and not rc('check'), chain
             check(lan, LAN, 7890, 'blocked')

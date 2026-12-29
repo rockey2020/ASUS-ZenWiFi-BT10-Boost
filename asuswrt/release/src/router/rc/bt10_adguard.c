@@ -8,7 +8,9 @@
 #include "../adguardhome/credentials.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <stdlib.h>
 
@@ -521,9 +523,9 @@ int bt10_adguard_exec(void)
 void start_bt10_adguard(void)
 {
 	static char *argv[] = { "/sbin/rc", "--bt10-adguard", NULL };
-	static pid_t pid;
+	pid_t pid = 0;
 	char *state = NULL, *hosts, *wan_stamp = NULL;
-	int proxy;
+	int proxy, i, alive = 0, reaped = 0;
 
 	if (!bt10_adguard_enabled())
 		return;
@@ -553,6 +555,48 @@ void start_bt10_adguard(void)
 	    f_write_string(WAN_DNS_STAMP, wan_stamp, 0, 0600) < 0 ||
 	    _eval(argv, NULL, 0, &pid))
 		goto error;
+	/* Bounded wait (100 * 20ms = 2.0s) for launcher exec -> AdGuardHome. */
+	for (i = 0; i < 100; ++i) {
+		pid_t wr;
+		if (pids("AdGuardHome")) {
+			alive = 1;
+			break;
+		}
+		if (pid > 0) {
+			do {
+				wr = waitpid(pid, NULL, WNOHANG);
+			} while (wr < 0 && errno == EINTR);
+			if (wr == pid) {
+				reaped = 1;
+				break;
+			}
+		}
+		usleep(20000);
+	}
+	if (!alive && pids("AdGuardHome"))
+		alive = 1;
+	if (!alive) {
+		if (pid > 0 && !reaped) {
+			pid_t wr;
+			do {
+				wr = waitpid(pid, NULL, WNOHANG);
+			} while (wr < 0 && errno == EINTR);
+			if (wr == 0) {
+				kill(pid, SIGTERM);
+				usleep(100000);
+				do {
+					wr = waitpid(pid, NULL, WNOHANG);
+				} while (wr < 0 && errno == EINTR);
+				if (wr == 0) {
+					kill(pid, SIGKILL);
+					do {
+						wr = waitpid(pid, NULL, 0);
+					} while (wr < 0 && errno == EINTR);
+				}
+			}
+		}
+		goto error;
+	}
 	free(state);
 	return;
 error:
@@ -562,11 +606,22 @@ error:
 	syslog(LOG_ERR, "AdGuard Home failed to start. DNS remains local.");
 }
 
+static int bt10_dns_rc_busy(void)
+{
+	const char *svc = nvram_safe_get("rc_service");
+
+	return svc && *svc &&
+	       (strstr(svc, "singbox") != NULL ||
+	        strstr(svc, "sbcore") != NULL ||
+	        strstr(svc, "adguardhome") != NULL);
+}
+
 /* The watchdog also notices IPv6 prefix or guest network changes. */
 void check_bt10_adguard(void)
 {
 	char *hosts;
 	if (!bt10_adguard_enabled() || f_exists("/tmp/reboot")) return;
+	if (bt10_dns_rc_busy()) return;
 	int proxy=sb_dns_mode(), live=pids("AdGuardHome");
 	if (live) note_clock_sync();
 	if (proxy<0 || (proxy && !bt10_singbox_dns_ready())) {

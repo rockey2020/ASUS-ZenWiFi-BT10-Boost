@@ -673,23 +673,118 @@ static void bt10_restore_default_sched_rt(void)
 #define BT10_PROC_ROOT "/proc"
 #endif
 
-static int bt10_is_dhd_rxf_comm(const char *comm)
+static int bt10_is_digits_only(const char *s)
 {
-	const char *p;
-
-	if (!comm || strncmp(comm, "dhd", 3) != 0)
+	if (!s || *s < '0' || *s > '9')
 		return 0;
-	p = comm + 3;
-	while (*p >= '0' && *p <= '9')
-		p++;
-	return strcmp(p, "_rxf") == 0;
+	while (*s >= '0' && *s <= '9')
+		s++;
+	return *s == '\0';
 }
 
-/* dhd.ko spawns dhd0_rxf at SCHED_FIFO 1 and runs netif_rx_ni() inline.
- * Demote matching dhd*_rxf / dhd_rxf kernel threads to SCHED_OTHER nice -10
- * so inline softirq work is never charged against CPU1's RT budget while
- * keeping high CFS weight and allowing dhd0_dpc (SCHED_RR 5) to preempt it. */
-static void bt10_demote_dhd_rxf(void)
+static int bt10_match_prefix_digits_suffix(const char *comm, const char *prefix, const char *suffix)
+{
+	size_t plen = strlen(prefix);
+	const char *p;
+
+	if (strncmp(comm, prefix, plen) != 0)
+		return 0;
+	p = comm + plen;
+	if (*p < '0' || *p > '9')
+		return 0;
+	while (*p >= '0' && *p <= '9')
+		p++;
+	return strcmp(p, suffix) == 0;
+}
+
+/* Return negative CFS nice target for allowlisted Broadcom/wireless RT-prone
+ * threads, or +1 when untouched (never touch migration/N, irq/N, button,
+ * bcmsw_recycle, sing-box, AdGuardHome, or dhdN_dpc). */
+static int bt10_rt_target_nice(const char *comm)
+{
+	if (!comm || !*comm)
+		return 1;
+	/* Tier -15: softirq & skb_free_task */
+	if ((strncmp(comm, "ksoftirqd/", 10) == 0 && bt10_is_digits_only(comm + 10)) ||
+	    strcmp(comm, "skb_free_task") == 0)
+		return -15;
+	/* Tier -14: Ethernet RX */
+	if (strcmp(comm, "bcmsw_rx") == 0)
+		return -14;
+	/* Tier -12: primary WLAN/Crossbow FWQ & TCP/GSO offload */
+	if (bt10_match_prefix_digits_suffix(comm, "wl", "-kthrd") ||
+	    bt10_match_prefix_digits_suffix(comm, "xbow_wlan_", "_fwq") ||
+	    strcmp(comm, "xbow_gdx_fwq") == 0 ||
+	    strcmp(comm, "bcm_tcp_task") == 0 ||
+	    (strncmp(comm, "sw_gso_", 7) == 0 && bt10_is_digits_only(comm + 7)))
+		return -12;
+	/* Tier -10: WLAN scheduler, Crossbow STQ, BPM monitor, DHD RXF */
+	if (bt10_match_prefix_digits_suffix(comm, "wl", "-scheduler") ||
+	    bt10_match_prefix_digits_suffix(comm, "xbow_wlan_", "_stq") ||
+	    strcmp(comm, "xbow_gdx_stq") == 0 ||
+	    strcmp(comm, "bpm_monitor") == 0 ||
+	    strcmp(comm, "dhd_rxf") == 0 ||
+	    bt10_match_prefix_digits_suffix(comm, "dhd", "_rxf"))
+		return -10;
+	/* Tier -5: WLAN AVS & multicast proxy */
+	if (bt10_match_prefix_digits_suffix(comm, "wl", "-avs") ||
+	    strcmp(comm, "mcpd") == 0)
+		return -5;
+	return 1;
+}
+
+static long bt10_parse_positive_pid(const char *name)
+{
+	long pid = 0;
+	size_t i;
+
+	if (!name || name[0] < '1' || name[0] > '9')
+		return -1;
+	for (i = 0; name[i] >= '0' && name[i] <= '9'; i++) {
+		if (pid > (INT_MAX - (name[i] - '0')) / 10)
+			return -1;
+		pid = pid * 10 + (name[i] - '0');
+	}
+	return name[i] == '\0' ? pid : -1;
+}
+
+static void bt10_apply_cfs_nice(pid_t tid, int target_nice)
+{
+	struct sched_param sp;
+
+	memset(&sp, 0, sizeof(sp));
+	(void)sched_setscheduler(tid, SCHED_OTHER, &sp);
+	(void)setpriority(PRIO_PROCESS, (id_t)tid, target_nice);
+}
+
+static void bt10_tune_pid_tasks(long pid, int target_nice)
+{
+	char task_dir[96];
+	DIR *tdir;
+	struct dirent *tde;
+	unsigned tn;
+	int applied = 0;
+	int r;
+
+	r = snprintf(task_dir, sizeof(task_dir), BT10_PROC_ROOT "/%ld/task", pid);
+	if (r > 0 && (size_t)r < sizeof(task_dir) && (tdir = opendir(task_dir)) != NULL) {
+		for (tn = 0; tn < 256 && (tde = readdir(tdir)) != NULL; tn++) {
+			long tid = bt10_parse_positive_pid(tde->d_name);
+			if (tid <= 1)
+				continue;
+			bt10_apply_cfs_nice((pid_t)tid, target_nice);
+			applied = 1;
+		}
+		closedir(tdir);
+	}
+	if (!applied)
+		bt10_apply_cfs_nice((pid_t)pid, target_nice);
+}
+
+/* Demote allowlisted Broadcom rtpolicy / wlinc RT-promoted threads to high-weight
+ * CFS (SCHED_OTHER + negative nice) so busy-polling/yield() loops never exhaust
+ * Linux's 950ms/1000ms RT bandwidth and trigger sched RT throttling. */
+void bt10_tune_rt_threads(void)
 {
 	DIR *dir = opendir(BT10_PROC_ROOT);
 	struct dirent *de;
@@ -698,22 +793,12 @@ static void bt10_demote_dhd_rxf(void)
 	if (!dir)
 		return;
 	for (n = 0; n < 4096 && (de = readdir(dir)) != NULL; n++) {
-		const char *name = de->d_name;
 		char path[96], comm[32];
-		long pid = 0;
-		size_t i, len;
-		int r;
+		long pid = bt10_parse_positive_pid(de->d_name);
+		size_t len;
+		int r, target_nice;
 
-		if (name[0] < '1' || name[0] > '9')
-			continue;
-		for (i = 0; name[i] >= '0' && name[i] <= '9'; i++) {
-			if (pid > (INT_MAX - (name[i] - '0')) / 10) {
-				pid = 0;
-				break;
-			}
-			pid = pid * 10 + (name[i] - '0');
-		}
-		if (name[i] != '\0' || pid <= 1)
+		if (pid <= 1)
 			continue;
 		r = snprintf(path, sizeof(path), BT10_PROC_ROOT "/%ld/comm", pid);
 		if (r <= 0 || (size_t)r >= sizeof(path))
@@ -724,14 +809,10 @@ static void bt10_demote_dhd_rxf(void)
 		len = strlen(comm);
 		while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r'))
 			comm[--len] = '\0';
-		if (!bt10_is_dhd_rxf_comm(comm))
+		target_nice = bt10_rt_target_nice(comm);
+		if (target_nice >= 0)
 			continue;
-		{
-			struct sched_param sp;
-			memset(&sp, 0, sizeof(sp));
-			(void)sched_setscheduler((pid_t)pid, SCHED_OTHER, &sp);
-			(void)setpriority(PRIO_PROCESS, (id_t)pid, -10);
-		}
+		bt10_tune_pid_tasks(pid, target_nice);
 	}
 	closedir(dir);
 }
@@ -841,7 +922,7 @@ void start_wl(void)
 #endif
 #ifdef BT10
 			bt10_apply_all_wifi_rps();
-			bt10_demote_dhd_rxf();
+			bt10_tune_rt_threads();
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 			set_wltxpower();
@@ -1813,10 +1894,13 @@ void start_lan(void)
 #if defined(BT10)
 	/* One-time versioned wireless profile convergence before first wlconf (CAP + RE). */
 	bt10_converge_wireless_profile();
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 	/* Runtime softirq, backlog, default RT scheduling, printk & native BBR+FQ tuning (CAP + RE). */
 	bt10_clamp_printk_console();
 	bt10_restore_default_sched_rt();
-	bt10_demote_dhd_rxf();
+	bt10_tune_rt_threads();
 	f_write_string("/proc/sys/net/core/default_qdisc", "fq\n", 0, 0);
 	f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);
 	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);
@@ -3206,7 +3290,7 @@ _dprintf("nat_rule: stop_nat_rules 1.\n");
 #endif
 #ifdef BT10
 	bt10_apply_all_wifi_rps();
-	bt10_demote_dhd_rxf();
+	bt10_tune_rt_threads();
 #endif
 	post_start_lan();
 #ifdef BT10
@@ -3707,8 +3791,8 @@ void hotplug_net(void)
 #ifdef BT10
 	if (add_event) {
 		bt10_apply_wifi_rps(interface);
-		if (interface && (!strncmp(interface, "wl0", 3) || !strncmp(interface, "wds0.", 5)))
-			bt10_demote_dhd_rxf();
+		if (interface && (!strncmp(interface, "wl", 2) || !strncmp(interface, "wds", 3)))
+			bt10_tune_rt_threads();
 	}
 #endif
 
@@ -6524,7 +6608,7 @@ void restart_wl(void)
 #endif
 #ifdef BT10
 		bt10_apply_all_wifi_rps();
-		bt10_demote_dhd_rxf();
+		bt10_tune_rt_threads();
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 		set_wltxpower();
@@ -7174,6 +7258,9 @@ void restart_wireless(void)
 		nvram_unset("wps_reset");
 		wl_defaults_wps();
 	}
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 
 #if defined(RTBE86U) || defined(RTBE92U) || defined(RTBE58U) || defined(TUFBE3600) || defined(RTBE58U_V2) || defined(TUFBE3600_V2) || defined(RTBE55) || defined(RTBE82U) || defined(TUFBE82) || defined(RTBE82M) || defined(RTBE58U_PRO) || defined(GSBE18000) || defined(GSBE12000) || defined(GS7_PRO) || defined(GT7)
 	reload_wl_check();

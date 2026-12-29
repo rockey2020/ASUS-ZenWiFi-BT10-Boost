@@ -379,7 +379,7 @@ class Lab(unittest.TestCase):
                  "get_interrupt_nv_name", "get_interrupt_name", "get_process_name",
                  "bt10_radio_cpu", "getIntrNum", "bt10_irq_equal",
                  "setIntrAffinity", "set_xBow_socket_affinity", "extra_cpu_for_xBow",
-                 "bt10_set_wifi_rps", "set_default_affinity_priority_xBow")
+                 "bt10_set_wifi_rps", "bt10_set_cfs_nice", "set_default_affinity_priority_xBow")
         script = "\n".join(re.search(r"^"+fn+r"\(\)\s*\{.*?^\}", aff, re.M|re.S).group()
                            for fn in names).replace("/proc/", "./").replace("/sys/class/net", "./net")
         script += r"""
@@ -418,31 +418,41 @@ getPidByName() {
 extra_cpu_for_xBow
 [ "$extra_cpu_affinity" = 4 ] && [ "$xbow_fwq_unit" = 1 ] || exit 16
 
-# Verify [2026.17] WLDRV_PROC_LIST & dhd_rxf bind CPU + RT prio 5 on BT10 4-core
-# (eliminating priority inversion vs RR 5 threads while RPS isolates Wi-Fi NET_RX to CPU3),
-# xbow_fwq stays prio 1, and non-BT10 also stays prio 5.
+# Verify [2026.21] BT10 4-core keeps 4-core CPU isolation while demoting wl*-kthrd/xbow_fwq
+# to CFS nice -12, wl*-scheduler/xbow_stq/dhd*_rxf to -10, wl*-avs to -5 (eliminating RT yield
+# throttling), while dhd0_dpc keeps prio 5 and non-BT10 keeps stock RT priorities.
 (
-    WLDRV_PROC_LIST="dhd wl"
+    WLDRV_PROC_LIST="dhd wl wl-scheduler wl-avs"
     PLTDRV_PROC_CPU_LIST="xbow_fwq"
+    PLTDRV_PROC_COMMON_LIST="xbow_stq"
     getPidByName() {
         case "$1" in
             dhd0_dpc) echo 1100 ;;
             dhd_rxf) echo 4321 ;;
             wl1-kthrd) echo 1101 ;;
             wl2-kthrd) echo 1102 ;;
+            wl1-scheduler) echo 1111 ;;
+            wl2-scheduler) echo 1112 ;;
+            wl1-avs) echo 1121 ;;
+            wl2-avs) echo 1122 ;;
             xbow_wlan_0_fwq) echo 1200 ;;
             xbow_wlan_1_fwq) echo 1201 ;;
             xbow_wlan_2_fwq) echo 1202 ;;
+            xbow_wlan_0_stq) echo 1300 ;;
+            xbow_wlan_1_stq) echo 1301 ;;
+            xbow_wlan_2_stq) echo 1302 ;;
             *) echo 0 ;;
         esac
     }
     setProcAffinity() { echo "aff:$2:$3:$4" >> proc_log; }
     setProcPriority() { echo "prio:$2:$3:$4" >> proc_log; }
+    chrt() { echo "chrt:$*" >> proc_log; }
+    renice() { echo "renice:$*" >> proc_log; }
     set_xBow_socket_affinity() { :; }
     set_default_affinity_priority_xBow
     wait
 )
-[ "$(cat proc_log)" = "$(printf 'aff:dhd0_dpc:1100:2\nprio:dhd0_dpc:1100:5\naff:dhd_rxf:4321:2\naff:xbow_wlan_0_fwq:1200:2\nprio:xbow_wlan_0_fwq:1200:1\naff:wl1-kthrd:1101:4\nprio:wl1-kthrd:1101:5\naff:xbow_wlan_1_fwq:1201:4\nprio:xbow_wlan_1_fwq:1201:1\naff:wl2-kthrd:1102:8\nprio:wl2-kthrd:1102:5\naff:xbow_wlan_2_fwq:1202:8\nprio:xbow_wlan_2_fwq:1202:1')" ] || exit 17
+[ "$(cat proc_log)" = "$(printf 'aff:dhd0_dpc:1100:2\nprio:dhd0_dpc:1100:5\naff:dhd_rxf:4321:2\nchrt:-o -p 0 4321\nrenice:-10 -p 4321\naff:xbow_wlan_0_fwq:1200:2\nchrt:-o -p 0 1200\nrenice:-12 -p 1200\naff:xbow_wlan_0_stq:1300:1\nchrt:-o -p 0 1300\nrenice:-10 -p 1300\naff:wl1-kthrd:1101:4\nchrt:-o -p 0 1101\nrenice:-12 -p 1101\naff:wl1-scheduler:1111:4\nchrt:-o -p 0 1111\nrenice:-10 -p 1111\naff:wl1-avs:1121:4\nchrt:-o -p 0 1121\nrenice:-5 -p 1121\naff:xbow_wlan_1_fwq:1201:4\nchrt:-o -p 0 1201\nrenice:-12 -p 1201\naff:xbow_wlan_1_stq:1301:1\nchrt:-o -p 0 1301\nrenice:-10 -p 1301\naff:wl2-kthrd:1102:8\nchrt:-o -p 0 1102\nrenice:-12 -p 1102\naff:wl2-scheduler:1112:8\nchrt:-o -p 0 1112\nrenice:-10 -p 1112\naff:wl2-avs:1122:8\nchrt:-o -p 0 1122\nrenice:-5 -p 1122\naff:xbow_wlan_2_fwq:1202:8\nchrt:-o -p 0 1202\nrenice:-12 -p 1202\naff:xbow_wlan_2_stq:1302:1\nchrt:-o -p 0 1302\nrenice:-10 -p 1302')" ] || exit 17
 
 # Verify non-BT10 keeps priority=5 and skips bt10_set_wifi_rps
 (
@@ -725,7 +735,7 @@ if getIntrNum 'crossbow_socket[4]'; then exit 4; fi
         self.assertIn('f_write_string("/proc/sys/net/core/default_qdisc", "fq\\n", 0, 0);', lan)
         self.assertIn('f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0);', lan)
         self.assertIn('f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);', lan)
-        self.assertIn("bt10_demote_dhd_rxf();", lan)
+        self.assertIn("bt10_tune_rt_threads();", lan)
         self.assertNotIn("bt10_tune_sched_rt", lan)
         self.assertNotIn("bt10_graft_if_fq_codel", lan)
         self.assertNotIn("bt10_apply_if_txqlen", lan)

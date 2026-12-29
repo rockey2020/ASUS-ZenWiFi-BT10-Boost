@@ -278,10 +278,24 @@ static int dre_msi_fallback(FILE *out,struct dre_path *p,int u,const bdr_mac *pa
     int has_anchor=dre_root_anchor(p,parent_mld,&root,&assoc_mask,&s_star,&active_anchor,&aid_anchor);
     int uid=has_anchor ? dre_root_link_id(root,u) : -1;
     int is_nonmember=has_anchor && uid>=0 && !(assoc_mask & (1u << uid));
+    int is_excluded_nonmlo = has_anchor && uid<0 && m->mlo_active==0 &&
+        m->mld_unit!=root->mld_unit && m->no_of_mlo_scb==0 &&
+        bdr_valid(&m->self_mld_addr) && !bdr_eq(&m->self_mld_addr,&root->self_mld_addr) &&
+        (m->num_links==0 ||
+         (m->num_links==1 && m->mli[0].wlc_unit==(unsigned)u &&
+          m->mli[0].bsscfg_unit==0 && m->mli[0].mode==WL_MLO_LINK_MODE_STA &&
+          bdr_eq(&m->mli[0].link_addr,&m->self_mld_addr)));
 
     /* Form 1F-inactive-empty: when mlo_active==0, ONLY num_links==0 && no_of_mlo_scb==0
-     * is valid; any non-zero num_links or no_of_mlo_scb (even all-zero slots) fails closed. */
+     * (or a strictly excluded non-MLO STA radio on its own separate inactive MLD) is valid;
+     * any other non-zero num_links or no_of_mlo_scb fails closed. */
     if(m->mlo_active==0){
+        if(is_excluded_nonmlo){
+            p->msi_checked_empty|=1u<<u;
+            if(!(p->bssid_err&(1u<<u))) bdr.not_in_mlo[u]=1;
+            fprintf(out,"RE_STANDBY unit=%d state=inactive_empty reason=excluded_non_mlo\n",u);
+            return 0;
+        }
         if(m->num_links==0 && m->no_of_mlo_scb==0){
             if(has_anchor && !is_nonmember){
                 fprintf(out,"RE_STANDBY unit=%d state=conflict reason=member_empty_msi\n",u);
@@ -660,7 +674,7 @@ static int diag_re_snapshot(FILE *out,int round)
             for(int u=0;u<3;u++){
                 if(u==p.primary || !(p.eligible&(1u<<u)) || (p.connected&(1u<<u))) continue;
                 int uid=dre_root_link_id(fb_root,u);
-                if(uid>=0 && !(fb_assoc & (1u << uid)))
+                if(uid<0 || !(fb_assoc & (1u << uid)))
                     nonmember_units|=1u<<u;
             }
         }
@@ -722,7 +736,16 @@ static int diag_re_snapshot(FILE *out,int round)
             if(!(p.assoc_unsup&(1u<<u)) || (p.bssid_invalid&(1u<<u)) ||
                (p.forwarding&(1u<<u)) || !(p.msi_checked_empty&(1u<<u))) continue;
             int uid=bdr_link_id(u);
-            if(uid>=0 && assoc_mask && !(assoc_mask & (1u << uid))){
+            const bdr_info *um=bdr.tab[u].m, *pm=bdr.tab[p.map].m;
+            int excl_nonmlo = uid<0 && um && pm && um->mlo_active==0 &&
+                um->mld_unit!=pm->mld_unit && um->no_of_mlo_scb==0 &&
+                bdr_valid(&um->self_mld_addr) &&
+                !bdr_eq(&um->self_mld_addr,&pm->self_mld_addr) &&
+                (um->num_links==0 ||
+                 (um->num_links==1 && um->mli[0].wlc_unit==(unsigned)u &&
+                  um->mli[0].bsscfg_unit==0 && um->mli[0].mode==WL_MLO_LINK_MODE_STA &&
+                  bdr_eq(&um->mli[0].link_addr,&um->self_mld_addr)));
+            if((uid>=0 && assoc_mask && !(assoc_mask & (1u << uid))) || excl_nonmlo){
                 p.bssid_err&=~(1u<<u);
                 bdr.not_in_mlo[u]=1;
                 fprintf(out,"PARENT unit=%d status=not-in-mlo\n",u);

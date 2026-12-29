@@ -1718,6 +1718,15 @@ done:
 #include "bt10_core.h"
 #endif
 
+static int bt10_sb_rc_busy(void)
+{
+	const char *svc = nvram_safe_get("rc_service");
+
+	return svc && *svc &&
+	       (strstr(svc, "singbox") != NULL ||
+	        strstr(svc, "sbcore") != NULL);
+}
+
 void check_bt10_singbox(void)
 {
 	static long retry_after, next_probe;
@@ -1730,7 +1739,8 @@ void check_bt10_singbox(void)
 #ifdef SB_MANAGED_CORE
 	if (bt10_adguard_enabled()) {
 		if (f_exists(CORE_REQUEST) && core_busy()) {
-			notify_rc("start_sbcore");
+			if (!bt10_sb_rc_busy())
+				notify_rc("start_sbcore");
 			return;
 		}
 		/* Version checks are independent of proxy and server activity. */
@@ -1739,6 +1749,8 @@ void check_bt10_singbox(void)
 	}
 #endif
 	srv_check();
+	if (bt10_sb_rc_busy())
+		return;
 	pair = calloc(2, sizeof(*pair));
 	if (!pair)
 		return;
@@ -1755,14 +1767,16 @@ void check_bt10_singbox(void)
 		if (((live->mode & SB_TRANSPARENT) || live->bypass.count) && now >= next_probe) {
 			next_probe = now + 30;
 			if (!sb_healthy(live)) {
-				f_write_string(SB_RETRY, "1", 0, 0600);
-				notify_rc("restart_singbox");
+				if (f_write_string(SB_RETRY, "1", 0, 0600) > 0)
+					notify_rc("start_singbox");
+				else
+					notify_rc("restart_singbox");
 				retry_after = now + 30;
 			}
 		}
 	} else if (now >= retry_after) {
 		retry_after = now + 30;
-		notify_rc("restart_singbox");
+		notify_rc("start_singbox");
 	}
 	free(pair);
 }

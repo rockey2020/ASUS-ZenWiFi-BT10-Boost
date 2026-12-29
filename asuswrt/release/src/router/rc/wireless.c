@@ -79,6 +79,9 @@ start_nas(void)
 	{
 #ifdef RTCONFIG_BRCM_HOSTAPD
 		if (!nvram_match("hapd_enable", "0")) {
+#if defined(BT10) && defined(RTCONFIG_MLO)
+			bt10_converge_bh_sta_policy();
+#endif
 			start_hapd_wpasupp(0);
 			start_wps_pbcd();
 			return 0;

@@ -1361,11 +1361,11 @@ set_default_affinity_Archer_NRCPUS4()
     fi
 }
 
-# BT10 4-core conflict-free topology:
-#   CPU0 (1): ENET (bcmsw_rx / skb_free_task / bcmsw_recycle) + xbow_*_stq + system control (0 Wi-Fi IRQ)
-#   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + dhd0_dpc (RR 5) / dhd0_rxf (SCHED_OTHER nice -10) / xbow_wlan_0_fwq
-#   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd (RR 5) / xbow_wlan_1_fwq
-#   CPU3 (8): wl2 (2.4 GHz wlpcie) + crossbow_socket[2..4] + wl2-kthrd (RR 5) / xbow_wlan_2_fwq
+# BT10 4-core conflict-free topology (high-weight CFS, zero RT yield() throttling):
+#   CPU0 (1): ENET (bcmsw_rx nice -14 / skb_free_task nice -15 / bcmsw_recycle) + xbow_*_stq (nice -10) + system control (0 Wi-Fi IRQ)
+#   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + xbow_wlan_0_fwq (nice -12) / dhd0_rxf (nice -10)
+#   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd (nice -12) / wl1-scheduler (nice -10) / wl1-avs (nice -5) / xbow_wlan_1_fwq (nice -12)
+#   CPU3 (8): wl2 (2.4 GHz wlpcie) + crossbow_socket[2..4] + wl2-kthrd (nice -12) / wl2-scheduler (nice -10) / wl2-avs (nice -5) / xbow_wlan_2_fwq (nice -12)
 bt10_radio_cpu()
 {
     if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
@@ -1530,6 +1530,20 @@ bt10_set_wifi_rps()
     done
 }
 
+bt10_set_cfs_nice()
+{
+    local pid="$1" nice_val="$2"
+    [ "${pid:-0}" -gt 0 ] || return 0
+    if type chrt >/dev/null 2>&1; then
+        chrt -o -p 0 "$pid" >/dev/null 2>&1 || true
+    fi
+    # BusyBox renice -n is a relative increment (would accumulate);
+    # pass absolute priority "$nice_val" -p so repeated calls stay idempotent.
+    if type renice >/dev/null 2>&1; then
+        renice "$nice_val" -p "$pid" >/dev/null 2>&1 || true
+    fi
+}
+
 # All SDK housekeeping processes:                      CPU0
 # All processes/interrupts related to Internal WiFi#0: CPU1
 # All processes/interrupts related to Internal WiFi#1: CPU2
@@ -1567,7 +1581,16 @@ set_default_affinity_priority_xBow()
             proc_pid=$(getPidByName $proc_name);
             if [ $proc_pid -gt 0 ]; then
                 setProcAffinity "" $proc_name $proc_pid $affinity
-                setProcPriority "" $proc_name $proc_pid $priority
+                if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
+                    case "$ctl_item" in
+                        wl) bt10_set_cfs_nice "$proc_pid" -12 ;;
+                        wl-scheduler) bt10_set_cfs_nice "$proc_pid" -10 ;;
+                        wl-avs) bt10_set_cfs_nice "$proc_pid" -5 ;;
+                        *) setProcPriority "" $proc_name $proc_pid $priority ;;
+                    esac
+                else
+                    setProcPriority "" $proc_name $proc_pid $priority
+                fi
             fi
         done
         if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
@@ -1579,16 +1602,7 @@ set_default_affinity_priority_xBow()
             fi
             if [ "${proc_pid:-0}" -gt 0 ]; then
                 setProcAffinity "" "$proc_name" "$proc_pid" "$affinity"
-                # Keep dhd*_rxf out of RT scheduling so inline netif_rx_ni() softirqs
-                # never charge rt_rq->rt_time (rc/lan.c enforces SCHED_OTHER nice -10 via C).
-                if command -v chrt >/dev/null 2>&1; then
-                    chrt -o -p 0 "$proc_pid" >/dev/null 2>&1 || true
-                fi
-                # BusyBox renice -n is a relative increment (would accumulate -10 -> -20);
-                # pass absolute priority -10 -p so repeated calls stay idempotently at -10.
-                if command -v renice >/dev/null 2>&1; then
-                    renice -10 -p "$proc_pid" >/dev/null 2>&1 || true
-                fi
+                bt10_set_cfs_nice "$proc_pid" -10
             fi
         fi
 
@@ -1599,7 +1613,11 @@ set_default_affinity_priority_xBow()
             proc_pid=$(getPidByName $proc_name);
             if [ $proc_pid -gt 0 ]; then
                 setProcAffinity "" $proc_name $proc_pid $affinity
-                setProcPriority "" $proc_name $proc_pid $priority
+                if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "$ctl_item" = "xbow_fwq" ]; then
+                    bt10_set_cfs_nice "$proc_pid" -12
+                else
+                    setProcPriority "" $proc_name $proc_pid $priority
+                fi
             fi
         done
 
@@ -1611,7 +1629,11 @@ set_default_affinity_priority_xBow()
             proc_pid=$(getPidByName $proc_name);
             if [ $proc_pid -gt 0 ]; then
                 setProcAffinity "" $proc_name $proc_pid $cmn_affinity
-                setProcPriority "" $proc_name $proc_pid $priority
+                if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "$ctl_item" = "xbow_stq" ]; then
+                    bt10_set_cfs_nice "$proc_pid" -10
+                else
+                    setProcPriority "" $proc_name $proc_pid $priority
+                fi
             fi
         done
         # bind WLAN interrupts to CPU{x+1}

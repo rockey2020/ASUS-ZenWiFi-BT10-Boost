@@ -684,6 +684,20 @@ run_make() {
     fi
 }
 run_make bt10-fast-shared
+# Guarantee freshly built libshared.so exports new BT10 symbols and is synced
+# into any cached stage/target lib dir BEFORE compiling and linking rc.
+"$TC_BIN/arm-buildroot-linux-gnueabi-readelf" -Ws "$SDK_ROUTER/shared/libshared.so" |
+    awk '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 != "UND" && $8 == "bt10_converge_bh_sta_policy" {found=1} END {exit !found}' || {
+    echo "ERROR: libshared.so missing GLOBAL DEFAULT export bt10_converge_bh_sta_policy before rc link" >&2
+    exit 1
+}
+for stale_so in \
+    "$SDK_ROUTER/arm-uclibc/stage/usr/lib/libshared.so" \
+    "$SDK_ROUTER/arm-uclibc/target/usr/lib/libshared.so"; do
+    if [[ -d "$(dirname "$stale_so")" ]]; then
+        install -m 0755 "$SDK_ROUTER/shared/libshared.so" "$stale_so"
+    fi
+done
 run_make bt10-fast-rc
 run_make bt10-fast-httpd
 if [[ -n "$WAN_DNS_H_SHA" ]]; then
@@ -1165,6 +1179,7 @@ PYEOF
     qemu-arm -L "$R" "$R/bin/busybox" sh -n "$R/usr/sbin/bt10-backhaul-qos"
     qemu-arm -L "$R" "$R/bin/busybox" sh -n "$R/bin/wlinc.sh"
     grep -Fq 'bt10_radio_cpu' "$R/bin/wlinc.sh"
+    grep -Fq 'bt10_set_cfs_nice' "$R/bin/wlinc.sh"
     grep -Fq 'BT10:crossbow_socket\[[0-4]\])' "$R/bin/wlinc.sh"
     for b in bt10-bhd bt10-diag bt10-probe bt10-core bt10-geo-update; do
         [[ "$(stat -c '%a' "$R/usr/sbin/$b")" == "500" ]]
@@ -1176,7 +1191,7 @@ PYEOF
     for sym in BT10_BH_SKIP /var/run/bt10-backhaul-qos.accel /proc/pktfwd_dhd/enable /proc/pktfwd_wl/enable "uplink dev=" bt10-bhq. fq_codel learning coverage; do
         grep -Fqa "$sym" "$R/usr/sbin/bt10-bhd" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-bhd" >&2; exit 1; }
     done
-    for sym in not-in-mlo CLIENTS_DELTA RADIO_RT PKTFWD ACS_RT WLPID_RT; do
+    for sym in not-in-mlo CLIENTS_DELTA RADIO_RT PKTFWD ACS_RT WLPID_RT RT_THREAD RT_THREAD_SUMMARY; do
         grep -Fqa "$sym" "$R/usr/sbin/bt10-diag" || { echo "ERROR: Missing '$sym' in unpacked /usr/sbin/bt10-diag" >&2; exit 1; }
     done
     grep -Fqa "ps_transition" "$R/usr/sbin/bt10-probe" || { echo "ERROR: Missing 'ps_transition' in unpacked /usr/sbin/bt10-probe" >&2; exit 1; }
@@ -1186,6 +1201,17 @@ PYEOF
     OBJDUMP="$TC_BIN/arm-buildroot-linux-gnueabi-objdump"
     STRINGS="$TC_BIN/arm-buildroot-linux-gnueabi-strings"
     NM="$TC_BIN/arm-buildroot-linux-gnueabi-nm"
+    # Verify libshared.so exports bt10_converge_bh_sta_policy (GLOBAL DEFAULT) and sbin/rc binds it dynamically.
+    "$READELF" -Ws "$R/usr/lib/libshared.so" |
+        awk '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 != "UND" && $8 == "bt10_converge_bh_sta_policy" {found=1} END {exit !found}' || {
+        echo "ERROR: Unpacked /usr/lib/libshared.so missing GLOBAL DEFAULT bt10_converge_bh_sta_policy" >&2
+        exit 1
+    }
+    "$READELF" -Ws "$R/sbin/rc" |
+        awk '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 == "UND" && $8 == "bt10_converge_bh_sta_policy" {found=1} END {exit !found}' || {
+        echo "ERROR: Unpacked /sbin/rc missing dynamic UND reference to bt10_converge_bh_sta_policy" >&2
+        exit 1
+    }
     for bin_pair in "$SDK_ROUTER/rc/bt10-bhd:$R/usr/sbin/bt10-bhd" "$SDK_ROUTER/rc/bt10-diag:$R/usr/sbin/bt10-diag"; do
         unstripped="${bin_pair%%:*}"
         stripped="${bin_pair#*:}"

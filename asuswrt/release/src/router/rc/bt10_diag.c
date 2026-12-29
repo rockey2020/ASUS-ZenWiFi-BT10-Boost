@@ -896,7 +896,9 @@ static void sched_rt_snapshot(FILE *out)
     fprintf(out,"SCHED_RT period_us=%s runtime_us=%s\n",p_str,r_str);
 }
 
-#define WLPID_RT_COUNT 6
+#define WLPID_RT_COUNT 16
+#define RT_THREAD_RESET_ON_FORK 0x40000000UL
+#define RT_THREAD_MAX_SHOW 64
 struct wlpid_rt_entry {
     long pid;
     char comm[24];
@@ -981,9 +983,12 @@ static void wlpid_rt_fill(struct wlpid_rt_work *w,struct wlpid_rt_entry *e,long 
                             char *ep=NULL;
                             errno=0;
                             unsigned long pv=strtoul(tok,&ep,10);
-                            if(!errno && ep && ep!=tok && *ep=='\0' && pv<=64UL){
-                                char tmp[16];
-                                snprintf(e->policy,sizeof(e->policy),"%s",wlpid_policy_name(pv,tmp));
+                            if(!errno && ep && ep!=tok && *ep=='\0'){
+                                unsigned long pol=pv & ~RT_THREAD_RESET_ON_FORK;
+                                if(pol<=64UL){
+                                    char tmp[16];
+                                    snprintf(e->policy,sizeof(e->policy),"%s",wlpid_policy_name(pol,tmp));
+                                }
                             }
                         }
                     }
@@ -1028,7 +1033,10 @@ static void wlpid_rt_snapshot(FILE *out) __attribute__((noinline));
 static void wlpid_rt_snapshot(FILE *out)
 {
     static const char *const targets[WLPID_RT_COUNT]={
-        "dhd0_dpc","dhd0_rxf","wl1-kthrd","wl2-kthrd","bcmsw_rx","skb_free_task"
+        "wl1-kthrd","wl2-kthrd","wl1-scheduler","wl2-scheduler","wl1-avs","wl2-avs",
+        "xbow_wlan_0_fwq","xbow_wlan_1_fwq","xbow_wlan_2_fwq",
+        "xbow_wlan_0_stq","xbow_wlan_1_stq","xbow_wlan_2_stq",
+        "xbow_gdx_fwq","xbow_gdx_stq","bcmsw_rx","skb_free_task"
     };
     struct wlpid_rt_work *w=calloc(1,sizeof(*w));
     if(!w) return;
@@ -1068,8 +1076,6 @@ static void wlpid_rt_snapshot(FILE *out)
             for(int i=0;i<WLPID_RT_COUNT;i++){
                 if(!strcmp(w->comm,targets[i])){ slot=i; break; }
             }
-            if(slot<0 && !strcmp(w->comm,"dhd_rxf") && w->ents[1].pid<0)
-                slot=1;
             if(slot>=0 && w->ents[slot].pid<0){
                 wlpid_rt_fill(w,&w->ents[slot],pid,w->comm);
                 matched++;
@@ -1085,6 +1091,241 @@ static void wlpid_rt_snapshot(FILE *out)
         else
             fprintf(out,"WLPID_RT comm=%s pid=- policy=- prio=- nice=- affinity=-\n",e->comm);
     }
+    free(w);
+}
+
+struct rt_thread_entry {
+    long pid;
+    long tid;
+    char comm[32];
+    char policy[16];
+    unsigned long prio;
+    long nice_val;
+    char affinity[32];
+    unsigned long long utime;
+    unsigned long long stime;
+};
+struct rt_thread_work {
+    struct rt_thread_entry ents[RT_THREAD_MAX_SHOW];
+    struct rt_thread_entry tmp;
+    int total;
+    int shown;
+    int truncated;
+    char path[160];
+    char task_dir[128];
+    char buf[768];
+    char pol_tmp[16];
+};
+
+static long rt_parse_pos_id(const char *nm)
+{
+    long v=0;
+    if(!nm || nm[0]<'1' || nm[0]>'9') return -1;
+    for(const char *p=nm;*p;p++){
+        if(*p<'0' || *p>'9') return -1;
+        if(v>(0x7fffffffL-(*p-'0'))/10) return -1;
+        v=v*10+(*p-'0');
+    }
+    return v>0 ? v : -1;
+}
+
+static int rt_parse_stat_buf(struct rt_thread_work *w,long pid,long tid,struct rt_thread_entry *e) __attribute__((noinline));
+static int rt_parse_stat_buf(struct rt_thread_work *w,long pid,long tid,struct rt_thread_entry *e)
+{
+    char *lp=strchr(w->buf,'(');
+    char *rp=strrchr(w->buf,')');
+    if(!lp || !rp || rp<=lp || rp[1]!=' ') return 0;
+
+    memset(e,0,sizeof(*e));
+    e->pid=pid;
+    e->tid=tid;
+    snprintf(e->affinity,sizeof(e->affinity),"-");
+
+    /* Parse fields strictly after last ')' so embedded spaces/parentheses in
+     * comm never shift indices: 11=utime, 12=stime, 16=nice, 37=rt_priority, 38=policy. */
+    char *p=rp+2;
+    int field=0, saw_pol=0;
+    unsigned long pol=0;
+    while(*p && field<=38){
+        while(*p==' ' || *p=='\t') p++;
+        if(!*p || *p=='\n' || *p=='\r') break;
+        char *tok=p;
+        while(*p && *p!=' ' && *p!='\t' && *p!='\n' && *p!='\r') p++;
+        char saved=*p;
+        *p='\0';
+        if(field==11 || field==12){
+            if(isdigit((unsigned char)tok[0])){
+                char *ep=NULL;
+                errno=0;
+                unsigned long long uv=strtoull(tok,&ep,10);
+                if(!errno && ep && ep!=tok && *ep=='\0'){
+                    if(field==11) e->utime=uv;
+                    else e->stime=uv;
+                }
+            }
+        } else if(field==16){
+            if(isdigit((unsigned char)tok[0]) || (tok[0]=='-' && isdigit((unsigned char)tok[1]))){
+                char *ep=NULL;
+                errno=0;
+                long nv=strtol(tok,&ep,10);
+                if(!errno && ep && ep!=tok && *ep=='\0' && nv>=-20 && nv<=19)
+                    e->nice_val=nv;
+            }
+        } else if(field==37){
+            if(isdigit((unsigned char)tok[0])){
+                char *ep=NULL;
+                errno=0;
+                unsigned long rv=strtoul(tok,&ep,10);
+                if(!errno && ep && ep!=tok && *ep=='\0' && rv<=99UL)
+                    e->prio=rv;
+            }
+        } else if(field==38){
+            if(isdigit((unsigned char)tok[0])){
+                char *ep=NULL;
+                errno=0;
+                unsigned long raw_pol=strtoul(tok,&ep,10);
+                if(!errno && ep && ep!=tok && *ep=='\0'){
+                    pol=raw_pol & ~RT_THREAD_RESET_ON_FORK;
+                    saw_pol=1;
+                }
+            }
+        }
+        *p=saved;
+        field++;
+    }
+    if(!saw_pol || pol==0 || pol>64UL) return 0;
+    snprintf(e->policy,sizeof(e->policy),"%s",wlpid_policy_name(pol,w->pol_tmp));
+
+    size_t clen=(size_t)(rp-(lp+1));
+    if(clen>=sizeof(e->comm)) clen=sizeof(e->comm)-1;
+    size_t out_i=0;
+    for(size_t ci=0;ci<clen;ci++){
+        unsigned char c=(unsigned char)lp[1+ci];
+        if(c>=0x21 && c<=0x7e && c!='=') e->comm[out_i++]=(char)c;
+        else e->comm[out_i++]='_';
+    }
+    if(out_i==0){ e->comm[0]='-'; out_i=1; }
+    e->comm[out_i]='\0';
+    return 1;
+}
+
+static void rt_read_affinity(struct rt_thread_work *w,long pid,long tid,int use_task,char dst[32]) __attribute__((noinline));
+static void rt_read_affinity(struct rt_thread_work *w,long pid,long tid,int use_task,char dst[32])
+{
+    snprintf(dst,32,"-");
+    if(use_task)
+        snprintf(w->path,sizeof(w->path),DIAG_PROC_ROOT "/%ld/task/%ld/status",pid,tid);
+    else
+        snprintf(w->path,sizeof(w->path),DIAG_PROC_ROOT "/%ld/status",pid);
+    FILE *in=fopen(w->path,"r");
+    if(!in) return;
+    while(fgets(w->buf,sizeof(w->buf),in)){
+        if(strncmp(w->buf,"Cpus_allowed:",13)!=0) continue;
+        const char *p=w->buf+13;
+        while(*p==' ' || *p=='\t') p++;
+        size_t n=0;
+        while(p[n] && p[n]!='\n' && p[n]!='\r' && p[n]!=' ' && p[n]!='\t') n++;
+        if(n>0 && n<28){
+            int ok=1;
+            for(size_t k=0;k<n;k++){
+                unsigned char c=(unsigned char)p[k];
+                if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F')||c==',')){ ok=0; break; }
+            }
+            if(ok){
+                size_t lead=0;
+                while(lead+1<n && (p[lead]=='0' || p[lead]==',')) lead++;
+                snprintf(dst,32,"0x%.*s",(int)(n-lead),p+lead);
+            }
+        }
+        break;
+    }
+    fclose(in);
+}
+
+static int rt_scan_task(struct rt_thread_work *w,long pid,long tid,int use_task) __attribute__((noinline));
+static int rt_scan_task(struct rt_thread_work *w,long pid,long tid,int use_task)
+{
+    if(use_task)
+        snprintf(w->path,sizeof(w->path),DIAG_PROC_ROOT "/%ld/task/%ld/stat",pid,tid);
+    else
+        snprintf(w->path,sizeof(w->path),DIAG_PROC_ROOT "/%ld/stat",pid);
+    errno=0;
+    FILE *in=fopen(w->path,"r");
+    if(!in) return (errno==ENOENT) ? -1 : 0;
+    size_t nr=fread(w->buf,1,sizeof(w->buf)-1,in);
+    int ferr=ferror(in);
+    fclose(in);
+    if(ferr || nr==0) return 0;
+    w->buf[nr]='\0';
+    if(!rt_parse_stat_buf(w,pid,tid,&w->tmp)) return 1;
+    if(w->total<0x7fffffff) w->total++;
+    if(w->shown<RT_THREAD_MAX_SHOW){
+        rt_read_affinity(w,pid,tid,use_task,w->tmp.affinity);
+        w->ents[w->shown++]=w->tmp;
+    } else {
+        w->truncated=1;
+    }
+    return 1;
+}
+
+static void rt_scan_pid(struct rt_thread_work *w,long pid) __attribute__((noinline));
+static void rt_scan_pid(struct rt_thread_work *w,long pid)
+{
+    snprintf(w->task_dir,sizeof(w->task_dir),DIAG_PROC_ROOT "/%ld/task",pid);
+    errno=0;
+    DIR *tdir=opendir(w->task_dir);
+    if(!tdir){
+        if(errno==ENOENT || errno==ENOTDIR)
+            (void)rt_scan_task(w,pid,pid,0);
+        return;
+    }
+    struct dirent64 *tent;
+    int seen_tid=0;
+    for(int titer=0;titer<256 && (tent=readdir64(tdir));titer++){
+        long tid=rt_parse_pos_id(tent->d_name);
+        if(tid<=0) continue;
+        seen_tid=1;
+        int rc=rt_scan_task(w,pid,tid,1);
+        if(rc<0 && tid==pid)
+            (void)rt_scan_task(w,pid,pid,0);
+    }
+    closedir(tdir);
+    if(!seen_tid)
+        (void)rt_scan_task(w,pid,pid,0);
+}
+
+static void rt_threads_snapshot(FILE *out) __attribute__((noinline));
+static void rt_threads_snapshot(FILE *out)
+{
+    struct rt_thread_work *w=calloc(1,sizeof(*w));
+    if(!w) return;
+    DIR *dir=opendir(DIAG_PROC_ROOT);
+    if(dir){
+        struct dirent64 *ent;
+        for(int iter=0;iter<4096 && (ent=readdir64(dir));iter++){
+            long pid=rt_parse_pos_id(ent->d_name);
+            if(pid<=0) continue;
+            rt_scan_pid(w,pid);
+        }
+        closedir(dir);
+    }
+    for(int i=1;i<w->shown;i++){
+        w->tmp=w->ents[i];
+        int j=i-1;
+        while(j>=0 && (w->ents[j].pid>w->tmp.pid ||
+              (w->ents[j].pid==w->tmp.pid && w->ents[j].tid>w->tmp.tid))){
+            w->ents[j+1]=w->ents[j];
+            j--;
+        }
+        w->ents[j+1]=w->tmp;
+    }
+    for(int i=0;i<w->shown;i++){
+        const struct rt_thread_entry *e=&w->ents[i];
+        fprintf(out,"RT_THREAD pid=%ld tid=%ld comm=%s policy=%s prio=%lu nice=%ld affinity=%s utime=%llu stime=%llu\n",
+                e->pid,e->tid,e->comm,e->policy,e->prio,e->nice_val,e->affinity,e->utime,e->stime);
+    }
+    fprintf(out,"RT_THREAD_SUMMARY total=%d shown=%d truncated=%d\n",
+            w->total,w->shown,w->truncated);
     free(w);
 }
 
@@ -1149,6 +1390,7 @@ static void configuration(FILE *out)
     bt10_diag_runtime(out);
     sched_rt_snapshot(out);
     wlpid_rt_snapshot(out);
+    rt_threads_snapshot(out);
     iface_rt_snapshot(out);
 }
 

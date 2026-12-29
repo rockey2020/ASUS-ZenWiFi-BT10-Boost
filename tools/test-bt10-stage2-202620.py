@@ -111,11 +111,12 @@ def test_m1(work: Path, modes):
     wlinc = WLINC.read_text(encoding="utf-8", errors="ignore")
     diag = (RC / "bt10_diag.c").read_text(encoding="utf-8", errors="ignore")
 
-    # Static, syntax, and repeated-invocation idempotency checks on wlinc.sh (P2-3)
+    # Static, syntax, and repeated-invocation idempotency checks on wlinc.sh (P2-3 + 2026.21)
     assert "2) echo 3 ;;" in wlinc, "wl2 must map to CPU3 in wlinc.sh"
     assert "dhd0_rxf" in wlinc and "setProcAffinity" in wlinc
-    assert 'renice -10 -p "$proc_pid"' in wlinc, "wlinc.sh must use idempotent absolute renice -10 -p"
-    assert 'renice -n -10' not in wlinc, "wlinc.sh must not use relative BusyBox renice -n -10"
+    assert 'renice "$nice_val" -p "$pid"' in wlinc, "wlinc.sh must use idempotent absolute renice"
+    wlinc_code = "\n".join(ln for ln in wlinc.splitlines() if not ln.lstrip().startswith("#"))
+    assert 'renice -n ' not in wlinc_code, "wlinc.sh must not use relative BusyBox renice -n"
     sp.run(["sh", "-n", str(WLINC)], check=True)
     # Emulate BusyBox renice semantics (-n = relative increment, bare PRIORITY = absolute)
     # and run the wlinc.sh dhd-rxf block TWICE to verify nice stays -10 (never -20).
@@ -262,7 +263,7 @@ int main(void) {{
     bt10_restore_default_sched_rt();
     assert(g_einval == 0 && g_period == 1000000 && g_runtime == 950000);
 
-    /* 2. dhd*_rxf demotion: ONLY dhd0_rxf, dhd1_rxf, dhd_rxf demoted to SCHED_OTHER nice -10 */
+    /* 2. allowlisted RT thread demotion: dhd*_rxf/wl*-kthrd demoted, dhd0_dpc & malformed untouched */
     mk_proc("101", "dhd0_rxf");
     mk_proc("102", "dhd1_rxf");
     mk_proc("103", "dhd_rxf");
@@ -272,14 +273,16 @@ int main(void) {{
     mk_proc("107", "dhd0_rxf_extra");
     mk_proc("108", "dhdA_rxf");
     mk_proc("self", "dhd0_rxf");
-    bt10_demote_dhd_rxf();
-    assert(g_rec_n == 3);
+    bt10_tune_rt_threads();
+    assert(g_rec_n == 5);
     for (int i = 0; i < g_rec_n; i++) {{
-        assert(g_recs[i].pid == 101 || g_recs[i].pid == 102 || g_recs[i].pid == 103);
+        assert(g_recs[i].pid == 101 || g_recs[i].pid == 102 || g_recs[i].pid == 103 ||
+               g_recs[i].pid == 105 || g_recs[i].pid == 106);
         assert(g_recs[i].set_sched == 1 && g_recs[i].policy == SCHED_OTHER && g_recs[i].prio == 0);
-        assert(g_recs[i].set_prio == 1 && g_recs[i].nice_val == -10);
+        int exp_nice = (g_recs[i].pid == 105 || g_recs[i].pid == 106) ? -12 : -10;
+        assert(g_recs[i].set_prio == 1 && g_recs[i].nice_val == exp_nice);
     }}
-    puts("PASS M1 lan.c bidirectional sched_rt + dhd_rxf demotion");
+    puts("PASS M1 lan.c bidirectional sched_rt + bt10_tune_rt_threads demotion");
     return 0;
 }}
 """
@@ -289,8 +292,8 @@ int main(void) {{
     # Test bt10_diag.c WLPID_RT collection directly including P2-11 non-digit defense
     wlpid_slice = slice_between(
         diag,
-        "#define WLPID_RT_COUNT 6",
-        "static void iface_rt_snapshot(FILE *out)",
+        "#define WLPID_RT_COUNT 16",
+        "struct rt_thread_entry {",
     )
     diag_code = f"""
 #define _GNU_SOURCE
@@ -336,24 +339,24 @@ static void mk_task_raw(const char *pid, const char *comm, const char *nice_s,
 }}
 
 int main(void) {{
-    mk_task_raw("200", "dhd0_dpc", "0", "5", "2", "2");
-    mk_task_raw("201", "dhd_rxf", "-10", "0", "0", "2");
-    mk_task_raw("202", "wl1-kthrd", "0", "5", "2", "4");
-    mk_task_raw("203", "wl2-kthrd", "0", "5", "2", "8");
+    mk_task_raw("200", "xbow_wlan_0_fwq", "-12", "0", "0", "2");
+    mk_task_raw("201", "xbow_wlan_0_stq", "-10", "0", "0", "1");
+    mk_task_raw("202", "wl1-kthrd", "-12", "0", "0", "4");
+    mk_task_raw("203", "wl2-kthrd", "-12", "0", "0", "8");
     mk_task_raw("204", "bcmsw_rx", "+5", "-1", "-2", "1"); /* P2-11: negative/plus unsigned tokens rejected */
     mk_task_raw("205", "skb_free_task", "abc", "+3", "+1", "f");
 
     FILE *fp = tmpfile(); assert(fp);
     wlpid_rt_snapshot(fp);
     rewind(fp);
-    char out[2048] = {{0}};
+    char out[4096] = {{0}};
     size_t n = fread(out, 1, sizeof(out) - 1, fp);
     out[n] = 0;
     fclose(fp);
-    assert(strstr(out, "WLPID_RT comm=dhd0_dpc pid=200 policy=RR prio=5 nice=0 affinity=0x2\\n"));
-    assert(strstr(out, "WLPID_RT comm=dhd_rxf pid=201 policy=OTHER prio=0 nice=-10 affinity=0x2\\n"));
-    assert(strstr(out, "WLPID_RT comm=wl1-kthrd pid=202 policy=RR prio=5 nice=0 affinity=0x4\\n"));
-    assert(strstr(out, "WLPID_RT comm=wl2-kthrd pid=203 policy=RR prio=5 nice=0 affinity=0x8\\n"));
+    assert(strstr(out, "WLPID_RT comm=xbow_wlan_0_fwq pid=200 policy=OTHER prio=0 nice=-12 affinity=0x2\\n"));
+    assert(strstr(out, "WLPID_RT comm=xbow_wlan_0_stq pid=201 policy=OTHER prio=0 nice=-10 affinity=0x1\\n"));
+    assert(strstr(out, "WLPID_RT comm=wl1-kthrd pid=202 policy=OTHER prio=0 nice=-12 affinity=0x4\\n"));
+    assert(strstr(out, "WLPID_RT comm=wl2-kthrd pid=203 policy=OTHER prio=0 nice=-12 affinity=0x8\\n"));
     assert(strstr(out, "WLPID_RT comm=bcmsw_rx pid=204 policy=- prio=- nice=- affinity=0x1\\n"));
     assert(strstr(out, "WLPID_RT comm=skb_free_task pid=205 policy=- prio=- nice=- affinity=0xf\\n"));
     puts("PASS M1 bt10_diag WLPID_RT snapshot + P2-11 non-digit defense");
