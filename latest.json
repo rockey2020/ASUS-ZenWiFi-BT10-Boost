@@ -1,8 +1,8 @@
 {
-  "version": "1.14.11",
-  "size": 14532464,
-  "sha256": "33b4e11316941dc74a06af2140ca2081e6df832b047670ff5aa5feebdf6a0b97",
-  "program_sha256": "cebd529ac929eddf78360160ae9beb501a4164e33a491d15f76d432b1efea757",
+  "version": "1.14.12",
+  "size": 14533860,
+  "sha256": "e0c3fd358818b55714f2c09215941256178f2a346149400166a1c0fab823c121",
+  "program_sha256": "814b57e3418c673392475eec06b1b3b8eda553d7f0270d398bfba6e191f323b0",
   "arch": "linux-armv7",
   "format": "xz"
 }
