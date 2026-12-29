@@ -632,9 +632,9 @@ static int is_network(const char *value)
 	return strchr(value,'/') || literal_ip(value);
 }
 
-/* Insert tproxy sniff strictly BEFORE route resolve so TPROXY flows acquire
- * sniffed SNI/Host domains before regional DNS rules evaluate. Avoids duplicate
- * sniff entries when custom domain rules also exist. */
+/* Insert tproxy sniff strictly BEFORE route resolve when regional custom domain
+ * rules require sniffing. Avoids duplicate sniff entries and never injects
+ * sniffing when no custom domain rules are present. */
 static int ensure_tproxy_sniff_before_resolve(Json *route)
 {
 	Json *old = get(route, "rules");
@@ -724,7 +724,7 @@ static int custom_routes(Json *root, Json *profile, Json *custom, int *direct, i
  * at Start()) and bypasses firewall.c OUTPUT :53 local redirection.
  * Global mode never calls this; fallback stays fail-closed on "adguard". */
 static int add_regional_direct_dns(Json *root, Json *custom, int cn, int fallback,
-                                   const char *lan_ip, int transparent)
+                                   const char *lan_ip)
 {
 	struct {
 		struct bt10_wan_dns_ctx ctx;
@@ -812,11 +812,6 @@ static int add_regional_direct_dns(Json *root, Json *custom, int cn, int fallbac
 	}
 	json_object_object_add(dns, "rules", drules);
 
-	/* Ensure TPROXY traffic sniffs domain before route resolve evaluates dns.rules,
-	 * even when no custom domain rules are configured. */
-	if (transparent && !ensure_tproxy_sniff_before_resolve(route))
-		return 0;
-
 	/* Allow route resolve action to evaluate dns.rules (dns.final stays "adguard"). */
 	rrules = get(route, "rules");
 	for (i = 0; i < count(rrules); ++i) {
@@ -878,8 +873,7 @@ static int add_routes(Json *root, Json *profile, const char *lan_ip)
 		if ((fallback==0)==direct && !set_route(route,active,fallback,SB_PROXY_FEED,extra)) return 0;
 	}
 	if (get(profile,"nodes") && json_object_get_boolean(get(profile,"enabled")) && needs_direct) {
-		if (!add_regional_direct_dns(root, get(policy,"custom"), cn, fallback, lan_ip,
-		                             (mode_of(profile) & SB_TRANSPARENT) != 0))
+		if (!add_regional_direct_dns(root, get(policy,"custom"), cn, fallback, lan_ip))
 			return 0;
 	}
 	return 1;

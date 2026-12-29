@@ -150,6 +150,9 @@ static void current_wan_dns_str(const char *hosts, int proxy, char *out, size_t 
 		snprintf(out, size, "-");
 		return;
 	}
+	bt10_wan_dns_add_lan_net(&w->ctx,
+	                         nvram_safe_get("lan_ipaddr"),
+	                         nvram_safe_get("lan_netmask"));
 	bt10_wan_dns_parse_hosts_lan(hosts, &w->ctx);
 	bt10_wan_dns_parse_file(BT10_WAN_DNS_FILE, &w->ctx, &w->list);
 	if (w->list.count > 0)
@@ -272,6 +275,9 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 
 	if (!proxy) {
 		/* Single atomic parse reused for both AdGuardHome.yaml and WAN_DNS_STAMP. */
+		bt10_wan_dns_add_lan_net(&w->wan_ctx,
+		                         nvram_safe_get("lan_ipaddr"),
+		                         nvram_safe_get("lan_netmask"));
 		bt10_wan_dns_parse_hosts_lan(hosts, &w->wan_ctx);
 		bt10_wan_dns_parse_file(BT10_WAN_DNS_FILE, &w->wan_ctx, &w->wan_list);
 		if (wan_stamp && wan_stamp_size) {
@@ -400,16 +406,18 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 				    (has_nl && fputc('\n', fp) == EOF))
 					ok = 0;
 			} else if (in_dns && in_ecs && llen >= 15 && strncmp(p, "    use_custom:", 15) == 0) {
-				saw_ecs_custom = 1;
 				if (proxy) {
-					if (fputs("    use_custom: false", fp) == EOF ||
-					    (has_nl && fputc('\n', fp) == EOF))
-						ok = 0;
+					if (!saw_ecs_custom) {
+						if (fputs("    use_custom: false", fp) == EOF ||
+						    (has_nl && fputc('\n', fp) == EOF))
+							ok = 0;
+					}
 				} else {
 					if (fwrite(p, 1, llen, fp) != llen ||
 					    (has_nl && fputc('\n', fp) == EOF))
 						ok = 0;
 				}
+				saw_ecs_custom = 1;
 			} else if (in_dns && llen >= 19 && strncmp(p, "  cache_optimistic:", 19) == 0) {
 				const char *val = p + 19;
 				const char *end = p + llen;
@@ -479,7 +487,7 @@ out:
 	return rc;
 }
 
-static int prepare_config(const char *hosts, int proxy)
+static int __attribute__((unused)) prepare_config(const char *hosts, int proxy)
 {
 	return prepare_config_with_wan(hosts, proxy, NULL, 0);
 }

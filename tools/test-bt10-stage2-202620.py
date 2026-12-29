@@ -808,11 +808,18 @@ def test_m6(work: Path, modes):
             assert ip not in txt, f"HARDCODED PUBLIC DNS {ip} FOUND IN {p}"
 
     # Verify P1-2 (start_singbox instead of restart_singbox in wan.c), P2-5 (wan_dns[192]),
-    # P2-6 (no duplicate #include <stdlib.h> in bt10_adguard.c), P1-1 (native.patch ECS guard)
+    # P2-6 (no duplicate #include <stdlib.h> in bt10_adguard.c), P1-1 (native.patch ECS guard),
+    # R2-P2-2 (services.c single-SDN early-return sync), R2-DEF-001 (dhcp/fixture.c stub)
     wan_c = (RC / "wan.c").read_text(encoding="utf-8", errors="ignore")
-    wan_sync = slice_between(wan_c, "int bt10_sync_wan_dns_file(int notify)", "int update_resolvconf(void)")
+    wan_sync = slice_between(wan_c, "#ifdef BT10\nint bt10_sync_wan_dns_file(int notify)", "int update_resolvconf(void)")
     assert 'notify_rc("start_singbox");' in wan_sync, "P1-2: wan.c must call start_singbox"
     assert 'notify_rc("restart_singbox")' not in wan_sync, "P1-2: wan.c must not call restart_singbox"
+    assert "ipv6_wan_addr" in wan_sync and "getifaddrs(" in wan_sync and "freeifaddrs(" in wan_sync
+    services_c = (RC / "services.c").read_text(encoding="utf-8", errors="ignore")
+    sdn_early = slice_between(services_c, "if(sdn_idx != ALL_SDN && sdn_idx != LAN_IN_SDN_IDX)", "stop_dnsmasq(sdn_idx);")
+    assert "bt10_sync_wan_dns_file(0);" in sdn_early, "R2-P2-2: single-SDN early return must call bt10_sync_wan_dns_file(0)"
+    fixture_c = (ADGUARD / "tests/dhcp/fixture.c").read_text(encoding="utf-8", errors="ignore")
+    assert "int bt10_sync_wan_dns_file(int notify)" in fixture_c, "DEF-R2-001: fixture.c missing bt10_sync_wan_dns_file stub"
     sb_c = (RC / "bt10_singbox.c").read_text(encoding="utf-8", errors="ignore")
     assert "char wan_dns[192];" in sb_c, "P2-5: sb_instance.wan_dns must be 192B"
     agh = (RC / "bt10_adguard.c").read_text(encoding="utf-8", errors="ignore")
@@ -821,7 +828,7 @@ def test_m6(work: Path, modes):
     assert "req.EDNSCSEnabled != nil && *req.EDNSCSEnabled" in npatch
     assert "req.EDNSCSUseCustom != nil && *req.EDNSCSUseCustom" in npatch
 
-    # 2. Exhaustive C test of wan_dns.h + bt10_adguard.c (P0-4, P1-1, P1-3, P1-4, P2-6, DEF-002/003)
+    # 2. Exhaustive C test of wan_dns.h + bt10_adguard.c + bt10_doh.h (R1 + R2 P1-2/P2-1/P2-2)
     agh_slice = slice_between(agh, "static int current_listeners(", "void stop_bt10_adguard(")
     agh_slice = agh_slice.replace('SHARE "/AdGuardHome.yaml"', 'join_share(SHARE, "/AdGuardHome.yaml")')
 
@@ -838,12 +845,19 @@ def test_m6(work: Path, modes):
 #include "../adguardhome/credentials.h"
 static char g_share[256] = "{ADGUARD}";
 static char g_wan_file[256] = "m6_resolv.dnsmasq";
+static const char *g_lan_ip = "192.168.123.1";
+static const char *g_lan_mask = "255.255.255.0";
 #define SHARE g_share
 #define WORK "m6_work"
 #define CONFIG WORK "/AdGuardHome.yaml"
 #define BINDINGS WORK "/listeners"
 #define BT10_WAN_DNS_FILE g_wan_file
 static int nvram_match(const char *k, const char *v) {{ (void)k; (void)v; return 0; }}
+static const char *nvram_safe_get(const char *k) {{
+    if (!strcmp(k, "lan_ipaddr")) return g_lan_ip;
+    if (!strcmp(k, "lan_netmask")) return g_lan_mask;
+    return "";
+}}
 static int owned_lstat(const char *p, struct stat *st) {{
     if (lstat(p, st)) return -1;
     st->st_uid = 0;
@@ -870,6 +884,11 @@ static void write_f(const char *p, const char *s) {{
     FILE *fp = fopen(p, "w"); assert(fp);
     fputs(s, fp); fclose(fp);
 }}
+static void write_bin(const char *p, const void *buf, size_t len) {{
+    FILE *fp = fopen(p, "wb"); assert(fp);
+    assert(fwrite(buf, 1, len, fp) == len);
+    fclose(fp);
+}}
 
 int main(void) {{
     /* A. Strict wan_dns.h validation tests */
@@ -878,11 +897,28 @@ int main(void) {{
     char canon[INET6_ADDRSTRLEN];
     int v6 = 0;
 
+    assert(BT10_WAN_DNS_LOCAL6_MAX == 16);
     memset(&ctx, 0, sizeof(ctx));
     bt10_wan_dns_add_lan_net(&ctx, "192.168.123.1", "255.255.255.0");
     bt10_wan_dns_add_lan_net(&ctx, "100.64.50.1", "255.255.255.0"); /* Guest/SDN in CGNAT space */
-    bt10_wan_dns_add_local_v6(&ctx, "240e:1f:1::33");  /* Own WAN IPv6 */
-    bt10_wan_dns_add_local_v6(&ctx, "240e:1f:2::1%br0"); /* Own LAN IPv6 */
+    /* Link-local/ULA MUST NOT consume local_v6[16] slots */
+    for (int k = 1; k <= 20; k++) {{
+        char ll[64];
+        snprintf(ll, sizeof(ll), "fe80::%x%%br0", k);
+        bt10_wan_dns_add_local_v6(&ctx, ll);
+    }}
+    bt10_wan_dns_add_local_v6(&ctx, "fd00::1");
+    assert(ctx.local_v6_count == 0);
+    /* Verify 16 distinct global unicast IPv6 slots including /128 & /64 stripping */
+    bt10_wan_dns_add_local_v6(&ctx, "240e:1f:1::33/128");  /* Own WAN IPv6 with /128 */
+    bt10_wan_dns_add_local_v6(&ctx, "240e:1f:2::1%br0");   /* Own LAN IPv6 */
+    for (int k = 3; k <= 16; k++) {{
+        char g6[64];
+        snprintf(g6, sizeof(g6), "240e:1f:%x::33/64", k);
+        bt10_wan_dns_add_local_v6(&ctx, g6);
+    }}
+    assert(ctx.local_v6_count == 16);
+    assert(!bt10_wan_dns_is_valid("240e:1f:10::33", &ctx, canon, sizeof(canon), &v6));
 
     /* Public IPv4/IPv6 & non-LAN CGNAT allowed */
     assert(bt10_wan_dns_is_valid("202.96.128.86", &ctx, canon, sizeof(canon), &v6) && !v6 && !strcmp(canon, "202.96.128.86"));
@@ -913,12 +949,13 @@ int main(void) {{
     assert(bt10_wan_dns_is_valid("203.0.114.1", &ctx, canon, sizeof(canon), &v6) && !v6);
     assert(!bt10_wan_dns_is_valid("192.168.9.1", &ctx, canon, sizeof(canon), &v6));
 
-    /* P1-3: >159B overlong comment line tail-smuggling MUST be completely discarded! */
-    char evil[1024];
+    /* P1-3 & R2-P2-1: Overlong lines AND embedded NUL-byte smuggling MUST be fully drained & discarded! */
+    char evil[1536];
     char pad[160];
     memset(pad, 'A', 157);
     pad[157] = '\\0';
-    snprintf(evil, sizeof(evil),
+    size_t elen = 0;
+    elen += (size_t)snprintf(evil + elen, sizeof(evil) - elen,
         "# lan_net=192.168.123.1/255.255.255.0\\n"
         "# lan_net=100.64.50.1/255.255.255.0\\n"
         "# wan_ip=192.168.8.33\\n"
@@ -929,7 +966,17 @@ int main(void) {{
         "# wan_net=10.0.0.33/255.255.255.0\\n"
         "# local_v6=240e:1f:1::33\\n"
         "# %sserver=9.9.9.9\\n"
-        "# %s# wan_gw=172.16.99.1\\n"
+        "# %s# wan_gw=172.16.99.1\\n",
+        pad, pad);
+    /* Inject embedded NUL byte at offset 2 of a >160B comment line trying to smuggle server=8.8.4.4 */
+    evil[elen++] = '#'; evil[elen++] = ' '; evil[elen++] = '\\0';
+    memcpy(evil + elen, pad, 157); elen += 157;
+    elen += (size_t)snprintf(evil + elen, sizeof(evil) - elen, "server=8.8.4.4\\n");
+    /* Inject embedded NUL byte inside a short server= line trying to smuggle 1.0.0.1 */
+    elen += (size_t)snprintf(evil + elen, sizeof(evil) - elen, "server=1.0.0.1");
+    evil[elen++] = '\\0';
+    elen += (size_t)snprintf(evil + elen, sizeof(evil) - elen, "extra\\n");
+    elen += (size_t)snprintf(evil + elen, sizeof(evil) - elen,
         "server=172.16.99.1\\n"
         "server=192.168.8.33\\n"
         "server=203.0.114.33\\n"
@@ -940,9 +987,8 @@ int main(void) {{
         "server=240e:1f:1::33\\n"
         "server=192.168.8.1\\n"
         "server=10.0.0.1\\n"
-        "server=240e:001f:1::1\\n",
-        pad, pad);
-    write_f(g_wan_file, evil);
+        "server=240e:001f:1::1\\n");
+    write_bin(g_wan_file, evil, elen);
     bt10_wan_dns_parse_file(g_wan_file, NULL, &list);
     assert(list.count == 3);
     assert(!strcmp(list.addrs[0], "192.168.8.1"));
@@ -955,10 +1001,24 @@ int main(void) {{
     assert(!strcmp(stamp, "192.168.8.1,10.0.0.1,240e:1f:1::1"));
     assert(f_read_string(CONFIG ".new", out, sizeof(out)) > 0);
     assert(strstr(out, "upstream_dns: [\\"192.168.8.1\\", \\"10.0.0.1\\", \\"240e:1f:1::1\\", \\"https://dns.cloudflare.com/dns-query\\""));
-    assert(!strstr(out, "192.168.8.33") && !strstr(out, "203.0.114.33") && !strstr(out, "192.168.123.88") && !strstr(out, "9.9.9.9"));
+    assert(!strstr(out, "192.168.8.33") && !strstr(out, "203.0.114.33") && !strstr(out, "192.168.123.88") && !strstr(out, "9.9.9.9") && !strstr(out, "8.8.4.4") && !strstr(out, "1.0.0.1"));
     assert(strstr(out, "  upstream_mode: parallel\\n"));
     assert(strstr(out, "  cache_optimistic: true\\n"));
     assert(strstr(out, "  edns_client_subnet:\\n    enabled: true\\n"));
+
+    /* B2. R2-P2-2: Defense-in-depth lan_netmask fallback even when # lan_net= is absent! */
+    g_lan_ip = "100.64.50.1";
+    g_lan_mask = "255.255.255.0";
+    write_f(g_wan_file, "server=100.64.50.88\\nserver=202.96.128.86\\n");
+    current_wan_dns_str("[127.0.0.1, \\"100.64.50.1\\"]", 0, stamp, sizeof(stamp));
+    assert(!strcmp(stamp, "202.96.128.86"));
+    assert(prepare_config_with_wan("[127.0.0.1, \\"100.64.50.1\\"]", 0, stamp, sizeof(stamp)) == 0);
+    assert(!strcmp(stamp, "202.96.128.86"));
+    assert(f_read_string(CONFIG ".new", out, sizeof(out)) > 0);
+    assert(strstr(out, "202.96.128.86") && !strstr(out, "100.64.50.88"));
+    g_lan_ip = "192.168.123.1";
+    g_lan_mask = "255.255.255.0";
+    write_bin(g_wan_file, evil, elen);
 
     /* C. AGH Proxy mode (P1-1): ONLY 3 sdns:// stamps, ZERO WAN DNS, BOTH enabled: false AND use_custom: false! */
     assert(prepare_config_with_wan("[127.0.0.1, \\"192.168.123.1\\"]", 1, stamp, sizeof(stamp)) == 0);
@@ -971,12 +1031,307 @@ int main(void) {{
     assert(uc && !strstr(uc + 1, "use_custom:")); /* zero duplicate use_custom */
     assert(!strstr(out, "  edns_client_subnet:\\n    enabled: true\\n"));
 
-    puts("PASS M6 wan_dns.h (P0-4/P1-3/P1-4/DEF-002/003) + AGH proxy use_custom:false + single-read");
+    /* C2. R2-P2-2: bt10_doh_proxy_config MUST NOT duplicate use_custom: when already present! */
+    {{
+        char ybuf[4096];
+        snprintf(ybuf, sizeof(ybuf),
+            "dns:\\n"
+            "  upstream_dns: [\\"https://dns.cloudflare.com/dns-query\\"]\\n"
+            "  bootstrap_dns: [\\"1.1.1.1\\"]\\n"
+            "  edns_client_subnet:\\n"
+            "    enabled: true\\n"
+            "    use_custom: true\\n"
+            "  fallback_dns: []\\n");
+        assert(bt10_doh_proxy_config(ybuf, sizeof(ybuf)) == 0);
+        assert(strstr(ybuf, "    enabled: false\\n"));
+        char *u1 = strstr(ybuf, "use_custom:");
+        assert(u1 && !strncmp(u1, "use_custom: false\\n", 18) && !strstr(u1 + 1, "use_custom:"));
+        /* Idempotent second call also produces zero duplicates */
+        assert(bt10_doh_proxy_config(ybuf, sizeof(ybuf)) == 0);
+        u1 = strstr(ybuf, "use_custom:");
+        assert(u1 && !strncmp(u1, "use_custom: false\\n", 18) && !strstr(u1 + 1, "use_custom:"));
+    }}
+
+    puts("PASS M6 wan_dns.h (R1+R2 P1-2/P2-1/P2-2) + AGH lan_netmask fallback + doh no-dup use_custom");
     return 0;
 }}
 """
     for mode in modes:
         compile_and_run(work, "m6_agh", m6_agh_code, extra_cflags=[f"-I{RC}"], sanitizer_mode=mode)
+
+    # 2b. R2-P1-2: Compile and run REAL rc/wan.c:bt10_sync_wan_dns_file() with mocked
+    #     ipv6_wan_addr="/128" + mocked getifaddrs() (SLAAC IFF_UP vs DOWN vs fe80::)
+    wan_sync_code = f"""
+#define BT10 1
+#define RTCONFIG_IPV6 1
+#define IPV6_NATIVE_DHCP 1
+#define WAN_UNIT_FIRST 0
+#define WAN_UNIT_MAX 1
+#include <arpa/inet.h>
+#include <assert.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "../singbox/wan_dns.h"
+
+#ifndef __APPLE__
+static size_t strlcpy(char *dst, const char *src, size_t siz) {{
+    size_t len = strlen(src);
+    if (siz) {{
+        size_t copy = len >= siz ? siz - 1 : len;
+        memcpy(dst, src, copy);
+        dst[copy] = '\\0';
+    }}
+    return len;
+}}
+static size_t strlcat(char *dst, const char *src, size_t siz) {{
+    size_t dlen = strlen(dst), slen = strlen(src);
+    if (dlen < siz) {{
+        size_t copy = siz - dlen - 1;
+        if (slen < copy) copy = slen;
+        memcpy(dst + dlen, src, copy);
+        dst[dlen + copy] = '\\0';
+    }}
+    return dlen + slen;
+}}
+#endif
+
+static char g_resolv_out[4096];
+static int g_getifaddrs_calls = 0;
+static int g_freeifaddrs_calls = 0;
+static int g_notifies = 0;
+
+static int bt10_adguard_enabled(void) {{ return 1; }}
+static int ipv6_enabled(void) {{ return 1; }}
+static int is_routing_enabled(void) {{ return 1; }}
+static int get_ipv6_service(void) {{ return IPV6_NATIVE_DHCP; }}
+static int wan_primary_ifunit(void) {{ return 0; }}
+static const char *ipv6_nvname(const char *k) {{ return k; }}
+static int sb_dns_mode(void) {{ return 0; }}
+static void notify_rc(const char *s) {{ (void)s; g_notifies++; }}
+static int file_lock(const char *n) {{ (void)n; return 1; }}
+static void file_unlock(int fd) {{ (void)fd; }}
+static char *strcat_r(const char *a, const char *b, char *buf) {{
+    snprintf(buf, 100, "%s%s", a, b);
+    return buf;
+}}
+static const char *nvram_safe_get(const char *k) {{
+    if (!strcmp(k, "lan_ipaddr")) return "192.168.123.1";
+    if (!strcmp(k, "lan_netmask")) return "255.255.255.0";
+    if (!strcmp(k, "ipv6_ipaddr")) return "240e:1f:1::1";
+    if (!strcmp(k, "ipv6_rtr_addr")) return "240e:1f:2::1";
+    if (!strcmp(k, "ipv6_wan_addr")) return "240e:1f:2::33/128";
+    if (!strcmp(k, "ipv6_dnsenable")) return "1";
+    if (!strcmp(k, "ipv6_get_dns")) return "240e:1f:2::33 240e:1f:4::55 240e:1f:4::1";
+    if (!strcmp(k, "wan0_dns")) return "202.96.128.86";
+    if (!strcmp(k, "wan0_gateway")) return "203.0.114.1";
+    if (!strcmp(k, "wan0_ipaddr")) return "203.0.114.33";
+    if (!strcmp(k, "wan0_netmask")) return "255.255.255.0";
+    return "";
+}}
+static char *nvram_safe_get_r(const char *k, char *buf, size_t sz) {{
+    strlcpy(buf, nvram_safe_get(k), sz);
+    return buf;
+}}
+static int nvram_get_int(const char *k) {{ return atoi(nvram_safe_get(k)); }}
+static int f_read_string(const char *p, char *buf, size_t sz) {{
+    (void)p;
+    if (!g_resolv_out[0]) return -1;
+    strlcpy(buf, g_resolv_out, sz);
+    return (int)strlen(buf);
+}}
+static int f_write_string(const char *p, const char *s, int fl, int m) {{
+    (void)p; (void)fl; (void)m;
+    strlcpy(g_resolv_out, s, sizeof(g_resolv_out));
+    return (int)strlen(s);
+}}
+static int mock_rename(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}
+static int mock_unlink(const char *a) {{ (void)a; return 0; }}
+
+struct mock_ifnode {{
+    struct ifaddrs ifa;
+    struct sockaddr_in6 sa;
+}};
+static int mock_getifaddrs(struct ifaddrs **out) {{
+    struct mock_ifnode *arr = calloc(3, sizeof(*arr));
+    assert(arr);
+    g_getifaddrs_calls++;
+    /* 0: link-local fe80::1 on br0 (IFF_UP) -> must NOT consume local_v6 slot */
+    arr[0].ifa.ifa_name = "br0";
+    arr[0].ifa.ifa_flags = IFF_UP;
+    arr[0].sa.sin6_family = AF_INET6;
+    assert(inet_pton(AF_INET6, "fe80::1", &arr[0].sa.sin6_addr) == 1);
+    arr[0].ifa.ifa_addr = (struct sockaddr *)&arr[0].sa;
+    arr[0].ifa.ifa_next = &arr[1].ifa;
+    /* 1: SLAAC global unicast 240e:1f:4::55 on eth0 (IFF_UP) -> MUST block self-loop! */
+    arr[1].ifa.ifa_name = "eth0";
+    arr[1].ifa.ifa_flags = IFF_UP;
+    arr[1].sa.sin6_family = AF_INET6;
+    assert(inet_pton(AF_INET6, "240e:1f:4::55", &arr[1].sa.sin6_addr) == 1);
+    arr[1].ifa.ifa_addr = (struct sockaddr *)&arr[1].sa;
+    arr[1].ifa.ifa_next = &arr[2].ifa;
+    /* 2: DOWN interface 240e:1f:4::1 (!IFF_UP) -> ignored, so upstream ISP DNS 240e:1f:4::1 passes */
+    arr[2].ifa.ifa_name = "eth1";
+    arr[2].ifa.ifa_flags = 0;
+    arr[2].sa.sin6_family = AF_INET6;
+    assert(inet_pton(AF_INET6, "240e:1f:4::1", &arr[2].sa.sin6_addr) == 1);
+    arr[2].ifa.ifa_addr = (struct sockaddr *)&arr[2].sa;
+    arr[2].ifa.ifa_next = NULL;
+    *out = &arr[0].ifa;
+    return 0;
+}}
+static void mock_freeifaddrs(struct ifaddrs *ifa) {{
+    g_freeifaddrs_calls++;
+    free(ifa);
+}}
+#define getifaddrs mock_getifaddrs
+#define freeifaddrs mock_freeifaddrs
+#define rename mock_rename
+#define unlink mock_unlink
+
+{wan_sync}
+
+#undef unlink
+#undef rename
+#undef freeifaddrs
+#undef getifaddrs
+
+int main(void) {{
+    assert(bt10_sync_wan_dns_file(1) == 1);
+    assert(g_getifaddrs_calls == 1 && g_freeifaddrs_calls == 1);
+    assert(g_notifies == 1);
+    /* DHCPv6 ipv6_wan_addr (/128 stripped) & active SLAAC IPv6 recorded as local_v6 & blocked as server= */
+    assert(strstr(g_resolv_out, "# local_v6=240e:1f:2::33\\n"));
+    assert(strstr(g_resolv_out, "# local_v6=240e:1f:4::55\\n"));
+    assert(!strstr(g_resolv_out, "# local_v6=fe80::1"));
+    assert(!strstr(g_resolv_out, "server=240e:1f:2::33\\n"));
+    assert(!strstr(g_resolv_out, "server=240e:1f:4::55\\n"));
+    /* Legitimate upstream IPv4 + IPv6 ISP DNS preserved */
+    assert(strstr(g_resolv_out, "server=202.96.128.86\\n"));
+    assert(strstr(g_resolv_out, "server=240e:1f:4::1\\n"));
+    puts("PASS M6 rc/wan.c ipv6_wan_addr /128 strip + getifaddrs active IPv6 loop block + freeifaddrs 0-leak");
+    return 0;
+}}
+"""
+    for mode in modes:
+        compile_and_run(work, "m6_wan_sync", wan_sync_code, extra_cflags=[f"-I{RC}"], sanitizer_mode=mode)
+
+    # 2c. R2-P2-2 & DEF-R2-001: Run real adguardhome/tests/dhcp/test.py (verifies fixture.c
+    #     0 undefined reference + real services.c:start_dnsmasq extraction) and verify
+    #     single-SDN early-return path invokes bt10_sync_wan_dns_file(0) when adguard=1.
+    sp.run([sys.executable, str(ADGUARD / "tests/dhcp/test.py")], check=True)
+    sdn_start_src = slice_between(
+        services_c,
+        "#ifdef RTCONFIG_MULTILAN_CFG\nvoid start_dnsmasq(",
+        "\n}\n",
+    ) + "\n}\n"
+    sdn_sync_code = f"""
+#define BT10 1
+#define RTCONFIG_MULTILAN_CFG 1
+#define ALL_SDN 254
+#define LAN_IN_SDN_IDX 0
+#define SDN_FEATURE_DNSMASQ 1
+#define RC_SERVICE_STOP 1
+#define RC_SERVICE_START 2
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <arpa/inet.h>
+
+static int g_adguard = 1;
+static int g_handle_sdn_calls = 0;
+static int g_sync_calls = 0;
+static int g_sync_last_notify = -1;
+
+#define bt10_adguard_enabled() g_adguard
+#define getpid() 1
+#define TRACE_PT(...) ((void)0)
+#define notify_rc_and_wait_2min(...) ((void)0)
+#define stop_dnsmasq(...) assert(0)
+#define f_exists(x) 0
+#define unlink(x) ((void)0)
+#define nvram_conf_safe_get(x) ""
+#define nvram_safe_get(x) ""
+#define nvram_default_get(x) ""
+#define nvram_match(k, v) 0
+#define nvram_get_int(k) 0
+#define repeater_mode() 0
+#define rp_mode() 0
+#define WLC_STATE_CONNECTED 3
+#define write_etc_hosts() ((void)0)
+#define start_bt10_adguard() ((void)0)
+#define stop_bt10_adguard() ((void)0)
+#define is_routing_enabled() 1
+#define ipv6_enabled() 0
+#define get_ipv6_service() 0
+#define get_ipv6_service_by_unit(u) 0
+#define get_sdn_wan6_unit(i) 0
+#define ipv6_nvname(k) (k)
+#define ipv6_nvname_by_unit(k, u) (k)
+#define ipv6_address(ip) (ip)
+#define INIT_MTLAN(n) NULL
+#define FREE_MTLAN(p) ((void)0)
+#define get_mtlan_by_idx(...) ((void)0)
+#define mtlan_extend_prefix_by_subnet_idx(...) 64
+#define eval(...) ((void)0)
+#define f_write(...) ((void)0)
+#define _dprintf(...) ((void)0)
+#define write_static_leases(fp) ((void)0)
+#define dmresolv "/tmp/resolv.conf"
+#define dmservers "/tmp/resolv.dnsmasq"
+#define sdn_dnsmasq_pid_path "/var/run/dnsmasq-%d.pid"
+#define IPV6_DISABLED 0
+#define IPV6_NATIVE_DHCP 1
+#define IPV6_MANUAL 2
+#define IPV6_PASSTHROUGH 3
+#define HAVE_DHCP6 2
+#define max(a,b) ((a)>(b)?(a):(b))
+#define min(a,b) ((a)<(b)?(a):(b))
+#define safe_atoi atoi
+#define get_dhcp_pool(a,b,c) ((void)0)
+typedef struct {{ struct {{ int sdn_idx, ahs_sw; }} sdn_t; struct {{ char *ifname, *addr, *dhcp_min, *dhcp_max, *netmask, *domain_name, *wins; int idx, v6_enable, v6_autoconf, dhcp_enable, dhcp_res, dhcp_res_idx, dhcp_lease; char *dns[2], *dns6[3], *dhcp6_min, *dhcp6_max; }} nw_t; }} MTLAN_T;
+static void handle_sdn_feature(int idx, int feat, int act) {{
+    (void)idx; (void)feat; (void)act;
+    g_handle_sdn_calls++;
+}}
+static int bt10_sync_wan_dns_file(int notify) {{
+    g_sync_calls++;
+    g_sync_last_notify = notify;
+    return 0;
+}}
+#ifndef __APPLE__
+static size_t strlcpy(char *dst, const char *src, size_t siz) {{
+    size_t len = strlen(src);
+    if (siz) {{ size_t c = len >= siz ? siz - 1 : len; memcpy(dst, src, c); dst[c] = 0; }}
+    return len;
+}}
+#endif
+
+{sdn_start_src}
+
+int main(void) {{
+    /* Single SDN with adguard=1 MUST call bt10_sync_wan_dns_file(0) before returning */
+    g_adguard = 1;
+    start_dnsmasq(2);
+    assert(g_handle_sdn_calls == 1 && g_sync_calls == 1 && g_sync_last_notify == 0);
+    /* Single SDN with adguard=0 MUST NOT call bt10_sync_wan_dns_file */
+    g_adguard = 0;
+    start_dnsmasq(3);
+    assert(g_handle_sdn_calls == 2 && g_sync_calls == 1);
+    puts("PASS M6 R2-P2-2 single-SDN early return calls bt10_sync_wan_dns_file(0)");
+    return 0;
+}}
+"""
+    for mode in modes:
+        compile_and_run(
+            work, "m6_sdn_sync", sdn_sync_code,
+            extra_cflags=["-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-format-extra-args"],
+            sanitizer_mode=mode,
+        )
 
     # 3. Real singbox/config.c test: Global vs Regional (with & without custom rules) + routing_mark=131072
     if platform.system() != "Linux":
@@ -1064,7 +1419,7 @@ int main(void) {{
     assert(!strstr(p_sniff + 1, "\\"action\\":\\"sniff\\"")); /* zero duplicate sniff */
     free(r);
 
-    /* Case 3: Regional WITHOUT custom domains (custom=[]) -> tproxy sniff STILL BEFORE resolve! */
+    /* Case 3: Regional WITHOUT custom domains (custom=[]) -> NO tproxy sniff injected (R2-P1-1)! */
     write_f(SB_PROFILE,
         "{{\\"enabled\\":true,\\"mode\\":\\"both\\",\\"port\\":7890,\\"active\\":1,\\"revision\\":3,\\"generation\\":3,"
         "\\"nodes\\":[{{\\"id\\":1,\\"outbound\\":{{\\"type\\":\\"hysteria2\\",\\"server\\":\\"192.0.2.1\\",\\"server_port\\":443,"
@@ -1073,10 +1428,11 @@ int main(void) {{
         "\\"custom\\":[]}}}}", 0600);
     assert(sb_render("192.168.123.1") == 0);
     char *r_nocust = slurp(SB_CONFIG);
+    assert(strstr(r_nocust, "\\"tag\\":\\"wan_direct\\""));
     assert(strstr(r_nocust, "\\"routing_mark\\":131072") && !strstr(r_nocust, "\\"detour\\":\\"direct\\""));
-    char *ps2 = strstr(r_nocust, "\\"action\\":\\"sniff\\"");
-    char *pr2 = strstr(r_nocust, "\\"action\\":\\"resolve\\"");
-    assert(ps2 && pr2 && ps2 < pr2);
+    assert(!strstr(r_nocust, "\\"action\\":\\"sniff\\""));
+    assert(strstr(r_nocust, "\\"action\\":\\"resolve\\""));
+    assert(!strstr(r_nocust, "\\"action\\":\\"resolve\\",\\"server\\":\\"adguard\\""));
     /* Save rendered regional config for real sing-box 1.14.10 run survival test */
     write_f(SB_ROOT "/var/run/regional_rendered.json", r_nocust, 0600);
     free(r_nocust);
@@ -1191,6 +1547,7 @@ def test_m7(work: Path, modes):
 static unsigned g_fake_ifindex = 7;
 static int g_nports = 1;
 static int g_observe_only = 0;
+static int g_mixed_observer = 0; /* 1: reachable down observer, 2: offline down observer */
 static int g_mock_rtt_us = 1500;
 static int g_discover_calls = 0;
 static int64_t g_fake_now_us = 10000000LL;
@@ -1238,8 +1595,11 @@ static ssize_t mock_sendto(int fd, const void *buf, size_t len, int flags,
                            const struct sockaddr *addr, socklen_t alen) {{
     (void)flags; (void)alen;
     if (fd >= 0 && fd == mock_icmp_fd && mock_icmp_peer >= 0 && len == 16 && addr) {{
-        uint8_t pkt[36];
         const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        /* Peer 192.168.8.99 simulates an unreachable/offline downlink observer (delay=-1). */
+        if (sin->sin_addr.s_addr == inet_addr("192.168.8.99"))
+            return -1;
+        uint8_t pkt[36];
         memset(pkt, 0, sizeof(pkt));
         pkt[0] = 0x45; /* IPv4, IHL=5 (20 bytes) */
         memcpy(pkt + 12, &sin->sin_addr, 4);
@@ -1288,7 +1648,7 @@ int bh_discover(struct bh_port *out, int max) {{
     (void)max;
     g_discover_calls++;
     if (g_nports <= 0) return 0;
-    memset(out, 0, sizeof(*out));
+    memset(out, 0, 2 * sizeof(*out));
     snprintf(out[0].dev, sizeof(out[0].dev), "wl0");
     snprintf(out[0].peer, sizeof(out[0].peer), "192.168.8.1");
     snprintf(out[0].group, sizeof(out[0].group), "d02000000bbaf-02000000cc22-3");
@@ -1300,6 +1660,16 @@ int bh_discover(struct bh_port *out, int max) {{
     if (g_observe_only) {{
         out[0].observe = "no-wds";
         out[0].index = 0;
+        return 1;
+    }}
+    if (g_mixed_observer > 0) {{
+        snprintf(out[1].peer, sizeof(out[1].peer), "%s",
+                 g_mixed_observer == 1 ? "192.168.8.2" : "192.168.8.99");
+        snprintf(out[1].group, sizeof(out[1].group), "02000000dd33");
+        out[1].down = 1;
+        out[1].observe = "no-wds";
+        out[1].index = 0;
+        return 2;
     }}
     return 1;
 }}
@@ -1499,8 +1869,59 @@ int main(void) {{
         if (nfd >= 0) close(nfd);
     }}
 
+    /* 8. R2-P2-4: Mixed topology with newly joined reachable downlink observer MUST wait
+     *    for r->samples >= 5 before backoff, while unreachable/offline observer does NOT block. */
+    g_mixed_observer = 1;
+    bh_idle.dirty = 1;
+    bh_idle.stable_rounds = 0;
+    for (int t = 1; t <= 4; t++) {{
+        g_fake_now_us += 2000000LL;
+        tx += 20000ULL; rx += 20000ULL;
+        set_cnt(tx, rx);
+        run_step(out, sizeof(out));
+        assert(bh_idle.stable_rounds == 0 && bh_idle.backed_off == 0);
+    }}
+    /* Tick 5 completes 5 RTT samples for the observer -> P95 built, stable_rounds increments */
+    for (int t = 5; t <= 7; t++) {{
+        g_fake_now_us += 2000000LL;
+        tx += 20000ULL; rx += 20000ULL;
+        set_cnt(tx, rx);
+        run_step(out, sizeof(out));
+        assert(bh_idle.stable_rounds == (unsigned)(t - 4));
+    }}
+    assert(bh_idle.stable_rounds == BH_IDLE_MIN_ROUNDS);
+    {{
+        int b = g_discover_calls;
+        g_fake_now_us += 2000000LL;
+        tx += 20000ULL; rx += 20000ULL;
+        set_cnt(tx, rx);
+        run_step(out, sizeof(out));
+        assert(g_discover_calls == b && bh_idle.backed_off == 1);
+    }}
+    /* Offline/unreachable downlink observer (delay=-1) must NOT block backoff */
+    g_mixed_observer = 2;
+    bh_idle.dirty = 0;
+    bh_idle.backed_off = 0;
+    bh_idle.stable_rounds = 0;
+    for (int t = 1; t <= 3; t++) {{
+        g_fake_now_us += 2000000LL;
+        tx += 20000ULL; rx += 20000ULL;
+        set_cnt(tx, rx);
+        run_step(out, sizeof(out));
+        assert(bh_idle.stable_rounds == (unsigned)t);
+    }}
+    {{
+        int b = g_discover_calls;
+        g_fake_now_us += 2000000LL;
+        tx += 20000ULL; rx += 20000ULL;
+        set_cnt(tx, rx);
+        run_step(out, sizeof(out));
+        assert(g_discover_calls == b && bh_idle.backed_off == 1);
+    }}
+    g_mixed_observer = 0;
+
     unlink(PID_PATH);
-    puts("PASS M7a bt10-bhd REAL bt10_bh_control.c 300s>=85% + all-phase burst + wrap + guards");
+    puts("PASS M7a bt10-bhd REAL bt10_bh_control.c 300s>=85% + all-phase burst + wrap + R2-P2-4 observer + guards");
     return 0;
 }}
 """
@@ -1697,8 +2118,86 @@ int main(void) {{
     sh_idle.last_full_ms = g_sh_ms - 1200LL;
     assert(sh_idle.backed_off && (g_sh_ms - sh_idle.last_full_ms) >= SH_NETLINK_MIN_WAKE_MS);
 
+    /* 9. R2-P2-3: sh_publish() enforces 6s rtt_stamp freshness while keeping live uptime,
+     *    and sh_tick_or_idle() refreshes sh_delay() during backoff with 0 wl_ioctl calls! */
+    {{
+        char jbuf[4096];
+        FILE *fp;
+        size_t rn;
+        char want_up[64];
+
+        seed_steady_node(1);
+        nodes[0].observed.mld = nodes[0].report.mld;
+        nodes[0].link[0].unit = 0;
+        nodes[0].link[1].unit = 1;
+        nodes[0].rtt_us = 1800;
+        nodes[0].rtt_tail_us = 2400;
+        nodes[0].rtt_n = 7;
+
+        /* 9a. Exactly 6000ms old -> rtt_us / rtt_tail_us / rtt_n MUST be emitted */
+        nodes[0].rtt_stamp = g_sh_ms - 6000LL;
+        sh_publish(&cfg);
+        fp = fopen(SH_STATUS, "r"); assert(fp);
+        rn = fread(jbuf, 1, sizeof(jbuf) - 1, fp); jbuf[rn] = 0; fclose(fp);
+        snprintf(want_up, sizeof(want_up), "\\"uptime\\":%lld,", g_sh_ms / 1000);
+        assert(strstr(jbuf, want_up));
+        assert(strstr(jbuf, "\\"rtt_us\\":1800") && strstr(jbuf, "\\"rtt_tail_us\\":2400") && strstr(jbuf, "\\"rtt_n\\":7"));
+
+        /* 9b. 6001ms old (bt10-bhd stopped >6s) -> rtt_us/rtt_tail_us/rtt_n OMITTED, uptime kept! */
+        nodes[0].rtt_stamp = g_sh_ms - 6001LL;
+        sh_publish(&cfg);
+        fp = fopen(SH_STATUS, "r"); assert(fp);
+        rn = fread(jbuf, 1, sizeof(jbuf) - 1, fp); jbuf[rn] = 0; fclose(fp);
+        assert(strstr(jbuf, want_up));
+        assert(!strstr(jbuf, "\\"rtt_us\\"") && !strstr(jbuf, "\\"rtt_tail_us\\"") && !strstr(jbuf, "\\"rtt_n\\""));
+
+        /* 9c. rtt_stamp == 0 or future timestamp -> OMITTED */
+        nodes[0].rtt_stamp = 0;
+        sh_publish(&cfg);
+        fp = fopen(SH_STATUS, "r"); assert(fp);
+        rn = fread(jbuf, 1, sizeof(jbuf) - 1, fp); jbuf[rn] = 0; fclose(fp);
+        assert(!strstr(jbuf, "\\"rtt_us\\""));
+        nodes[0].rtt_stamp = g_sh_ms + 1000LL;
+        sh_publish(&cfg);
+        fp = fopen(SH_STATUS, "r"); assert(fp);
+        rn = fread(jbuf, 1, sizeof(jbuf) - 1, fp); jbuf[rn] = 0; fclose(fp);
+        assert(!strstr(jbuf, "\\"rtt_us\\""));
+
+        /* 9d. Backed-off sh_tick_or_idle refreshes sh_delay with 0 wl_ioctl calls */
+        sh_idle.dirty = 0;
+        sh_idle.stable_rounds = SH_IDLE_MIN_ROUNDS;
+        sh_idle.last_full_ms = g_sh_ms;
+        sh_idle.last_check_ms = g_sh_ms;
+        sh_idle.count = sh_idle_scan_devs(sh_idle.dev, SH_IDLE_DEVS);
+        assert(sh_idle.count > 0);
+        g_sh_ms += 3000LL;
+        fp = fopen(SH_BH_STATUS, "w"); assert(fp);
+        fchmod(fileno(fp), 0600);
+        fprintf(fp, "uptime_ms=%lld ports=1\\n"
+                    "down dev=wds0.1 links=2 group=d020000000011-020000000022-3 "
+                    "state=observing rtt_us=2100 dt_ms=2000 active_mask=3 rtt_p95_us=2900 rtt_n=8\\n",
+                g_sh_ms);
+        fclose(fp);
+        int iov_before = g_iovar_calls;
+        sh_tick_or_idle(&cfg, 0);
+        assert(g_iovar_calls == iov_before && sh_idle.backed_off == 1);
+        assert(nodes[0].rtt_us == 2100 && nodes[0].rtt_stamp == g_sh_ms);
+        fp = fopen(SH_STATUS, "r"); assert(fp);
+        rn = fread(jbuf, 1, sizeof(jbuf) - 1, fp); jbuf[rn] = 0; fclose(fp);
+        assert(strstr(jbuf, "\\"rtt_us\\":2100") && strstr(jbuf, "\\"rtt_tail_us\\":2900"));
+        /* Now simulate bt10-bhd stopping -> unlink SH_BH_STATUS -> backed-off tick clears stale RTT */
+        unlink(SH_BH_STATUS);
+        g_sh_ms += 3000LL;
+        sh_tick_or_idle(&cfg, 0);
+        assert(g_iovar_calls == iov_before && sh_idle.backed_off == 1);
+        assert(nodes[0].rtt_us == 0);
+        fp = fopen(SH_STATUS, "r"); assert(fp);
+        rn = fread(jbuf, 1, sizeof(jbuf) - 1, fp); jbuf[rn] = 0; fclose(fp);
+        assert(!strstr(jbuf, "\\"rtt_us\\"") && !strstr(jbuf, "\\"rtt_tail_us\\""));
+    }}
+
     unlink(SH_STATUS);
-    puts("PASS M7b smarthaul 300s>=85% + dynamic cycle_ms clamp + P2-8/9/10 + sysfs hardening");
+    puts("PASS M7b smarthaul 300s>=85% + dynamic cycle_ms clamp + P2-8/9/10 + R2-P2-3 6s RTT freshness + sysfs");
     return 0;
 }}
 """

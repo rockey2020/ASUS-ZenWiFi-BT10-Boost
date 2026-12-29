@@ -1420,6 +1420,7 @@ static void sh_observation(FILE *out, struct sh_link *l)
 static void sh_publish(const struct sh_config *c)
 {
 	char path[] = SH_STATUS ".XXXXXX";
+	long long now_ms = SH_SAMPLE_TIME();
 	int fd = mkstemp(path), i, j, comma = 0, failed;
 	FILE *out;
 	if (fd < 0)
@@ -1429,12 +1430,15 @@ static void sh_publish(const struct sh_config *c)
 		unlink(path);
 		return;
 	}
-	fprintf(out, "{\"uptime\":%lld,\"enabled\":%d,\"nodes\":[", sh_time()/1000, c->enabled);
+	fprintf(out, "{\"uptime\":%lld,\"enabled\":%d,\"nodes\":[", now_ms/1000, c->enabled);
 	for (i = 0; i < SH_NODES; i++) {
 		struct sh_node *n = &nodes[i];
 		char mac[18];
+		int rtt_fresh;
 		if (!n->present)
 			continue;
+		rtt_fresh = (n->rtt_stamp > 0 && now_ms >= n->rtt_stamp &&
+		             (now_ms - n->rtt_stamp) <= 6000);
 		sh_format(&n->report.mac, mac);
 		fprintf(out, "%s{\"mac\":\"%s\",\"control\":%d,\"pending\":%d",
 			comma ? "," : "", mac, n->control, n->pending || (n->owned && n->requested &&
@@ -1459,13 +1463,13 @@ static void sh_publish(const struct sh_config *c)
 			fprintf(out, ",\"effective_assoc\":%d,\"effective_assoc_count\":%d,\"effective_active\":%d,\"effective_active_count\":%d",
 				n->effective_assoc, __builtin_popcount((unsigned)n->effective_assoc),
 				n->effective_active, __builtin_popcount((unsigned)n->effective_active));
-		if (n->rtt_tail_us > 0)
+		if (rtt_fresh && n->rtt_tail_us > 0)
 			fprintf(out, ",\"rtt_tail_us\":%d,\"rtt_n\":%d", n->rtt_tail_us,n->rtt_n);
 		fprintf(out, ",\"mld\":\"%s\",\"reason\":\"%s\",\"hits\":%d,\"wait\":%d",
 			mac, sh_reason(n, c), n->hits, n->wait);
 		if (n->active >= 0) fprintf(out, ",\"active\":%d", n->active);
 		if (n->assoc >= 0) fprintf(out, ",\"assoc\":%d", n->assoc);
-		if (n->rtt_us > 0) fprintf(out, ",\"rtt_us\":%d", n->rtt_us);
+		if (rtt_fresh && n->rtt_us > 0) fprintf(out, ",\"rtt_us\":%d", n->rtt_us);
 		fputs(",\"links\":[", out);
 		comma = 1;
 		for (j = 0; j < n->count; j++) {
@@ -1517,11 +1521,13 @@ static struct sh_snapshot snap;
 /* bhd measures one RTT per peer, shared by every egress. Match the full
  * direction, management MAC, MLD and unit bitmap. Never score a single
  * link using group RTT. A stale or missing daemon is not a zero RTT. */
+static void sh_delay(struct sh_node *n, long long now) __attribute__((noinline));
 static void sh_delay(struct sh_node *n, long long now)
 {
+	static char line[768];
 	struct stat st;
 	const uint8 *a = n->report.mac.octet, *b = n->observed.mld.octet;
-	char line[768], want[40], group[40];
+	char want[40], group[40];
 	int fd, i, count, records = 0, rtt = 0, units = 0, tail = 0, samples = 0;
 	long long stamp;
 	FILE *f;
@@ -1958,7 +1964,12 @@ static void sh_tick_or_idle(const struct sh_config *c, int reset)
 	}
 	now = SH_SAMPLE_TIME();
 	if (!reset && sh_idle_check_quiet(now, c->cycle_ms)) {
+		int i;
 		sh_idle.backed_off = 1;
+		for (i = 0; i < SH_NODES; i++) {
+			if (nodes[i].present)
+				sh_delay(&nodes[i], now);
+		}
 		sh_publish(c);
 		return;
 	}

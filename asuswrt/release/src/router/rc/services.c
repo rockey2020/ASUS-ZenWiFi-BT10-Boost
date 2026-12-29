@@ -1612,6 +1612,10 @@ void start_dnsmasq(void)
 	if(sdn_idx != ALL_SDN && sdn_idx != LAN_IN_SDN_IDX)	//handle one sdn
 	{
 		handle_sdn_feature(sdn_idx, SDN_FEATURE_DNSMASQ, RC_SERVICE_STOP | RC_SERVICE_START);
+#ifdef BT10
+		if (adguard)
+			bt10_sync_wan_dns_file(0);
+#endif
 		return;
 	}
 	else

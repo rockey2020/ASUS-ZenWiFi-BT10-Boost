@@ -430,9 +430,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert profile.read_text() == '{"nodes":[]}'
     print("PASS 32 relay pairs, 64 rules and protection against overwriting an unreadable profile")
 
-    # Regional wan_direct live sing-box run -c survival test (proves routing_mark=131072
-    # passes Start() without InitializeDetour empty-direct crash, and tproxy sniff
-    # precedes resolve even with empty custom rules).
+    # Regional wan_direct live sing-box run -c survival test:
+    # 1) Empty custom rules: routing_mark=131072 passes Start() without InitializeDetour
+    #    crash, and NO tproxy sniff is injected (avoids 300ms wait on server-first TCP).
+    # 2) Custom domain rules: single tproxy sniff is injected strictly before resolve.
     profile.write_bytes(snapshot)
     (root / "tmp").mkdir(exist_ok=True)
     (root / "tmp/resolv.dnsmasq").write_text(
@@ -457,7 +458,7 @@ with tempfile.TemporaryDirectory() as tmp:
     rrules = reg_cfg["route"]["rules"]
     sniff_idxs = [i for i, r in enumerate(rrules) if r.get("action") == "sniff" and r.get("inbound") == "tproxy"]
     resolve_idxs = [i for i, r in enumerate(rrules) if r.get("action") == "resolve"]
-    assert len(sniff_idxs) == 1 and len(resolve_idxs) == 1 and sniff_idxs[0] < resolve_idxs[0], (sniff_idxs, resolve_idxs)
+    assert len(sniff_idxs) == 0 and len(resolve_idxs) == 1 and "server" not in rrules[resolve_idxs[0]], (sniff_idxs, resolve_idxs)
     # Run the REAL sing-box binary (not just check!) to prove Start() succeeds and stays alive.
     run_cfg = json.loads(json.dumps(reg_cfg))
     run_cfg["inbounds"] = [
@@ -480,4 +481,23 @@ with tempfile.TemporaryDirectory() as tmp:
         except sp.TimeoutExpired:
             proc.kill()
             proc.communicate()
-    print("PASS Regional wan_direct routing_mark=131072 + tproxy sniff before resolve + live sing-box run survival")
+
+    # IP-only custom rules also must NOT inject tproxy sniff.
+    request(routes(33, enabled=True, fallback=-1,
+                   rules=[dict(country="CN", target=0)], custom=[custom("8.8.8.8", 0)]), notify=1)
+    sp.run([cli, "render"], check=True)
+    ip_cfg = json.loads(runtime.read_bytes())
+    sp.run([EXE, "check", "-c", runtime], check=True)
+    assert not any(r.get("action") == "sniff" for r in ip_cfg["route"]["rules"])
+
+    # Custom domain rules MUST keep single tproxy sniff strictly before resolve.
+    request(routes(34, enabled=True, fallback=-1,
+                   rules=[dict(country="CN", target=0)], custom=[custom("cn.example.test", 0)]), notify=1)
+    sp.run([cli, "render"], check=True)
+    dom_cfg = json.loads(runtime.read_bytes())
+    sp.run([EXE, "check", "-c", runtime], check=True)
+    drules = dom_cfg["route"]["rules"]
+    dsniff = [i for i, r in enumerate(drules) if r.get("action") == "sniff" and r.get("inbound") == "tproxy"]
+    dres = [i for i, r in enumerate(drules) if r.get("action") == "resolve"]
+    assert len(dsniff) == 1 and len(dres) == 1 and dsniff[0] < dres[0], (dsniff, dres)
+    print("PASS Regional wan_direct routing_mark=131072 + no empty-custom sniff + custom-domain sniff before resolve + live run")

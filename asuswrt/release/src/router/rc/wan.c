@@ -59,6 +59,7 @@
 #include <sys/wait.h>
 #include <rtstate.h>
 #ifdef BT10
+#include <ifaddrs.h>
 #include "../singbox/config.h"
 #include "../singbox/wan_dns.h"
 #endif
@@ -2954,10 +2955,11 @@ int bt10_sync_wan_dns_file(int notify)
 		struct bt10_wan_dns_ctx meta_ctx;
 		struct bt10_wan_dns_list list;
 		struct bt10_wan_unit_info units[BT10_WAN_DNS_WAN_MAX];
-		char out[2048];
-		char old[2048];
+		char out[3072];
+		char old[3072];
 		char wan_dns_buf[INET6_ADDRSTRLEN * 3 + 3];
 		char wan_xdns_buf[sizeof("255.255.255.255 ") * 2];
+		char wan_v6_buf[INET6_ADDRSTRLEN + 8];
 		char tmp[100];
 		char prefix[sizeof("wanXXXXXXXXXX_")];
 		char ip_s[INET6_ADDRSTRLEN];
@@ -2998,10 +3000,34 @@ int bt10_sync_wan_dns_file(int notify)
 #endif
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled()) {
+		const char *wan6 = nvram_safe_get(ipv6_nvname("ipv6_wan_addr"));
 		bt10_wan_dns_add_local_v6(&w->base_ctx, nvram_safe_get(ipv6_nvname("ipv6_ipaddr")));
 		bt10_wan_dns_add_local_v6(&w->base_ctx, nvram_safe_get(ipv6_nvname("ipv6_rtr_addr")));
+		if (*wan6) {
+			char *slash;
+			strlcpy(w->wan_v6_buf, wan6, sizeof(w->wan_v6_buf));
+			if ((slash = strchr(w->wan_v6_buf, '/')) != NULL)
+				*slash = '\0';
+			bt10_wan_dns_add_local_v6(&w->base_ctx, w->wan_v6_buf);
+		}
 	}
 #endif
+	{
+		struct ifaddrs *ifa = NULL, *it;
+		if (getifaddrs(&ifa) == 0 && ifa) {
+			for (it = ifa; it; it = it->ifa_next) {
+				const struct in6_addr *a;
+				if (!it->ifa_addr || !(it->ifa_flags & IFF_UP) ||
+				    it->ifa_addr->sa_family != AF_INET6)
+					continue;
+				a = &((const struct sockaddr_in6 *)it->ifa_addr)->sin6_addr;
+				if ((a->s6_addr[0] & 0xE0U) != 0x20U)
+					continue;
+				bt10_wan_dns_add_local_v6_addr(&w->base_ctx, a);
+			}
+			freeifaddrs(ifa);
+		}
+	}
 
 	/* 2. Pass 1: gather all active WAN units (including Dual-WAN LB) and register
 	 *    ALL own WAN IPs into base_ctx before validating any DNS entry. */

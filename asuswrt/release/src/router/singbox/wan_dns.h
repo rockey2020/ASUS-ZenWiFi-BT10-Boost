@@ -11,7 +11,7 @@
 #define BT10_WAN_DNS_MAX 4
 #define BT10_WAN_DNS_WAN_MAX 4
 #define BT10_WAN_DNS_LAN_MAX 8
-#define BT10_WAN_DNS_LOCAL6_MAX 8
+#define BT10_WAN_DNS_LOCAL6_MAX 16
 
 struct bt10_wan_dns_ctx {
 	int lan_net_count;
@@ -169,13 +169,35 @@ static inline void bt10_wan_dns_set_wan(struct bt10_wan_dns_ctx *ctx,
 	bt10_wan_dns_add_wan_net(ctx, ip_str, mask_str);
 }
 
+static inline void bt10_wan_dns_add_local_v6_addr(struct bt10_wan_dns_ctx *ctx,
+                                                  const struct in6_addr *v6)
+{
+	int i;
+
+	if (!ctx || !v6)
+		return;
+	if (IN6_IS_ADDR_UNSPECIFIED(v6) || IN6_IS_ADDR_LOOPBACK(v6) ||
+	    IN6_IS_ADDR_MULTICAST(v6) || IN6_IS_ADDR_LINKLOCAL(v6) ||
+	    IN6_IS_ADDR_V4MAPPED(v6) || IN6_IS_ADDR_V4COMPAT(v6))
+		return;
+	/* Only global unicast (2000::/3) can ever pass bt10_wan_dns_is_valid();
+	 * skipping link-local/ULA prevents fe80:: interfaces from filling slots. */
+	if ((v6->s6_addr[0] & 0xE0U) != 0x20U)
+		return;
+	for (i = 0; i < ctx->local_v6_count; i++) {
+		if (memcmp(&ctx->local_v6[i], v6, sizeof(*v6)) == 0)
+			return;
+	}
+	if (ctx->local_v6_count < BT10_WAN_DNS_LOCAL6_MAX)
+		ctx->local_v6[ctx->local_v6_count++] = *v6;
+}
+
 static inline void bt10_wan_dns_add_local_v6(struct bt10_wan_dns_ctx *ctx, const char *ip6_str)
 {
 	char buf[INET6_ADDRSTRLEN];
 	struct in6_addr v6;
 	const char *cut;
 	size_t len;
-	int i;
 
 	if (!ctx || !ip6_str || !*ip6_str)
 		return;
@@ -187,14 +209,7 @@ static inline void bt10_wan_dns_add_local_v6(struct bt10_wan_dns_ctx *ctx, const
 	buf[len] = '\0';
 	if (inet_pton(AF_INET6, buf, &v6) != 1)
 		return;
-	if (IN6_IS_ADDR_UNSPECIFIED(&v6) || IN6_IS_ADDR_LOOPBACK(&v6))
-		return;
-	for (i = 0; i < ctx->local_v6_count; i++) {
-		if (memcmp(&ctx->local_v6[i], &v6, sizeof(v6)) == 0)
-			return;
-	}
-	if (ctx->local_v6_count < BT10_WAN_DNS_LOCAL6_MAX)
-		ctx->local_v6[ctx->local_v6_count++] = v6;
+	bt10_wan_dns_add_local_v6_addr(ctx, &v6);
 }
 
 /* Extract IPv4 and IPv6 local bind addresses from AGH hosts list like
@@ -418,19 +433,31 @@ static inline int bt10_wan_dns_parse_file(const char *path, const struct bt10_wa
 	if (ctx)
 		*lctx = *ctx;
 
-	while (fgets(line, sizeof(line), fp)) {
+	for (;;) {
 		char *p = line;
-		size_t len = strlen(p);
-		/* Discard entire overlong lines to prevent tail-smuggling of
-		 * server= or # wan_gw=/# wan_net=/# lan_net= directives. */
-		if (len == sizeof(line) - 1 && p[len - 1] != '\n') {
-			int ch;
-			while ((ch = fgetc(fp)) != '\n' && ch != EOF)
-				;
+		size_t len = 0;
+		int ch, bad = 0;
+
+		/* Read byte-by-byte via fgetc() so embedded NUL bytes cannot hide
+		 * overlong lines from draining and smuggling trailing directives. */
+		while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+			if (ch == '\0' || len >= sizeof(line) - 1) {
+				bad = 1;
+				while ((ch = fgetc(fp)) != EOF && ch != '\n')
+					;
+				break;
+			}
+			line[len++] = (char)ch;
+		}
+		if (len == 0 && !bad && ch == EOF)
+			break;
+		if (bad) {
+			if (ch == EOF)
+				break;
 			continue;
 		}
-		while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r' ||
-		                   p[len - 1] == ' ' || p[len - 1] == '\t'))
+		line[len] = '\0';
+		while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t'))
 			p[--len] = '\0';
 		while (*p == ' ' || *p == '\t')
 			p++;

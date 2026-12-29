@@ -1153,7 +1153,14 @@ static void bh_idle_observe_full(const struct bh_port *p, int n, const struct ob
 	}
 	for (i = 0; i < n && quiet; i++) {
 		const struct observation *r = rows + i;
-		if (p[i].observe || !r->l)
+		if (p[i].observe) {
+			if (p[i].down && r->delay > 0 && r->samples < 5) {
+				quiet = 0;
+				break;
+			}
+			continue;
+		}
+		if (!r->l)
 			continue;
 		if (!r->result || strcmp(r->result, "observing") != 0 ||
 		    r->s.tx == UINT_MAX || r->s.rx == UINT_MAX ||

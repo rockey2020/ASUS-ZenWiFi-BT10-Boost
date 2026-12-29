@@ -23,17 +23,57 @@ static inline int bt10_doh_proxy_config(char *buf, size_t size)
 		return -1;
 	memmove(start + sizeof(replacement) - 1, next, strlen(next) + 1);
 	memcpy(start, replacement, sizeof(replacement) - 1);
-	/* Never forward client EDNS Client Subnet to proxied DoH resolvers. */
+	/* Never forward client EDNS Client Subnet to proxied DoH resolvers.
+	 * Rewrite existing use_custom: in place instead of appending a duplicate. */
 	{
-		static const char ecs_on[] = "\n  edns_client_subnet:\n    enabled: true\n";
-		static const char ecs_off[] = "\n  edns_client_subnet:\n    enabled: false\n    use_custom: false\n";
-		char *ecs = strstr(buf, ecs_on);
+		static const char ecs_hdr[] = "\n  edns_client_subnet:\n";
+		char *ecs = strstr(buf, ecs_hdr);
 		if (ecs) {
-			size_t tail = strlen(ecs + sizeof(ecs_on) - 1) + 1;
-			if ((size_t)(ecs - buf) + sizeof(ecs_off) - 1 + tail > size)
-				return -1;
-			memmove(ecs + sizeof(ecs_off) - 1, ecs + sizeof(ecs_on) - 1, tail);
-			memcpy(ecs, ecs_off, sizeof(ecs_off) - 1);
+			char *blk = ecs + sizeof(ecs_hdr) - 1;
+			char *cur = blk, *en_line = NULL;
+			int has_uc = 0;
+			while (strncmp(cur, "    ", 4) == 0) {
+				char *nl = strchr(cur, '\n');
+				if (!nl)
+					break;
+				if (!en_line && strncmp(cur, "    enabled:", 12) == 0)
+					en_line = cur;
+				else if (strncmp(cur, "    use_custom:", 15) == 0)
+					has_uc = 1;
+				cur = nl + 1;
+			}
+			if (en_line) {
+				const char *rep = has_uc
+					? "    enabled: false\n"
+					: "    enabled: false\n    use_custom: false\n";
+				size_t rlen = strlen(rep);
+				char *en_end = strchr(en_line, '\n') + 1;
+				size_t tail = strlen(en_end) + 1;
+				if ((size_t)(en_line - buf) + rlen + tail > size)
+					return -1;
+				memmove(en_line + rlen, en_end, tail);
+				memcpy(en_line, rep, rlen);
+			}
+			if (has_uc) {
+				static const char uc_off[] = "    use_custom: false\n";
+				cur = blk;
+				while (strncmp(cur, "    ", 4) == 0) {
+					char *nl = strchr(cur, '\n');
+					if (!nl)
+						break;
+					if (strncmp(cur, "    use_custom:", 15) == 0) {
+						char *uc_end = nl + 1;
+						size_t tail = strlen(uc_end) + 1;
+						if ((size_t)(cur - buf) + sizeof(uc_off) - 1 + tail > size)
+							return -1;
+						memmove(cur + sizeof(uc_off) - 1, uc_end, tail);
+						memcpy(cur, uc_off, sizeof(uc_off) - 1);
+						cur += sizeof(uc_off) - 1;
+						continue;
+					}
+					cur = nl + 1;
+				}
+			}
 		}
 	}
 	return 0;
