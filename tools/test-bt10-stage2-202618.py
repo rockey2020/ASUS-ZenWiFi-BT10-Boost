@@ -2066,6 +2066,11 @@ static char g_share_dir[256] = "{ADGUARD}";
 #define BINDINGS WORK "/listeners"
 static int g_fail_chmod = 0;
 static int nvram_match(const char *k, const char *v) {{ (void)k; (void)v; return 0; }}
+static const char *nvram_safe_get(const char *k) {{
+    if (!strcmp(k, "lan_ipaddr")) return "192.168.50.1";
+    if (!strcmp(k, "lan_netmask")) return "255.255.255.0";
+    return "";
+}}
 static int owned_lstat(const char *p, struct stat *st) {{
     if (lstat(p, st)) return -1;
     st->st_uid = 0;

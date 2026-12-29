@@ -32,22 +32,31 @@ static inline int bt10_doh_proxy_config(char *buf, size_t size)
 			char *blk = ecs + sizeof(ecs_hdr) - 1;
 			char *cur = blk, *en_line = NULL;
 			int has_uc = 0;
-			while (strncmp(cur, "    ", 4) == 0) {
+			while (*cur) {
 				char *nl = strchr(cur, '\n');
-				if (!nl)
+				char *line_end = nl ? nl + 1 : cur + strlen(cur);
+				const char *p = cur;
+				while (p < line_end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+					++p;
+				if (p < line_end && *p != '#') {
+					if (strncmp(cur, "    ", 4) != 0)
+						break;
+					if (!en_line && strncmp(cur, "    enabled:", 12) == 0)
+						en_line = cur;
+					else if (strncmp(cur, "    use_custom:", 15) == 0)
+						has_uc = 1;
+				}
+				if (!nl || !*line_end)
 					break;
-				if (!en_line && strncmp(cur, "    enabled:", 12) == 0)
-					en_line = cur;
-				else if (strncmp(cur, "    use_custom:", 15) == 0)
-					has_uc = 1;
-				cur = nl + 1;
+				cur = line_end;
 			}
 			if (en_line) {
 				const char *rep = has_uc
 					? "    enabled: false\n"
 					: "    enabled: false\n    use_custom: false\n";
 				size_t rlen = strlen(rep);
-				char *en_end = strchr(en_line, '\n') + 1;
+				char *en_nl = strchr(en_line, '\n');
+				char *en_end = en_nl ? en_nl + 1 : en_line + strlen(en_line);
 				size_t tail = strlen(en_end) + 1;
 				if ((size_t)(en_line - buf) + rlen + tail > size)
 					return -1;
@@ -56,22 +65,37 @@ static inline int bt10_doh_proxy_config(char *buf, size_t size)
 			}
 			if (has_uc) {
 				static const char uc_off[] = "    use_custom: false\n";
+				int wrote_uc = 0;
 				cur = blk;
-				while (strncmp(cur, "    ", 4) == 0) {
+				while (*cur) {
 					char *nl = strchr(cur, '\n');
-					if (!nl)
-						break;
-					if (strncmp(cur, "    use_custom:", 15) == 0) {
-						char *uc_end = nl + 1;
-						size_t tail = strlen(uc_end) + 1;
-						if ((size_t)(cur - buf) + sizeof(uc_off) - 1 + tail > size)
-							return -1;
-						memmove(cur + sizeof(uc_off) - 1, uc_end, tail);
-						memcpy(cur, uc_off, sizeof(uc_off) - 1);
-						cur += sizeof(uc_off) - 1;
-						continue;
+					char *line_end = nl ? nl + 1 : cur + strlen(cur);
+					const char *p = cur;
+					while (p < line_end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+						++p;
+					if (p < line_end && *p != '#') {
+						if (strncmp(cur, "    ", 4) != 0)
+							break;
+						if (strncmp(cur, "    use_custom:", 15) == 0) {
+							size_t tail = strlen(line_end) + 1;
+							if (!wrote_uc) {
+								if ((size_t)(cur - buf) + sizeof(uc_off) - 1 + tail > size)
+									return -1;
+								memmove(cur + sizeof(uc_off) - 1, line_end, tail);
+								memcpy(cur, uc_off, sizeof(uc_off) - 1);
+								cur += sizeof(uc_off) - 1;
+								wrote_uc = 1;
+							} else {
+								memmove(cur, line_end, tail);
+							}
+							if (!*cur)
+								break;
+							continue;
+						}
 					}
-					cur = nl + 1;
+					if (!nl || !*line_end)
+						break;
+					cur = line_end;
 				}
 			}
 		}

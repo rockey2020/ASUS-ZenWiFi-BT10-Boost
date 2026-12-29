@@ -38,6 +38,11 @@ static int nvram_match(const char *key, const char *value) {
     assert(!strcmp(key, "ntp_ready") && !strcmp(value, "1"));
     return ntp_ready;
 }
+static const char *nvram_safe_get(const char *key) {
+    if (!strcmp(key, "lan_ipaddr")) return "192.168.50.1";
+    if (!strcmp(key, "lan_netmask")) return "255.255.255.0";
+    return "";
+}
 static const char *addresses = "[127.0.0.1, \"192.168.50.1\"]";
 static int listeners(char *out, size_t size) {
     return snprintf(out, size, "%s", addresses) < (int)size ? 0 : -1;

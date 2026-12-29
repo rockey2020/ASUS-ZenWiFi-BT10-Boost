@@ -791,6 +791,25 @@ def resolve_real_singbox(work: Path):
     return None
 
 
+def resolve_real_adguardhome():
+    env_bin = os.environ.get("BT10_ADGUARDHOME_BIN")
+    if env_bin and Path(env_bin).is_file():
+        if platform.system() == "Linux" and shutil.which("qemu-arm"):
+            return ["qemu-arm", env_bin]
+        return [env_bin]
+    if platform.system() == "Linux" and shutil.which("qemu-arm"):
+        cache_dir = Path("/cache/agh")
+        if cache_dir.is_dir():
+            cands = sorted(
+                (p for p in cache_dir.glob("AdGuardHome.*") if p.is_file() and os.access(p, os.X_OK)),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if cands:
+                return ["qemu-arm", str(cands[0])]
+    return None
+
+
 def test_m6(work: Path, modes):
     # 1. Zero hardcoded regional public DNS IPs anywhere in DNS/WAN/proxy sources
     forbidden_ips = ("223.5.5.5", "223.6.6.6", "119.29.29.29", "114.114.114.114", "180.76.76.76")
@@ -1031,33 +1050,186 @@ int main(void) {{
     assert(uc && !strstr(uc + 1, "use_custom:")); /* zero duplicate use_custom */
     assert(!strstr(out, "  edns_client_subnet:\\n    enabled: true\\n"));
 
-    /* C2. R2-P2-2: bt10_doh_proxy_config MUST NOT duplicate use_custom: when already present! */
+    /* C2. R2-P2-2 & R3-P2-1: bt10_doh_proxy_config adversarial EOF / blank / comment / tight-malloc / idempotency tests */
     {{
-        char ybuf[4096];
-        snprintf(ybuf, sizeof(ybuf),
+        static const char yaml_head[] =
+            "schema_version: 35\\n"
+            "http:\\n"
+            "  address: 127.0.0.1:17300\\n"
+            "users: []\\n"
             "dns:\\n"
+            "  bind_hosts: [127.0.0.1]\\n"
+            "  port: 53\\n"
             "  upstream_dns: [\\"https://dns.cloudflare.com/dns-query\\"]\\n"
             "  bootstrap_dns: [\\"1.1.1.1\\"]\\n"
-            "  edns_client_subnet:\\n"
-            "    enabled: true\\n"
-            "    use_custom: true\\n"
-            "  fallback_dns: []\\n");
-        assert(bt10_doh_proxy_config(ybuf, sizeof(ybuf)) == 0);
-        assert(strstr(ybuf, "    enabled: false\\n"));
-        char *u1 = strstr(ybuf, "use_custom:");
-        assert(u1 && !strncmp(u1, "use_custom: false\\n", 18) && !strstr(u1 + 1, "use_custom:"));
-        /* Idempotent second call also produces zero duplicates */
-        assert(bt10_doh_proxy_config(ybuf, sizeof(ybuf)) == 0);
-        u1 = strstr(ybuf, "use_custom:");
-        assert(u1 && !strncmp(u1, "use_custom: false\\n", 18) && !strstr(u1 + 1, "use_custom:"));
+            "  fallback_dns: []\\n";
+        const struct {{
+            const char *name;
+            const char *out_file;
+            const char *ecs_tail;
+            int check_ratelimit;
+        }} doh_cases[] = {{
+            {{
+                "standard_existing_uc",
+                "m6_doh_case0.yaml",
+                "  edns_client_subnet:\\n"
+                "    enabled: true\\n"
+                "    use_custom: true\\n"
+                "  ratelimit: 0\\n",
+                1,
+            }},
+            {{
+                "eof_use_custom_no_nl",
+                "m6_doh_case1.yaml",
+                "  edns_client_subnet:\\n"
+                "    enabled: true\\n"
+                "    use_custom: true",
+                0,
+            }},
+            {{
+                "eof_enabled_only_no_nl",
+                "m6_doh_case2a.yaml",
+                "  edns_client_subnet:\\n"
+                "    enabled: true",
+                0,
+            }},
+            {{
+                "eof_enabled_after_uc_no_nl",
+                "m6_doh_case2b.yaml",
+                "  edns_client_subnet:\\n"
+                "    use_custom: true\\n"
+                "    enabled: true",
+                0,
+            }},
+            {{
+                "blanks_and_comments_normal_order",
+                "m6_doh_case3a.yaml",
+                "  edns_client_subnet:\\n"
+                "# top comment inside ecs\\n"
+                "  \\n"
+                "    enabled: true\\n"
+                "\\n"
+                "  # 2-space comment between keys\\n"
+                "    \\r\\n"
+                "    # 4-space comment\\n"
+                "    use_custom: true\\n"
+                "  # trailing comment\\n"
+                "  ratelimit: 0\\n",
+                1,
+            }},
+            {{
+                "blanks_and_comments_reversed_eof_no_nl",
+                "m6_doh_case3b.yaml",
+                "  edns_client_subnet:\\n"
+                "\\n"
+                "  # comment before use_custom\\n"
+                "    use_custom: true\\n"
+                "  # comment between keys\\n"
+                "   \\n"
+                "    enabled: true",
+                0,
+            }},
+        }};
+        for (size_t i = 0; i < sizeof(doh_cases) / sizeof(doh_cases[0]); i++) {{
+            char ref_in[2048], ref_out[4096];
+            int n_in = snprintf(ref_in, sizeof(ref_in), "%s%s", yaml_head, doh_cases[i].ecs_tail);
+            assert(n_in > 0 && (size_t)n_in < sizeof(ref_in));
+            memcpy(ref_out, ref_in, (size_t)n_in + 1);
+            assert(bt10_doh_proxy_config(ref_out, sizeof(ref_out)) == 0);
+
+            size_t out_len = strlen(ref_out);
+            assert(out_len > 0 && ref_out[out_len - 1] == '\\n');
+
+            /* Strictly 1 '    enabled: false\\n' and 1 '    use_custom: false\\n' */
+            char *en1 = strstr(ref_out, "    enabled: false\\n");
+            assert(en1 && !strstr(en1 + 19, "enabled:"));
+            assert(strstr(ref_out, "    enabled:") == en1);
+            assert(!strstr(ref_out, "    enabled: true"));
+            char *uc1 = strstr(ref_out, "    use_custom: false\\n");
+            assert(uc1 && !strstr(uc1 + 22, "use_custom:"));
+            assert(strstr(ref_out, "use_custom:") == uc1 + 4);
+            assert(!strstr(ref_out, "use_custom: true"));
+            if (doh_cases[i].check_ratelimit)
+                assert(strstr(ref_out, "  ratelimit: 0\\n"));
+
+            /* Tight malloc ASan/UBSan/LSan exact-fit boundary test + idempotent 2nd call */
+            size_t need = (out_len > (size_t)n_in ? out_len : (size_t)n_in) + 1;
+            char *tight = malloc(need);
+            assert(tight);
+            memcpy(tight, ref_in, (size_t)n_in + 1);
+            assert(bt10_doh_proxy_config(tight, need) == 0);
+            assert(!strcmp(tight, ref_out));
+            /* Second idempotent call in same tight buffer */
+            assert(bt10_doh_proxy_config(tight, need) == 0);
+            assert(!strcmp(tight, ref_out));
+            free(tight);
+
+            /* One byte short MUST fail safely with -1 and zero OOB */
+            if (need > (size_t)n_in + 1) {{
+                size_t short_sz = need - 1;
+                char *short_buf = malloc(short_sz);
+                assert(short_buf);
+                memcpy(short_buf, ref_in, (size_t)n_in + 1);
+                assert(bt10_doh_proxy_config(short_buf, short_sz) == -1);
+                free(short_buf);
+            }}
+
+            write_f(doh_cases[i].out_file, ref_out);
+        }}
+
+        /* Also verify whitespace-with-tab blank line inside C scanner */
+        {{
+            char tab_in[2048];
+            int nt = snprintf(tab_in, sizeof(tab_in),
+                "%s  edns_client_subnet:\\n    enabled: true\\n\\t  \\n    use_custom: true",
+                yaml_head);
+            assert(nt > 0 && (size_t)nt < sizeof(tab_in));
+            char *tbuf = malloc(4096);
+            assert(tbuf);
+            memcpy(tbuf, tab_in, (size_t)nt + 1);
+            assert(bt10_doh_proxy_config(tbuf, 4096) == 0);
+            assert(tbuf[strlen(tbuf) - 1] == '\\n');
+            char *e1 = strstr(tbuf, "    enabled: false\\n");
+            char *u1 = strstr(tbuf, "    use_custom: false\\n");
+            assert(e1 && !strstr(e1 + 19, "enabled:") && u1 && !strstr(u1 + 22, "use_custom:"));
+            assert(strstr(tbuf, "use_custom:") == u1 + 4);
+            free(tbuf);
+        }}
     }}
 
-    puts("PASS M6 wan_dns.h (R1+R2 P1-2/P2-1/P2-2) + AGH lan_netmask fallback + doh no-dup use_custom");
+    puts("PASS M6 wan_dns.h (R1+R2 P1-2/P2-1/P2-2) + AGH lan_netmask fallback + R3-P2-1 doh EOF/blank/comment/tight-malloc");
     return 0;
 }}
 """
     for mode in modes:
         compile_and_run(work, "m6_agh", m6_agh_code, extra_cflags=[f"-I{RC}"], sanitizer_mode=mode)
+
+    # 2a-bis. R3-P2-1: Validate ALL rewritten bt10_doh_proxy_config YAML outputs with REAL ARMv7 AdGuardHome --check-config
+    agh_cmd = resolve_real_adguardhome()
+    if agh_cmd is not None:
+        agh_chk_work = work / "m6_agh_check_work"
+        agh_chk_work.mkdir(exist_ok=True)
+        for case_yaml in (
+            "m6_doh_case0.yaml",
+            "m6_doh_case1.yaml",
+            "m6_doh_case2a.yaml",
+            "m6_doh_case2b.yaml",
+            "m6_doh_case3a.yaml",
+            "m6_doh_case3b.yaml",
+        ):
+            yp = work / case_yaml
+            assert yp.is_file(), f"Missing generated DoH test YAML {yp}"
+            chk = sp.run(
+                agh_cmd + ["--check-config", "-c", str(yp), "-w", str(agh_chk_work)],
+                capture_output=True, text=True,
+            )
+            assert chk.returncode == 0, (
+                f"REAL AdGuardHome --check-config FAILED for {case_yaml} (rc={chk.returncode}):\n"
+                f"YAML:\n{yp.read_text()}\nSTDOUT:\n{chk.stdout}\nSTDERR:\n{chk.stderr}"
+            )
+        print("PASS M6 REAL ARMv7 AdGuardHome --check-config (6/6 bt10_doh_proxy_config EOF/blank/comment cases rc=0)")
+    elif os.environ.get("BT10_REQUIRE_REAL_AGH") == "1":
+        raise AssertionError("BT10_REQUIRE_REAL_AGH=1 but qemu-arm / ARMv7 AdGuardHome binary not found")
 
     # 2b. R2-P1-2: Compile and run REAL rc/wan.c:bt10_sync_wan_dns_file() with mocked
     #     ipv6_wan_addr="/128" + mocked getifaddrs() (SLAAC IFF_UP vs DOWN vs fe80::)
