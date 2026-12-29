@@ -67,7 +67,7 @@ RATE_SAMPLE_TAIL = [
 ]
 
 FQ_STATS_TAIL = [
-    "ce_mark", "horizon_drops", "horizon_caps",
+    "ce_mark",
 ]
 
 GPL_COMPATIBLE_LICENSES = frozenset({
@@ -176,250 +176,344 @@ def extract_dwarf_structs(readelf_bin: str, obj_paths: List[Path], wanted: Set[s
         rem = wanted - set(found.keys())
         if not rem:
             break
-        proc = subprocess.Popen(
-            [readelf_bin, "--debug-dump=info", str(obj_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            errors="replace",
-        )
-        cu_candidates: List[dict] = []
-        cu_types: Dict[int, dict] = {}
-        cur_struct = None
-        cur_depth = None
-        cur_member = None
-        cur_member_depth = None
-        cur_anon = None
-        cur_anon_depth = None
-        cur_anon_mem = None
-        cur_anon_mem_depth = None
-        cur_die_off = None
-        cur_die_tag = None
-        cur_die_depth = None
-        arr_stack: List[Tuple[int, int]] = []
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as err_f:
+            proc = subprocess.Popen(
+                [readelf_bin, "--debug-dump=info", str(obj_path)],
+                stdout=subprocess.PIPE,
+                stderr=err_f,
+                text=True,
+                errors="replace",
+            )
+            cu_candidates: List[dict] = []
+            cu_types: Dict[int, dict] = {}
+            anon_stack: List[Tuple[int, int, dict]] = []
+            arr_stack: List[Tuple[int, int]] = []
+            subr_stack: List[Tuple[int, int]] = []
+            cur_member: Optional[Tuple[int, dict]] = None
+            cur_param: Optional[Tuple[int, int, int]] = None
+            cur_die_off: Optional[int] = None
+            cur_die_tag: Optional[str] = None
+            cur_die_depth: Optional[int] = None
 
-        def resolve_anon_members(tref: Optional[int], base_off: int, depth_guard: int = 0) -> Optional[List[dict]]:
-            if tref is None or depth_guard > 6 or tref not in cu_types:
-                return None
-            info = cu_types[tref]
-            if info.get("tag") not in ("DW_TAG_structure_type", "DW_TAG_union_type") or info.get("name"):
-                return None
-            flat: List[dict] = []
-            for am in info.get("members", []):
-                sub_off = base_off + (am["offset"] if isinstance(am["offset"], int) else 0)
-                if am["name"] == "<anon>":
-                    nested = resolve_anon_members(am.get("type_ref"), sub_off, depth_guard + 1)
-                    if nested:
-                        flat.extend(nested)
-                        continue
-                flat.append({
-                    "name": am["name"],
-                    "offset": sub_off,
-                    "bit_size": am["bit_size"],
-                    "bit_offset": am["bit_offset"],
-                    "data_bit_offset": am["data_bit_offset"],
-                })
-            return flat if flat else None
+            def resolve_type_sig(
+                tref: Optional[int],
+                through_ptr: bool = False,
+                seen: frozenset = frozenset(),
+                depth: int = 0,
+                sig_cache: Optional[Dict[Tuple[Optional[int], bool], str]] = None,
+            ) -> str:
+                if tref is None:
+                    return "void"
+                if sig_cache is not None and not seen and (tref, through_ptr) in sig_cache:
+                    return sig_cache[(tref, through_ptr)]
+                if tref not in cu_types:
+                    return f"unresolved<0x{tref:x}>"
+                if tref in seen or depth > 16:
+                    ti = cu_types[tref]
+                    return f"cycle({ti.get('tag')}:{ti.get('name') or '<anon>'})"
 
-        def flush_cu():
-            for st in cu_candidates:
-                name = st["name"]
-                if name not in rem:
-                    continue
-                resolved_members = []
-                for m in st["members"]:
-                    tref = m.pop("type_ref", None)
-                    if tref is not None and tref in cu_types:
-                        info = cu_types[tref]
-                        if "array_len" in info:
-                            m["array_len"] = info["array_len"]
-                        elif info.get("tag") in ("DW_TAG_structure_type", "DW_TAG_union_type") and not info.get("name"):
-                            if "byte_size" in info:
-                                m["anon_size"] = info["byte_size"]
-                            base_off = m["offset"] if isinstance(m["offset"], int) else 0
-                            nested = resolve_anon_members(tref, base_off)
-                            if nested:
-                                m["nested"] = nested
-                    resolved_members.append(m)
-                st["members"] = resolved_members
-                if name not in found or len(st["members"]) > len(found[name]["members"]):
-                    found[name] = st
-            cu_candidates.clear()
-            cu_types.clear()
-            arr_stack.clear()
-
-        def flush_anon_mem():
-            nonlocal cur_anon_mem
-            if cur_anon is not None and cur_anon_mem is not None:
-                cur_anon["members"].append(cur_anon_mem)
-            cur_anon_mem = None
-
-        def flush_anon():
-            nonlocal cur_anon, cur_anon_depth
-            flush_anon_mem()
-            cur_anon = None
-            cur_anon_depth = None
-
-        def flush_member():
-            nonlocal cur_member
-            if cur_struct is not None and cur_member is not None:
-                cur_struct["members"].append(cur_member)
-            cur_member = None
-
-        def flush_struct():
-            nonlocal cur_struct, cur_depth
-            flush_member()
-            if cur_struct is not None:
-                name = cur_struct.get("name")
-                if name in rem and cur_struct.get("byte_size") is not None and not cur_struct.get("declaration"):
-                    cu_candidates.append(cur_struct)
-            cur_struct = None
-            cur_depth = None
-
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            m = DIE_HDR_RE.match(line)
-            if m:
-                depth = int(m.group(1), 16)
-                die_off = int(m.group(2), 16)
-                tag = m.group(3)
-                while arr_stack and depth <= arr_stack[-1][0]:
-                    arr_stack.pop()
-                if cur_struct is not None:
-                    if depth <= cur_depth:
-                        flush_struct()
-                    elif cur_member is not None and depth <= cur_member_depth:
-                        flush_member()
-                if cur_anon is not None:
-                    if depth <= cur_anon_depth:
-                        flush_anon()
-                    elif cur_anon_mem is not None and depth <= cur_anon_mem_depth:
-                        flush_anon_mem()
-
-                cur_die_off = die_off
-                cur_die_tag = tag
-                cur_die_depth = depth
-
-                if tag == "DW_TAG_compile_unit":
-                    flush_struct()
-                    flush_anon()
-                    flush_cu()
+                ti = cu_types[tref]
+                tag = ti["tag"]
+                next_seen = seen | {tref}
+                if tag == "DW_TAG_base_type":
+                    res = f"base({ti.get('name') or ''},sz={ti.get('byte_size')},enc={ti.get('encoding')})"
+                elif tag == "DW_TAG_pointer_type":
+                    res = f"ptr({ti.get('byte_size') or 4},{resolve_type_sig(ti.get('type_ref'), True, next_seen, depth + 1, sig_cache)})"
+                elif tag == "DW_TAG_const_type":
+                    res = f"const({resolve_type_sig(ti.get('type_ref'), through_ptr, next_seen, depth + 1, sig_cache)})"
+                elif tag == "DW_TAG_volatile_type":
+                    res = f"volatile({resolve_type_sig(ti.get('type_ref'), through_ptr, next_seen, depth + 1, sig_cache)})"
+                elif tag == "DW_TAG_restrict_type":
+                    res = f"restrict({resolve_type_sig(ti.get('type_ref'), through_ptr, next_seen, depth + 1, sig_cache)})"
+                elif tag == "DW_TAG_typedef":
+                    res = f"typedef({ti.get('name') or ''}:{resolve_type_sig(ti.get('type_ref'), through_ptr, next_seen, depth + 1, sig_cache)})"
+                elif tag == "DW_TAG_enumeration_type":
+                    sub = (
+                        resolve_type_sig(ti.get("type_ref"), False, next_seen, depth + 1, sig_cache)
+                        if ti.get("type_ref") is not None
+                        else ""
+                    )
+                    res = f"enum({ti.get('name') or '<anon>'},sz={ti.get('byte_size')},enc={ti.get('encoding')},{sub})"
                 elif tag == "DW_TAG_array_type":
-                    cu_types[die_off] = {"tag": tag}
-                    arr_stack.append((depth, die_off))
+                    elem = resolve_type_sig(ti.get("type_ref"), False, next_seen, depth + 1, sig_cache)
+                    dims = "".join(f"[{d if d is not None else ''}]" for d in ti.get("dims", []))
+                    res = f"arr({elem}{dims})"
+                elif tag == "DW_TAG_subroutine_type":
+                    ret_sig = resolve_type_sig(ti.get("type_ref"), False, next_seen, depth + 1, sig_cache)
+                    psigs = [
+                        resolve_type_sig(pt, False, next_seen, depth + 1, sig_cache)
+                        for pt in ti.get("params", [])
+                    ]
+                    if ti.get("variadic"):
+                        psigs.append("...")
+                    res = f"fn({','.join(psigs)})->{ret_sig}"
                 elif tag in ("DW_TAG_structure_type", "DW_TAG_union_type"):
-                    tinfo = {"tag": tag, "name": None, "members": []}
-                    cu_types[die_off] = tinfo
-                    if cur_anon is None:
-                        cur_anon = tinfo
-                        cur_anon_depth = depth
-                    if tag == "DW_TAG_structure_type" and cur_struct is None:
-                        cur_struct = {
+                    kind = "struct" if tag == "DW_TAG_structure_type" else "union"
+                    nm = ti.get("name")
+                    if nm:
+                        if through_ptr or ti.get("declaration"):
+                            res = f"{kind} {nm}"
+                        else:
+                            res = f"{kind} {nm}(sz={ti.get('byte_size')})"
+                    else:
+                        if through_ptr:
+                            res = f"{kind} <anon>(sz={ti.get('byte_size')})"
+                        else:
+                            m_parts = []
+                            for am in ti.get("members", []):
+                                msig = resolve_type_sig(am.get("type_ref"), False, next_seen, depth + 1, sig_cache)
+                                m_parts.append(
+                                    f"{am['name']}@{am['offset']}:{am['bit_size']}/{am['bit_offset']}/{am['data_bit_offset']}:{msig}"
+                                )
+                            res = f"{kind} <anon>(sz={ti.get('byte_size')},{{{';'.join(m_parts)}}})"
+                else:
+                    res = f"tag({tag})"
+
+                if sig_cache is not None and not seen:
+                    sig_cache[(tref, through_ptr)] = res
+                return res
+
+            def resolve_anon_members(
+                tref: Optional[int],
+                base_off: int,
+                sig_cache: Dict[Tuple[Optional[int], bool], str],
+                depth_guard: int = 0,
+            ) -> Optional[List[dict]]:
+                if tref is None or depth_guard > 16 or tref not in cu_types:
+                    return None
+                info = cu_types[tref]
+                if info.get("tag") not in ("DW_TAG_structure_type", "DW_TAG_union_type") or info.get("name"):
+                    return None
+                flat: List[dict] = []
+                for am in info.get("members", []):
+                    sub_off = base_off + (am["offset"] if isinstance(am["offset"], int) else 0)
+                    if am["name"] == "<anon>":
+                        nested = resolve_anon_members(am.get("type_ref"), sub_off, sig_cache, depth_guard + 1)
+                        if nested:
+                            flat.extend(nested)
+                            continue
+                    flat.append({
+                        "name": am["name"],
+                        "offset": sub_off,
+                        "bit_size": am["bit_size"],
+                        "bit_offset": am["bit_offset"],
+                        "data_bit_offset": am["data_bit_offset"],
+                        "type": resolve_type_sig(am.get("type_ref"), False, frozenset(), 0, sig_cache),
+                    })
+                return flat if flat else None
+
+            def pop_anon_to(min_depth: int):
+                while anon_stack and anon_stack[-1][0] >= min_depth:
+                    _d, _off, tinfo = anon_stack.pop()
+                    if (
+                        tinfo.get("tag") == "DW_TAG_structure_type"
+                        and tinfo.get("name") in rem
+                        and tinfo.get("byte_size") is not None
+                        and not tinfo.get("declaration")
+                    ):
+                        cu_candidates.append(tinfo)
+
+            def flush_cu():
+                nonlocal cur_member, cur_param
+                pop_anon_to(0)
+                cur_member = None
+                cur_param = None
+                sig_cache: Dict[Tuple[Optional[int], bool], str] = {}
+                for st in cu_candidates:
+                    name = st["name"]
+                    if name not in rem:
+                        continue
+                    resolved_members = []
+                    for m in st["members"]:
+                        tref = m.get("type_ref")
+                        rm = {
+                            "name": m["name"],
+                            "offset": m["offset"],
+                            "bit_size": m["bit_size"],
+                            "bit_offset": m["bit_offset"],
+                            "data_bit_offset": m["data_bit_offset"],
+                            "type": resolve_type_sig(tref, False, frozenset(), 0, sig_cache),
+                        }
+                        if tref is not None and tref in cu_types:
+                            info = cu_types[tref]
+                            if info.get("tag") == "DW_TAG_array_type" and info.get("dims"):
+                                rm["array_dims"] = list(info["dims"])
+                                if info["dims"][0] is not None:
+                                    rm["array_len"] = info["dims"][0]
+                            elif info.get("tag") in ("DW_TAG_structure_type", "DW_TAG_union_type") and not info.get("name"):
+                                if info.get("byte_size") is not None:
+                                    rm["anon_size"] = info["byte_size"]
+                                base_off = rm["offset"] if isinstance(rm["offset"], int) else 0
+                                nested = resolve_anon_members(tref, base_off, sig_cache)
+                                if nested:
+                                    rm["nested"] = nested
+                        resolved_members.append(rm)
+                    out_st = {
+                        "name": name,
+                        "byte_size": st["byte_size"],
+                        "declaration": False,
+                        "members": resolved_members,
+                        "source_obj": st["source_obj"],
+                    }
+                    if name not in found or len(out_st["members"]) > len(found[name]["members"]):
+                        found[name] = out_st
+                cu_candidates.clear()
+                cu_types.clear()
+                arr_stack.clear()
+                subr_stack.clear()
+
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                m = DIE_HDR_RE.match(line)
+                if m:
+                    depth = int(m.group(1), 16)
+                    die_off = int(m.group(2), 16)
+                    tag = m.group(3)
+                    while arr_stack and depth <= arr_stack[-1][0]:
+                        arr_stack.pop()
+                    while subr_stack and depth <= subr_stack[-1][0]:
+                        subr_stack.pop()
+                    if cur_member is not None and depth <= cur_member[0]:
+                        cur_member = None
+                    if cur_param is not None and depth <= cur_param[0]:
+                        cur_param = None
+                    pop_anon_to(depth)
+
+                    cur_die_off = die_off
+                    cur_die_tag = tag
+                    cur_die_depth = depth
+
+                    if tag == "DW_TAG_compile_unit":
+                        flush_cu()
+                    elif tag == "DW_TAG_base_type":
+                        cu_types[die_off] = {"tag": tag, "name": None, "byte_size": None, "encoding": None}
+                    elif tag == "DW_TAG_pointer_type":
+                        cu_types[die_off] = {"tag": tag, "byte_size": None, "type_ref": None}
+                    elif tag in ("DW_TAG_const_type", "DW_TAG_volatile_type", "DW_TAG_restrict_type"):
+                        cu_types[die_off] = {"tag": tag, "type_ref": None}
+                    elif tag == "DW_TAG_typedef":
+                        cu_types[die_off] = {"tag": tag, "name": None, "type_ref": None}
+                    elif tag == "DW_TAG_enumeration_type":
+                        cu_types[die_off] = {
+                            "tag": tag, "name": None, "byte_size": None, "encoding": None, "type_ref": None,
+                        }
+                    elif tag == "DW_TAG_array_type":
+                        cu_types[die_off] = {"tag": tag, "type_ref": None, "dims": []}
+                        arr_stack.append((depth, die_off))
+                    elif tag == "DW_TAG_subrange_type":
+                        if arr_stack:
+                            cu_types[arr_stack[-1][1]]["dims"].append(None)
+                    elif tag == "DW_TAG_subroutine_type":
+                        cu_types[die_off] = {"tag": tag, "type_ref": None, "params": [], "variadic": False}
+                        subr_stack.append((depth, die_off))
+                    elif tag == "DW_TAG_formal_parameter":
+                        if subr_stack and depth == subr_stack[-1][0] + 1:
+                            so = subr_stack[-1][1]
+                            cu_types[so]["params"].append(None)
+                            cur_param = (depth, so, len(cu_types[so]["params"]) - 1)
+                    elif tag == "DW_TAG_unspecified_parameters":
+                        if subr_stack and depth == subr_stack[-1][0] + 1:
+                            cu_types[subr_stack[-1][1]]["variadic"] = True
+                    elif tag in ("DW_TAG_structure_type", "DW_TAG_union_type"):
+                        tinfo = {
+                            "tag": tag,
                             "name": None,
                             "byte_size": None,
                             "declaration": False,
                             "members": [],
                             "source_obj": obj_path.name,
                         }
-                        cur_depth = depth
-                elif tag == "DW_TAG_member":
-                    if cur_struct is not None and depth == cur_depth + 1:
-                        flush_member()
-                        cur_member = {
-                            "name": "<anon>",
-                            "offset": None,
-                            "bit_size": None,
-                            "bit_offset": None,
-                            "data_bit_offset": None,
-                            "type_ref": None,
-                        }
-                        cur_member_depth = depth
-                    if cur_anon is not None and depth == cur_anon_depth + 1:
-                        flush_anon_mem()
-                        cur_anon_mem = {
-                            "name": "<anon>",
-                            "offset": None,
-                            "bit_size": None,
-                            "bit_offset": None,
-                            "data_bit_offset": None,
-                            "type_ref": None,
-                        }
-                        cur_anon_mem_depth = depth
-                continue
+                        cu_types[die_off] = tinfo
+                        anon_stack.append((depth, die_off, tinfo))
+                    elif tag == "DW_TAG_member":
+                        if anon_stack and depth == anon_stack[-1][0] + 1:
+                            mdict = {
+                                "name": "<anon>",
+                                "offset": None,
+                                "bit_size": None,
+                                "bit_offset": None,
+                                "data_bit_offset": None,
+                                "type_ref": None,
+                            }
+                            anon_stack[-1][2]["members"].append(mdict)
+                            cur_member = (depth, mdict)
+                    continue
 
-            am = ATTR_RE.match(line)
-            if not am:
-                continue
-            attr, val = am.group(1), am.group(2).strip()
+                am = ATTR_RE.match(line)
+                if not am:
+                    continue
+                attr, val = am.group(1), am.group(2).strip()
 
-            if cur_die_tag == "DW_TAG_subrange_type" and arr_stack:
-                arr_off = arr_stack[-1][1]
-                if attr == "DW_AT_upper_bound":
-                    ub = _parse_dwarf_int(val)
-                    if isinstance(ub, int):
-                        cu_types[arr_off]["array_len"] = ub + 1
-                elif attr == "DW_AT_count":
-                    cnt = _parse_dwarf_int(val)
-                    if isinstance(cnt, int):
-                        cu_types[arr_off]["array_len"] = cnt
-            elif cur_die_tag in ("DW_TAG_structure_type", "DW_TAG_union_type") and cur_die_off in cu_types:
-                if attr == "DW_AT_byte_size":
-                    bs = _parse_dwarf_int(val)
-                    if isinstance(bs, int):
-                        cu_types[cur_die_off]["byte_size"] = bs
-                elif attr == "DW_AT_name":
-                    cu_types[cur_die_off]["name"] = _parse_dwarf_name(val)
+                if cur_member is not None and cur_die_depth == cur_member[0]:
+                    md = cur_member[1]
+                    if attr == "DW_AT_name":
+                        md["name"] = _parse_dwarf_name(val)
+                    elif attr == "DW_AT_data_member_location":
+                        md["offset"] = _parse_dwarf_int(val)
+                    elif attr == "DW_AT_bit_size":
+                        md["bit_size"] = _parse_dwarf_int(val)
+                    elif attr == "DW_AT_bit_offset":
+                        md["bit_offset"] = _parse_dwarf_int(val)
+                    elif attr == "DW_AT_data_bit_offset":
+                        md["data_bit_offset"] = _parse_dwarf_int(val)
+                    elif attr == "DW_AT_type":
+                        md["type_ref"] = _parse_dwarf_ref(val)
+                elif cur_param is not None and cur_die_depth == cur_param[0]:
+                    if attr == "DW_AT_type":
+                        cu_types[cur_param[1]]["params"][cur_param[2]] = _parse_dwarf_ref(val)
+                elif cur_die_tag == "DW_TAG_subrange_type" and arr_stack:
+                    dims = cu_types[arr_stack[-1][1]]["dims"]
+                    if dims:
+                        if attr == "DW_AT_upper_bound":
+                            ub = _parse_dwarf_int(val)
+                            if isinstance(ub, int):
+                                dims[-1] = ub + 1
+                        elif attr == "DW_AT_count":
+                            cnt = _parse_dwarf_int(val)
+                            if isinstance(cnt, int):
+                                dims[-1] = cnt
+                elif cur_die_off is not None and cur_die_off in cu_types:
+                    ti = cu_types[cur_die_off]
+                    if attr == "DW_AT_name":
+                        ti["name"] = _parse_dwarf_name(val)
+                    elif attr == "DW_AT_byte_size":
+                        bs = _parse_dwarf_int(val)
+                        if isinstance(bs, int):
+                            ti["byte_size"] = bs
+                    elif attr == "DW_AT_encoding":
+                        ti["encoding"] = _parse_dwarf_int(val)
+                    elif attr == "DW_AT_type":
+                        ti["type_ref"] = _parse_dwarf_ref(val)
+                    elif attr == "DW_AT_declaration":
+                        ti["declaration"] = True
 
-            if cur_anon_mem is not None and cur_die_depth == cur_anon_mem_depth:
-                if attr == "DW_AT_name":
-                    cur_anon_mem["name"] = _parse_dwarf_name(val)
-                elif attr == "DW_AT_data_member_location":
-                    cur_anon_mem["offset"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_bit_size":
-                    cur_anon_mem["bit_size"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_bit_offset":
-                    cur_anon_mem["bit_offset"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_data_bit_offset":
-                    cur_anon_mem["data_bit_offset"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_type":
-                    cur_anon_mem["type_ref"] = _parse_dwarf_ref(val)
-
-            if cur_member is not None and cur_die_depth == cur_member_depth:
-                if attr == "DW_AT_name":
-                    cur_member["name"] = _parse_dwarf_name(val)
-                elif attr == "DW_AT_data_member_location":
-                    cur_member["offset"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_bit_size":
-                    cur_member["bit_size"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_bit_offset":
-                    cur_member["bit_offset"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_data_bit_offset":
-                    cur_member["data_bit_offset"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_type":
-                    cur_member["type_ref"] = _parse_dwarf_ref(val)
-            elif cur_struct is not None and cur_die_depth == cur_depth:
-                if attr == "DW_AT_name":
-                    cur_struct["name"] = _parse_dwarf_name(val)
-                    if cur_struct["name"] not in rem:
-                        cur_struct = None
-                        cur_depth = None
-                elif attr == "DW_AT_byte_size":
-                    cur_struct["byte_size"] = _parse_dwarf_int(val)
-                elif attr == "DW_AT_declaration":
-                    cur_struct["declaration"] = True
-
-        flush_struct()
-        flush_anon()
-        flush_cu()
-        proc.wait()
+            flush_cu()
+            rc = proc.wait()
+            if rc != 0:
+                err_f.seek(0)
+                err_txt = err_f.read().strip()
+                raise RuntimeError(
+                    f"readelf --debug-dump=info failed (rc={rc}) on {obj_path}: {err_txt}"
+                )
     return found
 
 
 def run_gate1(readelf_bin: str, base_objs: List[Path], patch_objs: List[Path]) -> dict:
     errors: List[str] = []
     wanted = set(STRUCTS_57) | {"rate_sample", "tc_fq_qd_stats"}
-    base_map = extract_dwarf_structs(readelf_bin, base_objs, wanted)
-    patch_map = extract_dwarf_structs(readelf_bin, patch_objs, wanted)
+    try:
+        base_map = extract_dwarf_structs(readelf_bin, base_objs, wanted)
+        patch_map = extract_dwarf_structs(readelf_bin, patch_objs, wanted)
+    except RuntimeError as exc:
+        return {
+            "pass": False,
+            "structs_zero_diff": 0,
+            "structs_total": len(STRUCTS_57),
+            "rate_sample_ok": False,
+            "tc_fq_qd_stats_ok": False,
+            "invariants": {},
+            "errors": [f"Gate 1: {exc}"],
+        }
 
     zero_diff = 0
     struct_table = []
@@ -501,7 +595,7 @@ def run_gate1(readelf_bin: str, base_objs: List[Path], patch_objs: List[Path]) -
     else:
         errors.append("Gate 1: struct rate_sample missing from DWARF")
 
-    # Verify tc_fq_qd_stats original 12 members 0-diff + 3 tail-appended members
+    # Verify tc_fq_qd_stats original 12 members 0-diff + 1 tail-appended member (ce_mark, 80B -> 88B)
     fq_ok = False
     if "tc_fq_qd_stats" in base_map and "tc_fq_qd_stats" in patch_map:
         fb, fp = base_map["tc_fq_qd_stats"], patch_map["tc_fq_qd_stats"]
@@ -509,6 +603,10 @@ def run_gate1(readelf_bin: str, base_objs: List[Path], patch_objs: List[Path]) -
         tail_names = [m["name"] for m in fp["members"][orig_n:]]
         if orig_n != 12:
             errors.append(f"Gate 1: tc_fq_qd_stats baseline member count expected 12, got {orig_n}")
+        elif fb["byte_size"] != 80 or fp["byte_size"] != 88:
+            errors.append(
+                f"Gate 1: tc_fq_qd_stats sizeof expected 80->88, got {fb['byte_size']}->{fp['byte_size']}"
+            )
         elif fb["members"] != fp["members"][:orig_n]:
             errors.append("Gate 1: tc_fq_qd_stats original 12 members drifted!")
         elif tail_names != FQ_STATS_TAIL:
@@ -547,7 +645,9 @@ def parse_elf_ksymtab(readelf_bin: str, elf_path: Path) -> Tuple[List[str], Set[
             sec_by_idx[m.group(1)] = m.group(2)
 
     ws = subprocess.check_output([readelf_bin, "-Ws", str(elf_path)], text=True, errors="replace")
-    line_re = re.compile(r"^\s*\d+:\s+[0-9a-f]+\s+\d+\s+(\S+)\s+(\S+)\s+\S+\s+(\S+)\s+(\S+)$")
+    line_re = re.compile(
+        r"^\s*\d+:\s+[0-9a-fA-F]+\s+(?:0x[0-9a-fA-F]+|\d+)\s+(\S+)\s+(\S+)\s+\S+\s+(\S+)\s+(\S+)$"
+    )
     undef: List[str] = []
     exp_non_gpl: Set[str] = set()
     exp_gpl: Set[str] = set()
@@ -691,6 +791,11 @@ def verify_arm32_relocations(
                 continue
             if r_type == 0:  # R_ARM_NONE
                 continue
+            if target["type"] == 8:  # SHT_NOBITS cannot hold non-R_ARM_NONE relocations
+                errs.append(
+                    f"{rel_name} ({s['name']}): non-R_ARM_NONE reloc {SUPPORTED_ARM_RELOCS[r_type]} targeting SHT_NOBITS section {target['name']} at +0x{r_offset:x}"
+                )
+                continue
             if r_sym >= len(syms):
                 errs.append(f"{rel_name} ({s['name']}): sym index {r_sym} out of bounds")
                 continue
@@ -703,20 +808,24 @@ def verify_arm32_relocations(
             if r_type in (28, 29, 42, 43, 44) and (r_offset & 3) != 0:
                 errs.append(f"{rel_name} ({s['name']}): unaligned {SUPPORTED_ARM_RELOCS[r_type]} at 0x{r_offset:x}")
                 continue
+            if target["offset"] + r_offset + 4 > len(data):
+                errs.append(
+                    f"{rel_name} ({s['name']}): target {target['name']} file slice +0x{r_offset:x}+4 exceeds ELF size"
+                )
+                continue
             # Inspect instruction word for executable code relocations
-            if target["type"] != 8 and target["offset"] + r_offset + 4 <= len(data):
-                insn = struct.unpack_from("<I", data, target["offset"] + r_offset)[0]
-                if r_type in (28, 29):  # R_ARM_CALL / R_ARM_JUMP24
-                    if not (target["flags"] & SHF_EXECINSTR):
-                        errs.append(f"{rel_name} ({s['name']}): {SUPPORTED_ARM_RELOCS[r_type]} in non-exec section {target['name']}")
-                    elif (insn & 0x0E000000) != 0x0A000000:
-                        errs.append(f"{rel_name} ({s['name']}): invalid B/BL/BLX insn 0x{insn:08x} for {SUPPORTED_ARM_RELOCS[r_type]} at 0x{r_offset:x}")
-                elif r_type == 43:  # R_ARM_MOVW_ABS_NC
-                    if (insn & 0x0FF00000) != 0x03000000:
-                        errs.append(f"{rel_name} ({s['name']}): invalid MOVW insn 0x{insn:08x} at 0x{r_offset:x}")
-                elif r_type == 44:  # R_ARM_MOVT_ABS
-                    if (insn & 0x0FF00000) != 0x03400000:
-                        errs.append(f"{rel_name} ({s['name']}): invalid MOVT insn 0x{insn:08x} at 0x{r_offset:x}")
+            insn = struct.unpack_from("<I", data, target["offset"] + r_offset)[0]
+            if r_type in (28, 29):  # R_ARM_CALL / R_ARM_JUMP24
+                if not (target["flags"] & SHF_EXECINSTR):
+                    errs.append(f"{rel_name} ({s['name']}): {SUPPORTED_ARM_RELOCS[r_type]} in non-exec section {target['name']}")
+                elif (insn & 0x0E000000) != 0x0A000000:
+                    errs.append(f"{rel_name} ({s['name']}): invalid B/BL/BLX insn 0x{insn:08x} for {SUPPORTED_ARM_RELOCS[r_type]} at 0x{r_offset:x}")
+            elif r_type == 43:  # R_ARM_MOVW_ABS_NC
+                if (insn & 0x0FF00000) != 0x03000000:
+                    errs.append(f"{rel_name} ({s['name']}): invalid MOVW insn 0x{insn:08x} at 0x{r_offset:x}")
+            elif r_type == 44:  # R_ARM_MOVT_ABS
+                if (insn & 0x0FF00000) != 0x03400000:
+                    errs.append(f"{rel_name} ({s['name']}): invalid MOVT insn 0x{insn:08x} at 0x{r_offset:x}")
 
     # Cross-check relocation count against readelf -Wr on Tier 0 modules
     if readelf_bin and rel_name in TIER0_NEW_KOS and not errs:

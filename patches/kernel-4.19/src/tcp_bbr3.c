@@ -476,7 +476,7 @@ static u32 bbr3_tso_segs_generic(struct sock *sk, unsigned int mss_now,
 	}
 
 	bytes_u32 = (u32)min_t(u64, bytes, gso_max_size);
-	segs = max_t(u32, bytes_u32 / mss_now,
+	segs = max_t(u32, bytes_u32 / max_t(u32, mss_now, 1U),
 		     sock_net(sk)->ipv4.sysctl_tcp_min_tso_segs);
 	return segs;
 }
@@ -1035,11 +1035,11 @@ static void bbr3_raise_inflight_hi_slope(struct sock *sk)
 	u32 growth_this_round, cnt;
 
 	/* Calculate "slope": packets S/Acked per inflight_hi increment. */
-	growth_this_round = 1 << bbr->bw_probe_up_rounds;
+	growth_this_round = 1U << bbr->bw_probe_up_rounds;
 	bbr->bw_probe_up_rounds = min_t(u32, bbr->bw_probe_up_rounds + 1U, 30U);
 	cnt = tcp_snd_cwnd(tp) / growth_this_round;
 	cnt = max(cnt, 1U);
-	bbr->bw_probe_up_cnt = min_t(u32, cnt, BBR_INFLIGHT_UNBOUNDED);
+	bbr->bw_probe_up_cnt = bbr_clamp_inflight(cnt);
 }
 
 /* In BBR_BW_PROBE_UP, not seeing high loss/queue, so raise inflight_hi. */
@@ -1124,7 +1124,7 @@ static u32 bbr3_inflight_hi_from_lost_skb(const struct sock *sk,
 				  rs->tx_in_flight),
 			  "tx_in_flight: %u pcount: %u reneg: %u",
 			  rs->tx_in_flight, pcount, tcp_sk(sk)->is_sack_reneg);
-		return BBR_INFLIGHT_UNBOUNDED;
+		return ~0U;
 	}
 
 	/* How much inflight data was marked lost before this skb? */
@@ -1139,7 +1139,7 @@ static u32 bbr3_inflight_hi_from_lost_skb(const struct sock *sk,
 		      rs->lost, lost_prev, pcount,
 		      TCP_SKB_CB(skb)->seq, TCP_SKB_CB(skb)->end_seq,
 		      tp->is_sack_reneg))
-		return BBR_INFLIGHT_UNBOUNDED;
+		return ~0U;
 
 	/* At what prefix of this lost skb did loss rate exceed loss_thresh? */
 	loss_budget = (u64)inflight_prev * loss_thresh + BBR_UNIT - 1;
@@ -1151,7 +1151,7 @@ static u32 bbr3_inflight_hi_from_lost_skb(const struct sock *sk,
 		lost_prefix <<= BBR_SCALE;
 		divisor = BBR_UNIT - loss_thresh;
 		if (WARN_ON_ONCE(!divisor))  /* loss_thresh is 8 bits */
-			return BBR_INFLIGHT_UNBOUNDED;
+			return ~0U;
 		do_div(lost_prefix, divisor);
 	}
 
@@ -1526,7 +1526,7 @@ static void bbr3_handle_inflight_too_high(struct sock *sk,
 	 * samples are not known to be robustly probing bw).
 	 */
 	if (!rs->is_app_limited) {
-		if (rs->tx_in_flight >= BBR_INFLIGHT_UNBOUNDED) {
+		if (rs->tx_in_flight == ~0U) {
 			bbr->inflight_hi = BBR_INFLIGHT_UNBOUNDED;
 		} else {
 			u32 target = (u64)bbr3_target_inflight(sk) *

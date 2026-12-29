@@ -93,25 +93,40 @@ def test_apply_script_negatives(work: Path):
     src_file.write_text("/* demo */\n", encoding="utf-8")
     src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
 
-    def run_case(label: str, patch_id: str, patch_body: str, files_list, tamper_patch_sha=False, tamper_src_sha=False):
+    def run_case(
+        label: str,
+        patch_id: str,
+        patch_body: str,
+        files_list,
+        tamper_patch_sha=False,
+        tamper_src_sha=False,
+        tamper_bundle_sha=False,
+        expect_fail=True,
+    ):
         pfile = fake_repo / "patches" / f"{label}.patch"
         pfile.write_text(patch_body, encoding="utf-8")
         psha = hashlib.sha256(pfile.read_bytes()).hexdigest()
         if tamper_patch_sha:
             psha = "0" * 64
+        effective_src_sha = ("f" * 64) if tamper_src_sha else src_sha
+        bundle_lines = [f"{patch_id}:{psha}", f"S-1:{effective_src_sha}"]
+        bundle_sha = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
+        if tamper_bundle_sha:
+            bundle_sha = "a" * 64
         m = {
             "schema_version": 1,
             "sublevel_lock": 294,
             "frozen_ko_count": 136,
             "kpatch_tag": "bt10-test",
-            "bundle_sha8": "00000000",
+            "bundle_sha256": bundle_sha,
+            "bundle_sha8": bundle_sha[:8],
             "invariants": base_manifest["invariants"],
             "tier0_sources": [
                 {
                     "id": "S-1",
                     "source_file": "src/tier0_demo.c",
                     "dest_relpath": "net/ipv4/tier0_demo.c",
-                    "sha256": ("f" * 64) if tamper_src_sha else src_sha,
+                    "sha256": effective_src_sha,
                 }
             ],
             "patches": [
@@ -132,7 +147,10 @@ def test_apply_script_negatives(work: Path):
             capture_output=True,
             text=True,
         )
-        assert proc.returncode != 0, f"Expected failure for negative case '{label}', got rc=0"
+        if expect_fail:
+            assert proc.returncode != 0, f"Expected failure for negative case '{label}', got rc=0"
+        else:
+            assert proc.returncode == 0, f"Expected PASS for case '{label}', got rc={proc.returncode}: {proc.stderr}"
         return proc.stderr
 
     # 2a. Forbidden .h modification (skbuff.h)
@@ -191,7 +209,42 @@ def test_apply_script_negatives(work: Path):
         tamper_src_sha=True,
     )
     assert "SHA-256 mismatch" in err, err
-    print("[PASS] 2. apply-bt10-kernel-patches.py negative invariant tests (5/5 rejected)")
+
+    # 2f. [3A P2-7] Tampered bundle_sha256 rejection
+    err = run_case(
+        "tamper_bundle_sha",
+        "T1-9006",
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n",
+        ["net/ipv4/demo.c"],
+        tamper_bundle_sha=True,
+    )
+    assert "bundle_sha256 mismatch" in err, err
+
+    # 2g. [3A P2-7] Tampered +++ b/evil_path mismatch against diff --git header
+    err = run_case(
+        "tamper_plus_path",
+        "T1-9007",
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n+++ b/evil_path\n"
+        "@@ -1,4 +1,4 @@\n int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n",
+        ["net/ipv4/demo.c"],
+    )
+    assert "does not match diff --git" in err, err
+
+    # 2h. [3A P2-7] Line-anchored ^diff --git ignores mid-line prose mention
+    run_case(
+        "midline_diff_git_ok",
+        "T1-9008",
+        "Subject: note about diff --git formatting in commit log\n\n"
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n",
+        ["net/ipv4/demo.c"],
+        expect_fail=False,
+    )
+    print("[PASS] 2. apply-bt10-kernel-patches.py negative & anchor tests (7/7 rejected + 1/1 anchor PASS)")
 
 
 def deterministic_fits_sign(hdr: bytes, key_pem: Path) -> bytes:
@@ -365,7 +418,140 @@ print("OK_EXIT_CODES")
     bad_ko.write_bytes(bad_elf)
     _, rerrs = kg.verify_arm32_relocations(bad_ko, "bad_reloc.ko", set())
     assert any("unsupported ARM reloc type 99" in e for e in rerrs), rerrs
-    print("[PASS] 4. test-bt10-kabi-guard.py exit codes (0,2,10,11,12,13,14) & ARM32 reloc negative check")
+
+    # 4d. [3A P2-6] SHT_NOBITS non-R_ARM_NONE relocation must be rejected fail-closed!
+    nobits_elf = bytearray(320)
+    nobits_elf[0:4] = b"\x7fELF"
+    nobits_elf[4] = 1; nobits_elf[5] = 1; nobits_elf[6] = 1
+    struct.pack_into("<HHIIIIIHHHHHH", nobits_elf, 16, 1, 40, 1, 0, 0, 64, 0, 52, 0, 0, 40, 5, 4)
+    # [1] .bss (SHT_NOBITS=8, SHF_ALLOC|WRITE=3, off=264, sz=16)
+    struct.pack_into("<IIIIIIIIII", nobits_elf, 64 + 40 * 1, 1, 8, 3, 0, 264, 16, 0, 0, 4, 0)
+    # [2] .rel.bss (SHT_REL=9, link=3, info=1, off=268, sz=8, entsize=8)
+    struct.pack_into("<IIIIIIIIII", nobits_elf, 64 + 40 * 2, 6, 9, 0, 0, 268, 8, 3, 1, 4, 8)
+    # [3] .symtab (type=2, link=4, off=276, sz=16, entsize=16)
+    struct.pack_into("<IIIIIIIIII", nobits_elf, 64 + 40 * 3, 15, 2, 0, 0, 276, 16, 4, 1, 4, 16)
+    # [4] .shstrtab (type=3, off=292, sz=28)
+    struct.pack_into("<IIIIIIIIII", nobits_elf, 64 + 40 * 4, 23, 3, 0, 0, 292, 28, 0, 0, 1, 0)
+    nobits_elf[292:320] = b"\x00.bss\x00.rel.bss\x00.symtab\x00.shstr\x00"
+    # Put R_ARM_ABS32 (type 2, sym 0) targeting .bss
+    struct.pack_into("<II", nobits_elf, 268, 0, 2)
+    nobits_ko = work / "nobits_reloc.ko"
+    nobits_ko.write_bytes(nobits_elf)
+    _, nb_errs = kg.verify_arm32_relocations(nobits_ko, "nobits_reloc.ko", set())
+    assert any("SHT_NOBITS" in e for e in nb_errs), nb_errs
+
+    # 4e. [3A P2-5] DWARF full member type signature detection (u32 -> s32, fn ptr signature,
+    #     multi-level nested anon_stack, and readelf non-zero exit fail-closed)
+    dwarf_base = """
+  Compilation Unit @ offset 0x0:
+ <0><b>: Abbrev Number: 1 (DW_TAG_compile_unit)
+ <1><20>: Abbrev Number: 2 (DW_TAG_base_type)
+    <21>   DW_AT_byte_size   : 4
+    <22>   DW_AT_encoding    : 7\t(unsigned)
+    <23>   DW_AT_name        : (indirect string, offset: 0x1): unsigned int
+ <1><30>: Abbrev Number: 2 (DW_TAG_base_type)
+    <31>   DW_AT_byte_size   : 4
+    <32>   DW_AT_encoding    : 5\t(signed)
+    <33>   DW_AT_name        : (indirect string, offset: 0x2): int
+ <1><40>: Abbrev Number: 3 (DW_TAG_subroutine_type)
+    <41>   DW_AT_type        : <0x30>
+ <2><45>: Abbrev Number: 4 (DW_TAG_formal_parameter)
+    <46>   DW_AT_type        : <0x20>
+ <1><50>: Abbrev Number: 5 (DW_TAG_pointer_type)
+    <51>   DW_AT_byte_size   : 4
+    <52>   DW_AT_type        : <0x40>
+ <1><60>: Abbrev Number: 6 (DW_TAG_structure_type)
+    <61>   DW_AT_name        : (indirect string, offset: 0x3): demo_abi
+    <65>   DW_AT_byte_size   : 12
+ <2><66>: Abbrev Number: 7 (DW_TAG_member)
+    <67>   DW_AT_name        : (indirect string, offset: 0x4): count
+    <6b>   DW_AT_type        : <0x20>
+    <6f>   DW_AT_data_member_location: 0
+ <2><70>: Abbrev Number: 7 (DW_TAG_member)
+    <71>   DW_AT_name        : (indirect string, offset: 0x5): cb
+    <75>   DW_AT_type        : <0x50>
+    <79>   DW_AT_data_member_location: 4
+ <2><80>: Abbrev Number: 8 (DW_TAG_union_type)
+    <81>   DW_AT_byte_size   : 4
+ <3><82>: Abbrev Number: 9 (DW_TAG_structure_type)
+    <83>   DW_AT_byte_size   : 4
+ <4><84>: Abbrev Number: 7 (DW_TAG_member)
+    <85>   DW_AT_name        : (indirect string, offset: 0x6): deep_val
+    <89>   DW_AT_type        : <0x20>
+    <8d>   DW_AT_data_member_location: 0
+ <3><8e>: Abbrev Number: 7 (DW_TAG_member)
+    <8f>   DW_AT_type        : <0x82>
+ <2><90>: Abbrev Number: 7 (DW_TAG_member)
+    <91>   DW_AT_type        : <0x80>
+    <95>   DW_AT_data_member_location: 8
+"""
+    # Variant 1: same sizeof/offsetof, but count changed from u32 (<0x20>) to s32 (<0x30>)
+    dwarf_sign_drift = dwarf_base.replace(
+        "<67>   DW_AT_name        : (indirect string, offset: 0x4): count\n    <6b>   DW_AT_type        : <0x20>",
+        "<67>   DW_AT_name        : (indirect string, offset: 0x4): count\n    <6b>   DW_AT_type        : <0x30>",
+    )
+    # Variant 2: same sizeof/offsetof, but fn ptr cb return type changed from int (<0x30>) to void
+    dwarf_fn_drift = dwarf_base.replace("    <41>   DW_AT_type        : <0x30>\n", "")
+    # Variant 3: nested anon depth-3 member deep_val changed from u32 (<0x20>) to s32 (<0x30>)
+    dwarf_anon_drift = dwarf_base.replace(
+        "<85>   DW_AT_name        : (indirect string, offset: 0x6): deep_val\n    <89>   DW_AT_type        : <0x20>",
+        "<85>   DW_AT_name        : (indirect string, offset: 0x6): deep_val\n    <89>   DW_AT_type        : <0x30>",
+    )
+
+    fake_re = work / "fake_readelf.py"
+    fake_re.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "arg = sys.argv[-1]\n"
+        "if arg.endswith('.fail'):\n"
+        "    sys.stderr.write('readelf simulated error\\n')\n"
+        "    sys.exit(1)\n"
+        "if sys.argv[1] == '-SW':\n"
+        "    print('  [ 5] __ksymtab PROGBITS 00000000 000000 000008')\n"
+        "    print('  [28] .bss NOBITS b0c4ff14 000000 050000')\n"
+        "elif sys.argv[1] == '-Ws':\n"
+        "    print('  6791: b0c4ff14 0x20000 OBJECT  LOCAL  DEFAULT   28 __log_buf')\n"
+        "    print(' 84789: b0ca5944 0x30804 OBJECT  LOCAL  DEFAULT   28 fdbid_tbl')\n"
+        "    print(' 90001: b0a43ff0 0x20000 OBJECT  GLOBAL DEFAULT    5 __ksymtab_big_hex_exp')\n"
+        "    print(' 90002: 00000000 0x30804 OBJECT  GLOBAL DEFAULT  UND big_hex_undef')\n"
+        "else:\n"
+        "    sys.stdout.write(Path(arg).read_text())\n",
+        encoding="utf-8",
+    )
+    fake_re.chmod(0o755)
+    f_base = work / "d_base.txt"; f_base.write_text(dwarf_base, encoding="utf-8")
+    f_sign = work / "d_sign.txt"; f_sign.write_text(dwarf_sign_drift, encoding="utf-8")
+    f_fn = work / "d_fn.txt"; f_fn.write_text(dwarf_fn_drift, encoding="utf-8")
+    f_anon = work / "d_anon.txt"; f_anon.write_text(dwarf_anon_drift, encoding="utf-8")
+    f_fail = work / "d_err.fail"; f_fail.write_text("", encoding="utf-8")
+
+    m_base = kg.extract_dwarf_structs(str(fake_re), [f_base], {"demo_abi"})["demo_abi"]
+    m_sign = kg.extract_dwarf_structs(str(fake_re), [f_sign], {"demo_abi"})["demo_abi"]
+    m_fn = kg.extract_dwarf_structs(str(fake_re), [f_fn], {"demo_abi"})["demo_abi"]
+    m_anon = kg.extract_dwarf_structs(str(fake_re), [f_anon], {"demo_abi"})["demo_abi"]
+
+    assert m_base["byte_size"] == m_sign["byte_size"] == m_fn["byte_size"] == m_anon["byte_size"] == 12
+    assert m_base["members"] != m_sign["members"], "Failed to detect u32 -> s32 member type drift!"
+    assert m_base["members"] != m_fn["members"], "Failed to detect fn ptr signature drift!"
+    assert m_base["members"] != m_anon["members"], "Failed to detect depth-3 nested anon_stack type drift!"
+    assert "fn(base(unsigned int,sz=4,enc=7))->base(int,sz=4,enc=5)" in m_base["members"][1]["type"]
+    assert "fn(base(unsigned int,sz=4,enc=7))->void" in m_fn["members"][1]["type"]
+
+    # Non-zero readelf exit code must fail closed
+    failed_closed = False
+    try:
+        kg.extract_dwarf_structs(str(fake_re), [f_fail], {"demo_abi"})
+    except RuntimeError:
+        failed_closed = True
+    assert failed_closed, "extract_dwarf_structs did not fail-closed on readelf exit != 0"
+
+    # 4f. [3A P2-6] Hex-sized symbols in readelf -Ws (0x20000 / 0x30804)
+    undef, exp_non_gpl, exp_gpl = kg.parse_elf_ksymtab(str(fake_re), f_base)
+    assert "big_hex_exp" in exp_non_gpl, exp_non_gpl
+    assert "big_hex_undef" in undef, undef
+
+    print("[PASS] 4. test-bt10-kabi-guard.py exit codes, SHT_NOBITS, DWARF type-sig/anon_stack/rc, and hex ksymtab checks")
 
 
 def test_static_security_and_version_audit():
@@ -412,7 +598,13 @@ def test_static_security_and_version_audit():
     for s in manifest["tier0_sources"]:
         sf = ROOT / s["source_file"]
         assert sf.is_file() and hashlib.sha256(sf.read_bytes()).hexdigest() == s["sha256"], s["id"]
-    print("[PASS] 5. Static security, VERSION, check-bt10-bbr.sh, and 161-patch manifest SHA-256 audit")
+    bundle_lines = [f"{p['id']}:{p['patch_sha256']}" for p in manifest["patches"] if p.get("enabled", True)] + [
+        f"{s['id']}:{s['sha256']}" for s in manifest["tier0_sources"]
+    ]
+    calc_bundle = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
+    assert manifest["bundle_sha256"] == calc_bundle, (manifest["bundle_sha256"], calc_bundle)
+    assert manifest["bundle_sha8"] == calc_bundle[:8]
+    print("[PASS] 5. Static security, VERSION, check-bt10-bbr.sh, and 161-patch manifest + bundle_sha256 audit")
 
 
 def main():

@@ -13,6 +13,13 @@
 #include <assert.h>
 #include <net/tcp.h>
 
+static int bt10_test_pr_err_count;
+#undef pr_err_once
+#define pr_err_once(fmt, ...) do { \
+	if (0) printf(fmt, ##__VA_ARGS__); \
+	bt10_test_pr_err_count++; \
+} while (0)
+
 /* Directly include real repository Tier 0 CC sources */
 #include "../patches/kernel-4.19/src/tcp_bbr3.c"
 #include "../patches/kernel-4.19/src/tcp_roccet.c"
@@ -158,6 +165,71 @@ static void test_bbr3_20bit_sentinels_and_clamping(void)
 	tp.snd_cwnd = 0x200000U;
 	bbr3_bound_cwnd_for_inflight_model(sk);
 	assert(tp.snd_cwnd == 0x200000U);
+
+	/* RT1-1A (DEF-202622-001 / 3A P2-2): rs.tx_in_flight == 0xFFFFFU with high loss
+	 * must clamp inflight_hi to BBR_INFLIGHT_MAX (0xFFFFEU), NEVER BBR_INFLIGHT_UNBOUNDED!
+	 */
+	bbr->mode = BBR_PROBE_BW;
+	bbr->cycle_idx = BBR_BW_PROBE_UP;
+	bbr->bw_probe_samples = 1;
+	bbr->inflight_hi = 50000;
+	tp.snd_cwnd = 50000;
+	memset(&rs, 0, sizeof(rs));
+	rs.tx_in_flight = TCPCB_IN_FLIGHT_MAX; /* 0xFFFFFU */
+	rs.lost = 50000; /* > 2% loss */
+	rs.is_app_limited = 0;
+	{
+		struct bbr_context ctx = { .sample_bw = 1000 };
+		bbr3_adapt_upper_bounds(sk, &rs, &ctx);
+	}
+	assert(bbr->inflight_hi == BBR_INFLIGHT_MAX);
+	assert(bbr->inflight_hi != BBR_INFLIGHT_UNBOUNDED);
+
+	/* Verify bbr3_inflight_hi_from_lost_skb error path returns ~0U (decoupled from 0xFFFFFU)
+	 * and bbr3_handle_inflight_too_high maps ~0U -> BBR_INFLIGHT_UNBOUNDED.
+	 */
+	{
+		struct sk_buff err_skb;
+		memset(&err_skb, 0, sizeof(err_skb));
+		TCP_SKB_CB(&err_skb)->tcp_gso_segs = 4;
+		TCP_SKB_CB(&err_skb)->sacked = TCPCB_LOST; /* avoid WARN_ONCE in suspicious check */
+		memset(&rs, 0, sizeof(rs));
+		rs.tx_in_flight = 2; /* < pcount(4) => inflight_prev < 0 error sentinel */
+		rs.lost = 4;
+		assert(bbr3_inflight_hi_from_lost_skb(sk, &rs, &err_skb) == ~0U);
+		rs.tx_in_flight = ~0U;
+		bbr->inflight_hi = 50000;
+		bbr->mode = BBR_PROBE_BW;
+		bbr->cycle_idx = BBR_BW_PROBE_UP;
+		bbr->bw_probe_samples = 1;
+		bbr3_handle_inflight_too_high(sk, &rs, true);
+		assert(bbr->inflight_hi == BBR_INFLIGHT_UNBOUNDED);
+	}
+
+	/* RT1-1B (DEF-202622-002 / 3A P2-2): huge snd_cwnd = 0x100000U must clamp
+	 * bw_probe_up_cnt to BBR_INFLIGHT_MAX (0xFFFFEU), NEVER BBR_INFLIGHT_UNBOUNDED!
+	 */
+	bbr->bw_probe_up_rounds = 0;
+	tp.snd_cwnd = 0x100000U;
+	bbr3_raise_inflight_hi_slope(sk);
+	assert(bbr->bw_probe_up_cnt == BBR_INFLIGHT_MAX);
+	assert(bbr->bw_probe_up_cnt != BBR_INFLIGHT_UNBOUNDED);
+
+	/* DEF-202622-004: mss_cache == 0 in bbr3_main() / bbr3_tso_segs_generic()
+	 * must never divide by zero.
+	 */
+	init_test_sock(&tp, &tcp_bbr3_cong_ops_ext.ops);
+	tp.mss_cache = 0;
+	bbr3_init(sk);
+	memset(&rs, 0, sizeof(rs));
+	rs.delivered = 10;
+	rs.acked_sacked = 10;
+	rs.interval_us = 20000;
+	rs.rtt_us = 20000;
+	rs.prior_in_flight = 10;
+	rs.tx_in_flight = 10;
+	bbr3_main(sk, &rs);
+	assert(bbr3_tso_segs_goal(sk) >= (u32)g_net.ipv4.sysctl_tcp_min_tso_segs);
 
 	printf("[PASS] test_bbr3_20bit_sentinels_and_clamping\n");
 }
@@ -607,12 +679,164 @@ static void test_roccet_params_and_state_machine(void)
 	/* Undo restores prior_cwnd */
 	assert(roccet_tcp.undo_cwnd(sk) == 100U);
 
-	/* RTO Loss state resets ca to LAUNCH while keeping ssthresh >= init cwnd */
+	/* RTO Loss state resets ca to LAUNCH while keeping ssthresh >= init cwnd
+	 * and MUST preserve ca->initialized == 1!
+	 */
 	tp.snd_ssthresh = new_ssthresh;
 	roccet_state(sk, TCP_CA_Loss);
 	assert(ca->state == LAUNCH);
+	assert(ca->initialized == 1);
 	assert(tp.snd_cwnd == TCP_INIT_CWND);
 	assert(tp.snd_ssthresh == new_ssthresh);
+
+	/* 6) [3A P0-1] Uninitialized pre-init callbacks (active connect SYN-ACK / NET_XMIT_CN
+	 *    in Linux 4.19.294), including jiffies wraparound window [0xFF676980..0xFFFFFFFF]:
+	 *    zero pr_err, zero div-by-zero, zero snd_cwnd / pacing pollution; works after init.
+	 */
+	{
+		const u32 jiff_cases[] = { 0xFF676980U, 0xFFFFF000U, 0xFFFFFFFFU };
+		bt10_test_pr_err_count = 0;
+		for (size_t i = 0; i < sizeof(jiff_cases) / sizeof(jiff_cases[0]); i++) {
+			bt10_stub_jiffies32 = jiff_cases[i];
+			init_test_sock(&tp, &roccet_tcp);
+			ca = inet_csk_ca(sk);
+			assert(ca->initialized == 0);
+			assert(ca->curr_min_rtt == 0);
+			tp.snd_cwnd = 10;
+			tp.snd_ssthresh = TCP_INFINITE_SSTHRESH;
+			sk->sk_pacing_rate = 0;
+
+			roccet_state(sk, TCP_CA_CWR);
+			assert(tp.snd_cwnd == 10);
+			assert(roccet_recalc_ssthresh(sk) == 10U);
+			roccet_cwnd_event(sk, CA_EVENT_TX_START);
+			assert(tp.snd_cwnd == 10);
+
+			as.pkts_acked = 1;
+			as.rtt_us = 15000;
+			as.in_flight = 1;
+			roccet_acked(sk, &as);
+			assert(ca->curr_rtt == 0);
+
+			memset(&rs, 0, sizeof(rs));
+			rs.acked_sacked = 1;
+			roccet_control(sk, &rs);
+			assert(tp.snd_cwnd == 10);
+			assert(sk->sk_pacing_rate == 0);
+			assert(ca->initialized == 0);
+		}
+		assert(bt10_test_pr_err_count == 0);
+
+		/* Now call roccet_init() and verify normal operation + roccet_reset() keeps initialized=1 */
+		roccet_init(sk);
+		assert(ca->initialized == 1);
+		roccet_reset(sk, ca);
+		assert(ca->initialized == 1);
+
+		/* Double div-by-zero defense in roccet_orbiter_update when curr_min_rtt == 0 */
+		ca->state = ORBITER;
+		ca->curr_min_rtt = 0;
+		ca->curr_rtt = 20000;
+		ca->last_rtt = 15000;
+		roccet_set_next_min_rtt_probe_ts(ca);
+		roccet_orbiter_update(sk, 5);
+		assert(bt10_test_pr_err_count == 0);
+	}
+
+	/* 7) [3A P2-1] Idle restart (CA_EVENT_TX_START) during RTT_PROBE / RTT_PROBE_REFILL
+	 *    must reset next_min_rtt_probe (usec) and cwnd_before_min_rtt_probe = 0 so entering
+	 *    ORBITER later does NOT immediately false-trigger RTT_PROBE_ENTER.
+	 */
+	for (int phase = 0; phase < 2; phase++) {
+		bt10_stub_jiffies32 = 100000;
+		init_test_sock(&tp, &roccet_tcp);
+		roccet_init(sk);
+		ca = inet_csk_ca(sk);
+		ca->curr_rtt = 20000;
+		ca->curr_min_rtt = 20000;
+		ca->last_rtt = 20000;
+		ca->state = RTT_PROBE_ENTER;
+		tp.snd_cwnd = 80;
+		roccet_enter_min_rtt_probe(sk, jiffies_to_usecs(bt10_stub_jiffies32));
+		assert(ca->state == RTT_PROBE);
+		assert(ca->cwnd_before_min_rtt_probe == 80);
+		assert(ca->next_min_rtt_probe == bt10_stub_jiffies32); /* raw jiffies unit */
+		if (phase == 1)
+			ca->state = RTT_PROBE_REFILL;
+
+		/* Trigger true idle restart to LAUNCH */
+		tp.packets_out = 0;
+		tp.lsndtime = bt10_stub_jiffies32;
+		bt10_stub_jiffies32 += tp.inet_conn.icsk_rto + 50;
+		roccet_cwnd_event(sk, CA_EVENT_TX_START);
+		assert(ca->state == LAUNCH);
+		assert(ca->cwnd_before_min_rtt_probe == 0);
+		assert(!ca->rtt_probe_timers_set);
+		assert(ca->next_min_rtt_probe ==
+		       jiffies_to_usecs(bt10_stub_jiffies32) +
+		       ROCCET_NEXT_MIN_RTT_PROBE_MS * USEC_PER_MSEC);
+
+		/* Re-enter ORBITER shortly after (< 5000ms) -> must stay ORBITER, NOT RTT_PROBE_ENTER */
+		bt10_stub_jiffies32 += 100;
+		tp.snd_cwnd = 40;
+		tp.snd_ssthresh = 40;
+		ca->state = ORBITER;
+		ca->last_event_time_set = false;
+		roccet_set_next_srrtt_check_ts(ca, jiffies_to_usecs(bt10_stub_jiffies32));
+		memset(&rs, 0, sizeof(rs));
+		rs.acked_sacked = 4;
+		roccet_control(sk, &rs);
+		assert(ca->state == ORBITER);
+		assert(tp.snd_cwnd >= 40);
+	}
+
+	/* 8) [3A P2-3] First-sample last_rtt == U32_MAX unsigned jitter & 64-bit cwnd*beta */
+	{
+		u32 expected_beta_cwnd = (u32)(((u64)6000000U * 717U) / 1024U);
+		u32 expected_fc_wmax = (u32)(((u64)6000000U * (1024U + 717U)) / 2048U);
+
+		/* Unsigned jitter: last_rtt == U32_MAX, curr_rtt == 20000 => jitter == U32_MAX - 20000,
+		 * so roccet_xj is huge and curr_srrtt=500 must NOT cause a false congestion event.
+		 */
+		bt10_stub_jiffies32 = 200000;
+		init_test_sock(&tp, &roccet_tcp);
+		roccet_init(sk);
+		ca = inet_csk_ca(sk);
+		ca->state = ORBITER;
+		ca->curr_rtt = 20000;
+		ca->curr_min_rtt = 20000;
+		ca->last_rtt = U32_MAX;
+		ca->curr_srrtt = 500; /* > sr_rtt_upper_bound (100) */
+		ca->last_event_time_set = false;
+		roccet_set_next_min_rtt_probe_ts(ca);
+		/* Expire next_srrtt_check_ts and make sent_more_than_acked true */
+		ca->next_srrtt_check_ts = jiffies_to_usecs(bt10_stub_jiffies32) - 5000000U;
+		tp.snd_cwnd = 100;
+		tp.snd_nxt = ca->interval_snd_seq_start + 500000U;
+		tp.snd_una = ca->interval_una_seq_start;
+		roccet_orbiter_update(sk, 2);
+		assert(ca->state == ORBITER);
+		assert(tp.snd_cwnd >= 100);
+
+		/* Huge cwnd = 6,000,000 (> U32_MAX / 717): zero 32-bit multiplication wraparound */
+		tp.snd_cwnd_clamp = 10000000U;
+		tp.snd_cwnd = 6000000U;
+		ca->state = ORBITER;
+		ca->last_max_cwnd = 7000000U;
+		assert(roccet_recalc_ssthresh(sk) == expected_beta_cwnd);
+		assert(ca->last_max_cwnd == expected_fc_wmax);
+		assert(roccet_handle_recovery(sk) == expected_beta_cwnd);
+
+		tp.snd_cwnd = 6000000U;
+		ca->state = ORBITER;
+		roccet_congestion_event(sk, jiffies_to_usecs(bt10_stub_jiffies32));
+		assert(tp.snd_cwnd == expected_beta_cwnd);
+
+		ca->state = RTT_PROBE;
+		ca->cwnd_before_min_rtt_probe = 6000000U;
+		roccet_min_rtt_probe_ce(ca, 3000000U);
+		assert(ca->cwnd_before_min_rtt_probe == expected_beta_cwnd);
+	}
 
 	roccet_unregister();
 	printf("[PASS] test_roccet_params_and_state_machine\n");

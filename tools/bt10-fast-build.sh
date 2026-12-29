@@ -980,9 +980,6 @@ PYEOF
 KPATCH_TAG=$(awk '{print $1}' <<<"$KPATCH_META")
 KPATCH_BUNDLE_SHA=$(awk '{print $2}' <<<"$KPATCH_META")
 BASE_KSRC_TREE_SHA=$(git -C "$WORK_SRC" rev-parse "HEAD:asuswrt/release/src-rt-5.04behnd.4916")
-KABI_BASE_OBJ="${KABI_BASE_CACHE}/${BASE_KSRC_TREE_SHA}/kabi_baseline.o"
-KERNEL_OUT="${KERNEL_WORK}/out"
-KERNEL_CACHE_KEY="${BASE_KSRC_TREE_SHA}:${KPATCH_BUNDLE_SHA}:${SOURCE_DATE_EPOCH}:${KPATCH_TAG}"
 
 write_kabi_probe_src() {
     local dst_dir="$1"
@@ -1152,6 +1149,13 @@ const size_t __used bt10_kabi_probe_sizes[] = {
 };
 KPC
 }
+
+write_kabi_probe_src "$BUILD_TMP/.kabi_probe_sig"
+KABI_PROBE_SHA=$(sha256sum "$BUILD_TMP/.kabi_probe_sig/Kbuild" "$BUILD_TMP/.kabi_probe_sig/kabi_probe.c" | sha256sum | awk '{print $1}')
+rm -rf "$BUILD_TMP/.kabi_probe_sig"
+KABI_BASE_OBJ="${KABI_BASE_CACHE}/${BASE_KSRC_TREE_SHA}_${KABI_PROBE_SHA:0:16}/kabi_baseline.o"
+KERNEL_OUT="${KERNEL_WORK}/out"
+KERNEL_CACHE_KEY="${BASE_KSRC_TREE_SHA}:${KABI_PROBE_SHA:0:16}:${KPATCH_BUNDLE_SHA}:${SOURCE_DATE_EPOCH}:${KPATCH_TAG}"
 
 if [[ "$CACHE_WRITABLE" -eq 1 ]] &&
    [[ "$(cat "$KERNEL_WORK/.kernel-build.key" 2>/dev/null || true)" == "$KERNEL_CACHE_KEY" ]] &&

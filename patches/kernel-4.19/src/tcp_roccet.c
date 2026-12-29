@@ -131,10 +131,11 @@ struct roccettcp {
 	   last_event_time_set:1,	/* true if the last event time
 					 * has been set/initialized.
 					 */
-	   rtt_probe_timers_set:1;	/* true if refill_until and
+	   rtt_probe_timers_set:1,	/* true if refill_until and
 					 * probe_min_rtt_until are currently
 					 * set.
 					 */
+	   initialized:1;		/* has roccet_init() been called? */
 };
 
 /* Parameters that are specific to the ROCCET-Algorithm */
@@ -258,6 +259,7 @@ static void roccet_reset(struct sock *sk, struct roccettcp *ca)
 	/* Save previous state for parameters that should not be reset */
 	bool prev_initial_limit_reached = ca->initial_limit_reached;
 	bool prev_is_in_initial_launch = ca->is_in_initial_launch;
+	bool prev_initialized = ca->initialized;
 
 	/* Reset all the roccet parameters and later restore the ones that
 	 * shouldn't be zero.
@@ -291,6 +293,7 @@ static void roccet_reset(struct sock *sk, struct roccettcp *ca)
 	/* Set saved state for certain parameters */
 	ca->initial_limit_reached = prev_initial_limit_reached;
 	ca->is_in_initial_launch = prev_is_in_initial_launch;
+	ca->initialized = prev_initialized;
 }
 
 static void roccet_init(struct sock *sk)
@@ -302,6 +305,7 @@ static void roccet_init(struct sock *sk)
 	/* Reset some parameters here, so they only get set during init */
 	ca->initial_limit_reached = false;
 	ca->is_in_initial_launch = true;
+	ca->initialized = 1;
 
 	if (initial_ssthresh)
 		WRITE_ONCE(tcp_sk(sk)->snd_ssthresh, initial_ssthresh);
@@ -471,7 +475,8 @@ static void roccet_min_rtt_probe_ce(struct roccettcp *ca, u32 cwnd)
 		cwnd = ca->cwnd_before_min_rtt_probe;
 
 	ca->cwnd_before_min_rtt_probe =
-		max((cwnd * beta) / BICTCP_BETA_SCALE, 2U);
+		max_t(u32, (u32)(((u64)cwnd * (u32)beta) /
+				 (u32)BICTCP_BETA_SCALE), 2U);
 }
 
 /* Do a ROCCET congestion event.
@@ -496,7 +501,7 @@ static void roccet_congestion_event(struct sock *sk, u32 now)
 		return;
 	}
 
-	ca->cnt = 100 * curr_cwnd;
+	ca->cnt = (u32)min_t(u64, 100ULL * curr_cwnd, U32_MAX);
 
 	/* Set W_max only if the current cwnd is larger */
 	if (ca->last_max_cwnd < curr_cwnd)
@@ -504,8 +509,9 @@ static void roccet_congestion_event(struct sock *sk, u32 now)
 
 	/* Reduce cwnd by beta */
 	tcp_snd_cwnd_set(tp, min(tp->snd_cwnd_clamp,
-				 max((curr_cwnd * beta)
-				     / BICTCP_BETA_SCALE, 2U)));
+				 max_t(u32,
+				       (u32)(((u64)curr_cwnd * (u32)beta) /
+					     (u32)BICTCP_BETA_SCALE), 2U)));
 
 	/* Re-adjust ssthresh in case of ORBITER Congestion Event */
 	WRITE_ONCE(tp->snd_ssthresh, tcp_snd_cwnd(tp));
@@ -781,7 +787,7 @@ static void bictcp_update(struct roccettcp *ca, u32 cwnd,
 	if (bic_target > cwnd)
 		ca->cnt = cwnd / (bic_target - cwnd);
 	else
-		ca->cnt = 100 * cwnd; /* very small increment*/
+		ca->cnt = (u32)min_t(u64, 100ULL * cwnd, U32_MAX); /* very small increment*/
 
 	/* The initial growth of cubic function may be too conservative
 	 * when the available bandwidth is still unknown.
@@ -794,7 +800,7 @@ tcp_friendliness:
 	if (tcp_friendliness) {
 		u32 scale = beta_scale;
 
-		delta = (cwnd * scale) >> 3;
+		delta = (u32)min_t(u64, ((u64)cwnd * scale) >> 3, U32_MAX);
 		if (delta > 0) {
 			while (ca->ack_cnt > delta) { /* update tcp cwnd */
 				ca->ack_cnt -= delta;
@@ -916,10 +922,8 @@ static void roccet_orbiter_update(struct sock *sk, u32 acked)
 	 * And if ca->last_rtt is U32_MAX, roccet_xj will be very large, so
 	 * the srRTT will not exceed it.
 	 */
-	if ((s32)(ca->curr_rtt - ca->last_rtt) < 0)
-		jitter = ca->last_rtt - ca->curr_rtt;
-	else
-		jitter = ca->curr_rtt - ca->last_rtt;
+	jitter = (ca->curr_rtt < ca->last_rtt) ?
+		 (ca->last_rtt - ca->curr_rtt) : (ca->curr_rtt - ca->last_rtt);
 
 	/* Calculate if more bytes were sent than received
 	 * in the time interval.
@@ -964,6 +968,8 @@ static void roccet_orbiter_update(struct sock *sk, u32 acked)
 	/* Respects the jitter of the connection and add it on top of
 	 * the upper bound for the srRTT.
 	 */
+	if (unlikely(!ca->curr_min_rtt))
+		return;
 	roccet_xj = div_u64((u64)jitter * 100, ca->curr_min_rtt) +
 			sr_rtt_upper_bound;
 
@@ -1007,7 +1013,12 @@ static u32 roccet_recalc_ssthresh(struct sock *sk)
 {
 	const struct tcp_sock *tp = tcp_sk(sk);
 	struct roccettcp *ca = inet_csk_ca(sk);
-	u32 cwnd = tcp_snd_cwnd(tp);
+	u32 cwnd;
+
+	if (unlikely(!ca->initialized))
+		return tcp_snd_cwnd(tp);
+
+	cwnd = tcp_snd_cwnd(tp);
 
 	/* In LAUNCH, we want no reduction on loss/ECN.
 	 * On ECN this is set later on in roccet_state()
@@ -1023,12 +1034,14 @@ static u32 roccet_recalc_ssthresh(struct sock *sk)
 
 	/* Wmax and fast convergence */
 	if (cwnd < ca->last_max_cwnd && fast_convergence)
-		ca->last_max_cwnd = (cwnd * (BICTCP_BETA_SCALE + beta))
-			/ (2 * BICTCP_BETA_SCALE);
+		ca->last_max_cwnd = (u32)(((u64)cwnd *
+					   (u32)(BICTCP_BETA_SCALE + beta)) /
+					  (2U * (u32)BICTCP_BETA_SCALE));
 	else
 		ca->last_max_cwnd = cwnd;
 
-	return max((cwnd * beta) / BICTCP_BETA_SCALE, 2U);
+	return max_t(u32, (u32)(((u64)cwnd * (u32)beta) /
+				(u32)BICTCP_BETA_SCALE), 2U);
 }
 
 /* Handle a recovery event and return the new cwnd.
@@ -1059,7 +1072,8 @@ static u32 roccet_handle_recovery(struct sock *sk)
 		return cwnd;
 	}
 
-	return max((cwnd * beta) / BICTCP_BETA_SCALE, 2U);
+	return max_t(u32, (u32)(((u64)cwnd * (u32)beta) /
+				(u32)BICTCP_BETA_SCALE), 2U);
 }
 
 /* Checks for state roccet-transitions and performs necessary state (re)sets.
@@ -1127,7 +1141,9 @@ static void roccet_handle_state_transitions(struct sock *sk,
 		roccet_set_next_min_rtt_probe_ts(ca);
 
 	/* Whenever we leave the min RTT probing states (and not just
-	 * transition between them), we want to reset the probing timers.
+	 * transition between them), we want to reset the probing timers
+	 * and clear any jiffies-unit next_min_rtt_probe / stale pre-probe cwnd
+	 * (e.g. when CA_EVENT_TX_START idle restart jumps directly to LAUNCH).
 	 */
 	if ((prev_state == RTT_PROBE_ENTER || prev_state == RTT_PROBE ||
 	     prev_state == RTT_PROBE_REFILL) &&
@@ -1135,6 +1151,8 @@ static void roccet_handle_state_transitions(struct sock *sk,
 		ca->probe_min_rtt_until = 0;
 		ca->refill_until = 0;
 		ca->rtt_probe_timers_set = false;
+		ca->cwnd_before_min_rtt_probe = 0;
+		roccet_set_next_min_rtt_probe_ts(ca);
 	}
 }
 
@@ -1174,6 +1192,11 @@ static void roccet_cwnd_event_tx_start(struct sock *sk)
 
 static void roccet_cwnd_event(struct sock *sk, enum tcp_ca_event event)
 {
+	struct roccettcp *ca = inet_csk_ca(sk);
+
+	if (unlikely(!ca->initialized))
+		return;
+
 	if (event == CA_EVENT_TX_START)
 		roccet_cwnd_event_tx_start(sk);
 }
@@ -1185,8 +1208,14 @@ static void roccet_state(struct sock *sk, u8 new_state)
 	struct roccettcp *ca = inet_csk_ca(sk);
 	struct tcp_sock *tp = tcp_sk(sk);
 	u32 cwnd;
-	u32 now = jiffies_to_usecs(tcp_jiffies32);
-	enum roccet_state prev_state = ca->state;
+	u32 now;
+	enum roccet_state prev_state;
+
+	if (unlikely(!ca->initialized))
+		return;
+
+	now = jiffies_to_usecs(tcp_jiffies32);
+	prev_state = ca->state;
 
 	if (new_state == TCP_CA_Loss) {
 		roccet_reset(sk, ca);
@@ -1221,6 +1250,9 @@ static void roccet_acked(struct sock *sk, const struct ack_sample *sample)
 	struct roccettcp *ca = inet_csk_ca(sk);
 	bool after_fast_recovery;
 	u32 delay;
+
+	if (unlikely(!ca->initialized))
+		return;
 
 	/* Some calls are for duplicates without timestamps */
 	if (sample->rtt_us < 0)
@@ -1329,9 +1361,14 @@ static void roccet_drain_update(struct sock *sk, u32 now)
 static void roccet_control(struct sock *sk, const struct rate_sample *rs)
 {
 	struct roccettcp *ca = inet_csk_ca(sk);
+	u32 now;
+	enum roccet_state prev_state;
 
-	u32 now = jiffies_to_usecs(tcp_jiffies32);
-	enum roccet_state prev_state = ca->state;
+	if (unlikely(!ca->initialized))
+		return;
+
+	now = jiffies_to_usecs(tcp_jiffies32);
+	prev_state = ca->state;
 
 	/* Update ack rate. Even on no new acks/sacks. */
 	update_ack_rate(ca, rs->acked_sacked, now);

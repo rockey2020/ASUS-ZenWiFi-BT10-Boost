@@ -23,6 +23,7 @@ from typing import Dict, List, Set, Tuple
 DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.M)
 HEADER_OLD_RE = re.compile(r"^--- (?:a/)?(.+?)(?:\t.*)?$", re.M)
 HEADER_NEW_RE = re.compile(r"^\+\+\+ (?:b/)?(.+?)(?:\t.*)?$", re.M)
+HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def sha256_file(path: Path) -> str:
@@ -43,10 +44,10 @@ def parse_diff_files_and_check_invariants(
     pid = patch_entry["id"]
     pfile = patch_entry["patch_file"]
 
-    idx = patch_text.find("diff --git ")
-    if idx < 0:
-        return [], [f"{pid} ({pfile}): missing 'diff --git' header"]
-    diff_body = patch_text[idx:]
+    m_start = re.search(r"^diff --git ", patch_text, re.M)
+    if not m_start:
+        return [], [f"{pid} ({pfile}): missing line-anchored 'diff --git ' header"]
+    diff_body = patch_text[m_start.start():]
 
     pairs = DIFF_GIT_RE.findall(diff_body)
     if not pairs:
@@ -98,34 +99,102 @@ def parse_diff_files_and_check_invariants(
             f"{pid}: diff files {sorted(touched)} != manifest files {sorted(declared_files)}"
         )
 
-    # Scan added/removed lines for EXPORT_SYMBOL* or SUBLEVEL changes
+    # Scan per-file diff headers (--- / +++ must match diff --git, except /dev/null)
+    # and hunk added/removed lines for EXPORT_SYMBOL* or SUBLEVEL changes.
     forbid_export = invariants.get("forbid_export_symbol_delta", True)
     forbid_sublevel = invariants.get("forbid_makefile_sublevel_change", True)
-    cur_file = ""
+    cur_fa = ""
+    cur_fb = ""
+    saw_old = False
+    saw_new = False
+    rem_old = 0
+    rem_new = 0
     for line in diff_body.splitlines():
-        if line.startswith("diff --git "):
-            m = DIFF_GIT_RE.match(line)
-            cur_file = m.group(1) if m else ""
-            continue
-        if (line.startswith("+") and not line.startswith("+++")) or (
-            line.startswith("-") and not line.startswith("---")
-        ):
+        if rem_old > 0 or rem_new > 0:
+            if line.startswith("\\"):
+                continue
+            if line == "" or line.startswith(" "):
+                rem_old -= 1
+                rem_new -= 1
+                continue
+            if line.startswith("-"):
+                rem_old -= 1
+            elif line.startswith("+"):
+                rem_new -= 1
+            else:
+                errors.append(
+                    f"{pid} ({cur_fa}): malformed unified diff hunk line: {line!r}"
+                )
+                rem_old = 0
+                rem_new = 0
+                continue
+
             if forbid_export and "EXPORT_SYMBOL" in line:
                 errors.append(
-                    f"{pid} ({cur_file}): EXPORT_SYMBOL delta forbidden: {line.strip()}"
+                    f"{pid} ({cur_fa}): EXPORT_SYMBOL delta forbidden: {line.strip()}"
                 )
-            if forbid_sublevel and cur_file == "Makefile" and "SUBLEVEL" in line:
+            if forbid_sublevel and cur_fa == "Makefile" and "SUBLEVEL" in line:
                 errors.append(
                     f"{pid}: Makefile SUBLEVEL change forbidden: {line.strip()}"
                 )
-            if cur_file == "net/ipv4/Makefile" and "CONFIG_TCP_CONG_BBR)" in line:
+            if cur_fa == "net/ipv4/Makefile" and "CONFIG_TCP_CONG_BBR)" in line:
                 errors.append(
                     f"{pid}: must not modify existing TCP_CONG_BBR line: {line.strip()}"
                 )
-            if cur_file == "net/ipv4/Kconfig" and re.match(r"^[+-]\s*config\s+TCP_CONG_BBR\b", line):
+            if cur_fa == "net/ipv4/Kconfig" and re.match(r"^[+-]\s*config\s+TCP_CONG_BBR\b", line):
                 errors.append(
                     f"{pid}: must not modify existing config TCP_CONG_BBR: {line.strip()}"
                 )
+            continue
+
+        if line.startswith("diff --git "):
+            m = DIFF_GIT_RE.match(line)
+            if not m:
+                errors.append(f"{pid}: malformed diff --git line: {line!r}")
+                cur_fa = cur_fb = ""
+            else:
+                cur_fa, cur_fb = m.group(1), m.group(2)
+            saw_old = False
+            saw_new = False
+            continue
+
+        m_old = HEADER_OLD_RE.match(line)
+        if m_old:
+            old_p = m_old.group(1)
+            if saw_old:
+                errors.append(
+                    f"{pid} ({cur_fa}): duplicate '---' header outside hunk: {line!r}"
+                )
+            saw_old = True
+            if old_p != "/dev/null" and (not line.startswith("--- a/") or old_p != cur_fa):
+                errors.append(
+                    f"{pid} ({cur_fa}): '---' path '{old_p}' does not match diff --git '{cur_fa}'"
+                )
+            continue
+
+        m_new = HEADER_NEW_RE.match(line)
+        if m_new:
+            new_p = m_new.group(1)
+            if saw_new:
+                errors.append(
+                    f"{pid} ({cur_fb}): duplicate '+++' header outside hunk: {line!r}"
+                )
+            saw_new = True
+            if new_p != "/dev/null" and (not line.startswith("+++ b/") or new_p != cur_fb):
+                errors.append(
+                    f"{pid} ({cur_fb}): '+++' path '{new_p}' does not match diff --git '{cur_fb}'"
+                )
+            continue
+
+        m_hunk = HUNK_HDR_RE.match(line)
+        if m_hunk:
+            if not (saw_old and saw_new):
+                errors.append(
+                    f"{pid} ({cur_fa}): hunk encountered before valid '---'/'+++' headers"
+                )
+            rem_old = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            rem_new = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            continue
 
     return touched, errors
 
@@ -155,13 +224,6 @@ def check_makefile_sublevel_lock(kernel_dir: Path, expected_sublevel: int) -> Tu
 
 
 def run_git_apply(target_dir: Path, patch_bytes: bytes, check_only: bool) -> Tuple[bool, str]:
-    cmd = [
-        "git",
-        "apply",
-        "--whitespace=nowarn",
-        "-C3",
-        "--reject" if False else "--check" if check_only else "--verbose",
-    ]
     # Note: git apply strictly enforces 0-fuzz by default (exact 3-line context match).
     if check_only:
         cmd = ["git", "apply", "--check", "--whitespace=nowarn", "-"]
@@ -259,6 +321,7 @@ def main() -> int:
     touched_headers: Set[str] = set()
     loaded_patches: List[Tuple[dict, bytes]] = []
     group_counts: Dict[str, int] = {}
+    bundle_lines: List[str] = []
 
     # 1. Verify SHA-256 and static invariants for every patch
     for entry in patches:
@@ -272,6 +335,7 @@ def main() -> int:
                 f"{entry['id']}: SHA-256 mismatch (got {actual_sha}, expected {entry['patch_sha256']})"
             )
             continue
+        bundle_lines.append(f"{entry['id']}:{actual_sha}")
         raw_bytes = pfile.read_bytes()
         text = raw_bytes.decode("utf-8", errors="replace")
         touched, errs = parse_diff_files_and_check_invariants(entry, text, invariants)
@@ -295,6 +359,24 @@ def main() -> int:
         if actual_sha != src_entry["sha256"]:
             sha_errors.append(
                 f"{src_entry['id']}: SHA-256 mismatch (got {actual_sha}, expected {src_entry['sha256']})"
+            )
+            continue
+        bundle_lines.append(f"{src_entry['id']}:{actual_sha}")
+
+    # 2b. Recompute & verify manifest bundle_sha256 (and bundle_sha8) over all verified artifacts
+    if not sha_errors:
+        computed_bundle_sha = hashlib.sha256(
+            ("\n".join(bundle_lines) + "\n").encode("utf-8")
+        ).hexdigest()
+        expected_bundle_sha = manifest.get("bundle_sha256")
+        if not expected_bundle_sha or computed_bundle_sha != expected_bundle_sha:
+            sha_errors.append(
+                f"bundle_sha256 mismatch (got {computed_bundle_sha}, expected {expected_bundle_sha!r})"
+            )
+        expected_bundle_sha8 = manifest.get("bundle_sha8")
+        if expected_bundle_sha8 and computed_bundle_sha[:8] != expected_bundle_sha8:
+            sha_errors.append(
+                f"bundle_sha8 mismatch (got {computed_bundle_sha[:8]}, expected {expected_bundle_sha8!r})"
             )
 
     if sha_errors or invariant_errors:

@@ -5,8 +5,8 @@
   "sublevel_lock": 294,
   "frozen_ko_count": 136,
   "kpatch_tag": "bt10-2026.22-p161",
-  "bundle_sha256": "058eb3b5e2f1957510fe35587f0f75882473ee2a602942f3b0815a52074f11e8",
-  "bundle_sha8": "058eb3b5",
+  "bundle_sha256": "5936a86a4d095d3d9e7f26834a9eaa1464023c8eab8f6066fb33503c46e0bdd8",
+  "bundle_sha8": "5936a86a",
   "counts": {
     "tier1_lts": 150,
     "tier1_post419": 7,
@@ -69,7 +69,7 @@
       "name": "tcp_bbr3",
       "source_file": "patches/kernel-4.19/src/tcp_bbr3.c",
       "dest_relpath": "net/ipv4/tcp_bbr3.c",
-      "sha256": "1e8fa79ed7f5a29c06740cf0a72df7904a271e4a103d932a6066f8050c4ecc2d",
+      "sha256": "d2d72ec4f83aace51015e7a28057ab31fe109bf73b0d4097bf4dddb01dbb1b19",
       "upstream_ref": "google/bbr bbr-v3-2026-09-16-01 (674859761ded9f32690c7bdaf22ef585531452ed / 5dee74110da3)",
       "module_ko": "kernel/net/ipv4/tcp_bbr3.ko",
       "kconfig": "CONFIG_TCP_CONG_BBR3"
@@ -79,7 +79,7 @@
       "name": "tcp_roccet",
       "source_file": "patches/kernel-4.19/src/tcp_roccet.c",
       "dest_relpath": "net/ipv4/tcp_roccet.c",
-      "sha256": "aec6b054a94198992c0e43d95643ad5900fbbf02c8edf91c4ac9c4006330363c",
+      "sha256": "1dbe5e6a52e7adf7a938390c862a4bf7dc3d00a910b9da23ffb9f75a2e06386c",
       "upstream_ref": "torvalds/linux v7.4 (87b69755cfd30f028f8f8822a7f1ea88036f7d88) + 19764eae57946b28df024c638eeb28b803ec67ea",
       "module_ko": "kernel/net/ipv4/tcp_roccet.ko",
       "kconfig": "CONFIG_TCP_CONG_ROCCET"
@@ -2950,7 +2950,7 @@
       "id": "T1-0302",
       "group": "tier1-fq",
       "patch_file": "patches/kernel-4.19/tier1-fq/0302-sch-fq-ce-threshold-timer-slack-horizon.patch",
-      "upstream_sha": "48872c11b772/583396f4ca4d/39d010504e6b",
+      "upstream_sha": "48872c11b772/583396f4ca4d",
       "cves": [],
       "cvss": null,
       "subsystem": "net/sched",
@@ -2962,8 +2962,8 @@
         "include/uapi/linux/pkt_sched.h"
       ],
       "apply_mode": "ZERO_KABI_BACKPORT",
-      "subject": "net/sched: sch_fq: add ce_threshold, timer_slack, and horizon support",
-      "patch_sha256": "d442923be47df3b2faa908082f38712da62c8e9e2712439d6a505d19dddff404",
+      "subject": "net/sched: sch_fq: add ce_threshold and timer_slack support",
+      "patch_sha256": "c2ca6ebd781fc1b64318e4c33c222b04bf5dc5cad6b26937098a318af61fb84a",
       "enabled": true
     },
     {
@@ -2986,7 +2986,7 @@
       ],
       "apply_mode": "ZERO_KABI_HOOKS",
       "subject": "net/ipv4: add zero-offset BBRv3 rate_sample, skb_cb[72..79], and ops_ext hooks",
-      "patch_sha256": "9af30786cc97490cd46c5436ecd167716dfc825bd89559318cc0c7baacaea7e6",
+      "patch_sha256": "f845d974d8a2a85ca95d1ac27fdd6832805d14671d667ca82535d038d3d8fdf1",
       "enabled": true
     },
     {
