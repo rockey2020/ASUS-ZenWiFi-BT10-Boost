@@ -534,7 +534,8 @@ int bt10_adguard_exec(void)
 	    setenv("BT10_AGH_DIR", AGH_CREDENTIAL_DIR, 1) ||
 	    setenv("BT10_AGH_CLOCK", WORK "/clock-ready", 1) ||
 	    setenv("BT10_AGH_PROXY", state[0] == 'P' ? "1" : "0", 1) ||
-	    setenv("GOMAXPROCS", "2", 1))
+	    setenv("GOMAXPROCS", "2", 1) ||
+	    setenv("GOMEMLIMIT", "192MiB", 1))
 		return 1;
 	if (setgid(BT10_AGH_GID) == 0)
 		execl("/usr/sbin/AdGuardHome", "AdGuardHome", "-c", CONFIG, "-w", WORK,

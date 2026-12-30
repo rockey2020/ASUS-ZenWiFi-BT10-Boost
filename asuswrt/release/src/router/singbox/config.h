@@ -9,6 +9,10 @@
 #define SB_DOH_PORT 17891
 #define SB_DOH_COUNT 4
 #define SB_DOH_RESERVED(p) ((p) >= SB_DOH_PORT && (p) < SB_DOH_PORT + SB_DOH_COUNT)
+/* Orthogonal real-time UDP proxy outbound mark (bit 16 = 0x00010000), disjoint
+ * from QoS [2:0], Bandwidth Limiter [10:5], wan_direct [17], TPROXY [18], and
+ * Multi-WAN [31:20]. */
+#define BT10_SB_RT_MARK 65536
 #define SB_REQUEST_MAX 32768
 #define SB_NODE_LIMIT 32
 #define SB_BYPASS_MAX 64

@@ -1144,13 +1144,17 @@ int main(void) {{
     int mcpd_tids[] = {{ 27, 2701, 2702 }};
     mk_proc(27, "mcpd", mcpd_tids, 3);
 
+    /* Tier -10 data-plane proxy & Tier +5 polling daemons (asus-2026.23) */
+    mk_proc(28, "sing-box", NULL, 0);
+    mk_proc(29, "bt10-bhd", NULL, 0);
+    mk_proc(30, "smarthaul", NULL, 0);
+
     /* Strictly forbidden threads: MUST remain 100% untouched */
     mk_proc(1, "mcpd", NULL, 0); /* PID 1 skipped */
     mk_proc(100, "migration/0", NULL, 0);
     mk_proc(101, "irq/36-wl0", NULL, 0);
     mk_proc(102, "button", NULL, 0);
     mk_proc(103, "bcmsw_recycle", NULL, 0);
-    mk_proc(104, "sing-box", NULL, 0);
     mk_proc(105, "AdGuardHome", NULL, 0);
     mk_proc(106, "dhd0_dpc", NULL, 0);
     mk_proc(107, "ksoftirqd/", NULL, 0);
@@ -1161,7 +1165,7 @@ int main(void) {{
     mk_proc(112, "xbow_wlan__fwq", NULL, 0);
 
     bt10_tune_rt_threads();
-    assert(g_n == 20); /* 17 single-thread + 3 mcpd TIDs */
+    assert(g_n == 23); /* 17 single-thread + 3 mcpd TIDs + sing-box + bt10-bhd + smarthaul */
     assert_tuned(10, -15); assert_tuned(11, -15); assert_tuned(12, -15);
     assert_tuned(13, -14);
     assert_tuned(14, -12); assert_tuned(15, -12); assert_tuned(16, -12);
@@ -1170,9 +1174,12 @@ int main(void) {{
     assert_tuned(23, -10); assert_tuned(24, -10); assert_tuned(25, -10);
     assert_tuned(26, -5);
     assert_tuned(27, -5); assert_tuned(2701, -5); assert_tuned(2702, -5);
+    assert_tuned(28, -10);
+    assert_tuned(29, 5);
+    assert_tuned(30, 5);
 
     assert_untouched(1);
-    for (int p = 100; p <= 112; p++) assert_untouched(p);
+    for (int p = 100; p <= 112; p++) if (p != 104) assert_untouched(p);
     puts("PASS Track 2 bt10_tune_rt_threads 5-tier allowlist + TID scan + forbidden isolation");
     return 0;
 }}

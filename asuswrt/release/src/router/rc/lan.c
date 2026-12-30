@@ -699,13 +699,15 @@ static int bt10_match_prefix_digits_suffix(const char *comm, const char *prefix,
 	return strcmp(p, suffix) == 0;
 }
 
-/* Return negative CFS nice target for allowlisted Broadcom/wireless RT-prone
- * threads, or +1 when untouched (never touch migration/N, irq/N, button,
- * bcmsw_recycle, sing-box, AdGuardHome, or dhdN_dpc). */
+/* Return target CFS nice value for allowlisted Broadcom/wireless RT-prone
+ * threads and BT10 data-plane/polling daemons (sing-box -> -10, strictly below
+ * ksoftirqd -15 / bcmsw_rx -14 / wl*-kthrd -12; bt10-bhd and smarthaul -> +5),
+ * or +100 when untouched (never touch migration/N, irq/N, button,
+ * bcmsw_recycle, AdGuardHome, or dhdN_dpc). */
 static int bt10_rt_target_nice(const char *comm)
 {
 	if (!comm || !*comm)
-		return 1;
+		return 100;
 	/* Tier -15: softirq & skb_free_task */
 	if ((strncmp(comm, "ksoftirqd/", 10) == 0 && bt10_is_digits_only(comm + 10)) ||
 	    strcmp(comm, "skb_free_task") == 0)
@@ -720,19 +722,24 @@ static int bt10_rt_target_nice(const char *comm)
 	    strcmp(comm, "bcm_tcp_task") == 0 ||
 	    (strncmp(comm, "sw_gso_", 7) == 0 && bt10_is_digits_only(comm + 7)))
 		return -12;
-	/* Tier -10: WLAN scheduler, Crossbow STQ, BPM monitor, DHD RXF */
+	/* Tier -10: WLAN scheduler, Crossbow STQ, BPM monitor, DHD RXF, sing-box (CFS only, never RT) */
 	if (bt10_match_prefix_digits_suffix(comm, "wl", "-scheduler") ||
 	    bt10_match_prefix_digits_suffix(comm, "xbow_wlan_", "_stq") ||
 	    strcmp(comm, "xbow_gdx_stq") == 0 ||
 	    strcmp(comm, "bpm_monitor") == 0 ||
 	    strcmp(comm, "dhd_rxf") == 0 ||
-	    bt10_match_prefix_digits_suffix(comm, "dhd", "_rxf"))
+	    bt10_match_prefix_digits_suffix(comm, "dhd", "_rxf") ||
+	    strcmp(comm, "sing-box") == 0)
 		return -10;
 	/* Tier -5: WLAN AVS & multicast proxy */
 	if (bt10_match_prefix_digits_suffix(comm, "wl", "-avs") ||
 	    strcmp(comm, "mcpd") == 0)
 		return -5;
-	return 1;
+	/* Tier +5: periodic polling/statistics daemons */
+	if (strcmp(comm, "bt10-bhd") == 0 ||
+	    strcmp(comm, "smarthaul") == 0)
+		return 5;
+	return 100;
 }
 
 static long bt10_parse_positive_pid(const char *name)
@@ -812,7 +819,7 @@ void bt10_tune_rt_threads(void)
 		while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r'))
 			comm[--len] = '\0';
 		target_nice = bt10_rt_target_nice(comm);
-		if (target_nice >= 0)
+		if (target_nice > 19)
 			continue;
 		bt10_tune_pid_tasks(pid, target_nice);
 	}
@@ -2050,6 +2057,31 @@ static __attribute__((noinline)) void bt10_tier0_select_cc(void)
 	logmessage("bt10-tier0", "bbr3 unavailable; keeping built-in bbr");
 }
 
+#ifndef BT10_TIER0_SYSCTL_PREFIX
+#define BT10_TIER0_SYSCTL_PREFIX ""
+#endif
+
+/* Small-stack helper writing low-latency TCP and socket buffer sysctls (CAP + RE). */
+static __attribute__((noinline, unused)) void bt10_tier0_tune_lowjitter(void)
+{
+	static const struct {
+		const char *path;
+		const char *val;
+	} lowjitter_sysctls[] = {
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_autocorking", "0\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_notsent_lowat", "131072\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_thin_linear_timeouts", "1\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/rmem_max", "2097152\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/wmem_max", "2097152\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/rmem_default", "1048576\n" },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(lowjitter_sysctls) / sizeof(lowjitter_sysctls[0]); i++)
+		(void)bt10_tier0_write_file(lowjitter_sysctls[i].path, lowjitter_sysctls[i].val);
+}
+
 /* Idempotent, lock-serialized Tier 0 kernel module loader and BBRv3 default CC
  * activator (CAP + RE). Never attaches sch_cake to any interface and falls back
  * cleanly to built-in bbr without blocking start_lan(). */
@@ -2123,6 +2155,7 @@ void start_lan(void)
 	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);
 	f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);
 	bt10_init_tier0_net();
+	bt10_tier0_tune_lowjitter();
 #endif
 
 #if defined(RTCONFIG_AMAS) && defined(RTCONFIG_PSR_GUEST) && !defined(RTCONFIG_HND_ROUTER_BE_4916)

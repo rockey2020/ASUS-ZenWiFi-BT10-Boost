@@ -773,9 +773,10 @@ print("OK_EXIT_CODES")
 def test_static_security_and_version_audit():
     # VERSION & extendno
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver == "asus-2026.22", f"Expected VERSION=asus-2026.22, got {ver!r}"
+    m = re.fullmatch(r"asus-(\d{4})\.(\d+)", ver)
+    assert m and (int(m.group(1)), int(m.group(2))) >= (2026, 22), f"Expected VERSION >= asus-2026.22, got {ver!r}"
     ext = sp.check_output([sys.executable, str(TOOLS / "bt10-version.py"), "extendno"], text=True).strip()
-    assert ext == "39437-sb11410-asus-2026.22", ext
+    assert ext == f"39437-sb11410-{ver}", ext
 
     # lan.c Tier 0 static security audit
     lan = (RC / "lan.c").read_text(encoding="utf-8", errors="replace")

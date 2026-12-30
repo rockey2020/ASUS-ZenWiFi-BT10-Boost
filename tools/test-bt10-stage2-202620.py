@@ -1589,9 +1589,12 @@ int main(void) {{
     assert(strstr(r, "\\"routing_mark\\":131072"));
     assert(!strstr(r, "\\"detour\\":\\"direct\\""));
     char *p_sniff = strstr(r, "\\"action\\":\\"sniff\\"");
+    char *p_sniff2 = p_sniff ? strstr(p_sniff + 1, "\\"action\\":\\"sniff\\"") : NULL;
     char *p_res = strstr(r, "\\"action\\":\\"resolve\\"");
-    assert(p_sniff && p_res && p_sniff < p_res);
-    assert(!strstr(p_sniff + 1, "\\"action\\":\\"sniff\\"")); /* zero duplicate sniff */
+    assert(p_sniff && p_sniff2 && p_res && p_sniff < p_sniff2 && p_sniff2 < p_res);
+    assert(strstr(r, "\\"network\\":\\"tcp\\",\\"action\\":\\"sniff\\",\\"sniffer\\":[\\"http\\",\\"tls\\"],\\"timeout\\":\\"100ms\\""));
+    assert(strstr(r, "\\"network\\":\\"udp\\",\\"port\\":[443],\\"action\\":\\"sniff\\",\\"sniffer\\":[\\"quic\\"],\\"timeout\\":\\"100ms\\""));
+    assert(!strstr(p_sniff2 + 1, "\\"action\\":\\"sniff\\"")); /* exactly two narrowed sniff rules */
     free(r);
 
     /* Case 3: Regional WITHOUT custom domains (custom=[]) -> NO tproxy sniff injected (R2-P1-1)! */

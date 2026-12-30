@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -44,6 +45,7 @@
 #endif
 #define BH_SKIP_CHAIN "BT10_BH_SKIP"
 #define PERIOD 2000
+#define BH_ACCEL_HEAL_INTERVAL_US 30000000LL
 #define BH_IDLE_MIN_ROUNDS 3U
 #define BH_IDLE_BW_KBIT 512U
 #define BH_IDLE_BACKOFF_US 18000000LL
@@ -214,6 +216,7 @@ static struct link links[BH_PORTS];
 static int accel_bypass_active;
 static int accel_orig_dhd = -1;
 static int accel_orig_wl = -1;
+static int64_t accel_heal_next_us;
 
 static int valid_bh_dev(const char *dev)
 {
@@ -531,6 +534,7 @@ static void bh_accel_cleanup(void)
 			restore_err = 1;
 	}
 	accel_bypass_active = 0;
+	accel_heal_next_us = 0;
 	if (!restore_err) {
 		unlink(ACCEL_STATE);
 		accel_orig_dhd = -1;
@@ -625,6 +629,7 @@ static int bh_accel_sync(const char *flush_dev)
 			return -1;
 		}
 	}
+	accel_heal_next_us = now_us() + BH_ACCEL_HEAL_INTERVAL_US;
 	if (flush_dev && valid_bh_dev(flush_dev))
 		fc_flush_if(flush_dev);
 	return 0;
@@ -644,6 +649,7 @@ static int bh_accel_heal(void)
 		bh_accel_cleanup();
 		return 0;
 	}
+	accel_heal_next_us = now_us() + BH_ACCEL_HEAL_INTERVAL_US;
 	/* Never read /proc/pktfwd_* (PAN Panic) and never re-write pktfwd=0
 	 * periodically while active; self-heal ebtables rules/jump only. */
 	if (ebt_has_jump() && ebt_chain_intact(devs, ndev))
@@ -1435,7 +1441,7 @@ static int tick(FILE *out)
 		for (i = 0; i < n; i++) if (same(&l->port, &p[i])) break;
 		if (i == n && drop(l)) goto done;
 	}
-	if (bh_accel_heal()) {
+	if ((!accel_bypass_active || now_us() >= accel_heal_next_us) && bh_accel_heal()) {
 		syslog(LOG_WARNING, "bt10-bhd: acceleration bypass heal failed, withdrawing shaped queues");
 		if (withdraw_all_shaped("accel")) goto done;
 	}
@@ -1586,6 +1592,7 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (strcmp(argv[1], "run")) return 1;
+	(void)setpriority(PRIO_PROCESS, 0, 5);
 	/* A stalled worker may die after the shutdown deadline. Retain a
 	 * cleanup-only request even if auto was paused during shutdown. */
 	int marker = open(RECOVERY, O_CREAT|O_WRONLY|O_NOFOLLOW|O_CLOEXEC, 0600);

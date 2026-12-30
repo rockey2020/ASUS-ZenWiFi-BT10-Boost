@@ -1293,12 +1293,16 @@ def test_m5(work: Path, modes):
     assert "0x08000000" not in sb, "Legacy 0x08000000 mark still present in bt10_singbox.c!"
     assert '#define SB_MARK "0x00040000/0x00040000"' in sb
     assert '#define SB_MARK_VAL 0x00040000U' in sb
-    assert 'setenv("GOMAXPROCS", "2", 1)' in sb
-    assert "CPU_SET(" not in sb and "sched_setaffinity" not in sb and "setpriority(" not in sb
+    assert 'setenv("GOMAXPROCS", "3", 1)' in sb
+    assert 'setenv("GOGC", "200", 1)' in sb
+    assert 'setenv("GOMEMLIMIT", "192MiB", 1)' in sb
+    assert "CPU_SET(0, &mask);" in sb and "CPU_SET(1, &mask);" in sb and "CPU_SET(3, &mask);" in sb and "CPU_SET(2, &mask);" not in sb
+    assert "setpriority(PRIO_PROCESS, 0, -10)" in sb
 
-    # Verify bt10_adguard.c unpinned + nice 0 + GOMAXPROCS=2 + cache_optimistic + updated AdGuardHome.yaml
+    # Verify bt10_adguard.c unpinned + nice 0 + GOMAXPROCS=2 + GOMEMLIMIT=192MiB + cache_optimistic + updated AdGuardHome.yaml
     agh = (RC / "bt10_adguard.c").read_text(encoding="utf-8", errors="ignore")
     assert 'setenv("GOMAXPROCS", "2", 1)' in agh
+    assert 'setenv("GOMEMLIMIT", "192MiB", 1)' in agh
     assert "CPU_SET(" not in agh and "sched_setaffinity" not in agh and "setpriority(" not in agh
     assert "cache_optimistic: true" in agh
     static_yaml = (ADGUARD / "AdGuardHome.yaml").read_text(encoding="utf-8")
@@ -1571,6 +1575,7 @@ static int g_reapply_v6[8], g_reapply_mangle[8];
 static int g_srv_reapply_cnt;
 static struct sb_instance g_mock_live;
 static void srv_reapply(void) {{ g_srv_reapply_cnt++; }}
+static void sb_ready_cache_invalidate(void) {{}}
 static int file_lock(const char *name) {{ (void)name; return 1; }}
 static void file_unlock(int lock) {{ (void)lock; }}
 static int sb_read(struct sb_instance *s) {{ *s = g_mock_live; return 1; }}

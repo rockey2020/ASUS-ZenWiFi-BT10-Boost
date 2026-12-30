@@ -211,9 +211,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert share("relay")["node"] == relay and share("outbound")["node"] == node
     sp.run([cli,"render"],check=True)
     current = json.loads(runtime.read_bytes())
-    exit_node, via = current["outbounds"]
+    exit_node, via, exit_udp, via_udp = current["outbounds"]
     assert exit_node == dict(node,tag="proxy",detour="relay",domain_resolver="entry")
     assert via == dict(relay,tag="relay",domain_resolver="entry")
+    assert exit_udp == dict(node,tag="proxy-udp",detour="relay-udp",domain_resolver="entry")
+    assert via_udp == dict(relay,tag="relay-udp",domain_resolver="entry",routing_mark=65536)
     assert current["dns"]["servers"][1]["predefined"] == {
         node["server"]: ["192.0.2.1"], relay["server"]: ["192.0.2.2"]}
     assert current["route"]["final"] == "proxy"
@@ -232,7 +234,10 @@ with tempfile.TemporaryDirectory() as tmp:
     request(dict(req,outbound=masked),notify=1)
     sp.run([cli,"render"],check=True)
     assert "relay" not in request()
-    assert json.loads(runtime.read_bytes())["outbounds"] == [dict(node,tag="proxy",domain_resolver="entry")]
+    assert json.loads(runtime.read_bytes())["outbounds"] == [
+        dict(node,tag="proxy",domain_resolver="entry"),
+        dict(node,tag="proxy-udp",domain_resolver="entry",routing_mark=65536),
+    ]
     share("relay",False)
     print("PASS isolated node export, two relay and exit protocols, masked reuse, route guards and relay removal")
 
@@ -322,8 +327,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert matching[0]["inbound"]==["doh-0","doh-1","doh-2","doh-3"]
     assert [r["action"] for r in matching[1:5]]==["reject","resolve","reject","reject"]
     if any(x["type"]=="tproxy" for x in rendered["inbounds"]):
-        assert matching[5]["action"]=="sniff" and matching[5]["inbound"]=="tproxy"
-    assert [r["outbound"] for r in matching[-3:]]==["direct","proxy","direct"]
+        assert matching[5] == dict(inbound="tproxy", network="tcp", action="sniff", sniffer=["http","tls"], timeout="100ms")
+        assert matching[6] == dict(inbound="tproxy", network="udp", port=[443], action="sniff", sniffer=["quic"], timeout="100ms")
+        custom_slice = matching[7:-2]
+    else:
+        custom_slice = matching[5:-2]
+    assert [r["outbound"] for r in custom_slice] == ["direct", "proxy", "proxy-udp", "proxy", "direct"]
+    assert matching[-2:] == [
+        dict(network="udp", port=[443], action="route", outbound="proxy"),
+        dict(network="udp", action="route", outbound="proxy-udp"),
+    ]
     request(routes(2,custom=[]),False)
     request(routes(3),notify=1)  # Cached old UI only changes regions.
     assert request()["routing"]["bypass"]==[devices[12]]
@@ -346,9 +359,15 @@ with tempfile.TemporaryDirectory() as tmp:
     request(routes(2),notify=1)
     sp.run([cli,"render"],check=True)
     actual = json.loads(runtime.read_bytes())["route"]
-    assert [(r["rule_set"], r["outbound"]) for r in actual["rules"] if "rule_set" in r] == [
+    assert [(r["rule_set"], r["outbound"]) for r in actual["rules"] if "rule_set" in r and "network" not in r] == [
         ("JP","proxy-2"), ("dw-proxy","proxy"), ("CN","direct"),
         ("dw-cn","direct"), ("dw-cnip","direct"), ("ls-cn","direct")]
+    assert [(r["rule_set"], r.get("port"), r["outbound"]) for r in actual["rules"] if "rule_set" in r and r.get("network") == "udp"] == [
+        ("JP", [443], "proxy-2"), ("JP", None, "proxy-2-udp"),
+        ("dw-proxy", [443], "proxy"), ("dw-proxy", None, "proxy-udp")]
+    assert actual["rules"][-2:] == [
+        dict(network="udp", port=[443], action="route", outbound="proxy"),
+        dict(network="udp", action="route", outbound="proxy-udp")]
     assert actual["final"] == "proxy"
     request(dict(action="delete",id=2,revision=3),False)
     request(routes(3,enabled=False),notify=1)
@@ -364,9 +383,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert request()["routing"] == dict(enabled=True, fallback=-1, rules=[])
     sp.run([cli,"render"],check=True)
     clean = json.loads(runtime.read_bytes())
-    assert [(r["rule_set"],r["outbound"]) for r in clean["route"]["rules"] if "rule_set" in r] == [
+    assert [(r["rule_set"],r["outbound"]) for r in clean["route"]["rules"] if "rule_set" in r and "network" not in r] == [
         ("dw-cn","proxy"), ("dw-cnip","proxy"), ("ls-cn","proxy"), ("dw-proxy","proxy")]
     assert "proxy-2" not in {o["tag"] for o in clean["outbounds"]}
+    assert "proxy-2-udp" not in {o["tag"] for o in clean["outbounds"]}
     assert profile.read_bytes() == old_bytes
     request(dict(action="delete",id=2,revision=5))
     assert "boost" not in json.loads(profile.read_bytes())["routing"]
@@ -418,7 +438,7 @@ with tempfile.TemporaryDirectory() as tmp:
                    fallback=0),notify=1)
     sp.run([cli,"render"],check=True)
     full = json.loads(runtime.read_bytes())
-    assert len(full["outbounds"]) == 65 and len(full["route"]["rule_set"]) == 64 + 4
+    assert len(full["outbounds"]) == 129 and len(full["route"]["rule_set"]) == 64 + 4
     profile.write_text('{"nodes":[]}')
     assert request()["unreadable"] and dns_mode()==-1
     request(req,False)
@@ -490,7 +510,7 @@ with tempfile.TemporaryDirectory() as tmp:
     sp.run([EXE, "check", "-c", runtime], check=True)
     assert not any(r.get("action") == "sniff" for r in ip_cfg["route"]["rules"])
 
-    # Custom domain rules MUST keep single tproxy sniff strictly before resolve.
+    # Custom domain rules MUST inject narrowed TCP + UDP/443 tproxy sniff rules strictly before resolve.
     request(routes(34, enabled=True, fallback=-1,
                    rules=[dict(country="CN", target=0)], custom=[custom("cn.example.test", 0)]), notify=1)
     sp.run([cli, "render"], check=True)
@@ -499,5 +519,7 @@ with tempfile.TemporaryDirectory() as tmp:
     drules = dom_cfg["route"]["rules"]
     dsniff = [i for i, r in enumerate(drules) if r.get("action") == "sniff" and r.get("inbound") == "tproxy"]
     dres = [i for i, r in enumerate(drules) if r.get("action") == "resolve"]
-    assert len(dsniff) == 1 and len(dres) == 1 and dsniff[0] < dres[0], (dsniff, dres)
-    print("PASS Regional wan_direct routing_mark=131072 + no empty-custom sniff + custom-domain sniff before resolve + live run")
+    assert len(dsniff) == 2 and len(dres) == 1 and max(dsniff) < dres[0], (dsniff, dres)
+    assert drules[dsniff[0]] == dict(inbound="tproxy", network="tcp", action="sniff", sniffer=["http", "tls"], timeout="100ms")
+    assert drules[dsniff[1]] == dict(inbound="tproxy", network="udp", port=[443], action="sniff", sniffer=["quic"], timeout="100ms")
+    print("PASS Regional wan_direct routing_mark=131072 + no empty-custom sniff + narrowed custom-domain sniff before resolve + live run")

@@ -41,6 +41,24 @@ def test(root, binary):
         if via:
             expected[0]["detour"] = "relay"
             expected.append(dict(via, tag="relay", domain_resolver="entry"))
+        net = out.get("network")
+        supports_udp = out.get("type") != "http" and (
+            net is None or net == "udp" or (isinstance(net, list) and "udp" in net)
+        )
+        if supports_udp:
+            udp_out = {k: v for k, v in out.items() if k != "multiplex"}
+            udp_out["tag"] = "proxy-udp"
+            udp_out["domain_resolver"] = "entry"
+            if via:
+                udp_out["detour"] = "relay-udp"
+                udp_via = {k: v for k, v in via.items() if k != "multiplex"}
+                udp_via["tag"] = "relay-udp"
+                udp_via["domain_resolver"] = "entry"
+                udp_via["routing_mark"] = 65536
+                expected.extend([udp_out, udp_via])
+            else:
+                udp_out["routing_mark"] = 65536
+                expected.append(udp_out)
         assert config["outbounds"] == expected
         assert config["dns"]["final"] == "adguard" and len(config["dns"]["servers"]) == 2
         assert request("share", target="outbound")["node"] == out
@@ -199,9 +217,11 @@ def test(root, binary):
     assert request("share", target="relay")["node"] == source
     sp.run([cli, "render"], check=True)
     sp.run([binary, "check", "-c", runtime], check=True)
-    exit_node, via_node = json.loads(runtime.read_bytes())["outbounds"]
+    exit_node, via_node, exit_udp, via_udp = json.loads(runtime.read_bytes())["outbounds"]
     assert exit_node == dict(pair, tag="proxy", detour="relay", domain_resolver="entry")
     assert via_node == dict(source, tag="relay", domain_resolver="entry")
+    assert exit_udp == dict(pair, tag="proxy-udp", detour="relay-udp", domain_resolver="entry")
+    assert via_udp == dict(source, tag="relay-udp", domain_resolver="entry", routing_mark=65536)
     print("PASS saved relay snapshot, stale, self, nested, overlap and credential guards across check/test/save")
 
     udp = dict(v,network="udp")

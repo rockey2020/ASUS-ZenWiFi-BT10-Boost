@@ -528,6 +528,8 @@ static void listener(Json *root, const char *type, const char *ip, int port)
 	json_object_object_add(in,"listen",json_object_new_string(ip));
 	json_object_object_add(in,"listen_port",json_object_new_int(port));
 	json_object_object_add(in,"bind_interface",json_object_new_string("br0"));
+	if (!strcmp(type,"tproxy"))
+		json_object_object_add(in,"udp_timeout",json_object_new_string("3m"));
 	json_object_array_add(get(root,"inbounds"),in);
 }
 
@@ -578,10 +580,33 @@ static Json *runtime_node(Json *o)
 	return node;
 }
 
+static int outbound_supports_udp(Json *o)
+{
+	return o && strcmp(str(o,"type"),"http") != 0 && supports_network(o,"udp");
+}
+
+static int has_outbound(Json *root, const char *tag)
+{
+	Json *obs = get(root,"outbounds");
+	if (!tag || !*tag) return 0;
+	for (int i=0; i<count(obs); ++i)
+		if (!strcmp(str(json_object_array_get_idx(obs,i),"tag"),tag))
+			return 1;
+	return 0;
+}
+
+static int udp_outbound_tag(Json *root, const char *tag, char *out, size_t size)
+{
+	if (!tag || !*tag || !strcmp(tag,"direct")) return 0;
+	if (snprintf(out,size,"%s-udp",tag) >= (int)size) return 0;
+	return has_outbound(root,out);
+}
+
 static int add_pair(Json *root, Json *pair, int id, int active)
 {
-	char tag[32];
-	Json *out = runtime_node(get(pair,"outbound"));
+	char tag[32], via_tag[32], udp_tag[40], udp_via_tag[40];
+	Json *src_out = get(pair,"outbound"), *src_via = get(pair,"relay");
+	Json *out = runtime_node(src_out);
 	if (!out) return 0;
 	node_tag(tag,sizeof(tag),id,active,0);
 	json_object_object_add(out,"tag",json_object_new_string(tag));
@@ -589,22 +614,170 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 	int pinned=id==-1 && count(get(get(root,"dns"),"servers"))>1;
 	if (pinned && !literal_ip(str(out,"server")))
 		json_object_object_add(out,"domain_resolver",json_object_new_string("entry"));
-	if (get(pair,"relay")) {
-		Json *via = runtime_node(get(pair,"relay"));
+	if (src_via) {
+		Json *via = runtime_node(src_via);
 		if (!via) return 0;
-		node_tag(tag,sizeof(tag),id,active,1);
-		json_object_object_add(via,"tag",json_object_new_string(tag));
+		node_tag(via_tag,sizeof(via_tag),id,active,1);
+		json_object_object_add(via,"tag",json_object_new_string(via_tag));
 		json_object_array_add(get(root,"outbounds"),via);
-		json_object_object_add(out,"detour",json_object_new_string(tag));
+		json_object_object_add(out,"detour",json_object_new_string(via_tag));
 		if (pinned && !literal_ip(str(via,"server")))
 			json_object_object_add(via,"domain_resolver",json_object_new_string("entry"));
 		if (!pinned && !literal_ip(str(out,"server")))
 			json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
 	}
+	/* Clone an isolated, multiplex-free real-time UDP proxy channel on the
+	 * same proxy node(s) with orthogonal routing_mark=65536 (bit 16) on the
+	 * first hop (direct exit or relay-udp when detour is configured). */
+	if (outbound_supports_udp(src_out) &&
+	    snprintf(udp_tag,sizeof(udp_tag),"%s-udp",tag) < (int)sizeof(udp_tag) &&
+	    !has_outbound(root,udp_tag)) {
+		Json *udp_out = runtime_node(src_out);
+		if (!udp_out) return 0;
+		json_object_object_del(udp_out,"multiplex");
+		json_object_object_add(udp_out,"tag",json_object_new_string(udp_tag));
+		if (pinned && !literal_ip(str(udp_out,"server")))
+			json_object_object_add(udp_out,"domain_resolver",json_object_new_string("entry"));
+		if (src_via) {
+			if (snprintf(udp_via_tag,sizeof(udp_via_tag),"%s-udp",via_tag) >= (int)sizeof(udp_via_tag)) {
+				json_object_put(udp_out);
+				return 0;
+			}
+			Json *udp_via = runtime_node(src_via);
+			if (!udp_via) {
+				json_object_put(udp_out);
+				return 0;
+			}
+			json_object_object_del(udp_via,"multiplex");
+			json_object_object_add(udp_via,"tag",json_object_new_string(udp_via_tag));
+			json_object_object_add(udp_via,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
+			json_object_object_add(udp_out,"detour",json_object_new_string(udp_via_tag));
+			if (pinned && !literal_ip(str(udp_via,"server")))
+				json_object_object_add(udp_via,"domain_resolver",json_object_new_string("entry"));
+			if (!pinned && !literal_ip(str(udp_out,"server")))
+				json_object_object_add(udp_out,"domain_resolver",json_object_new_string("adguard"));
+			json_object_array_add(get(root,"outbounds"),udp_out);
+			json_object_array_add(get(root,"outbounds"),udp_via);
+		} else {
+			json_object_object_add(udp_out,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
+			json_object_array_add(get(root,"outbounds"),udp_out);
+		}
+	}
 	return 1;
 }
 
-static int set_route(Json *route, int active, int target, const char *name, const char *dir)
+static void inspect_port_list(Json *p, int *has_443, int *has_other)
+{
+	if (!p) return;
+	if (json_object_is_type(p, json_type_int)) {
+		if (json_object_get_int(p) == 443) *has_443 = 1;
+		else *has_other = 1;
+	} else if (json_object_is_type(p, json_type_array)) {
+		for (int i = 0; i < count(p); ++i) {
+			Json *el = json_object_array_get_idx(p, i);
+			if (json_object_is_type(el, json_type_int)) {
+				if (json_object_get_int(el) == 443) *has_443 = 1;
+				else *has_other = 1;
+			}
+		}
+	}
+}
+
+static void inspect_port_range(Json *pr, int *has_443, int *has_other)
+{
+	if (!pr) return;
+	int n = json_object_is_type(pr, json_type_array) ? count(pr) : 1;
+	for (int i = 0; i < n; ++i) {
+		Json *el = json_object_is_type(pr, json_type_array) ? json_object_array_get_idx(pr, i) : pr;
+		if (!el || !json_object_is_type(el, json_type_string)) continue;
+		const char *s = json_object_get_string(el);
+		const char *colon = strchr(s, ':');
+		if (!colon) continue;
+		int lo = (colon == s) ? 0 : atoi(s);
+		int hi = colon[1] ? atoi(colon + 1) : 65535;
+		if (lo <= 443 && 443 <= hi) *has_443 = 1;
+		if (lo < 443 || hi > 443) *has_other = 1;
+	}
+}
+
+/* Split any proxy-bound rule so non-443 UDP uses the same node's isolated
+ * "<tag>-udp" shadow outbound while UDP/443 (HTTP/3 QUIC bulk) and all TCP
+ * remain on "<tag>". Never uses "invert": true. Takes ownership of rule. */
+static int append_proxy_rule_split(Json *root, Json *rules, Json *rule)
+{
+	char udp_tag[40];
+	const char *out_tag = str(rule, "outbound");
+	const char *net = str(rule, "network");
+	if (!udp_outbound_tag(root, out_tag, udp_tag, sizeof(udp_tag)) ||
+	    (*net && strcmp(net, "udp") != 0)) {
+		json_object_array_add(rules, rule);
+		return 1;
+	}
+	int has_port = get(rule, "port") != NULL || get(rule, "port_range") != NULL;
+	int has_443 = 0, has_other = 0;
+	if (has_port) {
+		inspect_port_list(get(rule, "port"), &has_443, &has_other);
+		inspect_port_range(get(rule, "port_range"), &has_443, &has_other);
+		if (!has_other) {
+			json_object_array_add(rules, rule);
+			return 1;
+		}
+	}
+	if (!has_port || has_443) {
+		Json *r443 = parse(encode(rule));
+		Json *p443 = json_object_new_array();
+		if (!r443 || !p443) {
+			if (r443) json_object_put(r443);
+			if (p443) json_object_put(p443);
+			json_object_put(rule);
+			return 0;
+		}
+		json_object_array_add(p443, json_object_new_int(443));
+		json_object_object_del(r443, "port_range");
+		json_object_object_add(r443, "network", json_object_new_string("udp"));
+		json_object_object_add(r443, "port", p443);
+		json_object_object_add(r443, "outbound", json_object_new_string(out_tag));
+		json_object_array_add(rules, r443);
+	}
+	if (!strcmp(net, "udp")) {
+		json_object_object_add(rule, "outbound", json_object_new_string(udp_tag));
+		json_object_array_add(rules, rule);
+		return 1;
+	}
+	Json *rudp = parse(encode(rule));
+	if (!rudp) {
+		json_object_put(rule);
+		return 0;
+	}
+	json_object_object_add(rudp, "network", json_object_new_string("udp"));
+	json_object_object_add(rudp, "outbound", json_object_new_string(udp_tag));
+	json_object_array_add(rules, rudp);
+	json_object_array_add(rules, rule);
+	return 1;
+}
+
+static int append_final_udp_split(Json *root)
+{
+	Json *route = get(root, "route"), *rules = get(route, "rules");
+	const char *final_tag = str(route, "final");
+	char udp_tag[40];
+	if (!udp_outbound_tag(root, final_tag, udp_tag, sizeof(udp_tag)))
+		return 1;
+	Json *r443 = parse("{\"network\":\"udp\",\"port\":[443],\"action\":\"route\"}");
+	Json *rudp = parse("{\"network\":\"udp\",\"action\":\"route\"}");
+	if (!r443 || !rudp) {
+		if (r443) json_object_put(r443);
+		if (rudp) json_object_put(rudp);
+		return 0;
+	}
+	json_object_object_add(r443, "outbound", json_object_new_string(final_tag));
+	json_object_object_add(rudp, "outbound", json_object_new_string(udp_tag));
+	json_object_array_add(rules, r443);
+	json_object_array_add(rules, rudp);
+	return 1;
+}
+
+static int set_route(Json *root, Json *route, int active, int target, const char *name, const char *dir)
 {
 	char path[512],tag[32];
 	if (snprintf(path,sizeof(path),"%s/%s.srs",dir,name)>=(int)sizeof(path) || access(path,R_OK))
@@ -615,6 +788,7 @@ static int set_route(Json *route, int active, int target, const char *name, cons
 	json_object_object_add(set,"path",json_object_new_string(path));
 	json_object_array_add(get(route,"rule_set"),set);
 	Json *choice=json_object_new_object();
+	if (!choice) return 0;
 	node_tag(tag,sizeof(tag),target,active,0);
 	json_object_object_add(choice,"rule_set",json_object_new_string(name));
 	/* A custom suffix enables sniffing. Never let the newly visible name
@@ -623,8 +797,7 @@ static int set_route(Json *route, int active, int target, const char *name, cons
 		json_object_object_add(choice,"inbound",json_object_new_string("mixed"));
 	json_object_object_add(choice,"action",json_object_new_string("route"));
 	json_object_object_add(choice,"outbound",json_object_new_string(tag));
-	json_object_array_add(get(route,"rules"),choice);
-	return 1;
+	return append_proxy_rule_split(root,get(route,"rules"),choice);
 }
 
 static int is_network(const char *value)
@@ -632,13 +805,20 @@ static int is_network(const char *value)
 	return strchr(value,'/') || literal_ip(value);
 }
 
-/* Insert tproxy sniff strictly BEFORE route resolve when regional custom domain
- * rules require sniffing. Avoids duplicate sniff entries and never injects
- * sniffing when no custom domain rules are present. */
+static const char tproxy_sniff_tcp[] =
+	"{\"inbound\":\"tproxy\",\"network\":\"tcp\",\"action\":\"sniff\","
+	"\"sniffer\":[\"http\",\"tls\"],\"timeout\":\"100ms\"}";
+static const char tproxy_sniff_quic[] =
+	"{\"inbound\":\"tproxy\",\"network\":\"udp\",\"port\":[443],\"action\":\"sniff\","
+	"\"sniffer\":[\"quic\"],\"timeout\":\"100ms\"}";
+
+/* Insert narrowed tproxy sniff rules (TCP http/tls 100ms + UDP/443 quic 100ms)
+ * strictly BEFORE route resolve when regional custom domain rules require
+ * sniffing, sparing non-443 game UDP from sniff goroutine/buffer allocation. */
 static int ensure_tproxy_sniff_before_resolve(Json *route)
 {
 	Json *old = get(route, "rules");
-	Json *rules, *sniff;
+	Json *rules, *sniff_tcp, *sniff_quic;
 	int i, inserted = 0;
 
 	if (!old)
@@ -649,23 +829,27 @@ static int ensure_tproxy_sniff_before_resolve(Json *route)
 			return 1;
 	}
 	rules = json_object_new_array();
-	sniff = parse("{\"inbound\":\"tproxy\",\"action\":\"sniff\","
-	              "\"sniffer\":[\"http\",\"tls\",\"quic\"],\"timeout\":\"300ms\"}");
-	if (!rules || !sniff) {
+	sniff_tcp = parse(tproxy_sniff_tcp);
+	sniff_quic = parse(tproxy_sniff_quic);
+	if (!rules || !sniff_tcp || !sniff_quic) {
 		if (rules) json_object_put(rules);
-		if (sniff) json_object_put(sniff);
+		if (sniff_tcp) json_object_put(sniff_tcp);
+		if (sniff_quic) json_object_put(sniff_quic);
 		return 0;
 	}
 	for (i = 0; i < count(old); ++i) {
 		Json *r = json_object_array_get_idx(old, i);
 		if (!inserted && !strcmp(str(r, "action"), "resolve")) {
-			json_object_array_add(rules, sniff);
+			json_object_array_add(rules, sniff_tcp);
+			json_object_array_add(rules, sniff_quic);
 			inserted = 1;
 		}
 		json_object_array_add(rules, json_object_get(r));
 	}
-	if (!inserted)
-		json_object_array_add(rules, sniff);
+	if (!inserted) {
+		json_object_array_add(rules, sniff_tcp);
+		json_object_array_add(rules, sniff_quic);
+	}
 	json_object_object_add(route, "rules", rules);
 	return 1;
 }
@@ -683,10 +867,15 @@ static int custom_routes(Json *root, Json *profile, Json *custom, int *direct, i
 				if (!ensure_tproxy_sniff_before_resolve(route)) return 0;
 				rules = get(route, "rules");
 			} else {
-				Json *sniff=parse("{\"inbound\":\"tproxy\",\"action\":\"sniff\","
-				                  "\"sniffer\":[\"http\",\"tls\",\"quic\"],\"timeout\":\"300ms\"}");
-				if (!sniff) return 0;
-				json_object_array_add(rules,sniff);
+				Json *sniff_tcp=parse(tproxy_sniff_tcp);
+				Json *sniff_quic=parse(tproxy_sniff_quic);
+				if (!sniff_tcp || !sniff_quic) {
+					if (sniff_tcp) json_object_put(sniff_tcp);
+					if (sniff_quic) json_object_put(sniff_quic);
+					return 0;
+				}
+				json_object_array_add(rules,sniff_tcp);
+				json_object_array_add(rules,sniff_quic);
 			}
 			break;
 		}
@@ -710,7 +899,7 @@ static int custom_routes(Json *root, Json *profile, Json *custom, int *direct, i
 		}
 		json_object_object_add(rule,"action",json_object_new_string("route"));
 		json_object_object_add(rule,"outbound",json_object_new_string(proxy ? "proxy" : "direct"));
-		json_object_array_add(rules,rule);
+		if (!append_proxy_rule_split(root,rules,rule)) return 0;
 		if (!proxy) *direct=1;
 	}
 	return 1;
@@ -839,7 +1028,7 @@ static int add_routes(Json *root, Json *profile, const char *lan_ip)
 		if (!direct) return 0;
 		json_object_array_add(get(root,"outbounds"),direct);
 	}
-	if (!regional) return 1;
+	if (!regional) return append_final_udp_split(root);
 	for (int i=0; i<count(nodes); ++i) {
 		Json *node = json_object_array_get_idx(nodes,i);
 		int id = number(node,"id");
@@ -861,17 +1050,19 @@ static int add_routes(Json *root, Json *profile, const char *lan_ip)
 			const char *country=str(rule,"country");
 			int target=number(rule,"target");
 			if (!strcmp(country,"CN")) cn=target;
-			if ((target==0)==direct && !set_route(route,active,target,country,dir)) return 0;
+			if ((target==0)==direct && !set_route(root,route,active,target,country,dir)) return 0;
 		}
 		if ((cn==0)==direct) {
 			for (const char *p=SB_CN_FEEDS; *p; p=set_next(p)) {
 				char name[16];
 				snprintf(name,sizeof(name),"%.*s",(int)strcspn(p," "),p);
-				if (!set_route(route,active,cn,name,extra)) return 0;
+				if (!set_route(root,route,active,cn,name,extra)) return 0;
 			}
 		}
-		if ((fallback==0)==direct && !set_route(route,active,fallback,SB_PROXY_FEED,extra)) return 0;
+		if ((fallback==0)==direct && !set_route(root,route,active,fallback,SB_PROXY_FEED,extra)) return 0;
 	}
+	if (!append_final_udp_split(root))
+		return 0;
 	if (get(profile,"nodes") && json_object_get_boolean(get(profile,"enabled")) && needs_direct) {
 		if (!add_regional_direct_dns(root, get(policy,"custom"), cn, fallback, lan_ip))
 			return 0;

@@ -197,6 +197,40 @@ void stop_bt10_server(void)
 	}
 }
 
+static int srv_launch(char *const argv[], pid_t *out_pid)
+{
+	pid_t pid = fork();
+
+	if (pid < 0)
+		return -1;
+	if (pid > 0) {
+		if (out_pid)
+			*out_pid = pid;
+		return 0;
+	}
+	setsid();
+	{
+		sigset_t empty;
+		int sig, fd;
+		for (sig = 1; sig < _NSIG; sig++)
+			signal(sig, SIG_DFL);
+		sigemptyset(&empty);
+		sigprocmask(SIG_SETMASK, &empty, NULL);
+		if ((fd = open("/dev/null", O_RDWR)) >= 0) {
+			dup2(fd, STDIN_FILENO);
+			dup2(fd, STDOUT_FILENO);
+			dup2(fd, STDERR_FILENO);
+			if (fd > STDERR_FILENO)
+				close(fd);
+		}
+		for (fd = 3; fd < 1024; fd++)
+			close(fd);
+	}
+	setenv("GOMEMLIMIT", "128MiB", 1);
+	execv(argv[0], argv);
+	_exit(127);
+}
+
 void start_bt10_server(void)
 {
 #ifdef SB_MANAGED_CORE
@@ -219,7 +253,7 @@ void start_bt10_server(void)
 	if (!inet_ntop(AF_INET, &s.ip, ip, sizeof(ip)) ||
 	    (s.live.wan_ready && !inet_ntop(AF_INET, &s.wan, wan, sizeof(wan))) ||
 	    sb_server_render(&s.plan, ip, wan, s.wan_if) || srv_conflict(&s) ||
-	    _eval(argv, NULL, 0, &s.live.pid))
+	    srv_launch(argv, &s.live.pid))
 		goto error;
 	for (i = 0; i < 100 && !srv_ready(&s); ++i) {
 		if (waitpid(s.live.pid, NULL, WNOHANG) == s.live.pid || kill(s.live.pid, 0))
