@@ -29,7 +29,9 @@ PREAMBLE_FORBID_RE = re.compile(
     r"^(--- |\+\+\+ |@@ -|GIT binary patch$|Binary files |Index: )"
 )
 BINARY_PATCH_RE = re.compile(r"^(?:GIT binary patch\r?$|Binary files )")
-INDEX_HDR_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?$")
+INDEX_HDR_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?$", re.ASCII)
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+EXPORT_SYMBOL_RE = re.compile(r"\bEXPORT_SYMBOL(?:_GPL|_GPL_FUTURE)?\b", re.ASCII)
 HEADER_OLD_RE = re.compile(r"^--- a/([^\s]+)$")
 HEADER_NEW_RE = re.compile(r"^\+\+\+ b/([^\s]+)$")
 HUNK_HDR_RE = re.compile(
@@ -87,7 +89,69 @@ def validate_canonical_relpath(p: object) -> str:
     return p
 
 
-def check_no_symlink_escape(root_dir: Path, relpath: str) -> None:
+def is_kbuild_file(relpath: str) -> bool:
+    """Return True if relpath targets any Kbuild / Makefile / Kconfig / GNUmakefile build file."""
+    base = posixpath.basename(relpath)
+    base_low = base.lower()
+    return (
+        base in ("Makefile", "Kconfig", "Kbuild", "GNUmakefile", "makefile")
+        or base.startswith(("Makefile.", "Kconfig.", "Kbuild.", "GNUmakefile."))
+        or base_low in ("makefile", "kconfig", "kbuild", "gnumakefile")
+        or base_low.startswith(("makefile.", "kconfig.", "kbuild.", "gnumakefile."))
+    )
+
+
+def validate_sha256_hex(val: object, label: str) -> str:
+    """Validate that val is strictly a 64-char lowercase ASCII hexadecimal SHA-256 string."""
+    if not isinstance(val, str) or not SHA256_HEX_RE.fullmatch(val):
+        raise ValueError(
+            f"{label}: must be 64-char lowercase ASCII hex sha256 str, got {val!r}"
+        )
+    return val
+
+
+def strip_c_comments_and_continuations(src_text: str) -> str:
+    """Join C backslash-newline continuations and replace C // and /*...*/ comments with spaces."""
+    joined = re.sub(r"\\[ \t]*\r?\n", "", src_text)
+    out: List[str] = []
+    n = len(joined)
+    i = 0
+    while i < n:
+        ch = joined[i]
+        nxt = joined[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n:
+                if joined[i] == "*" and i + 1 < n and joined[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+            out.append(" ")
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and joined[i] != "\n":
+                i += 1
+            out.append(" ")
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = joined[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(joined[i])
+                    i += 1
+                elif c == quote:
+                    break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def check_no_symlink_escape(root_dir: Path, relpath: str, root_label: str = "kernel_dir") -> None:
     """Ensure no component of relpath under root_dir is a symlink and target stays within root_dir."""
     validate_canonical_relpath(relpath)
     real_root = os.path.realpath(str(root_dir))
@@ -97,19 +161,48 @@ def check_no_symlink_escape(root_dir: Path, relpath: str) -> None:
         if os.path.islink(prefix):
             rel_prefix = "/".join(parts[:i])
             raise ValueError(
-                f"symlink component forbidden under kernel_dir: '{rel_prefix}' -> {os.readlink(prefix)!r}"
+                f"symlink component forbidden under {root_label}: '{rel_prefix}' -> {os.readlink(prefix)!r}"
             )
     real_target = os.path.realpath(os.path.join(real_root, relpath))
     try:
         common = os.path.commonpath([real_root, real_target])
     except ValueError as exc:
         raise ValueError(
-            f"path escapes kernel_dir: '{relpath}' resolves to {real_target!r}"
+            f"path escapes {root_label}: '{relpath}' resolves to {real_target!r}"
         ) from exc
     if common != real_root or real_target == real_root:
         raise ValueError(
-            f"path escapes kernel_dir: '{relpath}' resolves to {real_target!r} outside {real_root!r}"
+            f"path escapes {root_label}: '{relpath}' resolves to {real_target!r} outside {real_root!r}"
         )
+
+
+def _find_relpath_under_root(root_dir: Path, abs_raw_path: str) -> Optional[str]:
+    """Return raw POSIX suffix of abs_raw_path under root_dir without resolving symlinks below root_dir."""
+    real_root = os.path.realpath(str(root_dir))
+    if not abs_raw_path.startswith("/"):
+        return None
+    segs = [s for s in abs_raw_path.split("/") if s and s != "."]
+    prefix = "/"
+    if os.path.realpath(prefix) == real_root:
+        return "/".join(segs)
+    for idx, seg in enumerate(segs):
+        prefix = "/" + seg if prefix == "/" else prefix + "/" + seg
+        if os.path.realpath(prefix) == real_root:
+            return "/".join(segs[idx + 1:])
+    return None
+
+
+def _check_relative_path_no_symlinks(base_dir: Path, raw_rel: str) -> None:
+    """Reject any symlink component traversed along a relative manifest path."""
+    real_base = os.path.realpath(str(base_dir))
+    raw_parts = [p for p in raw_rel.split("/") if p and p != "."]
+    cur = real_base
+    for seg in raw_parts:
+        cur = os.path.join(cur, seg)
+        if seg != ".." and os.path.islink(cur):
+            raise ValueError(
+                f"symlink component forbidden in relative manifest path: {raw_rel!r} -> {os.readlink(cur)!r}"
+            )
 
 
 def _kconfig_indent(s: str) -> int:
@@ -207,8 +300,7 @@ def parse_diff_files_and_check_invariants(
                     f"{pid}: header file '{fa}' not permitted by allowlist"
                 )
 
-        base = os.path.basename(fa)
-        if base in ("Makefile", "Kconfig") or base.startswith("Makefile.") or base.startswith("Kconfig."):
+        if is_kbuild_file(fa):
             if fa == "Makefile" or fa not in patch_allow_kbuild:
                 errors.append(
                     f"{pid}: build file '{fa}' not permitted by kbuild allowlist"
@@ -221,8 +313,8 @@ def parse_diff_files_and_check_invariants(
                 )
 
     # Strict closed-loop whitelist state machine over pure-LF lines (1:1 with git apply 0x0a).
-    forbid_export = invariants.get("forbid_export_symbol_delta", True)
-    forbid_sublevel = invariants.get("forbid_makefile_sublevel_change", True)
+    forbid_export = invariants.get("forbid_export_symbol_delta", True) is not False
+    forbid_sublevel = invariants.get("forbid_makefile_sublevel_change", True) is not False
     cur_fa = ""
     cur_fb = ""
     in_section = False
@@ -613,24 +705,74 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    if args.repo_root is not None:
-        repo_root = Path(args.repo_root).resolve()
-        manifest_path = (
-            Path(args.manifest).resolve()
-            if args.manifest
-            else (repo_root / "tools" / "bt10-kernel-patches.json")
-        )
-    elif args.manifest is not None:
-        manifest_path = Path(args.manifest).resolve()
-        if manifest_path.parent.name == "tools":
-            repo_root = manifest_path.parent.parent
-        elif (manifest_path.parent / "patches").exists() or (manifest_path.parent / "tools").exists():
-            repo_root = manifest_path.parent
+    try:
+        if args.repo_root is not None:
+            repo_root = Path(args.repo_root).resolve()
+            if args.manifest is None:
+                check_no_symlink_escape(
+                    repo_root, "tools/bt10-kernel-patches.json", root_label="repo_root"
+                )
+                manifest_path = repo_root / "tools" / "bt10-kernel-patches.json"
+            else:
+                raw_m = args.manifest
+                if not raw_m:
+                    raise ValueError("manifest path must not be empty")
+                if not os.path.isabs(raw_m):
+                    _check_relative_path_no_symlinks(repo_root, raw_m)
+                    repo_cand = os.path.join(str(repo_root), raw_m)
+                    cwd_cand = os.path.join(os.getcwd(), raw_m)
+                    if os.path.lexists(repo_cand):
+                        abs_raw_m = repo_cand
+                    else:
+                        _check_relative_path_no_symlinks(Path(os.getcwd()), raw_m)
+                        abs_raw_m = cwd_cand
+                else:
+                    abs_raw_m = raw_m
+                rel_under_repo = _find_relpath_under_root(repo_root, abs_raw_m)
+                if rel_under_repo is not None:
+                    check_no_symlink_escape(
+                        repo_root, rel_under_repo, root_label="repo_root"
+                    )
+                elif os.path.islink(os.path.normpath(abs_raw_m)):
+                    raise ValueError(
+                        f"symlink manifest forbidden: {raw_m!r} -> {os.readlink(os.path.normpath(abs_raw_m))!r}"
+                    )
+                manifest_path = Path(os.path.normpath(abs_raw_m))
+        elif args.manifest is not None:
+            raw_m = args.manifest
+            if not raw_m:
+                raise ValueError("manifest path must not be empty")
+            if not os.path.isabs(raw_m):
+                _check_relative_path_no_symlinks(Path(os.getcwd()), raw_m)
+                abs_raw_m = os.path.join(os.getcwd(), raw_m)
+            else:
+                abs_raw_m = raw_m
+            m_lex = Path(os.path.normpath(abs_raw_m))
+            if m_lex.parent.name == "tools":
+                repo_root = Path(os.path.realpath(str(m_lex.parent.parent)))
+            elif (m_lex.parent / "patches").exists() or (m_lex.parent / "tools").exists():
+                repo_root = Path(os.path.realpath(str(m_lex.parent)))
+            else:
+                repo_root = Path(os.path.realpath(str(m_lex.parent.parent)))
+            rel_under_repo = _find_relpath_under_root(repo_root, abs_raw_m)
+            if rel_under_repo is not None:
+                check_no_symlink_escape(
+                    repo_root, rel_under_repo, root_label="repo_root"
+                )
+            elif os.path.islink(os.path.normpath(abs_raw_m)):
+                raise ValueError(
+                    f"symlink manifest forbidden: {raw_m!r} -> {os.readlink(os.path.normpath(abs_raw_m))!r}"
+                )
+            manifest_path = m_lex
         else:
-            repo_root = manifest_path.parent.parent
-    else:
-        repo_root = Path(__file__).resolve().parent.parent
-        manifest_path = repo_root / "tools" / "bt10-kernel-patches.json"
+            repo_root = Path(__file__).resolve().parent.parent
+            check_no_symlink_escape(
+                repo_root, "tools/bt10-kernel-patches.json", root_label="repo_root"
+            )
+            manifest_path = repo_root / "tools" / "bt10-kernel-patches.json"
+    except ValueError as exc:
+        print(f"ERROR: manifest symlink/escape check failed: {exc}", file=sys.stderr)
+        return 1
 
     if not manifest_path.is_file():
         print(f"ERROR: manifest not found: {manifest_path}", file=sys.stderr)
@@ -646,7 +788,7 @@ def main() -> int:
             return 2
         kernel_dir = Path(args.kernel_dir).resolve()
         try:
-            check_no_symlink_escape(kernel_dir, "Makefile")
+            check_no_symlink_escape(kernel_dir, "Makefile", root_label="kernel_dir")
         except ValueError as exc:
             print(f"ERROR: kernel-dir Makefile symlink/escape check failed: {exc}", file=sys.stderr)
             return 1
@@ -654,11 +796,142 @@ def main() -> int:
             print(f"ERROR: kernel-dir missing Makefile: {kernel_dir}", file=sys.stderr)
             return 2
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    sublevel_lock = int(manifest["sublevel_lock"])
-    invariants = manifest["invariants"]
-    patches = [p for p in manifest["patches"] if p.get("enabled", True)]
-    tier0_sources = manifest.get("tier0_sources", [])
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"ERROR: failed to parse manifest JSON: {exc}", file=sys.stderr)
+        return 1
+
+    if not isinstance(manifest, dict):
+        print("ERROR: manifest top-level JSON must be an object", file=sys.stderr)
+        return 1
+
+    invariant_errors: List[str] = []
+    sha_errors: List[str] = []
+
+    # 0a. Validate top-level manifest metadata strictly (type-safe, reject bool as int)
+    raw_sublevel = manifest.get("sublevel_lock")
+    if type(raw_sublevel) is not int or raw_sublevel != 294:
+        invariant_errors.append(
+            f"manifest 'sublevel_lock' must be int 294, got {raw_sublevel!r} ({type(raw_sublevel).__name__})"
+        )
+        sublevel_lock = 294
+    else:
+        sublevel_lock = raw_sublevel
+
+    invariants = manifest.get("invariants")
+    if not isinstance(invariants, dict):
+        invariant_errors.append("manifest 'invariants' must be an object")
+        invariants = {}
+
+    for bool_key in ("forbid_export_symbol_delta", "forbid_makefile_sublevel_change"):
+        if bool_key in invariants and type(invariants[bool_key]) is not bool:
+            invariant_errors.append(
+                f"manifest invariants.{bool_key} must be bool, got {invariants[bool_key]!r}"
+            )
+    forbid_export_tier0 = (
+        invariants["forbid_export_symbol_delta"]
+        if type(invariants.get("forbid_export_symbol_delta")) is bool
+        else True
+    )
+
+    raw_patches = manifest.get("patches")
+    if not isinstance(raw_patches, list):
+        invariant_errors.append("manifest 'patches' must be a list")
+        raw_patches = []
+
+    patches: List[dict] = []
+    seen_patch_ids: Set[str] = set()
+    seen_patch_files: Set[str] = set()
+    for idx, entry in enumerate(raw_patches):
+        if not isinstance(entry, dict):
+            invariant_errors.append(f"manifest patches[{idx}] must be an object")
+            continue
+        eid = entry.get("id")
+        if not isinstance(eid, str) or not eid:
+            invariant_errors.append(f"manifest patches[{idx}] 'id' must be non-empty str")
+        elif eid in seen_patch_ids:
+            invariant_errors.append(f"manifest duplicate patch id: {eid!r}")
+        else:
+            seen_patch_ids.add(eid)
+        pf_val = entry.get("patch_file")
+        if isinstance(pf_val, str) and pf_val:
+            if pf_val in seen_patch_files:
+                invariant_errors.append(
+                    f"{eid if isinstance(eid, str) and eid else f'patches[{idx}]'}: duplicate patch_file: {pf_val!r}"
+                )
+            else:
+                seen_patch_files.add(pf_val)
+        if "enabled" in entry and type(entry["enabled"]) is not bool:
+            invariant_errors.append(
+                f"{eid if isinstance(eid, str) and eid else f'patches[{idx}]'}: 'enabled' must be bool"
+            )
+            continue
+        if entry.get("enabled", True):
+            patches.append(entry)
+
+    tier0_sources_raw = manifest.get("tier0_sources", [])
+    if not isinstance(tier0_sources_raw, list):
+        invariant_errors.append("manifest 'tier0_sources' must be a list")
+        tier0_sources: List[dict] = []
+    else:
+        tier0_sources = []
+        for idx, se in enumerate(tier0_sources_raw):
+            if not isinstance(se, dict):
+                invariant_errors.append(f"manifest tier0_sources[{idx}] must be an object")
+                continue
+            tier0_sources.append(se)
+
+    has_total_patches_meta = False
+    if "counts" in manifest:
+        counts_obj = manifest["counts"]
+        if not isinstance(counts_obj, dict):
+            invariant_errors.append("manifest 'counts' must be an object")
+        else:
+            has_total_patches_meta = True
+            cnt_tp = counts_obj.get("total_patches")
+            if type(cnt_tp) is not int or cnt_tp != len(patches):
+                invariant_errors.append(
+                    f"manifest counts.total_patches must be int == {len(patches)}, "
+                    f"got {cnt_tp!r} ({type(cnt_tp).__name__})"
+                )
+            if "tier0_sources" in counts_obj:
+                cnt_t0 = counts_obj["tier0_sources"]
+                if type(cnt_t0) is not int or cnt_t0 != len(tier0_sources):
+                    invariant_errors.append(
+                        f"manifest counts.tier0_sources must be int == {len(tier0_sources)}, "
+                        f"got {cnt_t0!r} ({type(cnt_t0).__name__})"
+                    )
+    if "total_patches" in manifest:
+        has_total_patches_meta = True
+        top_tp = manifest["total_patches"]
+        if type(top_tp) is not int or top_tp != len(patches):
+            invariant_errors.append(
+                f"manifest total_patches must be int == {len(patches)}, "
+                f"got {top_tp!r} ({type(top_tp).__name__})"
+            )
+    if not has_total_patches_meta:
+        invariant_errors.append(
+            "manifest missing required integer 'counts.total_patches' or 'total_patches'"
+        )
+
+    raw_bundle_sha256 = manifest.get("bundle_sha256")
+    bundle_sha256_valid = False
+    try:
+        validate_sha256_hex(raw_bundle_sha256, "manifest.bundle_sha256")
+        bundle_sha256_valid = True
+    except ValueError as exc:
+        sha_errors.append(str(exc))
+
+    raw_bundle_sha8 = manifest.get("bundle_sha8")
+    if not isinstance(raw_bundle_sha8, str) or len(raw_bundle_sha8) != 8:
+        sha_errors.append(
+            f"manifest.bundle_sha8 must be 8-char str, got {raw_bundle_sha8!r}"
+        )
+    elif bundle_sha256_valid and raw_bundle_sha8 != raw_bundle_sha256[:8]:
+        sha_errors.append(
+            f"manifest.bundle_sha8 mismatch (got {raw_bundle_sha8!r}, expected {raw_bundle_sha256[:8]!r})"
+        )
 
     # Pre-check kernel Makefile sublevel lock (skipped in --verify-manifest-only mode)
     if not args.verify_manifest_only:
@@ -668,30 +941,49 @@ def main() -> int:
             print(f"ERROR: pre-apply kernel Makefile lock failed: {mf_errs}", file=sys.stderr)
             return 1
 
-    invariant_errors: List[str] = []
-    sha_errors: List[str] = []
+    patch_touched_files: Set[str] = set()
+    all_declared_patch_files: Set[str] = set()
     all_touched_files: Set[str] = set()
     touched_headers: Set[str] = set()
     loaded_patches: List[Tuple[dict, bytes]] = []
+    loaded_tier0_sources: List[Tuple[dict, bytes]] = []
     group_counts: Dict[str, int] = {}
     bundle_lines: List[str] = []
 
-    # 0. Validate manifest invariants path entries
+    # 0b. Validate manifest invariants field types and path entries
+    for list_field in ("allow_headers", "forbid_files", "forbid_m_module_prefixes"):
+        if list_field in invariants:
+            val = invariants[list_field]
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                invariant_errors.append(
+                    f"invariants.{list_field} must be a list of str"
+                )
     for field in ("allow_headers", "forbid_files"):
-        for item in invariants.get(field, []):
-            try:
-                validate_canonical_relpath(item)
-            except ValueError as exc:
-                invariant_errors.append(f"invariants.{field}: {exc}")
+        items = invariants.get(field, [])
+        if isinstance(items, list):
+            for item in items:
+                try:
+                    validate_canonical_relpath(item)
+                except ValueError as exc:
+                    invariant_errors.append(f"invariants.{field}: {exc}")
     for map_field in ("header_allowlist_by_patch_id", "kbuild_allowlist_by_patch_id"):
-        for map_pid, path_list in invariants.get(map_field, {}).items():
+        mobj = invariants.get(map_field, {})
+        if not isinstance(mobj, dict):
+            invariant_errors.append(f"invariants.{map_field} must be an object")
+            continue
+        for map_pid, path_list in mobj.items():
+            if not isinstance(path_list, list):
+                invariant_errors.append(
+                    f"invariants.{map_field}[{map_pid}] must be a list"
+                )
+                continue
             for item in path_list:
                 try:
                     validate_canonical_relpath(item)
                 except ValueError as exc:
                     invariant_errors.append(f"invariants.{map_field}[{map_pid}]: {exc}")
 
-    # 1. Verify canonical paths, SHA-256, and static invariants for every patch
+    # 1. Verify canonical paths, repo_root symlink defense, SHA-256, and static invariants for every patch
     for entry in patches:
         eid = entry.get("id", "<unknown>")
         declared_files = entry.get("files")
@@ -702,6 +994,7 @@ def main() -> int:
                 for df in declared_files:
                     try:
                         validate_canonical_relpath(df)
+                        all_declared_patch_files.add(df)
                     except ValueError as exc:
                         invariant_errors.append(f"{eid}: manifest 'files' invalid: {exc}")
 
@@ -718,18 +1011,39 @@ def main() -> int:
                 invariant_errors.append(f"{eid}: manifest 'patch' invalid: {exc}")
                 continue
 
+        expected_psha = entry.get("patch_sha256")
+        psha_valid = False
+        try:
+            validate_sha256_hex(expected_psha, f"{eid}.patch_sha256")
+            psha_valid = True
+        except ValueError as exc:
+            sha_errors.append(str(exc))
+        if "sha256" in entry and entry["sha256"] is not None:
+            try:
+                validate_sha256_hex(entry["sha256"], f"{eid}.sha256")
+            except ValueError as exc:
+                sha_errors.append(str(exc))
+
+        try:
+            check_no_symlink_escape(repo_root, pfile_rel, root_label="repo_root")
+        except ValueError as exc:
+            invariant_errors.append(f"{eid}: patch_file symlink/escape check failed: {exc}")
+            continue
+
         pfile = repo_root / pfile_rel
         if not pfile.is_file():
             sha_errors.append(f"{eid}: missing patch file {pfile_rel}")
             continue
-        actual_sha = sha256_file(pfile)
-        if actual_sha != entry["patch_sha256"]:
+        raw_bytes = pfile.read_bytes()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if not psha_valid:
+            continue
+        if actual_sha != expected_psha:
             sha_errors.append(
-                f"{eid}: SHA-256 mismatch (got {actual_sha}, expected {entry['patch_sha256']})"
+                f"{eid}: SHA-256 mismatch (got {actual_sha}, expected {expected_psha})"
             )
             continue
         bundle_lines.append(f"{eid}:{actual_sha}")
-        raw_bytes = pfile.read_bytes()
         try:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -741,6 +1055,7 @@ def main() -> int:
         if errs:
             invariant_errors.extend(errs)
         for tf in touched:
+            patch_touched_files.add(tf)
             all_touched_files.add(tf)
             if tf.endswith(".h"):
                 touched_headers.add(tf)
@@ -748,36 +1063,166 @@ def main() -> int:
         group_counts[grp] = group_counts.get(grp, 0) + 1
         loaded_patches.append((entry, raw_bytes))
 
-    # 2. Verify canonical paths and SHA-256 for Tier 0 standalone C sources
-    for src_entry in tier0_sources:
-        sid = src_entry.get("id", "<unknown>")
+    # 2. Verify canonical paths, KABI static invariants, repo_root symlink defense,
+    #    SHA-256, UTF-8/control chars, and EXPORT_SYMBOL dual-check for Tier 0 C sources
+    forbid_files_set: Set[str] = set(invariants.get("forbid_files", []))
+    forbid_m_prefixes_list: List[str] = invariants.get("forbid_m_module_prefixes", [])
+    seen_tier0_ids: Set[str] = set()
+    seen_tier0_sources: Set[str] = set()
+    seen_tier0_dests: Set[str] = set()
+    seen_tier0_kos: Set[str] = set()
+
+    for idx, src_entry in enumerate(tier0_sources):
+        raw_sid = src_entry.get("id")
+        if not isinstance(raw_sid, str) or not raw_sid:
+            sid = f"tier0_sources[{idx}]"
+            invariant_errors.append(f"{sid}: manifest tier0_sources 'id' must be non-empty str")
+        else:
+            sid = raw_sid
+            if sid in seen_tier0_ids or sid in seen_patch_ids:
+                invariant_errors.append(f"{sid}: duplicate tier0_sources id")
+            else:
+                seen_tier0_ids.add(sid)
+
         src_path_ok = True
-        for req_key in ("source_file", "dest_relpath"):
-            try:
-                validate_canonical_relpath(src_entry.get(req_key))
-            except ValueError as exc:
-                invariant_errors.append(f"{sid}: manifest tier0_sources '{req_key}' invalid: {exc}")
-                if req_key == "source_file":
-                    src_path_ok = False
-        for opt_key in ("module_ko", "src", "dst", "dest", "target"):
+        dest_path_ok = True
+
+        src_rel = src_entry.get("source_file")
+        try:
+            validate_canonical_relpath(src_rel)
+        except ValueError as exc:
+            invariant_errors.append(f"{sid}: manifest tier0_sources 'source_file' invalid: {exc}")
+            src_path_ok = False
+        else:
+            if src_rel in seen_tier0_sources:
+                invariant_errors.append(
+                    f"{sid}: duplicate tier0_sources source_file: {src_rel!r}"
+                )
+            else:
+                seen_tier0_sources.add(src_rel)
+
+        dest_rel = src_entry.get("dest_relpath")
+        try:
+            validate_canonical_relpath(dest_rel)
+        except ValueError as exc:
+            invariant_errors.append(f"{sid}: manifest tier0_sources 'dest_relpath' invalid: {exc}")
+            dest_path_ok = False
+        else:
+            if dest_rel in seen_tier0_dests:
+                invariant_errors.append(
+                    f"{sid}: duplicate tier0_sources dest_relpath: {dest_rel!r}"
+                )
+            else:
+                seen_tier0_dests.add(dest_rel)
+
+        mod_ko = src_entry.get("module_ko")
+        try:
+            validate_canonical_relpath(mod_ko)
+        except ValueError as exc:
+            invariant_errors.append(f"{sid}: manifest tier0_sources 'module_ko' invalid: {exc}")
+        else:
+            if mod_ko in seen_tier0_kos:
+                invariant_errors.append(
+                    f"{sid}: duplicate tier0_sources module_ko: {mod_ko!r}"
+                )
+            else:
+                seen_tier0_kos.add(mod_ko)
+
+        for opt_key in ("src", "dst", "dest", "target"):
             if opt_key in src_entry and src_entry[opt_key] is not None:
                 try:
                     validate_canonical_relpath(src_entry[opt_key])
                 except ValueError as exc:
                     invariant_errors.append(f"{sid}: manifest tier0_sources '{opt_key}' invalid: {exc}")
+
+        if dest_path_ok:
+            if dest_rel in forbid_files_set:
+                invariant_errors.append(
+                    f"{sid}: tier0_sources dest_relpath targets forbidden file: {dest_rel}"
+                )
+            if is_kbuild_file(dest_rel):
+                invariant_errors.append(
+                    f"{sid}: tier0_sources dest_relpath targets kbuild file (forbidden): {dest_rel}"
+                )
+            if dest_rel.endswith(".h") or dest_rel.startswith("include/") or "/include/" in dest_rel:
+                invariant_errors.append(
+                    f"{sid}: tier0_sources dest_relpath targets header path (forbidden): {dest_rel}"
+                )
+            if not dest_rel.endswith(".c"):
+                invariant_errors.append(
+                    f"{sid}: tier0_sources dest_relpath must end with '.c': {dest_rel}"
+                )
+            for pref in forbid_m_prefixes_list:
+                if dest_rel == pref or dest_rel.startswith(pref):
+                    invariant_errors.append(
+                        f"{sid}: tier0_sources dest_relpath targets frozen =m module prefix (forbidden): {dest_rel}"
+                    )
+            if dest_rel in patch_touched_files or dest_rel in all_declared_patch_files:
+                invariant_errors.append(
+                    f"{sid}: tier0_sources dest_relpath overlaps with patch-modified file: {dest_rel}"
+                )
+            all_touched_files.add(dest_rel)
+
+        expected_ssha = src_entry.get("sha256")
+        ssha_valid = False
+        try:
+            validate_sha256_hex(expected_ssha, f"{sid}.sha256")
+            ssha_valid = True
+        except ValueError as exc:
+            sha_errors.append(str(exc))
+
         if not src_path_ok:
             continue
-        sfile = repo_root / src_entry["source_file"]
+
+        try:
+            check_no_symlink_escape(repo_root, src_rel, root_label="repo_root")
+        except ValueError as exc:
+            invariant_errors.append(f"{sid}: source_file symlink/escape check failed: {exc}")
+            continue
+
+        sfile = repo_root / src_rel
         if not sfile.is_file():
-            sha_errors.append(f"{sid}: missing source {src_entry['source_file']}")
+            sha_errors.append(f"{sid}: missing source {src_rel}")
             continue
-        actual_sha = sha256_file(sfile)
-        if actual_sha != src_entry["sha256"]:
+        raw_src_bytes = sfile.read_bytes()
+        actual_sha = hashlib.sha256(raw_src_bytes).hexdigest()
+        if ssha_valid and actual_sha != expected_ssha:
             sha_errors.append(
-                f"{sid}: SHA-256 mismatch (got {actual_sha}, expected {src_entry['sha256']})"
+                f"{sid}: SHA-256 mismatch (got {actual_sha}, expected {expected_ssha})"
             )
-            continue
-        bundle_lines.append(f"{sid}:{actual_sha}")
+
+        try:
+            src_text = raw_src_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            invariant_errors.append(
+                f"{sid} ({src_rel}): invalid UTF-8 encoding in tier0 source: {exc}"
+            )
+            src_text = None
+
+        if src_text is not None:
+            bad_ctrls = sorted({m.group(0) for m in FORBIDDEN_CTRL_RE.finditer(src_text)})
+            if bad_ctrls:
+                invariant_errors.append(
+                    f"{sid} ({src_rel}): forbidden control/non-LF character(s) in tier0 source: "
+                    f"{[repr(c) for c in bad_ctrls]}"
+                )
+            if BARE_CR_RE.search(src_text):
+                invariant_errors.append(
+                    f"{sid} ({src_rel}): forbidden bare CR ('\\r') in tier0 source"
+                )
+            if forbid_export_tier0:
+                raw_exp = EXPORT_SYMBOL_RE.search(src_text)
+                stripped_src = strip_c_comments_and_continuations(src_text)
+                stripped_exp = EXPORT_SYMBOL_RE.search(stripped_src)
+                if raw_exp or stripped_exp:
+                    hit = raw_exp.group(0) if raw_exp else stripped_exp.group(0)
+                    invariant_errors.append(
+                        f"{sid} ({src_rel}): forbidden {hit} in tier0 source (EXPORT_SYMBOL delta forbidden)"
+                    )
+
+        if ssha_valid and actual_sha == expected_ssha:
+            bundle_lines.append(f"{sid}:{actual_sha}")
+            loaded_tier0_sources.append((src_entry, raw_src_bytes))
 
     # 2b. Recompute & verify manifest bundle_sha256 (and bundle_sha8) over all verified artifacts
     if not sha_errors and not invariant_errors:
@@ -827,7 +1272,8 @@ def main() -> int:
 
     assert kernel_dir is not None
 
-    # 2c. Symlink escape pre-check across all patch targets and tier0_sources destinations
+    # 2c. Symlink escape pre-check across all patch targets and tier0_sources destinations,
+    #     plus no-overwrite check for tier0_sources destinations.
     symlink_errors: List[str] = []
     target_paths_to_check: Set[str] = set(all_touched_files)
     target_paths_to_check.add("Makefile")
@@ -835,9 +1281,27 @@ def main() -> int:
         target_paths_to_check.add(src_entry["dest_relpath"])
     for rel in sorted(target_paths_to_check):
         try:
-            check_no_symlink_escape(kernel_dir, rel)
+            check_no_symlink_escape(kernel_dir, rel, root_label="kernel_dir")
         except ValueError as exc:
             symlink_errors.append(f"kernel_dir target '{rel}': {exc}")
+    real_kdir = os.path.realpath(str(kernel_dir))
+    for src_entry in tier0_sources:
+        dest_rel = src_entry["dest_relpath"]
+        dest_parts = dest_rel.split("/")
+        for i in range(1, len(dest_parts)):
+            anc_abs = os.path.join(real_kdir, *dest_parts[:i])
+            if os.path.lexists(anc_abs) and not os.path.isdir(anc_abs):
+                symlink_errors.append(
+                    f"{src_entry['id']}: tier0_sources destination parent is not a directory: "
+                    f"'{'/'.join(dest_parts[:i])}'"
+                )
+                break
+        dest_abs = os.path.join(real_kdir, dest_rel)
+        if os.path.lexists(dest_abs):
+            symlink_errors.append(
+                f"{src_entry['id']}: tier0_sources destination already exists in kernel_dir "
+                f"(overwrite forbidden): '{dest_rel}'"
+            )
     if symlink_errors:
         for e in symlink_errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -850,7 +1314,7 @@ def main() -> int:
     if args.check_only:
         with tempfile.TemporaryDirectory(prefix="bt10_patch_chk_") as tmpdir:
             tmp_path = Path(tmpdir)
-            missing_targets = copy_touched_subset(kernel_dir, tmp_path, all_touched_files)
+            missing_targets = copy_touched_subset(kernel_dir, tmp_path, patch_touched_files)
             if missing_targets:
                 print(
                     f"ERROR: kernel-dir missing target files: {missing_targets}",
@@ -884,16 +1348,43 @@ def main() -> int:
             applied_count += 1
 
         if not apply_failures:
-            for src_entry in tier0_sources:
+            for src_entry, raw_src_bytes in loaded_tier0_sources:
                 try:
-                    check_no_symlink_escape(kernel_dir, src_entry["dest_relpath"])
+                    check_no_symlink_escape(
+                        repo_root, src_entry["source_file"], root_label="repo_root"
+                    )
+                    check_no_symlink_escape(
+                        kernel_dir, src_entry["dest_relpath"], root_label="kernel_dir"
+                    )
                 except ValueError as exc:
                     apply_failures.append(f"{src_entry['id']}: {exc}")
                     break
-                sfile = repo_root / src_entry["source_file"]
-                dfile = kernel_dir / src_entry["dest_relpath"]
+                dfile = Path(real_kdir) / src_entry["dest_relpath"]
+                if os.path.lexists(str(dfile)):
+                    apply_failures.append(
+                        f"{src_entry['id']}: tier0_sources destination already exists "
+                        f"(overwrite forbidden): {src_entry['dest_relpath']}"
+                    )
+                    break
                 dfile.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(sfile, dfile)
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                if hasattr(os, "O_NOFOLLOW"):
+                    open_flags |= os.O_NOFOLLOW
+                try:
+                    fd = os.open(str(dfile), open_flags, 0o644)
+                except OSError as exc:
+                    apply_failures.append(
+                        f"{src_entry['id']}: atomic create failed for {src_entry['dest_relpath']}: {exc}"
+                    )
+                    break
+                try:
+                    with os.fdopen(fd, "wb") as out_fh:
+                        out_fh.write(raw_src_bytes)
+                except OSError as exc:
+                    apply_failures.append(
+                        f"{src_entry['id']}: write failed for {src_entry['dest_relpath']}: {exc}"
+                    )
+                    break
                 if sha256_file(dfile) != src_entry["sha256"]:
                     apply_failures.append(
                         f"{src_entry['id']}: post-copy SHA-256 verification failed"

@@ -22,6 +22,11 @@ Covers:
      (P2-R4-1), canonical relative path grammar, pure-ASCII [0-9] hunk headers,
      manifest path validation, kernel_dir symlink escape defenses (P2-R4-2), and
      word-boundary CONFIG_TCP_CONG_BBR protection across verify/check/apply modes.
+  9. Stage R5-BE regressions (Suite 11): tier0_sources full KABI static invariants,
+     EXPORT_SYMBOL dual-check & no-overwrite guard (P2-R5-1), complete kbuild filename
+     set (Kbuild*/GNUmakefile/makefile, P2-R5-2), tightened INDEX_HDR_RE 100644|100755,
+     repo_root symlink escape checks (including macOS /tmp external manifest compatibility),
+     and manifest top-level metadata hardening across verify/check/apply modes.
 """
 
 import hashlib
@@ -135,12 +140,14 @@ def test_apply_script_negatives(work: Path):
             "kpatch_tag": "bt10-test",
             "bundle_sha256": bundle_sha,
             "bundle_sha8": bundle_sha[:8],
+            "counts": {"total_patches": 1, "tier0_sources": 1},
             "invariants": base_manifest["invariants"],
             "tier0_sources": [
                 {
                     "id": "S-1",
                     "source_file": "src/tier0_demo.c",
                     "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
                     "sha256": effective_src_sha,
                 }
             ],
@@ -896,12 +903,14 @@ def test_r2_patch_applier_bypass_defenses(work: Path):
             "kpatch_tag": "bt10-r2-test",
             "bundle_sha256": bsha,
             "bundle_sha8": bsha[:8],
+            "counts": {"total_patches": 1, "tier0_sources": 1},
             "invariants": base_manifest["invariants"],
             "tier0_sources": [
                 {
                     "id": "S-1",
                     "source_file": "src/tier0_demo.c",
                     "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
                     "sha256": src_sha,
                 }
             ],
@@ -1128,12 +1137,14 @@ def test_r3_patch_applier_lf_and_whitelist(work: Path):
             "kpatch_tag": "bt10-r3-test",
             "bundle_sha256": bsha,
             "bundle_sha8": bsha[:8],
+            "counts": {"total_patches": 1, "tier0_sources": 1},
             "invariants": base_manifest["invariants"],
             "tier0_sources": [
                 {
                     "id": "S-1",
                     "source_file": "src/tier0_demo.c",
                     "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
                     "sha256": src_sha,
                 }
             ],
@@ -1588,6 +1599,7 @@ def test_r4_patch_applier_path_grammar_and_symlinks(work: Path):
                     "id": "S-1",
                     "source_file": "src/tier0_demo.c",
                     "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
                     "sha256": src_sha,
                 }
             ]
@@ -1602,6 +1614,10 @@ def test_r4_patch_applier_path_grammar_and_symlinks(work: Path):
             "kpatch_tag": "bt10-r4-test",
             "bundle_sha256": bsha,
             "bundle_sha8": bsha[:8],
+            "counts": {
+                "total_patches": sum(1 for p in patch_entries if p.get("enabled", True)),
+                "tier0_sources": len(tier0_entries),
+            },
             "invariants": base_manifest["invariants"],
             "tier0_sources": tier0_entries,
             "patches": patch_entries,
@@ -1840,6 +1856,7 @@ def test_r4_patch_applier_path_grammar_and_symlinks(work: Path):
                     "id": "S-1",
                     "source_file": bad_src,
                     "dest_relpath": bad_dest,
+                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
                     "sha256": src_sha,
                 }
             ],
@@ -2033,6 +2050,793 @@ def test_r4_patch_applier_path_grammar_and_symlinks(work: Path):
     )
 
 
+def test_r5_ultimate_static_guards(work: Path):
+    """P2-R5-1 + P2-R5-2 + §2.3 (Suite 11): Full KABI static invariants, EXPORT_SYMBOL
+    dual-check & no-overwrite guard on tier0_sources[], complete kbuild filename set
+    (Kbuild*/GNUmakefile/makefile), INDEX_HDR_RE 100644|100755 tightening, repo_root
+    symlink escape validation (plus macOS /tmp external manifest compatibility), and
+    manifest top-level metadata hardening across --verify-manifest-only, --check-only,
+    and isolated real apply modes."""
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    applier_src = applier_path.read_text(encoding="utf-8")
+    assert "splitlines" not in applier_src, "splitlines() must not appear in apply-bt10-kernel-patches.py"
+    assert r"\d" not in applier_src, "Unicode \\d regex escape must not appear in apply-bt10-kernel-patches.py"
+
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+
+    repo = work / "r5_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    (repo / "tools").mkdir(parents=True)
+
+    valid_src_text = "/* r5 clean tier0 source */\nstatic int r5_demo(void) { return 0; }\n"
+    src_a = repo / "src/tier0_a.c"
+    src_b = repo / "src/tier0_b.c"
+    src_a.write_text(valid_src_text, encoding="utf-8")
+    src_b.write_text("/* r5 clean tier0 source b */\nstatic int r5_demo_b(void) { return 1; }\n", encoding="utf-8")
+    src_a_sha = hashlib.sha256(src_a.read_bytes()).hexdigest()
+    src_b_sha = hashlib.sha256(src_b.read_bytes()).hexdigest()
+
+    demo_orig = "int demo(void)\n{\n\treturn 0;\n}\n"
+    demo2_orig = "int demo2(void)\n{\n\treturn 2;\n}\n"
+    demo3_orig = "int demo3(void)\n{\n\treturn 3;\n}\n"
+    existing_base_orig = "/* baseline existing file must never be overwritten */\nint base_fn(void) { return 42; }\n"
+    makefile_orig = "# SPDX-License-Identifier: GPL-2.0\nVERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n"
+    kbuild_orig = "# kbuild stub\n"
+    skbuff_orig = "struct sk_buff { int a; };\n"
+    bbr_orig = "int bbr_orig(void) { return 0; }\n"
+    cake_orig = "int cake_orig(void) { return 0; }\n"
+    tun_orig = "int tun_orig(void) { return 0; }\n"
+
+    kdir_seq = 0
+
+    def make_kdir(tag: str) -> Path:
+        nonlocal kdir_seq
+        kdir_seq += 1
+        kd = work / f"r5_kdir_{kdir_seq:03d}_{tag}"
+        for sub in ("net/ipv4", "net/sched", "drivers/net", "include/linux", "include/net", "scripts"):
+            (kd / sub).mkdir(parents=True, exist_ok=True)
+        (kd / "Makefile").write_text(makefile_orig, encoding="utf-8")
+        (kd / "Kbuild").write_text(kbuild_orig, encoding="utf-8")
+        (kd / "GNUmakefile").write_text(kbuild_orig, encoding="utf-8")
+        (kd / "scripts/Kbuild.include").write_text(kbuild_orig, encoding="utf-8")
+        (kd / "net/ipv4/Kbuild").write_text(kbuild_orig, encoding="utf-8")
+        (kd / "net/ipv4/makefile").write_text(kbuild_orig, encoding="utf-8")
+        (kd / "net/ipv4/gnumakefile.ext").write_text(kbuild_orig, encoding="utf-8")
+        (kd / "net/ipv4/demo.c").write_text(demo_orig, encoding="utf-8")
+        (kd / "net/ipv4/demo2.c").write_text(demo2_orig, encoding="utf-8")
+        (kd / "net/ipv4/demo3.c").write_text(demo3_orig, encoding="utf-8")
+        (kd / "net/ipv4/existing_base.c").write_text(existing_base_orig, encoding="utf-8")
+        (kd / "include/linux/skbuff.h").write_text(skbuff_orig, encoding="utf-8")
+        (kd / "net/ipv4/tcp_bbr.c").write_text(bbr_orig, encoding="utf-8")
+        (kd / "net/sched/sch_cake.c").write_text(cake_orig, encoding="utf-8")
+        (kd / "drivers/net/tun.c").write_text(tun_orig, encoding="utf-8")
+        return kd
+
+    def assert_kdir_clean(kd: Path):
+        for rel, expected in (
+            ("Makefile", makefile_orig),
+            ("net/ipv4/demo.c", demo_orig),
+            ("net/ipv4/demo2.c", demo2_orig),
+            ("net/ipv4/demo3.c", demo3_orig),
+            ("net/ipv4/existing_base.c", existing_base_orig),
+            ("Kbuild", kbuild_orig),
+            ("GNUmakefile", kbuild_orig),
+            ("scripts/Kbuild.include", kbuild_orig),
+            ("net/ipv4/Kbuild", kbuild_orig),
+            ("net/ipv4/makefile", kbuild_orig),
+            ("include/linux/skbuff.h", skbuff_orig),
+            ("net/ipv4/tcp_bbr.c", bbr_orig),
+            ("net/sched/sch_cake.c", cake_orig),
+            ("drivers/net/tun.c", tun_orig),
+        ):
+            p = kd / rel
+            if p.exists() and not p.is_symlink():
+                assert p.read_text(encoding="utf-8") == expected, f"Protected file modified on reject: {rel}"
+
+    valid_demo_diff = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    valid_demo_pfile = repo / "patches/r5_valid_demo.patch"
+    valid_demo_pfile.write_text(valid_demo_diff, encoding="utf-8")
+    valid_demo_psha = hashlib.sha256(valid_demo_pfile.read_bytes()).hexdigest()
+
+    valid_demo2_diff = (
+        "diff --git a/net/ipv4/demo2.c b/net/ipv4/demo2.c\n"
+        "index 3333333..4444444 100755\n"
+        "--- a/net/ipv4/demo2.c\n"
+        "+++ b/net/ipv4/demo2.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo2(void)\n"
+        " {\n"
+        "-\treturn 2;\n"
+        "+\treturn 3;\n"
+        " }\n"
+    )
+    valid_demo2_pfile = repo / "patches/r5_valid_demo2.patch"
+    valid_demo2_pfile.write_text(valid_demo2_diff, encoding="utf-8")
+    valid_demo2_psha = hashlib.sha256(valid_demo2_pfile.read_bytes()).hexdigest()
+
+    def build_manifest_dict(
+        patch_entries=None,
+        tier0_entries=None,
+        mutator=None,
+    ) -> dict:
+        if patch_entries is None:
+            patch_entries = [
+                {
+                    "id": "T1-R500",
+                    "group": "tier1-lts",
+                    "patch_file": "patches/r5_valid_demo.patch",
+                    "patch_sha256": valid_demo_psha,
+                    "files": ["net/ipv4/demo.c"],
+                    "enabled": True,
+                }
+            ]
+        if tier0_entries is None:
+            tier0_entries = [
+                {
+                    "id": "T0-SRC-A",
+                    "source_file": "src/tier0_a.c",
+                    "dest_relpath": "net/ipv4/tier0_a.c",
+                    "module_ko": "kernel/net/ipv4/tier0_a.ko",
+                    "sha256": src_a_sha,
+                }
+            ]
+        enabled_cnt = sum(1 for p in patch_entries if p.get("enabled", True))
+        blines = [
+            f"{p.get('id')}:{p.get('patch_sha256')}"
+            for p in patch_entries
+            if isinstance(p, dict) and p.get("enabled", True)
+        ] + [
+            f"{s.get('id')}:{s.get('sha256')}"
+            for s in tier0_entries
+            if isinstance(s, dict)
+        ]
+        bsha = hashlib.sha256(("\n".join(blines) + "\n").encode("utf-8")).hexdigest()
+        m = {
+            "schema_version": 1,
+            "sublevel_lock": 294,
+            "frozen_ko_count": 136,
+            "kpatch_tag": "bt10-r5-test",
+            "bundle_sha256": bsha,
+            "bundle_sha8": bsha[:8],
+            "counts": {
+                "total_patches": enabled_cnt,
+                "tier0_sources": len(tier0_entries),
+            },
+            "invariants": base_manifest["invariants"],
+            "tier0_sources": tier0_entries,
+            "patches": patch_entries,
+        }
+        if mutator is not None:
+            mutator(m)
+        return m
+
+    neg_3mode = 0
+    neg_2mode_exist = 0
+    pos_3mode = 0
+
+    def run_3mode_manifest(
+        label: str,
+        m_dict: dict,
+        expect_fail: bool = True,
+        manifest_path_override: Path = None,
+        cwd_override: Path = None,
+        manifest_arg_override: str = None,
+        omit_repo_root: bool = False,
+    ):
+        nonlocal neg_3mode, pos_3mode
+        mpath = manifest_path_override if manifest_path_override is not None else (repo / f"manifest_{label}.json")
+        if manifest_path_override is None:
+            mpath.write_text(json.dumps(m_dict), encoding="utf-8")
+        m_arg = manifest_arg_override if manifest_arg_override is not None else str(mpath)
+        base_cmd = [sys.executable, str(applier_path)]
+        if not omit_repo_root:
+            base_cmd.extend(["--repo-root", str(repo)])
+        base_cmd.extend(["--manifest", m_arg])
+        cwd_val = str(cwd_override) if cwd_override is not None else None
+
+        r_v = sp.run(base_cmd + ["--verify-manifest-only"], cwd=cwd_val, capture_output=True, text=True)
+        kd_chk = make_kdir(f"{label}_chk")
+        r_c = sp.run(base_cmd + ["--kernel-dir", str(kd_chk), "--check-only"], cwd=cwd_val, capture_output=True, text=True)
+        kd_app = make_kdir(f"{label}_app")
+        r_a = sp.run(base_cmd + ["--kernel-dir", str(kd_app)], cwd=cwd_val, capture_output=True, text=True)
+
+        if expect_fail:
+            assert r_v.returncode != 0, f"[{label}] --verify-manifest-only unexpectedly passed!"
+            assert r_c.returncode != 0, f"[{label}] --check-only unexpectedly passed!"
+            assert r_a.returncode != 0, f"[{label}] apply unexpectedly passed!"
+            assert_kdir_clean(kd_chk)
+            assert_kdir_clean(kd_app)
+            neg_3mode += 1
+        else:
+            assert r_v.returncode == 0, f"[{label}] --verify-manifest-only failed: {r_v.stderr}"
+            assert r_c.returncode == 0, f"[{label}] --check-only failed: {r_c.stderr}"
+            assert r_a.returncode == 0, f"[{label}] apply failed: {r_a.stderr}"
+            assert_kdir_clean(kd_chk)
+            pos_3mode += 1
+        return kd_app, r_v, r_c, r_a
+
+    # === 11A. P2-R5-1: tier0_sources[] KABI static invariants, uniqueness, content & no-overwrite ===
+    # 11A.1 Forbidden dest_relpath targets
+    for tag, bad_dest in (
+        ("dest_makefile", "Makefile"),
+        ("dest_skbuff_h", "include/linux/skbuff.h"),
+        ("dest_tcp_bbr_c", "net/ipv4/tcp_bbr.c"),
+        ("dest_sch_cake_c", "net/sched/sch_cake.c"),
+        ("dest_tun_c", "drivers/net/tun.c"),
+        ("dest_kbuild", "net/ipv4/Kbuild"),
+        ("dest_kconfig", "net/ipv4/Kconfig"),
+        ("dest_include_c", "include/net/evil.c"),
+        ("dest_non_c_txt", "net/ipv4/tier0_a.txt"),
+    ):
+        run_3mode_manifest(
+            f"r5_1_{tag}",
+            build_manifest_dict(
+                tier0_entries=[
+                    {
+                        "id": "T0-BAD",
+                        "source_file": "src/tier0_a.c",
+                        "dest_relpath": bad_dest,
+                        "module_ko": "kernel/net/ipv4/tier0_a.ko",
+                        "sha256": src_a_sha,
+                    }
+                ]
+            ),
+        )
+
+    # 11A.2 tier0_sources dest_relpath overlapping with patch-touched .c file
+    run_3mode_manifest(
+        "r5_1_dest_overlap_patch",
+        build_manifest_dict(
+            tier0_entries=[
+                {
+                    "id": "T0-OVL",
+                    "source_file": "src/tier0_a.c",
+                    "dest_relpath": "net/ipv4/demo.c",
+                    "module_ko": "kernel/net/ipv4/demo.ko",
+                    "sha256": src_a_sha,
+                }
+            ]
+        ),
+    )
+
+    # 11A.3 Duplicate dest_relpath / source_file / module_ko inside tier0_sources + missing/empty/non-str module_ko
+    run_3mode_manifest(
+        "r5_1_dup_dest",
+        build_manifest_dict(
+            tier0_entries=[
+                {
+                    "id": "T0-A",
+                    "source_file": "src/tier0_a.c",
+                    "dest_relpath": "net/ipv4/tier0_dup.c",
+                    "module_ko": "kernel/net/ipv4/tier0_a.ko",
+                    "sha256": src_a_sha,
+                },
+                {
+                    "id": "T0-B",
+                    "source_file": "src/tier0_b.c",
+                    "dest_relpath": "net/ipv4/tier0_dup.c",
+                    "module_ko": "kernel/net/ipv4/tier0_b.ko",
+                    "sha256": src_b_sha,
+                },
+            ]
+        ),
+    )
+    run_3mode_manifest(
+        "r5_1_dup_source_file",
+        build_manifest_dict(
+            tier0_entries=[
+                {
+                    "id": "T0-A",
+                    "source_file": "src/tier0_a.c",
+                    "dest_relpath": "net/ipv4/tier0_a.c",
+                    "module_ko": "kernel/net/ipv4/tier0_a.ko",
+                    "sha256": src_a_sha,
+                },
+                {
+                    "id": "T0-B",
+                    "source_file": "src/tier0_a.c",
+                    "dest_relpath": "net/ipv4/tier0_b.c",
+                    "module_ko": "kernel/net/ipv4/tier0_b.ko",
+                    "sha256": src_a_sha,
+                },
+            ]
+        ),
+    )
+    run_3mode_manifest(
+        "r5_1_dup_module_ko",
+        build_manifest_dict(
+            tier0_entries=[
+                {
+                    "id": "T0-A",
+                    "source_file": "src/tier0_a.c",
+                    "dest_relpath": "net/ipv4/tier0_a.c",
+                    "module_ko": "kernel/net/ipv4/same.ko",
+                    "sha256": src_a_sha,
+                },
+                {
+                    "id": "T0-B",
+                    "source_file": "src/tier0_b.c",
+                    "dest_relpath": "net/ipv4/tier0_b.c",
+                    "module_ko": "kernel/net/ipv4/same.ko",
+                    "sha256": src_b_sha,
+                },
+            ]
+        ),
+    )
+    for tag, bad_ko in (("missing_ko", None), ("empty_ko", ""), ("int_ko", 123)):
+        entry = {
+            "id": "T0-BADKO",
+            "source_file": "src/tier0_a.c",
+            "dest_relpath": "net/ipv4/tier0_a.c",
+            "sha256": src_a_sha,
+        }
+        if bad_ko is not None:
+            entry["module_ko"] = bad_ko
+        run_3mode_manifest(f"r5_1_{tag}", build_manifest_dict(tier0_entries=[entry]))
+
+    # 11A.4 dest_relpath pointing to already-existing baseline .c file in kernel_dir (--check-only & apply)
+    exist_mpath = repo / "manifest_r5_1_existing_dest.json"
+    exist_mpath.write_text(
+        json.dumps(
+            build_manifest_dict(
+                tier0_entries=[
+                    {
+                        "id": "T0-EXIST",
+                        "source_file": "src/tier0_a.c",
+                        "dest_relpath": "net/ipv4/existing_base.c",
+                        "module_ko": "kernel/net/ipv4/existing_base.ko",
+                        "sha256": src_a_sha,
+                    }
+                ]
+            )
+        ),
+        encoding="utf-8",
+    )
+    for mode_tag, extra in (("chk", ["--check-only"]), ("app", [])):
+        kd_ex = make_kdir(f"r5_1_existing_{mode_tag}")
+        r_ex = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd_ex), "--manifest", str(exist_mpath)] + extra,
+            capture_output=True,
+            text=True,
+        )
+        assert r_ex.returncode != 0, f"[r5_1_existing:{mode_tag}] unexpectedly passed!"
+        assert "already exists" in r_ex.stderr or "overwrite" in r_ex.stderr, r_ex.stderr
+        assert_kdir_clean(kd_ex)
+    neg_2mode_exist += 1
+
+    # 11A.5 Malicious source_file payloads: EXPORT_SYMBOL*, line-continuation/comment bypasses, ctrl, NUL, bad UTF-8
+    malicious_sources = [
+        ("exp_sym", b"int f(void) { return 0; }\nEXPORT_SYMBOL(evil);\n"),
+        ("exp_sym_gpl", b"int f(void) { return 0; }\nEXPORT_SYMBOL_GPL(evil);\n"),
+        ("exp_sym_gpl_future", b"int f(void) { return 0; }\nEXPORT_SYMBOL_GPL_FUTURE(evil);\n"),
+        ("exp_sym_cont", b"int f(void) { return 0; }\nEXPORT_\\\nSYMBOL_GPL(evil);\n"),
+        (
+            "exp_sym_str_tricky",
+            b'const char *a = "/*";\nEXPORT_\\\nSYMBOL(evil);\nconst char *b = "*/";\n',
+        ),
+        (
+            "exp_sym_linecmt_tricky",
+            b"// /*\nEXPORT_\\\nSYMBOL_GPL_FUTURE(evil);\n// */\n",
+        ),
+        ("ctrl_ff", b"int f(void) { /* \x0c */ return 0; }\n"),
+        ("ctrl_u2028", "int f(void) { /* \u2028 */ return 0; }\n".encode("utf-8")),
+        ("ctrl_nul", b"int f(void) { return 0; }\x00\n"),
+        ("ctrl_bare_cr", b"int f(void) { return 0; }\r\nint g(void) { return 1; }\rint h(void) { return 2; }\n"),
+        ("invalid_utf8", b"/* bad utf8 \xff\xfe\x80 */\n"),
+    ]
+    for tag, payload in malicious_sources:
+        sf = repo / f"src/bad_{tag}.c"
+        sf.write_bytes(payload)
+        ssha = hashlib.sha256(payload).hexdigest()
+        run_3mode_manifest(
+            f"r5_1_src_{tag}",
+            build_manifest_dict(
+                tier0_entries=[
+                    {
+                        "id": f"T0-{tag}",
+                        "source_file": f"src/bad_{tag}.c",
+                        "dest_relpath": f"net/ipv4/bad_{tag}.c",
+                        "module_ko": f"kernel/net/ipv4/bad_{tag}.ko",
+                        "sha256": ssha,
+                    }
+                ]
+            ),
+        )
+
+    # === 11B. P2-R5-2: Complete kbuild filename blocking (Kbuild*, GNUmakefile, makefile) ===
+    for tag, krel in (
+        ("root_kbuild", "Kbuild"),
+        ("scripts_kbuild_inc", "scripts/Kbuild.include"),
+        ("gnumakefile", "GNUmakefile"),
+        ("lower_makefile", "makefile"),
+        ("subdir_lower_makefile", "net/ipv4/makefile"),
+        ("subdir_kbuild", "net/ipv4/Kbuild"),
+        ("subdir_gnumakefile_ext", "net/ipv4/gnumakefile.ext"),
+    ):
+        ptxt = (
+            f"diff --git a/{krel} b/{krel}\n"
+            f"--- a/{krel}\n"
+            f"+++ b/{krel}\n"
+            "@@ -1 +1,2 @@\n"
+            " # kbuild stub\n"
+            "+obj-y += evil.o\n"
+        )
+        pf = repo / f"patches/r5_2_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        run_3mode_manifest(
+            f"r5_2_{tag}",
+            build_manifest_dict(
+                patch_entries=[
+                    {
+                        "id": f"T1-R52-{tag}",
+                        "group": "tier1-lts",
+                        "patch_file": f"patches/r5_2_{tag}.patch",
+                        "patch_sha256": psha,
+                        "files": [krel],
+                        "enabled": True,
+                    }
+                ]
+            ),
+        )
+
+    # === 11C. §2.3 Hardening: INDEX_HDR_RE, repo_root symlinks, and manifest top-level metadata ===
+    # 11C.1 index 120000 / 160000 and extended mode headers 120000 / 160000
+    for tag, hdr_line in (
+        ("idx_120000", "index abcdef1..1234567 120000"),
+        ("idx_160000", "index abcdef1..1234567 160000"),
+        ("new_file_mode_120000", "new file mode 120000"),
+        ("new_mode_160000", "new mode 160000"),
+    ):
+        ptxt = (
+            "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+            f"{hdr_line}\n"
+            "--- a/net/ipv4/demo.c\n"
+            "+++ b/net/ipv4/demo.c\n"
+            "@@ -1,4 +1,4 @@\n"
+            " int demo(void)\n"
+            " {\n"
+            "-\treturn 0;\n"
+            "+\treturn 1;\n"
+            " }\n"
+        )
+        pf = repo / f"patches/r5_3_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        run_3mode_manifest(
+            f"r5_3_{tag}",
+            build_manifest_dict(
+                patch_entries=[
+                    {
+                        "id": f"T1-R53-{tag}",
+                        "group": "tier1-lts",
+                        "patch_file": f"patches/r5_3_{tag}.patch",
+                        "patch_sha256": psha,
+                        "files": ["net/ipv4/demo.c"],
+                        "enabled": True,
+                    }
+                ]
+            ),
+        )
+
+    # 11C.2 repo_root symlink escapes: patch_file, source_file, and manifest (relative + in-repo + tools/)
+    outside_r5 = work / "r5_outside"
+    outside_r5.mkdir(parents=True)
+    ext_patch = outside_r5 / "ext.patch"
+    ext_patch.write_text(valid_demo_diff, encoding="utf-8")
+    ext_src = outside_r5 / "ext_src.c"
+    ext_src.write_text(valid_src_text, encoding="utf-8")
+    ext_manifest_target = outside_r5 / "target_manifest.json"
+    ext_manifest_target.write_text(json.dumps(build_manifest_dict()), encoding="utf-8")
+
+    sym_patch = repo / "patches/sym_demo.patch"
+    os.symlink(str(ext_patch), str(sym_patch))
+    run_3mode_manifest(
+        "r5_3_sym_patch_file",
+        build_manifest_dict(
+            patch_entries=[
+                {
+                    "id": "T1-SYMP",
+                    "group": "tier1-lts",
+                    "patch_file": "patches/sym_demo.patch",
+                    "patch_sha256": valid_demo_psha,
+                    "files": ["net/ipv4/demo.c"],
+                    "enabled": True,
+                }
+            ]
+        ),
+    )
+
+    sym_src = repo / "src/sym_tier0.c"
+    os.symlink(str(ext_src), str(sym_src))
+    run_3mode_manifest(
+        "r5_3_sym_source_file",
+        build_manifest_dict(
+            tier0_entries=[
+                {
+                    "id": "T0-SYMS",
+                    "source_file": "src/sym_tier0.c",
+                    "dest_relpath": "net/ipv4/tier0_sym.c",
+                    "module_ko": "kernel/net/ipv4/tier0_sym.ko",
+                    "sha256": src_a_sha,
+                }
+            ]
+        ),
+    )
+
+    # Manifest symlink variants (relative to repo_root, cwd=repo, abs inside repo, tools/ without --repo-root, symdir)
+    sym_m_root = repo / "sym_manifest.json"
+    os.symlink(str(ext_manifest_target), str(sym_m_root))
+    run_3mode_manifest(
+        "r5_3_sym_manifest_rel_reporoot",
+        {},
+        manifest_path_override=sym_m_root,
+        manifest_arg_override="sym_manifest.json",
+    )
+    run_3mode_manifest(
+        "r5_3_sym_manifest_rel_cwd",
+        {},
+        manifest_path_override=sym_m_root,
+        cwd_override=repo,
+        manifest_arg_override="sym_manifest.json",
+    )
+    run_3mode_manifest(
+        "r5_3_sym_manifest_abs_in_repo",
+        {},
+        manifest_path_override=sym_m_root,
+        manifest_arg_override=str(sym_m_root),
+    )
+    sym_m_tools = repo / "tools/sym_manifest.json"
+    os.symlink(str(ext_manifest_target), str(sym_m_tools))
+    run_3mode_manifest(
+        "r5_3_sym_manifest_tools_no_root",
+        {},
+        manifest_path_override=sym_m_tools,
+        manifest_arg_override=str(sym_m_tools),
+        omit_repo_root=True,
+    )
+    sym_dir = repo / "symdir"
+    os.symlink(str(outside_r5), str(sym_dir))
+    run_3mode_manifest(
+        "r5_3_sym_manifest_parent_dir",
+        {},
+        manifest_path_override=sym_dir / "target_manifest.json",
+        manifest_arg_override=str(sym_dir / "target_manifest.json"),
+    )
+
+    # 11C.3 Manifest top-level metadata hardening
+    # Duplicate patch id
+    run_3mode_manifest(
+        "r5_3_dup_patch_id",
+        build_manifest_dict(
+            patch_entries=[
+                {
+                    "id": "T1-DUP",
+                    "group": "tier1-lts",
+                    "patch_file": "patches/r5_valid_demo.patch",
+                    "patch_sha256": valid_demo_psha,
+                    "files": ["net/ipv4/demo.c"],
+                    "enabled": True,
+                },
+                {
+                    "id": "T1-DUP",
+                    "group": "tier1-lts",
+                    "patch_file": "patches/r5_valid_demo2.patch",
+                    "patch_sha256": valid_demo2_psha,
+                    "files": ["net/ipv4/demo2.c"],
+                    "enabled": True,
+                },
+            ]
+        ),
+    )
+    # Duplicate patch_file
+    run_3mode_manifest(
+        "r5_3_dup_patch_file",
+        build_manifest_dict(
+            patch_entries=[
+                {
+                    "id": "T1-PF1",
+                    "group": "tier1-lts",
+                    "patch_file": "patches/r5_valid_demo.patch",
+                    "patch_sha256": valid_demo_psha,
+                    "files": ["net/ipv4/demo.c"],
+                    "enabled": True,
+                },
+                {
+                    "id": "T1-PF2",
+                    "group": "tier1-lts",
+                    "patch_file": "patches/r5_valid_demo.patch",
+                    "patch_sha256": valid_demo_psha,
+                    "files": ["net/ipv4/demo.c"],
+                    "enabled": True,
+                },
+            ]
+        ),
+    )
+
+    # Non-64-lowercase-hex sha256 across patch_sha256, tier0_sources[].sha256, and bundle_sha256
+    bad_shas = [
+        ("upper", valid_demo_psha.upper()),
+        ("short63", valid_demo_psha[:-1]),
+        ("long65", valid_demo_psha + "0"),
+        ("nonhex", "g" + valid_demo_psha[1:]),
+        ("nonstr", 123456),
+    ]
+    for tag, bad_sha in bad_shas:
+        run_3mode_manifest(
+            f"r5_3_bad_psha_{tag}",
+            build_manifest_dict(mutator=lambda m, v=bad_sha: m["patches"][0].__setitem__("patch_sha256", v)),
+        )
+        run_3mode_manifest(
+            f"r5_3_bad_ssha_{tag}",
+            build_manifest_dict(mutator=lambda m, v=bad_sha: m["tier0_sources"][0].__setitem__("sha256", v)),
+        )
+        run_3mode_manifest(
+            f"r5_3_bad_bsha_{tag}",
+            build_manifest_dict(mutator=lambda m, v=bad_sha: m.__setitem__("bundle_sha256", v)),
+        )
+
+    # bundle_sha8 mismatch & non-str
+    run_3mode_manifest(
+        "r5_3_bsha8_mismatch",
+        build_manifest_dict(mutator=lambda m: m.__setitem__("bundle_sha8", "deadbeef")),
+    )
+    run_3mode_manifest(
+        "r5_3_bsha8_nonstr",
+        build_manifest_dict(mutator=lambda m: m.__setitem__("bundle_sha8", 12345678)),
+    )
+
+    # sublevel_lock != 294 & non-int / bool
+    for tag, bad_sl in (("295", 295), ("325", 325), ("bool_true", True), ("str_294", "294")):
+        run_3mode_manifest(
+            f"r5_3_sublevel_{tag}",
+            build_manifest_dict(mutator=lambda m, v=bad_sl: m.__setitem__("sublevel_lock", v)),
+        )
+
+    # total_patches != len(enabled_patches), bool True, and missing
+    run_3mode_manifest(
+        "r5_3_counts_tp_mismatch",
+        build_manifest_dict(mutator=lambda m: m["counts"].__setitem__("total_patches", 2)),
+    )
+    run_3mode_manifest(
+        "r5_3_counts_tp_bool",
+        build_manifest_dict(mutator=lambda m: m["counts"].__setitem__("total_patches", True)),
+    )
+    run_3mode_manifest(
+        "r5_3_top_tp_mismatch",
+        build_manifest_dict(mutator=lambda m: m.__setitem__("total_patches", 2)),
+    )
+    run_3mode_manifest(
+        "r5_3_top_tp_bool",
+        build_manifest_dict(mutator=lambda m: m.__setitem__("total_patches", True)),
+    )
+    run_3mode_manifest(
+        "r5_3_missing_tp",
+        build_manifest_dict(mutator=lambda m: m.pop("counts", None)),
+    )
+
+    # === 11D. Positive regressions (all 3 modes PASS + external /tmp manifest + real repo manifest) ===
+    # 11D.1 Valid 3-patch (index 100644 + index 100755 + mode-less index) + 2 tier0_sources
+    modeless_diff = (
+        "diff --git a/net/ipv4/demo3.c b/net/ipv4/demo3.c\n"
+        "index 5555555..6666666\n"
+        "--- a/net/ipv4/demo3.c\n"
+        "+++ b/net/ipv4/demo3.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo3(void)\n"
+        " {\n"
+        "-\treturn 3;\n"
+        "+\treturn 4;\n"
+        " }\n"
+    )
+    p_modeless = repo / "patches/r5_pos_modeless.patch"
+    p_modeless.write_text(modeless_diff, encoding="utf-8")
+    p_modeless_sha = hashlib.sha256(p_modeless.read_bytes()).hexdigest()
+
+    pos_manifest = build_manifest_dict(
+        patch_entries=[
+            {
+                "id": "T1-POS1",
+                "group": "tier1-lts",
+                "patch_file": "patches/r5_valid_demo.patch",
+                "patch_sha256": valid_demo_psha,
+                "files": ["net/ipv4/demo.c"],
+                "enabled": True,
+            },
+            {
+                "id": "T1-POS2",
+                "group": "tier1-lts",
+                "patch_file": "patches/r5_valid_demo2.patch",
+                "patch_sha256": valid_demo2_psha,
+                "files": ["net/ipv4/demo2.c"],
+                "enabled": True,
+            },
+            {
+                "id": "T1-POS3",
+                "group": "tier1-lts",
+                "patch_file": "patches/r5_pos_modeless.patch",
+                "patch_sha256": p_modeless_sha,
+                "files": ["net/ipv4/demo3.c"],
+                "enabled": True,
+            },
+        ],
+        tier0_entries=[
+            {
+                "id": "T0-POS-A",
+                "source_file": "src/tier0_a.c",
+                "dest_relpath": "net/ipv4/tier0_a.c",
+                "module_ko": "kernel/net/ipv4/tier0_a.ko",
+                "sha256": src_a_sha,
+            },
+            {
+                "id": "T0-POS-B",
+                "source_file": "src/tier0_b.c",
+                "dest_relpath": "net/ipv4/tier0_b.c",
+                "module_ko": "kernel/net/ipv4/tier0_b.ko",
+                "sha256": src_b_sha,
+            },
+        ],
+    )
+    kd_pos, r_v_pos, _, r_a_pos = run_3mode_manifest("r5_pos_full", pos_manifest, expect_fail=False)
+    v_sum = json.loads(r_v_pos.stdout)
+    a_sum = json.loads(r_a_pos.stdout)
+    assert v_sum["unique_files_modified"] == 5, v_sum
+    assert a_sum["unique_files_modified"] == 5 and a_sum["tier0_sources_copied"] == 2, a_sum
+    assert (kd_pos / "net/ipv4/tier0_a.c").read_bytes() == src_a.read_bytes()
+    assert (kd_pos / "net/ipv4/tier0_b.c").read_bytes() == src_b.read_bytes()
+    assert "return 1;" in (kd_pos / "net/ipv4/demo.c").read_text(encoding="utf-8")
+    assert "return 3;" in (kd_pos / "net/ipv4/demo2.c").read_text(encoding="utf-8")
+    assert "return 4;" in (kd_pos / "net/ipv4/demo3.c").read_text(encoding="utf-8")
+
+    # 11D.2 Positive external /tmp manifest outside repo_root (macOS /tmp -> /private/tmp compat)
+    ext_tmp_dir = Path(tempfile.mkdtemp(prefix="bt10_r5_ext_", dir="/tmp"))
+    try:
+        ext_tmp_manifest = ext_tmp_dir / "external_manifest.json"
+        ext_tmp_manifest.write_text(json.dumps(pos_manifest), encoding="utf-8")
+        # Deliberately pass lexical "/tmp/..." path (not /private/tmp) to exercise macOS /tmp symlink
+        lexical_tmp_arg = "/tmp/" + ext_tmp_dir.name + "/external_manifest.json"
+        run_3mode_manifest(
+            "r5_pos_ext_tmp_manifest",
+            pos_manifest,
+            expect_fail=False,
+            manifest_path_override=ext_tmp_manifest,
+            manifest_arg_override=lexical_tmp_arg,
+        )
+    finally:
+        shutil.rmtree(ext_tmp_dir, ignore_errors=True)
+
+    # 11D.3 Real repository manifest --verify-manifest-only Exit 0
+    r_real = sp.run(
+        [sys.executable, str(applier_path), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_real.returncode == 0, f"Real repo --verify-manifest-only failed: {r_real.stderr}"
+    real_sum = json.loads(r_real.stdout)
+    assert real_sum["status"] == "PASS" and real_sum["total_patches"] == 161
+    assert real_sum["tier0_sources_verified"] == 2 and real_sum["invariants_passed"] is True
+
+    total_neg = neg_3mode + neg_2mode_exist
+    print(
+        f"[PASS] 11. P2-R5-1/2 & §2.3 ultimate static guards: tier0_sources KABI/EXPORT_SYMBOL/no-overwrite, "
+        f"Kbuild*/GNUmakefile/makefile, index 100644|100755, repo_root symlinks, and manifest metadata "
+        f"({neg_3mode}/{neg_3mode} 3-mode + {neg_2mode_exist}/{neg_2mode_exist} 2-mode overwrite = "
+        f"{total_neg}/{total_neg} blocked + {pos_3mode} 3-mode positive & real manifest PASS)"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -2046,6 +2850,7 @@ def main():
         test_r2_patch_applier_bypass_defenses(work)
         test_r3_patch_applier_lf_and_whitelist(work)
         test_r4_patch_applier_path_grammar_and_symlinks(work)
+        test_r5_ultimate_static_guards(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 
