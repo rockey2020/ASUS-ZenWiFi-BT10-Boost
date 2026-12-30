@@ -30,6 +30,7 @@ INC_PATH_CHAR_SET = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-"
 )
 WS_CHAR_SET = frozenset(" \t\r\n\f\v")
+IDENT_SCAN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
 C_COMMENT_LEX_RE = re.compile(
     r'("[^"\\\n]*(?:\\.[^"\\\n]*)*"'
     r"|'[^'\\\n]*(?:\\.[^'\\\n]*)*'"
@@ -41,18 +42,10 @@ _SIMPLE_C_ESCAPES = {
     "a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
     "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
 }
-HUNK_SECURITY_TRIGGER_RE = re.compile(
-    r"(?i:export|symbol|ksymtab|kstrtab|kcrctab|crc_symbol|disable_exports|"
-    r"paste|concat|glue|attribute|section|addressable|pragma|include|define|undef|"
-    r"btree|ipset_token|uverbs|elfnote|cast_to_u64|get_buffers|pcpu_attrs|kentry|"
-    r"define_initcall|acpi_declare_probe_entry|_of_declare|define_vvar|"
-    r"bpf_annotate_kv_pair|ef4_val|efx_val|request_value_|struct_name_|"
-    r"_gp_all|_port_all|_bug_flags|alias_mv|define_machine|nfit_test_watermark)"
-    r'|##|%:|<:|:>|<%|%>|\\|\?\?|/\*|\*/|#|"'
-    r"|\b(?:__asm__|__asm|asm|asm_volatile_goto)\b"
-    r"|\b(?:SEC|EVAL|__?AC|(?:__)?CAT|CAT[123]_?)\b",
-    re.ASCII,
-)
+ALLOWED_PP_DIRECTIVES = frozenset({
+    "include", "define", "if", "ifdef", "ifndef",
+    "elif", "else", "endif", "error", "warning",
+})
 INDEX_HDR_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?$", re.ASCII)
 HUNK_HDR_RE = re.compile(
     r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$",
@@ -102,6 +95,25 @@ _LAZY_RE_SPECS = {
     "BBR_PARAM_WHITELIST": (
         r"^[ \t]*#[ \t]*define[ \t]+bbr_param\([ \t]*sk[ \t]*,[ \t]*name[ \t]*\)[ \t]*\([ \t]*bbr_[ \t]*##[ \t]*name[ \t]*\)[ \t]*$",
         re.ASCII,
+    ),
+    "IPSET_DEREF_WHITELIST": (
+        r"^[ \t]*#[ \t]*define[ \t]+ip_set_dereference_nfnl\([ \t]*p[ \t]*\)[ \t]+"
+        r"rcu_dereference_check\([ \t]*p[ \t]*,[ \t]*lockdep_nfnl_is_held\([ \t]*NFNL_SUBSYS_IPSET[ \t]*\)[ \t]*\)[ \t]*$",
+        re.ASCII,
+    ),
+    "VALID_CODE_INCLUDE_LINE": (
+        r'^[ \t]*#[ \t]*include[ \t]+(?:<[A-Za-z0-9_][A-Za-z0-9_./-]*\.h>|"")[ \t]*$',
+        re.ASCII | re.M,
+    ),
+    "KBUILD_FORBIDDEN_DIRECTIVE": (
+        r"(?:(?:^|[ \t=:\"'])(?:-[DU](?=[A-Za-z0-9_ \t])|-include(?=$|[ \t=])|-imacros(?=$|[ \t=]))"
+        r"|(?<![A-Za-z0-9_])(?:subdir-)?(?:ccflags|asflags|ldflags)(?:-[A-Za-z0-9_$(){}]+)?(?![A-Za-z0-9_])"
+        r"|(?<![A-Za-z0-9_])(?:EXTRA_|KBUILD_)?(?:CFLAGS|AFLAGS|LDFLAGS|CPPFLAGS)(?:_[A-Za-z0-9_.$(){}]+)?(?![A-Za-z0-9_])"
+        r"|(?<![A-Za-z0-9_])hostprogs(?:-[A-Za-z0-9_$(){}]+)?(?![A-Za-z0-9_])"
+        r"|(?<![A-Za-z0-9_])always(?![A-Za-z0-9_])"
+        r"|\$[({][ \t]*(?:shell|eval)(?![A-Za-z0-9_])"
+        r"|`)",
+        re.ASCII | re.IGNORECASE,
     ),
     "C_CUSTOM_SECTION": (
         r"\b(?:__)?section(?:__)?\b|\b(?:__)?attribute(?:__)?\b|\b___?ADDRESSABLE\b",
@@ -178,7 +190,7 @@ def _get_re(name: str) -> re.Pattern:
     return pat
 
 
-# Exact whole-word banned bare identifiers (checked via C str.find + IDENT_CHAR_SET boundaries).
+# Exact whole-word banned bare identifiers (O(1) frozenset lookup via IDENT_SCAN_RE).
 BARE_SECTION_ATTR_WORDS = (
     "section", "__section", "__section__", "section__",
     "attribute", "__attribute", "__attribute__", "attribute__",
@@ -192,26 +204,123 @@ BARE_HEADER_PASTE_EXACT_WORDS = (
     "EF4_VAL", "EFX_VAL", "REQUEST_VALUE__", "REQUEST_VALUE_",
     "STRUCT_NAME__", "STRUCT_NAME_", "_GP_ALL", "_PORT_ALL",
 )
-BARE_SECTION_WRAPPER_WORDS = (
-    "SEC", "DECLARE_PCI_FIXUP_SECTION", "__PCPU_ATTRS",
-    "DEFINE_PER_CPU_SECTION", "DECLARE_PER_CPU_SECTION", "KENTRY",
-    "___define_initcall", "__define_initcall", "ACPI_DECLARE_PROBE_ENTRY",
-    "_OF_DECLARE", "_ELFNOTE", "ELFNOTE", "ELFNOTE32", "ELFNOTE64",
-    "DEFINE_VVAR", "BPF_ANNOTATE_KV_PAIR",
-)
-BARE_ASM_EXPORT_WRAPPER_WORDS = (
-    "asm_volatile_goto", "_BUG_FLAGS", "ALIAS_MV",
-    "define_machine", "nfit_test_watermark",
-)
+# Exhaustive Linux 4.19.294 (19,136 .h) + bcmkernel (76 .h) parameterized section / alias /
+# initcall / trace / syscall / PCI-fixup wrapper macro fixed-point closure.
+BARE_SECTION_WRAPPER_WORDS = tuple((
+    "SEC DECLARE_PCI_FIXUP_SECTION __DECLARE_PCI_FIXUP_SECTION "
+    "DECLARE_PCI_FIXUP_EARLY DECLARE_PCI_FIXUP_HEADER DECLARE_PCI_FIXUP_FINAL "
+    "DECLARE_PCI_FIXUP_ENABLE DECLARE_PCI_FIXUP_RESUME DECLARE_PCI_FIXUP_RESUME_EARLY "
+    "DECLARE_PCI_FIXUP_SUSPEND DECLARE_PCI_FIXUP_SUSPEND_LATE "
+    "DECLARE_PCI_FIXUP_CLASS_EARLY DECLARE_PCI_FIXUP_CLASS_HEADER "
+    "DECLARE_PCI_FIXUP_CLASS_FINAL DECLARE_PCI_FIXUP_CLASS_ENABLE "
+    "DECLARE_PCI_FIXUP_CLASS_RESUME DECLARE_PCI_FIXUP_CLASS_RESUME_EARLY "
+    "DECLARE_PCI_FIXUP_CLASS_SUSPEND DECLARE_PCI_FIXUP_CLASS_SUSPEND_LATE "
+    "__PCPU_ATTRS DEFINE_PER_CPU_SECTION DECLARE_PER_CPU_SECTION KENTRY "
+    "___define_initcall __define_initcall __initcall "
+    "ACPI_DECLARE_PROBE_ENTRY _OF_DECLARE "
+    "_ELFNOTE ELFNOTE ELFNOTE32 ELFNOTE64 ELFNOTE_START ELFNOTE_END "
+    "DEFINE_VVAR BPF_ANNOTATE_KV_PAIR "
+    "__alias MODULE_DEVICE_TABLE ALLOW_ERROR_INJECTION "
+    "__NOKPROBE_SYMBOL STACK_FRAME_NON_STANDARD "
+    "OF_DECLARE_1 OF_DECLARE_1_RET OF_DECLARE_2 "
+    "CPUIDLE_METHOD_OF_DECLARE CPU_METHOD_OF_DECLARE _OF_EARLYCON_DECLARE "
+    "MACHINE_START DT_MACHINE_START "
+    "early_initcall pure_initcall core_initcall core_initcall_sync "
+    "postcore_initcall postcore_initcall_sync arch_initcall arch_initcall_sync "
+    "subsys_initcall subsys_initcall_sync fs_initcall fs_initcall_sync "
+    "rootfs_initcall device_initcall device_initcall_sync "
+    "late_initcall late_initcall_sync console_initcall security_initcall "
+    "__TRACEPOINT_ENTRY DEFINE_TRACE DEFINE_TRACE_FN DECLARE_TRACE "
+    "TRACE_EVENT TRACE_EVENT_FN TRACE_EVENT_FN_COND TRACE_EVENT_CONDITION "
+    "TRACE_EVENT_FLAGS __TRACE_EVENT_FLAGS "
+    "TRACE_EVENT_PERF_PERM __TRACE_EVENT_PERF_PERM "
+    "DEFINE_EVENT DEFINE_EVENT_FN DEFINE_EVENT_PRINT DEFINE_EVENT_CONDITION "
+    "TRACE_DEFINE_ENUM TRACE_DEFINE_SIZEOF "
+    "DEFINE_BADREQ_EVENT DEFINE_CB_EVENT DEFINE_CHUNK_EVENT DEFINE_ERROR_EVENT "
+    "DEFINE_FRWR_DONE_EVENT DEFINE_FSMAP_EVENT DEFINE_GETFSMAP_EVENT "
+    "DEFINE_MR_EVENT DEFINE_PMD_FAULT_EVENT DEFINE_PMD_INSERT_MAPPING_EVENT "
+    "DEFINE_PMD_LOAD_HOLE_EVENT DEFINE_PTE_FAULT_EVENT DEFINE_RDCH_EVENT "
+    "DEFINE_REPLY_EVENT DEFINE_RPC_SOCKET_EVENT DEFINE_RPC_SOCKET_EVENT_DONE "
+    "DEFINE_RXPRT_EVENT DEFINE_SEGMENT_EVENT DEFINE_SENDCOMP_EVENT "
+    "DEFINE_SQ_EVENT DEFINE_WBC_EVENT DEFINE_WRCH_EVENT "
+    "DEFINE_WRITEBACK_EVENT DEFINE_WRITEBACK_RANGE_EVENT "
+    "DEFINE_WRITEBACK_WORK_EVENT DEFINE_XEN_MC_BATCH "
+    "DEFINE_XEN_MMU_PGD_EVENT DEFINE_XEN_MMU_PTEP_MODIFY_PROT "
+    "DEFINE_XEN_MMU_SET_PTE DEFINE_XPRT_EVENT __define_cpu_migrate_event "
+    "SYSCALL_DEFINE0 SYSCALL_DEFINE1 SYSCALL_DEFINE2 SYSCALL_DEFINE3 "
+    "SYSCALL_DEFINE4 SYSCALL_DEFINE5 SYSCALL_DEFINE6 "
+    "SYSCALL_DEFINEx __SYSCALL_DEFINEx "
+    "SYSCALL_METADATA SYSCALL_TRACE_ENTER_EVENT SYSCALL_TRACE_EXIT_EVENT "
+    "COMPAT_SYSCALL_DEFINE1 COMPAT_SYSCALL_DEFINE2 COMPAT_SYSCALL_DEFINE3 "
+    "COMPAT_SYSCALL_DEFINE4 COMPAT_SYSCALL_DEFINE5 COMPAT_SYSCALL_DEFINE6 "
+    "COMPAT_SYSCALL_DEFINEx "
+    "module_driver builtin_driver "
+    "module_platform_driver builtin_platform_driver "
+    "module_platform_driver_probe builtin_platform_driver_probe "
+    "module_pci_driver builtin_pci_driver "
+    "module_amba_driver builtin_amba_driver "
+    "module_i2c_driver builtin_i2c_driver "
+    "module_misc_device builtin_misc_device "
+    "module_usb_driver module_usb_composite_driver DECLARE_USB_FUNCTION_INIT "
+    "module_spi_driver module_spi_mem_driver "
+    "module_hid_driver module_virtio_driver "
+    "module_cpu_feature_match module_lowpan_nhc "
+    "module_acpi_driver module_apr_driver module_bcma_driver "
+    "module_fsi_driver module_fsl_mc_driver module_gameport_driver "
+    "module_iio_sw_device_driver module_iio_sw_trigger_driver "
+    "module_isa_driver module_led_trigger module_mcb_driver "
+    "module_mei_cl_driver module_mipi_dsi_driver module_mtd_part_parser "
+    "module_nd_driver module_ntb_client module_pcmcia_driver "
+    "module_pnp_driver module_rpmsg_driver module_scmi_driver "
+    "module_serdev_device_driver module_serio_driver module_slim_driver "
+    "module_snd_seq_driver module_spmi_driver module_sunxi_rsb_driver "
+    "module_typec_altmode_driver module_ulpi_driver "
+    "module_w1_family module_wmi_driver"
+).split())
+# Exhaustive Linux 4.19.294 (19,136 .h) + bcmkernel (76 .h) inline asm template /
+# symbol rename / coprocessor / export wrapper macro fixed-point closure.
+BARE_ASM_EXPORT_WRAPPER_WORDS = tuple((
+    "asm_volatile_goto _BUG_FLAGS ALIAS_MV define_machine nfit_test_watermark "
+    "COMMENT DEFINE BLANK OFFSET __RENAME SYSCALL_ALIAS cond_syscall "
+    "__arm_smccc_1_1 ___arm_smccc_1_1 __arm_smccc_1_1_smc __arm_smccc_1_1_hvc "
+    "arm_smccc_1_1_smc arm_smccc_1_1_hvc arm_smccc_1_1_invoke __fail_smccc_1_1 "
+    "write_sysreg __write_sysreg read_sysreg __read_sysreg "
+    "write_sysreg_s read_sysreg_s write_sysreg_el0 read_sysreg_el0 "
+    "CPUIF_MAP CPUIF_MAP_LO_HI "
+    "read_cpuid read_cpuid_ext read_cpuid_id read_cpuid_cachetype "
+    "read_cpuid_tcmstatus read_cpuid_mpidr cpuid_feature_extract "
+    "__tlb_op tlb_op tlb_l2_op "
+    "mcr mcr2 mrc mrc2 mcrr mrrc MCR14 MRC14 "
+    "ARM_DBG_READ ARM_DBG_WRITE cpu_get_ttbr write_special read_special "
+    "__inst_arm ___inst_arm __inst_thumb16 ___inst_thumb16 "
+    "__inst_thumb32 ___inst_thumb32 __inst_arm_thumb16 __inst_arm_thumb32 "
+    "__emit_inst ____emit_inst __HVC __SMC __ERET __MSR_ELR_HYP WASM "
+    "isb dsb dmb __arm_heavy_mb "
+    "ATOMIC_OP ATOMIC_OP_RETURN ATOMIC_FETCH_OP ATOMIC_OPS "
+    "ATOMIC64_OP ATOMIC64_OP_RETURN ATOMIC64_FETCH_OP ATOMIC64_OPS "
+    "__BUG _BUG WARN_TAINT WARN_TAINT_ONCE "
+    "__WARN_TAINT __WARN_ONCE_TAINT __WARN_printf_taint "
+    "__get_user_asm __get_user_asm_byte __get_user_asm_half __get_user_asm_word "
+    "__get_user_x __get_user_x_32t __get_user_x_64t "
+    "__put_user_asm __put_user_asm_byte __put_user_asm_half __put_user_asm_word __put_user_asm_dword "
+    "__put_user_check __put_user_nocheck_1 __put_user_nocheck_2 __put_user_nocheck_4 "
+    "__futex_atomic_op __pv_stub __pv_add_carry_stub __pv_stub_mov_hi "
+    "v7_exit_coherency_flush ALT_UP ALT_UP_B __ALT_SMP_ASM _ASM_NOKPROBE "
+    "FKB_FN nbuff_flush_dcache_area nbuff_inval_dcache_range "
+    "__cpuc_flush_line __cpuc_clean_line __cpuc_inv_line "
+    "__cond_export_sym_1 EXPORT_WEXT_HANDLER "
+    "rshift_rhlc mfspr mtspr SET_XMM __GEN_RMWcc __raw_cmpxchg membar_safe"
+).split())
 BARE_INLINE_ASM_WORDS = ("__asm__", "__asm", "asm", "asm_volatile_goto")
-BARE_HUNK_UPPER_TRIGGERS = (
-    "SEC", "EVAL", "_AC", "__AC", "CAT", "__CAT",
-    "CAT1", "CAT2", "CAT2_", "CAT3", "CAT3_",
-)
+
+BARE_SECTION_ATTR_SET = frozenset(BARE_SECTION_ATTR_WORDS)
+BARE_PRAGMA_SET = frozenset(BARE_PRAGMA_WORDS)
+BARE_INLINE_ASM_SET = frozenset(BARE_INLINE_ASM_WORDS)
+BARE_HEADER_PASTE_EXACT_SET = frozenset(BARE_HEADER_PASTE_EXACT_WORDS)
 
 # Exhaustive Linux 4.19.294 full-tree (61,887 files, 19,143 .h) pure token-pasting
 # macro fixed-point transitive closure (27 seeds + 23 transitive wrappers + STR_CONCAT2).
-FORBIDDEN_HEADER_PASTE_MACROS = frozenset(BARE_HEADER_PASTE_EXACT_WORDS) | frozenset({
+FORBIDDEN_HEADER_PASTE_MACROS = BARE_HEADER_PASTE_EXACT_SET | frozenset({
     "__CONCAT", "CONCATENATE", "CONCAT__", "CONCAT_",
     "____glue", "__glue", "GLUE", "XGLUE",
     "___PASTE", "__PASTE", "PASTE", "PASTE2",
@@ -221,6 +330,33 @@ FORBIDDEN_HEADER_PASTE_MACROS = frozenset(BARE_HEADER_PASTE_EXACT_WORDS) | froze
 })
 FORBIDDEN_SECTION_WRAPPER_MACROS = frozenset(BARE_SECTION_WRAPPER_WORDS)
 FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS = frozenset(BARE_ASM_EXPORT_WRAPPER_WORDS)
+
+# Unified 100%-synchronized bare banned identifier set for fast-path, trigger regex, and lexical guard.
+ALL_BANNED_BARE_IDENT_SET = (
+    BARE_SECTION_ATTR_SET
+    | BARE_PRAGMA_SET
+    | BARE_INLINE_ASM_SET
+    | FORBIDDEN_HEADER_PASTE_MACROS
+    | FORBIDDEN_SECTION_WRAPPER_MACROS
+    | FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS
+)
+
+def _build_hunk_security_trigger_re() -> re.Pattern:
+    return re.compile(
+        r"(?i:export|symbol|ksymtab|kstrtab|kcrctab|crc_symbol|disable_exports|"
+        r"paste|concat|glue|include|define|undef|pragma)"
+        r'|##|%:|<:|:>|<%|%>|\\|\?\?|/\*|\*/|#|"|\$|[^\x00-\x7f]'
+        r"|\b(?:" + "|".join(sorted(ALL_BANNED_BARE_IDENT_SET)) + r")\b",
+        re.ASCII,
+    )
+
+
+def __getattr__(name: str):
+    if name == "HUNK_SECURITY_TRIGGER_RE":
+        pat = _build_hunk_security_trigger_re()
+        globals()["HUNK_SECURITY_TRIGGER_RE"] = pat
+        return pat
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Exact frozen lowercase function-like #define whitelist across real 161 patches + 2 Tier 0 .c.
 ALLOWED_EXACT_LOWERCASE_FUNC_DEFINES_TIER0 = frozenset({"bbr_param"})
@@ -243,9 +379,41 @@ FORBIDDEN_UPPERCASE_EXPORT_SYMBOLS = frozenset({
     "TAPE_DBF_AREA", "VMALLOC_END", "VMALLOC_START", "WILC_DEBUG_LEVEL",
 })
 
+# Exhaustive Linux 4.19.294 full-tree (45,388 .c/.h) pure-uppercase conditional EXPORT_SYMBOL*
+# guard macros (41 direct across 130 sites + 49 transitive header dependency macros = 90 total).
+FORBIDDEN_UPPERCASE_EXPORT_GUARD_MACROS = frozenset((
+    "ARCH_HAS_DMA_GET_REQUIRED_MASK ARCH_HAS_OWN_IRQ_REGS "
+    "ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE ARCNET_DEBUG_MAX BITS_PER_LONG "
+    "BOOTLOADER DCACHE_WAY_SIZE DEBUG DEBUG_QMGR D_SKB "
+    "ENABLE_DEBUGGER FSM_DEBUG_HISTORY HASHED_PAGE_VIRTUAL "
+    "HAS_8BIT_TABLES INLINE_COPY_FROM_USER INLINE_COPY_TO_USER "
+    "MAX_NUMNODES MULTI_CACHE MULTI_CPU MULTI_ISA MULTI_TLB "
+    "MULTI_USER NEEDS_TXX9_IOSWABW NEEDS_TXX9_SWIZZLE_ADDR_B "
+    "NEED_DAC1064 NFS_DEBUG NODE_NOT_IN_PAGE_FLAGS "
+    "OPL3_SUPPORT_SYNTH ORINOCO_DEBUG PAGE_SIZE PCI_IOBASE "
+    "RAID6_USE_EMPTY_ZERO_PAGE SNDRV_PCM_INFO_MMAP_IOMEM STATIC "
+    "USE_V8_CRYPTO_EXTENSIONS VT_SINGLE_DRIVER WANT_WARN_ON_SLOWPATH "
+    "WILC_DEBUGFS XCHAL_DCACHE_IS_WRITEBACK XCHAL_HAVE_PTP_MMU "
+    "XCHAL_HAVE_SPANNING_WAY "
+    "ASM_CONST ASM_GLUE_CACHE_H ASM_GLUE_PROC_H BITS_PER_BYTE "
+    "BTRFS_CTREE_H COLDFIRE CPU_NAME DECOMPR_MM_H IXP4XX_QMGR_H "
+    "KERNEL_H KERN_DEBUG KERN_SOH KVM_UTIL_INTERNAL_H K_DEBUG "
+    "MATROXFB_DEBUG MAX_NR_ZONES MAX_PHYSMEM_BITS NCR_700_DEBUG "
+    "NODES_SHIFT NODES_WIDTH NR_PAGEFLAGS PAGE_FLAGS_LAYOUT_H "
+    "PAGE_OFFSET PAGE_SHIFT PCI_IO_END PCI_IO_PA PCI_IO_SIZE "
+    "PCI_IO_START PCI_IO_VIRT_BASE PKUNITY_PCILIO_BASE "
+    "PKUNITY_PCI_BASE QL_DEBUG RT2X00_H S5P_MFC_DEBUG_H_ "
+    "SECTIONS_SHIFT SECTIONS_WIDTH SECTION_SIZE_BITS "
+    "SNDRV_PCM_INFO_MMAP SZ_16M SZ_2M UL VMEMMAP_SIZE "
+    "VMEMMAP_START WANT_PAGE_VIRTUAL XCHAL_DCACHE_SIZE "
+    "XCHAL_DCACHE_WAYS XTENSA_HAL_NON_PRIVILEGED_ONLY "
+    "ZONES_SHIFT ZONES_WIDTH"
+).split())
+
 FORBIDDEN_UPPERCASE_DEFINE_PREFIXES = (
     "CONFIG_", "KBUILD_", "MODULE", "EXPORT_",
     "KSYMTAB", "KSTRTAB", "KCRCTAB", "LINUX_",
+    "ARCH_", "HAVE_", "BITS_PER_", "INLINE_COPY_",
 )
 
 FORBIDDEN_UPPERCASE_DEFINE_EXACT = (
@@ -254,20 +422,35 @@ FORBIDDEN_UPPERCASE_DEFINE_EXACT = (
         "IS_REACHABLE", "DISABLE_EXPORTS", "CRC_SYMBOL",
     })
     | FORBIDDEN_UPPERCASE_EXPORT_SYMBOLS
+    | FORBIDDEN_UPPERCASE_EXPORT_GUARD_MACROS
     | FORBIDDEN_HEADER_PASTE_MACROS
     | FORBIDDEN_SECTION_WRAPPER_MACROS
     | FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS
 )
 
-# Exhaustive Linux 4.19.294 full-tree .h files containing direct EXPORT_SYMBOL*( invocations
-# outside #define macro bodies (3/19,143 .h files).
+# Strict asm/* header allowlist (all other asm/*.h and */asm/*.h headers forbidden).
+ALLOWED_ASM_INCLUDE_HEADERS = frozenset({
+    "asm/byteorder.h",
+})
+
+# Exhaustive Linux 4.19.294 direct-export .h (3/19,136) + high-risk asm/kbuild/elfnote/syscall .h.
 FORBIDDEN_INCLUDE_HEADER_BASENAMES = frozenset({
     "mcsafe_test.h", "tree_exp.h", "tree_plugin.h",
+    "kbuild.h", "arm-smccc.h", "elfnote.h", "syscalls.h",
+    "cp15.h", "cputype.h", "opcodes.h", "opcodes-virt.h",
+    "opcodes-sec.h", "tls.h", "unified.h",
 })
 FORBIDDEN_INCLUDE_HEADERS = frozenset({
-    "arch/x86/include/asm/mcsafe_test.h", "asm/mcsafe_test.h",
-    "kernel/rcu/tree_exp.h", "kernel/rcu/tree_plugin.h",
-    "mcsafe_test.h", "tree_exp.h", "tree_plugin.h",
+    "arch/x86/include/asm/mcsafe_test.h", "asm/mcsafe_test.h", "mcsafe_test.h",
+    "kernel/rcu/tree_exp.h", "tree_exp.h",
+    "kernel/rcu/tree_plugin.h", "tree_plugin.h",
+    "linux/kbuild.h", "linux/arm-smccc.h", "linux/elfnote.h", "linux/syscalls.h",
+    "asm/cp15.h", "asm/cputype.h", "asm/opcodes.h", "asm/opcodes-virt.h",
+    "asm/opcodes-sec.h", "asm/tls.h", "asm/unified.h",
+    "arch/arm/include/asm/cp15.h", "arch/arm/include/asm/cputype.h",
+    "arch/arm/include/asm/opcodes.h", "arch/arm/include/asm/opcodes-virt.h",
+    "arch/arm/include/asm/opcodes-sec.h", "arch/arm/include/asm/tls.h",
+    "arch/arm/include/asm/unified.h",
 })
 
 KBUILD_EXACT_NAMES = frozenset({
@@ -525,6 +708,12 @@ def is_kbuild_file(relpath: str) -> bool:
     )
 
 
+def is_kconfig_file(relpath: str) -> bool:
+    """Return True if relpath targets a Kconfig definition file."""
+    base_low = relpath.rsplit("/", 1)[-1].lower()
+    return base_low == "kconfig" or base_low.startswith(("kconfig.", "kconfig-", "kconfig_"))
+
+
 def validate_sha256_hex(val: object, label: str) -> str:
     """Validate that val is strictly a 64-char lowercase ASCII hexadecimal SHA-256 string."""
     if type(val) is not str or len(val) != 64 or not HEX_LOWER_SET.issuperset(val):
@@ -552,34 +741,65 @@ def _digraph_hash_sub_cb(m: re.Match) -> str:
 
 
 def _splice_bs_continuations_only(text: str) -> str:
-    """Normalize '??/' -> '\\' and splice line continuations without converting digraphs."""
+    """Normalize '??/' -> '\\' and perform strict ISO C99 Phase-2 single-pass line splicing."""
     if "\\" not in text and "??/" not in text:
         return text
     cur = text.replace("??/", "\\") if "??/" in text else text
     if "\\" not in cur:
         return cur
-    bs_re = _get_re("C_BACKSLASH_CONT")
-    prev: Optional[str] = None
-    while cur != prev:
-        prev = cur
-        cur = bs_re.sub("", cur)
-    return cur
+    return _get_re("C_BACKSLASH_CONT").sub("", cur)
 
 
 def splice_c_continuations(text: str) -> str:
-    """Normalize C trigraphs ('??/' -> '\\', '??=' -> '#'), splice line continuations, and normalize '%:'/'%:%:'."""
+    """Normalize C trigraphs ('??/' -> '\\', '??=' -> '#'), perform strict Phase-2 single-pass splicing, and normalize '%:'/'%:%:'."""
     if "\\" not in text and "??" not in text and "%:" not in text:
         return text
     cur = _get_re("C_TRIGRAPH_SUB").sub(_trigraph_sub_cb, text) if "??" in text else text
     if "\\" in cur:
-        bs_re = _get_re("C_BACKSLASH_CONT")
-        prev: Optional[str] = None
-        while cur != prev:
-            prev = cur
-            cur = bs_re.sub("", cur)
+        cur = _get_re("C_BACKSLASH_CONT").sub("", cur)
     if "%:" in cur:
         cur = _get_re("C_DIGRAPH_HASH_SUB").sub(_digraph_hash_sub_cb, cur)
     return cur
+
+
+def _has_line_comment_trailing_bs(raw_text: str) -> Optional[str]:
+    """Reject any real '//' single-line comment ending with '\\[ \\t]*$' after '??/' -> '\\'."""
+    if ("\\" not in raw_text and "??/" not in raw_text) or "/" not in raw_text:
+        return None
+    norm = raw_text.replace("??/", "\\") if "??/" in raw_text else raw_text
+    if "\\" not in norm:
+        return None
+    has_split_slash = "/\\" in norm
+    has_cand_line = False
+    if "//" in norm:
+        pos = 0
+        while True:
+            idx = norm.find("//", pos)
+            if idx < 0:
+                break
+            le = norm.find("\n", idx)
+            seg = norm[idx:] if le < 0 else norm[idx:le]
+            if "\\" in seg and seg.rstrip(" \t").endswith("\\"):
+                has_cand_line = True
+                break
+            if le < 0:
+                break
+            pos = le + 1
+    if not has_cand_line and not has_split_slash:
+        return None
+    if has_cand_line:
+        for m in C_COMMENT_LEX_RE.finditer(norm):
+            tok = m.group(0)
+            if tok.startswith("//") and tok.rstrip(" \t").endswith("\\"):
+                return f"line-comment-continuation:{tok.strip()[:60]}"
+    if has_split_slash:
+        bs_spl = _get_re("C_BACKSLASH_CONT").sub("", norm)
+        if bs_spl != norm and "//" in bs_spl and "\\" in bs_spl:
+            for m in C_COMMENT_LEX_RE.finditer(bs_spl):
+                tok = m.group(0)
+                if tok.startswith("//") and tok.rstrip(" \t").endswith("\\"):
+                    return f"line-comment-continuation:{tok.strip()[:60]}"
+    return None
 
 
 def _strip_comment_cb(m: re.Match) -> str:
@@ -1036,79 +1256,26 @@ def _ends_with_dangling_cont(text: str) -> bool:
     return s.endswith("\\") or s.endswith("??/")
 
 
-def _find_whole_word(text: str, words: Tuple[str, ...]) -> Optional[str]:
-    """Fast C str.find whole-word matcher mathematically equivalent to \\b(?:w1|w2|...)\\b."""
-    n = len(text)
-    for w in words:
-        pos = text.find(w)
-        if pos < 0:
+def _find_banned_bare_ident(code_idents: List[str]) -> Optional[str]:
+    """Return categorized diagnostic if any identifier in code_idents is in ALL_BANNED_BARE_IDENT_SET."""
+    if ALL_BANNED_BARE_IDENT_SET.isdisjoint(code_idents):
+        return None
+    for tok in code_idents:
+        if tok not in ALL_BANNED_BARE_IDENT_SET:
             continue
-        wlen = len(w)
-        while pos >= 0:
-            if (pos == 0 or text[pos - 1] not in IDENT_CHAR_SET) and (
-                pos + wlen == n or text[pos + wlen] not in IDENT_CHAR_SET
-            ):
-                return w
-            pos = text.find(w, pos + wlen)
+        if tok in BARE_INLINE_ASM_SET:
+            return f"inline-asm:{tok}"
+        if tok in BARE_SECTION_ATTR_SET:
+            return f"custom-section:{tok}"
+        if tok in FORBIDDEN_HEADER_PASTE_MACROS:
+            return f"header-paste-macro:{tok}"
+        if tok in FORBIDDEN_SECTION_WRAPPER_MACROS:
+            return f"section-wrapper-macro:{tok}"
+        if tok in FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS:
+            return f"asm-export-wrapper-macro:{tok}"
+        if tok in BARE_PRAGMA_SET:
+            return f"pragma-op:{tok}"
     return None
-
-
-def _count_whole_words(text: str, words: Tuple[str, ...]) -> int:
-    """Count total whole-word occurrences of words in text via C str.find."""
-    n = len(text)
-    total = 0
-    for w in words:
-        pos = text.find(w)
-        if pos < 0:
-            continue
-        wlen = len(w)
-        while pos >= 0:
-            if (pos == 0 or text[pos - 1] not in IDENT_CHAR_SET) and (
-                pos + wlen == n or text[pos + wlen] not in IDENT_CHAR_SET
-            ):
-                total += 1
-            pos = text.find(w, pos + wlen)
-    return total
-
-
-def _has_header_paste_exact_sub(text: str, low: str) -> bool:
-    return (
-        ("CAT" in text and _find_whole_word(text, ("CAT", "CAT1", "CAT2", "CAT2_", "CAT3", "CAT3_", "__CAT")) is not None)
-        or ("EVAL" in text and _find_whole_word(text, ("EVAL",)) is not None)
-        or ("_AC" in text and _find_whole_word(text, ("_AC", "__AC")) is not None)
-        or "btree" in low
-        or "ipset_token" in low
-        or "uverbs" in low
-        or "cast_to_u64" in low
-        or "get_buffers" in low
-        or "ef4_val" in low
-        or "efx_val" in low
-        or "request_value_" in low
-        or "struct_name_" in low
-        or "_gp_all" in low
-        or "_port_all" in low
-    )
-
-
-def _has_sec_asm_wrap_sub(text: str, low: str) -> bool:
-    return (
-        ("SEC" in text and _find_whole_word(text, ("SEC",)) is not None)
-        or "pci_fixup_section" in low
-        or "per_cpu_section" in low
-        or "pcpu_attrs" in low
-        or "kentry" in low
-        or "define_initcall" in low
-        or "acpi_declare_probe_entry" in low
-        or "_of_declare" in low
-        or "elfnote" in low
-        or "define_vvar" in low
-        or "bpf_annotate_kv_pair" in low
-        or "asm_volatile_goto" in low
-        or "_bug_flags" in low
-        or "alias_mv" in low
-        or "define_machine" in low
-        or "nfit_test_watermark" in low
-    )
 
 
 def _is_valid_include_arg(inc_arg: str) -> bool:
@@ -1129,13 +1296,32 @@ def _is_valid_include_arg(inc_arg: str) -> bool:
     return True
 
 
+def _strip_valid_inc_cb(m: re.Match) -> str:
+    tok = m.group(0)
+    if ".." in tok or "//" in tok:
+        return tok
+    return ""
+
+
+def _strip_valid_include_lines_for_code(code_only: str) -> str:
+    """Strip syntactically valid '#include <...h>' / '#include \"\"' directive lines before bare-word code checks.
+
+    Prevents angle-bracket include paths such as '#include <asm/cp15.h>' or
+    '#include <asm/byteorder.h>' from falsely triggering inline-asm:asm in code_only,
+    leaving include path adjudication strictly to _check_pp_directives_text().
+    """
+    if "#" not in code_only or "include" not in code_only:
+        return code_only
+    return _get_re("VALID_CODE_INCLUDE_LINE").sub(_strip_valid_inc_cb, code_only)
+
+
 def _check_pp_directives_text(
     pp_lines: str,
     is_tier0: bool,
     check_includes: bool,
     file_label: str = "",
 ) -> Optional[str]:
-    """Enforce closed R9 preprocessor directive rules on Phase-3 normalized '#' lines."""
+    """Enforce closed R10 pure-positive preprocessor directive rules on Phase-3 normalized '#' lines."""
     if not pp_lines or "#" not in pp_lines:
         return None
     for full_line in pp_lines.split("\n"):
@@ -1144,26 +1330,20 @@ def _check_pp_directives_text(
             continue
         after_hash = s[1:].lstrip(" \t")
         if not after_hash:
-            continue
+            return "pp-null-directive-forbidden"
         c0 = after_hash[0]
         if "0" <= c0 <= "9":
             return "pp-linemarker-forbidden"
         if c0 not in IDENT_CHAR_SET:
-            continue
+            return f"pp-invalid-directive:{full_line.strip()[:80]}"
         klen = 1
         n_ah = len(after_hash)
         while klen < n_ah and after_hash[klen] in IDENT_CHAR_SET:
             klen += 1
         kw = after_hash[:klen]
         rest = after_hash[klen:]
-        if kw == "undef":
-            return f"pp-undef-forbidden:{full_line.strip()[:80]}"
-        if kw == "pragma":
-            return f"pp-pragma-forbidden:{full_line.strip()[:80]}"
-        if kw == "line":
-            return f"pp-line-forbidden:{full_line.strip()[:80]}"
-        if kw == "include_next":
-            return f"pp-include-next-forbidden:{full_line.strip()[:80]}"
+        if kw not in ALLOWED_PP_DIRECTIVES:
+            return f"pp-directive-forbidden:{kw}:{full_line.strip()[:80]}"
         if kw == "include":
             if check_includes:
                 inc_arg = rest.strip()
@@ -1175,7 +1355,12 @@ def _check_pp_directives_text(
                     hdr_low in FORBIDDEN_INCLUDE_HEADERS
                     or hdr_base in FORBIDDEN_INCLUDE_HEADER_BASENAMES
                 ):
-                    return f"pp-forbidden-export-header:{full_line.strip()[:80]}"
+                    return f"pp-forbidden-include-header:{full_line.strip()[:80]}"
+                if (
+                    (hdr_low.startswith("asm/") or "/asm/" in hdr_low)
+                    and hdr_low not in ALLOWED_ASM_INCLUDE_HEADERS
+                ):
+                    return f"pp-forbidden-asm-header:{full_line.strip()[:80]}"
             continue
         if kw == "define":
             if not rest or rest[0] not in (" ", "\t"):
@@ -1188,6 +1373,7 @@ def _check_pp_directives_text(
             while mlen < n_as and after_sp[mlen] in IDENT_CHAR_SET:
                 mlen += 1
             mname = after_sp[:mlen]
+            def_body = after_sp[mlen:]
             is_func_tight = mlen < n_as and after_sp[mlen] == "("
             is_upper_ok = mname[0] in UPPER_ALPHA_SET and all(
                 ch in UPPER_IDENT_CHAR_SET for ch in mname
@@ -1204,6 +1390,7 @@ def _check_pp_directives_text(
                     if (
                         not is_func_tight
                         or (file_label, mname) not in ALLOWED_EXACT_LOWERCASE_FUNC_DEFINES_PATCH
+                        or _get_re("IPSET_DEREF_WHITELIST").fullmatch(full_line) is None
                     ):
                         return f"pp-define-non-uppercase:{mname}"
             else:
@@ -1222,6 +1409,10 @@ def _check_pp_directives_text(
                     or "GLUE" in mname
                 ):
                     return f"pp-define-forbidden-macro:{mname}"
+            if '"' in def_body:
+                return f"pp-define-string-literal-forbidden:{mname}"
+            if "#" in def_body and not (is_tier0 and mname == "bbr_param"):
+                return f"pp-define-hash-op-forbidden:{mname}"
             continue
         if kw == "if" and check_includes:
             r_cond = rest.lstrip(" \t")
@@ -1240,7 +1431,12 @@ def _check_c_lexical_pp_guards(
     code_only_pre: Optional[str] = None,
     file_label: str = "",
 ) -> Optional[str]:
-    """Enforce closed R9 C lexical, paste-macro, inline asm, ELF section, #include, and pure-positive PP guards."""
+    """Enforce closed R10 C lexical, continuation, paste-macro, inline asm, ELF section, #include, and pure-positive PP guards."""
+    # 0. Defense-in-depth: reject any '//' line comment ending with trailing backslash continuation
+    lc_hit = _has_line_comment_trailing_bs(raw_text)
+    if lc_hit is not None:
+        return lc_hit
+
     spl = splice_c_continuations(raw_text) if spliced is None else spliced
 
     # 1. Explicit ISO C digraph ban (%:, %:%:, <:, :>, <%, %>) outside comments & string/char literals
@@ -1272,72 +1468,36 @@ def _check_c_lexical_pp_guards(
                 return f"digraph:{m_dg.group(0)}"
 
     # 2. Pure closed ## ban, header paste macros, inline asm, bare attribute/section/addressable,
-    #    parameterized section/asm/export wrappers, and _Pragma/__pragma (outside comments & strings)
-    spl_low = spl.lower()
-    has_paste_cand = "##" in spl
-    has_asm_cand = "asm" in spl_low
-    has_sec_attr_cand = (
-        "section" in spl_low or "attribute" in spl_low or "addressable" in spl_low
+    #    full-tree section/asm/export wrappers, _Pragma/__pragma, and pure-ASCII/no-$/no-UCN code_only
+    code_only_raw = (
+        _strip_comments_and_str_contents(spl)
+        if code_only_pre is None
+        else code_only_pre
     )
-    has_pragma_cand = "pragma" in spl_low
-    has_hpaste_fam = "paste" in spl_low or "concat" in spl_low or "glue" in spl_low
-    has_hpaste_exact = _has_header_paste_exact_sub(spl, spl_low)
-    has_sec_wrap = _has_sec_asm_wrap_sub(spl, spl_low)
-
-    if (
-        has_paste_cand
-        or has_asm_cand
-        or has_sec_attr_cand
-        or has_pragma_cand
-        or has_hpaste_fam
-        or has_hpaste_exact
-        or has_sec_wrap
-    ):
-        code_only = (
-            _strip_comments_and_str_contents(spl)
-            if code_only_pre is None
-            else code_only_pre
-        )
-        code_low = code_only.lower()
-        if has_paste_cand and "##" in code_only:
-            if not is_tier0:
-                return "token-paste:##"
-            wl_re = _get_re("BBR_PARAM_WHITELIST")
-            paste_lines = _extract_lines_with_sub(code_only, "##")
-            for ln in paste_lines.split("\n"):
-                if "##" in ln and wl_re.fullmatch(ln) is None:
-                    return f"token-paste:{ln.strip()[:80]}"
-        if has_hpaste_fam and (
-            "paste" in code_low or "concat" in code_low or "glue" in code_low
-        ):
-            m_hp = _get_re("HEADER_PASTE_FAMILY").search(code_only)
-            if m_hp is not None:
-                return f"header-paste-macro:{m_hp.group(0)}"
-        if has_hpaste_exact:
-            w_hpe = _find_whole_word(code_only, BARE_HEADER_PASTE_EXACT_WORDS)
-            if w_hpe is not None:
-                return f"header-paste-macro:{w_hpe}"
-        if has_asm_cand and "asm" in code_low:
-            w_asm = _find_whole_word(code_only, BARE_INLINE_ASM_WORDS)
-            if w_asm is not None:
-                return f"inline-asm:{w_asm}"
-        if has_sec_attr_cand and (
-            "section" in code_low or "attribute" in code_low or "addressable" in code_low
-        ):
-            w_sec = _find_whole_word(code_only, BARE_SECTION_ATTR_WORDS)
-            if w_sec is not None:
-                return f"custom-section:{w_sec}"
-        if has_sec_wrap:
-            w_sw = _find_whole_word(code_only, BARE_SECTION_WRAPPER_WORDS)
-            if w_sw is not None:
-                return f"section-wrapper-macro:{w_sw}"
-            w_aw = _find_whole_word(code_only, BARE_ASM_EXPORT_WRAPPER_WORDS)
-            if w_aw is not None:
-                return f"asm-export-wrapper-macro:{w_aw}"
-        if has_pragma_cand and "pragma" in code_low:
-            w_pr = _find_whole_word(code_only, BARE_PRAGMA_WORDS)
-            if w_pr is not None:
-                return f"pragma-op:{w_pr}"
+    code_clean = _strip_valid_include_lines_for_code(code_only_raw)
+    if not code_clean.isascii():
+        return "code-non-ascii-forbidden"
+    if "$" in code_clean:
+        return "code-dollar-ident-forbidden"
+    if "\\u" in code_clean or "\\U" in code_clean:
+        return "code-ucn-escape-forbidden"
+    if "##" in code_clean:
+        if not is_tier0:
+            return "token-paste:##"
+        wl_re = _get_re("BBR_PARAM_WHITELIST")
+        paste_lines = _extract_lines_with_sub(code_clean, "##")
+        for ln in paste_lines.split("\n"):
+            if "##" in ln and wl_re.fullmatch(ln) is None:
+                return f"token-paste:{ln.strip()[:80]}"
+    code_low = code_clean.lower()
+    if "paste" in code_low or "concat" in code_low or "glue" in code_low:
+        m_hp = _get_re("HEADER_PASTE_FAMILY").search(code_clean)
+        if m_hp is not None:
+            return f"header-paste-macro:{m_hp.group(0)}"
+    code_idents = IDENT_SCAN_RE.findall(code_clean)
+    bare_hit = _find_banned_bare_ident(code_idents)
+    if bare_hit is not None:
+        return bare_hit
 
     # 3. Preprocessor directive guards (Phase-3 single-space block comment normalized)
     if "#" in spl:
@@ -1562,15 +1722,16 @@ def export_pp_signatures(
 ) -> Tuple[
     Tuple[Tuple[str, str, str, int, Tuple[Tuple[Tuple[str, str], ...], ...]], ...],
     Tuple[str, ...],
-    Tuple[Tuple[str, str], ...],
+    Tuple[Tuple[str, str, str], ...],
 ]:
-    """Compute whole-file export signatures, exported symbol set S, and any #define/#undef shadowing S."""
+    """Compute whole-file export signatures, exported symbol set S, and any #define/#undef touching S | guard_syms."""
     norm_lines = _norm_lines_preserve_count(split_lf_lines(text))
     pp_stack: List[Tuple[Tuple[str, str], ...]] = []
     unmatched_endif = 0
     sigs: List[Tuple[str, str, str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     exported_syms: Set[str] = set()
-    pp_defs_undefs: List[Tuple[str, str]] = []
+    guard_syms: Set[str] = set()
+    pp_defs_undefs: List[Tuple[str, str, str]] = []
     non_pp_lines: List[str] = []
     pp_cond_re = _get_re("PP_COND")
     pp_def_undef_re = _get_re("PP_DEFINE_UNDEF_ANY")
@@ -1597,7 +1758,7 @@ def export_pp_signatures(
                 continue
             md = pp_def_undef_re.match(nln)
             if md is not None:
-                pp_defs_undefs.append((md.group(1), md.group(2)))
+                pp_defs_undefs.append((md.group(1), md.group(2), " ".join(nln.split())))
                 continue
             if nln.lstrip().startswith("#"):
                 continue
@@ -1605,6 +1766,12 @@ def export_pp_signatures(
         if _has_export_kw(nln.lower()) and _get_re("FORBIDDEN_EXPORT").search(nln) is not None:
             norm_s = " ".join(nln.split())
             stk_tup = tuple(pp_stack)
+            for frame in pp_stack:
+                for _, cond_expr in frame:
+                    if cond_expr:
+                        for tok in IDENT_SCAN_RE.findall(cond_expr):
+                            if tok != "defined":
+                                guard_syms.add(tok)
             found_call = False
             for em in exp_call_re.finditer(nln):
                 found_call = True
@@ -1619,8 +1786,9 @@ def export_pp_signatures(
             for em in exp_call_re.finditer(non_pp_joined):
                 exported_syms.add(em.group(2))
 
+    protected_syms = exported_syms | guard_syms
     shadowed = tuple(
-        sorted({(kw, name) for kw, name in pp_defs_undefs if name in exported_syms})
+        sorted({(kw, name, norm_ln) for kw, name, norm_ln in pp_defs_undefs if name in protected_syms})
     )
     return (tuple(sigs), tuple(sorted(exported_syms)), shadowed)
 
@@ -1673,17 +1841,24 @@ def _verify_whole_file_export_conservation(
                 f"whole-file EXPORT_SYMBOL conservation failed for '{rel}': "
                 f"before={expected_counts}, after={after_counts}"
             )
-        before_sigs, before_syms, _ = expected_sig_bundle
+        before_sigs, before_syms, before_shadowed = expected_sig_bundle
         after_sigs, after_syms, after_shadowed = after_sig_bundle
         if after_sigs != before_sigs or after_syms != before_syms:
             errs.append(
                 f"whole-file EXPORT_SYMBOL pp-stack signature conservation failed for '{rel}': "
                 f"before_count={len(before_sigs)}, after_count={len(after_sigs)}"
             )
-        if after_shadowed:
+        after_syms_set = set(after_syms)
+        exp_shadowed = [item for item in after_shadowed if item[1] in after_syms_set]
+        if exp_shadowed:
             errs.append(
                 f"whole-file EXPORT_SYMBOL macro shadowing forbidden for '{rel}': "
-                f"shadowed={list(after_shadowed)}"
+                f"shadowed={exp_shadowed}"
+            )
+        elif after_shadowed != before_shadowed:
+            errs.append(
+                f"whole-file EXPORT_SYMBOL guard macro shadowing forbidden for '{rel}': "
+                f"before={list(before_shadowed)}, after={list(after_shadowed)}"
             )
     return errs
 
@@ -2004,65 +2179,35 @@ def _find_forbidden_ctrls(text: str) -> List[str]:
     )
 
 
-def _has_any_hunk_low_kw(all_low: str) -> bool:
-    if (
+def _has_any_hunk_substr_kw(all_low: str) -> bool:
+    return (
         "export" in all_low
         or "symbol" in all_low
         or "ksymtab" in all_low
         or "kstrtab" in all_low
         or "kcrctab" in all_low
+        or "crc_symbol" in all_low
+        or "disable_exports" in all_low
         or "paste" in all_low
         or "concat" in all_low
         or "glue" in all_low
-        or "asm" in all_low
-        or "section" in all_low
-        or "attribute" in all_low
-        or "addressable" in all_low
         or "pragma" in all_low
         or "include" in all_low
         or "define" in all_low
         or "undef" in all_low
-        or "btree" in all_low
-        or "uverbs" in all_low
-        or "elfnote" in all_low
-        or "kentry" in all_low
-    ):
-        return True
-    if "_" not in all_low:
-        return False
-    return (
-        "crc_symbol" in all_low
-        or "disable_exports" in all_low
-        or "ipset_token" in all_low
-        or "cast_to_u64" in all_low
-        or "get_buffers" in all_low
-        or "pcpu_attrs" in all_low
-        or "define_initcall" in all_low
-        or "acpi_declare_probe_entry" in all_low
-        or "_of_declare" in all_low
-        or "define_vvar" in all_low
-        or "bpf_annotate_kv_pair" in all_low
-        or "ef4_val" in all_low
-        or "efx_val" in all_low
-        or "request_value_" in all_low
-        or "struct_name_" in all_low
-        or "_gp_all" in all_low
-        or "_port_all" in all_low
-        or "_bug_flags" in all_low
-        or "alias_mv" in all_low
-        or "define_machine" in all_low
-        or "nfit_test_watermark" in all_low
     )
 
 
 def _hunk_needs_security_check(all_hunk_bodies: str) -> Tuple[bool, Optional[str]]:
-    """Fast C-substring pre-filter mathematically equivalent to HUNK_SECURITY_TRIGGER_RE."""
+    """Fast O(1)-set pre-filter mathematically >= HUNK_SECURITY_TRIGGER_RE."""
     if (
         "#" in all_hunk_bodies
         or '"' in all_hunk_bodies
         or "\\" in all_hunk_bodies
         or "/*" in all_hunk_bodies
         or "*/" in all_hunk_bodies
+        or "$" in all_hunk_bodies
+        or not all_hunk_bodies.isascii()
         or "??" in all_hunk_bodies
         or "%:" in all_hunk_bodies
         or "<:" in all_hunk_bodies
@@ -2071,18 +2216,12 @@ def _hunk_needs_security_check(all_hunk_bodies: str) -> Tuple[bool, Optional[str
         or "%>" in all_hunk_bodies
     ):
         return (True, None)
-    if (
-        "SEC" in all_hunk_bodies
-        or "CAT" in all_hunk_bodies
-        or "EVAL" in all_hunk_bodies
-        or "_AC" in all_hunk_bodies
-    ):
-        if _find_whole_word(all_hunk_bodies, BARE_HUNK_UPPER_TRIGGERS) is not None:
-            return (True, None)
     all_low = all_hunk_bodies.lower()
-    if not _has_any_hunk_low_kw(all_low):
-        return (False, None)
-    return (HUNK_SECURITY_TRIGGER_RE.search(all_hunk_bodies) is not None, all_low)
+    if _has_any_hunk_substr_kw(all_low):
+        return (True, all_low)
+    if not ALL_BANNED_BARE_IDENT_SET.isdisjoint(IDENT_SCAN_RE.findall(all_hunk_bodies)):
+        return (True, all_low)
+    return (False, None)
 
 
 def parse_diff_files_and_check_invariants(
@@ -2230,10 +2369,15 @@ def parse_diff_files_and_check_invariants(
             )
         return canonical_ok
 
-    def check_hunk_export_streams(file_label: str, ops: List[Tuple[str, str]]) -> None:
+    def check_hunk_export_streams(
+        file_label: str,
+        ops: List[Tuple[str, str]],
+        hunk_bodies_list: List[str],
+        is_ch: bool,
+        is_mk_hunk: bool,
+    ) -> None:
         if not ops:
             return
-        is_ch = file_label.endswith(".c") or file_label.endswith(".h")
         if is_ch:
             if ops[0][0] != " " or ops[-1][0] != " ":
                 errors.append(
@@ -2241,16 +2385,48 @@ def parse_diff_files_and_check_invariants(
                     f"hunk forbidden on C/H file"
                 )
 
-        all_hunk_bodies = "\n".join(body for _, body in ops)
+        all_hunk_bodies = "\n".join(hunk_bodies_list)
+        if is_mk_hunk and "\\" in all_hunk_bodies:
+            # Check continuation-spliced +/- blocks on allowlisted Makefile/Kbuild files
+            mk_op = ""
+            mk_buf: List[str] = []
+            kb_re = _get_re("KBUILD_FORBIDDEN_DIRECTIVE")
+            bs_re = _get_re("C_BACKSLASH_CONT")
+            for op_m, body_m in ops:
+                if op_m != mk_op:
+                    if mk_buf and mk_op in ("+", "-"):
+                        spl_mk = bs_re.sub("", "\n".join(mk_buf))
+                        m_kb = kb_re.search(spl_mk)
+                        if m_kb is not None:
+                            errors.append(
+                                f"{pid} ({file_label}): forbidden Kbuild/Makefile directive/flag "
+                                f"across continuation ({m_kb.group(0).strip()})"
+                            )
+                    mk_op = op_m
+                    mk_buf = [body_m]
+                else:
+                    mk_buf.append(body_m)
+            if mk_buf and mk_op in ("+", "-"):
+                spl_mk = bs_re.sub("", "\n".join(mk_buf))
+                m_kb = kb_re.search(spl_mk)
+                if m_kb is not None:
+                    errors.append(
+                        f"{pid} ({file_label}): forbidden Kbuild/Makefile directive/flag "
+                        f"across continuation ({m_kb.group(0).strip()})"
+                    )
+
         need_sec, all_low_cached = _hunk_needs_security_check(all_hunk_bodies)
         if not need_sec:
             return
 
         # Fast path for hunks triggered solely by comments ('/*','*/') or strings ('"')
-        # with zero '#', '\\', '??', digraphs, or banned keywords/macros.
+        # with zero '#', '\\', '$', non-ASCII, '??', digraphs, or banned keywords/macros.
+        all_idents_cached: Optional[List[str]] = None
         if (
             "#" not in all_hunk_bodies
             and "\\" not in all_hunk_bodies
+            and "$" not in all_hunk_bodies
+            and all_hunk_bodies.isascii()
             and "??" not in all_hunk_bodies
             and "%:" not in all_hunk_bodies
             and "<:" not in all_hunk_bodies
@@ -2260,43 +2436,43 @@ def parse_diff_files_and_check_invariants(
         ):
             fast_low = all_hunk_bodies.lower() if all_low_cached is None else all_low_cached
             all_low_cached = fast_low
-            if not _has_any_hunk_low_kw(fast_low) and (
-                (
-                    "SEC" not in all_hunk_bodies
-                    and "CAT" not in all_hunk_bodies
-                    and "EVAL" not in all_hunk_bodies
-                    and "_AC" not in all_hunk_bodies
-                )
-                or _find_whole_word(all_hunk_bodies, BARE_HUNK_UPPER_TRIGGERS) is None
-            ):
-                fast_ok = True
-                if "/*" in all_hunk_bodies or "*/" in all_hunk_bodies:
-                    if _has_export_kw(_strip_comments_only(all_hunk_bodies).lower()):
-                        fast_ok = False
-                if fast_ok and '"' in all_hunk_bodies and all_hunk_bodies.count('"') >= 4:
-                    if _get_re("C_STRLIT_NEED").search(all_hunk_bodies) is not None:
-                        for ms in _get_re("C_STRLIT_WORK").finditer(all_hunk_bodies):
-                            if _has_export_kw(_join_and_decode_strlit_seq(ms).lower()):
-                                fast_ok = False
-                                break
-                if fast_ok:
-                    if is_ch:
-                        pm_lex = False
-                        for op_c, b_c in ops:
-                            if op_c != " " and ("*" in b_c or "/" in b_c or '"' in b_c or "'" in b_c):
-                                pm_lex = True
-                                break
-                        if pm_lex:
-                            o_txt = "\n".join(b_c for op_c, b_c in ops if op_c != "+")
-                            n_txt = "\n".join(b_c for op_c, b_c in ops if op_c != "-")
-                            o_cmt = _scan_comment_string_state(o_txt)
-                            n_cmt = _scan_comment_string_state(n_txt)
-                            if o_cmt != n_cmt:
-                                errors.append(
-                                    f"{pid} ({file_label}): unbalanced C block-comment or string state across hunk "
-                                    f"(old={o_cmt}, new={n_cmt})"
-                                )
-                    return
+            if not _has_any_hunk_substr_kw(fast_low):
+                all_idents_cached = IDENT_SCAN_RE.findall(all_hunk_bodies)
+                if ALL_BANNED_BARE_IDENT_SET.isdisjoint(all_idents_cached):
+                    fast_ok = True
+                    if "/*" in all_hunk_bodies or "*/" in all_hunk_bodies:
+                        if _has_export_kw(_strip_comments_only(all_hunk_bodies).lower()):
+                            fast_ok = False
+                    if fast_ok and '"' in all_hunk_bodies and all_hunk_bodies.count('"') >= 4:
+                        if _get_re("C_STRLIT_NEED").search(all_hunk_bodies) is not None:
+                            for ms in _get_re("C_STRLIT_WORK").finditer(all_hunk_bodies):
+                                if _has_export_kw(_join_and_decode_strlit_seq(ms).lower()):
+                                    fast_ok = False
+                                    break
+                    if fast_ok:
+                        if is_ch:
+                            pm_lex = False
+                            for op_c, b_c in ops:
+                                if op_c != " " and (
+                                    "/*" in b_c
+                                    or "*/" in b_c
+                                    or "//" in b_c
+                                    or '"' in b_c
+                                    or "'" in b_c
+                                ):
+                                    pm_lex = True
+                                    break
+                            if pm_lex:
+                                o_txt = "\n".join(b_c for op_c, b_c in ops if op_c != "+")
+                                n_txt = "\n".join(b_c for op_c, b_c in ops if op_c != "-")
+                                o_cmt = _scan_comment_string_state(o_txt)
+                                n_cmt = _scan_comment_string_state(n_txt)
+                                if o_cmt != n_cmt:
+                                    errors.append(
+                                        f"{pid} ({file_label}): unbalanced C block-comment or string state across hunk "
+                                        f"(old={o_cmt}, new={n_cmt})"
+                                    )
+                        return
 
         plus_blocks: List[str] = []
         minus_blocks: List[str] = []
@@ -2513,46 +2689,33 @@ def parse_diff_files_and_check_invariants(
                             )
 
             need_code_delta = (
-                "asm" in all_low
-                or "section" in all_low
-                or "attribute" in all_low
-                or "addressable" in all_low
-                or "pragma" in all_low
-                or "paste" in all_low
+                "paste" in all_low
                 or "concat" in all_low
                 or "glue" in all_low
                 or "##" in all_hunk_bodies
                 or "%:" in all_hunk_bodies
                 or "??" in all_hunk_bodies
-                or _has_header_paste_exact_sub(all_hunk_bodies, all_low)
-                or _has_sec_asm_wrap_sub(all_hunk_bodies, all_low)
+                or "$" in all_hunk_bodies
+                or not all_hunk_bodies.isascii()
+                or not ALL_BANNED_BARE_IDENT_SET.isdisjoint(
+                    IDENT_SCAN_RE.findall(all_hunk_bodies)
+                    if all_idents_cached is None
+                    else all_idents_cached
+                )
             )
             if need_code_delta:
-                old_code = _strip_comments_and_str_contents(splice_c_continuations(old_text))
-                new_code = _strip_comments_and_str_contents(splice_c_continuations(new_text))
+                old_code = _strip_valid_include_lines_for_code(
+                    _strip_comments_and_str_contents(splice_c_continuations(old_text))
+                )
+                new_code = _strip_valid_include_lines_for_code(
+                    _strip_comments_and_str_contents(splice_c_continuations(new_text))
+                )
                 old_code_low = old_code.lower()
                 new_code_low = new_code.lower()
                 if old_code.count("##") != new_code.count("##"):
                     errors.append(
                         f"{pid} ({file_label}): token-paste '##' delta forbidden across hunk stream"
                     )
-                if "asm" in old_code_low or "asm" in new_code_low:
-                    if _count_whole_words(old_code, BARE_INLINE_ASM_WORDS) != _count_whole_words(new_code, BARE_INLINE_ASM_WORDS):
-                        errors.append(
-                            f"{pid} ({file_label}): inline asm delta forbidden across hunk stream"
-                        )
-                if (
-                    "section" in old_code_low
-                    or "section" in new_code_low
-                    or "attribute" in old_code_low
-                    or "attribute" in new_code_low
-                    or "addressable" in old_code_low
-                    or "addressable" in new_code_low
-                ):
-                    if _count_whole_words(old_code, BARE_SECTION_ATTR_WORDS) != _count_whole_words(new_code, BARE_SECTION_ATTR_WORDS):
-                        errors.append(
-                            f"{pid} ({file_label}): custom ELF section/attribute delta forbidden across hunk stream"
-                        )
                 if (
                     "paste" in old_code_low
                     or "paste" in new_code_low
@@ -2566,21 +2729,47 @@ def parse_diff_files_and_check_invariants(
                         errors.append(
                             f"{pid} ({file_label}): header paste macro delta forbidden across hunk stream"
                         )
-                if _has_header_paste_exact_sub(old_code, old_code_low) or _has_header_paste_exact_sub(new_code, new_code_low):
-                    if _count_whole_words(old_code, BARE_HEADER_PASTE_EXACT_WORDS) != _count_whole_words(new_code, BARE_HEADER_PASTE_EXACT_WORDS):
+                old_idents = IDENT_SCAN_RE.findall(old_code)
+                new_idents = IDENT_SCAN_RE.findall(new_code)
+                if (
+                    not ALL_BANNED_BARE_IDENT_SET.isdisjoint(old_idents)
+                    or not ALL_BANNED_BARE_IDENT_SET.isdisjoint(new_idents)
+                ):
+                    o_asm = sum(1 for t in old_idents if t in BARE_INLINE_ASM_SET)
+                    n_asm = sum(1 for t in new_idents if t in BARE_INLINE_ASM_SET)
+                    if o_asm != n_asm:
+                        errors.append(
+                            f"{pid} ({file_label}): inline asm delta forbidden across hunk stream"
+                        )
+                    o_sec = sum(1 for t in old_idents if t in BARE_SECTION_ATTR_SET)
+                    n_sec = sum(1 for t in new_idents if t in BARE_SECTION_ATTR_SET)
+                    if o_sec != n_sec:
+                        errors.append(
+                            f"{pid} ({file_label}): custom ELF section/attribute delta forbidden across hunk stream"
+                        )
+                    o_hpe = sum(1 for t in old_idents if t in FORBIDDEN_HEADER_PASTE_MACROS)
+                    n_hpe = sum(1 for t in new_idents if t in FORBIDDEN_HEADER_PASTE_MACROS)
+                    if o_hpe != n_hpe:
                         errors.append(
                             f"{pid} ({file_label}): header paste macro delta forbidden across hunk stream"
                         )
-                if _has_sec_asm_wrap_sub(old_code, old_code_low) or _has_sec_asm_wrap_sub(new_code, new_code_low):
-                    if (
-                        _count_whole_words(old_code, BARE_SECTION_WRAPPER_WORDS) != _count_whole_words(new_code, BARE_SECTION_WRAPPER_WORDS)
-                        or _count_whole_words(old_code, BARE_ASM_EXPORT_WRAPPER_WORDS) != _count_whole_words(new_code, BARE_ASM_EXPORT_WRAPPER_WORDS)
-                    ):
+                    o_wrap = sum(
+                        1
+                        for t in old_idents
+                        if t in FORBIDDEN_SECTION_WRAPPER_MACROS or t in FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS
+                    )
+                    n_wrap = sum(
+                        1
+                        for t in new_idents
+                        if t in FORBIDDEN_SECTION_WRAPPER_MACROS or t in FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS
+                    )
+                    if o_wrap != n_wrap:
                         errors.append(
                             f"{pid} ({file_label}): section/asm/export wrapper macro delta forbidden across hunk stream"
                         )
-                if "pragma" in old_code_low or "pragma" in new_code_low:
-                    if _count_whole_words(old_code, BARE_PRAGMA_WORDS) != _count_whole_words(new_code, BARE_PRAGMA_WORDS):
+                    o_pr = sum(1 for t in old_idents if t in BARE_PRAGMA_SET)
+                    n_pr = sum(1 for t in new_idents if t in BARE_PRAGMA_SET)
+                    if o_pr != n_pr:
                         errors.append(
                             f"{pid} ({file_label}): _Pragma/__pragma delta forbidden across hunk stream"
                         )
@@ -2654,9 +2843,12 @@ def parse_diff_files_and_check_invariants(
     cur_fa = ""
     cur_fb = ""
     cur_fa_valid = False
+    is_cur_ch = False
     is_root_mf = False
     is_ipv4_mf = False
     is_ipv4_kc = False
+    is_mk_kbuild = False
+    is_special_kb = False
     in_section = False
     saw_index = False
     saw_old = False
@@ -2669,6 +2861,7 @@ def parse_diff_files_and_check_invariants(
     kconfig_help_hdr_indent = -1
     kconfig_help_body_indent = -1
     hunk_ops: List[Tuple[str, str]] = []
+    hunk_bodies: List[str] = []
 
     for line in split_lf_lines(diff_body):
         if rem_old > 0 or rem_new > 0:
@@ -2684,14 +2877,17 @@ def parse_diff_files_and_check_invariants(
                     rem_old -= 1
                     rem_new -= 1
                     allow_no_newline = True
-                    hunk_ops.append((" ", line[1:]))
+                    body_s = line[1:]
+                    hunk_ops.append((" ", body_s))
+                    hunk_bodies.append(body_s)
                 if is_ipv4_kc:
                     in_kconfig_help = False
                     kconfig_help_hdr_indent = -1
                     kconfig_help_body_indent = -1
                 if rem_old == 0 and rem_new == 0:
-                    check_hunk_export_streams(cur_fa, hunk_ops)
+                    check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch, is_mk_kbuild)
                     hunk_ops = []
+                    hunk_bodies = []
                 continue
             if ch0 == "+":
                 if rem_new <= 0:
@@ -2703,7 +2899,9 @@ def parse_diff_files_and_check_invariants(
                 else:
                     rem_new -= 1
                     allow_no_newline = True
-                    hunk_ops.append(("+", line[1:]))
+                    body_s = line[1:]
+                    hunk_ops.append(("+", body_s))
+                    hunk_bodies.append(body_s)
             elif ch0 == "-":
                 if rem_old <= 0:
                     errors.append(
@@ -2714,7 +2912,9 @@ def parse_diff_files_and_check_invariants(
                 else:
                     rem_old -= 1
                     allow_no_newline = True
-                    hunk_ops.append(("-", line[1:]))
+                    body_s = line[1:]
+                    hunk_ops.append(("-", body_s))
+                    hunk_bodies.append(body_s)
                 if is_ipv4_kc:
                     in_kconfig_help = False
                     kconfig_help_hdr_indent = -1
@@ -2730,8 +2930,9 @@ def parse_diff_files_and_check_invariants(
                 errors.append(
                     f"{pid} ({cur_fa}): malformed unified diff hunk line: {line!r}"
                 )
-                check_hunk_export_streams(cur_fa, hunk_ops)
+                check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch, is_mk_kbuild)
                 hunk_ops = []
+                hunk_bodies = []
                 allow_no_newline = False
                 rem_old = 0
                 rem_new = 0
@@ -2740,7 +2941,7 @@ def parse_diff_files_and_check_invariants(
                 kconfig_help_body_indent = -1
                 continue
 
-            if is_root_mf or is_ipv4_mf or is_ipv4_kc:
+            if is_special_kb:
                 body = line[1:]
                 if is_root_mf and "SUBLEVEL" in body:
                     errors.append(
@@ -2750,6 +2951,13 @@ def parse_diff_files_and_check_invariants(
                     errors.append(
                         f"{pid}: must not modify existing CONFIG_TCP_CONG_BBR line: {line.strip()}"
                     )
+                if is_mk_kbuild:
+                    m_kb = _get_re("KBUILD_FORBIDDEN_DIRECTIVE").search(body)
+                    if m_kb is not None:
+                        errors.append(
+                            f"{pid} ({cur_fa}): forbidden Kbuild/Makefile directive/flag "
+                            f"({m_kb.group(0).strip()}): {line.strip()[:80]}"
+                        )
                 if is_ipv4_kc:
                     if ch0 == "+":
                         if in_kconfig_help:
@@ -2780,8 +2988,9 @@ def parse_diff_files_and_check_invariants(
                                 f"{pid}: must not modify existing config TCP_CONG_BBR: {line.strip()}"
                             )
             if rem_old == 0 and rem_new == 0:
-                check_hunk_export_streams(cur_fa, hunk_ops)
+                check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch, is_mk_kbuild)
                 hunk_ops = []
+                hunk_bodies = []
             continue
 
         # Outside hunk (rem_old == 0 and rem_new == 0): strict whitelist only, zero silent pass.
@@ -2814,6 +3023,7 @@ def parse_diff_files_and_check_invariants(
                     rem_old = h_old
                     rem_new = h_new
                     hunk_ops = []
+                    hunk_bodies = []
                     in_kconfig_help = False
                     kconfig_help_hdr_indent = -1
                     kconfig_help_body_indent = -1
@@ -2837,6 +3047,7 @@ def parse_diff_files_and_check_invariants(
             kconfig_help_hdr_indent = -1
             kconfig_help_body_indent = -1
             hunk_ops = []
+            hunk_bodies = []
             dg_rest = line[11:]
             dg_parts = dg_rest.split(" b/") if dg_rest.startswith("a/") else []
             if (
@@ -2851,13 +3062,16 @@ def parse_diff_files_and_check_invariants(
                 errors.append(f"{pid}: malformed diff --git line: {line!r}")
                 cur_fa = cur_fb = ""
                 cur_fa_valid = False
-                is_root_mf = is_ipv4_mf = is_ipv4_kc = False
+                is_cur_ch = is_root_mf = is_ipv4_mf = is_ipv4_kc = is_mk_kbuild = is_special_kb = False
             else:
                 cur_fa, cur_fb = dg_parts[0][2:], dg_parts[1]
                 cur_fa_low = cur_fa.lower()
+                is_cur_ch = cur_fa.endswith(".c") or cur_fa.endswith(".h")
                 is_root_mf = cur_fa_low == "makefile"
                 is_ipv4_mf = cur_fa_low == "net/ipv4/makefile"
                 is_ipv4_kc = cur_fa_low == "net/ipv4/kconfig"
+                is_mk_kbuild = is_kbuild_file(cur_fa) and not is_kconfig_file(cur_fa)
+                is_special_kb = is_root_mf or is_ipv4_mf or is_ipv4_kc or is_mk_kbuild
                 cur_fa_valid = check_touched_pair(cur_fa, cur_fb)
             continue
         elif ch0 == "i" and INDEX_HDR_RE.match(line):
@@ -2919,8 +3133,9 @@ def parse_diff_files_and_check_invariants(
         )
 
     if hunk_ops:
-        check_hunk_export_streams(cur_fa, hunk_ops)
+        check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch, is_mk_kbuild)
         hunk_ops = []
+        hunk_bodies = []
     if rem_old > 0 or rem_new > 0:
         errors.append(
             f"{pid} ({cur_fa}): truncated unified diff hunk at EOF (rem_old={rem_old}, rem_new={rem_new})"

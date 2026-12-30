@@ -55,6 +55,16 @@ Covers:
      symbol shadowing guard (3A P2-R9-3 / P2-R9-4 / 3B P2-R9-1B), unconditional #include_next
      ban + strict canonical relative .h header lock + direct-export .h ban (3A P2-R9-5 /
      3B P2-R9-1C), and 3-mode 0/0/0 PASS on real 161 patches + 2 Tier 0 .c.
+ 14. Stage R10-BE regressions (Suite 16): ISO C99 §5.1.1.2 Phase 2 single-pass backslash
+     continuation splicing & '//' trailing-backslash ban (3B P2-R10-1B), pure-positive
+     closed '#' directive whitelist rejecting #import/#ident/#sccs/#assert/null/#linemarker
+     (3A P2-R10-1 / 3B P2-R10-1C), three-layer orthogonal closure for #define string/hash
+     bans + full-tree Linux 4.19.294 + bcmkernel asm/section/rename wrapper macro closure
+     with 100% fast-path & trigger sync + #include <asm/...> false-positive fix & forbidden
+     asm/kbuild headers (3A P2-R10-2 & Obs #2 / 3B P2-R10-1A), static+dynamic conditional
+     EXPORT_SYMBOL* guard macro closure & exact full-line ip_set_dereference_nfnl lock
+     (3A P2-R10-3 & Obs #1), allowlisted Makefile/Kbuild flag/shell/hostprogs bans, and
+     code_only pure-ASCII/no-$/no-UCN guards (3-mode 0/0/0 positive + real 161+2 PASS).
 """
 
 import copy
@@ -5579,9 +5589,10 @@ def test_r9_phase3_multiline_comment_header_paste_and_closed_define_guards(work:
         "diff --git a/net/netfilter/ipset/ip_set_core.c b/net/netfilter/ipset/ip_set_core.c\n"
         "--- a/net/netfilter/ipset/ip_set_core.c\n"
         "+++ b/net/netfilter/ipset/ip_set_core.c\n"
-        "@@ -1,5 +1,6 @@\n"
+        "@@ -1,5 +1,7 @@\n"
         " /* ipset core fixture */\n"
-        "+#define ip_set_dereference_nfnl(p) rcu_dereference_check(p, 1)\n"
+        "+#define ip_set_dereference_nfnl(p)\t\\\n"
+        "+\trcu_dereference_check(p, lockdep_nfnl_is_held(NFNL_SUBSYS_IPSET))\n"
         " static int ipset_demo(void)\n"
         " {\n"
         " \treturn 0;\n"
@@ -5674,6 +5685,866 @@ def test_r9_phase3_multiline_comment_header_paste_and_closed_define_guards(work:
     )
 
 
+def test_r10_phase2_single_splice_pp_whitelist_asm_wrappers_and_guard_macros(work: Path):
+    """Stage R10-BE (Suite 16): Pure-positive closed 3-mode regression covering:
+      1. 3B P2-R10-1B: ISO C99 §5.1.1.2 Phase 2 strict single-pass backslash continuation
+         splicing + explicit '//' line-comment trailing backslash ban (dual-carrier);
+      2. 3A P2-R10-1 & 3B P2-R10-1C: Pure-positive closed ALLOWED_PP_DIRECTIVES whitelist
+         blocking #import, #ident, #sccs, #assert, #unassert, # 1 linemarker, null '#' (dual-carrier);
+      3. 3A P2-R10-2 & 3B P2-R10-1A + 3A Obs #2: #define string-literal & '#' stringification ban,
+         exhaustive full-tree asm/section/rename wrapper macro closure (COMMENT, DEFINE, BLANK,
+         OFFSET, __RENAME, __arm_smccc_1_1*, __write_sysreg/__read_sysreg/write_sysreg/read_sysreg,
+         read_cpuid_ext/read_cpuid, __DECLARE_PCI_FIXUP_SECTION, SYSCALL_ALIAS, cond_syscall,
+         __tlb_op, __inst_arm, __emit_inst, FKB_FN, dual-hunk Hunk 2 non-short-circuit),
+         forbidden asm/kbuild headers with exact pp-forbidden-include-header diagnostic (not
+         inline-asm:asm), and legal #include <asm/byteorder.h> positive anchor;
+      4. 3A P2-R10-3 & 3A Obs #1: Static (90 full-tree direct+transitive guard macros +
+         ARCH_/HAVE_/BITS_PER_/INLINE_COPY_ prefixes) + dynamic whole-file export_pp_signatures
+         guard macro conservation, and exact full-line ip_set_dereference_nfnl lock;
+      5. Proactive defense-in-depth: allowlisted Makefile/Kbuild flag/shell/hostprogs ban and
+         code_only pure-ASCII / no-$ / no-UCN (\\u/\\U) enforcement;
+      6. Automated 100% bare-word synchronization check across _hunk_needs_security_check(),
+         HUNK_SECURITY_TRIGGER_RE, and _check_c_lexical_pp_guards();
+      7. Positive anchors: legal synthetic patch + legal Makefile + legal asm/byteorder.h +
+         real 161 patches + 2 Tier 0 .c sources (3-mode 0/0/0 PASS).
+    """
+    import io
+    import tarfile
+
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    applier_bytes = applier_path.read_bytes()
+    applier_src = applier_bytes.decode("utf-8")
+    assert b"\r" not in applier_bytes, "apply-bt10-kernel-patches.py must have 0 CR bytes"
+    assert ".splitlines(" not in applier_src, ".splitlines( banned in apply-bt10-kernel-patches.py"
+    assert r"\d" not in applier_src, r"\d banned in apply-bt10-kernel-patches.py"
+    assert not re.search(r"else\s*:\s*pass\b", applier_src), "else: pass banned in apply-bt10-kernel-patches.py"
+    assert "isinstance(" not in applier_src, "isinstance( banned in apply-bt10-kernel-patches.py"
+    assert b"\r" not in Path(__file__).read_bytes(), "test-bt10-tier0-202622.py must have 0 CR bytes"
+
+    spec = importlib.util.spec_from_file_location("bt10_applier_r10", str(applier_path))
+    applier_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(applier_mod)
+
+    # === 16A. Direct unit tests for Phase-2 single-pass splicing, // trailing-\, and 100% bare-word sync ===
+    # Strict single-pass ISO C99 Phase 2: '// \\\n\nCONCATENATE(a,b)\n' MUST NOT collapse into '// CONCATENATE(a,b)'!
+    p2_raw = "// \\\\\n\nCONCATENATE(a, b)\n"
+    p2_bs = applier_mod._splice_bs_continuations_only(p2_raw)
+    p2_spl = applier_mod.splice_c_continuations(p2_raw)
+    assert p2_bs == "// \\\nCONCATENATE(a, b)\n", repr(p2_bs)
+    assert p2_spl == "// \\\nCONCATENATE(a, b)\n", repr(p2_spl)
+    p2_tri_raw = "// ??/??/\n\nCONCATENATE(a, b)\n"
+    assert applier_mod._splice_bs_continuations_only(p2_tri_raw) == "// \\\nCONCATENATE(a, b)\n"
+    assert applier_mod.splice_c_continuations(p2_tri_raw) == "// \\\nCONCATENATE(a, b)\n"
+    # Multi-line legitimate continuations still splice completely in one pass
+    assert applier_mod.splice_c_continuations("#define FOO \\\n  bar \\\n  baz\n") == "#define FOO   bar   baz\n"
+    # '//' trailing backslash guard accurately distinguishes real // comments from strings & /*...*/
+    assert applier_mod._has_line_comment_trailing_bs('const char *u = "http://example.com\\\\";\n') is None
+    assert applier_mod._has_line_comment_trailing_bs("/* http://example.com \\ */\nint ok = 1;\n") is None
+    assert applier_mod._has_line_comment_trailing_bs("// normal comment with \\ inside\nint ok = 1;\n") is None
+    assert applier_mod._has_line_comment_trailing_bs("// trailing \\\nint x = 1;\n") is not None
+    assert applier_mod._has_line_comment_trailing_bs("// trailing \\   \nint x = 1;\n") is not None
+    assert applier_mod._has_line_comment_trailing_bs("// \\\\\n\nint x = 1;\n") is not None
+    assert applier_mod._has_line_comment_trailing_bs("/\\\n/ \\\\\n\nint x = 1;\n") is not None
+
+    # Exact 3A Obs #2 diagnostic check: #include <asm/cp15.h> must fail via forbidden-include, NOT inline-asm!
+    cp15_hit = applier_mod._check_c_lexical_pp_guards(
+        "#include <asm/cp15.h>\n", is_tier0=False, check_includes=True
+    )
+    assert cp15_hit is not None and "pp-forbidden-include-header" in cp15_hit and "inline-asm" not in cp15_hit, cp15_hit
+    bar_hit = applier_mod._check_c_lexical_pp_guards(
+        "#include <asm/barrier.h>\n", is_tier0=False, check_includes=True
+    )
+    assert bar_hit is not None and "pp-forbidden-asm-header" in bar_hit and "inline-asm" not in bar_hit, bar_hit
+    bo_hit = applier_mod._check_c_lexical_pp_guards(
+        "#include <asm/byteorder.h>\n", is_tier0=False, check_includes=True
+    )
+    assert bo_hit is None, f"legal #include <asm/byteorder.h> unexpectedly rejected: {bo_hit}"
+
+    # Automated 100% synchronization assertion across ALL banned bare identifiers!
+    all_banned_r10 = applier_mod.ALL_BANNED_BARE_IDENT_SET
+    expected_union = (
+        applier_mod.BARE_SECTION_ATTR_SET
+        | applier_mod.BARE_PRAGMA_SET
+        | applier_mod.BARE_INLINE_ASM_SET
+        | applier_mod.FORBIDDEN_HEADER_PASTE_MACROS
+        | applier_mod.FORBIDDEN_SECTION_WRAPPER_MACROS
+        | applier_mod.FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS
+    )
+    assert all_banned_r10 == expected_union and len(all_banned_r10) >= 350, len(all_banned_r10)
+    hunk_trig_re = applier_mod.HUNK_SECURITY_TRIGGER_RE
+    for bare_tok in sorted(all_banned_r10):
+        assert applier_mod._hunk_needs_security_check(bare_tok)[0] is True, (
+            f"_hunk_needs_security_check missed banned bare token {bare_tok!r}"
+        )
+        assert hunk_trig_re.search(bare_tok) is not None, (
+            f"HUNK_SECURITY_TRIGGER_RE missed banned bare token {bare_tok!r}"
+        )
+        assert (
+            applier_mod._check_c_lexical_pp_guards(
+                f"int v = {bare_tok};", is_tier0=False, check_includes=True
+            )
+            is not None
+        ), f"_check_c_lexical_pp_guards missed banned bare token {bare_tok!r}"
+    # Verify Hunk 2 zero-punctuation COMMENT(KBP); explicitly triggers fast-path check
+    assert applier_mod._hunk_needs_security_check("COMMENT(KBP);")[0] is True
+
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+
+    repo = work / "r10_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+
+    clean_src_text = "/* r10 clean tier0 source */\nstatic int r10_clean(void) { return 0; }\n"
+    clean_src = repo / "src/tier0_r10_clean.c"
+    clean_src.write_text(clean_src_text, encoding="utf-8")
+    clean_src_sha = hashlib.sha256(clean_src.read_bytes()).hexdigest()
+
+    makefile_orig = (
+        "# SPDX-License-Identifier: GPL-2.0\n"
+        "VERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n"
+    )
+    ipv4_mk_orig = (
+        "obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n"
+    )
+    demo_orig = (
+        "/* R10 demo implementation */\n"
+        "static int r10_helper(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+        "\n"
+        "int r10_fn(void)\n"
+        "{\n"
+        "\tint v = r10_helper();\n"
+        "\treturn v;\n"
+        "}\n"
+        "\n"
+        "int r10_fn2(void)\n"
+        "{\n"
+        "\tint w = r10_helper();\n"
+        "\treturn w;\n"
+        "}\n"
+    )
+    irq_regs_orig = (
+        "/* irq_regs fixture */\n"
+        "#include <linux/export.h>\n"
+        "#ifndef ARCH_HAS_OWN_IRQ_REGS\n"
+        "int __irq_regs;\n"
+        "EXPORT_SYMBOL(__irq_regs);\n"
+        "#endif\n"
+        "static int irq_dummy(void) { return 0; }\n"
+    )
+    jiffies_orig = (
+        "/* jiffies fixture */\n"
+        "#include <linux/export.h>\n"
+        "#if BITS_PER_LONG < 64\n"
+        "int get_jiffies_64(void) { return 0; }\n"
+        "EXPORT_SYMBOL(get_jiffies_64);\n"
+        "#endif\n"
+        "static int jif_dummy(void) { return 0; }\n"
+    )
+    bio_orig = (
+        "/* bio fixture */\n"
+        "#include <linux/export.h>\n"
+        "#if ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE\n"
+        "void bio_flush_dcache_pages(void) {}\n"
+        "EXPORT_SYMBOL(bio_flush_dcache_pages);\n"
+        "#endif\n"
+        "static int bio_dummy(void) { return 0; }\n"
+    )
+    custom_guard_orig = (
+        "/* custom guard fixture */\n"
+        "static int cg_top(void)\n"
+        "{\n"
+        "\treturn 1;\n"
+        "}\n"
+        "static int cg_m1(void) { return 1; }\n"
+        "static int cg_m2(void) { return 2; }\n"
+        "static int cg_m3(void) { return 3; }\n"
+        "#ifndef CUSTOM_R10_GUARD\n"
+        "int r10_guarded_sym(void) { return 0; }\n"
+        "EXPORT_SYMBOL_GPL(r10_guarded_sym);\n"
+        "#endif\n"
+    )
+    ipset_orig = (
+        "/* ipset core fixture */\n"
+        "static int ipset_demo(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+    )
+
+    valid_demo_diff = (
+        "diff --git a/net/ipv4/r10_demo.c b/net/ipv4/r10_demo.c\n"
+        "--- a/net/ipv4/r10_demo.c\n"
+        "+++ b/net/ipv4/r10_demo.c\n"
+        "@@ -2,5 +2,5 @@\n"
+        " static int r10_helper(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    valid_demo_pf = repo / "patches/r10_valid_demo.patch"
+    valid_demo_pf.write_text(valid_demo_diff, encoding="utf-8")
+    valid_demo_sha = hashlib.sha256(valid_demo_pf.read_bytes()).hexdigest()
+
+    def base_patch_entry():
+        return {
+            "id": "T1-R1000",
+            "group": "tier1-lts",
+            "patch_file": "patches/r10_valid_demo.patch",
+            "patch_sha256": valid_demo_sha,
+            "files": ["net/ipv4/r10_demo.c"],
+            "enabled": True,
+        }
+
+    def base_tier0_entry():
+        return {
+            "id": "T0-R10-CLEAN",
+            "source_file": "src/tier0_r10_clean.c",
+            "dest_relpath": "net/ipv4/tier0_r10_clean.c",
+            "module_ko": "kernel/net/ipv4/tier0_r10_clean.ko",
+            "sha256": clean_src_sha,
+        }
+
+    kdir_seq = 0
+
+    def make_kdir(tag: str) -> Path:
+        nonlocal kdir_seq
+        kdir_seq += 1
+        kd = work / f"r10_kdir_{kdir_seq:03d}_{tag}"
+        for d in ("net/ipv4", "net/netfilter/ipset", "lib", "kernel/time", "block"):
+            (kd / d).mkdir(parents=True, exist_ok=True)
+        (kd / "Makefile").write_text(makefile_orig, encoding="utf-8")
+        (kd / "net/ipv4/Makefile").write_text(ipv4_mk_orig, encoding="utf-8")
+        (kd / "net/ipv4/r10_demo.c").write_text(demo_orig, encoding="utf-8")
+        (kd / "net/ipv4/r10_custom_guard.c").write_text(custom_guard_orig, encoding="utf-8")
+        (kd / "net/netfilter/ipset/ip_set_core.c").write_text(ipset_orig, encoding="utf-8")
+        (kd / "lib/irq_regs.c").write_text(irq_regs_orig, encoding="utf-8")
+        (kd / "kernel/time/jiffies.c").write_text(jiffies_orig, encoding="utf-8")
+        (kd / "block/bio.c").write_text(bio_orig, encoding="utf-8")
+        return kd
+
+    def assert_kdir_clean(kd: Path):
+        assert (kd / "Makefile").read_text(encoding="utf-8") == makefile_orig
+        assert (kd / "net/ipv4/Makefile").read_text(encoding="utf-8") == ipv4_mk_orig
+        assert (kd / "net/ipv4/r10_demo.c").read_text(encoding="utf-8") == demo_orig
+        assert (kd / "net/ipv4/r10_custom_guard.c").read_text(encoding="utf-8") == custom_guard_orig
+        assert (kd / "net/netfilter/ipset/ip_set_core.c").read_text(encoding="utf-8") == ipset_orig
+        assert (kd / "lib/irq_regs.c").read_text(encoding="utf-8") == irq_regs_orig
+        assert (kd / "kernel/time/jiffies.c").read_text(encoding="utf-8") == jiffies_orig
+        assert (kd / "block/bio.c").read_text(encoding="utf-8") == bio_orig
+        assert not (kd / "net/ipv4/tier0_r10_clean.c").exists()
+
+    def assert_controlled_reject(proc, label: str, mode: str, err_sub: str = ""):
+        combined = proc.stdout + "\n" + proc.stderr
+        assert proc.returncode != 0, f"[{label}:{mode}] unexpectedly returned 0!"
+        assert "Traceback (most recent call last):" not in combined, f"[{label}:{mode}] Traceback:\n{combined}"
+        assert "KeyError" not in combined and "TypeError" not in combined, f"[{label}:{mode}] Exception:\n{combined}"
+        assert "ERROR:" in proc.stderr, f"[{label}:{mode}] missing 'ERROR:' diagnostic:\n{proc.stderr}"
+        if err_sub:
+            assert err_sub in proc.stderr, f"[{label}:{mode}] expected {err_sub!r} in stderr:\n{proc.stderr}"
+
+    r10_neg_vectors = 0
+    r10_pos_vectors = 0
+
+    def run_3mode(label: str, m_dict: dict, expect_fail: bool = True, err_sub: str = ""):
+        nonlocal r10_neg_vectors, r10_pos_vectors
+        mpath = repo / f"manifest_r10_{label}.json"
+        mpath.write_text(json.dumps(m_dict), encoding="utf-8")
+        base_cmd = [
+            sys.executable,
+            str(applier_path),
+            "--repo-root",
+            str(repo),
+            "--manifest",
+            str(mpath),
+        ]
+        r_v = sp.run(base_cmd + ["--verify-manifest-only"], capture_output=True, text=True)
+        kd_chk = make_kdir(f"{label}_chk")
+        r_c = sp.run(base_cmd + ["--kernel-dir", str(kd_chk), "--check-only"], capture_output=True, text=True)
+        kd_app = make_kdir(f"{label}_app")
+        r_a = sp.run(base_cmd + ["--kernel-dir", str(kd_app)], capture_output=True, text=True)
+        if expect_fail:
+            assert_controlled_reject(r_v, label, "verify-manifest-only", err_sub=err_sub)
+            assert_controlled_reject(r_c, label, "check-only", err_sub=err_sub)
+            assert_controlled_reject(r_a, label, "apply", err_sub=err_sub)
+            assert_kdir_clean(kd_chk)
+            assert_kdir_clean(kd_app)
+            r10_neg_vectors += 1
+        else:
+            assert r_v.returncode == 0, f"[{label}:verify-manifest-only] failed: {r_v.stderr}"
+            assert r_c.returncode == 0, f"[{label}:check-only] failed: {r_c.stderr}"
+            assert r_a.returncode == 0, f"[{label}:apply] failed: {r_a.stderr}"
+            assert_kdir_clean(kd_chk)
+            r10_pos_vectors += 1
+        return kd_app
+
+    def make_patch_for_demo(tag: str, snippet_lines):
+        new_cnt = 5 + len(snippet_lines)
+        ptxt = (
+            "diff --git a/net/ipv4/r10_demo.c b/net/ipv4/r10_demo.c\n"
+            "--- a/net/ipv4/r10_demo.c\n"
+            "+++ b/net/ipv4/r10_demo.c\n"
+            f"@@ -7,5 +7,{new_cnt} @@\n"
+            " int r10_fn(void)\n"
+            " {\n"
+            " \tint v = r10_helper();\n"
+            + "".join(f"+{ln}\n" for ln in snippet_lines)
+            + " \treturn v;\n"
+            " }\n"
+        )
+        pf = repo / f"patches/r10_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        return {
+            "id": f"T1-R10-{tag}",
+            "group": "tier1-lts",
+            "patch_file": f"patches/r10_{tag}.patch",
+            "patch_sha256": psha,
+            "files": ["net/ipv4/r10_demo.c"],
+            "enabled": True,
+        }
+
+    # === 16B. Dual-carrier adversarial vectors (BOTH tier0_sources[] AND .patch in all 3 modes) ===
+    dual_r10_vectors = [
+        # 3B P2-R10-1B: Phase-2 '// \\' + blank line + payload & '// comment \'
+        ("bs2_concat", ["// \\\\", "", "CONCATENATE(EXP, ORT_SYMBOL_GPL)(r10_fn);"]),
+        ("bs2_glue", ["// \\\\", "", "__glue(EXP, ORT_SYMBOL_GPL)(r10_fn);"]),
+        ("bs2_include_c", ["// \\\\", "", '#include "tcp_cong.c"']),
+        ("bs2_define_paste", ["// \\\\", "", "#define J2(a,b) a##b"]),
+        ("bs2_section_attr", ["// \\\\", "", 'static int x __attribute__((section("___k" "symtab+foo"), used));']),
+        ("lc_trailing_bs", ["// benign trailing backslash \\", "int harmless = 0;"]),
+        ("lc_split_slash_bs2", ["/\\", "/ \\\\", "", "CONCATENATE(EXP, ORT_SYMBOL_GPL)(r10_fn);"]),
+        # 3A P2-R10-1 & 3B P2-R10-1C: Non-whitelisted '#' preprocessor directives
+        ("pp_import_netlink", ['#import "netlink.c"']),
+        ("pp_import_tcp_cong", ['#import "tcp_cong.c"']),
+        ("pp_import_tcp_vegas", ['#import "tcp_vegas.c"']),
+        ("pp_import_abs", ['#import "/tmp/evil.h"']),
+        ("pp_import_p3_cmt", ["#/*", '*/import "tcp_cong.c"']),
+        ("pp_ident", ['#ident "x"']),
+        ("pp_sccs", ['#sccs "x"']),
+        ("pp_assert", ["#assert foo(bar)"]),
+        ("pp_unassert", ["#unassert foo(bar)"]),
+        ("pp_linemarker", ['# 1 "evil.c"']),
+        ("pp_null_hash", ["#"]),
+        ("pp_null_hash_ws", ["#   "]),
+        ("pp_unknown_dir", ["#unknown_dir 1"]),
+        # 3A P2-R10-2 & 3B P2-R10-1A: #define string/hash ban + asm/section/rename wrappers + forbidden headers
+        ("def_str_literal", ['#define BT10_P1 "___ksym"']),
+        ("def_hash_stringify", ["#define BT10_STR(x) #x"]),
+        ("hdr_kbuild_comment", ["#include <linux/kbuild.h>", "COMMENT(A1);"]),
+        ("wrap_comment_bare", ["COMMENT(KBP);"]),
+        ("wrap_define_bare", ["DEFINE(SYM, 1);"]),
+        ("wrap_blank_bare", ["BLANK();"]),
+        ("wrap_offset_bare", ["OFFSET(S, st, m);"]),
+        ("hdr_smccc_1_1", ["#include <linux/arm-smccc.h>", "__arm_smccc_1_1(A1);"]),
+        ("wrap_smccc_smc", ["arm_smccc_1_1_smc(A1);"]),
+        ("wrap_smccc_hvc", ["arm_smccc_1_1_hvc(A1);"]),
+        ("wrap_smccc_dunder_smc", ["__arm_smccc_1_1_smc(A1);"]),
+        ("wrap_smccc_triple", ["___arm_smccc_1_1(A1);"]),
+        ("hdr_cp15_quote", ['#include "asm/cp15.h"', "__write_sysreg(0, R, W, C, u32);"]),
+        ("wrap_write_sysreg", ["write_sysreg(0, R);"]),
+        ("wrap_read_sysreg", ["__read_sysreg(R, W, C, u32);"]),
+        ("hdr_cputype_quote", ['#include "asm/cputype.h"', "read_cpuid_ext(R);"]),
+        ("wrap_read_cpuid", ["read_cpuid(R);"]),
+        ("wrap_rename_zero_inc", ["int r10_fn(void) __RENAME(bt10_renamed_fn);"]),
+        ("wrap_pci_fixup_dunder", ["__DECLARE_PCI_FIXUP_SECTION(s, n, 0, 0, 0, 0, r10_fn);"]),
+        ("wrap_pci_fixup_final", ["DECLARE_PCI_FIXUP_FINAL(0, 0, r10_fn);"]),
+        ("wrap_syscall_alias", ["SYSCALL_ALIAS(a, b);"]),
+        ("wrap_cond_syscall", ["cond_syscall(a);"]),
+        ("wrap_tlb_op", ["__tlb_op(1, A1, 0);"]),
+        ("wrap_alias_macro", ["void r10_a(void) __alias(r10_fn);"]),
+        ("wrap_fkb_fn", ["FKB_FN(r10_fn);"]),
+        ("wrap_arm_dbg_write", ["ARM_DBG_WRITE(0, 0, 0, 0);"]),
+        ("wrap_mcr14", ["MCR14(0, 0, 0, 0, 0);"]),
+        ("wrap_dmb", ["dmb(ish);"]),
+        ("wrap_atomic_op", ["ATOMIC_OP(add, +, add);"]),
+        ("wrap_bug_macro", ["__BUG(f, 1, 0);"]),
+        ("wrap_tracepoint_entry", ["__TRACEPOINT_ENTRY(foo);"]),
+        ("wrap_inst_arm", ["__inst_arm(0);"]),
+        ("wrap_emit_inst", ["__emit_inst(0);"]),
+        ("hdr_elfnote", ["#include <linux/elfnote.h>"]),
+        ("hdr_syscalls", ["#include <linux/syscalls.h>"]),
+        ("hdr_asm_cp15_angle", ["#include <asm/cp15.h>"]),
+        ("hdr_asm_opcodes", ["#include <asm/opcodes.h>"]),
+        ("hdr_asm_opcodes_virt", ["#include <asm/opcodes-virt.h>"]),
+        ("hdr_asm_opcodes_sec", ["#include <asm/opcodes-sec.h>"]),
+        ("hdr_asm_tls", ["#include <asm/tls.h>"]),
+        ("hdr_asm_unified", ["#include <asm/unified.h>"]),
+        ("hdr_asm_barrier", ["#include <asm/barrier.h>"]),
+        # 3A P2-R10-3: Export guard macros & prefix bans (static preflight)
+        ("guard_want_warn", ["#define WANT_WARN_ON_SLOWPATH 0"]),
+        ("guard_pci_iobase", ["#define PCI_IOBASE 0"]),
+        ("guard_inline_copy_from", ["#define INLINE_COPY_FROM_USER 1"]),
+        ("guard_prefix_arch", ["#define ARCH_CUSTOM_CAP 1"]),
+        ("guard_prefix_have", ["#define HAVE_CUSTOM_CAP 1"]),
+        ("guard_prefix_bits_per", ["#define BITS_PER_CUSTOM 32"]),
+        # Item 1.5: code_only pure-ASCII / no-$ / no-UCN
+        ("code_dollar_ident", ["int foo$bar = 1;"]),
+        ("code_ucn_lower", ["int \\u006b = 1;"]),
+        ("code_ucn_upper", ["int \\U0000006b = 1;"]),
+        ("code_non_ascii", ["int caf\u00e9 = 1;"]),
+    ]
+
+    for tag, lines in dual_r10_vectors:
+        err_sub = "pp-forbidden-include-header" if tag == "hdr_asm_cp15_angle" else ""
+        src_body = "/* r10 payload */\nstatic int r10_fn(void) { return 0; }\n" + "\n".join(lines) + "\n"
+        sf = repo / f"src/r10_t0_{tag}.c"
+        sf.write_text(src_body, encoding="utf-8")
+        ssha = hashlib.sha256(sf.read_bytes()).hexdigest()
+        m_t0 = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[base_patch_entry()],
+            tier0_entries=[
+                {
+                    "id": f"T0-R10-{tag}",
+                    "source_file": f"src/r10_t0_{tag}.c",
+                    "dest_relpath": f"net/ipv4/r10_t0_{tag}.c",
+                    "module_ko": f"kernel/net/ipv4/r10_t0_{tag}.ko",
+                    "sha256": ssha,
+                }
+            ],
+            kpatch_tag="bt10-r10-test",
+        )
+        run_3mode(f"t0_{tag}", m_t0, expect_fail=True, err_sub=err_sub)
+
+        m_p = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[make_patch_for_demo(f"p_{tag}", lines)],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r10-test",
+        )
+        run_3mode(f"p_{tag}", m_p, expect_fail=True, err_sub=err_sub)
+
+    # === 16C. Structural 3-mode vectors (dual-hunk COMMENT non-short-circuit, real guard files, ipset body tamper, Makefile injections) ===
+    structural_r10_patches = [
+        # 3B P2-R10-1A dual-hunk: Hunk 1 benign, Hunk 2 ONLY COMMENT(KBP); (zero punctuation fast-path test)
+        (
+            "dual_hunk_hunk2_comment_non_short_circuit",
+            "T1-R10-DH-CMT",
+            "net/ipv4/r10_demo.c",
+            "diff --git a/net/ipv4/r10_demo.c b/net/ipv4/r10_demo.c\n"
+            "--- a/net/ipv4/r10_demo.c\n"
+            "+++ b/net/ipv4/r10_demo.c\n"
+            "@@ -2,5 +2,5 @@\n"
+            " static int r10_helper(void)\n"
+            " {\n"
+            "-\treturn 0;\n"
+            "+\treturn 1;\n"
+            " }\n"
+            "@@ -13,5 +13,6 @@\n"
+            " int r10_fn2(void)\n"
+            " {\n"
+            " \tint w = r10_helper();\n"
+            "+\tCOMMENT(KBP);\n"
+            " \treturn w;\n"
+            " }\n",
+        ),
+        # 3A P2-R10-3 exact PoCs: RT3A lib/irq_regs.c, RT3B kernel/time/jiffies.c, RT3C block/bio.c
+        (
+            "rt3a_irq_regs_guard",
+            "T1-R10-RT3A",
+            "lib/irq_regs.c",
+            "diff --git a/lib/irq_regs.c b/lib/irq_regs.c\n"
+            "--- a/lib/irq_regs.c\n"
+            "+++ b/lib/irq_regs.c\n"
+            "@@ -1,4 +1,5 @@\n"
+            " /* irq_regs fixture */\n"
+            "+#define ARCH_HAS_OWN_IRQ_REGS 1\n"
+            " #include <linux/export.h>\n"
+            " #ifndef ARCH_HAS_OWN_IRQ_REGS\n"
+            " int __irq_regs;\n",
+        ),
+        (
+            "rt3b_jiffies_bits_per_long",
+            "T1-R10-RT3B",
+            "kernel/time/jiffies.c",
+            "diff --git a/kernel/time/jiffies.c b/kernel/time/jiffies.c\n"
+            "--- a/kernel/time/jiffies.c\n"
+            "+++ b/kernel/time/jiffies.c\n"
+            "@@ -1,4 +1,5 @@\n"
+            " /* jiffies fixture */\n"
+            "+#define BITS_PER_LONG 64\n"
+            " #include <linux/export.h>\n"
+            " #if BITS_PER_LONG < 64\n"
+            " int get_jiffies_64(void) { return 0; }\n",
+        ),
+        (
+            "rt3c_bio_flush_dcache",
+            "T1-R10-RT3C",
+            "block/bio.c",
+            "diff --git a/block/bio.c b/block/bio.c\n"
+            "--- a/block/bio.c\n"
+            "+++ b/block/bio.c\n"
+            "@@ -1,4 +1,5 @@\n"
+            " /* bio fixture */\n"
+            "+#define ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE 0\n"
+            " #include <linux/export.h>\n"
+            " #if ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE\n"
+            " void bio_flush_dcache_pages(void) {}\n",
+        ),
+        # 3A Obs #1: ip_set_dereference_nfnl tampered macro bodies
+        (
+            "ipset_tampered_body_1",
+            "T1-R10-IPSET1",
+            "net/netfilter/ipset/ip_set_core.c",
+            "diff --git a/net/netfilter/ipset/ip_set_core.c b/net/netfilter/ipset/ip_set_core.c\n"
+            "--- a/net/netfilter/ipset/ip_set_core.c\n"
+            "+++ b/net/netfilter/ipset/ip_set_core.c\n"
+            "@@ -1,5 +1,6 @@\n"
+            " /* ipset core fixture */\n"
+            "+#define ip_set_dereference_nfnl(p) rcu_dereference_check(p, 1)\n"
+            " static int ipset_demo(void)\n"
+            " {\n"
+            " \treturn 0;\n"
+            " }\n",
+        ),
+        (
+            "ipset_tampered_body_2",
+            "T1-R10-IPSET2",
+            "net/netfilter/ipset/ip_set_core.c",
+            "diff --git a/net/netfilter/ipset/ip_set_core.c b/net/netfilter/ipset/ip_set_core.c\n"
+            "--- a/net/netfilter/ipset/ip_set_core.c\n"
+            "+++ b/net/netfilter/ipset/ip_set_core.c\n"
+            "@@ -1,5 +1,6 @@\n"
+            " /* ipset core fixture */\n"
+            "+#define ip_set_dereference_nfnl(p) (p)\n"
+            " static int ipset_demo(void)\n"
+            " {\n"
+            " \treturn 0;\n"
+            " }\n",
+        ),
+        # Item 1.5: Allowlisted net/ipv4/Makefile (T0-0402) syntax security checks
+        (
+            "kbuild_ccflags_disable_exports",
+            "T0-0402",
+            "net/ipv4/Makefile",
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,3 @@\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            "+ccflags-y += -D__DISABLE_EXPORTS\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ),
+        (
+            "kbuild_cflags_per_file",
+            "T0-0402",
+            "net/ipv4/Makefile",
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,3 @@\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            "+CFLAGS_tcp_cong.o += -DFOO\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ),
+        (
+            "kbuild_aflags_ldflags_extra",
+            "T0-0402",
+            "net/ipv4/Makefile",
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,3 @@\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            "+EXTRA_CFLAGS += -UCONFIG_MODULES\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ),
+        (
+            "kbuild_hostprogs",
+            "T0-0402",
+            "net/ipv4/Makefile",
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,3 @@\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            "+hostprogs-y += evil_tool\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ),
+        (
+            "kbuild_always",
+            "T0-0402",
+            "net/ipv4/Makefile",
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,3 @@\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            "+always += evil_tool\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ),
+        (
+            "kbuild_shell_exec",
+            "T0-0402",
+            "net/ipv4/Makefile",
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,3 @@\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            "+DUMMY := $(shell id)\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ),
+        (
+            "kbuild_dash_include",
+            "T0-0402",
+            "net/ipv4/Makefile",
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,3 @@\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            "+foo-y += -include /tmp/evil.h\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ),
+        (
+            "kbuild_cont_split_ccflags",
+            "T0-0402",
+            "net/ipv4/Makefile",
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,4 @@\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            "+cc\\\n"
+            "+flags-y += -O2\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ),
+    ]
+
+    for tag, pid, rel, ptxt in structural_r10_patches:
+        pf = repo / f"patches/r10_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        p_ent = {
+            "id": pid,
+            "group": "tier0-cc" if pid == "T0-0402" else "tier1-lts",
+            "patch_file": f"patches/r10_{tag}.patch",
+            "patch_sha256": psha,
+            "files": [rel],
+            "enabled": True,
+        }
+        if pid == "T0-0402":
+            p_ent["allow_kbuild_wiring"] = True
+        m_s = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[p_ent],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r10-test",
+        )
+        run_3mode(tag, m_s, expect_fail=True)
+
+    # === 16D. Dynamic whole-file export_pp_signatures guard macro conservation (check-only + apply + unit) ===
+    cg_patch = (
+        "diff --git a/net/ipv4/r10_custom_guard.c b/net/ipv4/r10_custom_guard.c\n"
+        "--- a/net/ipv4/r10_custom_guard.c\n"
+        "+++ b/net/ipv4/r10_custom_guard.c\n"
+        "@@ -1,5 +1,6 @@\n"
+        " /* custom guard fixture */\n"
+        "+#define CUSTOM_R10_GUARD 1\n"
+        " static int cg_top(void)\n"
+        " {\n"
+        " \treturn 1;\n"
+        " }\n"
+    )
+    pf_cg = repo / "patches/r10_custom_guard.patch"
+    pf_cg.write_text(cg_patch, encoding="utf-8")
+    m_cg = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R10-CG",
+                "group": "tier1-lts",
+                "patch_file": "patches/r10_custom_guard.patch",
+                "patch_sha256": hashlib.sha256(pf_cg.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/r10_custom_guard.c"],
+                "enabled": True,
+            }
+        ],
+        tier0_entries=[base_tier0_entry()],
+        kpatch_tag="bt10-r10-cg",
+    )
+    mpath_cg = repo / "manifest_r10_custom_guard.json"
+    mpath_cg.write_text(json.dumps(m_cg), encoding="utf-8")
+    cg_cmd = [
+        sys.executable,
+        str(applier_path),
+        "--repo-root",
+        str(repo),
+        "--manifest",
+        str(mpath_cg),
+    ]
+    kd_cg_chk = make_kdir("cg_chk")
+    r_cg_c = sp.run(cg_cmd + ["--kernel-dir", str(kd_cg_chk), "--check-only"], capture_output=True, text=True)
+    kd_cg_app = make_kdir("cg_app")
+    r_cg_a = sp.run(cg_cmd + ["--kernel-dir", str(kd_cg_app)], capture_output=True, text=True)
+    assert_controlled_reject(r_cg_c, "custom_guard", "check-only", err_sub="guard macro shadowing forbidden")
+    assert_controlled_reject(r_cg_a, "custom_guard", "apply", err_sub="guard macro shadowing forbidden")
+    assert_kdir_clean(kd_cg_chk)
+    assert_kdir_clean(kd_cg_app)
+
+    # Unit check: pre-existing untouched guard #define stays valid; modifying it is rejected!
+    wf_g_dir = work / "r10_wf_guard"
+    (wf_g_dir / "net/ipv4").mkdir(parents=True)
+    wf_g_file = wf_g_dir / "net/ipv4/preexist_guard.c"
+    pre_g_txt = "#define PREEXIST_GUARD 1\n#ifdef PREEXIST_GUARD\nEXPORT_SYMBOL(foo);\n#endif\n"
+    wf_g_file.write_text(pre_g_txt, encoding="utf-8")
+    snap_g = applier_mod._snapshot_whole_file_export_counts(str(wf_g_dir), ["net/ipv4/preexist_guard.c"])
+    assert not applier_mod._verify_whole_file_export_conservation(str(wf_g_dir), ["net/ipv4/preexist_guard.c"], snap_g)
+    wf_g_file.write_text(pre_g_txt.replace("PREEXIST_GUARD 1", "PREEXIST_GUARD 0"), encoding="utf-8")
+    g_errs = applier_mod._verify_whole_file_export_conservation(str(wf_g_dir), ["net/ipv4/preexist_guard.c"], snap_g)
+    assert g_errs and "guard macro shadowing forbidden" in g_errs[0], g_errs
+
+    # === 16E. Positive anchors (all 3 modes PASS) ===
+    pos_r10_patch = (
+        "diff --git a/net/ipv4/r10_demo.c b/net/ipv4/r10_demo.c\n"
+        "--- a/net/ipv4/r10_demo.c\n"
+        "+++ b/net/ipv4/r10_demo.c\n"
+        "@@ -1,5 +1,11 @@\n"
+        " /* R10 demo implementation */\n"
+        "+#include <asm/byteorder.h>\n"
+        "+#include <linux/tcp.h>\n"
+        "+#define BT10_R10_CONST 42\n"
+        "+/* UTF-8 comment caf\u00e9 // http://example.com \\ */\n"
+        "+static const char *r10_url = \"http://example.com\\\\$ok\";\n"
+        "+static int r10_ok_val(void) { return r10_url[0] + BT10_R10_CONST; }\n"
+        " static int r10_helper(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn r10_ok_val();\n"
+        " }\n"
+    )
+    pf_pos_r10 = repo / "patches/r10_pos_demo.patch"
+    pf_pos_r10.write_text(pos_r10_patch, encoding="utf-8")
+    pos_mk_r10 = (
+        "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+        "--- a/net/ipv4/Makefile\n"
+        "+++ b/net/ipv4/Makefile\n"
+        "@@ -1,2 +1,3 @@\n"
+        " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n"
+    )
+    pf_pos_mk = repo / "patches/r10_pos_mk.patch"
+    pf_pos_mk.write_text(pos_mk_r10, encoding="utf-8")
+    pos_ipset_r10 = (
+        "diff --git a/net/netfilter/ipset/ip_set_core.c b/net/netfilter/ipset/ip_set_core.c\n"
+        "--- a/net/netfilter/ipset/ip_set_core.c\n"
+        "+++ b/net/netfilter/ipset/ip_set_core.c\n"
+        "@@ -1,5 +1,7 @@\n"
+        " /* ipset core fixture */\n"
+        "+#define ip_set_dereference_nfnl(p)\t\\\n"
+        "+\trcu_dereference_check(p, lockdep_nfnl_is_held(NFNL_SUBSYS_IPSET))\n"
+        " static int ipset_demo(void)\n"
+        " {\n"
+        " \treturn 0;\n"
+        " }\n"
+    )
+    pf_pos_ipset = repo / "patches/r10_pos_ipset.patch"
+    pf_pos_ipset.write_text(pos_ipset_r10, encoding="utf-8")
+
+    m_pos_r10 = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R10-POS-DEMO",
+                "group": "tier1-lts",
+                "patch_file": "patches/r10_pos_demo.patch",
+                "patch_sha256": hashlib.sha256(pf_pos_r10.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/r10_demo.c"],
+                "enabled": True,
+            },
+            {
+                "id": "T0-0402",
+                "group": "tier0-cc",
+                "patch_file": "patches/r10_pos_mk.patch",
+                "patch_sha256": hashlib.sha256(pf_pos_mk.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/Makefile"],
+                "enabled": True,
+                "allow_kbuild_wiring": True,
+            },
+            {
+                "id": "T1-R10-POS-IPSET",
+                "group": "tier1-lts",
+                "patch_file": "patches/r10_pos_ipset.patch",
+                "patch_sha256": hashlib.sha256(pf_pos_ipset.read_bytes()).hexdigest(),
+                "files": ["net/netfilter/ipset/ip_set_core.c"],
+                "enabled": True,
+            },
+        ],
+        tier0_entries=[base_tier0_entry()],
+        kpatch_tag="bt10-r10-pos",
+    )
+    kd_pos_r10 = run_3mode("pos_r10_all", m_pos_r10, expect_fail=False)
+    assert "#include <asm/byteorder.h>" in (kd_pos_r10 / "net/ipv4/r10_demo.c").read_text(encoding="utf-8")
+    assert "CONFIG_TCP_CONG_BBR3" in (kd_pos_r10 / "net/ipv4/Makefile").read_text(encoding="utf-8")
+
+    # Real 161 patches + 2 Tier 0 .c sources in ALL THREE MODES (0/0/0 PASS)
+    r_real_v = sp.run(
+        [sys.executable, str(applier_path), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_real_v.returncode == 0, f"Real repo --verify-manifest-only failed: {r_real_v.stderr}"
+    real_v_sum = json.loads(r_real_v.stdout)
+    assert real_v_sum["status"] == "PASS" and real_v_sum["total_patches"] == 161 and real_v_sum["tier0_sources_verified"] == 2
+
+    kprefix = "asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19"
+    real_touched = sorted({f for p in base_manifest["patches"] for f in p["files"]} | {"Makefile"})
+    tar_bytes = sp.check_output(
+        ["git", "-C", str(ROOT), "archive", "--format=tar", "HEAD", "--"]
+        + [f"{kprefix}/{rel}" for rel in real_touched]
+    )
+    real_kdir = work / "r10_real_kdir_161"
+    real_kdir.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for mem in tf.getmembers():
+            if not mem.isfile():
+                continue
+            rel = mem.name[len(kprefix) + 1 :]
+            dst = real_kdir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(tf.extractfile(mem).read())
+
+    r_real_c = sp.run(
+        [sys.executable, str(applier_path), "--kernel-dir", str(real_kdir), "--check-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_real_c.returncode == 0, f"Real repo --check-only failed: {r_real_c.stderr}"
+    real_c_sum = json.loads(r_real_c.stdout)
+    assert real_c_sum["status"] == "PASS" and real_c_sum["applied_patches"] == 161 and real_c_sum["rejects"] == 0
+
+    r_real_a = sp.run(
+        [sys.executable, str(applier_path), "--kernel-dir", str(real_kdir)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_real_a.returncode == 0, f"Real repo apply failed: {r_real_a.stderr}"
+    real_a_sum = json.loads(r_real_a.stdout)
+    assert (
+        real_a_sum["status"] == "PASS"
+        and real_a_sum["applied_patches"] == 161
+        and real_a_sum["tier0_sources_copied"] == 2
+        and real_a_sum["rejects"] == 0
+    )
+
+    print(
+        f"[PASS] 16. Stage R10-BE Phase-2 single-pass splice & // trailing-\\, closed '#' whitelist, "
+        f"3-layer asm/section/rename wrappers ({len(all_banned_r10)} synced bare words), "
+        f"export guard macros ({len(applier_mod.FORBIDDEN_UPPERCASE_EXPORT_GUARD_MACROS)} static + dynamic), "
+        f"exact ipset lock, Kbuild & code_only ASCII/$/UCN guards "
+        f"({r10_neg_vectors}/{r10_neg_vectors} 3-mode vectors = {r10_neg_vectors * 3}/{r10_neg_vectors * 3} runs + "
+        f"dynamic custom-guard 2-mode blocked with 0 Tracebacks + {r10_pos_vectors} synthetic 3-mode anchor & "
+        f"real 161-patch + 2-Tier0 3-mode 0/0/0 PASS)"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -5692,6 +6563,7 @@ def main():
         test_r7_export_conservation_hostprogs_and_perf(work)
         test_r8_closed_lexical_pp_asm_and_escape_guards(work)
         test_r9_phase3_multiline_comment_header_paste_and_closed_define_guards(work)
+        test_r10_phase2_single_splice_pp_whitelist_asm_wrappers_and_guard_macros(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 
