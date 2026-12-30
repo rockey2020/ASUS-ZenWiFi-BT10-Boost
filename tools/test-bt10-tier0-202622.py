@@ -27,8 +27,14 @@ Covers:
      set (Kbuild*/GNUmakefile/makefile, P2-R5-2), tightened INDEX_HDR_RE 100644|100755,
      repo_root symlink escape checks (including macOS /tmp external manifest compatibility),
      and manifest top-level metadata hardening across verify/check/apply modes.
+ 10. Stage R6-BE regressions (Suite 12): pure closed-whitelist target admission &
+     net/ipv4/*.c tier0 lock (3A P2-R6-1 / 3B P2-R6-2), 3-view no-leading-\\b export /
+     ksymtab / paste detection (3A P2-R6-2 / 3B P2-R6-1), closed JSON schema with
+     strict Python types, duplicate-key rejection, security switch locks, and zero
+     uncaught Traceback / KeyError / TypeError (3A P2-R6-3 / 3B P3-R6-1).
 """
 
+import copy
 import hashlib
 import importlib.util
 import json
@@ -50,6 +56,117 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 RC = ROOT / "asuswrt/release/src/router/rc"
 KROT_PEM = ROOT / "asuswrt/release/src-rt-5.04behnd.4916/targets/keys/demo/GEN3/Krot-fld.pem"
+
+
+def build_closed_schema_manifest(
+    base_manifest: dict,
+    patch_entries: list,
+    tier0_entries: list,
+    kpatch_tag: str = "bt10-test",
+    bundle_sha256_override: str = None,
+    mutator=None,
+) -> dict:
+    """Construct a schema-complete synthetic manifest matching tools/bt10-kernel-patches.json."""
+    norm_patches = []
+    group_map = {
+        "tier1-lts": "tier1_lts",
+        "tier1-post419": "tier1_post419",
+        "tier1-fq": "tier1_fq",
+        "tier0-cc": "tier0_cc",
+    }
+    counts = {
+        "tier1_lts": 0,
+        "tier1_post419": 0,
+        "tier1_fq": 0,
+        "tier0_cc": 0,
+        "total_patches": len(patch_entries),
+        "tier0_sources": len(tier0_entries),
+        "unique_cves": 0,
+    }
+    unique_cves = set()
+    present_patch_ids = set()
+
+    for idx, raw_p in enumerate(patch_entries):
+        if type(raw_p) is not dict:
+            norm_patches.append(raw_p)
+            continue
+        p = copy.deepcopy(raw_p)
+        pid = p.get("id")
+        if type(pid) is str and pid:
+            present_patch_ids.add(pid)
+        grp = p.get("group", "tier1-lts")
+        p.setdefault("apply_mode", "CLEAN")
+        p.setdefault("cves", [])
+        p.setdefault("cvss", None)
+        p.setdefault("subject", f"synthetic patch {pid or idx}")
+        p.setdefault("subsystem", "net/ipv4")
+        if grp == "tier1-lts":
+            p.setdefault("stable_sha", "a" * 40)
+            p.setdefault("stable_version", "4.19.295")
+        else:
+            p.setdefault("upstream_sha", "b" * 40)
+        if grp in group_map:
+            counts[group_map[grp]] += 1
+        if type(p.get("cves")) is list:
+            for cve in p["cves"]:
+                if type(cve) is str:
+                    unique_cves.add(cve)
+        norm_patches.append(p)
+    counts["unique_cves"] = len(unique_cves)
+
+    norm_tier0 = []
+    for idx, raw_s in enumerate(tier0_entries):
+        if type(raw_s) is not dict:
+            norm_tier0.append(raw_s)
+            continue
+        s = copy.deepcopy(raw_s)
+        sid = s.get("id")
+        slug = re.sub(r"[^A-Za-z0-9_]", "_", str(sid if sid is not None else f"t0_{idx}"))
+        s.setdefault("name", f"mod_{slug.lower()}")
+        s.setdefault("upstream_ref", "synthetic/tier0 v1.0")
+        s.setdefault("kconfig", f"CONFIG_TCP_CONG_{slug.upper()}")
+        norm_tier0.append(s)
+
+    inv = copy.deepcopy(base_manifest["invariants"])
+    inv["header_allowlist_by_patch_id"] = {
+        k: v for k, v in inv["header_allowlist_by_patch_id"].items() if k in present_patch_ids
+    }
+    inv["kbuild_allowlist_by_patch_id"] = {
+        k: v for k, v in inv["kbuild_allowlist_by_patch_id"].items() if k in present_patch_ids
+    }
+
+    blines = [
+        f"{p.get('id')}:{p.get('patch_sha256')}"
+        for p in norm_patches
+        if type(p) is dict and p.get("enabled", True) is True
+    ] + [
+        f"{s.get('id')}:{s.get('sha256')}"
+        for s in norm_tier0
+        if type(s) is dict
+    ]
+    bsha = (
+        bundle_sha256_override
+        if bundle_sha256_override is not None
+        else hashlib.sha256(("\n".join(blines) + "\n").encode("utf-8")).hexdigest()
+    )
+
+    m = {
+        "schema_version": 1,
+        "target_firmware": "asus-2026.22",
+        "base_kernel": "4.19.294",
+        "sublevel_lock": 294,
+        "frozen_ko_count": 136,
+        "kpatch_tag": kpatch_tag,
+        "bundle_sha256": bsha,
+        "bundle_sha8": bsha[:8],
+        "counts": counts,
+        "invariants": inv,
+        "tier0_sources": norm_tier0,
+        "patches": norm_patches,
+    }
+    if mutator is not None:
+        mutator(m)
+    return m
 
 
 def pick_asan_cc(work: Path) -> str:
@@ -129,29 +246,9 @@ def test_apply_script_negatives(work: Path):
         if tamper_patch_sha:
             psha = "0" * 64
         effective_src_sha = ("f" * 64) if tamper_src_sha else src_sha
-        bundle_lines = [f"{patch_id}:{psha}", f"S-1:{effective_src_sha}"]
-        bundle_sha = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
-        if tamper_bundle_sha:
-            bundle_sha = "a" * 64
-        m = {
-            "schema_version": 1,
-            "sublevel_lock": 294,
-            "frozen_ko_count": 136,
-            "kpatch_tag": "bt10-test",
-            "bundle_sha256": bundle_sha,
-            "bundle_sha8": bundle_sha[:8],
-            "counts": {"total_patches": 1, "tier0_sources": 1},
-            "invariants": base_manifest["invariants"],
-            "tier0_sources": [
-                {
-                    "id": "S-1",
-                    "source_file": "src/tier0_demo.c",
-                    "dest_relpath": "net/ipv4/tier0_demo.c",
-                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
-                    "sha256": effective_src_sha,
-                }
-            ],
-            "patches": [
+        m = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
                 {
                     "id": patch_id,
                     "group": "tier1-lts",
@@ -161,7 +258,18 @@ def test_apply_script_negatives(work: Path):
                     "enabled": True,
                 }
             ],
-        }
+            tier0_entries=[
+                {
+                    "id": "S-1",
+                    "source_file": "src/tier0_demo.c",
+                    "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
+                    "sha256": effective_src_sha,
+                }
+            ],
+            kpatch_tag="bt10-test",
+            bundle_sha256_override=("a" * 64) if tamper_bundle_sha else None,
+        )
         mpath = fake_repo / f"manifest_{label}.json"
         mpath.write_text(json.dumps(m), encoding="utf-8")
         proc = sp.run(
@@ -894,27 +1002,9 @@ def test_r2_patch_applier_bypass_defenses(work: Path):
         pfile = repo / "patches" / f"{label}.patch"
         pfile.write_bytes(patch_bytes)
         psha = hashlib.sha256(patch_bytes).hexdigest()
-        bundle_lines = [f"T1-{label}:{psha}", f"S-1:{src_sha}"]
-        bsha = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
-        m = {
-            "schema_version": 1,
-            "sublevel_lock": 294,
-            "frozen_ko_count": 136,
-            "kpatch_tag": "bt10-r2-test",
-            "bundle_sha256": bsha,
-            "bundle_sha8": bsha[:8],
-            "counts": {"total_patches": 1, "tier0_sources": 1},
-            "invariants": base_manifest["invariants"],
-            "tier0_sources": [
-                {
-                    "id": "S-1",
-                    "source_file": "src/tier0_demo.c",
-                    "dest_relpath": "net/ipv4/tier0_demo.c",
-                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
-                    "sha256": src_sha,
-                }
-            ],
-            "patches": [
+        m = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
                 {
                     "id": f"T1-{label}",
                     "group": "tier1-lts",
@@ -924,7 +1014,17 @@ def test_r2_patch_applier_bypass_defenses(work: Path):
                     "enabled": True,
                 }
             ],
-        }
+            tier0_entries=[
+                {
+                    "id": "S-1",
+                    "source_file": "src/tier0_demo.c",
+                    "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
+                    "sha256": src_sha,
+                }
+            ],
+            kpatch_tag="bt10-r2-test",
+        )
         mpath = repo / f"manifest_{label}.json"
         mpath.write_text(json.dumps(m), encoding="utf-8")
 
@@ -1128,27 +1228,9 @@ def test_r3_patch_applier_lf_and_whitelist(work: Path):
         pfile = repo / "patches" / f"{label}.patch"
         pfile.write_bytes(patch_bytes)
         psha = hashlib.sha256(patch_bytes).hexdigest()
-        bundle_lines = [f"{patch_id}:{psha}", f"S-1:{src_sha}"]
-        bsha = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
-        m = {
-            "schema_version": 1,
-            "sublevel_lock": 294,
-            "frozen_ko_count": 136,
-            "kpatch_tag": "bt10-r3-test",
-            "bundle_sha256": bsha,
-            "bundle_sha8": bsha[:8],
-            "counts": {"total_patches": 1, "tier0_sources": 1},
-            "invariants": base_manifest["invariants"],
-            "tier0_sources": [
-                {
-                    "id": "S-1",
-                    "source_file": "src/tier0_demo.c",
-                    "dest_relpath": "net/ipv4/tier0_demo.c",
-                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
-                    "sha256": src_sha,
-                }
-            ],
-            "patches": [
+        m = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
                 {
                     "id": patch_id,
                     "group": "tier1-lts",
@@ -1158,7 +1240,17 @@ def test_r3_patch_applier_lf_and_whitelist(work: Path):
                     "enabled": True,
                 }
             ],
-        }
+            tier0_entries=[
+                {
+                    "id": "S-1",
+                    "source_file": "src/tier0_demo.c",
+                    "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "module_ko": "kernel/net/ipv4/tier0_demo.ko",
+                    "sha256": src_sha,
+                }
+            ],
+            kpatch_tag="bt10-r3-test",
+        )
         mpath = repo / f"manifest_{label}.json"
         mpath.write_text(json.dumps(m), encoding="utf-8")
 
@@ -1603,25 +1695,12 @@ def test_r4_patch_applier_path_grammar_and_symlinks(work: Path):
                     "sha256": src_sha,
                 }
             ]
-        bundle_lines = [f"{p['id']}:{p['patch_sha256']}" for p in patch_entries] + [
-            f"{s['id']}:{s['sha256']}" for s in tier0_entries
-        ]
-        bsha = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
-        m = {
-            "schema_version": 1,
-            "sublevel_lock": 294,
-            "frozen_ko_count": 136,
-            "kpatch_tag": "bt10-r4-test",
-            "bundle_sha256": bsha,
-            "bundle_sha8": bsha[:8],
-            "counts": {
-                "total_patches": sum(1 for p in patch_entries if p.get("enabled", True)),
-                "tier0_sources": len(tier0_entries),
-            },
-            "invariants": base_manifest["invariants"],
-            "tier0_sources": tier0_entries,
-            "patches": patch_entries,
-        }
+        m = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=patch_entries,
+            tier0_entries=tier0_entries,
+            kpatch_tag="bt10-r4-test",
+        )
         mpath = repo / f"manifest_{label}.json"
         mpath.write_text(json.dumps(m), encoding="utf-8")
         return mpath
@@ -2192,35 +2271,13 @@ def test_r5_ultimate_static_guards(work: Path):
                     "sha256": src_a_sha,
                 }
             ]
-        enabled_cnt = sum(1 for p in patch_entries if p.get("enabled", True))
-        blines = [
-            f"{p.get('id')}:{p.get('patch_sha256')}"
-            for p in patch_entries
-            if isinstance(p, dict) and p.get("enabled", True)
-        ] + [
-            f"{s.get('id')}:{s.get('sha256')}"
-            for s in tier0_entries
-            if isinstance(s, dict)
-        ]
-        bsha = hashlib.sha256(("\n".join(blines) + "\n").encode("utf-8")).hexdigest()
-        m = {
-            "schema_version": 1,
-            "sublevel_lock": 294,
-            "frozen_ko_count": 136,
-            "kpatch_tag": "bt10-r5-test",
-            "bundle_sha256": bsha,
-            "bundle_sha8": bsha[:8],
-            "counts": {
-                "total_patches": enabled_cnt,
-                "tier0_sources": len(tier0_entries),
-            },
-            "invariants": base_manifest["invariants"],
-            "tier0_sources": tier0_entries,
-            "patches": patch_entries,
-        }
-        if mutator is not None:
-            mutator(m)
-        return m
+        return build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=patch_entries,
+            tier0_entries=tier0_entries,
+            kpatch_tag="bt10-r5-test",
+            mutator=mutator,
+        )
 
     neg_3mode = 0
     neg_2mode_exist = 0
@@ -2837,6 +2894,651 @@ def test_r5_ultimate_static_guards(work: Path):
     )
 
 
+def test_r6_closed_whitelist_defenses(work: Path):
+    """Stage R6-BE (Suite 12): Verify pure closed-whitelist target admission &
+    tier0_sources net/ipv4/*.c lock (3A P2-R6-1 / 3B P2-R6-2), 3-view no-leading-\\b
+    export / ksymtab / token-paste detection (3A P2-R6-2 / 3B P2-R6-1), and closed JSON
+    schema with strict Python types, duplicate-key rejection, mandatory True security
+    switches, and zero uncaught Traceback / KeyError / TypeError (3A P2-R6-3 / 3B P3-R6-1)
+    across --verify-manifest-only, --check-only, and isolated real apply modes."""
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    applier_bytes = applier_path.read_bytes()
+    applier_src = applier_bytes.decode("utf-8")
+    assert b"\r" not in applier_bytes, "apply-bt10-kernel-patches.py must be pure LF (CRLF=0)"
+    assert "splitlines" not in applier_src, "splitlines() forbidden in apply-bt10-kernel-patches.py"
+    assert r"\d" not in applier_src, "Unicode \\d escape forbidden in apply-bt10-kernel-patches.py"
+    assert "isinstance" not in applier_src, "isinstance() forbidden in apply-bt10-kernel-patches.py (use strict type(v) is ...)"
+
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+
+    repo = work / "r6_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+
+    clean_src_text = "/* r6 clean tier0 source */\nstatic int r6_demo(void) { return 0; }\n"
+    clean_src = repo / "src/tier0_r6_clean.c"
+    clean_src.write_text(clean_src_text, encoding="utf-8")
+    clean_src_sha = hashlib.sha256(clean_src.read_bytes()).hexdigest()
+
+    makefile_orig = (
+        "# SPDX-License-Identifier: GPL-2.0\n"
+        "VERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n"
+    )
+    demo_orig = (
+        "int r6_fn(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+    )
+    ctx_export_orig = (
+        "int r6_ctx_fn(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+        "EXPORT_SYMBOL_GPL(r6_ctx_fn);\n"
+    )
+    splice_ctx_orig = (
+        "int r6_splice_ctx(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+        "EXPORT_\\\n"
+        "int r6_mid = 0;\n"
+        "SYMBOL_GPL(r6_splice_ctx);\n"
+    )
+    splice_cmt_orig = (
+        "int r6_cmt_ctx(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+        "EXPORT_/*\n"
+        "*/int r6_after_cmt = 0;\n"
+    )
+
+    non_allowlisted_targets = [
+        ("scripts_subarch_include", "scripts/subarch.include", "SUBARCH := arm\n", "SUBLEVEL = 295\n", ("kbuild allowlist", "closed target whitelist")),
+        ("arch_arm_kconfig_nommu", "arch/arm/Kconfig-nommu", "# nommu\n", "config EVIL\n", ("kbuild allowlist",)),
+        ("arch_x86_makefile_32_cpu", "arch/x86/Makefile_32.cpu", "# cpu\n", "cflags-y += -O0\n", ("kbuild allowlist",)),
+        ("arch_um_makefile_os_linux", "arch/um/Makefile-os-Linux", "# um\n", "obj-y += evil.o\n", ("kbuild allowlist",)),
+        ("wireguard_debug_mk", "net/wireguard/tests/debug.mk", "# wg\n", "obj-y += evil.o\n", ("kbuild allowlist", "frozen =m")),
+        ("arch_arm_entry_armv_S", "arch/arm/kernel/entry-armv.S", "/* asm */\n", "nop\n", ("closed target whitelist",)),
+        ("scripts_mod_modpost_c", "scripts/mod/modpost.c", "int mp(void) { return 0; }\n", "int mp(void) { return 1; }\n", ("forbidden directory",)),
+        ("tools_objtool_check_c", "tools/objtool/check.c", "int ot(void) { return 0; }\n", "int ot(void) { return 1; }\n", ("forbidden directory",)),
+        ("arch_arm_boot_misc_c", "arch/arm/boot/compressed/misc.c", "int bm(void) { return 0; }\n", "int bm(void) { return 1; }\n", ("arch/*/boot",)),
+        ("net_ipv4_foo_lds_S", "net/ipv4/foo.lds.S", "/* lds */\n", "SECTIONS {}\n", ("kbuild allowlist",)),
+        ("root_build_file", "Build", "# build\n", "obj-y += evil.o\n", ("kbuild allowlist",)),
+        ("net_ipv4_bar_mak", "net/ipv4/bar.mak", "# mak\n", "obj-y += evil.o\n", ("kbuild allowlist",)),
+        ("root_bare_c", "evil_root.c", "int r(void) { return 0; }\n", "int r(void) { return 1; }\n", ("kernel root",)),
+        ("include_net_evil_c", "include/net/evil.c", "int ic(void) { return 0; }\n", "int ic(void) { return 1; }\n", ("forbidden directory",)),
+        ("scripts_evil_sh", "scripts/evil.sh", "#!/bin/sh\n", "exit 1\n", ("closed target whitelist",)),
+        ("defconfig_file", "arch/arm/configs/defconfig", "# cfg\n", "CONFIG_EVIL=y\n", ("closed target whitelist",)),
+    ]
+
+    kdir_seq = 0
+
+    def make_kdir(tag: str) -> Path:
+        nonlocal kdir_seq
+        kdir_seq += 1
+        kd = work / f"r6_kdir_{kdir_seq:03d}_{tag}"
+        (kd / "net/ipv4").mkdir(parents=True, exist_ok=True)
+        (kd / "Makefile").write_text(makefile_orig, encoding="utf-8")
+        (kd / "net/ipv4/demo.c").write_text(demo_orig, encoding="utf-8")
+        (kd / "net/ipv4/ctx_export.c").write_text(ctx_export_orig, encoding="utf-8")
+        (kd / "net/ipv4/splice_ctx.c").write_text(splice_ctx_orig, encoding="utf-8")
+        (kd / "net/ipv4/splice_cmt.c").write_text(splice_cmt_orig, encoding="utf-8")
+        for _, rel, orig_txt, _, _ in non_allowlisted_targets:
+            p = kd / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(orig_txt, encoding="utf-8")
+        return kd
+
+    def assert_kdir_clean(kd: Path):
+        assert (kd / "Makefile").read_text(encoding="utf-8") == makefile_orig
+        assert (kd / "net/ipv4/demo.c").read_text(encoding="utf-8") == demo_orig
+        assert (kd / "net/ipv4/ctx_export.c").read_text(encoding="utf-8") == ctx_export_orig
+        assert (kd / "net/ipv4/splice_ctx.c").read_text(encoding="utf-8") == splice_ctx_orig
+        assert (kd / "net/ipv4/splice_cmt.c").read_text(encoding="utf-8") == splice_cmt_orig
+        for _, rel, orig_txt, _, _ in non_allowlisted_targets:
+            assert (kd / rel).read_text(encoding="utf-8") == orig_txt, f"File mutated on reject: {rel}"
+
+    valid_demo_diff = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int r6_fn(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    valid_demo_pf = repo / "patches/r6_valid_demo.patch"
+    valid_demo_pf.write_text(valid_demo_diff, encoding="utf-8")
+    valid_demo_sha = hashlib.sha256(valid_demo_pf.read_bytes()).hexdigest()
+
+    def base_patch_entry():
+        return {
+            "id": "T1-R600",
+            "group": "tier1-lts",
+            "patch_file": "patches/r6_valid_demo.patch",
+            "patch_sha256": valid_demo_sha,
+            "files": ["net/ipv4/demo.c"],
+            "enabled": True,
+        }
+
+    def base_tier0_entry():
+        return {
+            "id": "T0-R6-CLEAN",
+            "source_file": "src/tier0_r6_clean.c",
+            "dest_relpath": "net/ipv4/tier0_r6_clean.c",
+            "module_ko": "kernel/net/ipv4/tier0_r6_clean.ko",
+            "sha256": clean_src_sha,
+        }
+
+    def assert_controlled_reject(proc, label: str, mode: str, expected_substrings):
+        combined = proc.stdout + "\n" + proc.stderr
+        assert proc.returncode != 0, f"[{label}:{mode}] unexpectedly returned 0!"
+        assert "Traceback (most recent call last):" not in combined, (
+            f"[{label}:{mode}] uncaught Python Traceback:\n{combined}"
+        )
+        assert "KeyError" not in combined, f"[{label}:{mode}] uncaught KeyError:\n{combined}"
+        assert "TypeError" not in combined, f"[{label}:{mode}] uncaught TypeError:\n{combined}"
+        assert "ERROR:" in proc.stderr, f"[{label}:{mode}] missing 'ERROR:' diagnostic:\n{proc.stderr}"
+        if expected_substrings:
+            assert any(sub in proc.stderr for sub in expected_substrings), (
+                f"[{label}:{mode}] stderr missing expected reason {expected_substrings!r}:\n{proc.stderr}"
+            )
+
+    r6_neg_count = 0
+
+    def run_3mode_raw_manifest(
+        label: str,
+        raw_manifest_text: str,
+        expected_substrings=(),
+        expect_fail: bool = True,
+    ):
+        nonlocal r6_neg_count
+        mpath = repo / f"manifest_r6_{label}.json"
+        mpath.write_text(raw_manifest_text, encoding="utf-8")
+
+        base_cmd = [
+            sys.executable,
+            str(applier_path),
+            "--repo-root",
+            str(repo),
+            "--manifest",
+            str(mpath),
+        ]
+        r_v = sp.run(base_cmd + ["--verify-manifest-only"], capture_output=True, text=True)
+        kd_chk = make_kdir(f"{label}_chk")
+        r_c = sp.run(
+            base_cmd + ["--kernel-dir", str(kd_chk), "--check-only"],
+            capture_output=True,
+            text=True,
+        )
+        kd_app = make_kdir(f"{label}_app")
+        r_a = sp.run(
+            base_cmd + ["--kernel-dir", str(kd_app)],
+            capture_output=True,
+            text=True,
+        )
+
+        if expect_fail:
+            assert_controlled_reject(r_v, label, "verify-manifest-only", expected_substrings)
+            assert_controlled_reject(r_c, label, "check-only", expected_substrings)
+            assert_controlled_reject(r_a, label, "apply", expected_substrings)
+            assert_kdir_clean(kd_chk)
+            assert_kdir_clean(kd_app)
+            r6_neg_count += 1
+        else:
+            assert r_v.returncode == 0, f"[{label}:verify-manifest-only] failed: {r_v.stderr}"
+            assert r_c.returncode == 0, f"[{label}:check-only] failed: {r_c.stderr}"
+            assert r_a.returncode == 0, f"[{label}:apply] failed: {r_a.stderr}"
+            assert_kdir_clean(kd_chk)
+        return kd_app
+
+    def run_3mode_dict(label: str, m_dict: dict, expected_substrings=(), expect_fail: bool = True):
+        return run_3mode_raw_manifest(
+            label,
+            json.dumps(m_dict),
+            expected_substrings=expected_substrings,
+            expect_fail=expect_fail,
+        )
+
+    # === 12A. P2-R6-1 / 3B P2-R6-2: Closed target whitelist (patches + tier0_sources) ===
+    for tag, rel, orig_txt, new_txt, exp_subs in non_allowlisted_targets:
+        ptxt = (
+            f"diff --git a/{rel} b/{rel}\n"
+            f"--- a/{rel}\n"
+            f"+++ b/{rel}\n"
+            "@@ -1 +1 @@\n"
+            f"-{orig_txt.rstrip(chr(10))}\n"
+            f"+{new_txt.rstrip(chr(10))}\n"
+        )
+        pf = repo / f"patches/r6_1_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        m = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": f"T1-R61-{tag}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/r6_1_{tag}.patch",
+                    "patch_sha256": psha,
+                    "files": [rel],
+                    "enabled": True,
+                }
+            ],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r6-test",
+        )
+        run_3mode_dict(f"target_{tag}", m, expected_substrings=exp_subs)
+
+    for tag, bad_dest in (
+        ("scripts_evil", "scripts/evil.c"),
+        ("tools_evil", "tools/evil.c"),
+        ("include_net_evil", "include/net/evil.c"),
+        ("net_ipv6_evil", "net/ipv6/evil.c"),
+        ("net_ipv4_sub_evil", "net/ipv4/sub/evil.c"),
+        ("net_ipv4_makefile_c", "net/ipv4/Makefile.c"),
+        ("upper_net_ipv4_evil", "NET/ipv4/evil.c"),
+    ):
+        t0 = base_tier0_entry()
+        t0["dest_relpath"] = bad_dest
+        m = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[base_patch_entry()],
+            tier0_entries=[t0],
+            kpatch_tag="bt10-r6-test",
+        )
+        run_3mode_dict(
+            f"t0_dest_{tag}",
+            m,
+            expected_substrings=("net/ipv4/<name>.c", "kbuild file", "header path"),
+        )
+
+    # === 12B. P2-R6-2 / 3B P2-R6-1: 3-view no-leading-\b export / ksymtab / paste detection ===
+    export_vectors = [
+        ("dunder_export_symbol", "__EXPORT_SYMBOL(r6_fn, \"\");"),
+        ("triple_export_symbol", "___EXPORT_SYMBOL(r6_fn, \"\");"),
+        ("export_unused_symbol", "EXPORT_UNUSED_SYMBOL(r6_fn);"),
+        ("export_unused_symbol_gpl", "EXPORT_UNUSED_SYMBOL_GPL(r6_fn);"),
+        ("if0_apostrophe_cont", "#if 0\n don't \n#endif\nEXPORT_\\\nSYMBOL_GPL(r6_fn);"),
+        ("linecmt_quote_open_cont", "// ' /*\nEXPORT_\\\nSYMBOL_GPL(r6_fn);"),
+        ("inline_block_comment_split", "EXPORT_/* comment */SYMBOL(r6_fn);"),
+        ("multiline_block_comment_split", "EXPORT_/*\n...\n*/SYMBOL_GPL(r6_fn);"),
+        ("trigraph_cont", "EXPORT_??/\nSYMBOL_GPL(r6_fn);"),
+        ("ksymtab_section", "static const char s[] __section(\"___ksymtab+evil\") = \"x\";"),
+        ("ksymtab_strings", "static const char ks[] = \"ksymtab_strings\";"),
+        ("kcrctab_token", "static const char kc[] = \"kcrctab\";"),
+        ("paste_exp_ort", "#define EVIL_P1 EXP##ORT_SYMBOL(r6_fn)"),
+        ("paste_export_sym", "#define EVIL_P2 EXPORT_##SYMBOL(r6_fn)"),
+    ]
+
+    for tag, snippet in export_vectors:
+        # (a) Inject into tier0_sources .c file
+        src_body = f"/* r6 export test {tag} */\nstatic int r6_fn(void) {{ return 0; }}\n{snippet}\n"
+        sf = repo / f"src/r6_exp_{tag}.c"
+        sf.write_text(src_body, encoding="utf-8")
+        ssha = hashlib.sha256(sf.read_bytes()).hexdigest()
+        m_t0 = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[base_patch_entry()],
+            tier0_entries=[
+                {
+                    "id": f"T0-EXP-{tag}",
+                    "source_file": f"src/r6_exp_{tag}.c",
+                    "dest_relpath": f"net/ipv4/r6_exp_{tag}.c",
+                    "module_ko": f"kernel/net/ipv4/r6_exp_{tag}.ko",
+                    "sha256": ssha,
+                }
+            ],
+            kpatch_tag="bt10-r6-test",
+        )
+        run_3mode_dict(f"t0_exp_{tag}", m_t0, expected_substrings=("EXPORT_SYMBOL delta forbidden",))
+
+        # (b) Inject into .patch hunk '+' lines
+        plus_lines = snippet.split("\n")
+        new_cnt = 4 + len(plus_lines)
+        ptxt = (
+            "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+            "--- a/net/ipv4/demo.c\n"
+            "+++ b/net/ipv4/demo.c\n"
+            f"@@ -1,4 +1,{new_cnt} @@\n"
+            " int r6_fn(void)\n"
+            " {\n"
+            " \treturn 0;\n"
+            " }\n"
+            + "".join(f"+{ln}\n" for ln in plus_lines)
+        )
+        pf = repo / f"patches/r6_exp_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        m_p = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": f"T1-EXP-{tag}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/r6_exp_{tag}.patch",
+                    "patch_sha256": psha,
+                    "files": ["net/ipv4/demo.c"],
+                    "enabled": True,
+                }
+            ],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r6-test",
+        )
+        run_3mode_dict(f"patch_exp_{tag}", m_p, expected_substrings=("EXPORT_SYMBOL delta forbidden",))
+
+    # (c) Patch hunk multi-line +EXPORT_\ + +SYMBOL_GPL(...) and cross-context+add splices
+    hunk_splice_cases = [
+        (
+            "hunk_multiline_plus_cont",
+            "net/ipv4/demo.c",
+            "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+            "--- a/net/ipv4/demo.c\n"
+            "+++ b/net/ipv4/demo.c\n"
+            "@@ -1,4 +1,6 @@\n"
+            " int r6_fn(void)\n"
+            " {\n"
+            " \treturn 0;\n"
+            " }\n"
+            "+EXPORT_\\\n"
+            "+SYMBOL_GPL(r6_fn);\n",
+        ),
+        (
+            "hunk_ctx_plus_cont_splice",
+            "net/ipv4/splice_ctx.c",
+            "diff --git a/net/ipv4/splice_ctx.c b/net/ipv4/splice_ctx.c\n"
+            "--- a/net/ipv4/splice_ctx.c\n"
+            "+++ b/net/ipv4/splice_ctx.c\n"
+            "@@ -4,4 +4,4 @@\n"
+            " }\n"
+            " EXPORT_\\\n"
+            "-int r6_mid = 0;\n"
+            "+SYMBOL_GPL(r6_splice_ctx);\n"
+            " SYMBOL_GPL(r6_splice_ctx);\n",
+        ),
+        (
+            "hunk_ctx_delete_mid_splice",
+            "net/ipv4/splice_ctx.c",
+            "diff --git a/net/ipv4/splice_ctx.c b/net/ipv4/splice_ctx.c\n"
+            "--- a/net/ipv4/splice_ctx.c\n"
+            "+++ b/net/ipv4/splice_ctx.c\n"
+            "@@ -4,4 +4,3 @@\n"
+            " }\n"
+            " EXPORT_\\\n"
+            "-int r6_mid = 0;\n"
+            " SYMBOL_GPL(r6_splice_ctx);\n",
+        ),
+        (
+            "hunk_ctx_plus_comment_splice",
+            "net/ipv4/splice_cmt.c",
+            "diff --git a/net/ipv4/splice_cmt.c b/net/ipv4/splice_cmt.c\n"
+            "--- a/net/ipv4/splice_cmt.c\n"
+            "+++ b/net/ipv4/splice_cmt.c\n"
+            "@@ -4,3 +4,3 @@\n"
+            " }\n"
+            " EXPORT_/*\n"
+            "-*/int r6_after_cmt = 0;\n"
+            "+*/SYMBOL_GPL(r6_cmt_ctx);\n",
+        ),
+        (
+            "hunk_comment_out_ctx_export",
+            "net/ipv4/ctx_export.c",
+            "diff --git a/net/ipv4/ctx_export.c b/net/ipv4/ctx_export.c\n"
+            "--- a/net/ipv4/ctx_export.c\n"
+            "+++ b/net/ipv4/ctx_export.c\n"
+            "@@ -2,4 +2,6 @@\n"
+            " {\n"
+            " \treturn 0;\n"
+            " }\n"
+            "+/*\n"
+            " EXPORT_SYMBOL_GPL(r6_ctx_fn);\n"
+            "+*/\n",
+        ),
+    ]
+    for tag, rel, ptxt in hunk_splice_cases:
+        pf = repo / f"patches/r6_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        m_hs = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": f"T1-HS-{tag}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/r6_{tag}.patch",
+                    "patch_sha256": psha,
+                    "files": [rel],
+                    "enabled": True,
+                }
+            ],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r6-test",
+        )
+        run_3mode_dict(tag, m_hs, expected_substrings=("EXPORT_SYMBOL delta forbidden",))
+
+    # === 12C. P2-R6-3 / 3B P3-R6-1: Closed JSON schema, strict types, dup keys, zero Traceback ===
+    def make_valid_r6_dict(mutator=None) -> dict:
+        return build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[base_patch_entry()],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r6-test",
+            mutator=mutator,
+        )
+
+    # 12C.1 Strict int checks on schema_version, frozen_ko_count, sublevel_lock, counts.total_patches
+    for field_name in ("schema_version", "frozen_ko_count", "sublevel_lock"):
+        for vtag, bad_val in (("bool_true", True), ("int_999", 999), ("str_1", "1")):
+            run_3mode_dict(
+                f"schema_{field_name}_{vtag}",
+                make_valid_r6_dict(lambda m, k=field_name, v=bad_val: m.__setitem__(k, v)),
+                expected_substrings=(field_name,),
+            )
+        run_3mode_dict(
+            f"schema_{field_name}_missing",
+            make_valid_r6_dict(lambda m, k=field_name: m.pop(k, None)),
+            expected_substrings=("missing required key", field_name),
+        )
+
+    for vtag, bad_val in (("bool_true", True), ("int_999", 999), ("str_1", "1")):
+        run_3mode_dict(
+            f"schema_counts_tp_{vtag}",
+            make_valid_r6_dict(lambda m, v=bad_val: m["counts"].__setitem__("total_patches", v)),
+            expected_substrings=("total_patches",),
+        )
+        run_3mode_dict(
+            f"schema_top_tp_{vtag}",
+            make_valid_r6_dict(lambda m, v=bad_val: m.__setitem__("total_patches", v)),
+            expected_substrings=("unknown extra key", "total_patches"),
+        )
+    run_3mode_dict(
+        "schema_counts_tp_missing",
+        make_valid_r6_dict(lambda m: m["counts"].pop("total_patches", None)),
+        expected_substrings=("missing required key", "total_patches"),
+    )
+
+    # 12C.2 Security switch tampering (False / unknown lock_sublevel)
+    for sw in (
+        "forbid_export_symbol_delta",
+        "forbid_makefile_sublevel_change",
+        "forbid_existing_ko_source_change",
+    ):
+        run_3mode_dict(
+            f"schema_inv_{sw}_false",
+            make_valid_r6_dict(lambda m, k=sw: m["invariants"].__setitem__(k, False)),
+            expected_substrings=(sw, "must be bool True"),
+        )
+    run_3mode_dict(
+        "schema_inv_lock_sublevel_false",
+        make_valid_r6_dict(lambda m: m["invariants"].__setitem__("lock_sublevel", False)),
+        expected_substrings=("unknown extra key", "lock_sublevel"),
+    )
+
+    # 12C.3 Unknown extra fields at root, counts, invariants, patches[0], tier0_sources[0]
+    run_3mode_dict(
+        "schema_extra_root",
+        make_valid_r6_dict(lambda m: m.__setitem__("unexpected_root_field", 1)),
+        expected_substrings=("unknown extra key", "unexpected_root_field"),
+    )
+    run_3mode_dict(
+        "schema_extra_counts",
+        make_valid_r6_dict(lambda m: m["counts"].__setitem__("unexpected_count", 1)),
+        expected_substrings=("unknown extra key", "unexpected_count"),
+    )
+    run_3mode_dict(
+        "schema_extra_invariants",
+        make_valid_r6_dict(lambda m: m["invariants"].__setitem__("unexpected_inv", True)),
+        expected_substrings=("unknown extra key", "unexpected_inv"),
+    )
+    run_3mode_dict(
+        "schema_extra_patch0",
+        make_valid_r6_dict(lambda m: m["patches"][0].__setitem__("unexpected_patch_key", "x")),
+        expected_substrings=("unknown extra key", "unexpected_patch_key"),
+    )
+    run_3mode_dict(
+        "schema_extra_tier0_0",
+        make_valid_r6_dict(lambda m: m["tier0_sources"][0].__setitem__("unexpected_t0_key", "x")),
+        expected_substrings=("unknown extra key", "unexpected_t0_key"),
+    )
+
+    # 12C.4 Missing 'id' in patches[0] & tier0_sources[0], patches[0].enabled=False (zero KeyError/Traceback!)
+    run_3mode_dict(
+        "schema_patch0_missing_id",
+        make_valid_r6_dict(lambda m: m["patches"][0].pop("id", None)),
+        expected_substrings=("missing required key", "'id'"),
+    )
+    run_3mode_dict(
+        "schema_patch0_enabled_false",
+        make_valid_r6_dict(lambda m: m["patches"][0].__setitem__("enabled", False)),
+        expected_substrings=("'enabled' must be bool True",),
+    )
+    run_3mode_dict(
+        "schema_tier0_0_missing_id",
+        make_valid_r6_dict(lambda m: m["tier0_sources"][0].pop("id", None)),
+        expected_substrings=("missing required key", "'id'"),
+    )
+
+    # 12C.5 Dangling allowlist patch_id references not in enabled patches[]
+    run_3mode_dict(
+        "schema_dangling_hdr_allowlist_pid",
+        make_valid_r6_dict(
+            lambda m: m["invariants"]["header_allowlist_by_patch_id"].__setitem__(
+                "T0-GHOST", ["include/net/tcp.h"]
+            )
+        ),
+        expected_substrings=("unknown patch id", "T0-GHOST"),
+    )
+    run_3mode_dict(
+        "schema_dangling_kb_allowlist_pid",
+        make_valid_r6_dict(
+            lambda m: m["invariants"]["kbuild_allowlist_by_patch_id"].__setitem__(
+                "T0-GHOST", ["net/ipv4/Makefile"]
+            )
+        ),
+        expected_substrings=("unknown patch id", "T0-GHOST"),
+    )
+
+    # 12C.6 Duplicate JSON keys at root, invariants, patches[0], and tier0_sources[0]
+    valid_json_str = json.dumps(make_valid_r6_dict())
+    dup_root_json = '{"schema_version": 1, "schema_version": 1, ' + valid_json_str[1:]
+    run_3mode_raw_manifest(
+        "schema_dup_json_root",
+        dup_root_json,
+        expected_substrings=("duplicate JSON object key", "schema_version"),
+    )
+    dup_inv_json = valid_json_str.replace(
+        '"forbid_export_symbol_delta": true',
+        '"forbid_export_symbol_delta": false, "forbid_export_symbol_delta": true',
+        1,
+    )
+    run_3mode_raw_manifest(
+        "schema_dup_json_invariants",
+        dup_inv_json,
+        expected_substrings=("duplicate JSON object key", "forbid_export_symbol_delta"),
+    )
+    dup_patch_json = valid_json_str.replace(
+        '"enabled": true',
+        '"enabled": false, "enabled": true',
+        1,
+    )
+    run_3mode_raw_manifest(
+        "schema_dup_json_patch0",
+        dup_patch_json,
+        expected_substrings=("duplicate JSON object key", "enabled"),
+    )
+    dup_t0_json = valid_json_str.replace(
+        '"kconfig":',
+        '"kconfig": "CONFIG_EVIL", "kconfig":',
+        1,
+    )
+    run_3mode_raw_manifest(
+        "schema_dup_json_tier0_0",
+        dup_t0_json,
+        expected_substrings=("duplicate JSON object key", "kconfig"),
+    )
+
+    # === 12D. Positive Full Validation (unchanged context EXPORT_SYMBOL + real 161-patch repo) ===
+    pos_ctx_export_diff = (
+        "diff --git a/net/ipv4/ctx_export.c b/net/ipv4/ctx_export.c\n"
+        "--- a/net/ipv4/ctx_export.c\n"
+        "+++ b/net/ipv4/ctx_export.c\n"
+        "@@ -1,5 +1,5 @@\n"
+        " int r6_ctx_fn(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 7;\n"
+        " }\n"
+        " EXPORT_SYMBOL_GPL(r6_ctx_fn);\n"
+    )
+    pos_pf = repo / "patches/r6_pos_ctx_export.patch"
+    pos_pf.write_text(pos_ctx_export_diff, encoding="utf-8")
+    pos_psha = hashlib.sha256(pos_pf.read_bytes()).hexdigest()
+    m_pos = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R6-POS",
+                "group": "tier1-lts",
+                "patch_file": "patches/r6_pos_ctx_export.patch",
+                "patch_sha256": pos_psha,
+                "files": ["net/ipv4/ctx_export.c"],
+                "enabled": True,
+            }
+        ],
+        tier0_entries=[base_tier0_entry()],
+        kpatch_tag="bt10-r6-pos",
+    )
+    kd_pos = run_3mode_dict("r6_pos_ctx_export", m_pos, expect_fail=False)
+    assert "return 7;" in (kd_pos / "net/ipv4/ctx_export.c").read_text(encoding="utf-8")
+    assert (kd_pos / "net/ipv4/tier0_r6_clean.c").read_bytes() == clean_src.read_bytes()
+
+    # Real tools/bt10-kernel-patches.json + 161 real patches + 2 Tier 0 .c sources
+    r_real = sp.run(
+        [sys.executable, str(applier_path), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_real.returncode == 0, f"Real manifest --verify-manifest-only failed: {r_real.stderr}"
+    real_summary = json.loads(r_real.stdout)
+    assert real_summary["status"] == "PASS"
+    assert real_summary["total_patches"] == 161
+    assert real_summary["tier0_sources_verified"] == 2
+    assert real_summary["unique_files_modified"] == 110
+    assert real_summary["invariants_passed"] is True
+
+    print(
+        f"[PASS] 12. Stage R6-BE pure closed-whitelist defenses: target whitelist & net/ipv4/*.c lock, "
+        f"3-view no-leading-\\b export/ksymtab/paste detection, closed JSON schema & zero-Traceback "
+        f"({r6_neg_count}/{r6_neg_count} 3-mode vectors = {r6_neg_count * 3}/{r6_neg_count * 3} runs blocked "
+        f"with 0 Tracebacks + synthetic context-export & real 161-patch + 2-Tier0 PASS)"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -2851,6 +3553,7 @@ def main():
         test_r3_patch_applier_lf_and_whitelist(work)
         test_r4_patch_applier_path_grammar_and_symlinks(work)
         test_r5_ultimate_static_guards(work)
+        test_r6_closed_whitelist_defenses(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 
