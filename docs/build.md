@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [固件空间](updates.md#固件空间) · [回归测试](testing.md)
 
-历史版本（`asus-2026.1` 至 `asus-2026.10`）的构建记录与产物散列均归档在对应的 [GitHub Releases](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases) 发布说明与验收报告中。本文聚焦当前 `asus-2026.22` 的确定性 Docker 快速构建流水线、零 kABI 内核补丁栈与完整 SDK 离线开发副本。
+历史版本（`asus-2026.1` 至 `asus-2026.22`）的构建记录与产物散列均归档在对应的 [GitHub Releases](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases) 发布说明与验收报告中。本文聚焦当前 `asus-2026.23` 的确定性 Docker 快速构建流水线、零 kABI 内核补丁栈与完整 SDK 离线开发副本。
 
 ## 确定性快速构建（`bt10-fast-build.sh`）
 
@@ -35,20 +35,20 @@ BT10_DOCKER_CACHE_RO=1 ./tools/bt10-fast-build.sh --out-dir /tmp/bt10-repro
 ### 6 阶段流水线与逐比特确定性
 
 1. **Phase 0（持久化缓存预热）**：校验并缓存 `asus-2026.10` 基线 `.pkgtb`（`rootfs-template` 与基线 `boot.itb`）、固定提交 `534d20bd56e9` 的 `am-toolchains`、Go `1.27.5`、Node `v24.14.1` 及原生多核 `bt10-mksquashfs`（热缓存耗时 `< 1s`）。
-2. **Phase 1（门禁与源码快照）**：执行变更覆盖白名单检查与相对冻结基线的红线 0-diff 检查，通过 `git archive` 导出白名单构建输入（`README.md`、`docs/` 与单测不进入固件）。默认 `--source head` 锁定 `SOURCE_DATE_EPOCH = git log -1 --format=%ct HEAD`，覆写 `RT_BUILD_INFO` 为基于 `SOURCE_DATE_EPOCH` 的固定时间戳，不在固件内嵌入 Git SHA 或分支名。
+2. **Phase 1（门禁与源码快照）**：执行变更覆盖白名单检查与相对冻结基线的红线 0-diff 检查，通过 `git archive` 导出白名单构建输入（`README.md`、`docs/` 与单测不进入固件）。默认 `--source head` 锁定 `SOURCE_DATE_EPOCH = git log -1 --format=%ct HEAD`（本版为 `1798667026`），覆写 `RT_BUILD_INFO` 为基于 `SOURCE_DATE_EPOCH` 的固定时间戳，不在固件内嵌入 Git SHA 或分支名。
 3. **Phase 2（增量交叉编译与内核构建）**：
    - `2a`：并行增量编译 `libshared.so`、`rc`（含 `smarthaul`）、`bt10-bhd`、`bt10-diag`、`bt10-probe`、`bt10-core`、`bt10-geo-update`、`httpd`；
    - `2b`：按需编译 AdGuard Home `v1.0.3`（校验 `AdGuardHome-1.0.3.tar.gz`，应用 `bt10/native.patch`、`settings.go`、`subscriptions.go`）；
-   - `2c`：应用 161 条零 kABI 补丁并编译 Linux `4.19.294` 内核、3 个 Tier 0 `.ko` 模块及 59 结构体 DWARF `kabi_probe.o`。
-4. **Phase 3（rootfs 组装）**：合并编译产物、内置规则修订 4 与 `AdGuardHome.yaml`，执行 `www/Makefile` 同口径的 AUTODICT 与非 ASCII 转义（`&#%d;` / `\u%04x`），安装 3 个 Tier 0 `.ko` 并更新 `modules.dep`/`modules.order`。
-5. **Phase 4（确定性打包与重签）**：使用 `-reproducible -mkfs-time/-all-time/-root-time "$SOURCE_DATE_EPOCH"` 生成 1 MiB 块 XZ/ARM SquashFS；替换 6 节点 `boot.itb` 中的 `/images/kernel` 并以 `Krot-fld.pem` 执行确定性 `FITS` 重签；组装最终外层 `.pkgtb`。
-6. **Phase 5 & 6（二次解包门禁与原子输出）**：解包核验两层 FIT 共 8 项 SHA-256、SquashFS 4,058 项与全 `0/0` 属主、QEMU 动态库与 `AdGuardHome --version`、ARMv7 栈帧门禁（对 `bt10-diag`、`bt10-bhd`、`bt10-probe` 与 `smarthaul.o` 共 4 个目标执行抽象解释栈帧检查 `< 4096 B`，对 `lan.o`（8 个）与 `bt10_diag.o`（7 个）新增的 15 个 Tier 0 用户态函数执行反汇编栈帧检查 `< 512 B`）、全部 7 份自定义 Web 文件 0 非 ASCII / 0 BOM / 0 未解析字典标签、动态核对 `FEEDS_BUILTIN == feeds.json["revision"]` 以及完整的 4 道 KABI 门禁，全部通过后原子发布至 `./out-fast/BT10_3.0.0.6_102_39437-sb11410-asus-2026.22_nand_squashfs.pkgtb` 与 `.sha256`。
+   - `2c`：应用 161 条零 kABI 补丁并编译 Linux `4.19.294` 内核、3 个 Tier 0 `.ko` 模块及 59 结构体 DWARF `kabi_probe.o`。**`KERNEL_EPOCH` 解耦机制**：Phase 2c 通过 `git log -1 --format=%ct HEAD -- asuswrt/release/src-rt-5.04behnd.4916/kernel patches/kernel-4.19 tools/bt10-kernel-patches.json tools/apply-bt10-kernel-patches.py` 独立计算内核构建时间戳 `KERNEL_EPOCH`（当前为 `1798649393`，即 `2026-12-30T16:49:53Z`），并将其作为内核缓存键与 `KBUILD_BUILD_TIMESTAMP`/`SOURCE_DATE_EPOCH`（仅内核构建步骤），与外层固件 `SOURCE_DATE_EPOCH`（当前为 `1798667026`）解耦。因此纯用户态或纯文档迭代直接命中内核缓存，保持 `boot.itb` 全部 6 个负载节点（含 `vmlinux.bin.lzma`）与全部 `139` 个 `.ko` 模块相对 `asus-2026.22` 100% 逐字节 `0-diff`。
+4. **Phase 3（rootfs 组装）**：合并编译产物、内置规则修订 9（指纹 `822bcc51424c`）与 `AdGuardHome.yaml`，执行 `www/Makefile` 同口径的 AUTODICT 与非 ASCII 转义（`&#%d;` / `\u%04x`），安装 3 个 Tier 0 `.ko` 并更新 `modules.dep`/`modules.order`。
+5. **Phase 4（确定性打包与重签）**：使用 `-reproducible -mkfs-time/-all-time/-root-time "$SOURCE_DATE_EPOCH"` 生成 1 MiB 块 XZ/ARM SquashFS；将 6 节点 `boot.itb`（复用 5 个非内核基线节点与缓存的 `vmlinux.bin.lzma`）以 `Krot-fld.pem` 执行确定性 `FITS` 重签（仅 FIT 容器头时间戳与 `FITS` 签名随 `SOURCE_DATE_EPOCH` 更新）；组装最终外层 `.pkgtb`。
+6. **Phase 5 & 6（二次解包门禁与原子输出）**：解包核验两层 FIT 共 8 项 SHA-256、SquashFS 4,058 项与全 `0/0` 属主、QEMU 动态库与 `AdGuardHome --version`、ARMv7 栈帧门禁（对 `bt10-diag`、`bt10-bhd`、`bt10-probe` 与 `smarthaul.o` 共 4 个目标执行抽象解释栈帧检查 `< 4096 B`，对 `lan.o`（8 个）与 `bt10_diag.o`（7 个）新增的 15 个 Tier 0 用户态函数执行反汇编栈帧检查 `< 512 B`）、全部 7 份自定义 Web 文件 0 非 ASCII / 0 BOM / 0 未解析字典标签、动态核对 `FEEDS_BUILTIN == feeds.json["revision"]` 以及完整的 4 道 KABI 门禁，全部通过后原子发布至 `./out-fast/BT10_3.0.0.6_102_39437-sb11410-asus-2026.23_nand_squashfs.pkgtb` 与 `.sha256`。
 
-`asus-2026.22` 在热缓存增量构建下约需数十秒即可完成全套编译、打包与验证；检出 `asus-2026.22` 标签并运行 `./tools/bt10-fast-build.sh` 可逐比特复现正式包（`60,666,672` 字节，SHA-256 `93994c53cd4f1c135b99b04e797d1723c5450682980000980c5a2c7e3250f3ee`）。
+`asus-2026.23` 在热缓存增量构建下约需数十秒即可完成全套编译、打包与验证；检出 `asus-2026.23` 标签并运行 `./tools/bt10-fast-build.sh` 可逐比特复现正式包（`60,674,864` 字节，`SOURCE_DATE_EPOCH=1798667026`，`KERNEL_EPOCH=1798649393`，SHA-256 `0e8e058c37935b33c2d657cf3948f7346fcc8f0a6e85b04641add946376c7a9f`）。
 
 ## 内核与队列
 
-`asus-2026.22` 采用 Linux `4.19.294` 并严格锁定 `EXTRAVERSION=""`、`CONFIG_LOCALVERSION=""`、`UTS_RELEASE="4.19.294"` 与 `vermagic="4.19.294 SMP preempt mod_unload ARMv7 p2v8 "`，通过 `KBUILD_BUILD_VERSION="1 bt10-2026.22-p161"` 将补丁版本标识写入 `/proc/version` 与 `uname -v`，确保原厂闭源无线驱动（`dhd.ko`/`wl.ko`）、Archer、PKTFWD 与 Tuxera 文件系统等 **136 个既有模块无需重编且逐字节兼容**。
+`asus-2026.23` 沿用并逐字节复用 `asus-2026.22` 的 Linux `4.19.294` 零 kABI 内核：严格锁定 `EXTRAVERSION=""`、`CONFIG_LOCALVERSION=""`、`UTS_RELEASE="4.19.294"` 与 `vermagic="4.19.294 SMP preempt mod_unload ARMv7 p2v8 "`，通过 `KBUILD_BUILD_VERSION="1 bt10-2026.22-p161"` 将补丁版本标识写入 `/proc/version` 与 `uname -v`，确保原厂闭源无线驱动（`dhd.ko`/`wl.ko`）、Archer、PKTFWD 与 Tuxera 文件系统等 **136 个既有模块无需重编且逐字节兼容**。
 
 ### 161 条零 kABI 补丁栈
 
@@ -63,17 +63,17 @@ BT10_DOCKER_CACHE_RO=1 ./tools/bt10-fast-build.sh --out-dir /tmp/bt10-repro
 
 ### Tier 0 独立内核模块与运行时配置
 
-固件内核模块总数为 `139` 个（`136` 基线 + `3` Tier 0）：
+固件内核模块总数为 `139` 个（`136` 基线 + `3` Tier 0，全部 `139` 个 `.ko` 相对 `asus-2026.22` 100% 逐字节 `0-diff`）：
 
 - `lib/modules/4.19.294/kernel/net/ipv4/tcp_bbr3.ko`（来自 `patches/kernel-4.19/src/tcp_bbr3.c`，上游 `google/bbr bbr-v3-2026-09-16-01`）
 - `lib/modules/4.19.294/kernel/net/ipv4/tcp_roccet.ko`（来自 `patches/kernel-4.19/src/tcp_roccet.c`，上游 `torvalds/linux v7.4`）
 - `lib/modules/4.19.294/kernel/net/sched/sch_cake.ko`（内核原生 `net/sched/sch_cake.c`，`CONFIG_NET_SCH_CAKE=m`）
 
-CAP 与 RE 双端在 `start_lan()` 中调用 `bt10_init_tier0_net()`（通过 `/var/lock/bt10-tier0.lock` 串行幂等加载全部 3 个模块）：若 `tcp_available_congestion_control` 包含 `bbr3`，立即将 `tcp_congestion_control` 设为 `bbr3` 并读回核验，否则回退内置 `bbr`；`roccet` 已注册供按需切换；`sch_cake.ko` 仅预载就绪，永不自动挂载到任何接口；`default_qdisc` 保持 `fq` 以兼容 Archer / PKTFWD / Adaptive QoS 硬件快转。
+CAP 与 RE 双端在 `start_lan()` 中调用 `bt10_init_tier0_net()`（通过 `/var/lock/bt10-tier0.lock` 串行幂等加载全部 3 个模块）：若 `tcp_available_congestion_control` 包含 `bbr3`，立即将 `tcp_congestion_control` 设为 `bbr3` 并读回核验，否则回退内置 `bbr`；`roccet` 已注册供按需切换；`sch_cake.ko` 仅预载就绪，永不自动挂载到任何接口；`default_qdisc` 保持 `fq` 以兼容 Archer / PKTFWD / Adaptive QoS 硬件快转。紧随其后，`bt10_tier0_tune_lowjitter()` 写入 7 项低时延 TCP 与 Socket 缓冲参数（见[低时延参数与 fwmark 位域](network.md#低时延参数与-fwmark-位域)）。
 
 ### 6 节点 `boot.itb` 确定性重签与 KABI 4-Gate 门禁
 
-- **`boot.itb` 重签**：复用基线 6 节点（`atf`、`uboot`、`fdt_uboot`、`kernel`、`fdt_96766`、`fdt_BT10`）中的 5 个非内核节点（0-diff），仅替换 LZMA 压缩后的 `vmlinux.bin.lzma`（其未压缩镜像 `vmlinux.bin` 上限 `32,473,088` 字节），经 `fit_header_tool --pad 1280` 预留头空间后，使用 `targets/keys/demo/GEN3/Krot-fld.pem` 按确定性 RFC 8017 §8.1.1 RSASSA-PSS-SHA256（`salt = SHA256("BT10-FITS-PSS-v1\0" || SHA256(hdr))`）写入 `FITS`（`STIF` + 256B 签名）并立即用 OpenSSL 验签。
+- **`boot.itb` 重签**：复用基线 6 节点（`atf`、`uboot`、`fdt_uboot`、`kernel`、`fdt_96766`、`fdt_BT10`）中的 5 个非内核节点（0-diff），并打包由 `KERNEL_EPOCH=1798649393` 生成的确定性 `vmlinux.bin.lzma`（其未压缩镜像 `vmlinux.bin` 上限 `32,473,088` 字节，与 `asus-2026.22` 逐字节一致），经 `fit_header_tool --pad 1280` 预留头空间后，使用 `targets/keys/demo/GEN3/Krot-fld.pem` 按确定性 RFC 8017 §8.1.1 RSASSA-PSS-SHA256（`salt = SHA256("BT10-FITS-PSS-v1\0" || SHA256(hdr))`）写入 `FITS`（`STIF` + 256B 签名）并立即用 OpenSSL 验签。
 - **4 道 KABI 门禁（[tools/test-bt10-kabi-guard.py](../tools/test-bt10-kabi-guard.py)）**：
   - **Gate 1（DWARF 布局）**：57 个核心内核结构体 `sizeof`/成员偏移/位域/类型签名严格 `0-diff`（含 `sk_buff.cb==80`、`tcp_skb_cb==72`、`ICSK_CA_PRIV_SIZE==104`），外加 2 个尾部只增结构体（`rate_sample` 原 13 成员 `0-diff` + 5 尾字段；`tc_fq_qd_stats` 原 12 成员 `0-diff` + `ce_mark`）。
   - **Gate 2（模块 ABI）**：139 个 `.ko` 数量闭环、`vermagic` 139/139 全匹配、`vmlinux` `__ksymtab == Module.symvers`、`SHN_UNDEF` 0 缺失、GPL 兼容、`modules.dep` 含 3 个 Tier 0 条目与 ARM32 `SHT_REL` 重定位预链接校验。
@@ -84,14 +84,14 @@ CAP 与 RE 双端在 `start_lan()` 中调用 `bt10_init_tier0_net()`（通过 `/
 
 ## 正式版编号
 
-重建已发布固件时，请检出对应标签（例如 `asus-2026.22`）。`main` 的内置规则会随[仓库同步](updates.md#仓库同步)递增，单看 [VERSION](../VERSION) 无法确定历史构建使用的规则修订号。以下命令读取当前检出的编号，无需联网：
+重建已发布固件时，请检出对应标签（例如 `asus-2026.23`）。`main` 的内置规则会随[仓库同步](updates.md#仓库同步)递增，单看 [VERSION](../VERSION) 无法确定历史构建使用的规则修订号。以下命令读取当前检出的编号，无需联网：
 
 ```bash
 python3 tools/bt10-version.py current
 python3 tools/bt10-version.py extendno
 ```
 
-本版输出 `asus-2026.22` 与 `39437-sb11410-asus-2026.22`。准备新正式版时，通过已登录的 GitHub CLI 执行：
+本版输出 `asus-2026.23` 与 `39437-sb11410-asus-2026.23`。准备新正式版时，通过已登录的 GitHub CLI 执行：
 
 ```bash
 python3 tools/bt10-version.py next
@@ -152,7 +152,7 @@ unsquashfs -d "$work/root" "$work/rootfs.img" usr/sbin/dhd bin/FcStats.sh usr/sb
 
 ## 版本与来源
 
-| 组件 | `asus-2026.22` 来源与范围 |
+| 组件 | `asus-2026.23` 来源与范围 |
 | --- | --- |
 | ASUSWRT 3.0.0.6.102_39437 | [华硕支持页](https://www.asus.com/supportonly/zenwifi%20bt10/helpdesk_download/) · [GPL 源码 ZIP](https://dlcdnets.asus.com/pub/ASUS/wireless/ZenWiFi%20BT10/GPL_BT10_300610239437.zip)（SHA-256 `549c01e23d3f7dc9e290bc9ab229e67214c5cd2f1bfdbc1f8c44a911b24b24c9`） |
 | Linux `4.19.294` + 161 补丁 + Tier 0 | `4.19.295..325` LTS、7 项 post-EOL 网络 CVE、`sch_fq`、`google/bbr` (`bbr-v3-2026-09-16-01`)、`torvalds/linux v7.4` (`tcp_roccet.c`)、内核原生 `sch_cake.c` · [补丁清单](../tools/bt10-kernel-patches.json) |
@@ -160,7 +160,7 @@ unsquashfs -d "$work/root" "$work/rootfs.img" usr/sbin/dhd bin/FcStats.sh usr/sb
 | AdGuard Home `v1.0.3` | [上游归档、BT10 补丁与配置](../asuswrt/release/src/router/adguardhome/) · [默认订阅来源](../asuswrt/release/src/router/adguardhome/SOURCES.txt) |
 | sing-box | 最低信任基线 `v1.14.10`（首次联网安装最新稳定版 Linux ARMv7）· [来源与校验](../asuswrt/release/src/router/singbox/SOURCES.md) · [本地二维码组件](../asuswrt/release/src/router/singbox/qr/SOURCES.md) |
 | 地区分流 | [IP Geolocation by DB-IP](https://db-ip.com/) Country Lite `2026-12`（250 个地区代码）· [当前源码快照](../asuswrt/release/src/router/singbox/geo/snapshot.json) · [转换方法](../asuswrt/release/src/router/singbox/geo/SOURCES.md) |
-| 分流补强 | `asus-2026.22` 内置**修订 4**（指纹 `41ff0929e371`），含 DustinWin 代理域名、中国大陆域名/IP 与 Loyalsoldier 中国大陆 IP · [当前源码清单](../asuswrt/release/src/router/singbox/feeds/feeds.json) · [复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
+| 分流补强 | `asus-2026.23` 内置**修订 9**（指纹 `822bcc51424c`），含 DustinWin 代理域名、中国大陆域名/IP 与 Loyalsoldier 中国大陆 IP · [当前源码清单](../asuswrt/release/src/router/singbox/feeds/feeds.json) · [复现方法](../asuswrt/release/src/router/singbox/feeds/SOURCES.md) |
 
 ## 许可证
 

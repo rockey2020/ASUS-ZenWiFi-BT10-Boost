@@ -13,18 +13,43 @@
 | --- | --- |
 | 系统管理 | 关闭 WAN 中断导页。实体 WPS 键控制 LED。定时重启默认关闭（`reboot_schedule_enable=0`，与华硕原厂一致）；从 `asus-2026.1` 至 `asus-2026.10` 保留配置升级不会自动改写已保存的定时重启开关，请按需在系统管理中确认。手动开启后要求已校时且开机超过 5 分钟 |
 | 防火墙与日志 | 开启防火墙、DoS 防护、WAN Ping 响应及 IPv4 传入规则。运行时收敛 `console_loglevel <= 4`，对 12 条 `xt_LOG` 规则统一加限速（`5/sec`、`burst 10`、`log-level 6`），不篡改用户的 `fw_log_x` 设置 |
-| 内核与队列 | Linux `4.19.294`（`#1 bt10-2026.22-p161`），开机默认启用 `bbr3`（异常回退 `bbr`），预置 `roccet` 与 `sch_cake`（不自动挂载），全局 `default_qdisc=fq`、`rps_cpus=0`、`netdev_max_backlog=4096`、原生 `txqlen=1000` |
+| 内核与队列 | Linux `4.19.294`（`#1 bt10-2026.22-p161`），开机默认启用 `bbr3`（异常回退 `bbr`），预置 `roccet` 与 `sch_cake`（不自动挂载），全局 `default_qdisc=fq`、`rps_cpus=0`、`netdev_max_backlog=4096`、原生 `txqlen=1000`，并自动应用 7 项低时延 TCP/Socket sysctl（见下方[低时延参数与 fwmark 位域](#低时延参数与-fwmark-位域)） |
 | IPv6 和 WAN | IPv6 透传，开启 UPnP。BT10 快速设置向导选择 PPPoE 时不会强制改为 DHCPv6 |
 | 网络监控 | 检测间隔 3 秒，失败阈值 2 次。DNS 查询 `dns.msftncsi.com`，Ping `8.8.8.8` |
 | NAT 穿透 | 开启 PPTP、L2TP、IPsec、RTSP、H.323、SIP 穿透和 PPPoE 中继。FTP ALG 端口为 `2021` |
 | 内部网络 | 开启静态路由列表和 DHCP 手动指定。初始路由和地址绑定列表为空 |
-| 带宽管理 | 默认选用 Adaptive QoS（尚未同意使用条款）。与 Bandwidth Limiter（`0x07E0`）、Sing Box TPROXY（`0x00040000`）及回程自适应整形四态正交共存 |
-| 无线回程 | 默认锁定纯净双链 `6G（320 MHz PSC）+ 5G（160 MHz）` MLO 回程（`wl_mlo_config="0 1 -1 -1"`），`2.4 GHz` 专供客户端/IoT，RE 内存态防影子 `wds2.0.1`；默认开启主路由 Smart Haul 与双端 `bt10-bhd` Mode B。见[默认配置与升级](backhaul.md#默认配置与升级) |
+| 带宽管理 | 默认选用 Adaptive QoS（尚未同意使用条款）。与 Bandwidth Limiter（`0x07E0`）、Sing Box 实时代理 UDP（`0x00010000`）/ `wan_direct`（`0x00020000`）/ TPROXY（`0x00040000`）及回程自适应整形正交共存 |
+| 无线回程 | 默认锁定纯净双链 `6G（320 MHz PSC）+ 5G（160 MHz）` MLO 回程（`wl_mlo_config="0 1 -1 -1"`），`2.4 GHz` 专供客户端/IoT，RE 内存态防影子 `wds2.0.1`；默认开启主路由 Smart Haul 与双端 `bt10-bhd` Mode B（均以 `nice +5` 运行）。见[默认配置与升级](backhaul.md#默认配置与升级) |
 | 无线网络 | 启用 WPS。2.4 GHz 默认信道 11、20 MHz（首次组网有[例外](#aimesh-无线组网)）；5 GHz 与 6 GHz 自动选信道，带宽上限分别为 160 MHz 与 320 MHz（6 GHz 开启 PSC）。三频 `acsd2` 均锁定 `acs_boot_only=1`、`acs_ignore_txfail=1`、`acs_bgdfs_enab=0`。升级保留旧固定信道 |
 | 无线接入 | 三频默认 `DTIM=1`、`frameburst=on`；6/5 GHz 默认 `ofdma=1`（仅 DL-OFDMA）、`mumimo=1`（经 TLS 1.3 自动同步至 RE）、`txbf=1`、`twt=0`、`wme_apsd=on`；2.4 GHz 默认 `ofdma=0`、`mumimo=0`、`wme_apsd=off`、`plcphdr=0`、`rateset=ofdm`。见[接入侧变化](backhaul.md#接入侧变化) |
 
 > [!WARNING]
 > IPv4 传入规则的初始列表为空，默认策略为 `ACCEPT`。到达该规则的 WAN 到 LAN 转发流量会被放行。若上级网络能直接路由到内网，请先在上级防火墙限制入站访问。UPnP 允许局域网程序申请端口映射，WAN Ping 响应会让外部网络更容易发现路由器。
+
+### 低时延参数与 fwmark 位域
+
+CAP 与 RE 双端在 `start_lan()` 中由 `bt10_tier0_tune_lowjitter()`（[rc/lan.c](../asuswrt/release/src/router/rc/lan.c)）写入 7 项低时延 TCP 与 Socket 缓冲参数，消除代理隧道聚合攒包与空载降窗：
+
+| Sysctl 参数 | 运行值 | 作用 |
+| --- | --- | --- |
+| `net.ipv4.tcp_autocorking` | `0` | 关闭内核自动攒包，降低小包代理封装尾延迟 |
+| `net.ipv4.tcp_notsent_lowat` | `131072` | 限制 TCP 未发送队列滞留上限为 128 KiB，避免队头阻塞 |
+| `net.ipv4.tcp_slow_start_after_idle` | `0` | 禁止连接短暂空闲后退回慢启动，稳定交互与长连接响应 |
+| `net.ipv4.tcp_thin_linear_timeouts` | `1` | 对稀疏小流启用线性重传超时，加快丢包恢复 |
+| `net.core.rmem_max` | `2097152` | 提升 Socket 最大接收缓冲至 2 MiB，吸收短时突发 |
+| `net.core.wmem_max` | `2097152` | 提升 Socket 最大发送缓冲至 2 MiB |
+| `net.core.rmem_default` | `1048576` | 提升 Socket 默认接收缓冲至 1 MiB，降低 TPROXY/UDP 接收丢包 |
+
+主路由各子系统共享 32 位内核 `fwmark` / `CONNMARK` 空间时严格采用正交位域划分，互不覆盖：
+
+| 位域 / 掩码 | 所属子系统与用途 |
+| --- | --- |
+| Bits `2:0`（`0x00000007`） | Adaptive QoS / 华硕 QoS 分类标记 |
+| Bits `10:5`（`0x000007E0`） | Bandwidth Limiter（`BT10_QOS_LIM*` 私链） |
+| Bit `16`（`0x00010000` / `65536`） | Sing Box `<tag>-udp` / `<via>-udp` 实时 UDP 代理出站标记（`BT10_SB_QOS` `CLASSIFY 0:7` 送入 WAN `sch_fq` 内部优先队列） |
+| Bit `17`（`0x00020000`） | `wan_direct` 地区分流直连 DNS 解析出站标记（豁免本机 53 端口重定向） |
+| Bit `18`（`0x00040000`） | Sing Box TPROXY 策略路由与 `BT10_SB_TP` `CONNMARK` 快路径标记（路由表 `17890`） |
+| Bits `31:20`（`0xFFF00000`） | Multi-WAN 策略路由 |
 
 ## AiMesh 无线组网
 
@@ -39,9 +64,9 @@
 
 ## 无线诊断
 
-`asus-2026.22` 在 BT10 主路由的 **网络工具 → 无线诊断** 提供一键双端只读报告（标签位于 **Smart Connect 规则** 之后），也可从 AiMesh 的 **查看回程详情** 弹窗直接带入当前节点。无需登录节点或手填地址。
+`asus-2026.23` 在 BT10 主路由的 **网络工具 → 无线诊断** 提供一键双端只读报告（标签位于 **Smart Connect 规则** 之后），也可从 AiMesh 的 **查看回程详情** 弹窗直接带入当前节点。无需登录节点或手填地址。
 
-- **双端条件**　主路由与目标 BT10 节点均升级到 `asus-2026.22`，处于同一私有 IPv4 子网且 AiMesh 配对有效。节点在主网桥 `br0` 监听 TCP `47963`，通过 TLS 1.3 外部预共享密钥认证主路由后回传报告。
+- **双端条件**　主路由与目标 BT10 节点均升级到 `asus-2026.23`（或同协议版本），处于同一私有 IPv4 子网且 AiMesh 配对有效。节点在主网桥 `br0` 监听 TCP `47963`，通过 TLS 1.3 外部预共享密钥认证主路由后回传报告。
 - **一键采集与容错**　用手机或电脑登录主路由，确认目标后点 **一键采集并导出诊断**。默认先做 120 秒接入与回程同步短测，再由两端各采三轮（约 2 分 10 秒）；取消勾选可快速采集。页面具备幂等启动重试与后台切回 `finalCheck` 机制，避免手机锁屏或切页误丢结果。报告保留原始 MAC、AID 等标识，请勿公开分享。
 - **覆盖维度**　除双端无线身份、逐链 PHY/重试、120 秒短测（含 `ps_transition` 与 `ps_max_us`）与 `BHD`/`RE_BHD` 队列外，完整纳入 `KERNEL_TIER0`、`PKTFWD`、`RADIO_RT`、`ACS_RT`、`IRQ_CPUS`、`WLPID_RT`、`RT_THREAD`、`IFACE_RT`、`SOFTNET_DELTA`、`CLIENTS_DELTA` 与 `RE_STANDBY`。详见[双端报告字段与判读](backhaul.md#一键采集并导出诊断)。
 
@@ -51,7 +76,7 @@
 | --- | --- |
 | 管理地址 | `192.168.123.1`，子网掩码 `255.255.255.0` |
 | 华硕 DHCP 地址池 | `192.168.123.2` 至 `192.168.123.254` |
-| DNS | 路由器本机的 AdGuard Home `v1.0.3`（多核解绑 `GOMAXPROCS=2`）。华硕 dnsmasq 以 `port=0` 运行，继续分配地址 |
+| DNS | 路由器本机的 AdGuard Home `v1.0.3`（`GOMAXPROCS=2`、`GOMEMLIMIT=192MiB`）。华硕 dnsmasq 以 `port=0` 运行，继续分配地址 |
 
 保留配置升级时请先尝试原管理地址。若无法访问，查看终端通过 DHCP 获得的默认网关。
 
@@ -101,7 +126,7 @@
 | 启用代理 · **地区分流** | 明确直连的自定义域名及设为直连的中国大陆域名（`dw-cn`）在 sing-box 内部通过 `wan_direct`（UDP:53，携带 `routing_mark=0x20000` 豁免防火墙本地 53 重定向）直连 WAN ISP DNS 解析，返回最优国内 CDN IP 并直接命中内核 `bt10_sb_direct4/6` ipset 旁路；其余与代理域名继续经主节点 DoH 且强制禁用 ECS |
 | 主节点、转发器或规则故障 | 上游查询可能失败或超时，不自动降级为明文直连；客户端未就绪时 AdGuard Home 暂停，主动停用代理后恢复直连配置 |
 
-**首次连接与恢复**　节点或中转使用域名时，启用瞬间通过当前直连路径解析并缓存结果，重启或恢复时优先复用。`bt10_adguard` 与 `bt10_singbox` 启动等待均采用 `CLOCK_MONOTONIC` 与 `EINTR` 安全封装并与系统看门狗握手，切换或恢复期间 DHCP 持续可用。首跳节点不能使用端口 `53` 或 `853`。
+**首次连接与恢复**　节点或中转使用域名时，启用瞬间通过当前直连路径解析并缓存结果，重启或恢复时优先复用。`bt10_adguard` 启动等待采用 `CLOCK_MONOTONIC` 与 `EINTR` 安全封装，`bt10_singbox` 启动等待对 `waitpid` 做 `EINTR` 封装并在稳态 `sb_ready()` 缓存采用 `CLOCK_MONOTONIC`，二者均通过 `rc_service` 状态检查与系统看门狗握手，切换或恢复期间 DHCP 持续可用。首跳节点不能使用端口 `53` 或 `853`。
 
 ## 网络覆盖范围
 

@@ -34,11 +34,14 @@
 | 手动代理 | 在应用中填入页面显示的主局域网 IPv4 地址和端口。HTTP 和 SOCKS5 共用端口，默认 `7890`。可选 1024–65535，避开管理端口、服务端入口、`17300` 和 `17890`。路由器改址后请更新应用配置。允许代理的主网设备无需认证，请仅在可信网络使用。 |
 | 透明代理 | 主网桥 `br0` 上允许代理的设备访问公网时，TPROXY 自动接管符合条件的 IPv4、IPv6 TCP 和 UDP 流量。UDP 需要出口支持。 |
 
-- **内核直连旁路（地区分流）。** 在地区分流模式下启用透明代理时，固件会将纯 IP 规则的 `.srs`（v1/v2/v3）流式解析并原子加载到内核 ipset（`bt10_sb_direct4/6`、`bt10_sb_proxy4/6`）；命中直连集的流量在 `BT10_SB_TP` 链直接 `RETURN` 并走原厂硬件快转，不再进入用户态折返。
-- **与 Adaptive QoS / Bandwidth Limiter 四态共存与多核调度。** TPROXY 策略路由标记固定为正交 bit 18（`0x00040000`，路由表 `17890`），与 Adaptive QoS（bit 0..2）、Bandwidth Limiter（`0x07E0`）及无线回程自适应整形互不冲突，支持全四态组合共存。`sing-box` 进程解除单核绑定并设 `GOMAXPROCS=2`，避免单核打满拖慢首包响应。
+- **100% 零绕过同节点剥离 `multiplex` 双通道。** 当代理出站支持 UDP（自动排除 `http` 与 SOCKS4/4a）时，[singbox/config.c](../../asuswrt/release/src/router/singbox/config.c) 自动以同服务器、同凭据克隆去除 `"multiplex"` 的 `<tag>-udp` 出站（配置中转链时同步克隆去除 `"multiplex"` 的 `<via>-udp`），并在首跳注入 `"routing_mark": 65536`（`0x00010000`，bit 16）。路由拆分规则将代理目标的非 `443` 端口 UDP 定向至 `<tag>-udp`，TCP 与 UDP `443`（QUIC 批量流量）继续留在 `<tag>`。**100% 代理流量仍经同一代理节点转发，零 `direct` 绕过、零 `"invert": true`**，彻底消除 `h2mux` 等多路复用隧道对实时 UDP 的队头阻塞。
+- **TPROXY 会话与精准嗅探。** `tproxy` 入站固定 `"udp_timeout": "3m"`，避免长对话 UDP 映射过早老化；当存在自定义域名分流规则时，透明嗅探收敛为两条规则——TCP（`http`/`tls`，`timeout: "100ms"`）与 UDP `443`（`quic`，`timeout: "100ms"`），非 443 实时 UDP 零嗅探滞留与零额外缓冲开销。
+- **`BT10_SB_TP` `CONNMARK` 快路径与双侧优先权恢复。** [rc/bt10_singbox.c](../../asuswrt/release/src/router/rc/bt10_singbox.c) 在 `BT10_SB_TP` 链的本地/保留网段/控制端口 `RETURN` 及 `sb_devices` MAC 旁路规则**之后**、`ipset` 查表**之前**，增设连接标记位 `0x00040000`（bit 18）单调快路径，使已建立的代理 UDP/TCP 连接直达 `TPROXY :17890`（绝不对 UDP 使用 `-m socket --transparent`）；启用、清理或防火墙重应用时执行 `conntrack [-f ipv6] -U --mark 0/0x00040000` 仅原子清零 bit 18 刷新既有连接。同时在 `mangle POSTROUTING` 挂载 `BT10_SB_QOS`（跳过 `lo`/`br0`，匹配 `mark 0x00010000/0x00010000`、包长 `0:600`、`hashlimit 400/sec`、`burst 64`、`--hashlimit-mode srcip`，执行 `CLASSIFY --set-class 0:7` 送入 WAN `sch_fq` 内部优先队列），并在 `mangle OUTPUT -o br0` 挂载 `BT10_SB_OUT`（仅匹配回写 UDP `-p udp`，不触碰 TCP；排除源端口 `53,443,5353,1900`，匹配包长 `0:512`、`hashlimit 250/sec`、`burst 64`、`--hashlimit-mode dstip`，标记 `DSCP CS4` / `0x20` 恢复无线下行 WMM `AC_VI` 队列且不受 `tdts` 清 mark 影响）。
+- **内核直连旁路（地区分流）。** 在地区分流模式下启用透明代理时，固件会将纯 IP 规则的 `.srs`（v1/v2/v3）流式解析并原子加载到内核 ipset（`bt10_sb_direct4/6`、`bt10_sb_proxy4/6`），并识别策略等价的 `<tag>-udp` 拆分规则；命中直连集的流量在 `BT10_SB_TP` 链直接 `RETURN` 并走原厂硬件快转，不再进入用户态折返。
+- **与 Adaptive QoS / Bandwidth Limiter 四态共存与进程调度。** 代理相关 `fwmark` 位域（bit 16 `0x00010000` 实时代理 UDP、bit 17 `0x00020000` `wan_direct`、bit 18 `0x00040000` TPROXY/`CONNMARK`、路由表 `17890`）与 Adaptive QoS（bit 2..0）、Bandwidth Limiter（`0x07E0`）、Multi-WAN（bit 31..20）及无线回程自适应整形完全正交共存。客户端 `sing-box` 进程在 `sb_launch()` 启动时即设 `SCHED_OTHER nice -10`（低于 `ksoftirqd -15` / `bcmsw_rx -14` / `wl*-kthrd -12`；`rc/lan.c` 的 `bt10_tune_rt_threads()` 按进程名 `comm == "sing-box"` 统一设 `nice -10`，因此运行中的回家服务端 `sing-box` 在调度收敛时亦会同步生效），并固定 CPU 亲和掩码 `0xB`（CPU0/1/3，避开 5 GHz 高中断核心 CPU2）、`RLIMIT_NOFILE=16384`、`GOMAXPROCS=3`、`GOGC=200`、`GOMEMLIMIT=192MiB`。
 - **透明代理排除范围。** 不接管路由器自身、独立网桥上的访客网和 VLAN、组播、内网、DHCP、IPsec 的 UDP 500/4500 或 53、853 端口。同一主网桥的 SSID 无法单独排除。手动代理拒绝访问私有地址、指定的保留网段和端口 53、853。
 
-**与原厂 VPN 共用时**，路由器连接节点时遵循自身的出口策略。WAN 或 QoS 重配后会自动恢复代理规则。透明模式每 30 秒核对策略路由和防火墙规则，并由 `CLOCK_MONOTONIC` / `EINTR` 安全封装与系统看门狗协同维护。
+**与原厂 VPN 共用时**，路由器连接节点时遵循自身的出口策略。WAN 或 QoS 重配后会自动恢复代理规则（含 `BT10_SB_QOS`/`BT10_SB_OUT` 与 bit 18 连接标记清理）。稳态运行期 `sb_ready()` 基于 `CLOCK_MONOTONIC` 与 `revision` 缓存就绪检查 `60s`（仍每次校验进程存活），`check_bt10_singbox()` 在健康态每 `120s` 核对一次策略路由与防火墙规则（异常时保持每 `30s` 快速重试恢复），并由 `CLOCK_MONOTONIC` / `EINTR` 安全封装与系统看门狗协同维护。
 
 ## 分流顺序
 
@@ -51,7 +54,7 @@
 域名规则支持中文并匹配所有下级子域。例如，先将 `video.example.org` 设为跟随主节点，再将 `example.org` 设为直连。这样视频子域及其下级域名走代理，其他子域直连。用上下箭头调整顺序。
 
 - 设备开关按主网桥看到的源 MAC 识别。随机 MAC 会被视为新设备，下级路由或中继隐藏源 MAC 时多台设备可能共用一个开关。
-- 手动代理可匹配客户端传入的域名。配置自定义域名后，透明入口会尝试读取 HTTP Host、TLS SNI 和 QUIC 握手中的可见域名，只用于匹配，仍连接原 IP。遇到 ECH 或识别超时，继续按可见信息和后续规则处理。
+- 手动代理可匹配客户端传入的域名。配置自定义域名后，透明入口仅对 TCP（HTTP Host、TLS SNI）和 UDP `443`（QUIC 握手）执行最长 `100ms` 的可见域名识别（不对非 443 实时 UDP 嗅探），只用于匹配，仍连接原 IP。遇到 ECH 或识别超时，继续按可见信息和后续规则处理。
 - **[DNS 路径](../network.md#代理与-dns)**：**全局代理**下，全部上游 DoH 固定经主节点解析且强制关闭 ECS；**地区分流**下，明确设为直连的自定义域名及设为直连的中国大陆域名（`dw-cn`）在 sing-box 内部通过 `wan_direct`（`routing_mark=0x20000`）直连 WAN ISP DNS 解析，以获取本地最优 CDN IP 并命中 `bt10_sb_direct4/6` 内核直连旁路，其余与代理域名继续经主节点 DoH 且强制关闭 ECS。
 
 ## 地区规则
@@ -94,7 +97,7 @@
 
 - 自己和已带中转的节点不能再选作中转。同一服务器的两跳端口不能重叠，跳跃端口也会逐段检查。不同域名可能指向同一台服务器，请核对实际地址。
 - 选择已有中转时需重新输入出口凭据。保存后，路由器保留一份独立的中转配置。以后修改或删除来源节点不会改变这条链路。要同步新密码，请重新选择来源并保存。
-- Hysteria 2 和 VLESS QUIC 需要中转支持 UDP，其余 VLESS 传输需要中转支持 TCP。
+- Hysteria 2 和 VLESS QUIC 需要中转支持 UDP，其余 VLESS 传输需要中转支持 TCP。支持 UDP 的双跳链路会自动克隆剥离 `multiplex` 的 `<tag>-udp` 与 `<via>-udp`，并将 `routing_mark=65536` 仅写入首跳 `<via>-udp`。
 
 ## 节点参数
 
@@ -111,7 +114,7 @@
 | Hysteria 2 | QUIC | 端口跳跃、固定或随机间隔、带宽、Salamander 或 Gecko 混淆、BBR 和 QUIC 窗口 |
 
 - **ALPN** 默认由内核选择。启用 TLS 后可选择预设，或按优先顺序输入逗号分隔的协议标识。最多 32 项，每项 1–255 个可见 ASCII 字符，不得重复。WebSocket 和 HTTPUpgrade 通常用 `http/1.1`，gRPC 用 `h2`，QUIC 用 `h3`。
-- **TLS 高级设置** 可固定证书公钥、设置版本范围、握手超时、密码套件及曲线。**网络与性能** 可限制转发的流量类型。VLESS 还提供 UDP 封装和多路复用。Vision 只用于启用 TLS 的 TCP 传输且不能同时开启多路复用。
+- **TLS 高级设置** 可固定证书公钥、设置版本范围、握手超时、密码套件及曲线。**网络与性能** 可限制转发的流量类型。VLESS 还提供 UDP 封装和多路复用；即使为 VLESS 开启多路复用，非 `443` 实时 UDP 也会自动经同节点剥离 `multiplex` 的 `<tag>-udp` 通道独立发送。Vision 只用于启用 TLS 的 TCP 传输且不能同时开启多路复用。
 - **Hysteria 2 端口跳跃** 接受 `8443, 20000-30000` 这样的列表，填写后按列表连接，单端口可留空。最多 32 段，不得重叠或占用 53、853、17891–17894。最短间隔 1 秒。带宽留空使用内核默认值，单向最高 10000 Mbps。
 
 ## 故障与凭据

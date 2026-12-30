@@ -4,12 +4,12 @@
 
 ## 本版已验证的内容
 
-[asus-2026.22 软件与实机验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.22/BT10-asus-2026.22-validation.md)汇总了 `asus-2026.22` 的离线门禁、QEMU ARMv7、浏览器联测与双节点实体 BT10（CAP + RE）真机验收结果。
+[asus-2026.23 软件与实机验收报告](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/download/asus-2026.23/BT10-asus-2026.23-validation.md)汇总了 `asus-2026.23` 的离线门禁、QEMU ARMv7、零绕过 Sing Box 低抖动专项回归与双节点实体 BT10（CAP + RE）真机验收结果。
 
-- **内核 161 补丁与 KABI 4-Gate**：161 条补丁（86 个 CVE）全部通过 20 组静态闭包/负向/构建测试（`test-bt10-tier0-202622.py` Suites 1–20），57 个核心结构体 DWARF `0-diff` + 2 个尾部只增结构体校验通过，139 个 `.ko` `vermagic`/符号/ARM32 重定位闭环、136 个基线 `.ko` 逐字节 `0-diff`，6 节点 `boot.itb` 确定性 `FITS` 验签通过。
-- **分流旁路、双链 MLO、4 核 CFS 与守护进程回归套件**：覆盖 `.srs -> ipset` 旁路、正交 TPROXY `0x00040000`、Bandwidth Limiter `0x07E0` 与 `xt_LOG` 限速、纯净双链 MLO、全频段无线配置、WAN DNS `parallel` 竞速、`wan_direct` `0x20000` 与空闲退避，以及 RE 内存态 `bt10_converge_bh_sta_policy()`、5 档加权 CFS 与 `CLOCK_MONOTONIC`/`EINTR` 守护进程握手。
-- **双端无线诊断与 MU-MIMO 同步**：覆盖 5 组 C 套件、CAP→RE TLS 1.3 PSK `MU1:` 同步、ARM QEMU 双端回环与 Chromium 浏览器联测（含幂等 `&req=` 重试与后台切回 `finalCheck`）。
-- **成品与双节点真机验证**：从最终 `.pkgtb`（`60,666,672` 字节，SHA-256 `93994c53cd4f1c135b99b04e797d1723c5450682980000980c5a2c7e3250f3ee`）解包复验两层 FIT 共 8 项摘要、4,058 项 SquashFS、ARMv7 栈帧门禁与动态依赖；已在双节点实体 BT10（`6726b0`）验证双链 `6G 320 MHz + 5G 160 MHz` MLO（`assoc=0x03`、0 影子 `wds2.0.1`）、零 `RT throttling`、零 `SOFTNET` 丢包增量、双端 `SYSTEM`（`kernel=4.19.294` / `default_qdisc=fq`）与 `KERNEL_TIER0`（`kpatch=bt10-2026.22-p161` / `tcp_cc=bbr3` / `tcp_avail_cc` / `tier0_mods`）以及 `Adaptive QoS × sing-box` 四态共存。
+- **100% 零绕过 Sing Box 低抖动回归**：`tools/test-bt10-singbox-lowjitter-202623.py`（5 组单元与对抗套件、193 项静态断言，含 80 条 Python `assert` + 113 处嵌入 C `assert(...)` 及 7 份 ARMv7 `sing-box 1.14.10 check -c` 校验）与 `asuswrt/release/src/router/singbox/tests/xtables.sh`（46 条 IPv4/IPv6 `iptables`/`ip6tables` v1.4.12.2 语法校验）全部通过，覆盖 `<tag>-udp`/`<via>-udp` 剥离 `multiplex` 双通道、零 `direct` 绕过与零 `invert:true`、`BT10_SB_TP` `CONNMARK` 顺序与 `conntrack` bit 18 清除、`BT10_SB_QOS`/`BT10_SB_OUT`、`lan.c` 7 项低时延 sysctl、CFS 优先级（`sing-box -10`、`bt10-bhd`/`smarthaul +5`）、`60s` `sb_ready()` 缓存、`120s` `sb_healthy()` 探针、`bh_accel_heal()` `>= 30s` 节流及 `KERNEL_EPOCH=1798649393` 解耦。
+- **内核 161 补丁与 KABI 4-Gate**：161 条补丁（86 个 CVE）全部通过 20 组静态闭包/负向/构建测试（`test-bt10-tier0-202622.py` Suites 1–20），57 个核心结构体 DWARF `0-diff` + 2 个尾部只增结构体校验通过，139 个 `.ko` `vermagic`/符号/ARM32 重定位闭环，**6 节点 `boot.itb` 负载（含 `vmlinux.bin.lzma`）与全部 139 个 `.ko` 相对 `asus-2026.22` 逐字节 `0-diff`**，确定性 `FITS` 验签通过。
+- **分流旁路、双链 MLO、4 核 CFS 与守护进程回归套件**：覆盖 `.srs -> ipset` 旁路、正交 `0x00010000`/`0x00020000`/`0x00040000`/`0x07E0` 共存与 `xt_LOG` 限速、纯净双链 MLO、全频段无线配置、WAN DNS `parallel` 竞速与空闲退避，以及 RE 内存态 `bt10_converge_bh_sta_policy()`、加权 CFS 与 `CLOCK_MONOTONIC`/`EINTR` 守护进程握手。
+- **成品与双节点真机验证**：从最终 `.pkgtb`（`60,674,864` 字节，SHA-256 `0e8e058c37935b33c2d657cf3948f7346fcc8f0a6e85b04641add946376c7a9f`）解包复验两层 FIT 共 8 项摘要、4,058 项 SquashFS、ARMv7 栈帧门禁与动态依赖；在双节点实体 BT10（`6726b0`）上验证 100% 零绕过 `sing-box`（`VLESS + HTTPUpgrade + TLS + Multiplex` 全局代理）稳态 20Hz UDP `P95 - P50` 由 `15.77 ms` 降至 `2.23–2.90 ms`（`-85.8%`）、`IPDV` 降至 `1.06–1.42 ms`（`-82.2%`）、`> P50+30ms` 降至 `0.00%`；12.3 Mbps 持续并发下载下 UDP `P99` `-45.9%` / `Max` `-50.5%`；120 秒双端 `PAIRED_TEST` `120/120` 零丢包、`over50=0`（回程 `P50=5.25 ms / P95=8.36 ms`，接入 `P50=5.08 ms / P95=9.64 ms`），双端 `SOFTNET_DELTA drops=0 squeeze=0`、`0` 次 `RT throttling`。
 
 ## 固件中的 OpenSSL 修复
 
@@ -17,17 +17,17 @@
 
 ## 校验并解包固件
 
-请检出 `asus-2026.22` 标签，在 Linux 宿主机或 `bt10-builder:local` 容器内从仓库根目录用 Bash 执行。准备 Python 3、Node.js、GNU Coreutils、U-Boot 工具与 SquashFS 工具，并将[正式版固件与校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.22)放入 `$HOME/Downloads`。
+请检出 `asus-2026.23` 标签，在 Linux 宿主机或 `bt10-builder:local` 容器内从仓库根目录用 Bash 执行。准备 Python 3、Node.js、GNU Coreutils、U-Boot 工具与 SquashFS 工具，并将[正式版固件与校验文件](https://github.com/rockey2020/ASUS-ZenWiFi-BT10-Boost/releases/tag/asus-2026.23)放入 `$HOME/Downloads`。
 
 ```bash
 set -eo pipefail
 repo="$PWD"
 downloads="$HOME/Downloads"
-name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.22_nand_squashfs.pkgtb
+name=BT10_3.0.0.6_102_39437-sb11410-asus-2026.23_nand_squashfs.pkgtb
 (cd "$downloads" && sha256sum -c "$name.sha256")
 image="$downloads/$name"
-test "$(stat -Lc %s "$image")" = 60666672
-echo "93994c53cd4f1c135b99b04e797d1723c5450682980000980c5a2c7e3250f3ee  $image" | sha256sum -c -
+test "$(stat -Lc %s "$image")" = 60674864
+echo "0e8e058c37935b33c2d657cf3948f7346fcc8f0a6e85b04641add946376c7a9f  $image" | sha256sum -c -
 qa=$(mktemp -d)
 LC_ALL=C dumpimage -l "$image" | tee "$qa/outer.txt"
 grep -Fq "Default Configuration: 'conf_6766_a0+_nand_squashfs'" "$qa/outer.txt"
@@ -40,7 +40,7 @@ done
 awk '$1 == "Hash" && $2 == "value:" {print $3}' "$qa/outer.txt" "$qa/inner.txt" > "$qa/expected"
 sha256sum "$qa/boot.itb" "$qa/rootfs.img" "$qa"/part-{0..5} | cut -d ' ' -f 1 > "$qa/actual"
 cmp "$qa/expected" "$qa/actual"
-echo "bcff761502e597849c7dfcd109e613c987f8a87c8ed72f87f29999806c8ea433  $qa/boot.itb" | sha256sum -c -
+echo "63210edc0925d1a39c3b47970f9ef7f332c599540e6c149ac94a8980478ec167  $qa/boot.itb" | sha256sum -c -
 echo "a2b28a284bc86b0c4db3328e77d451d2d10bb68f231dbaa63f371aeaa3f85eb4  $qa/part-3" | sha256sum -c -
 export ROOTFS="$qa/root"
 unsquashfs -d "$ROOTFS" "$qa/rootfs.img"
@@ -49,12 +49,12 @@ test "$(find "$ROOTFS" -name '*.ko' | wc -l)" = 139
 echo "c3d364a61476bb5932446a4e77b1ff161137afc9355b3bea4f912d11d41eee7d  $ROOTFS/lib/modules/4.19.294/kernel/net/ipv4/tcp_bbr3.ko" | sha256sum -c -
 echo "89fb69ebabe88df4e336a0d101d38cd9e79de756fbcac7a230a26cc6fbc090fb  $ROOTFS/lib/modules/4.19.294/kernel/net/ipv4/tcp_roccet.ko" | sha256sum -c -
 echo "7a89995776dbdea350e90ea495b874d22cd1ade4090a5a29af3112eb5479637f  $ROOTFS/lib/modules/4.19.294/kernel/net/sched/sch_cake.ko" | sha256sum -c -
-echo "e500d36ac8d8d9922c668fd9b9793cf6a085975e7cfdf9be3e6b811c8dc39921  $ROOTFS/sbin/rc" | sha256sum -c -
-echo "6876de8100fb0ba77afd72475c531d8ca5c0bbdde566b3e31befd4229e4893ad  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
+echo "b7ccfc8e8e6627ef20cc2ab6465ebe399efda56800ddd117a570bbdf8fcb2e95  $ROOTFS/sbin/rc" | sha256sum -c -
+echo "d46decdfbf4fbeb46b7d131575b744db8a4ea7cf2c448d4ed883bf483898a52f  $ROOTFS/usr/lib/libshared.so" | sha256sum -c -
 echo "e71b2f0d0d0f191d780bf0543acb631ed8591fb2493589d953eb2c17ac242900  $ROOTFS/usr/lib/libcrypto.so.1.1" | sha256sum -c -
-echo "592e007df11947c0e77f3abb60c834f325d88b14f11ae9835069cec27ffb475a  $ROOTFS/usr/sbin/httpd" | sha256sum -c -
+echo "a5641542d7ac7ce578cbd8e4f4f8bf61f6fe0ef95694c2c67e74967282320d60  $ROOTFS/usr/sbin/httpd" | sha256sum -c -
 echo "73f3ee85a72463a51b49259d1d4a555fbc09659de3bb0bb75085f2fc1c1aa8fc  $ROOTFS/usr/sbin/AdGuardHome" | sha256sum -c -
-echo "caa698471fa83cd4725eea168d90b8868c308579c55373efd6c26f1272308f15  $ROOTFS/usr/sbin/bt10-bhd" | sha256sum -c -
+echo "9054107be30a35f25749e5cad6a6ff6f960f715cb399c1bdf0c6ecb3af2613d8  $ROOTFS/usr/sbin/bt10-bhd" | sha256sum -c -
 echo "b373b5335ef4cef34ba0c118c4035dcb78f317b82b8d6fe2657f053c79c8b739  $ROOTFS/usr/sbin/bt10-diag" | sha256sum -c -
 echo "3c1f4ebdb1b0cab8dca502a4a838b9c8d58be8535bf621fd75fdfb851a8107aa  $ROOTFS/usr/sbin/bt10-probe" | sha256sum -c -
 echo "7445d89e881dae57cf7a5ed18150d1d8270d70b243bde20951b5ede5c730cb00  $ROOTFS/usr/sbin/bt10-backhaul-qos" | sha256sum -c -
@@ -68,23 +68,26 @@ echo "364bb31df1b4ed7ae8e69afc8103ba143595181cb1a170acf997a9db5227edbf  $ROOTFS/
 
 > 注：Smart Haul 为多调用二进制软链 `sbin/smarthaul -> rc`，不单独作为独立二进制文件存在。
 
-核对内置补强规则（`asus-2026.22` 为修订 4，UI 显示 `41ff0929e371 · 固件内置`）：
+核对内置补强规则（`asus-2026.23` 为修订 9，UI 显示 `822bcc51424c · 固件内置`）：
 
 ```bash
 sb="$repo/asuswrt/release/src/router/singbox"
 python3 -B tools/test-bt10-builtins.py
 (cd "$sb/feeds" && sha256sum -c SHA256SUMS)
-grep -Fx '#define FEEDS_BUILTIN 4' "$sb/geo/store.h"
+grep -Fx '#define FEEDS_BUILTIN 9' "$sb/geo/store.h"
 for f in dw-cn.srs dw-cnip.srs dw-proxy.srs ls-cn.srs NOTICE.txt GPL-3.0.txt CC-BY-SA-4.0.txt; do
   cmp "$sb/feeds/$f" "${ROOTFS:?}/usr/share/sing-box/feeds/$f"
 done
 ```
 
-## 内核补丁、KABI 4-Gate 与分流/MLO/CFS 回归
+## 内核补丁、KABI 4-Gate 与低抖动/MLO/CFS 回归
 
-从仓库根目录运行。以下覆盖 Linux `4.19.294` 161 补丁清单校验、Tier 0 Suites 1–20、分流旁路 / 双链 MLO / 4 核 CFS / 守护进程回归套件与 MU-MIMO 同步测试：
+从仓库根目录运行。以下覆盖 `asus-2026.23` 零绕过 Sing Box 低抖动架构回归、Linux `4.19.294` 161 补丁清单校验、Tier 0 Suites 1–20、分流旁路 / 双链 MLO / 4 核 CFS / 守护进程回归套件与 MU-MIMO 同步测试：
 
 ```bash
+python3 -B tools/test-bt10-singbox-lowjitter-202623.py
+bash asuswrt/release/src/router/singbox/tests/xtables.sh \
+  "${ROOTFS:?}" "$(command -v qemu-arm)" "$ROOTFS"
 python3 -B tools/apply-bt10-kernel-patches.py --verify-manifest-only
 python3 -B tools/test-bt10-tier0-202622.py
 python3 -B tools/test-bt10-stage2-202618.py
@@ -93,7 +96,7 @@ python3 -B tools/test-bt10-stage2-202621.py
 python3 -B tools/test-bt10-mumimo-sync.py
 ```
 
-- **KABI 4-Gate 与 ARMv7 栈帧门禁**：由 `./tools/bt10-fast-build.sh` Phase 5 自动执行，对 57 个核心结构体 + 2 个尾部只增结构体、139 个 `.ko`、6 节点 `boot.itb`/`FITS` 与 136 个基线 `.ko` 实施硬门禁，并对 `bt10-diag`、`bt10-bhd`、`bt10-probe` 与 `smarthaul.o` 共 4 个目标执行 ARMv7 抽象解释栈帧检查（上限 `< 4096 B`），同时对 `lan.o`（8 个）与 `bt10_diag.o`（7 个）新增的 15 个 Tier 0 用户态函数执行反汇编栈帧检查（上限 `< 512 B`）。需要导出完整门禁报告时，传入 `BT10_EXPORT_AUDIT_DIR=/tmp/bt10-audit ./tools/bt10-fast-build.sh`。
+- **KABI 4-Gate 与 ARMv7 栈帧门禁**：由 `./tools/bt10-fast-build.sh` Phase 5 自动执行，对 57 个核心结构体 + 2 个尾部只增结构体、139 个 `.ko`、6 节点 `boot.itb`/`FITS` 与 136 个基线 `.ko` 实施硬门禁，并对 `bt10-diag`、`bt10-bhd`、`bt10-probe` 与 `smarthaul.o` 共 4 个目标执行 ARMv7 抽象解释栈帧检查（上限 `< 4096 B`），同时对 `lan.o`（8 个）与 `bt10_diag.o`（7 个）新增的 15 个 Tier 0 用户态函数执行反汇编栈帧检查（上限 `< 512 B`）；`asus-2026.23` 新增及受改用户态对象亦经反汇编核验无违例：`lan.o` `bt10_tier0_tune_lowjitter` 为 `16 B`，`bt10_singbox.o` 新增独立符号辅助函数均 `<= 72 B`（受改 `sb_ready` 为 `24 B`，内联 `srv_launch` 的 `start_bt10_server` 为 `864 B`，整对象上限 `3112 B < 4096 B`），`bt10_singbox_config.o` 新增及受改函数均 `<= 200 B`。需要导出完整门禁报告时，传入 `BT10_EXPORT_AUDIT_DIR=/tmp/bt10-audit ./tools/bt10-fast-build.sh`。
 - **只读冷复现验证**：`BT10_DOCKER_CACHE_RO=1 ./tools/bt10-fast-build.sh --out-dir /tmp/bt10-repro`，确认输出 `.pkgtb` 与发布包 SHA-256 逐比特一致。
 
 ## 源码、无线回程与诊断回归
@@ -171,6 +174,8 @@ for f in sbin/rc usr/sbin/{httpd,bt10-bhd,bt10-probe,bt10-diag,bt10-core,bt10-ge
     --list "$ROOTFS/$f"
 done
 bash asuswrt/release/src/router/adguardhome/tests/xtables.sh \
+  "$ROOTFS" "$(command -v qemu-arm)" "$ROOTFS"
+bash asuswrt/release/src/router/singbox/tests/xtables.sh \
   "$ROOTFS" "$(command -v qemu-arm)" "$ROOTFS"
 ```
 
@@ -259,12 +264,12 @@ python3 -B singbox/tests/geo_update.py "$SING_BOX" "$DBIP_CSV"
 
 刷机前备份配置、断开 WAN 并隔离访客网络；严格按“先子节点 RE、后主路由 CAP”顺序升级（选定 `.pkgtb` 一次即自动上传）。在可信局域网中修改 [AdGuard Home 初始凭据](network.md#adguard-home-管理入口)并限制 `17300` 端口后再联网。
 
-1. **双端无线诊断与内核核验**：主路由与节点均上线 `asus-2026.22` 后，在直连主路由 Wi-Fi 的终端打开 **网络工具 → 无线诊断** 执行默认 120 秒同步短测与双端三轮采集，确认：
+1. **双端无线诊断与内核核验**：主路由与节点均上线 `asus-2026.23` 后，在直连主路由 Wi-Fi 的终端打开 **网络工具 → 无线诊断** 执行默认 120 秒同步短测与双端三轮采集，确认：
    - `PEER state=done`、`authenticated_report=1`、无 `-partial`；
    - 双端 `SYSTEM` 显示 `kernel=4.19.294`、`default_qdisc=fq`，且 `KERNEL_TIER0` 显示 `kpatch=bt10-2026.22-p161`、`tcp_cc=bbr3`、`tcp_avail_cc` 含 `bbr3`/`roccet` 及 `tier0_mods` 全部 3 个模块就绪；
    - `wl_mlo_config="0 1 -1 -1"`、`6G 320 MHz + 5G 160 MHz` 纯净双链 `assoc=0x03`、`RE_STANDBY` 为干净 `excluded_non_mlo`（无影子 `wds2.0.1`）；
-   - `IRQ_CPUS` CPU0 零 Wi-Fi IRQ、`WLPID_RT` / `RT_THREAD_SUMMARY` 5 档加权 CFS 零 RT 限流、`SOFTNET_DELTA` 丢包增量为 `0`。
-2. **四态共存与网络验证**：交叉验证 `Adaptive QoS`（开/关）× `Sing Box`（地区分流/全局代理）四态组合，确认地区分流国内直连命中内核 `bt10_sb_direct4/6` 旁路、代理模式禁用 ECS、AdGuard Home `parallel` 竞速与乐观缓存工作正常。
-3. **规则与转发**：在 **VPN → Sing Box → 流量策略 → 规则库** 离线核对内置补强规则，使用固件内置规则时应显示 **`41ff0929e371 · 固件内置`**；联网后验证在线更新与实际分流结果。
+   - `IRQ_CPUS` CPU0 零 Wi-Fi IRQ、`WLPID_RT` / `RT_THREAD_SUMMARY` 加权 CFS（含 `sing-box` `-10`、`bt10-bhd`/`smarthaul` `+5`）零 RT 限流、`SOFTNET_DELTA` 丢包增量为 `0`。
+2. **零绕过 Sing Box 低抖动与四态共存验证**：交叉验证 `Adaptive QoS`（开/关）× `Sing Box`（地区分流/全局代理）四态组合，确认非 `443` 实时 UDP 走同节点 `<tag>-udp` 无 `direct` 绕过、`BT10_SB_TP`/`BT10_SB_QOS`/`BT10_SB_OUT` 规则生效、并发下载下实时 UDP 保持低抖动，且地区分流国内直连命中内核 `bt10_sb_direct4/6` 旁路、代理模式禁用 ECS、AdGuard Home `parallel` 竞速与乐观缓存工作正常。
+3. **规则与转发**：在 **VPN → Sing Box → 流量策略 → 规则库** 离线核对内置补强规则，使用固件内置规则时应显示 **`822bcc51424c · 固件内置`**；联网后验证在线更新与实际分流结果。
 
 [IP Geolocation by DB-IP](https://db-ip.com/)
