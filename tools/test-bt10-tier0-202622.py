@@ -78,6 +78,19 @@ Covers:
          TEST/POS/ANCHOR/SAFE_* decimal uint test namespace) + full-tree stringifier /
          Per-CPU / csdb / BUG / WFE / SEV / __LL_SC_EXPORT bare-word closure;
      (5) Pure-positive closed #include <...> whitelist (14 verified headers).
+ 16. Stage R12-BE final boundary closure regressions (Suite 18):
+     (1) Allowlisted Makefile zero-Tab / zero-$ / zero-backtick / zero-backslash comments,
+         non-zero leading/trailing context hunks, and tier0_sources[] directory lock (3A P2-R12-1);
+     (2) Allowlisted Kconfig top-level block boundary lock + <HELP> closure + default n|m only +
+         whole-file verbatim symbol-block conservation (3A P2-R12-2 & 3B P2-R12-2/3);
+     (3) Existing multi-line inline asm(...) whole-file freeze + hunk-level unclosed asm(...) edit
+         ban + C string literal GAS directive & '\()' ban (3B P2-R12-1);
+     (4) Pre-existing #include deletion ban + single/dual-hunk & whole-file #include conditional
+         stack conservation (3B-Sweep1 P2-R12-2);
+     (5) Full-tree 45,531 .c+.h multi-hop macro closure (7 BT10 .c local export generators +
+         cross-arch ARM64 asm wrappers + COMPAT_SYSCALL_DEFINE0) with 100% 3-channel sync +
+         dynamic whole-file unknown local export generator conservation (3A P2-R12-3, Obs-R12-1,
+         3B-Sweep2 P2-R12-3).
 """
 
 import copy
@@ -1695,6 +1708,10 @@ def test_r4_patch_applier_path_grammar_and_symlinks(work: Path):
         "\n"
         "\tconfig DEFAULT_BBR\n"
         "\t\tbool \"BBR\" if TCP_CONG_BBR=y\n"
+        "\n"
+        "config TCP_CONG_CUBIC\n"
+        "\ttristate \"CUBIC TCP\"\n"
+        "\tdefault y\n"
     )
 
     kdir_counter = 0
@@ -2149,16 +2166,17 @@ def test_r4_patch_applier_path_grammar_and_symlinks(work: Path):
         "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
         "--- a/net/ipv4/Kconfig\n"
         "+++ b/net/ipv4/Kconfig\n"
-        "@@ -1,3 +1,9 @@\n"
+        "@@ -6,4 +6,10 @@\n"
+        " \t\tbool \"BBR\" if TCP_CONG_BBR=y\n"
+        " \n"
         "+config TCP_CONG_BBR3\n"
         "+\ttristate \"BBRv3 TCP\"\n"
         "+\tdefault n\n"
         "+\t---help---\n"
         "+\tBBRv3 module coexisting alongside BBRv1 (TCP_CONG_BBR).\n"
         "+\n"
-        " config TCP_CONG_BBR\n"
-        " \ttristate \"BBR TCP\"\n"
-        " \tdefault n\n"
+        " config TCP_CONG_CUBIC\n"
+        " \ttristate \"CUBIC TCP\"\n"
         "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
         "--- a/net/ipv4/Makefile\n"
         "+++ b/net/ipv4/Makefile\n"
@@ -6743,6 +6761,10 @@ def test_r11_five_channel_pure_positive_whitelists(work: Path):
         "\tdefault n\n"
         "\t---help---\n"
         "\tBBR congestion control.\n"
+        "\n"
+        "config TCP_CONG_CUBIC\n"
+        "\ttristate \"CUBIC TCP\"\n"
+        "\tdefault y\n"
     )
     demo_orig = (
         "/* R11 demo implementation\n"
@@ -7459,18 +7481,18 @@ def test_r11_five_channel_pure_positive_whitelists(work: Path):
         "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
         "--- a/net/ipv4/Kconfig\n"
         "+++ b/net/ipv4/Kconfig\n"
-        "@@ -1,5 +1,11 @@\n"
+        "@@ -4,5 +4,11 @@\n"
+        " \t---help---\n"
+        " \tBBR congestion control.\n"
+        " \n"
         "+config TCP_CONG_BBR3\n"
         "+\ttristate \"BBRv3 TCP\"\n"
         "+\tdefault n\n"
         "+\t---help---\n"
         "+\tBBRv3 congestion control module coexisting with BBRv1 (TCP_CONG_BBR).\n"
         "+\n"
-        " config TCP_CONG_BBR\n"
-        " \ttristate \"BBR TCP\"\n"
-        " \tdefault n\n"
-        " \t---help---\n"
-        " \tBBR congestion control.\n"
+        " config TCP_CONG_CUBIC\n"
+        " \ttristate \"CUBIC TCP\"\n"
         "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
         "--- a/net/ipv4/Makefile\n"
         "+++ b/net/ipv4/Makefile\n"
@@ -7573,6 +7595,1117 @@ def test_r11_five_channel_pure_positive_whitelists(work: Path):
     )
 
 
+def test_r12_kbuild_boundaries_existing_asm_include_conservation_and_c_local_export_macros(work: Path):
+    """Stage R12-BE (Suite 18): Complete 3-mode closure for all 3A-R12 & 3B-R12 findings:
+      1. 3A P2-R12-1: Makefile zero-Tab / zero-$ / zero-backtick / zero-backslash comments,
+         non-zero leading/trailing context hunks, and tier0_sources[] directory lock;
+      2. 3A P2-R12-2 & 3B P2-R12-2/3: Kconfig top-level block boundary lock + <HELP> closure +
+         default n|m only + whole-file verbatim Kconfig symbol-block conservation;
+      3. 3B P2-R12-1: Existing multi-line asm(...) whole-file freeze + hunk-level unclosed asm(...)
+         edit ban + C string literal GAS directive & '\\()' ban (dual carrier);
+      4. 3B-Sweep1 P2-R12-2: Pre-existing #include deletion ban + single/dual-hunk & whole-file
+         #include conditional stack conservation;
+      5. 3A P2-R12-3, Obs-R12-1 & 3B-Sweep2 P2-R12-3: Full-tree 45,531 .c+.h multi-hop closure
+         (7 BT10 .c local export generators + cross-arch ARM64 asm wrappers + COMPAT_SYSCALL_DEFINE0)
+         with 100% 3-channel sync + dynamic whole-file unknown local export generator conservation.
+    """
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    applier_bytes = applier_path.read_bytes()
+    applier_src = applier_bytes.decode("utf-8")
+    assert b"\r" not in applier_bytes, "CR (0x0d) forbidden in apply-bt10-kernel-patches.py"
+    assert ".splitlines(" not in applier_src, ".splitlines( forbidden in apply-bt10-kernel-patches.py"
+    assert r"\d" not in applier_src, r"\d forbidden in apply-bt10-kernel-patches.py"
+    assert "else: pass" not in applier_src, "'else: pass' forbidden in apply-bt10-kernel-patches.py"
+    assert "isinstance(" not in applier_src, "isinstance( forbidden in apply-bt10-kernel-patches.py"
+
+    spec = importlib.util.spec_from_file_location("bt10_applier_r12", str(applier_path))
+    applier_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(applier_mod)
+
+    # === 18A. Direct unit checks: full-tree 45,531 .c+.h 3-channel sync + fast-path non-short-circuit ===
+    all_banned_r12 = applier_mod.ALL_BANNED_BARE_IDENT_SET
+    expected_union_r12 = (
+        applier_mod.BARE_SECTION_ATTR_SET
+        | applier_mod.BARE_PRAGMA_SET
+        | applier_mod.BARE_INLINE_ASM_SET
+        | applier_mod.FORBIDDEN_HEADER_PASTE_MACROS
+        | applier_mod.FORBIDDEN_SECTION_WRAPPER_MACROS
+        | applier_mod.FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS
+        | applier_mod.FORBIDDEN_STRINGIFY_MACROS
+    )
+    assert all_banned_r12 == expected_union_r12 and len(all_banned_r12) >= 1500, len(all_banned_r12)
+
+    c_local_export_7 = (
+        "define_netdev_printk_level",
+        "define_dev_printk_level",
+        "DEFINE_BATCHED_ENTROPY",
+        "PCI_USER_READ_CONFIG",
+        "PCI_USER_WRITE_CONFIG",
+        "STANDARD_PARAM_DEF",
+        "kstrto_from_user",
+    )
+    arm64_and_compat_required = (
+        "nops", "__BUG_FLAGS", "__WARN_FLAGS", "ASM_BUG_FLAGS", "__BUG_ENTRY",
+        "__tlbi", "__TLBI_0", "__TLBI_1", "__TLBI_N", "__tlbi_user",
+        "ALTERNATIVE", "__ALTERNATIVE_CFG", "_ALTERNATIVE_CFG", "__ALTERNATIVE_CFG_CB",
+        "read_sysreg_el2", "write_sysreg_el2", "read_sysreg_elx", "write_sysreg_elx",
+        "__kvm_at", "PERCPU_OP", "__XCHG_CASE", "__CMPWAIT_CASE", "__CMPXCHG_CASE", "__CMPXCHG_DBL",
+        "ATOMIC_OP_ADD_RETURN", "ATOMIC_FETCH_OP_AND", "ATOMIC_OP_SUB_RETURN", "ATOMIC_FETCH_OP_SUB",
+        "ATOMIC64_OP_ADD_RETURN", "ATOMIC64_FETCH_OP_AND", "ATOMIC64_OP_SUB_RETURN", "ATOMIC64_FETCH_OP_SUB",
+        "COMPAT_SYSCALL_DEFINE0",
+    )
+    for tok in c_local_export_7 + arm64_and_compat_required:
+        assert tok in all_banned_r12, f"Missing required R12 banned bare ident: {tok!r}"
+        assert applier_mod._hunk_needs_security_check(f"\t{tok}(x);")[0] is True, (
+            f"Fast-path short-circuited required R12 macro {tok!r}!"
+        )
+
+    hunk_trig_re = applier_mod.HUNK_SECURITY_TRIGGER_RE
+    for bare_tok in sorted(all_banned_r12):
+        assert applier_mod._hunk_needs_security_check(bare_tok)[0] is True, (
+            f"_hunk_needs_security_check missed {bare_tok!r}"
+        )
+        assert hunk_trig_re.search(bare_tok) is not None, (
+            f"HUNK_SECURITY_TRIGGER_RE missed {bare_tok!r}"
+        )
+        assert applier_mod._check_c_lexical_pp_guards(
+            bare_tok, is_tier0=False, check_includes=True
+        ) is not None, f"_check_c_lexical_pp_guards missed {bare_tok!r}"
+        if bare_tok not in applier_mod.BARE_SECTION_ATTR_SET and bare_tok not in applier_mod.BARE_PRAGMA_SET and bare_tok not in applier_mod.BARE_INLINE_ASM_SET:
+            assert bare_tok in applier_mod.FORBIDDEN_UPPERCASE_DEFINE_EXACT, (
+                f"FORBIDDEN_UPPERCASE_DEFINE_EXACT missed {bare_tok!r}"
+            )
+
+    # Direct unit checks for whole-file Kconfig, asm(...), #include pp-stack, and dynamic local export macro conservation
+    wf_dir = work / "r12_wf_unit"
+    (wf_dir / "net/ipv4").mkdir(parents=True)
+
+    # (a) Whole-file Kconfig block conservation
+    kc_orig_u = (
+        "config TCP_CONG_CDG\n\ttristate \"CDG\"\n\tdefault n\n\n"
+        "config TCP_CONG_BBR\n\ttristate \"BBR TCP\"\n\tdefault n\n\t---help---\n\tBBR help.\n"
+    )
+    kc_file = wf_dir / "net/ipv4/Kconfig"
+    kc_file.write_text(kc_orig_u, encoding="utf-8")
+    kc_snap = applier_mod._snapshot_kconfig_blocks(str(wf_dir), ["net/ipv4/Kconfig"])
+    assert not applier_mod._verify_kconfig_conservation(str(wf_dir), ["net/ipv4/Kconfig"], kc_snap, {"CONFIG_TCP_CONG_BBR3"})
+    # Valid insertion between CDG and BBR passes
+    kc_file.write_text(
+        "config TCP_CONG_CDG\n\ttristate \"CDG\"\n\tdefault n\n\n"
+        "config TCP_CONG_BBR3\n\ttristate \"BBR3\"\n\tdefault n\n\t---help---\n\tBBR3 help.\n\n"
+        "config TCP_CONG_BBR\n\ttristate \"BBR TCP\"\n\tdefault n\n\t---help---\n\tBBR help.\n",
+        encoding="utf-8",
+    )
+    assert not applier_mod._verify_kconfig_conservation(str(wf_dir), ["net/ipv4/Kconfig"], kc_snap, {"CONFIG_TCP_CONG_BBR3"})
+    # Mid-block split of config TCP_CONG_BBR fails
+    kc_file.write_text(
+        "config TCP_CONG_CDG\n\ttristate \"CDG\"\n\tdefault n\n\n"
+        "config TCP_CONG_BBR\nconfig TCP_CONG_BBR3\n\thelp\n\ttristate \"BBR TCP\"\n\tdefault n\n\t---help---\n\tBBR help.\n",
+        encoding="utf-8",
+    )
+    kc_errs = applier_mod._verify_kconfig_conservation(str(wf_dir), ["net/ipv4/Kconfig"], kc_snap, {"CONFIG_TCP_CONG_BBR3"})
+    assert kc_errs and "existing top-level block altered or split" in kc_errs[0], kc_errs
+
+    # (b) Whole-file asm(...), #include pp-stack, and dynamic unknown local export macro conservation
+    wf_c_orig = (
+        "#include <linux/io.h>\n"
+        "#include <linux/module.h>\n"
+        "#define BT10_UNKNOWN_EXP_GEN(fn) void fn(void) {} EXPORT_SYMBOL(fn)\n"
+        "#define BT10_UNKNOWN_EXP_HOP2(fn) BT10_UNKNOWN_EXP_GEN(fn)\n"
+        "BT10_UNKNOWN_EXP_GEN(orig_local_sym);\n"
+        "void f_asm(void)\n{\n\t__asm__ (\n\t\"mov r0, r0\\n\"\n\t\"nop\\n\"\n\t);\n}\n"
+    )
+    wf_c = wf_dir / "net/ipv4/wf_r12.c"
+    wf_c.write_text(wf_c_orig, encoding="utf-8")
+    snap_c = applier_mod._snapshot_whole_file_export_counts(str(wf_dir), ["net/ipv4/wf_r12.c"])
+    assert not applier_mod._verify_whole_file_export_conservation(str(wf_dir), ["net/ipv4/wf_r12.c"], snap_c)
+    # Adding allowlisted #include <net/inet_ecn.h> passes
+    wf_c.write_text("#include <net/inet_ecn.h>\n" + wf_c_orig, encoding="utf-8")
+    assert not applier_mod._verify_whole_file_export_conservation(str(wf_dir), ["net/ipv4/wf_r12.c"], snap_c)
+    # Mutating existing __asm__ block with zero GAS directives fails
+    wf_c.write_text(wf_c_orig.replace('"nop\\n"', '"nop\\n"\n\t"mov r1, r1\\n"'), encoding="utf-8")
+    asm_errs = applier_mod._verify_whole_file_export_conservation(str(wf_dir), ["net/ipv4/wf_r12.c"], snap_c)
+    assert asm_errs and "inline asm statement conservation failed" in asm_errs[0], asm_errs
+    # Deleting pre-existing #include <linux/io.h> fails
+    wf_c.write_text(wf_c_orig.replace("#include <linux/io.h>\n", ""), encoding="utf-8")
+    inc_del_errs = applier_mod._verify_whole_file_export_conservation(str(wf_dir), ["net/ipv4/wf_r12.c"], snap_c)
+    assert inc_del_errs and "#include conservation failed" in inc_del_errs[0], inc_del_errs
+    # Wrapping pre-existing #include <linux/io.h> in #ifdef BT10_QA_UNDEF ... #endif fails
+    wf_c.write_text(wf_c_orig.replace("#include <linux/io.h>\n", "#ifdef BT10_QA_UNDEF\n#include <linux/io.h>\n#endif\n"), encoding="utf-8")
+    inc_wrap_errs = applier_mod._verify_whole_file_export_conservation(str(wf_dir), ["net/ipv4/wf_r12.c"], snap_c)
+    assert inc_wrap_errs and "#include conservation failed" in inc_wrap_errs[0], inc_wrap_errs
+    # Adding non-allowlisted #include <asm/cp15.h> fails
+    wf_c.write_text("#include <asm/cp15.h>\n" + wf_c_orig, encoding="utf-8")
+    inc_bad_errs = applier_mod._verify_whole_file_export_conservation(str(wf_dir), ["net/ipv4/wf_r12.c"], snap_c)
+    assert inc_bad_errs and "unauthorized added include" in inc_bad_errs[0], inc_bad_errs
+    # Invoking dynamic unknown 1-hop & 2-hop local export generator macros fails
+    for bad_call in ("BT10_UNKNOWN_EXP_GEN(extra_sym);\n", "BT10_UNKNOWN_EXP_HOP2(extra_sym2);\n"):
+        wf_c.write_text(wf_c_orig + bad_call, encoding="utf-8")
+        lexp_errs = applier_mod._verify_whole_file_export_conservation(str(wf_dir), ["net/ipv4/wf_r12.c"], snap_c)
+        assert lexp_errs and "local EXPORT_SYMBOL generator macro conservation failed" in lexp_errs[0], lexp_errs
+
+    # === 18B. Isolated 3-mode harness covering every 3A-R12 & 3B-R12 adversarial vector ===
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+    repo = work / "r12_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+
+    clean_t0 = repo / "src/tier0_r12_clean.c"
+    clean_t0.write_text("/* clean r12 tier0 */\nstatic int r12_clean(void) { return 0; }\n", encoding="utf-8")
+    clean_t0_sha = hashlib.sha256(clean_t0.read_bytes()).hexdigest()
+
+    bbr3_t0 = repo / "src/r12_pos_tcp_bbr3.c"
+    bbr3_t0.write_text(
+        "#include <linux/module.h>\n#define BBR_VERSION 3\n"
+        "static int bbr3_r12_ok(void) { return BBR_VERSION; }\n"
+        "MODULE_VERSION(__stringify(BBR_VERSION));\n",
+        encoding="utf-8",
+    )
+    bbr3_t0_sha = hashlib.sha256(bbr3_t0.read_bytes()).hexdigest()
+
+    makefile_orig = (
+        "# SPDX-License-Identifier: GPL-2.0\n"
+        "VERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n"
+    )
+    ipv4_mk_orig = (
+        "obj-y := tcp.o tcp_cong.o\n"
+        "obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n"
+    )
+    kernel_mk_orig = (
+        "targets += config_data.gz\n"
+        "$(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE\n"
+        "\t$(call if_changed,gzip)\n"
+        "obj-y += fork.o\n"
+    )
+    arm_mk_orig = (
+        "define archhelp\n"
+        "  echo '* zImage - Compressed kernel image'\n"
+        "endef\n"
+        "head-y := arch/arm/kernel/head.o\n"
+    )
+    init_kc_orig = (
+        "menuconfig MODULES\n"
+        "\tbool \"Enable loadable module support\"\n"
+        "\thelp\n"
+        "\tKernel modules.\n"
+    )
+    ipv4_kc_orig = (
+        "config TCP_CONG_CDG\n"
+        "\ttristate \"CDG TCP\"\n"
+        "\tdefault n\n"
+        "\t---help---\n"
+        "\tCDG congestion control.\n"
+        "\n"
+        "config TCP_CONG_BBR\n"
+        "\ttristate \"BBR TCP\"\n"
+        "\tdefault n\n"
+        "\t---help---\n"
+        "\n"
+        "\tBBR congestion control.\n"
+        "\n"
+        "config INET_IPCOMP\n"
+        "\ttristate \"IP: IPComp transformation\"\n"
+        "\tselect XFRM_ALGO\n"
+        "\tselect CRYPTO\n"
+    )
+    demo_orig = (
+        "#include <linux/io.h>\n"
+        "#include <linux/module.h>\n"
+        "#define BT10_LOCAL_EXP_MACRO(fn) void fn(void) {} EXPORT_SYMBOL(fn)\n"
+        "BT10_LOCAL_EXP_MACRO(r12_orig_exp);\n"
+        "static int r12_helper(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+        "\n"
+        "int r12_fn1(void)\n"
+        "{\n"
+        "\tint v = r12_helper();\n"
+        "\treturn v;\n"
+        "}\n"
+        "\n"
+        "int r12_fn2(void)\n"
+        "{\n"
+        "\tint w = r12_helper();\n"
+        "\treturn w;\n"
+        "}\n"
+    )
+    setup_asm_orig = (
+        "/* setup-style multiline __asm__ with header outside hunk */\n"
+        "void r12_cpu_init(void)\n"
+        "{\n"
+        "\t__asm__ (\n"
+        "\t\"msr cpsr_c, %1\\n\"\n"
+        "\t\"add sp, %0, %2\\n\"\n"
+        "\t\"msr cpsr_c, %3\\n\"\n"
+        "\t\"add sp, %0, %4\\n\"\n"
+        "\t\"msr cpsr_c, %5\\n\"\n"
+        "\t\"add sp, %0, %6\\n\"\n"
+        "\t: : \"r\" (0), \"I\" (1), \"I\" (2), \"I\" (3), \"I\" (4), \"I\" (5), \"I\" (6));\n"
+        "}\n"
+    )
+    context_asm_orig = (
+        "/* context-style multiline asm volatile with header in leading context */\n"
+        "void r12_switch_ctx(unsigned long asid)\n"
+        "{\n"
+        "\tasm volatile(\n"
+        "\t\"mcr p15, 0, %0, c13, c0, 1\\n\"\n"
+        "\t\"isb\\n\"\n"
+        "\t: : \"r\" (asid));\n"
+        "}\n"
+    )
+
+    valid_demo_diff = (
+        "diff --git a/net/ipv4/r12_demo.c b/net/ipv4/r12_demo.c\n"
+        "--- a/net/ipv4/r12_demo.c\n"
+        "+++ b/net/ipv4/r12_demo.c\n"
+        "@@ -5,4 +5,4 @@\n"
+        " static int r12_helper(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    valid_demo_pf = repo / "patches/r12_valid_demo.patch"
+    valid_demo_pf.write_text(valid_demo_diff, encoding="utf-8")
+    valid_demo_sha = hashlib.sha256(valid_demo_pf.read_bytes()).hexdigest()
+
+    def base_patch_entry():
+        return {
+            "id": "T1-R1200",
+            "group": "tier1-lts",
+            "patch_file": "patches/r12_valid_demo.patch",
+            "patch_sha256": valid_demo_sha,
+            "files": ["net/ipv4/r12_demo.c"],
+            "enabled": True,
+        }
+
+    def base_tier0_entry():
+        return {
+            "id": "T0-R12-CLEAN",
+            "name": "tier0_r12_clean",
+            "source_file": "src/tier0_r12_clean.c",
+            "dest_relpath": "net/ipv4/tier0_r12_clean.c",
+            "module_ko": "kernel/net/ipv4/tier0_r12_clean.ko",
+            "kconfig": "CONFIG_TCP_CONG_R12_CLEAN",
+            "sha256": clean_t0_sha,
+        }
+
+    def bbr3_tier0_entry():
+        return {
+            "id": "T0-R12-BBR3",
+            "name": "tcp_bbr3",
+            "source_file": "src/r12_pos_tcp_bbr3.c",
+            "dest_relpath": "net/ipv4/tcp_bbr3.c",
+            "module_ko": "kernel/net/ipv4/tcp_bbr3.ko",
+            "kconfig": "CONFIG_TCP_CONG_BBR3",
+            "sha256": bbr3_t0_sha,
+        }
+
+    kdir_seq = 0
+
+    def make_kdir(tag: str) -> Path:
+        nonlocal kdir_seq
+        kdir_seq += 1
+        kd = work / f"r12_kdir_{kdir_seq:03d}_{tag}"
+        for sub in ("net/ipv4", "kernel", "arch/arm", "init"):
+            (kd / sub).mkdir(parents=True, exist_ok=True)
+        (kd / "Makefile").write_text(makefile_orig, encoding="utf-8")
+        (kd / "net/ipv4/Makefile").write_text(ipv4_mk_orig, encoding="utf-8")
+        (kd / "net/ipv4/Kconfig").write_text(ipv4_kc_orig, encoding="utf-8")
+        (kd / "net/ipv4/r12_demo.c").write_text(demo_orig, encoding="utf-8")
+        (kd / "net/ipv4/r12_setup_asm.c").write_text(setup_asm_orig, encoding="utf-8")
+        (kd / "net/ipv4/r12_context_asm.c").write_text(context_asm_orig, encoding="utf-8")
+        (kd / "kernel/Makefile").write_text(kernel_mk_orig, encoding="utf-8")
+        (kd / "arch/arm/Makefile").write_text(arm_mk_orig, encoding="utf-8")
+        (kd / "init/Kconfig").write_text(init_kc_orig, encoding="utf-8")
+        return kd
+
+    def assert_kdir_clean(kd: Path):
+        for rel, orig in (
+            ("Makefile", makefile_orig),
+            ("net/ipv4/Makefile", ipv4_mk_orig),
+            ("net/ipv4/Kconfig", ipv4_kc_orig),
+            ("net/ipv4/r12_demo.c", demo_orig),
+            ("net/ipv4/r12_setup_asm.c", setup_asm_orig),
+            ("net/ipv4/r12_context_asm.c", context_asm_orig),
+            ("kernel/Makefile", kernel_mk_orig),
+            ("arch/arm/Makefile", arm_mk_orig),
+            ("init/Kconfig", init_kc_orig),
+        ):
+            assert (kd / rel).read_text(encoding="utf-8") == orig, f"Protected file mutated: {rel}"
+        assert not (kd / "net/ipv4/tier0_r12_clean.c").exists()
+        assert not (kd / "net/ipv4/tcp_bbr3.c").exists()
+
+    def assert_controlled_reject(proc, label: str, mode: str, err_sub: str = ""):
+        combined = proc.stdout + "\n" + proc.stderr
+        assert proc.returncode != 0, f"[{label}:{mode}] unexpectedly returned 0!"
+        assert "Traceback (most recent call last):" not in combined, f"[{label}:{mode}] Traceback:\n{combined}"
+        assert "KeyError" not in combined and "TypeError" not in combined, f"[{label}:{mode}] Exception:\n{combined}"
+        assert "truncated unified diff" not in proc.stderr and "malformed unified diff" not in proc.stderr, (
+            f"[{label}:{mode}] fixture diff syntax error instead of security reject:\n{proc.stderr}"
+        )
+        assert "ERROR:" in proc.stderr, f"[{label}:{mode}] missing 'ERROR:' diagnostic:\n{proc.stderr}"
+        if err_sub:
+            assert err_sub in proc.stderr, f"[{label}:{mode}] expected {err_sub!r} in stderr:\n{proc.stderr}"
+
+    r12_neg_vectors = 0
+    r12_pos_vectors = 0
+
+    def run_3mode(label: str, m_dict: dict, expect_fail: bool = True, err_sub: str = ""):
+        nonlocal r12_neg_vectors, r12_pos_vectors
+        mpath = repo / f"manifest_r12_{label}.json"
+        mpath.write_text(json.dumps(m_dict), encoding="utf-8")
+        r_v = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--manifest", str(mpath), "--verify-manifest-only"],
+            capture_output=True, text=True,
+        )
+        kd = make_kdir(label)
+        r_c = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(mpath), "--check-only"],
+            capture_output=True, text=True,
+        )
+        r_a = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(mpath)],
+            capture_output=True, text=True,
+        )
+        if expect_fail:
+            assert_controlled_reject(r_v, label, "verify-manifest-only", err_sub)
+            assert_controlled_reject(r_c, label, "check-only", err_sub)
+            assert_controlled_reject(r_a, label, "apply", err_sub)
+            assert_kdir_clean(kd)
+            r12_neg_vectors += 1
+        else:
+            for mode, pr in (("verify", r_v), ("check-only", r_c), ("apply", r_a)):
+                assert pr.returncode == 0, f"[{label}:{mode}] expected PASS, got rc={pr.returncode}: {pr.stderr}"
+            r12_pos_vectors += 1
+        return kd
+
+    def run_2mode_wholefile(label: str, m_dict: dict, err_sub: str):
+        mpath = repo / f"manifest_r12_wf_{label}.json"
+        mpath.write_text(json.dumps(m_dict), encoding="utf-8")
+        kd = make_kdir(label)
+        r_c = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(mpath), "--check-only"],
+            capture_output=True, text=True,
+        )
+        r_a = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(mpath)],
+            capture_output=True, text=True,
+        )
+        assert_controlled_reject(r_c, label, "check-only", err_sub)
+        assert_controlled_reject(r_a, label, "apply", err_sub)
+        assert_kdir_clean(kd)
+
+    def make_patch_for_demo(tag: str, added_lines: list[str]) -> dict:
+        n_new = 5 + len(added_lines)
+        ptxt = (
+            "diff --git a/net/ipv4/r12_demo.c b/net/ipv4/r12_demo.c\n"
+            "--- a/net/ipv4/r12_demo.c\n"
+            "+++ b/net/ipv4/r12_demo.c\n"
+            f"@@ -10,5 +10,{n_new} @@\n"
+            " int r12_fn1(void)\n"
+            " {\n"
+            " \tint v = r12_helper();\n"
+            + "".join(f"+{ln}\n" for ln in added_lines)
+            + " \treturn v;\n"
+            " }\n"
+        )
+        pf = repo / f"patches/r12_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        return {
+            "id": f"T1-R12-{tag}",
+            "group": "tier1-lts",
+            "patch_file": f"patches/r12_{tag}.patch",
+            "patch_sha256": hashlib.sha256(pf.read_bytes()).hexdigest(),
+            "files": ["net/ipv4/r12_demo.c"],
+            "enabled": True,
+        }
+
+    # === 18C. 3A P2-R12-1 (Makefile) & 3A P2-R12-2 / 3B P2-R12-2/3 (Kconfig) 3-mode vectors ===
+    kbuild_r12_vectors = [
+        # 3A P2-R12-1: Makefile tab/$/backtick/backslash comments + 0-leading-context + non-tier0 dir
+        (
+            "mk_tab_shell_comment", "T0-0402", "net/ipv4/Makefile", None,
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,3 +1,4 @@\n"
+            " obj-y := tcp.o tcp_cong.o\n"
+            "+\t# $(shell id)\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+            "kbuild-makefile-tab-forbidden",
+        ),
+        (
+            "mk_col0_dollar_comment", "T0-0402", "net/ipv4/Makefile", None,
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,3 +1,4 @@\n"
+            " obj-y := tcp.o tcp_cong.o\n"
+            "+# $(shell id)\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+            "kbuild-makefile-comment-not-in-closed-whitelist",
+        ),
+        (
+            "mk_col0_file_comment", "T0-0402", "net/ipv4/Makefile", None,
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,3 +1,4 @@\n"
+            " obj-y := tcp.o tcp_cong.o\n"
+            "+# $(file >/tmp/pwn,evil)\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+            "kbuild-makefile-comment-not-in-closed-whitelist",
+        ),
+        (
+            "mk_comment_backslash", "T0-0402", "net/ipv4/Makefile", None,
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,3 +1,4 @@\n"
+            " obj-y := tcp.o tcp_cong.o\n"
+            "+# cont \\\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+            "kbuild-makefile-continuation-or-non-ascii-forbidden",
+        ),
+        (
+            "mk_comment_backtick", "T0-0402", "net/ipv4/Makefile", None,
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,3 +1,4 @@\n"
+            " obj-y := tcp.o tcp_cong.o\n"
+            "+# `id`\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+            " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+            "kbuild-makefile-continuation-or-non-ascii-forbidden",
+        ),
+        (
+            "mk_zero_leading_ctx", "T0-0402", "net/ipv4/Makefile", None,
+            "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+            "--- a/net/ipv4/Makefile\n"
+            "+++ b/net/ipv4/Makefile\n"
+            "@@ -1,2 +1,3 @@\n"
+            "+obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o\n"
+            " obj-y := tcp.o tcp_cong.o\n"
+            " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n",
+            "zero-leading-context or zero-trailing-context hunk forbidden on Kbuild/Kconfig",
+        ),
+        (
+            "mk_non_tier0_kernel_makefile", "T0-0402", "kernel/Makefile", ["kernel/Makefile"],
+            "diff --git a/kernel/Makefile b/kernel/Makefile\n"
+            "--- a/kernel/Makefile\n"
+            "+++ b/kernel/Makefile\n"
+            "@@ -1,4 +1,5 @@\n"
+            " targets += config_data.gz\n"
+            " $(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE\n"
+            " \t$(call if_changed,gzip)\n"
+            "+# benign comment\n"
+            " obj-y += fork.o\n",
+            "must be Makefile/Kbuild/Kconfig inside tier0_sources directory",
+        ),
+        (
+            "mk_non_tier0_arch_arm_makefile", "T0-0402", "arch/arm/Makefile", ["arch/arm/Makefile"],
+            "diff --git a/arch/arm/Makefile b/arch/arm/Makefile\n"
+            "--- a/arch/arm/Makefile\n"
+            "+++ b/arch/arm/Makefile\n"
+            "@@ -1,4 +1,5 @@\n"
+            " define archhelp\n"
+            "   echo '* zImage - Compressed kernel image'\n"
+            "+# benign comment\n"
+            " endef\n"
+            " head-y := arch/arm/kernel/head.o\n",
+            "must be Makefile/Kbuild/Kconfig inside tier0_sources directory",
+        ),
+        # 3A P2-R12-2 & 3B P2-R12-2/3: Kconfig mid-block split (with/without help), empty help, default y, 0-ctx, init/Kconfig
+        (
+            "kc_bbr_midblock_with_help", "T0-0402", "net/ipv4/Kconfig", None,
+            "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+            "--- a/net/ipv4/Kconfig\n"
+            "+++ b/net/ipv4/Kconfig\n"
+            "@@ -6,5 +6,7 @@\n"
+            " \n"
+            " config TCP_CONG_BBR\n"
+            "+config TCP_CONG_BBR3\n"
+            "+\thelp\n"
+            " \ttristate \"BBR TCP\"\n"
+            " \tdefault n\n"
+            " \t---help---\n",
+            "kconfig-",
+        ),
+        (
+            "kc_bbr_midblock_no_help", "T0-0402", "net/ipv4/Kconfig", None,
+            "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+            "--- a/net/ipv4/Kconfig\n"
+            "+++ b/net/ipv4/Kconfig\n"
+            "@@ -6,5 +6,8 @@\n"
+            " \n"
+            " config TCP_CONG_BBR\n"
+            "+config TCP_CONG_BBR3\n"
+            "+\ttristate \"BBR3 TCP\"\n"
+            "+\tdefault n\n"
+            " \ttristate \"BBR TCP\"\n"
+            " \tdefault n\n"
+            " \t---help---\n",
+            "kconfig-post-boundary-indented-context-forbidden",
+        ),
+        (
+            "kc_ipcomp_midblock_with_dashhelp", "T0-0402", "net/ipv4/Kconfig", None,
+            "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+            "--- a/net/ipv4/Kconfig\n"
+            "+++ b/net/ipv4/Kconfig\n"
+            "@@ -14,4 +14,8 @@\n"
+            " config INET_IPCOMP\n"
+            " \ttristate \"IP: IPComp transformation\"\n"
+            "+config TCP_CONG_BBR3\n"
+            "+\ttristate \"BBR3 TCP\"\n"
+            "+\t---help---\n"
+            "+\tBBR3 help.\n"
+            " \tselect XFRM_ALGO\n"
+            " \tselect CRYPTO\n",
+            "kconfig-post-boundary-indented-context-forbidden",
+        ),
+        (
+            "kc_ipcomp_midblock_no_help", "T0-0402", "net/ipv4/Kconfig", None,
+            "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+            "--- a/net/ipv4/Kconfig\n"
+            "+++ b/net/ipv4/Kconfig\n"
+            "@@ -14,4 +14,7 @@\n"
+            " config INET_IPCOMP\n"
+            " \ttristate \"IP: IPComp transformation\"\n"
+            "+config TCP_CONG_BBR3\n"
+            "+\ttristate \"BBR3 TCP\"\n"
+            "+\tdefault n\n"
+            " \tselect XFRM_ALGO\n"
+            " \tselect CRYPTO\n",
+            "kconfig-post-boundary-indented-context-forbidden",
+        ),
+        (
+            "kc_bbr_blank_after_help_hdr", "T0-0402", "net/ipv4/Kconfig", None,
+            "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+            "--- a/net/ipv4/Kconfig\n"
+            "+++ b/net/ipv4/Kconfig\n"
+            "@@ -9,4 +9,9 @@\n"
+            " \tdefault n\n"
+            " \t---help---\n"
+            " \n"
+            "+config TCP_CONG_BBR3\n"
+            "+\ttristate \"BBR3 TCP\"\n"
+            "+\tdefault n\n"
+            "+\t---help---\n"
+            "+\tBBR3 help.\n"
+            " \tBBR congestion control.\n",
+            "kconfig-post-boundary-indented-context-forbidden",
+        ),
+        (
+            "kc_empty_help_header", "T0-0402", "net/ipv4/Kconfig", None,
+            "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+            "--- a/net/ipv4/Kconfig\n"
+            "+++ b/net/ipv4/Kconfig\n"
+            "@@ -5,4 +5,8 @@\n"
+            " \tCDG congestion control.\n"
+            " \n"
+            "+config TCP_CONG_BBR3\n"
+            "+\ttristate \"BBR3 TCP\"\n"
+            "+\tdefault n\n"
+            "+\thelp\n"
+            " config TCP_CONG_BBR\n"
+            " \ttristate \"BBR TCP\"\n",
+            "kconfig-empty-help-block-forbidden",
+        ),
+        (
+            "kc_default_y_forbidden", "T0-0402", "net/ipv4/Kconfig", None,
+            "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+            "--- a/net/ipv4/Kconfig\n"
+            "+++ b/net/ipv4/Kconfig\n"
+            "@@ -5,4 +5,10 @@\n"
+            " \tCDG congestion control.\n"
+            " \n"
+            "+config TCP_CONG_BBR3\n"
+            "+\ttristate \"BBR3 TCP\"\n"
+            "+\tdefault y\n"
+            "+\t---help---\n"
+            "+\tBBR3 help.\n"
+            "+\n"
+            " config TCP_CONG_BBR\n"
+            " \ttristate \"BBR TCP\"\n",
+            "kconfig-line-not-in-closed-whitelist",
+        ),
+        (
+            "kc_zero_leading_ctx", "T0-0402", "net/ipv4/Kconfig", None,
+            "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+            "--- a/net/ipv4/Kconfig\n"
+            "+++ b/net/ipv4/Kconfig\n"
+            "@@ -1,3 +1,9 @@\n"
+            "+config TCP_CONG_BBR3\n"
+            "+\ttristate \"BBR3 TCP\"\n"
+            "+\tdefault n\n"
+            "+\t---help---\n"
+            "+\tBBR3 help.\n"
+            "+\n"
+            " config TCP_CONG_CDG\n"
+            " \ttristate \"CDG TCP\"\n"
+            " \tdefault n\n",
+            "zero-leading-context or zero-trailing-context hunk forbidden on Kbuild/Kconfig",
+        ),
+        (
+            "kc_non_tier0_init_kconfig", "T0-0402", "init/Kconfig", ["init/Kconfig"],
+            "diff --git a/init/Kconfig b/init/Kconfig\n"
+            "--- a/init/Kconfig\n"
+            "+++ b/init/Kconfig\n"
+            "@@ -1,4 +1,6 @@\n"
+            " menuconfig MODULES\n"
+            "+config TCP_CONG_BBR3\n"
+            "+\thelp\n"
+            " \tbool \"Enable loadable module support\"\n"
+            " \thelp\n"
+            " \tKernel modules.\n",
+            "must be Makefile/Kbuild/Kconfig inside tier0_sources directory",
+        ),
+    ]
+
+    for tag, pid, rel, kb_ovr, ptxt, err_s in kbuild_r12_vectors:
+        pf = repo / f"patches/r12_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        m_kb = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": pid,
+                    "group": "tier0-cc",
+                    "patch_file": f"patches/r12_{tag}.patch",
+                    "patch_sha256": hashlib.sha256(pf.read_bytes()).hexdigest(),
+                    "files": [rel],
+                    "enabled": True,
+                    "allow_kbuild_wiring": True,
+                }
+            ],
+            tier0_entries=[bbr3_tier0_entry()],
+            kpatch_tag="bt10-r12-test",
+        )
+        if kb_ovr is not None:
+            m_kb["invariants"]["kbuild_allowlist_by_patch_id"][pid] = kb_ovr
+        run_3mode(tag, m_kb, expect_fail=True, err_sub=err_s)
+
+    # === 18D. 3B P2-R12-1 (existing multiline asm + GAS strlits) & 3B-Sweep1 P2-R12-2 (#include deletion/wrapping) ===
+    structural_c_r12_vectors = [
+        # setup.c type: __asm__( outside hunk, inserting GAS .macro / .pushsection / \() strings (3-mode blocked!)
+        (
+            "asm_setup_gas_macro", "net/ipv4/r12_setup_asm.c",
+            "diff --git a/net/ipv4/r12_setup_asm.c b/net/ipv4/r12_setup_asm.c\n"
+            "--- a/net/ipv4/r12_setup_asm.c\n"
+            "+++ b/net/ipv4/r12_setup_asm.c\n"
+            "@@ -6,4 +6,7 @@\n"
+            " \t\"add sp, %0, %2\\n\"\n"
+            " \t\"msr cpsr_c, %3\\n\"\n"
+            "+\t\".macro m_k a,b\\n\"\n"
+            "+\t\".pushsection \\\\a\\\\b\\n\"\n"
+            "+\t\".endm\\n\"\n"
+            " \t\"add sp, %0, %4\\n\"\n"
+            " \t\"msr cpsr_c, %5\\n\"\n",
+            "gas-directive-in-strlit",
+        ),
+        (
+            "asm_setup_gas_section_globl_concat", "net/ipv4/r12_setup_asm.c",
+            "diff --git a/net/ipv4/r12_setup_asm.c b/net/ipv4/r12_setup_asm.c\n"
+            "--- a/net/ipv4/r12_setup_asm.c\n"
+            "+++ b/net/ipv4/r12_setup_asm.c\n"
+            "@@ -6,4 +6,6 @@\n"
+            " \t\"add sp, %0, %2\\n\"\n"
+            " \t\"msr cpsr_c, %3\\n\"\n"
+            "+\t\".section .text\\n\"\n"
+            "+\t\".globl evil_sym\\n\"\n"
+            " \t\"add sp, %0, %4\\n\"\n"
+            " \t\"msr cpsr_c, %5\\n\"\n",
+            "gas-directive-in-strlit",
+        ),
+        (
+            "asm_setup_gas_macro_sep", "net/ipv4/r12_setup_asm.c",
+            "diff --git a/net/ipv4/r12_setup_asm.c b/net/ipv4/r12_setup_asm.c\n"
+            "--- a/net/ipv4/r12_setup_asm.c\n"
+            "+++ b/net/ipv4/r12_setup_asm.c\n"
+            "@@ -6,4 +6,5 @@\n"
+            " \t\"add sp, %0, %2\\n\"\n"
+            " \t\"msr cpsr_c, %3\\n\"\n"
+            "+\t\"foo\\\\()bar\\n\"\n"
+            " \t\"add sp, %0, %4\\n\"\n"
+            " \t\"msr cpsr_c, %5\\n\"\n",
+            "gas-directive-in-strlit",
+        ),
+        # context.c type: asm volatile( in leading context, inserting plain "nop\n" (zero GAS directives!) -> 3-mode blocked!
+        (
+            "asm_context_plain_nop_in_leading_ctx", "net/ipv4/r12_context_asm.c",
+            "diff --git a/net/ipv4/r12_context_asm.c b/net/ipv4/r12_context_asm.c\n"
+            "--- a/net/ipv4/r12_context_asm.c\n"
+            "+++ b/net/ipv4/r12_context_asm.c\n"
+            "@@ -3,5 +3,6 @@\n"
+            " {\n"
+            " \tasm volatile(\n"
+            " \t\"mcr p15, 0, %0, c13, c0, 1\\n\"\n"
+            "+\t\"nop\\n\"\n"
+            " \t\"isb\\n\"\n"
+            " \t: : \"r\" (asid));\n",
+            "edits inside existing inline asm(...) statement forbidden",
+        ),
+        # 3B-Sweep1 P2-R12-2: delete existing #include <linux/io.h> (3-mode blocked!)
+        (
+            "inc_delete_existing", "net/ipv4/r12_demo.c",
+            "diff --git a/net/ipv4/r12_demo.c b/net/ipv4/r12_demo.c\n"
+            "--- a/net/ipv4/r12_demo.c\n"
+            "+++ b/net/ipv4/r12_demo.c\n"
+            "@@ -1,4 +1,3 @@\n"
+            "-#include <linux/io.h>\n"
+            " #include <linux/module.h>\n"
+            " #define BT10_LOCAL_EXP_MACRO(fn) void fn(void) {} EXPORT_SYMBOL(fn)\n"
+            " BT10_LOCAL_EXP_MACRO(r12_orig_exp);\n",
+            "pp-remove-include-forbidden",
+        ),
+        # 3B-Sweep1 P2-R12-2: single-hunk #ifdef BT10_QA_UNDEF wrapping existing #include (3-mode blocked!)
+        (
+            "inc_single_hunk_ifdef_wrap", "net/ipv4/r12_demo.c",
+            "diff --git a/net/ipv4/r12_demo.c b/net/ipv4/r12_demo.c\n"
+            "--- a/net/ipv4/r12_demo.c\n"
+            "+++ b/net/ipv4/r12_demo.c\n"
+            "@@ -1,4 +1,6 @@\n"
+            " #include <linux/io.h>\n"
+            "+#ifdef BT10_QA_UNDEF\n"
+            " #include <linux/module.h>\n"
+            "+#endif\n"
+            " #define BT10_LOCAL_EXP_MACRO(fn) void fn(void) {} EXPORT_SYMBOL(fn)\n"
+            " BT10_LOCAL_EXP_MACRO(r12_orig_exp);\n",
+            "alters active guard around context #include",
+        ),
+        # 3B-Sweep1 P2-R12-2: dual-hunk cross-distance #ifdef .. #endif wrapping existing #include (3-mode blocked!)
+        (
+            "inc_dual_hunk_cross_distance_ifdef_wrap", "net/ipv4/r12_demo.c",
+            "diff --git a/net/ipv4/r12_demo.c b/net/ipv4/r12_demo.c\n"
+            "--- a/net/ipv4/r12_demo.c\n"
+            "+++ b/net/ipv4/r12_demo.c\n"
+            "@@ -1,3 +1,4 @@\n"
+            " #include <linux/io.h>\n"
+            "+#ifdef BT10_QA_UNDEF\n"
+            " #include <linux/module.h>\n"
+            " #define BT10_LOCAL_EXP_MACRO(fn) void fn(void) {} EXPORT_SYMBOL(fn)\n"
+            "@@ -14,4 +15,5 @@\n"
+            " }\n"
+            " \n"
+            " int r12_fn2(void)\n"
+            "+#endif\n"
+            " {\n",
+            "unbalanced preprocessor conditional directive across hunk",
+        ),
+    ]
+
+    for tag, rel, ptxt, err_s in structural_c_r12_vectors:
+        pf = repo / f"patches/r12_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        m_sc = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": f"T1-R12-{tag}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/r12_{tag}.patch",
+                    "patch_sha256": hashlib.sha256(pf.read_bytes()).hexdigest(),
+                    "files": [rel],
+                    "enabled": True,
+                }
+            ],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r12-test",
+        )
+        run_3mode(tag, m_sc, expect_fail=True, err_sub=err_s)
+
+    # Whole-file 2-mode backstop tests:
+    # (1) setup.c plain "nop\n" edit inside __asm__( whose header is outside hunk (zero GAS directives)
+    pf_setup_plain = repo / "patches/r12_setup_plain_nop.patch"
+    pf_setup_plain.write_text(
+        "diff --git a/net/ipv4/r12_setup_asm.c b/net/ipv4/r12_setup_asm.c\n"
+        "--- a/net/ipv4/r12_setup_asm.c\n"
+        "+++ b/net/ipv4/r12_setup_asm.c\n"
+        "@@ -6,4 +6,5 @@\n"
+        " \t\"add sp, %0, %2\\n\"\n"
+        " \t\"msr cpsr_c, %3\\n\"\n"
+        "+\t\"nop\\n\"\n"
+        " \t\"add sp, %0, %4\\n\"\n"
+        " \t\"msr cpsr_c, %5\\n\"\n",
+        encoding="utf-8",
+    )
+    m_setup_plain = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R12-SETUP-PLAIN",
+                "group": "tier1-lts",
+                "patch_file": "patches/r12_setup_plain_nop.patch",
+                "patch_sha256": hashlib.sha256(pf_setup_plain.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/r12_setup_asm.c"],
+                "enabled": True,
+            }
+        ],
+        tier0_entries=[base_tier0_entry()],
+        kpatch_tag="bt10-r12-test",
+    )
+    run_2mode_wholefile("setup_plain_nop_wf", m_setup_plain, "inline asm statement conservation failed")
+
+    # (2) Dynamic unknown file-local EXPORT_SYMBOL generator macro invocation in net/ipv4/r12_demo.c
+    pf_dyn_lexp = repo / "patches/r12_dyn_lexp.patch"
+    pf_dyn_lexp.write_text(
+        "diff --git a/net/ipv4/r12_demo.c b/net/ipv4/r12_demo.c\n"
+        "--- a/net/ipv4/r12_demo.c\n"
+        "+++ b/net/ipv4/r12_demo.c\n"
+        "@@ -10,5 +10,6 @@\n"
+        " int r12_fn1(void)\n"
+        " {\n"
+        " \tint v = r12_helper();\n"
+        "+BT10_LOCAL_EXP_MACRO(r12_extra_exp);\n"
+        " \treturn v;\n"
+        " }\n",
+        encoding="utf-8",
+    )
+    m_dyn_lexp = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R12-DYN-LEXP",
+                "group": "tier1-lts",
+                "patch_file": "patches/r12_dyn_lexp.patch",
+                "patch_sha256": hashlib.sha256(pf_dyn_lexp.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/r12_demo.c"],
+                "enabled": True,
+            }
+        ],
+        tier0_entries=[base_tier0_entry()],
+        kpatch_tag="bt10-r12-test",
+    )
+    run_2mode_wholefile("dyn_local_exp_macro_wf", m_dyn_lexp, "local EXPORT_SYMBOL generator macro conservation failed")
+
+    # === 18E. Dual-carrier (tier0_sources[] + .patch) 3-mode vectors: GAS strlits, 7 .c local export macros, ARM64 + COMPAT_SYSCALL_DEFINE0 ===
+    dual_r12_vectors = [
+        # GAS directives & \() inside C string literals (incl. hex escape \x2e and comment-split string concat)
+        ("gas_str_macro", ['\tconst char *s = ".macro m a,b";']),
+        ("gas_str_pushsection", ['\tconst char *s = ".pushsection .text";']),
+        ("gas_str_section_hex_esc", ['\tconst char *s = "\\x2esection .text";']),
+        ("gas_str_globl_cmt_split", ['\tconst char *s = "." /* c */ "globl evil";']),
+        ("gas_str_macro_sep", ['\tconst char *s = "foo\\\\()bar";']),
+        # 3B-Sweep2 P2-R12-3: all 7 BT10 .c local export generator macros
+        ("c_local_netdev_printk", ["define_netdev_printk_level(netdev_qa_extra, KERN_INFO);"]),
+        ("c_local_dev_printk", ["define_dev_printk_level(dev_qa_extra, KERN_INFO);"]),
+        ("c_local_batched_entropy", ["DEFINE_BATCHED_ENTROPY(u32);"]),
+        ("c_local_pci_read", ["PCI_USER_READ_CONFIG(byte, u8);"]),
+        ("c_local_pci_write", ["PCI_USER_WRITE_CONFIG(byte, u8);"]),
+        ("c_local_std_param", ["STANDARD_PARAM_DEF(qa_extra, int, \"%i\", kstrtoint);"]),
+        ("c_local_kstrto_user", ["kstrto_from_user(kstrtoint_from_user, kstrtoint, int);"]),
+        # 3A P2-R12-3 + Obs-R12-1: cross-arch ARM64 wrappers & COMPAT_SYSCALL_DEFINE0 (zero-quote zero-#!)
+        ("arm64_nops", ["\tnops(0);"]),
+        ("arm64_bug_flags", ["\t__BUG_FLAGS(0);"]),
+        ("arm64_warn_flags", ["\t__WARN_FLAGS(0);"]),
+        ("arm64_tlbi", ["\t__tlbi(vmalle1);"]),
+        ("arm64_alternative", ["\tALTERNATIVE(a, b, 0);"]),
+        ("arm64_read_sysreg_el2", ["\tread_sysreg_el2(spsr);"]),
+        ("arm64_percpu_op", ["\tPERCPU_OP(add, add);"]),
+        ("arm64_xchg_case", ["\t__XCHG_CASE(b, , 1, r, );"]),
+        ("compat_syscall_define0", ["COMPAT_SYSCALL_DEFINE0(qa_compat);"]),
+    ]
+
+    for tag, lines in dual_r12_vectors:
+        src_body = "/* r12 dual payload */\nstatic int r12_d(void) { return 0; }\n" + "\n".join(lines) + "\n"
+        sf = repo / f"src/r12_t0_{tag}.c"
+        sf.write_text(src_body, encoding="utf-8")
+        m_t0 = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[base_patch_entry()],
+            tier0_entries=[
+                {
+                    "id": f"T0-R12-{tag}",
+                    "name": f"r12_t0_{tag}",
+                    "source_file": f"src/r12_t0_{tag}.c",
+                    "dest_relpath": f"net/ipv4/r12_t0_{tag}.c",
+                    "module_ko": f"kernel/net/ipv4/r12_t0_{tag}.ko",
+                    "kconfig": f"CONFIG_TCP_CONG_R12_{tag.upper()}",
+                    "sha256": hashlib.sha256(sf.read_bytes()).hexdigest(),
+                }
+            ],
+            kpatch_tag="bt10-r12-test",
+        )
+        run_3mode(f"t0_{tag}", m_t0, expect_fail=True)
+
+        m_p = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[make_patch_for_demo(f"p_{tag}", lines)],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r12-test",
+        )
+        run_3mode(f"p_{tag}", m_p, expect_fail=True)
+
+    # Dual-hunk fast-path non-short-circuit verification for nops() and define_netdev_printk_level()
+    for dtag, dline in (
+        ("dual_hunk_nops", "+\tnops(0);"),
+        ("dual_hunk_netdev_printk", "+define_netdev_printk_level(netdev_qa_extra, KERN_INFO);"),
+    ):
+        pf_dh = repo / f"patches/r12_{dtag}.patch"
+        pf_dh.write_text(
+            "diff --git a/net/ipv4/r12_demo.c b/net/ipv4/r12_demo.c\n"
+            "--- a/net/ipv4/r12_demo.c\n"
+            "+++ b/net/ipv4/r12_demo.c\n"
+            "@@ -5,4 +5,4 @@\n"
+            " static int r12_helper(void)\n"
+            " {\n"
+            "-\treturn 0;\n"
+            "+\treturn 1;\n"
+            " }\n"
+            "@@ -16,5 +16,6 @@\n"
+            " int r12_fn2(void)\n"
+            " {\n"
+            " \tint w = r12_helper();\n"
+            f"{dline}\n"
+            " \treturn w;\n"
+            " }\n",
+            encoding="utf-8",
+        )
+        m_dh = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": f"T1-R12-{dtag}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/r12_{dtag}.patch",
+                    "patch_sha256": hashlib.sha256(pf_dh.read_bytes()).hexdigest(),
+                    "files": ["net/ipv4/r12_demo.c"],
+                    "enabled": True,
+                }
+            ],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r12-test",
+        )
+        run_3mode(dtag, m_dh, expect_fail=True)
+
+    # === 18F. Positive anchors: legal synthetic business patch + real 161 patches + 2 Tier 0 .c (all 3 modes 0/0/0 PASS) ===
+    pf_pos_c = repo / "patches/r12_pos_demo.patch"
+    pf_pos_c.write_text(
+        "diff --git a/net/ipv4/r12_demo.c b/net/ipv4/r12_demo.c\n"
+        "--- a/net/ipv4/r12_demo.c\n"
+        "+++ b/net/ipv4/r12_demo.c\n"
+        "@@ -1,8 +1,11 @@\n"
+        " #include <linux/io.h>\n"
+        " #include <linux/module.h>\n"
+        "+#include <net/inet_ecn.h>\n"
+        "+#define BT10_SAFE_R12_VAL 7\n"
+        " #define BT10_LOCAL_EXP_MACRO(fn) void fn(void) {} EXPORT_SYMBOL(fn)\n"
+        " BT10_LOCAL_EXP_MACRO(r12_orig_exp);\n"
+        " static int r12_helper(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\tconst char *ok_url = \"https://example.org/v1.2\";\n"
+        "+\treturn ok_url[0] + BT10_SAFE_R12_VAL;\n"
+        " }\n",
+        encoding="utf-8",
+    )
+    pf_pos_kb = repo / "patches/r12_pos_kb.patch"
+    pf_pos_kb.write_text(
+        "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+        "--- a/net/ipv4/Kconfig\n"
+        "+++ b/net/ipv4/Kconfig\n"
+        "@@ -5,4 +5,10 @@\n"
+        " \tCDG congestion control.\n"
+        " \n"
+        "+config TCP_CONG_BBR3\n"
+        "+\ttristate \"BBRv3 TCP\"\n"
+        "+\tdefault m\n"
+        "+\t---help---\n"
+        "+\tBBRv3 module coexisting with BBRv1 (TCP_CONG_BBR).\n"
+        "+\n"
+        " config TCP_CONG_BBR\n"
+        " \ttristate \"BBR TCP\"\n"
+        "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+        "--- a/net/ipv4/Makefile\n"
+        "+++ b/net/ipv4/Makefile\n"
+        "@@ -1,3 +1,5 @@\n"
+        " obj-y := tcp.o tcp_cong.o\n"
+        " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+# BBRv3 module mount (net/ipv4)\n"
+        "+obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        encoding="utf-8",
+    )
+    m_pos_r12 = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R12-POS-DEMO",
+                "group": "tier1-lts",
+                "patch_file": "patches/r12_pos_demo.patch",
+                "patch_sha256": hashlib.sha256(pf_pos_c.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/r12_demo.c"],
+                "enabled": True,
+            },
+            {
+                "id": "T0-0402",
+                "group": "tier0-cc",
+                "patch_file": "patches/r12_pos_kb.patch",
+                "patch_sha256": hashlib.sha256(pf_pos_kb.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/Kconfig", "net/ipv4/Makefile"],
+                "enabled": True,
+                "allow_kbuild_wiring": True,
+            },
+        ],
+        tier0_entries=[bbr3_tier0_entry()],
+        kpatch_tag="bt10-r12-pos",
+    )
+    kd_pos_r12 = run_3mode("pos_r12_all", m_pos_r12, expect_fail=False)
+    assert "BT10_SAFE_R12_VAL" in (kd_pos_r12 / "net/ipv4/r12_demo.c").read_text(encoding="utf-8")
+    assert "CONFIG_TCP_CONG_BBR3" in (kd_pos_r12 / "net/ipv4/Makefile").read_text(encoding="utf-8")
+    assert "config TCP_CONG_BBR3" in (kd_pos_r12 / "net/ipv4/Kconfig").read_text(encoding="utf-8")
+
+    # Real 161 patches + 2 Tier 0 .c sources in ALL THREE MODES (0/0/0 PASS)
+    r_real_v = sp.run([sys.executable, str(applier_path), "--verify-manifest-only"], capture_output=True, text=True)
+    assert r_real_v.returncode == 0, f"Real repo --verify-manifest-only failed: {r_real_v.stderr}"
+    real_v_sum = json.loads(r_real_v.stdout)
+    assert real_v_sum["status"] == "PASS" and real_v_sum["total_patches"] == 161 and real_v_sum["tier0_sources_verified"] == 2
+
+    kprefix = "asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19"
+    real_touched = sorted({f for p in base_manifest["patches"] for f in p["files"]} | {"Makefile"})
+    tar_bytes = sp.check_output(
+        ["git", "-C", str(ROOT), "archive", "--format=tar", "HEAD", "--"]
+        + [f"{kprefix}/{rel}" for rel in real_touched]
+    )
+    import io
+    import tarfile
+
+    real_kdir = work / "r12_real_kdir_161"
+    real_kdir.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for mem in tf.getmembers():
+            if not mem.isfile():
+                continue
+            rel = mem.name[len(kprefix) + 1 :]
+            dst = real_kdir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(tf.extractfile(mem).read())
+
+    r_real_c = sp.run([sys.executable, str(applier_path), "--kernel-dir", str(real_kdir), "--check-only"], capture_output=True, text=True)
+    assert r_real_c.returncode == 0, f"Real repo --check-only failed: {r_real_c.stderr}"
+    r_real_a = sp.run([sys.executable, str(applier_path), "--kernel-dir", str(real_kdir)], capture_output=True, text=True)
+    assert r_real_a.returncode == 0, f"Real repo apply failed: {r_real_a.stderr}"
+    real_a_sum = json.loads(r_real_a.stdout)
+    assert real_a_sum["status"] == "PASS" and real_a_sum["applied_patches"] == 161 and real_a_sum["tier0_sources_copied"] == 2
+
+    print(
+        f"[PASS] 18. Stage R12-BE final static boundary closure "
+        f"(Makefile zero-Tab/zero-$/zero-0ctx/tier0-dir, Kconfig boundary+<HELP>+default-n|m+whole-file block conservation, "
+        f"existing asm(...) freeze+GAS strlits, #include deletion/pp-stack conservation, "
+        f"full-tree 45,531 .c+.h closure {len(all_banned_r12)} synced bare words + dynamic local export macro conservation: "
+        f"{r12_neg_vectors}/{r12_neg_vectors} 3-mode vectors = {r12_neg_vectors * 3}/{r12_neg_vectors * 3} runs + "
+        f"2 whole-file 2-mode backstops blocked with 0 Tracebacks + {r12_pos_vectors} synthetic & real 161+2 3-mode 0/0/0 PASS)"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -7593,6 +8726,7 @@ def main():
         test_r9_phase3_multiline_comment_header_paste_and_closed_define_guards(work)
         test_r10_phase2_single_splice_pp_whitelist_asm_wrappers_and_guard_macros(work)
         test_r11_five_channel_pure_positive_whitelists(work)
+        test_r12_kbuild_boundaries_existing_asm_include_conservation_and_c_local_export_macros(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 

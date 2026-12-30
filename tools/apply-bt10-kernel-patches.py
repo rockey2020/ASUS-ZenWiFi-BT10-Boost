@@ -31,6 +31,9 @@ KC_TYPE_TITLE_SET = frozenset(
 KC_DEPENDS_CHAR_SET = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_!|&() \t"
 )
+MK_COMMENT_CHAR_SET = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 _.,:/()-"
+)
 SAFE_TEST_DEFINE_PREFIXES = (
     "BT10_SAMPLE_", "BT10_TEST_", "BT10_POS_", "BT10_ANCHOR_", "BT10_SAFE_",
 )
@@ -145,7 +148,23 @@ _LAZY_RE_SPECS = {
         r"^[ \t]*#[ \t]*(?:define|undef)[ \t]+[A-Za-z0-9_]*(?:EXPORT|SYMBOL|KSYMTAB|KSTRTAB|KCRCTAB|CRC_SYMBOL|DISABLE_EXPORTS)",
         re.ASCII | re.IGNORECASE | re.M,
     ),
+    "GAS_DIRECTIVE_IN_STRLIT": (
+        r'''(?:^|[\s;:"'])\.(?:pushsection|popsection|section|previous|subsection|macro|endm|exitm|globl|global|weak|extern|asciz|ascii|string|byte|short|word|long|quad|octa|inst|hword|incbin|altmacro|noaltmacro|irp|irpc|rept|endr|symver|set|equ|equiv|eqv|type|size|comm|lcomm|balign|p2align|align|org|space|skip|fill|zero)\b|\\\(\)''',
+        re.ASCII | re.IGNORECASE,
+    ),
+    "C_STRLIT_SEQ": (
+        r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"(?:\s*"[^"\\\n]*(?:\\.[^"\\\n]*)*")*',
+        re.ASCII,
+    ),
+    "ASM_QUAL_OPEN": (
+        r"^(?:\s+(?:__volatile__|volatile|goto|__inline__|inline))*\s*\(",
+        re.ASCII,
+    ),
 }
+KC_TOPLEVEL_KW_SET = frozenset({
+    "config", "menuconfig", "choice", "endchoice", "menu", "endmenu", "if", "endif", "comment",
+})
+KC_TOPLEVEL_CLOSE_KW_SET = frozenset({"endchoice", "endmenu", "endif", "comment"})
 _LAZY_RE_CACHE: Dict[str, re.Pattern] = {}
 
 
@@ -250,10 +269,69 @@ BARE_SECTION_WRAPPER_WORDS = tuple((
     "module_serdev_device_driver module_serio_driver module_slim_driver "
     "module_snd_seq_driver module_spmi_driver module_sunxi_rsb_driver "
     "module_typec_altmode_driver module_ulpi_driver "
-    "module_w1_family module_wmi_driver"
+    "module_w1_family module_wmi_driver "
+    # R12 full-tree (45,531 .c + .h) section/syscall/trace/nokprobe multi-hop closure (+139)
+    "COMPAT_SYSCALL_DEFINE0 COND_SYSCALL COND_SYSCALL_COMPAT DEFINE_AGF_EVENT "
+    "DEFINE_AG_BTREE_LOOKUP_EVENT DEFINE_AG_ERROR_EVENT DEFINE_AG_EVENT DEFINE_AG_EXTENT_EVENT "
+    "DEFINE_AG_RESV_EVENT DEFINE_AIL_EVENT DEFINE_ALLOC_EVENT DEFINE_ATTR_EVENT "
+    "DEFINE_ATTR_LIST_EVENT DEFINE_BINDER_FUNCTION_RETURN_EVENT DEFINE_BINDER_LOCK_EVENT "
+    "DEFINE_BMAP_EVENT DEFINE_BTREE_CUR_EVENT DEFINE_BUF_EVENT DEFINE_BUF_FLAGS_EVENT "
+    "DEFINE_BUF_ITEM_EVENT DEFINE_BUNDLE_EVENT DEFINE_BUSY_EVENT DEFINE_CONNECTION_EVENT "
+    "DEFINE_DA_EVENT DEFINE_DEFER_ERROR_EVENT DEFINE_DEFER_EVENT DEFINE_DEFER_PENDING_EVENT "
+    "DEFINE_DIR2_EVENT DEFINE_DIR2_SPACE_EVENT DEFINE_DISCARD_EVENT DEFINE_DOUBLE_IO_EVENT "
+    "DEFINE_DQUOT_EVENT DEFINE_FILESTREAM_EVENT DEFINE_HD_EVENT DEFINE_INODE_ERROR_EVENT "
+    "DEFINE_INODE_EVENT DEFINE_INODE_IREC_EVENT DEFINE_INTERFACE_EVENT DEFINE_IOMAP_EVENT "
+    "DEFINE_IREF_EVENT DEFINE_IRQ_VECTOR_ACTIVATE_EVENT DEFINE_IRQ_VECTOR_EVENT "
+    "DEFINE_IRQ_VECTOR_MOD_EVENT DEFINE_IRQ_VECTOR_RESERVE_EVENT DEFINE_ITRUNC_EVENT "
+    "DEFINE_LOCK_EVENT DEFINE_LOGGRANT_EVENT DEFINE_LOG_ITEM_EVENT "
+    "DEFINE_MAP_EXTENT_DEFERRED_EVENT DEFINE_MESSAGE_EVENT DEFINE_MODULE_EVENT "
+    "DEFINE_NAMESPACE_EVENT DEFINE_NFS4_CLIENTID_EVENT DEFINE_NFS4_COMMIT_EVENT "
+    "DEFINE_NFS4_GETATTR_EVENT DEFINE_NFS4_IDMAP_EVENT DEFINE_NFS4_INODE_CALLBACK_EVENT "
+    "DEFINE_NFS4_INODE_EVENT DEFINE_NFS4_INODE_STATEID_CALLBACK_EVENT "
+    "DEFINE_NFS4_INODE_STATEID_EVENT DEFINE_NFS4_LOCK_EVENT DEFINE_NFS4_LOOKUP_EVENT "
+    "DEFINE_NFS4_OPEN_EVENT DEFINE_NFS4_READ_EVENT DEFINE_NFS4_SET_DELEGATION_EVENT "
+    "DEFINE_NFS4_TEST_STATEID_EVENT DEFINE_NFS4_WRITE_EVENT DEFINE_NFSD_ERR_EVENT "
+    "DEFINE_NFSD_IO_EVENT DEFINE_NFS_DIRECTORY_EVENT DEFINE_NFS_DIRECTORY_EVENT_DONE "
+    "DEFINE_NFS_INODE_EVENT DEFINE_NFS_INODE_EVENT_DONE DEFINE_NFS_LOOKUP_EVENT "
+    "DEFINE_NFS_LOOKUP_EVENT_DONE DEFINE_NFS_RENAME_EVENT DEFINE_NFS_RENAME_EVENT_DONE "
+    "DEFINE_OCFS2_BTREE_EVENT DEFINE_OCFS2_GET_BLOCK_EVENT DEFINE_OCFS2_INT_EVENT "
+    "DEFINE_OCFS2_INT_INT_EVENT DEFINE_OCFS2_POINTER_EVENT DEFINE_OCFS2_REFCOUNT_TREE_OPS_EVENT "
+    "DEFINE_OCFS2_STRING_EVENT DEFINE_OCFS2_TRUNCATE_LOG_OPS_EVENT DEFINE_OCFS2_UINT_EVENT "
+    "DEFINE_OCFS2_UINT_INT_EVENT DEFINE_OCFS2_UINT_UINT_EVENT DEFINE_OCFS2_UINT_UINT_UINT_EVENT "
+    "DEFINE_OCFS2_ULL_EVENT DEFINE_OCFS2_ULL_INT_EVENT DEFINE_OCFS2_ULL_INT_INT_INT_EVENT "
+    "DEFINE_OCFS2_ULL_UINT_EVENT DEFINE_OCFS2_ULL_UINT_UINT_EVENT "
+    "DEFINE_OCFS2_ULL_UINT_UINT_UINT_EVENT DEFINE_OCFS2_ULL_ULL_EVENT "
+    "DEFINE_OCFS2_ULL_ULL_UINT_EVENT DEFINE_OCFS2_ULL_ULL_UINT_UINT_EVENT "
+    "DEFINE_OCFS2_ULL_ULL_ULL_EVENT DEFINE_OCFS2_XATTR_FIND_EVENT DEFINE_OPERATION_EVENT "
+    "DEFINE_PAGE_EVENT DEFINE_PAGE_FAULT_EVENT DEFINE_PERAG_REF_EVENT "
+    "DEFINE_PHYS_EXTENT_DEFERRED_EVENT DEFINE_READPAGE_EVENT "
+    "DEFINE_REFCOUNT_DOUBLE_EXTENT_AT_EVENT DEFINE_REFCOUNT_DOUBLE_EXTENT_EVENT "
+    "DEFINE_REFCOUNT_EXTENT_AT_EVENT DEFINE_REFCOUNT_EXTENT_EVENT "
+    "DEFINE_REFCOUNT_TRIPLE_EXTENT_EVENT DEFINE_REPAIR_EXTENT_EVENT DEFINE_REPAIR_RMAP_EVENT "
+    "DEFINE_RESCHED_IPI_EVENT DEFINE_RMAPBT_EVENT DEFINE_RMAP_EVENT DEFINE_RW_EVENT "
+    "DEFINE_SCRUB_BLOCK_ERROR_EVENT DEFINE_SCRUB_EVENT DEFINE_SCRUB_FBLOCK_ERROR_EVENT "
+    "DEFINE_SCRUB_INO_ERROR_EVENT DEFINE_SCRUB_SBTREE_EVENT DEFINE_SIMPLE_IO_EVENT "
+    "DEFINE_SMB3_CMD_DONE_EVENT DEFINE_SMB3_CMD_ERR_EVENT DEFINE_SMB3_ENTER_EXIT_EVENT "
+    "DEFINE_SMB3_EXIT_ERR_EVENT DEFINE_SMB3_FD_ERR_EVENT DEFINE_SMB3_INF_ERR_EVENT "
+    "DEFINE_SMB3_MID_EVENT DEFINE_SMB3_OPEN_DONE_EVENT DEFINE_SMB3_OPEN_ERR_EVENT "
+    "DEFINE_SMB3_RECONNECT_EVENT DEFINE_SMB3_RW_DONE_EVENT DEFINE_SMB3_RW_ERR_EVENT "
+    "DEFINE_STATEID_EVENT DEFINE_SWAPEXT_EVENT DEFINE_TRANS_EVENT NOKPROBE_SYMBOL"
 ).split())
-# Exhaustive Linux 4.19.294 (19,136 .h) + bcmkernel (76 .h) inline asm template /
-# symbol rename / coprocessor / export wrapper macro fixed-point closure.
+# Exhaustive Linux 4.19.294 (26,252 .c + 19,136 .h) + bcmkernel (67 .c + 76 .h) = 45,531 files
+# file-local & cross-tree EXPORT_SYMBOL* generator macro multi-hop fixed-point closure (+51).
+BARE_FILE_LOCAL_EXPORT_GEN_WORDS = tuple((
+    "ATOMIC64_DECL ATOMIC64_DECL_ONE ATOMIC64_EXPORT ATOMIC64_FETCH_OPS ATOMIC_FETCH_OPS "
+    "BPF_TRACE_DEFN_x DECLARE_ACPI_FWNODE_OPS DECLARE_EXPORT DEFINE_ASAN_LOAD_STORE "
+    "DEFINE_ASAN_REPORT_LOAD DEFINE_ASAN_REPORT_STORE DEFINE_ASAN_SET_SHADOW "
+    "DEFINE_BATCHED_ENTROPY I_0 I_s3s1s2 I_u1 I_u1s2 I_u1u2 I_u1u2s3 I_u1u2u3 I_u2s3u1 I_u2u1 "
+    "I_u2u1msb32msb3 I_u2u1msb32u3 I_u2u1msbdu3 I_u2u1msbu3 I_u2u1s3 I_u2u1u3 I_u3u1u2 I_u3u2u1 "
+    "LV1_CALL MPC8XXX_SPI_RX_BUF MPC8XXX_SPI_TX_BUF PCI_PORT_IN PCI_PORT_OUT PCI_USER_READ_CONFIG "
+    "PCI_USER_WRITE_CONFIG RODATA RO_DATA RO_DATA_SECTION STANDARD_PARAM_DEF SUBSYS VBG_LOG "
+    "__CMPXCHG_CASE __CMPXCHG_DBL define_dev_printk_level define_fbtft_write_reg "
+    "define_netdev_printk_level kstrto_from_user lm3533_ctrlbank_get lm3533_ctrlbank_set"
+).split())
+# Exhaustive Linux 4.19.294 + bcmkernel (45,531 .c + .h) inline asm template /
+# symbol rename / coprocessor / export wrapper macro multi-hop fixed-point closure.
 BARE_ASM_EXPORT_WRAPPER_WORDS = tuple((
     "asm_volatile_goto _BUG_FLAGS ALIAS_MV define_machine nfit_test_watermark "
     "COMMENT DEFINE BLANK OFFSET __RENAME SYSCALL_ALIAS cond_syscall "
@@ -284,8 +362,162 @@ BARE_ASM_EXPORT_WRAPPER_WORDS = tuple((
     "FKB_FN nbuff_flush_dcache_area nbuff_inval_dcache_range "
     "__cpuc_flush_line __cpuc_clean_line __cpuc_inv_line "
     "__cond_export_sym_1 EXPORT_WEXT_HANDLER __LL_SC_EXPORT "
-    "rshift_rhlc mfspr mtspr SET_XMM __GEN_RMWcc __raw_cmpxchg membar_safe"
-).split())
+    "rshift_rhlc mfspr mtspr SET_XMM __GEN_RMWcc __raw_cmpxchg membar_safe "
+    # R12 full-tree (45,531 .c + .h) cross-arch parameterized inline-asm / GAS template closure (+877)
+    "AARCH64_DBG_READ AARCH64_DBG_WRITE ALTERNATIVE ALTERNATIVE_2 ALTERNATIVE_CB ALTINSTR_ENTRY "
+    "ALTINSTR_REPLACEMENT ARM ARM64_LSE_ATOMIC_INSN ASM_BUG_FLAGS ASM_EXCEPTIONTABLE_ENTRY "
+    "ASM_EXCEPTIONTABLE_ENTRY_EFAULT ASM_FTR_IF ASM_FTR_IFCLR ASM_FTR_IFSET ASM_MFF "
+    "ASM_MMU_FTR_IF ASM_MMU_FTR_IFCLR ASM_MMU_FTR_IFSET ASM_MTF ATOMIC64_FETCH_OP_AND "
+    "ATOMIC64_FETCH_OP_RELAXED ATOMIC64_FETCH_OP_SUB ATOMIC64_OP_ADD_RETURN "
+    "ATOMIC64_OP_RETURN_RELAXED ATOMIC64_OP_SUB_RETURN ATOMIC_FETCH_OP_AND "
+    "ATOMIC_FETCH_OP_RELAXED ATOMIC_FETCH_OP_SUB ATOMIC_OP_ADD_RETURN ATOMIC_OP_RETURN_RELAXED "
+    "ATOMIC_OP_SUB_RETURN BAT_SHOW_601 BAT_SHOW_603 BCM_BAR2_16M_QUIRK BFIRST BITMASK BIT_OP "
+    "BIT_OPS BUILDIO CACHE_ALL_LOOP CACHE_RANGE_LOOP_1 CACHE_RANGE_LOOP_2 CC_SET CMPXCHG_GEN "
+    "COMPAT_SYS_NI COPROCESSOR_INSTRUCTIONS_MC_MR COPROCESSOR_INSTRUCTIONS_ST_LD CRC32 CRC32C "
+    "CURRENT_THREAD_INFO CVMX_CACHE CVMX_CACHE_LCKL2 CVMX_CACHE_LTGL2I CVMX_CACHE_WBIL2 "
+    "CVMX_CACHE_WBIL2I CVMX_DONT_WRITE_BACK CVMX_PREPARE_FOR_STORE CVMX_RDHWR CVMX_RDHWRNV "
+    "DATA_PROCESSING16 DATA_PROCESSING32_DM DATA_PROCESSING32_DNM DATA_PROCESSING32_NM "
+    "DATA_PROCESSING_DM DATA_PROCESSING_DNM DATA_PROCESSING_NM DECLARE_DYN_IN DECLARE_DYN_OUT "
+    "DECLARE_IO DEFINE_BASIC_PRINT_TYPE_FUNC DEFINE_BITOP DEFINE_FETCH_bitfield "
+    "DEFINE_FETCH_deref DEFINE_FETCH_memory DEFINE_FETCH_reg DEFINE_FETCH_retval "
+    "DEFINE_FETCH_stack DEFINE_FETCH_symbol DEFINE_LOG_RECOVER_BUF_ITEM "
+    "DEFINE_LOG_RECOVER_ICREATE_ITEM DEFINE_LOG_RECOVER_INO_ITEM DEFINE_LOG_RECOVER_ITEM "
+    "DEFINE_LONGS DEFINE_OCFS2_DENTRY_OPS DEFINE_OCFS2_FILE_OPS DEFINE_TESTOP DEF_MMIO_IN_D "
+    "DEF_MMIO_IN_X DEF_MMIO_OUT_D DEF_MMIO_OUT_X DEF_NATIVE DEVICE_MASK DEVID DEVID_FIELD DV_SET "
+    "ENTRY ENTRY_CFI EXC EX_TABLE FASTOP1 FASTOP1SRC2 FASTOP1SRC2EX FASTOP2 FASTOP2CL FASTOP2R "
+    "FASTOP2W FASTOP3WCL FIRST_ENTRY FOP1E FOP1EEX FOP2E FOP3E FOP_FUNC FOP_START FPU_get_user "
+    "FPU_put_user FUNCTION_FOR32 FUNCTION_INVARIANT GEN_BINARY_RMWcc GEN_BINARY_SUFFIXED_RMWcc "
+    "GEN_READ_WB_REG_CASES GEN_UNARY_RMWcc GEN_UNARY_SUFFIXED_RMWcc GEN_WRITE_WB_REG_CASES "
+    "GET_FPEMU_CTL GET_SIGSET GET_STATUS GET_UNALIGN_CTL GET_USER GET_VAL GLOBAL_ENTRY "
+    "GPR_OFFSET_NAME GetBF H8300_GEN_BITOP H8300_GEN_TEST_BITOP HSTATE_FIELD "
+    "INSTR_LEN_SANITY_CHECK IOCTL_IN JUMP_TO_ALIGN LBZCIX LDD_USER LDS LDT LOAD_DFORM_TEST "
+    "LOAD_FLOAT_DFORM_TEST LOAD_FLOAT_XFORM_TEST LOAD_STORE LOAD_VMX_DFORM_TEST "
+    "LOAD_VMX_XFORM_TEST LOAD_VSX_DFORM_TEST LOAD_VSX_XFORM_TEST LOAD_XFORM_TEST LXVD2X "
+    "LXVD2X_ROT MAC_ESP_PDMA_LOOP MAC_ESP_PIO_FILL MAC_ESP_PIO_LOOP MASKEXPAND MFTMR MFVRD "
+    "MOVE_16_WORDS MOVE_BYTE MOVE_WORD MRC MTTMR MTVRD MaskAndSetBF NATIVE_LABEL NEW_AUX_ENT "
+    "OLDINSTR OLDINSTR_2 OLDINSTR_PADDING PARALLEL_ADD_SUB PBUS_Mask PCRTC_Mask PDAC_Mask "
+    "PDMA_Mask PERCPU_OP PEXTDEV_Mask PFB_Mask PFIFO_Mask PGRAPH_Mask PMC_Mask PPC405_ERR77 "
+    "PPC_ADD PPC_ADDI PPC_ADDIS PPC_AND PPC_ANDI PPC_AND_DOT PPC_BPF_LDARX PPC_BPF_LL "
+    "PPC_BPF_LOAD_CPU PPC_BPF_LWARX PPC_BPF_STDCX PPC_BPF_STL PPC_BPF_STLU PPC_BPF_STWCX PPC_CMPD "
+    "PPC_CMPDI PPC_CMPLD PPC_CMPLDI PPC_CMPLW PPC_CMPLWI PPC_CMPW PPC_CMPWI PPC_COPY PPC_DARN "
+    "PPC_DCBAL PPC_DCBZL PPC_DIVDU PPC_DIVWU PPC_ERATILX PPC_ERATIVAX PPC_ERATRE PPC_ERATSX "
+    "PPC_ERATSX_DOT PPC_ERATWE PPC_EXTSW PPC_FUNC_ADDR PPC_ICBT PPC_ICSWEPX PPC_ICSWX PPC_LBZ "
+    "PPC_LBZ_OFFS PPC_LD PPC_LDARX PPC_LDBRX PPC_LDX PPC_LD_OFFS PPC_LHBRX PPC_LHBRX_OFFS PPC_LHZ "
+    "PPC_LHZ_OFFS PPC_LI PPC_LI32 PPC_LI64 PPC_LIS PPC_LLARX PPC_LL_OFFS PPC_LQARX PPC_LWARX "
+    "PPC_LWZ PPC_LWZ_OFFS PPC_MFBHRBE PPC_MR PPC_MSGCLR PPC_MSGCLRP PPC_MSGSND PPC_MSGSNDP "
+    "PPC_MTCTR PPC_MTLR PPC_MULD PPC_MULHWU PPC_MULI PPC_MULW PPC_NEG PPC_NTOHS_OFFS PPC_OR "
+    "PPC_ORI PPC_ORIS PPC_PASTE PPC_POPCNTB PPC_POPCNTD PPC_POPCNTW PPC_RLDICL PPC_RLDICR "
+    "PPC_RLWIMI PPC_RLWINM PPC_SLBFEE_DOT PPC_SLBIA PPC_SLD PPC_SLDI PPC_SLW PPC_SLWI PPC_SRAD "
+    "PPC_SRADI PPC_SRD PPC_SRDI PPC_SRW PPC_SRWI PPC_STB PPC_STD PPC_STDU PPC_STDX PPC_STH "
+    "PPC_STQCX PPC_STW PPC_STWU PPC_SUB PPC_TLBIE PPC_TLBIEL PPC_TLBIE_5 PPC_TLBILX "
+    "PPC_TLBILX_ALL PPC_TLBILX_PID PPC_TLBILX_VA PPC_TLBIVAX PPC_TLBSRX_DOT PPC_WAIT PPC_XOR "
+    "PPC_XORI PPC_XORIS PRAMDAC_Mask PRAMFC_Mask PRAM_Mask PRM_Mask PROG PTIMER_Mask PUT_SIGSET "
+    "PUT_USER PV_CALLEE_SAVE_REGS_THUNK PV_THUNK_NAME READ_WB_REG_CASE RELOAD_SEG RESERVE_BRK "
+    "RESERVE_BRK_ARRAY REST_16VSRS REST_2VSRS REST_32VSRS REST_4VSRS REST_8VSRS REST_VSR "
+    "RISCV_FENCE RMON_UPDATE RSR RSR_CCOMPARE SAVE_16VSRS SAVE_2VSRS SAVE_32VSRS SAVE_4VSRS "
+    "SAVE_8VSRS SAVE_VSR SET_ABS SET_LOW_TERMIOS_BITS SET_PSTATE_PAN SET_PSTATE_SSBS "
+    "SET_PSTATE_UAO SHARED_SPRNG_WRAPPER SHIFTS32 SINGLE_LOAD SINGLE_STORE SPRNG_WRAPPER "
+    "SPRNG_WRAPPER_GET SPRNG_WRAPPER_SET STACK_PT_REGS_OFFSET STBCIX STD_USER STOP_SPR "
+    "STORE_DFORM_TEST STORE_FLOAT_DFORM_TEST STORE_FLOAT_XFORM_TEST STORE_VMX_DFORM_TEST "
+    "STORE_VMX_XFORM_TEST STORE_VSX_DFORM_TEST STORE_VSX_XFORM_TEST STORE_XFORM_TEST STR STS STT "
+    "STXVD2X STXVD2X_ROT SVCPU_FIELD SWITCHTEC_QUIRK SYSFS_PMCSETUP SYSFS_SPRSETUP SYSNR SYS_NI "
+    "SetBitField TABORT TEST TESTCASE_START TEST_ARM_TO_THUMB_INTERWORK_P "
+    "TEST_ARM_TO_THUMB_INTERWORK_R TEST_BB TEST_BB_R TEST_BB_X TEST_BF TEST_BF_P TEST_BF_R "
+    "TEST_BF_RR TEST_BF_RX TEST_BF_X TEST_COPROCESSOR TEST_IT TEST_ITBLOCK TEST_LD TEST_LDARX "
+    "TEST_LFDX TEST_LFSX TEST_LVX TEST_LWZ TEST_LWZX TEST_LXVD2X TEST_N_BIT_OP TEST_P TEST_POPPC "
+    "TEST_PR TEST_PRR TEST_R TEST_RMASKED TEST_RP TEST_RPR TEST_RR TEST_RRP TEST_RRR TEST_RRRR "
+    "TEST_RRX TEST_RX TEST_STD TEST_STDCX TEST_STFDX TEST_STFSX TEST_STVX TEST_STXVD2X "
+    "TEST_SUPPORTED TEST_THUMB_TO_ARM_INTERWORK_P TEST_UNSUPPORTED TEST_X THUMB TMRN TRECLAIM "
+    "VCMPEQUB_RC VCMPEQUD_RC VDSO_AUX_ENT VPERMXOR VPMSUMD VPMSUMW VSX_XX1 WEAK WRITE_WB_REG_CASE "
+    "WSR WSR_CCOMPARE XSTATE_OP XSTR XVCPSGNDP XXLOR XXSWAPD ZORRO_ESP_PIO_FILL "
+    "ZORRO_ESP_PIO_LOOP _ALTERNATIVE_CFG _ASM_EXTABLE_EX _ASM_EXTABLE_FAULT _ASM_EXTABLE_HANDLE "
+    "_ASM_EXTABLE_REFCOUNT _ASM_INSN32_IF_MM _ASM_INSN_IF_MIPS _ASM_MACRO_0 _ASM_MACRO_2R "
+    "_ASM_MACRO_2R_1S _ASM_MACRO_3R _ASM_MACRO_CRC32 _BUGVERBOSE_LOCATION _CRC32 "
+    "_DATA_PROCESSING32_DM _DATA_PROCESSING32_DNM _DATA_PROCESSING_DM _DATA_PROCESSING_DNM "
+    "_LoadHW _LoadHWU _LoadW _LoadWU _StoreHW _StoreW __ALTERNATIVE_CFG __ALTERNATIVE_CFG_CB "
+    "__AMO __ASM_SIZE __ATOMIC64_OP __ATOMIC64_OPS __ATOMIC_CONST_OP __ATOMIC_CONST_OPS "
+    "__ATOMIC_OP __ATOMIC_OPS __BUGVERBOSE_LOCATION __BUG_ENTRY __BUG_FLAGS __BUG_REL "
+    "__BUILD_EVA_INSN __BUILD_MSA_CTL_REG __CALL_PAL_R0 __CALL_PAL_RW1 __CALL_PAL_RW2 "
+    "__CALL_PAL_W1 __CALL_PAL_W2 __CMPWAIT_CASE __DEC_PROM_O32 __GET_DW __IA32_COMPAT_SYS_STUBx "
+    "__IA32_SYS_STUBx __INSTR_BSWAP __LL_SC_ATOMIC __LL_SC_ATOMIC64 __LL_SC_CALL __LL_SC_CMPXCHG "
+    "__LL_SC_CMPXCHG_DBL __LL_SC_PREFIX __MODULE_JAL __OLDINSTR __PPC_EH __PPC_RA __PPC_RA0 "
+    "__PPC_RB __PPC_RS __PPC_RT __PROM_O32 __PUT_DW __PVOP_CALL __PVOP_CALLEESAVE __PVOP_VCALL "
+    "__PVOP_VCALLEESAVE __SET_ABS __SYSFS_SPRSETUP_READ_WRITE __TLBI_0 __TLBI_1 __TLBI_N "
+    "__WARN_FLAGS __X32_COMPAT_SYS_STUBx __XCHG_CASE ___PPC_RA ___PPC_RB ___PPC_RS ___PPC_RT "
+    "____PVOP_CALL ____PVOP_VCALL ____constant_copy_from_user_asm ____down_read ____down_write "
+    "___asm_opcode_identity16 ___asm_opcode_identity32 ___asm_opcode_swab16 ___asm_opcode_swab32 "
+    "___asm_opcode_thumb32_compose ___asm_opcode_thumb32_first ___asm_opcode_thumb32_second "
+    "___asm_opcode_to_mem_arm ___asm_opcode_to_mem_thumb16 ___cond_export_sym "
+    "___constant_copy_from_user_asm ___constraints ___count_args ___opcode_identity16 "
+    "___opcode_identity32 ___opcode_swab16 ___opcode_swab32 __arc_get_user_one __arc_put_user_one "
+    "__asmeq __cacheop_user_asmx __cmpxchg_asm __cmpxchg_double __cmpxchg_user __cond_export_sym "
+    "__constant_copy_from_user_asm __constant_copy_to_user_asm __constraints __count_args "
+    "__define_machine_initcall __do_in_asm __do_out_asm __fsl_a008585_read_reg "
+    "__fsl_read_rio_config __futex_atomic_ex_table __futex_atomic_op1 __futex_atomic_op2 "
+    "__futex_cas_op __get16_unaligned_check __get32_unaligned_check __get8_unaligned_check "
+    "__get_data_asm __get_data_asm_ll32 __get_dbe_asm __get_kernel_common __get_user_8 "
+    "__get_user_allowed __get_user_asm2 __get_user_asm_ex __get_user_asm_nozero "
+    "__get_user_asm_u64 __get_user_asmx __get_user_check __get_user_common __get_user_err "
+    "__get_user_error __get_user_internal __get_user_nocheck __get_user_size "
+    "__get_user_size_allowed __hfi1_trace_def __hisi_161010101_read_reg __invoke_copy_from "
+    "__invoke_copy_to __kvm_at __loadsegment_simple __mem_to_opcode_arm __mem_to_opcode_thumb16 "
+    "__mtmsrd __op_bit __op_bit_ord __opcode_thumb32_compose __opcode_thumb32_first "
+    "__opcode_thumb32_second __opcode_to_mem_arm __opcode_to_mem_thumb16 __percpu_arg "
+    "__put16_unaligned_check __put32_unaligned_check __put_data_asm __put_data_asm_ll32 "
+    "__put_dbe_asm __put_user_8 __put_user_allowed __put_user_asm2 __put_user_asm_ex "
+    "__put_user_asm_u64 __put_user_asmx __put_user_err __put_user_error __put_user_internal "
+    "__put_user_nocheck __put_user_size __put_user_size_allowed __put_user_x __raw_try_cmpxchg "
+    "__read_32bit_c0_ctrl_register __read_32bit_c2_register __read_32bit_gc0_register "
+    "__read_64bit_c2_register __read_64bit_c2_split __read_64bit_gc0_register "
+    "__read_ulong_gc0_register __readx_32bit_c0_register __stringify_in_c __sun50i_a64_read_reg "
+    "__test_and_op_bit __test_and_op_bit_ord __tlbi __tlbi_user __tsi108_read_pci_config "
+    "__uaccess_disable __uaccess_enable __user_cache_maint __user_swpX_asm __user_swp_asm "
+    "__user_swpb_asm __write_32bit_c0_ctrl_register __write_32bit_c0_register "
+    "__write_32bit_c2_register __write_32bit_gc0_register __write_64bit_c0_register "
+    "__write_64bit_c0_split __write_64bit_c2_register __write_64bit_c2_split "
+    "__write_64bit_gc0_register __write_ulong_c0_register __write_ulong_gc0_register "
+    "__writex_32bit_c0_register __xadd __xchg_asm __xchg_op _paravirt_alt "
+    "_read_32bit_cp1_register _write_32bit_cp1_register alt_max_short alt_rlen alternative "
+    "alternative_2 alternative_call alternative_call_2 alternative_input alternative_input_2 "
+    "alternative_io altinstr_len and_creg arch_this_cpu_add arch_this_cpu_add_return "
+    "arch_this_cpu_to_op arch_timer_reg_read_stable asm_safe assign_in_user assign_in_user_cast "
+    "b_altinstr b_replacement build_mmio_read build_mmio_write builtin_mips_cdmm_driver cff "
+    "cmpxchg_double_local convert_in_user csr_clear csr_read csr_read_clear csr_read_set csr_set "
+    "csr_swap csr_write ctf e_altinstr e_replacement emu_cmp_ril emu_load_ril emu_store_ril "
+    "exynos_v7_exit_coherency_flush f64reg fmrx fmxr get_creg get_single_pvr get_sr get_user_cast "
+    "get_user_seg hyp_alternate_select kernel_insn kernel_ld kernel_ll kernel_sc kernel_sd "
+    "kernel_termios_to_user_termio kernel_termios_to_user_termios "
+    "kernel_termios_to_user_termios_1 lazy_load_gs loadsegment loadsegment_ds loadsegment_es "
+    "loadsegment_fs machine_arch_initcall machine_arch_initcall_sync machine_core_initcall "
+    "machine_core_initcall_sync machine_device_initcall machine_device_initcall_sync "
+    "machine_early_initcall machine_fs_initcall machine_fs_initcall_sync machine_late_initcall "
+    "machine_late_initcall_sync machine_postcore_initcall machine_postcore_initcall_sync "
+    "machine_rootfs_initcall machine_subsys_initcall machine_subsys_initcall_sync mfctl mfpmr "
+    "mfsp mftc0 mftgpr mftmr mftr module_comedi_driver module_comedi_pci_driver "
+    "module_comedi_pcmcia_driver module_comedi_usb_driver module_gbphy_driver "
+    "module_greybus_driver module_hda_codec_driver module_mips_cdmm_driver module_spk_synth "
+    "module_usb_stor_driver module_vfio_reset_handler module_vop_driver mtpmr mttc0 mttgpr mttmr "
+    "mttr nlm_read_c2_bucksize nlm_read_c2_cc0 nlm_read_c2_cc1 nlm_read_c2_cc10 nlm_read_c2_cc11 "
+    "nlm_read_c2_cc12 nlm_read_c2_cc13 nlm_read_c2_cc14 nlm_read_c2_cc15 nlm_read_c2_cc2 "
+    "nlm_read_c2_cc3 nlm_read_c2_cc4 nlm_read_c2_cc5 nlm_read_c2_cc6 nlm_read_c2_cc7 "
+    "nlm_read_c2_cc8 nlm_read_c2_cc9 nlm_write_c2_bucksize nlm_write_c2_cc0 nlm_write_c2_cc1 "
+    "nlm_write_c2_cc10 nlm_write_c2_cc11 nlm_write_c2_cc12 nlm_write_c2_cc13 nlm_write_c2_cc14 "
+    "nlm_write_c2_cc15 nlm_write_c2_cc2 nlm_write_c2_cc3 nlm_write_c2_cc4 nlm_write_c2_cc5 "
+    "nlm_write_c2_cc6 nlm_write_c2_cc7 nlm_write_c2_cc8 nlm_write_c2_cc9 nops oldinstr_pad_len "
+    "or_creg paravirt_alt percpu_from_op percpu_stable_op percpu_to_op percpu_unary_op popb popl "
+    "popw pushb pushl pushw put_user_force read_32bit_cp1_register read_debug read_gicreg "
+    "read_octeon_64bit_hash_dword read_octeon_64bit_hash_sha512 read_sysreg_case read_sysreg_el1 "
+    "read_sysreg_el2 read_sysreg_elx read_user_wptr restore_debug safe_load safe_store save_debug "
+    "save_static_function savesegment set_creg set_sr set_user_gs set_user_seg stringify_in_c "
+    "syscall_enter sysreg_clear_set test_illegal test_legit this_cpu_cmpxchg_double_8 user_cache "
+    "user_insn user_lb user_lbu user_ld user_lh user_ll user_lw user_lwl user_lwr user_sb user_sc "
+    "user_sd user_sh user_sw user_swl user_swr user_termio_to_kernel_termios "
+    "user_termios_to_kernel_termios user_termios_to_kernel_termios_1 vhost_get_avail "
+    "vhost_get_used vhost_get_user vhost_put_user write_32bit_cp1_register write_debug "
+    "write_gicreg write_octeon_64bit_block_dword write_octeon_64bit_block_sha512 "
+    "write_octeon_64bit_hash_dword write_octeon_64bit_hash_sha512 write_sysreg_el1 "
+    "write_sysreg_el2 write_sysreg_elx wrtspr xstr"
+).split()) + BARE_FILE_LOCAL_EXPORT_GEN_WORDS
 # Exhaustive Linux 4.19.294 + bcmkernel (19,212 .h) pure #param stringification macro closure.
 BARE_STRINGIFY_MACRO_WORDS = tuple((
     "__stringify __stringify_1 __diag_str __diag_str1 "
@@ -321,6 +553,7 @@ FORBIDDEN_HEADER_PASTE_MACROS = BARE_HEADER_PASTE_EXACT_SET | frozenset({
     "_IA64_KR_PASTE", "_GCC_PLUGIN_CONCAT2", "_GCC_PLUGIN_CONCAT3", "STR_CONCAT2",
 })
 FORBIDDEN_SECTION_WRAPPER_MACROS = frozenset(BARE_SECTION_WRAPPER_WORDS)
+FORBIDDEN_FILE_LOCAL_EXPORT_GEN_MACROS = frozenset(BARE_FILE_LOCAL_EXPORT_GEN_WORDS)
 FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS = frozenset(BARE_ASM_EXPORT_WRAPPER_WORDS)
 FORBIDDEN_STRINGIFY_MACROS = frozenset(BARE_STRINGIFY_MACRO_WORDS)
 
@@ -1239,8 +1472,8 @@ def export_match_counts(text: str) -> Tuple[int, ...]:
     return cnt_a + cnt_b + cnt_c
 
 
-def _find_export_hit_in_view(vname: str, view: str) -> Optional[str]:
-    low = view.lower()
+def _find_export_hit_in_view(vname: str, view: str, view_low: Optional[str] = None) -> Optional[str]:
+    low = view.lower() if view_low is None else view_low
     if _has_export_kw(low):
         if _has_never_primitive_kw(low):
             m_never = _get_re("NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE").search(view)
@@ -1404,17 +1637,20 @@ KC_BBR_DIRECTIVE_KWS = frozenset({
 
 
 def _strip_valid_include_lines_for_code(code_only: str) -> str:
-    """Strip syntactically valid '#include <...h>' / '#include \"\"' directive lines before bare-word code checks.
-
-    Prevents angle-bracket include paths such as '#include <asm/cp15.h>' or
-    '#include <asm/byteorder.h>' from falsely triggering inline-asm:asm in code_only,
-    leaving include path adjudication strictly to _check_pp_directives_text().
-    """
+    """Strip syntactically valid '#include <...h>' / '#include \"\"' directive lines before bare-word code checks."""
     if "#" not in code_only or "include" not in code_only:
         return code_only
+    last_inc = code_only.rfind("include")
+    tail_nl = code_only.find("\n", last_inc)
+    if tail_nl >= 0 and tail_nl + 1 < len(code_only):
+        head = code_only[:tail_nl]
+        tail = code_only[tail_nl:]
+    else:
+        head = code_only
+        tail = ""
     out: List[str] = []
     changed = False
-    for ln in code_only.split("\n"):
+    for ln in head.split("\n"):
         if "#" in ln and "include" in ln:
             s = ln.lstrip(" \t")
             if s.startswith("#"):
@@ -1426,7 +1662,9 @@ def _strip_valid_include_lines_for_code(code_only: str) -> str:
                         changed = True
                         continue
         out.append(ln)
-    return "\n".join(out) if changed else code_only
+    if not changed:
+        return code_only
+    return "\n".join(out) + tail
 
 
 def _is_kc_bbr_directive_line(body: str) -> bool:
@@ -1480,10 +1718,28 @@ def _is_bbr_module_version_line(ln: str) -> bool:
 
 
 def _strip_bbr_module_version_lines(code_src: str) -> str:
-    return "\n".join(
-        "" if ("__stringify" in ln and _is_bbr_module_version_line(ln)) else ln
-        for ln in code_src.split("\n")
-    )
+    if "__stringify" not in code_src:
+        return code_src
+    pos = 0
+    out_parts: List[str] = []
+    prev = 0
+    while True:
+        idx = code_src.find("__stringify", pos)
+        if idx < 0:
+            break
+        ls = code_src.rfind("\n", 0, idx) + 1
+        le = code_src.find("\n", idx)
+        ln = code_src[ls:] if le < 0 else code_src[ls:le]
+        if _is_bbr_module_version_line(ln):
+            out_parts.append(code_src[prev:ls])
+            prev = len(code_src) if le < 0 else le
+        if le < 0:
+            break
+        pos = le + 1
+    if not out_parts:
+        return code_src
+    out_parts.append(code_src[prev:])
+    return "".join(out_parts)
 
 
 def _is_safe_test_define(mname: str, body_norm: str) -> bool:
@@ -1543,13 +1799,58 @@ def _is_kc_type_line(body: str) -> bool:
     )
 
 
+def _is_mk_comment_line(body: str) -> bool:
+    """Strict allowlist ^ *#[A-Za-z0-9 _.,:/()-]*$ for Makefile comments (zero Tab, $, `, \\)."""
+    if "\t" in body or "$" in body or "`" in body or "\\" in body:
+        return False
+    b_strip = body.lstrip(" ")
+    return b_strip.startswith("#") and MK_COMMENT_CHAR_SET.issuperset(b_strip[1:])
+
+
+def _find_gas_directive_in_strlits(text: str) -> Optional[str]:
+    """Reject GAS assembler directives or macro concat '\\()' inside decoded/merged C string literals."""
+    if '"' not in text:
+        return None
+    if "." not in text:
+        if "\\" not in text:
+            return None
+        if (
+            "\\(" not in text
+            and "\\x" not in text
+            and "\\u" not in text
+            and "\\U" not in text
+            and "\\0" not in text
+            and "\\1" not in text
+            and "\\2" not in text
+            and "\\3" not in text
+            and "\\4" not in text
+            and "\\5" not in text
+            and "\\6" not in text
+            and "\\7" not in text
+        ):
+            return None
+    scan_txt = _extract_lines_with_sub(text, '"') if len(text) > 2048 else text
+    seq_re = _get_re("C_STRLIT_SEQ")
+    gas_re = None
+    for m in seq_re.finditer(scan_txt):
+        dec = _join_and_decode_strlit_seq(m)
+        inner = dec[1:-1]
+        if "." in inner or "\\()" in inner:
+            if gas_re is None:
+                gas_re = _get_re("GAS_DIRECTIVE_IN_STRLIT")
+            mg = gas_re.search(inner)
+            if mg is not None:
+                return f"gas-directive-in-strlit:{mg.group(0).strip()[:40]}"
+    return None
+
+
 def _is_kc_default_line(body: str) -> bool:
     if not body or body[0] not in (" ", "\t"):
         return False
     st = body.lstrip(" \t")
     if not st.startswith(("default ", "default\t")):
         return False
-    return st[7:].strip(" \t") in ("n", "m", "y")
+    return st[7:].strip(" \t") in ("n", "m")
 
 
 def _is_kc_depends_line(body: str) -> bool:
@@ -1574,8 +1875,9 @@ def _check_pp_directives_text(
     is_tier0: bool,
     check_includes: bool,
     file_label: str = "",
+    forbid_includes: bool = False,
 ) -> Optional[str]:
-    """Enforce closed R10 pure-positive preprocessor directive rules on Phase-3 normalized '#' lines."""
+    """Enforce closed R10/R12 pure-positive preprocessor directive rules on Phase-3 normalized '#' lines."""
     if not pp_lines or "#" not in pp_lines:
         return None
     for full_line in pp_lines.split("\n"):
@@ -1599,6 +1901,8 @@ def _check_pp_directives_text(
         if kw not in ALLOWED_PP_DIRECTIVES:
             return f"pp-directive-forbidden:{kw}:{full_line.strip()[:80]}"
         if kw == "include":
+            if forbid_includes:
+                return f"pp-remove-include-forbidden:{full_line.strip()[:80]}"
             if check_includes:
                 inc_arg = rest.strip()
                 if not _is_valid_include_arg(inc_arg):
@@ -1700,8 +2004,10 @@ def _check_c_lexical_pp_guards(
     pp_text_pre: Optional[str] = None,
     code_only_pre: Optional[str] = None,
     file_label: str = "",
+    stripped_pre: Optional[str] = None,
+    forbid_includes: bool = False,
 ) -> Optional[str]:
-    """Enforce closed R10 C lexical, continuation, paste-macro, inline asm, ELF section, #include, and pure-positive PP guards."""
+    """Enforce closed R10/R12 C lexical, continuation, paste-macro, inline asm, ELF section, GAS strlit, #include, and pure-positive PP guards."""
     # 0. Defense-in-depth: reject any '//' line comment ending with trailing backslash continuation
     lc_hit = _has_line_comment_trailing_bs(raw_text)
     if lc_hit is not None:
@@ -1771,6 +2077,13 @@ def _check_c_lexical_pp_guards(
     if bare_hit is not None:
         return bare_hit
 
+    # 2b. Ban GAS assembler directives / macro concat '\()' inside decoded/merged C string literals
+    if check_includes and '"' in spl and ("." in spl or "\\" in spl):
+        gas_src = _strip_comments_only(spl) if stripped_pre is None else stripped_pre
+        gas_hit = _find_gas_directive_in_strlits(gas_src)
+        if gas_hit is not None:
+            return gas_hit
+
     # 3. Preprocessor directive guards (Phase-3 single-space block comment normalized)
     if "#" in spl:
         pp_text = (
@@ -1784,6 +2097,7 @@ def _check_c_lexical_pp_guards(
             is_tier0=is_tier0,
             check_includes=check_includes,
             file_label=file_label,
+            forbid_includes=forbid_includes,
         )
         if pp_hit is not None:
             return pp_hit
@@ -1799,6 +2113,8 @@ def find_tier0_extra_forbidden_hit(
     code_only: Optional[str] = None,
     file_label: str = "",
     spl_cmt_state: Optional[Tuple[int, int, int, int]] = None,
+    src_low: Optional[str] = None,
+    stripped_low: Optional[str] = None,
 ) -> Optional[str]:
     """Check Tier 0 C source for forbidden digraph/trigraph/dangling-cont/paste/asm/section/pp tokens."""
     if "\r" in src_text:
@@ -1828,7 +2144,7 @@ def find_tier0_extra_forbidden_hit(
     trimmed = src_text[:-1] if src_text.endswith("\n") else src_text
     if (trimmed.endswith("\\") or "??/" in trimmed[-16:]) and _ends_with_dangling_cont(trimmed):
         return "dangling-eof-continuation"
-    low_src = src_text.lower()
+    low_src = src_text.lower() if src_low is None else src_low
     if "symbol" in low_src:
         m_orph = _get_re("ORPHAN_SYM").search(src_text)
         if m_orph is not None:
@@ -1841,11 +2157,12 @@ def find_tier0_extra_forbidden_hit(
         pp_text_pre=pp_text,
         code_only_pre=code_only,
         file_label=file_label,
+        stripped_pre=stripped,
     )
     if lex_hit is not None:
         return lex_hit
     if stripped is not None and stripped is not spl and "#" in stripped:
-        low_str = stripped.lower()
+        low_str = stripped.lower() if stripped_low is None else stripped_low
         if (
             "export" in low_str
             or "symbol" in low_str
@@ -2061,31 +2378,352 @@ def _norm_lines_preserve_count(lines: List[str]) -> List[str]:
     return out
 
 
-def _simulate_pp_stack(
-    entries: List[Tuple[int, str, str]],
-) -> Tuple[int, int, Tuple[Tuple[int, str, str], ...], Dict[int, Tuple[object, ...]], List[str], List[str]]:
-    """Track preprocessor conditional stack and normalized '#' lines across aligned hunk stream entries."""
+def _is_pp_include_line(ln: str) -> bool:
+    if "#" not in ln:
+        return False
+    s = ln.lstrip(" \t")
+    if not s.startswith("#"):
+        return False
+    ah = s[1:].lstrip(" \t")
+    for kw in ("include", "include_next", "import"):
+        if ah.startswith(kw):
+            klen = len(kw)
+            if len(ah) == klen or ah[klen] not in IDENT_CHAR_SET:
+                return True
+    return False
+
+
+def _canon_pp_include_line(ln: str) -> str:
+    s = ln.lstrip(" \t")
+    if s.startswith("#"):
+        s = s[1:].lstrip(" \t")
+    return " ".join(s.split())
+
+
+def _is_allowed_added_canon_include(canon_inc: str) -> bool:
+    if not canon_inc.startswith(("include ", "include<")):
+        return False
+    arg = canon_inc[7:].strip(" \t")
+    if not arg.startswith("<") or not _is_valid_include_arg(arg):
+        return False
+    return arg[1:-1] in ALLOWED_INCLUDE_HEADERS
+
+
+def _strip_comments_keep_newlines(text: str) -> str:
+    """Strip C comments while preserving exact line indices and string/char literals."""
+    if "/*" not in text and "//" not in text:
+        return text
+    parts = C_COMMENT_LEX_RE.split(text)
+    out: List[str] = []
+    for idx, part in enumerate(parts):
+        if idx & 1:
+            ch0 = part[0]
+            if ch0 == '"' or ch0 == "'":
+                out.append(part)
+            elif "\n" in part:
+                out.append("\n" * part.count("\n"))
+            else:
+                out.append(" ")
+        else:
+            out.append(part)
+    return "".join(out)
+
+
+def _extract_asm_statements(src_text: str) -> Tuple[str, ...]:
+    """Extract normalized balanced-paren inline asm(...) statements from C/H source."""
+    if "asm" not in src_text:
+        return ()
+    spl = splice_c_continuations(src_text)
+    if "asm" not in spl:
+        return ()
+    nc = _strip_comments_to_space(spl)
+    if "asm" not in nc:
+        return ()
+    qual_re = _get_re("ASM_QUAL_OPEN")
+    out: List[str] = []
+    n = len(nc)
+    i = 0
+    while i < n:
+        ch = nc[i]
+        if ch == '"' or ch == "'":
+            q = ch
+            i += 1
+            while i < n:
+                if nc[i] == "\\":
+                    i += 2
+                elif nc[i] == q:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch in IDENT_CHAR_SET and not ("0" <= ch <= "9"):
+            j = i + 1
+            while j < n and nc[j] in IDENT_CHAR_SET:
+                j += 1
+            tok = nc[i:j]
+            if tok in BARE_INLINE_ASM_SET:
+                qm = qual_re.match(nc[j:])
+                if qm is not None:
+                    k = j + qm.end()
+                    depth = 1
+                    while k < n and depth > 0:
+                        c2 = nc[k]
+                        if c2 == '"' or c2 == "'":
+                            q2 = c2
+                            k += 1
+                            while k < n:
+                                if nc[k] == "\\":
+                                    k += 2
+                                elif nc[k] == q2:
+                                    k += 1
+                                    break
+                                else:
+                                    k += 1
+                            continue
+                        if c2 == "(":
+                            depth += 1
+                        elif c2 == ")":
+                            depth -= 1
+                        k += 1
+                    out.append(nc[i:k])
+                    i = k
+                    continue
+            i = j
+            continue
+        i += 1
+    return tuple(out)
+
+
+def _line_indices_inside_asm(lines: List[str]) -> Set[int]:
+    """Return 0-based line indices covered by any inline asm(...) span (including unclosed spans)."""
+    joined = "\n".join(lines)
+    if "asm" not in joined:
+        return set()
+    nc = _strip_comments_keep_newlines(joined)
+    if "asm" not in nc:
+        return set()
+    qual_re = _get_re("ASM_QUAL_OPEN")
+    marked: Set[int] = set()
+    n = len(nc)
+    i = 0
+    line_idx = 0
+    while i < n:
+        ch = nc[i]
+        if ch == "\n":
+            line_idx += 1
+            i += 1
+            continue
+        if ch == '"' or ch == "'":
+            q = ch
+            i += 1
+            while i < n:
+                c = nc[i]
+                if c == "\\":
+                    if i + 1 < n and nc[i + 1] == "\n":
+                        line_idx += 1
+                    i += 2
+                elif c == "\n":
+                    line_idx += 1
+                    i += 1
+                    break
+                elif c == q:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch in IDENT_CHAR_SET and not ("0" <= ch <= "9"):
+            j = i + 1
+            while j < n and nc[j] in IDENT_CHAR_SET:
+                j += 1
+            tok = nc[i:j]
+            if tok in BARE_INLINE_ASM_SET:
+                qm = qual_re.match(nc[j:])
+                if qm is not None:
+                    marked.add(line_idx)
+                    # Advance through qualifier & opening '(' counting newlines
+                    span_q = nc[j : j + qm.end()]
+                    for _ in range(span_q.count("\n")):
+                        line_idx += 1
+                        marked.add(line_idx)
+                    k = j + qm.end()
+                    depth = 1
+                    while k < n and depth > 0:
+                        c2 = nc[k]
+                        if c2 == "\n":
+                            line_idx += 1
+                            marked.add(line_idx)
+                            k += 1
+                            continue
+                        if c2 == '"' or c2 == "'":
+                            q2 = c2
+                            k += 1
+                            while k < n:
+                                c3 = nc[k]
+                                if c3 == "\\":
+                                    if k + 1 < n and nc[k + 1] == "\n":
+                                        line_idx += 1
+                                        marked.add(line_idx)
+                                    k += 2
+                                elif c3 == "\n":
+                                    line_idx += 1
+                                    marked.add(line_idx)
+                                    k += 1
+                                    break
+                                elif c3 == q2:
+                                    k += 1
+                                    break
+                                else:
+                                    k += 1
+                            continue
+                        if c2 == "(":
+                            depth += 1
+                        elif c2 == ")":
+                            depth -= 1
+                        k += 1
+                    i = k
+                    continue
+            i = j
+            continue
+        i += 1
+    return marked
+
+
+def _hunk_edits_inside_asm(
+    old_entries: List[Tuple[int, str, str]],
+    new_entries: List[Tuple[int, str, str]],
+) -> bool:
+    """Return True if any '+' or '-' line in the hunk edits inside a pre-existing or unclosed asm(...) span."""
+    old_marked = _line_indices_inside_asm([b for _, _, b in old_entries])
+    for idx, (_, op, _) in enumerate(old_entries):
+        if op == "-" and idx in old_marked:
+            return True
+    new_marked = _line_indices_inside_asm([b for _, _, b in new_entries])
+    for idx, (_, op, _) in enumerate(new_entries):
+        if op == "+" and idx in new_marked:
+            return True
+    return False
+
+
+def _parse_kconfig_toplevel_blocks(text: str) -> Tuple[Tuple[str, ...], ...]:
+    """Split a Kconfig file into verbatim column-0 top-level blocks (trailing blank lines trimmed)."""
+    blocks: List[Tuple[str, ...]] = []
+    cur: List[str] = []
+    for ln in split_lf_lines(text):
+        if ln and ln[0] not in (" ", "\t"):
+            if cur:
+                while cur and not cur[-1].strip(" \t"):
+                    cur.pop()
+                if cur:
+                    blocks.append(tuple(cur))
+            cur = [ln]
+        else:
+            cur.append(ln)
+    if cur:
+        while cur and not cur[-1].strip(" \t"):
+            cur.pop()
+        if cur:
+            blocks.append(tuple(cur))
+    return tuple(blocks)
+
+
+def _snapshot_kconfig_blocks(
+    root_dir: str,
+    kc_files: List[str],
+) -> Dict[str, Optional[Tuple[Tuple[str, ...], ...]]]:
+    root_str = os.fspath(root_dir)
+    snap: Dict[str, Optional[Tuple[Tuple[str, ...], ...]]] = {}
+    for rel in kc_files:
+        p = os.path.join(root_str, rel)
+        if os.path.isfile(p):
+            with open(p, "rb") as fh:
+                txt = fh.read().decode("utf-8", errors="replace")
+            snap[rel] = _parse_kconfig_toplevel_blocks(txt)
+        else:
+            snap[rel] = None
+    return snap
+
+
+def _verify_kconfig_conservation(
+    root_dir: str,
+    kc_files: List[str],
+    before_snap: Dict[str, Optional[Tuple[Tuple[str, ...], ...]]],
+    tier0_kc_syms: Set[str],
+) -> List[str]:
+    """Verify every pre-existing Kconfig top-level block is preserved verbatim and only allowed tier0 config blocks are added."""
+    root_str = os.fspath(root_dir)
+    errs: List[str] = []
+    for rel in kc_files:
+        p = os.path.join(root_str, rel)
+        if not os.path.isfile(p):
+            errs.append(f"whole-file kconfig conservation: missing post-apply target '{rel}'")
+            continue
+        with open(p, "rb") as fh:
+            after_txt = fh.read().decode("utf-8", errors="replace")
+        after_blocks = _parse_kconfig_toplevel_blocks(after_txt)
+        before_blocks = before_snap.get(rel)
+        if before_blocks is None:
+            before_blocks = ()
+        bi = 0
+        nb = len(before_blocks)
+        extra_blocks: List[Tuple[str, ...]] = []
+        for blk in after_blocks:
+            if bi < nb and blk == before_blocks[bi]:
+                bi += 1
+            else:
+                extra_blocks.append(blk)
+        if bi != nb:
+            errs.append(
+                f"whole-file Kconfig symbol-block conservation failed for '{rel}': "
+                f"existing top-level block altered or split ({before_blocks[bi][0]!r})"
+            )
+            continue
+        for blk in extra_blocks:
+            hdr = blk[0]
+            if hdr.startswith("#"):
+                continue
+            kc_name = _parse_kc_config_hdr(hdr)
+            if kc_name is None or ("CONFIG_" + kc_name) not in tier0_kc_syms:
+                errs.append(
+                    f"whole-file Kconfig conservation failed for '{rel}': "
+                    f"unauthorized new top-level block {hdr!r}"
+                )
+    return errs
+
+
+def _simulate_pp_stack(entries):
+    """Track preprocessor conditional stack, context EXPORT_SYMBOL & #include guard states, and normalized '#' lines."""
     norm_lines = _norm_lines_preserve_count([b for _, _, b in entries])
     delta = 0
     stack: List[Tuple[Tuple[str, str], ...]] = []
     outer_branches: List[Tuple[int, str, str]] = []
     outer_endifs = 0
     ctx_exp_states: Dict[int, Tuple[object, ...]] = {}
+    ctx_inc_states: Dict[int, Tuple[object, ...]] = {}
     plus_false_ifs: List[str] = []
     pp_norm_lines: List[str] = []
     pp_cond_re = _get_re("PP_COND")
 
     for (idx, op, orig), nln in zip(entries, norm_lines):
-        if op == " " and (
-            (_has_export_kw(orig.lower()) and _get_re("FORBIDDEN_EXPORT").search(orig) is not None)
-            or (_has_export_kw(nln.lower()) and _get_re("FORBIDDEN_EXPORT").search(nln) is not None)
-        ):
-            ctx_exp_states[idx] = (
-                delta,
-                tuple(stack),
-                tuple(outer_branches),
-                outer_endifs,
-            )
+        if op == " ":
+            if (
+                (_has_export_kw(orig.lower()) and _get_re("FORBIDDEN_EXPORT").search(orig) is not None)
+                or (_has_export_kw(nln.lower()) and _get_re("FORBIDDEN_EXPORT").search(nln) is not None)
+            ):
+                ctx_exp_states[idx] = (
+                    delta,
+                    tuple(stack),
+                    tuple(outer_branches),
+                    outer_endifs,
+                )
+            if _is_pp_include_line(orig) or _is_pp_include_line(nln):
+                ctx_inc_states[idx] = (
+                    delta,
+                    tuple(stack),
+                    tuple(outer_branches),
+                    outer_endifs,
+                )
         if "#" in nln:
             pp_norm_lines.append(nln)
             mm = pp_cond_re.match(nln)
@@ -2110,25 +2748,22 @@ def _simulate_pp_stack(
                     else:
                         outer_endifs += 1
 
-    return (delta, outer_endifs, tuple(outer_branches), ctx_exp_states, plus_false_ifs, pp_norm_lines)
+    return (delta, outer_endifs, tuple(outer_branches), ctx_exp_states, ctx_inc_states, plus_false_ifs, pp_norm_lines)
 
 
-def export_pp_signatures(
-    text: str,
-) -> Tuple[
-    Tuple[Tuple[str, str, str, int, Tuple[Tuple[Tuple[str, str], ...], ...]], ...],
-    Tuple[str, ...],
-    Tuple[Tuple[str, str, str], ...],
-]:
-    """Compute whole-file export signatures, exported symbol set S, and any #define/#undef touching S | guard_syms."""
+def _compute_whole_file_pp_bundle(text: str):
+    """Single-pass whole-file PP analyzer: export sigs, shadowed syms, #include pp-stack sigs, and dynamic local export macro conservation."""
     norm_lines = _norm_lines_preserve_count(split_lf_lines(text))
     pp_stack: List[Tuple[Tuple[str, str], ...]] = []
     unmatched_endif = 0
     sigs: List[Tuple[str, str, str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
+    inc_sigs: List[Tuple[str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     exported_syms: Set[str] = set()
     guard_syms: Set[str] = set()
     pp_defs_undefs: List[Tuple[str, str, str]] = []
+    file_define_bodies: List[Tuple[str, str, str]] = []
     non_pp_lines: List[str] = []
+    non_pp_with_stack: List[Tuple[str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     pp_cond_re = _get_re("PP_COND")
     pp_def_undef_re = _get_re("PP_DEFINE_UNDEF_ANY")
     exp_call_re = _get_re("EXPORT_CALL_SYM")
@@ -2152,16 +2787,25 @@ def export_pp_signatures(
                     else:
                         unmatched_endif += 1
                 continue
+            if _is_pp_include_line(nln):
+                inc_sigs.append((_canon_pp_include_line(nln), unmatched_endif, tuple(pp_stack)))
+                continue
             md = pp_def_undef_re.match(nln)
             if md is not None:
-                pp_defs_undefs.append((md.group(1), md.group(2), " ".join(nln.split())))
+                dkw = md.group(1)
+                dname = md.group(2)
+                norm_def = " ".join(nln.split())
+                pp_defs_undefs.append((dkw, dname, norm_def))
+                if dkw == "define":
+                    file_define_bodies.append((dname, nln[md.end():], norm_def))
                 continue
             if nln.lstrip().startswith("#"):
                 continue
         non_pp_lines.append(nln)
+        stk_tup = tuple(pp_stack)
+        non_pp_with_stack.append((nln, unmatched_endif, stk_tup))
         if _has_export_kw(nln.lower()) and _get_re("FORBIDDEN_EXPORT").search(nln) is not None:
             norm_s = " ".join(nln.split())
-            stk_tup = tuple(pp_stack)
             for frame in pp_stack:
                 for _, cond_expr in frame:
                     if cond_expr:
@@ -2186,22 +2830,88 @@ def export_pp_signatures(
     shadowed = tuple(
         sorted({(kw, name, norm_ln) for kw, name, norm_ln in pp_defs_undefs if name in protected_syms})
     )
-    return (tuple(sigs), tuple(sorted(exported_syms)), shadowed)
+
+    # Dynamic intra-file multi-hop closure of file-local EXPORT_SYMBOL* generator macros
+    local_exp_macros: Set[str] = set()
+    known_exp_gen = FORBIDDEN_FILE_LOCAL_EXPORT_GEN_MACROS | {
+        "EXPORT_WEXT_HANDLER", "__LL_SC_EXPORT", "__cond_export_sym_1",
+    }
+    def_ident_cache: List[Tuple[str, Set[str], str]] = []
+    exp_re = _get_re("FORBIDDEN_EXPORT")
+    for dname, dbody, norm_def in file_define_bodies:
+        if exp_re.search(dname) is not None:
+            continue
+        body_code = _strip_comments_and_str_contents(dbody)
+        body_ids = set(IDENT_SCAN_RE.findall(body_code))
+        def_ident_cache.append((dname, body_ids, norm_def))
+        if (
+            (_has_export_kw(dbody.lower()) and exp_re.search(dbody) is not None)
+            or not known_exp_gen.isdisjoint(body_ids)
+        ):
+            local_exp_macros.add(dname)
+    if local_exp_macros:
+        for _ in range(8):
+            added_local: Set[str] = set()
+            for dname, body_ids, _ in def_ident_cache:
+                if dname not in local_exp_macros and not local_exp_macros.isdisjoint(body_ids):
+                    added_local.add(dname)
+            if not added_local:
+                break
+            local_exp_macros |= added_local
+
+    local_exp_defs: List[Tuple[str, str]] = []
+    local_exp_calls: List[Tuple[Tuple[str, ...], str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
+    if local_exp_macros:
+        local_exp_defs = sorted(
+            {(dname, norm_def) for dname, _, norm_def in def_ident_cache if dname in local_exp_macros}
+        )
+        for nln, u_end, stk_tup in non_pp_with_stack:
+            if not nln.strip():
+                continue
+            l_ids = set(IDENT_SCAN_RE.findall(_strip_comments_and_str_contents(nln)))
+            hits = l_ids & local_exp_macros
+            if hits:
+                local_exp_calls.append((tuple(sorted(hits)), " ".join(nln.split()), u_end, stk_tup))
+
+    return (
+        tuple(sigs),
+        tuple(sorted(exported_syms)),
+        shadowed,
+        tuple(inc_sigs),
+        tuple(local_exp_defs),
+        tuple(local_exp_calls),
+    )
+
+
+def export_pp_signatures(
+    text: str,
+) -> Tuple[
+    Tuple[Tuple[str, str, str, int, Tuple[Tuple[Tuple[str, str], ...], ...]], ...],
+    Tuple[str, ...],
+    Tuple[Tuple[str, str, str], ...],
+]:
+    """Compute whole-file export signatures, exported symbol set S, and any #define/#undef touching S | guard_syms."""
+    sigs, exported_syms, shadowed, _, _, _ = _compute_whole_file_pp_bundle(text)
+    return (sigs, exported_syms, shadowed)
 
 
 def _snapshot_whole_file_export_counts(
     root_dir: str,
     ch_files: List[str],
-) -> Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...]]]]:
-    """Snapshot whole-file 3-view export_match_counts and export_pp_signatures for every affected .c/.h file."""
+) -> Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[str, ...]]]]:
+    """Snapshot whole-file 3-view export_match_counts, pp/include/local-export-macro signatures, and asm statements."""
     root_str = os.fspath(root_dir)
-    snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...]]]] = {}
+    snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[str, ...]]]] = {}
     for rel in ch_files:
         p = os.path.join(root_str, rel)
         if os.path.isfile(p):
             with open(p, "rb") as fh:
                 txt = fh.read().decode("utf-8", errors="replace")
-            snap[rel] = (export_match_counts(txt), export_pp_signatures(txt))
+            snap[rel] = (
+                export_match_counts(txt),
+                _compute_whole_file_pp_bundle(txt),
+                _extract_asm_statements(txt),
+            )
         else:
             snap[rel] = None
     return snap
@@ -2210,13 +2920,13 @@ def _snapshot_whole_file_export_counts(
 def _verify_whole_file_export_conservation(
     root_dir: str,
     ch_files: List[str],
-    before_snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...]]]],
+    before_snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[str, ...]]]],
 ) -> List[str]:
-    """Verify strict whole-file before == after export count, pp-stack signature, and zero-shadowing conservation."""
+    """Verify strict whole-file before == after export count, pp-stack, asm-block, #include, and local export macro conservation."""
     root_str = os.fspath(root_dir)
     errs: List[str] = []
     zero_counts = (0,) * 15
-    empty_sig_bundle: Tuple[object, ...] = ((), (), ())
+    empty_sig_bundle: Tuple[object, ...] = ((), (), (), (), (), ())
     for rel in ch_files:
         p = os.path.join(root_str, rel)
         if not os.path.isfile(p):
@@ -2225,20 +2935,36 @@ def _verify_whole_file_export_conservation(
         with open(p, "rb") as fh:
             after_txt = fh.read().decode("utf-8", errors="replace")
         after_counts = export_match_counts(after_txt)
-        after_sig_bundle = export_pp_signatures(after_txt)
+        after_sig_bundle = _compute_whole_file_pp_bundle(after_txt)
+        after_asms = _extract_asm_statements(after_txt)
         before_entry = before_snap.get(rel)
         if before_entry is None:
             expected_counts = zero_counts
             expected_sig_bundle = empty_sig_bundle
+            expected_asms: Tuple[str, ...] = ()
         else:
-            expected_counts, expected_sig_bundle = before_entry
+            expected_counts, expected_sig_bundle, expected_asms = before_entry
         if after_counts != expected_counts:
             errs.append(
                 f"whole-file EXPORT_SYMBOL conservation failed for '{rel}': "
                 f"before={expected_counts}, after={after_counts}"
             )
-        before_sigs, before_syms, before_shadowed = expected_sig_bundle
-        after_sigs, after_syms, after_shadowed = after_sig_bundle
+        (
+            before_sigs,
+            before_syms,
+            before_shadowed,
+            before_incs,
+            before_lexp_defs,
+            before_lexp_calls,
+        ) = expected_sig_bundle
+        (
+            after_sigs,
+            after_syms,
+            after_shadowed,
+            after_incs,
+            after_lexp_defs,
+            after_lexp_calls,
+        ) = after_sig_bundle
         if after_sigs != before_sigs or after_syms != before_syms:
             errs.append(
                 f"whole-file EXPORT_SYMBOL pp-stack signature conservation failed for '{rel}': "
@@ -2255,6 +2981,39 @@ def _verify_whole_file_export_conservation(
             errs.append(
                 f"whole-file EXPORT_SYMBOL guard macro shadowing forbidden for '{rel}': "
                 f"before={list(before_shadowed)}, after={list(after_shadowed)}"
+            )
+        if after_asms != expected_asms:
+            errs.append(
+                f"whole-file inline asm statement conservation failed for '{rel}': "
+                f"before_count={len(expected_asms)}, after_count={len(after_asms)}"
+            )
+        # Verify pre-existing #include directives & pp-stacks are preserved in order and only allowlisted <...> headers added
+        bi_inc = 0
+        nb_inc = len(before_incs)
+        added_incs: List[str] = []
+        for inc_item in after_incs:
+            if bi_inc < nb_inc and inc_item == before_incs[bi_inc]:
+                bi_inc += 1
+            else:
+                added_incs.append(inc_item[0])
+        if bi_inc != nb_inc:
+            errs.append(
+                f"whole-file #include conservation failed for '{rel}': "
+                f"pre-existing #include removed or conditional guard altered ({before_incs[bi_inc][0]!r})"
+            )
+        else:
+            for ainc in added_incs:
+                if not _is_allowed_added_canon_include(ainc):
+                    errs.append(
+                        f"whole-file #include conservation failed for '{rel}': "
+                        f"unauthorized added include ({ainc!r})"
+                    )
+        # Verify dynamic file-local export generator macro definitions & call sites are 100% conserved
+        if after_lexp_defs != before_lexp_defs or after_lexp_calls != before_lexp_calls:
+            errs.append(
+                f"whole-file local EXPORT_SYMBOL generator macro conservation failed for '{rel}': "
+                f"defs=({len(before_lexp_defs)}->{len(after_lexp_defs)}), "
+                f"calls=({len(before_lexp_calls)}->{len(after_lexp_calls)})"
             )
     return errs
 
@@ -2422,6 +3181,196 @@ def check_no_symlink_escape(
 
 
 _O_RDONLY_NOFOLLOW = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+_O_DIR_NOFOLLOW = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+)
+
+
+def _read_fd_regular_all(fd: int) -> Optional[bytes]:
+    st = os.fstat(fd)
+    if (st.st_mode & 0o170000) != 0o100000:
+        return None
+    size = st.st_size
+    if size == 0:
+        return b""
+    data = os.read(fd, size + 1)
+    if len(data) == size:
+        return data
+    chunks = [data]
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _start_prefetch_regular_no_symlink(
+    real_root: str,
+    relpaths: List[str],
+    root_label: str,
+    verified_dirs: Set[str],
+):
+    """Verify unique parent dirs once via lstat/O_NOFOLLOW dir_fd; stream reads sequentially on ext4 or pipelined on VirtioFS."""
+    import errno as _errno
+    out = {}
+    if not relpaths:
+        return (out.get, lambda: None)
+    root_prefix = "" if real_root == "/" else real_root
+    if len(relpaths) < 5:
+        for rel in relpaths:
+            if rel in out:
+                continue
+            try:
+                raw = _read_regular_no_symlink(
+                    real_root, rel, root_label, verified_dirs, skip_relpath_check=True
+                )
+            except ValueError as exc:
+                out[rel] = (None, exc)
+            else:
+                out[rel] = (raw, None)
+        return (out.get, lambda: None)
+
+    dir_fds = {}
+    dir_errs = {}
+    dir_missing = set()
+    work_items = []
+    seen_rel = set()
+
+    def _read_one_raw(rel_i, dfd_i, leaf_i, leaf_abs_i):
+        try:
+            fd = os.open(leaf_i, _O_RDONLY_NOFOLLOW, dir_fd=dfd_i)
+        except OSError as exc:
+            if exc.errno == _errno.ELOOP or os.path.islink(leaf_abs_i):
+                return (
+                    None,
+                    ValueError(
+                        f"symlink component forbidden under {root_label}: '{rel_i}' -> {os.readlink(leaf_abs_i)!r}"
+                    ),
+                )
+            return (None, None)
+        try:
+            raw_i = _read_fd_regular_all(fd)
+        finally:
+            os.close(fd)
+        return (raw_i, None)
+
+    def _close_dir_fds():
+        for dfd in dir_fds.values():
+            try:
+                os.close(dfd)
+            except OSError:
+                continue
+        dir_fds.clear()
+
+    try:
+        for rel in relpaths:
+            if rel in seen_rel:
+                continue
+            seen_rel.add(rel)
+            leaf_abs = f"{root_prefix}/{rel}"
+            if not leaf_abs.startswith(real_root + "/") and real_root != "/":
+                out[rel] = (
+                    None,
+                    ValueError(
+                        f"path escapes {root_label}: '{rel}' resolves to {leaf_abs!r} outside {real_root!r}"
+                    ),
+                )
+                continue
+            slash_pos = rel.rfind("/")
+            if slash_pos >= 0:
+                dir_rel = rel[:slash_pos]
+                leaf_name = rel[slash_pos + 1 :]
+                dir_abs = f"{root_prefix}/{dir_rel}"
+            else:
+                dir_rel = ""
+                leaf_name = rel
+                dir_abs = real_root
+
+            if dir_rel not in dir_fds and dir_rel not in dir_errs and dir_rel not in dir_missing:
+                dir_err_cur = None
+                if dir_rel and dir_rel not in verified_dirs:
+                    cur = real_root
+                    parts = dir_rel.split("/")
+                    for idx, seg in enumerate(parts):
+                        cur = f"{root_prefix}/{seg}" if idx == 0 else f"{cur}/{seg}"
+                        if cur not in verified_dirs:
+                            if os.path.islink(cur):
+                                rel_prefix = "/".join(parts[: idx + 1])
+                                dir_err_cur = ValueError(
+                                    f"symlink component forbidden under {root_label}: '{rel_prefix}' -> {os.readlink(cur)!r}"
+                                )
+                                break
+                            verified_dirs.add(cur)
+                    if dir_err_cur is None:
+                        verified_dirs.add(dir_rel)
+                if dir_err_cur is not None:
+                    dir_errs[dir_rel] = dir_err_cur
+                else:
+                    try:
+                        dir_fds[dir_rel] = os.open(dir_abs, _O_DIR_NOFOLLOW)
+                    except OSError as exc:
+                        if exc.errno == _errno.ELOOP or os.path.islink(dir_abs):
+                            dir_errs[dir_rel] = ValueError(
+                                f"symlink component forbidden under {root_label}: '{dir_rel}' -> {os.readlink(dir_abs)!r}"
+                            )
+                        else:
+                            dir_missing.add(dir_rel)
+
+            if dir_rel in dir_errs:
+                out[rel] = (None, dir_errs[dir_rel])
+            elif dir_rel in dir_missing:
+                out[rel] = (None, None)
+            else:
+                work_items.append((rel, dir_fds[dir_rel], leaf_name, leaf_abs))
+
+        if not work_items:
+            _close_dir_fds()
+            return (out.get, lambda: None)
+
+        import time as _time
+        probe_n = 3 if len(work_items) > 12 else len(work_items)
+        t_p0 = _time.perf_counter()
+        for wi in range(probe_n):
+            rel_i, dfd_i, leaf_i, leaf_abs_i = work_items[wi]
+            out[rel_i] = _read_one_raw(rel_i, dfd_i, leaf_i, leaf_abs_i)
+        rem = work_items[probe_n:]
+        if not rem or (_time.perf_counter() - t_p0) < 0.00008:
+            for rel_i, dfd_i, leaf_i, leaf_abs_i in rem:
+                out[rel_i] = _read_one_raw(rel_i, dfd_i, leaf_i, leaf_abs_i)
+            _close_dir_fds()
+            return (out.get, lambda: None)
+
+        import _thread
+        n_rem = len(rem)
+        n_workers = 6 if n_rem >= 6 else n_rem
+        rem_res = [None] * n_rem
+        done_locks = []
+
+        def _worker(w_id, done_lk):
+            try:
+                for wi in range(w_id, n_rem, n_workers):
+                    rel_i, dfd_i, leaf_i, leaf_abs_i = rem[wi]
+                    rem_res[wi] = _read_one_raw(rel_i, dfd_i, leaf_i, leaf_abs_i)
+            finally:
+                done_lk.release()
+
+        for w_id in range(n_workers):
+            dlk = _thread.allocate_lock()
+            dlk.acquire()
+            done_locks.append(dlk)
+            _thread.start_new_thread(_worker, (w_id, dlk))
+        for dlk in done_locks:
+            dlk.acquire()
+        for wi in range(n_rem):
+            out[rem[wi][0]] = rem_res[wi]
+        _close_dir_fds()
+        return (out.get, lambda: None)
+    except Exception:
+        _close_dir_fds()
+        raise
 
 
 def _read_regular_no_symlink(
@@ -2486,18 +3435,26 @@ def _read_regular_no_symlink(
         os.close(fd)
 
 
-def _find_relpath_under_root(root_dir: str, abs_raw_path: str) -> Optional[str]:
+def _find_relpath_under_root(
+    root_dir: str,
+    abs_raw_path: str,
+    real_root: Optional[str] = None,
+) -> Optional[str]:
     """Return raw POSIX suffix of abs_raw_path under root_dir without resolving symlinks below root_dir."""
-    real_root = os.path.realpath(os.fspath(root_dir))
+    resolved_root = os.path.realpath(os.fspath(root_dir)) if real_root is None else real_root
     if not abs_raw_path.startswith("/"):
         return None
+    if resolved_root != "/" and abs_raw_path.startswith(resolved_root + "/"):
+        cand = abs_raw_path[len(resolved_root) + 1 :]
+        if cand and "/../" not in ("/" + cand + "/") and "/./" not in ("/" + cand + "/") and "//" not in cand:
+            return cand
     segs = [s for s in abs_raw_path.split("/") if s and s != "."]
     prefix = "/"
-    if os.path.realpath(prefix) == real_root:
+    if os.path.realpath(prefix) == resolved_root:
         return "/".join(segs)
     for idx, seg in enumerate(segs):
         prefix = "/" + seg if prefix == "/" else prefix + "/" + seg
-        if os.path.realpath(prefix) == real_root:
+        if os.path.realpath(prefix) == resolved_root:
             return "/".join(segs[idx + 1:])
     return None
 
@@ -2594,7 +3551,11 @@ def _has_any_hunk_substr_kw(all_low: str) -> bool:
     )
 
 
-def _hunk_needs_security_check(all_hunk_bodies: str) -> Tuple[bool, Optional[str]]:
+def _hunk_needs_security_check(
+    all_hunk_bodies: str,
+    patch_has_substr_kw: bool = True,
+    patch_has_banned_ident: bool = True,
+) -> Tuple[bool, Optional[str]]:
     """Fast O(1)-set pre-filter mathematically >= HUNK_SECURITY_TRIGGER_RE."""
     if (
         "#" in all_hunk_bodies
@@ -2613,12 +3574,173 @@ def _hunk_needs_security_check(all_hunk_bodies: str) -> Tuple[bool, Optional[str
         or "%>" in all_hunk_bodies
     ):
         return (True, None)
-    all_low = all_hunk_bodies.lower()
-    if _has_any_hunk_substr_kw(all_low):
-        return (True, all_low)
-    if not ALL_BANNED_BARE_IDENT_SET.isdisjoint(IDENT_SCAN_RE.findall(all_hunk_bodies)):
-        return (True, all_low)
+    if not patch_has_substr_kw and not patch_has_banned_ident:
+        return (False, None)
+    all_low = None
+    if patch_has_substr_kw:
+        all_low = all_hunk_bodies.lower()
+        if _has_any_hunk_substr_kw(all_low):
+            return (True, all_low)
+    if patch_has_banned_ident:
+        if not ALL_BANNED_BARE_IDENT_SET.isdisjoint(IDENT_SCAN_RE.findall(all_hunk_bodies)):
+            return (True, all_low)
     return (False, None)
+
+
+def _kc_col0_tok(s: str) -> str:
+    if not s or s[0] in (" ", "\t"):
+        return ""
+    return s.split(None, 1)[0]
+
+
+def _check_kconfig_hunk_boundaries(
+    pid: str,
+    file_label: str,
+    ops: List[Tuple[str, str]],
+    errors: List[str],
+) -> None:
+    """Enforce top-level block boundary & <HELP> closure invariants on every contiguous '+' run in a Kconfig hunk."""
+    n_ops = len(ops)
+    i = 0
+    while i < n_ops:
+        if ops[i][0] != "+":
+            i += 1
+            continue
+        s = i
+        while i < n_ops and ops[i][0] == "+":
+            i += 1
+        e = i
+        plus_bodies = [ops[k][1] for k in range(s, e)]
+
+        seen_cfg = False
+        seen_type = False
+        in_help = False
+        saw_help = False
+        seen_help_body = False
+        help_hdr_ind = -1
+        help_body_ind = -1
+        has_non_comment_plus = False
+        first_plus_is_blank = bool(plus_bodies) and not plus_bodies[0].strip(" \t")
+
+        for body in plus_bodies:
+            b_strip = body.lstrip(" \t")
+            if not b_strip:
+                continue
+            if in_help:
+                ind = _kconfig_indent(body)
+                if ind == 0 or (help_body_ind < 0 and ind < help_hdr_ind) or (help_body_ind >= 0 and ind < help_body_ind):
+                    if not seen_help_body:
+                        errors.append(
+                            f"{pid} ({file_label}): kconfig-empty-help-block-forbidden before {body.strip()[:60]!r}"
+                        )
+                    in_help = False
+                    help_hdr_ind = -1
+                    help_body_ind = -1
+                else:
+                    if help_body_ind < 0:
+                        help_body_ind = ind
+                    seen_help_body = True
+                    continue
+
+            if b_strip.startswith("#"):
+                continue
+            has_non_comment_plus = True
+            kc_name = _parse_kc_config_hdr(body)
+            if kc_name is not None:
+                if seen_cfg:
+                    if not seen_type:
+                        errors.append(
+                            f"{pid} ({file_label}): kconfig-missing-type-declaration before {body.strip()[:60]!r}"
+                        )
+                    if saw_help and not seen_help_body:
+                        errors.append(
+                            f"{pid} ({file_label}): kconfig-empty-help-block-forbidden before {body.strip()[:60]!r}"
+                        )
+                seen_cfg = True
+                seen_type = False
+                in_help = False
+                saw_help = False
+                seen_help_body = False
+                help_hdr_ind = -1
+                help_body_ind = -1
+            elif seen_cfg and _is_kc_help_start(body):
+                if not seen_type:
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-help-before-type-declaration-forbidden"
+                    )
+                in_help = True
+                saw_help = True
+                seen_help_body = False
+                help_hdr_ind = _kconfig_indent(body)
+                help_body_ind = -1
+            elif seen_cfg and _is_kc_type_line(body):
+                if saw_help:
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-attribute-after-help-forbidden: {body.strip()[:60]}"
+                    )
+                seen_type = True
+            elif seen_cfg and (_is_kc_default_line(body) or _is_kc_depends_line(body)):
+                if saw_help:
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-attribute-after-help-forbidden: {body.strip()[:60]}"
+                    )
+
+        if seen_cfg:
+            if not seen_type:
+                errors.append(
+                    f"{pid} ({file_label}): kconfig-missing-type-declaration in added config block"
+                )
+            if saw_help and not seen_help_body:
+                errors.append(
+                    f"{pid} ({file_label}): kconfig-empty-help-block-forbidden at end of added '+' block"
+                )
+
+        if not has_non_comment_plus:
+            continue
+
+        if s > 0:
+            prev_nonempty = None
+            for k in range(s - 1, -1, -1):
+                if ops[k][0] == " " and ops[k][1].strip(" \t"):
+                    prev_nonempty = ops[k][1]
+                    break
+            if prev_nonempty is not None:
+                if _kc_col0_tok(prev_nonempty) in ("config", "menuconfig"):
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-pre-boundary-after-bare-config-header-forbidden: "
+                        f"{prev_nonempty.strip()[:60]!r}"
+                    )
+                elif _is_kc_help_start(prev_nonempty):
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-pre-boundary-after-help-header-forbidden: "
+                        f"{prev_nonempty.strip()[:60]!r}"
+                    )
+            prev_ctx = ops[s - 1][1]
+            if not first_plus_is_blank and prev_ctx.strip(" \t"):
+                if not (prev_ctx.startswith("#") or _kc_col0_tok(prev_ctx) in KC_TOPLEVEL_CLOSE_KW_SET):
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-pre-boundary-requires-blank-or-closed-toplevel: "
+                        f"{prev_ctx.strip()[:60]!r}"
+                    )
+
+        if e < n_ops:
+            for k in range(e, n_ops):
+                if ops[k][0] != " ":
+                    break
+                cand = ops[k][1]
+                if not cand.strip(" \t"):
+                    continue
+                if cand[0] in (" ", "\t"):
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-post-boundary-indented-context-forbidden: "
+                        f"{cand.strip()[:60]!r}"
+                    )
+                elif not cand.startswith("#") and _kc_col0_tok(cand) not in KC_TOPLEVEL_KW_SET:
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-post-boundary-non-toplevel-context-forbidden: "
+                        f"{cand.strip()[:60]!r}"
+                    )
+                break
 
 
 def parse_diff_files_and_check_invariants(
@@ -2682,6 +3804,8 @@ def parse_diff_files_and_check_invariants(
         errors.append(f"{pid} ({pfile}): diff body must end with LF ('\\n')")
     if "\r" in diff_body:
         errors.append(f"{pid} ({pfile}): forbidden CR ('\\r') in diff body")
+    diff_has_substr_kw = _has_any_hunk_substr_kw(diff_body.lower())
+    diff_has_banned_ident = not ALL_BANNED_BARE_IDENT_SET.isdisjoint(IDENT_SCAN_RE.findall(diff_body))
 
     touched: List[str] = []
     if _precomputed_inv is not None:
@@ -2780,23 +3904,53 @@ def parse_diff_files_and_check_invariants(
 
     def check_hunk_export_streams(
         file_label: str,
-        ops: List[Tuple[str, str]],
-        hunk_bodies_list: List[str],
+        ops: Optional[List[Tuple[str, str]]],
+        hunk_bodies_list: Optional[List[str]],
         is_ch: bool,
+        is_mk_kb: bool = False,
+        is_kc_kb: bool = False,
+        hunk_raw: Optional[List[str]] = None,
     ) -> None:
-        if not ops:
-            return
-        if is_ch:
-            if ops[0][0] != " " or ops[-1][0] != " ":
-                errors.append(
-                    f"{pid} ({file_label}): zero-leading-context or zero-trailing-context "
-                    f"hunk forbidden on C/H file"
-                )
-
-        all_hunk_bodies = "\n".join(hunk_bodies_list)
-        need_sec, all_low_cached = _hunk_needs_security_check(all_hunk_bodies)
-        if not need_sec:
-            return
+        if hunk_raw is not None:
+            if not hunk_raw:
+                return
+            if is_ch:
+                if hunk_raw[0][0] != " " or hunk_raw[-1][0] != " ":
+                    errors.append(
+                        f"{pid} ({file_label}): zero-leading-context or zero-trailing-context "
+                        f"hunk forbidden on C/H file"
+                    )
+            hunk_bodies_list = [ln[1:] for ln in hunk_raw]
+            all_hunk_bodies = "\n".join(hunk_bodies_list)
+            need_sec, all_low_cached = _hunk_needs_security_check(
+                all_hunk_bodies, diff_has_substr_kw, diff_has_banned_ident
+            )
+            if not need_sec:
+                return
+            ops = None
+        else:
+            if not ops:
+                return
+            if is_ch:
+                if ops[0][0] != " " or ops[-1][0] != " ":
+                    errors.append(
+                        f"{pid} ({file_label}): zero-leading-context or zero-trailing-context "
+                        f"hunk forbidden on C/H file"
+                    )
+            elif is_mk_kb or is_kc_kb:
+                if ops[0][0] != " " or ops[-1][0] != " ":
+                    errors.append(
+                        f"{pid} ({file_label}): zero-leading-context or zero-trailing-context "
+                        f"hunk forbidden on Kbuild/Kconfig file"
+                    )
+                if is_kc_kb:
+                    _check_kconfig_hunk_boundaries(pid, file_label, ops, errors)
+            all_hunk_bodies = "\n".join(hunk_bodies_list)
+            need_sec, all_low_cached = _hunk_needs_security_check(
+                all_hunk_bodies, diff_has_substr_kw, diff_has_banned_ident
+            )
+            if not need_sec:
+                return
 
         # Fast path for hunks triggered solely by comments ('/*','*/') or quotes ('"', "'")
         # with zero '#', '\\', '$', non-ASCII, '??', digraphs, or banned keywords/macros.
@@ -2813,11 +3967,19 @@ def parse_diff_files_and_check_invariants(
             and "<%" not in all_hunk_bodies
             and "%>" not in all_hunk_bodies
         ):
-            fast_low = all_hunk_bodies.lower() if all_low_cached is None else all_low_cached
-            all_low_cached = fast_low
-            if not _has_any_hunk_substr_kw(fast_low):
-                all_idents_cached = IDENT_SCAN_RE.findall(all_hunk_bodies)
-                if ALL_BANNED_BARE_IDENT_SET.isdisjoint(all_idents_cached):
+            if diff_has_substr_kw:
+                fast_low = all_hunk_bodies.lower() if all_low_cached is None else all_low_cached
+                all_low_cached = fast_low
+                has_sub_kw_cur = _has_any_hunk_substr_kw(fast_low)
+            else:
+                has_sub_kw_cur = False
+            if not has_sub_kw_cur:
+                if diff_has_banned_ident:
+                    all_idents_cached = IDENT_SCAN_RE.findall(all_hunk_bodies)
+                    bare_disjoint = ALL_BANNED_BARE_IDENT_SET.isdisjoint(all_idents_cached)
+                else:
+                    bare_disjoint = True
+                if bare_disjoint:
                     fast_ok = True
                     str_scan_src = all_hunk_bodies
                     if "/*" in all_hunk_bodies or "*/" in all_hunk_bodies or "//" in all_hunk_bodies:
@@ -2830,26 +3992,46 @@ def parse_diff_files_and_check_invariants(
                                 if _has_export_kw(_join_and_decode_strlit_seq(ms).lower()):
                                     fast_ok = False
                                     break
+                    if fast_ok and is_ch and '"' in str_scan_src and "." in str_scan_src:
+                        if _find_gas_directive_in_strlits(str_scan_src) is not None:
+                            fast_ok = False
                     if fast_ok:
                         if is_ch:
                             pm_lex = False
-                            for op_c, b_c in ops:
-                                if op_c != " " and (
-                                    "/*" in b_c
-                                    or "*/" in b_c
-                                    or "//" in b_c
-                                    or '"' in b_c
-                                    or "'" in b_c
-                                ):
-                                    pm_lex = True
-                                    break
+                            if ops is None:
+                                for ln_c in hunk_raw:
+                                    if ln_c[0] != " " and (
+                                        "/*" in ln_c
+                                        or "*/" in ln_c
+                                        or "//" in ln_c
+                                        or '"' in ln_c
+                                        or "'" in ln_c
+                                    ):
+                                        pm_lex = True
+                                        break
+                            else:
+                                for op_c, b_c in ops:
+                                    if op_c != " " and (
+                                        "/*" in b_c
+                                        or "*/" in b_c
+                                        or "//" in b_c
+                                        or '"' in b_c
+                                        or "'" in b_c
+                                    ):
+                                        pm_lex = True
+                                        break
                             if pm_lex:
+                                if ops is None:
+                                    ops = [(ln[0], b) for ln, b in zip(hunk_raw, hunk_bodies_list)]
                                 o_txt = "\n".join(b_c for op_c, b_c in ops if op_c != "+")
                                 n_txt = "\n".join(b_c for op_c, b_c in ops if op_c != "-")
                                 _check_hunk_comment_quote_balance(
                                     ops, o_txt, n_txt, pid, file_label, errors, check_spliced=False
                                 )
                         return
+
+        if ops is None:
+            ops = [(ln[0], b) for ln, b in zip(hunk_raw, hunk_bodies_list)]
 
         plus_blocks: List[str] = []
         minus_blocks: List[str] = []
@@ -2961,6 +4143,7 @@ def parse_diff_files_and_check_invariants(
                     check_includes=False,
                     spliced=blk_spl,
                     file_label=file_label,
+                    forbid_includes=True,
                 )
                 if lex_hit is not None:
                     errors.append(
@@ -3002,8 +4185,8 @@ def parse_diff_files_and_check_invariants(
                 or "%:" in all_hunk_bodies
                 or ("%" in all_hunk_bodies and ("\\" in all_hunk_bodies or "??" in all_hunk_bodies))
             ):
-                old_d, old_oe, old_ob, old_cexp, _, old_pp_lns = _simulate_pp_stack(old_entries)
-                new_d, new_oe, new_ob, new_cexp, new_false, new_pp_lns = _simulate_pp_stack(new_entries)
+                old_d, old_oe, old_ob, old_cexp, old_cinc, _, old_pp_lns = _simulate_pp_stack(old_entries)
+                new_d, new_oe, new_ob, new_cexp, new_cinc, new_false, new_pp_lns = _simulate_pp_stack(new_entries)
                 if new_false:
                     errors.append(
                         f"{pid} ({file_label}): unconditional always-false #if directive forbidden ({new_false[0]})"
@@ -3017,6 +4200,11 @@ def parse_diff_files_and_check_invariants(
                     errors.append(
                         f"{pid} ({file_label}): preprocessor conditional directive alters active guard "
                         f"around context EXPORT_SYMBOL"
+                    )
+                if old_cinc != new_cinc:
+                    errors.append(
+                        f"{pid} ({file_label}): preprocessor conditional directive alters active guard "
+                        f"around context #include"
                     )
                 if old_pp_lns != new_pp_lns:
                     old_pp_cnt: Dict[str, int] = {}
@@ -3044,6 +4232,7 @@ def parse_diff_files_and_check_invariants(
                             is_tier0=False,
                             check_includes=False,
                             file_label=file_label,
+                            forbid_includes=True,
                         )
                         if pp_rem_hit is not None:
                             errors.append(
@@ -3102,6 +4291,10 @@ def parse_diff_files_and_check_invariants(
                     if o_asm != n_asm:
                         errors.append(
                             f"{pid} ({file_label}): inline asm delta forbidden across hunk stream"
+                        )
+                    elif (o_asm > 0 or n_asm > 0) and _hunk_edits_inside_asm(old_entries, new_entries):
+                        errors.append(
+                            f"{pid} ({file_label}): edits inside existing inline asm(...) statement forbidden"
                         )
                     o_sec = sum(1 for t in old_idents if t in BARE_SECTION_ATTR_SET)
                     n_sec = sum(1 for t in new_idents if t in BARE_SECTION_ATTR_SET)
@@ -3232,10 +4425,67 @@ def parse_diff_files_and_check_invariants(
     kconfig_help_body_indent = -1
     hunk_ops: List[Tuple[str, str]] = []
     hunk_bodies: List[str] = []
+    hunk_raw: List[str] = []
 
     for line in split_lf_lines(diff_body):
         if rem_old > 0 or rem_new > 0:
             ch0 = line[0] if line else ""
+            if not is_special_kb:
+                if ch0 == " ":
+                    if rem_old <= 0 or rem_new <= 0:
+                        errors.append(
+                            f"{pid} ({cur_fa}): context line exceeds hunk count "
+                            f"(rem_old={rem_old}, rem_new={rem_new}): {line!r}"
+                        )
+                        allow_no_newline = False
+                    else:
+                        rem_old -= 1
+                        rem_new -= 1
+                        allow_no_newline = True
+                        hunk_raw.append(line)
+                elif ch0 == "+":
+                    if rem_new <= 0:
+                        errors.append(
+                            f"{pid} ({cur_fa}): added line exceeds hunk count "
+                            f"(rem_old={rem_old}, rem_new={rem_new}): {line!r}"
+                        )
+                        allow_no_newline = False
+                    else:
+                        rem_new -= 1
+                        allow_no_newline = True
+                        hunk_raw.append(line)
+                elif ch0 == "-":
+                    if rem_old <= 0:
+                        errors.append(
+                            f"{pid} ({cur_fa}): removed line exceeds hunk count "
+                            f"(rem_old={rem_old}, rem_new={rem_new}): {line!r}"
+                        )
+                        allow_no_newline = False
+                    else:
+                        rem_old -= 1
+                        allow_no_newline = True
+                        hunk_raw.append(line)
+                elif ch0 == "\\" and line == NO_NEWLINE_LINE:
+                    if not allow_no_newline:
+                        errors.append(
+                            f"{pid} ({cur_fa}): unexpected '{NO_NEWLINE_LINE}' without preceding hunk body line"
+                        )
+                    allow_no_newline = False
+                    continue
+                else:
+                    errors.append(
+                        f"{pid} ({cur_fa}): malformed unified diff hunk line: {line!r}"
+                    )
+                    check_hunk_export_streams(cur_fa, None, None, is_cur_ch, False, False, hunk_raw=hunk_raw)
+                    hunk_raw = []
+                    allow_no_newline = False
+                    rem_old = 0
+                    rem_new = 0
+                    continue
+                if rem_old == 0 and rem_new == 0:
+                    check_hunk_export_streams(cur_fa, None, None, is_cur_ch, False, False, hunk_raw=hunk_raw)
+                    hunk_raw = []
+                continue
             if ch0 == " ":
                 if rem_old <= 0 or rem_new <= 0:
                     errors.append(
@@ -3256,7 +4506,7 @@ def parse_diff_files_and_check_invariants(
                     kconfig_help_hdr_indent = -1
                     kconfig_help_body_indent = -1
                 if rem_old == 0 and rem_new == 0:
-                    check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch)
+                    check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch, is_mk_kbuild, is_cur_kc)
                     hunk_ops = []
                     hunk_bodies = []
                 continue
@@ -3302,7 +4552,7 @@ def parse_diff_files_and_check_invariants(
                 errors.append(
                     f"{pid} ({cur_fa}): malformed unified diff hunk line: {line!r}"
                 )
-                check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch)
+                check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch, is_mk_kbuild, is_cur_kc)
                 hunk_ops = []
                 hunk_bodies = []
                 allow_no_newline = False
@@ -3330,7 +4580,12 @@ def parse_diff_files_and_check_invariants(
                             f"{pid} ({cur_fa}): kbuild-makefile-deletion-forbidden: {line.strip()[:80]}"
                         )
                     elif ch0 == "+":
-                        if (
+                        mk_dir = cur_fa.rsplit("/", 1)[0] if "/" in cur_fa else ""
+                        if _tier0_kbuild_info is not None and mk_dir not in _tier0_kbuild_info[0]:
+                            errors.append(
+                                f"{pid} ({cur_fa}): kbuild-makefile-dir-not-in-tier0-sources: {mk_dir!r}"
+                            )
+                        elif (
                             len(hunk_ops) >= 2
                             and hunk_ops[-2][0] == " "
                             and hunk_ops[-2][1].rstrip(" \t").endswith("\\")
@@ -3338,38 +4593,52 @@ def parse_diff_files_and_check_invariants(
                             errors.append(
                                 f"{pid} ({cur_fa}): kbuild-makefile-preceding-continuation-forbidden: {line.strip()[:80]}"
                             )
-                        elif not _is_printable_ascii_tab(body) or "\\" in body:
+                        elif "\t" in body:
+                            errors.append(
+                                f"{pid} ({cur_fa}): kbuild-makefile-tab-forbidden: {line.strip()[:80]}"
+                            )
+                        elif not body.isascii() or not body.isprintable() or "`" in body or "\\" in body:
                             errors.append(
                                 f"{pid} ({cur_fa}): kbuild-makefile-continuation-or-non-ascii-forbidden: {line.strip()[:80]}"
                             )
                         else:
-                            b_strip = body.lstrip(" \t")
-                            if b_strip and not b_strip.startswith("#"):
-                                m_obj = _parse_mk_obj_mount(body)
-                                if m_obj is None:
-                                    errors.append(
-                                        f"{pid} ({cur_fa}): kbuild-makefile-line-not-in-closed-whitelist: {line.strip()[:80]}"
-                                    )
-                                else:
-                                    cfg_sym, obj_stem = m_obj
-                                    mk_dir = cur_fa.rsplit("/", 1)[0] if "/" in cur_fa else ""
-                                    if _tier0_kbuild_info is not None:
-                                        allowed_pairs = _tier0_kbuild_info[0].get(mk_dir, set())
-                                        if (cfg_sym, obj_stem) not in allowed_pairs:
-                                            errors.append(
-                                                f"{pid} ({cur_fa}): kbuild-makefile-target-not-in-tier0-sources: "
-                                                f"({cfg_sym}, {mk_dir}/{obj_stem}.c)"
-                                            )
-                                    elif not cfg_sym.startswith("CONFIG_TCP_CONG_") or cfg_sym == "CONFIG_TCP_CONG_BBR":
+                            b_strip = body.lstrip(" ")
+                            if b_strip:
+                                if b_strip.startswith("#"):
+                                    if not _is_mk_comment_line(body):
                                         errors.append(
-                                            f"{pid} ({cur_fa}): kbuild-makefile-target-not-in-closed-whitelist: {line.strip()[:80]}"
+                                            f"{pid} ({cur_fa}): kbuild-makefile-comment-not-in-closed-whitelist: {line.strip()[:80]}"
                                         )
+                                else:
+                                    m_obj = _parse_mk_obj_mount(body)
+                                    if m_obj is None:
+                                        errors.append(
+                                            f"{pid} ({cur_fa}): kbuild-makefile-line-not-in-closed-whitelist: {line.strip()[:80]}"
+                                        )
+                                    else:
+                                        cfg_sym, obj_stem = m_obj
+                                        if _tier0_kbuild_info is not None:
+                                            allowed_pairs = _tier0_kbuild_info[0].get(mk_dir, set())
+                                            if (cfg_sym, obj_stem) not in allowed_pairs:
+                                                errors.append(
+                                                    f"{pid} ({cur_fa}): kbuild-makefile-target-not-in-tier0-sources: "
+                                                    f"({cfg_sym}, {mk_dir}/{obj_stem}.c)"
+                                                )
+                                        elif not cfg_sym.startswith("CONFIG_TCP_CONG_") or cfg_sym == "CONFIG_TCP_CONG_BBR":
+                                            errors.append(
+                                                f"{pid} ({cur_fa}): kbuild-makefile-target-not-in-closed-whitelist: {line.strip()[:80]}"
+                                            )
                 if is_cur_kc:
                     if ch0 == "-":
                         errors.append(
                             f"{pid} ({cur_fa}): kconfig-deletion-forbidden: {line.strip()[:80]}"
                         )
                     elif ch0 == "+":
+                        kc_dir = cur_fa.rsplit("/", 1)[0] if "/" in cur_fa else ""
+                        if _tier0_kbuild_info is not None and kc_dir not in _tier0_kbuild_info[0]:
+                            errors.append(
+                                f"{pid} ({cur_fa}): kconfig-dir-not-in-tier0-sources: {kc_dir!r}"
+                            )
                         if (
                             len(hunk_ops) >= 2
                             and hunk_ops[-2][0] == " "
@@ -3461,7 +4730,7 @@ def parse_diff_files_and_check_invariants(
                                 f"{pid}: must not modify existing config TCP_CONG_BBR: {line.strip()}"
                             )
             if rem_old == 0 and rem_new == 0:
-                check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch)
+                check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch, is_mk_kbuild, is_cur_kc)
                 hunk_ops = []
                 hunk_bodies = []
             continue
@@ -3497,6 +4766,7 @@ def parse_diff_files_and_check_invariants(
                     rem_new = h_new
                     hunk_ops = []
                     hunk_bodies = []
+                    hunk_raw = []
                     in_kconfig_help = False
                     seen_kconfig_config = False
                     kconfig_help_hdr_indent = -1
@@ -3523,6 +4793,7 @@ def parse_diff_files_and_check_invariants(
             kconfig_help_body_indent = -1
             hunk_ops = []
             hunk_bodies = []
+            hunk_raw = []
             dg_rest = line[11:]
             dg_parts = dg_rest.split(" b/") if dg_rest.startswith("a/") else []
             if (
@@ -3608,8 +4879,11 @@ def parse_diff_files_and_check_invariants(
             f"{pid} ({cur_fa}): unexpected line outside unified diff hunk: {line!r}"
         )
 
+    if hunk_raw:
+        check_hunk_export_streams(cur_fa, None, None, is_cur_ch, False, False, hunk_raw=hunk_raw)
+        hunk_raw = []
     if hunk_ops:
-        check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch)
+        check_hunk_export_streams(cur_fa, hunk_ops, hunk_bodies, is_cur_ch, is_mk_kbuild, is_cur_kc)
         hunk_ops = []
         hunk_bodies = []
     if rem_old > 0 or rem_new > 0:
@@ -3721,11 +4995,23 @@ def run_git_apply(target_dir: str, patch_bytes: bytes, check_only: bool) -> Tupl
 def copy_touched_subset(kernel_dir: str, dst_dir: str, rel_paths: Set[str]) -> List[str]:
     import shutil
     kdir_s = os.fspath(kernel_dir)
+    real_kdir_s = os.path.realpath(kdir_s)
+    verified_nonsymlink_dirs: Set[str] = set()
     dst_s = os.fspath(dst_dir)
     missing: List[str] = []
-    check_no_symlink_escape(kdir_s, "Makefile")
+    check_no_symlink_escape(
+        kdir_s,
+        "Makefile",
+        real_root=real_kdir_s,
+        verified_dirs=verified_nonsymlink_dirs,
+    )
     for rel in sorted(rel_paths):
-        check_no_symlink_escape(kdir_s, rel)
+        check_no_symlink_escape(
+            kdir_s,
+            rel,
+            real_root=real_kdir_s,
+            verified_dirs=verified_nonsymlink_dirs,
+        )
         src = os.path.join(kdir_s, rel)
         if not os.path.isfile(src):
             missing.append(rel)
@@ -3829,13 +5115,19 @@ def _parse_cli_args(argv: List[str]) -> _CLIArgs:
 
 def _run_main() -> int:
     args = _parse_cli_args(sys.argv[1:])
+    verified_nonsymlink_dirs: Set[str] = set()
+    verified_kdir_dirs: Set[str] = set()
 
     try:
         if args.repo_root is not None:
             repo_root = os.path.realpath(args.repo_root)
             if args.manifest is None:
                 check_no_symlink_escape(
-                    repo_root, "tools/bt10-kernel-patches.json", root_label="repo_root"
+                    repo_root,
+                    "tools/bt10-kernel-patches.json",
+                    root_label="repo_root",
+                    real_root=repo_root,
+                    verified_dirs=verified_nonsymlink_dirs,
                 )
                 manifest_path = os.path.join(repo_root, "tools", "bt10-kernel-patches.json")
             else:
@@ -3853,10 +5145,14 @@ def _run_main() -> int:
                         abs_raw_m = cwd_cand
                 else:
                     abs_raw_m = raw_m
-                rel_under_repo = _find_relpath_under_root(repo_root, abs_raw_m)
+                rel_under_repo = _find_relpath_under_root(repo_root, abs_raw_m, real_root=repo_root)
                 if rel_under_repo is not None:
                     check_no_symlink_escape(
-                        repo_root, rel_under_repo, root_label="repo_root"
+                        repo_root,
+                        rel_under_repo,
+                        root_label="repo_root",
+                        real_root=repo_root,
+                        verified_dirs=verified_nonsymlink_dirs,
                     )
                 elif os.path.islink(os.path.normpath(abs_raw_m)):
                     raise ValueError(
@@ -3882,10 +5178,14 @@ def _run_main() -> int:
                 repo_root = os.path.realpath(m_parent)
             else:
                 repo_root = os.path.realpath(os.path.dirname(m_parent))
-            rel_under_repo = _find_relpath_under_root(repo_root, abs_raw_m)
+            rel_under_repo = _find_relpath_under_root(repo_root, abs_raw_m, real_root=repo_root)
             if rel_under_repo is not None:
                 check_no_symlink_escape(
-                    repo_root, rel_under_repo, root_label="repo_root"
+                    repo_root,
+                    rel_under_repo,
+                    root_label="repo_root",
+                    real_root=repo_root,
+                    verified_dirs=verified_nonsymlink_dirs,
                 )
             elif os.path.islink(m_lex):
                 raise ValueError(
@@ -3895,14 +5195,37 @@ def _run_main() -> int:
         else:
             repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
             check_no_symlink_escape(
-                repo_root, "tools/bt10-kernel-patches.json", root_label="repo_root"
+                repo_root,
+                "tools/bt10-kernel-patches.json",
+                root_label="repo_root",
+                real_root=repo_root,
+                verified_dirs=verified_nonsymlink_dirs,
             )
             manifest_path = os.path.join(repo_root, "tools", "bt10-kernel-patches.json")
     except ValueError as exc:
         print(f"ERROR: manifest symlink/escape check failed: {exc}", file=sys.stderr)
         return 1
 
-    if not os.path.isfile(manifest_path):
+    try:
+        mfd = os.open(manifest_path, _O_RDONLY_NOFOLLOW)
+    except OSError as exc:
+        import errno as _errno
+        if exc.errno == _errno.ELOOP or os.path.islink(manifest_path):
+            print(
+                f"ERROR: manifest symlink/escape check failed: symlink manifest forbidden: {manifest_path!r}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"ERROR: manifest not found: {manifest_path}", file=sys.stderr)
+        return 2
+    try:
+        manifest_raw = _read_fd_regular_all(mfd)
+    except OSError as exc:
+        print(f"ERROR: failed to parse manifest JSON: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        os.close(mfd)
+    if manifest_raw is None:
         print(f"ERROR: manifest not found: {manifest_path}", file=sys.stderr)
         return 2
 
@@ -3916,7 +5239,13 @@ def _run_main() -> int:
             return 2
         kernel_dir = os.path.realpath(args.kernel_dir)
         try:
-            check_no_symlink_escape(kernel_dir, "Makefile", root_label="kernel_dir")
+            check_no_symlink_escape(
+                kernel_dir,
+                "Makefile",
+                root_label="kernel_dir",
+                real_root=kernel_dir,
+                verified_dirs=verified_kdir_dirs,
+            )
         except ValueError as exc:
             print(f"ERROR: kernel-dir Makefile symlink/escape check failed: {exc}", file=sys.stderr)
             return 1
@@ -3925,8 +5254,7 @@ def _run_main() -> int:
             return 2
 
     try:
-        with open(manifest_path, "rb") as mfh:
-            manifest_text = mfh.read().decode("utf-8")
+        manifest_text = manifest_raw.decode("utf-8")
         manifest = load_json_no_duplicates(manifest_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         print(f"ERROR: failed to parse manifest JSON: {exc}", file=sys.stderr)
@@ -3935,6 +5263,34 @@ def _run_main() -> int:
     if type(manifest) is not dict:
         print("ERROR: manifest top-level JSON must be an object", file=sys.stderr)
         return 1
+
+    # Start pipelined O_NOFOLLOW dir_fd prefetch right after JSON parse so VirtioFS I/O overlaps 0a..0e + parsing
+    early_prefetch_rels: List[str] = []
+    _raw_p_early = manifest.get("patches")
+    if type(_raw_p_early) is list:
+        for _pe in _raw_p_early:
+            if type(_pe) is dict:
+                _pf = _pe.get("patch_file")
+                if type(_pf) is str and _pf.endswith(".patch"):
+                    try:
+                        validate_canonical_relpath(_pf)
+                    except ValueError:
+                        continue
+                    early_prefetch_rels.append(_pf)
+    _raw_t_early = manifest.get("tier0_sources")
+    if type(_raw_t_early) is list:
+        for _te in _raw_t_early:
+            if type(_te) is dict:
+                _sf = _te.get("source_file")
+                if type(_sf) is str and _sf:
+                    try:
+                        validate_canonical_relpath(_sf)
+                    except ValueError:
+                        continue
+                    early_prefetch_rels.append(_sf)
+    get_prefetched, close_prefetch = _start_prefetch_regular_no_symlink(
+        repo_root, early_prefetch_rels, "repo_root", verified_nonsymlink_dirs
+    )
 
     invariant_errors: List[str] = []
     sha_errors: List[str] = []
@@ -4359,6 +5715,33 @@ def _run_main() -> int:
                     seen_map_paths.add(item_low)
                     hdr_allow_map.setdefault(map_pid, set()).add(item)
 
+    tier0_mk_bindings: Dict[str, Set[Tuple[str, str]]] = {}
+    tier0_kc_syms: Set[str] = set()
+    tier0_dest_dirs: Set[str] = set()
+    for raw_s in raw_tier0_sources:
+        if type(raw_s) is not dict:
+            continue
+        d_rel = raw_s.get("dest_relpath")
+        kc_sym = raw_s.get("kconfig")
+        if (
+            type(d_rel) is str
+            and "/" in d_rel
+            and d_rel.endswith(".c")
+            and type(kc_sym) is str
+            and kc_sym.startswith("CONFIG_")
+        ):
+            d_parts = d_rel.split("/")
+            if (
+                len(d_parts) == 3
+                and d_parts[0] == "net"
+                and d_parts[1] == "ipv4"
+                and len(d_parts[2]) > 2
+            ):
+                d_dir, d_base = d_rel.rsplit("/", 1)
+                tier0_mk_bindings.setdefault(d_dir, set()).add((kc_sym, d_base[:-2]))
+                tier0_kc_syms.add(kc_sym)
+                tier0_dest_dirs.add(d_dir)
+
     kb_allow_map: Dict[str, Set[str]] = {}
     if "kbuild_allowlist_by_patch_id" in invariants:
         mobj = invariants["kbuild_allowlist_by_patch_id"]
@@ -4411,6 +5794,16 @@ def _run_main() -> int:
                     ):
                         invariant_errors.append(
                             f"invariants.kbuild_allowlist_by_patch_id[{map_pid}]: forbidden path '{item}'"
+                        )
+                        continue
+                    item_dir = item.rsplit("/", 1)[0]
+                    item_base_low = item_parts_low[-1]
+                    if item_dir not in tier0_dest_dirs or not (
+                        item_base_low in ("makefile", "kbuild") or is_kconfig_file(item)
+                    ):
+                        invariant_errors.append(
+                            f"invariants.kbuild_allowlist_by_patch_id[{map_pid}]: kbuild path '{item}' "
+                            f"must be Makefile/Kbuild/Kconfig inside tier0_sources directory ({sorted(tier0_dest_dirs)})"
                         )
                         continue
                     if item_low in seen_map_paths:
@@ -4535,6 +5928,7 @@ def _run_main() -> int:
         assert kernel_dir is not None
         ok_mf, mf_errs = check_makefile_sublevel_lock(kernel_dir, sublevel_lock)
         if not ok_mf:
+            close_prefetch()
             print(f"ERROR: pre-apply kernel Makefile lock failed: {mf_errs}", file=sys.stderr)
             return 1
 
@@ -4548,8 +5942,8 @@ def _run_main() -> int:
     bundle_lines: List[str] = []
 
     # 1. Verify repo_root symlink defense, SHA-256, UTF-8, and static invariants for every patch
-    real_repo_root = os.path.realpath(repo_root)
-    verified_repo_dirs: Set[str] = set()
+    real_repo_root = repo_root
+    verified_repo_dirs = verified_nonsymlink_dirs
     precomputed_inv = (
         allow_headers_set,
         hdr_allow_map,
@@ -4558,295 +5952,301 @@ def _run_main() -> int:
         forbid_m_prefixes_tup,
         verified_patch_targets,
     )
-    tier0_mk_bindings: Dict[str, Set[Tuple[str, str]]] = {}
-    tier0_kc_syms: Set[str] = set()
-    for raw_s in raw_tier0_sources:
-        if type(raw_s) is not dict:
-            continue
-        d_rel = raw_s.get("dest_relpath")
-        kc_sym = raw_s.get("kconfig")
-        if (
-            type(d_rel) is str
-            and "/" in d_rel
-            and d_rel.endswith(".c")
-            and type(kc_sym) is str
-            and kc_sym.startswith("CONFIG_")
-        ):
-            d_dir, d_base = d_rel.rsplit("/", 1)
-            tier0_mk_bindings.setdefault(d_dir, set()).add((kc_sym, d_base[:-2]))
-            tier0_kc_syms.add(kc_sym)
     tier0_kbuild_info = (tier0_mk_bindings, tier0_kc_syms)
-    for _, entry, eid, _ in patches_checked:
-        pfile_rel = entry.get("patch_file")
-        if type(pfile_rel) is not str or pfile_rel not in seen_patch_files:
+
+    try:
+        for _, entry, eid, _ in patches_checked:
+            pfile_rel = entry.get("patch_file")
+            if type(pfile_rel) is not str or pfile_rel not in seen_patch_files:
+                try:
+                    validate_canonical_relpath(pfile_rel)
+                except ValueError:
+                    continue
+
+            expected_psha = entry.get("patch_sha256")
+            psha_valid = False
             try:
-                validate_canonical_relpath(pfile_rel)
-            except ValueError:
+                validate_sha256_hex(expected_psha, f"{eid}.patch_sha256")
+                psha_valid = True
+            except ValueError as exc:
+                sha_errors.append(str(exc))
+
+            pf_hit = get_prefetched(pfile_rel)
+            if pf_hit is not None:
+                raw_bytes, pf_err = pf_hit
+                if pf_err is not None:
+                    invariant_errors.append(f"{eid}: patch_file symlink/escape check failed: {pf_err}")
+                    continue
+            else:
+                try:
+                    raw_bytes = _read_regular_no_symlink(
+                        real_repo_root,
+                        pfile_rel,
+                        "repo_root",
+                        verified_repo_dirs,
+                        skip_relpath_check=True,
+                    )
+                except ValueError as exc:
+                    invariant_errors.append(f"{eid}: patch_file symlink/escape check failed: {exc}")
+                    continue
+            if raw_bytes is None:
+                sha_errors.append(f"{eid}: missing patch file {pfile_rel}")
+                continue
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if not psha_valid:
+                continue
+            if actual_sha != expected_psha:
+                sha_errors.append(
+                    f"{eid}: SHA-256 mismatch (got {actual_sha}, expected {expected_psha})"
+                )
+                continue
+            bundle_lines.append(f"{eid}:{actual_sha}")
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                invariant_errors.append(
+                    f"{eid} ({pfile_rel}): invalid UTF-8 encoding: {exc}"
+                )
+                continue
+            touched, errs = parse_diff_files_and_check_invariants(
+                entry,
+                text,
+                invariants,
+                _precomputed_inv=precomputed_inv,
+                _tier0_kbuild_info=tier0_kbuild_info,
+            )
+            if errs:
+                invariant_errors.extend(errs)
+            for tf in touched:
+                patch_touched_files.add(tf)
+                patch_touched_files_low.add(tf.lower())
+                all_touched_files.add(tf)
+                if tf.endswith(".h"):
+                    touched_headers.add(tf)
+            grp = entry.get("group")
+            if type(grp) is str:
+                group_counts[grp] = group_counts.get(grp, 0) + 1
+            loaded_patches.append((entry, raw_bytes))
+
+        # 2. Verify closed schema, single-level net/ipv4/*.c lock, repo_root symlink defense,
+        #    SHA-256, UTF-8/control chars, and 3-view export/ksymtab/paste check for Tier 0 C sources
+        seen_tier0_ids: Set[str] = set()
+        seen_tier0_names: Set[str] = set()
+        seen_tier0_sources: Set[str] = set()
+        seen_tier0_dests_low: Set[str] = set()
+        seen_tier0_kos_low: Set[str] = set()
+        valid_tier0_entries: List[dict] = []
+
+        for idx, src_entry in enumerate(raw_tier0_sources):
+            if type(src_entry) is not dict:
+                invariant_errors.append(f"manifest tier0_sources[{idx}] must be an object")
                 continue
 
-        expected_psha = entry.get("patch_sha256")
-        psha_valid = False
-        try:
-            validate_sha256_hex(expected_psha, f"{eid}.patch_sha256")
-            psha_valid = True
-        except ValueError as exc:
-            sha_errors.append(str(exc))
-
-        try:
-            raw_bytes = _read_regular_no_symlink(
-                real_repo_root,
-                pfile_rel,
-                "repo_root",
-                verified_repo_dirs,
-                skip_relpath_check=True,
-            )
-        except ValueError as exc:
-            invariant_errors.append(f"{eid}: patch_file symlink/escape check failed: {exc}")
-            continue
-        if raw_bytes is None:
-            sha_errors.append(f"{eid}: missing patch file {pfile_rel}")
-            continue
-        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-        if not psha_valid:
-            continue
-        if actual_sha != expected_psha:
-            sha_errors.append(
-                f"{eid}: SHA-256 mismatch (got {actual_sha}, expected {expected_psha})"
-            )
-            continue
-        bundle_lines.append(f"{eid}:{actual_sha}")
-        try:
-            text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            invariant_errors.append(
-                f"{eid} ({pfile_rel}): invalid UTF-8 encoding: {exc}"
-            )
-            continue
-        touched, errs = parse_diff_files_and_check_invariants(
-            entry,
-            text,
-            invariants,
-            _precomputed_inv=precomputed_inv,
-            _tier0_kbuild_info=tier0_kbuild_info,
-        )
-        if errs:
-            invariant_errors.extend(errs)
-        for tf in touched:
-            patch_touched_files.add(tf)
-            patch_touched_files_low.add(tf.lower())
-            all_touched_files.add(tf)
-            if tf.endswith(".h"):
-                touched_headers.add(tf)
-        grp = entry.get("group")
-        if type(grp) is str:
-            group_counts[grp] = group_counts.get(grp, 0) + 1
-        loaded_patches.append((entry, raw_bytes))
-
-    # 2. Verify closed schema, single-level net/ipv4/*.c lock, repo_root symlink defense,
-    #    SHA-256, UTF-8/control chars, and 3-view export/ksymtab/paste check for Tier 0 C sources
-    seen_tier0_ids: Set[str] = set()
-    seen_tier0_names: Set[str] = set()
-    seen_tier0_sources: Set[str] = set()
-    seen_tier0_dests_low: Set[str] = set()
-    seen_tier0_kos_low: Set[str] = set()
-    valid_tier0_entries: List[dict] = []
-
-    for idx, src_entry in enumerate(raw_tier0_sources):
-        if type(src_entry) is not dict:
-            invariant_errors.append(f"manifest tier0_sources[{idx}] must be an object")
-            continue
-
-        raw_sid = src_entry.get("id")
-        if not _is_nonempty_ascii_token(raw_sid):
-            sid = f"tier0_sources[{idx}]"
-            invariant_errors.append(
-                f"{sid}: manifest tier0_sources 'id' must be non-empty canonical ASCII str, got {raw_sid!r}"
-            )
-        else:
-            sid = raw_sid
-            if sid in seen_tier0_ids or sid in seen_patch_ids:
-                invariant_errors.append(f"{sid}: duplicate tier0_sources id")
-            else:
-                seen_tier0_ids.add(sid)
-
-        _check_closed_keys(
-            src_entry,
-            TIER0_SOURCE_REQUIRED_KEYS,
-            TIER0_SOURCE_ALLOWED_KEYS,
-            f"manifest tier0_sources[{idx}] ({sid})",
-            invariant_errors,
-        )
-
-        raw_name = src_entry.get("name")
-        if not _is_nonempty_ascii_token(raw_name):
-            invariant_errors.append(
-                f"{sid}: tier0_sources 'name' must be non-empty canonical ASCII str, got {raw_name!r}"
-            )
-        elif raw_name in seen_tier0_names:
-            invariant_errors.append(f"{sid}: duplicate tier0_sources name: {raw_name!r}")
-        else:
-            seen_tier0_names.add(raw_name)
-
-        raw_upstream_ref = src_entry.get("upstream_ref")
-        if not _is_nonempty_printable_ascii(raw_upstream_ref):
-            invariant_errors.append(
-                f"{sid}: tier0_sources 'upstream_ref' must be non-empty printable ASCII str, got {raw_upstream_ref!r}"
-            )
-
-        raw_kconfig = src_entry.get("kconfig")
-        if not _is_nonempty_ascii_token(raw_kconfig) or not raw_kconfig.startswith("CONFIG_"):
-            invariant_errors.append(
-                f"{sid}: tier0_sources 'kconfig' must be canonical 'CONFIG_*' str, got {raw_kconfig!r}"
-            )
-
-        src_path_ok = True
-        dest_path_ok = True
-
-        src_rel = src_entry.get("source_file")
-        try:
-            validate_canonical_relpath(src_rel)
-        except ValueError as exc:
-            invariant_errors.append(f"{sid}: manifest tier0_sources 'source_file' invalid: {exc}")
-            src_path_ok = False
-        else:
-            if not src_rel.endswith(".c"):
+            raw_sid = src_entry.get("id")
+            if not _is_nonempty_ascii_token(raw_sid):
+                sid = f"tier0_sources[{idx}]"
                 invariant_errors.append(
-                    f"{sid}: manifest tier0_sources 'source_file' must end with '.c': {src_rel!r}"
-                )
-            if src_rel in seen_tier0_sources:
-                invariant_errors.append(
-                    f"{sid}: duplicate tier0_sources source_file: {src_rel!r}"
+                    f"{sid}: manifest tier0_sources 'id' must be non-empty canonical ASCII str, got {raw_sid!r}"
                 )
             else:
-                seen_tier0_sources.add(src_rel)
+                sid = raw_sid
+                if sid in seen_tier0_ids or sid in seen_patch_ids:
+                    invariant_errors.append(f"{sid}: duplicate tier0_sources id")
+                else:
+                    seen_tier0_ids.add(sid)
 
-        dest_rel = src_entry.get("dest_relpath")
-        try:
-            validate_canonical_relpath(dest_rel)
-        except ValueError as exc:
-            invariant_errors.append(f"{sid}: manifest tier0_sources 'dest_relpath' invalid: {exc}")
-            dest_path_ok = False
-        else:
-            dest_low = dest_rel.lower()
-            if dest_low in seen_tier0_dests_low:
+            _check_closed_keys(
+                src_entry,
+                TIER0_SOURCE_REQUIRED_KEYS,
+                TIER0_SOURCE_ALLOWED_KEYS,
+                f"manifest tier0_sources[{idx}] ({sid})",
+                invariant_errors,
+            )
+
+            raw_name = src_entry.get("name")
+            if not _is_nonempty_ascii_token(raw_name):
                 invariant_errors.append(
-                    f"{sid}: duplicate tier0_sources dest_relpath: {dest_rel!r}"
+                    f"{sid}: tier0_sources 'name' must be non-empty canonical ASCII str, got {raw_name!r}"
                 )
+            elif raw_name in seen_tier0_names:
+                invariant_errors.append(f"{sid}: duplicate tier0_sources name: {raw_name!r}")
             else:
-                seen_tier0_dests_low.add(dest_low)
+                seen_tier0_names.add(raw_name)
 
-        mod_ko = src_entry.get("module_ko")
-        try:
-            validate_canonical_relpath(mod_ko)
-        except ValueError as exc:
-            invariant_errors.append(f"{sid}: manifest tier0_sources 'module_ko' invalid: {exc}")
-        else:
-            if not mod_ko.endswith(".ko"):
+            raw_upstream_ref = src_entry.get("upstream_ref")
+            if not _is_nonempty_printable_ascii(raw_upstream_ref):
                 invariant_errors.append(
-                    f"{sid}: manifest tier0_sources 'module_ko' must end with '.ko': {mod_ko!r}"
+                    f"{sid}: tier0_sources 'upstream_ref' must be non-empty printable ASCII str, got {raw_upstream_ref!r}"
                 )
-            mod_ko_low = mod_ko.lower()
-            if mod_ko_low in seen_tier0_kos_low:
+
+            raw_kconfig = src_entry.get("kconfig")
+            if not _is_nonempty_ascii_token(raw_kconfig) or not raw_kconfig.startswith("CONFIG_"):
                 invariant_errors.append(
-                    f"{sid}: duplicate tier0_sources module_ko: {mod_ko!r}"
+                    f"{sid}: tier0_sources 'kconfig' must be canonical 'CONFIG_*' str, got {raw_kconfig!r}"
                 )
+
+            src_path_ok = True
+            dest_path_ok = True
+
+            src_rel = src_entry.get("source_file")
+            try:
+                validate_canonical_relpath(src_rel)
+            except ValueError as exc:
+                invariant_errors.append(f"{sid}: manifest tier0_sources 'source_file' invalid: {exc}")
+                src_path_ok = False
             else:
-                seen_tier0_kos_low.add(mod_ko_low)
+                if not src_rel.endswith(".c"):
+                    invariant_errors.append(
+                        f"{sid}: manifest tier0_sources 'source_file' must end with '.c': {src_rel!r}"
+                    )
+                if src_rel in seen_tier0_sources:
+                    invariant_errors.append(
+                        f"{sid}: duplicate tier0_sources source_file: {src_rel!r}"
+                    )
+                else:
+                    seen_tier0_sources.add(src_rel)
 
-        if dest_path_ok:
-            invariant_errors.extend(
-                check_tier0_dest_allowed(
-                    sid, dest_rel, forbid_files_low, forbid_m_prefixes_low
+            dest_rel = src_entry.get("dest_relpath")
+            try:
+                validate_canonical_relpath(dest_rel)
+            except ValueError as exc:
+                invariant_errors.append(f"{sid}: manifest tier0_sources 'dest_relpath' invalid: {exc}")
+                dest_path_ok = False
+            else:
+                dest_low = dest_rel.lower()
+                if dest_low in seen_tier0_dests_low:
+                    invariant_errors.append(
+                        f"{sid}: duplicate tier0_sources dest_relpath: {dest_rel!r}"
+                    )
+                else:
+                    seen_tier0_dests_low.add(dest_low)
+
+            mod_ko = src_entry.get("module_ko")
+            try:
+                validate_canonical_relpath(mod_ko)
+            except ValueError as exc:
+                invariant_errors.append(f"{sid}: manifest tier0_sources 'module_ko' invalid: {exc}")
+            else:
+                if not mod_ko.endswith(".ko"):
+                    invariant_errors.append(
+                        f"{sid}: manifest tier0_sources 'module_ko' must end with '.ko': {mod_ko!r}"
+                    )
+                mod_ko_low = mod_ko.lower()
+                if mod_ko_low in seen_tier0_kos_low:
+                    invariant_errors.append(
+                        f"{sid}: duplicate tier0_sources module_ko: {mod_ko!r}"
+                    )
+                else:
+                    seen_tier0_kos_low.add(mod_ko_low)
+
+            if dest_path_ok:
+                invariant_errors.extend(
+                    check_tier0_dest_allowed(
+                        sid, dest_rel, forbid_files_low, forbid_m_prefixes_low
+                    )
                 )
-            )
-            dest_low = dest_rel.lower()
-            if dest_low in patch_touched_files_low or dest_low in all_declared_patch_files_low:
+                dest_low = dest_rel.lower()
+                if dest_low in patch_touched_files_low or dest_low in all_declared_patch_files_low:
+                    invariant_errors.append(
+                        f"{sid}: tier0_sources dest_relpath overlaps with patch-modified file: {dest_rel}"
+                    )
+                all_touched_files.add(dest_rel)
+                valid_tier0_entries.append(src_entry)
+
+            expected_ssha = src_entry.get("sha256")
+            ssha_valid = False
+            try:
+                validate_sha256_hex(expected_ssha, f"{sid}.sha256")
+                ssha_valid = True
+            except ValueError as exc:
+                sha_errors.append(str(exc))
+
+            if not src_path_ok:
+                continue
+
+            src_hit = get_prefetched(src_rel)
+            if src_hit is not None:
+                raw_src_bytes, src_err = src_hit
+                if src_err is not None:
+                    invariant_errors.append(f"{sid}: source_file symlink/escape check failed: {src_err}")
+                    continue
+            else:
+                try:
+                    raw_src_bytes = _read_regular_no_symlink(
+                        real_repo_root,
+                        src_rel,
+                        "repo_root",
+                        verified_repo_dirs,
+                        skip_relpath_check=True,
+                    )
+                except ValueError as exc:
+                    invariant_errors.append(f"{sid}: source_file symlink/escape check failed: {exc}")
+                    continue
+            if raw_src_bytes is None:
+                sha_errors.append(f"{sid}: missing source {src_rel}")
+                continue
+            actual_sha = hashlib.sha256(raw_src_bytes).hexdigest()
+            if ssha_valid and actual_sha != expected_ssha:
+                sha_errors.append(
+                    f"{sid}: SHA-256 mismatch (got {actual_sha}, expected {expected_ssha})"
+                )
+
+            try:
+                src_text = raw_src_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
                 invariant_errors.append(
-                    f"{sid}: tier0_sources dest_relpath overlaps with patch-modified file: {dest_rel}"
+                    f"{sid} ({src_rel}): invalid UTF-8 encoding in tier0 source: {exc}"
                 )
-            all_touched_files.add(dest_rel)
-            valid_tier0_entries.append(src_entry)
+                src_text = None
 
-        expected_ssha = src_entry.get("sha256")
-        ssha_valid = False
-        try:
-            validate_sha256_hex(expected_ssha, f"{sid}.sha256")
-            ssha_valid = True
-        except ValueError as exc:
-            sha_errors.append(str(exc))
-
-        if not src_path_ok:
-            continue
-
-        try:
-            raw_src_bytes = _read_regular_no_symlink(
-                real_repo_root,
-                src_rel,
-                "repo_root",
-                verified_repo_dirs,
-                skip_relpath_check=True,
-            )
-        except ValueError as exc:
-            invariant_errors.append(f"{sid}: source_file symlink/escape check failed: {exc}")
-            continue
-        if raw_src_bytes is None:
-            sha_errors.append(f"{sid}: missing source {src_rel}")
-            continue
-        actual_sha = hashlib.sha256(raw_src_bytes).hexdigest()
-        if ssha_valid and actual_sha != expected_ssha:
-            sha_errors.append(
-                f"{sid}: SHA-256 mismatch (got {actual_sha}, expected {expected_ssha})"
-            )
-
-        try:
-            src_text = raw_src_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            invariant_errors.append(
-                f"{sid} ({src_rel}): invalid UTF-8 encoding in tier0 source: {exc}"
-            )
-            src_text = None
-
-        if src_text is not None:
-            bad_ctrls = _find_forbidden_ctrls(src_text)
-            if bad_ctrls:
-                invariant_errors.append(
-                    f"{sid} ({src_rel}): forbidden control/non-LF character(s) in tier0 source: "
-                    f"{[repr(c) for c in bad_ctrls]}"
+            if src_text is not None:
+                bad_ctrls = _find_forbidden_ctrls(src_text)
+                if bad_ctrls:
+                    invariant_errors.append(
+                        f"{sid} ({src_rel}): forbidden control/non-LF character(s) in tier0 source: "
+                        f"{[repr(c) for c in bad_ctrls]}"
+                    )
+                if "\r" in src_text:
+                    invariant_errors.append(
+                        f"{sid} ({src_rel}): forbidden CR ('\\r') in tier0 source"
+                    )
+                src_spliced = splice_c_continuations(src_text)
+                src_stripped, src_pp_text, src_code_only, src_spl_cmt = _lex_c_views_with_state(src_spliced)
+                src_low = src_text.lower()
+                exp_hit = _find_export_hit_in_view("raw", src_text, src_low)
+                if exp_hit is None and src_spliced is not src_text:
+                    exp_hit = _find_export_hit_in_view("spliced", src_spliced)
+                src_stripped_low = None
+                if exp_hit is None and src_stripped is not src_spliced:
+                    src_stripped_low = src_stripped.lower()
+                    exp_hit = _find_export_hit_in_view("stripped", src_stripped, src_stripped_low)
+                if exp_hit is not None:
+                    invariant_errors.append(
+                        f"{sid} ({src_rel}): forbidden export/ksymtab/paste pattern ({exp_hit}) "
+                        f"in tier0 source (EXPORT_SYMBOL delta forbidden)"
+                    )
+                extra_hit = find_tier0_extra_forbidden_hit(
+                    src_text,
+                    spliced=src_spliced,
+                    stripped=src_stripped,
+                    pp_text=src_pp_text,
+                    code_only=src_code_only,
+                    file_label=dest_rel if dest_path_ok else "",
+                    spl_cmt_state=src_spl_cmt,
+                    src_low=src_low,
+                    stripped_low=src_stripped_low,
                 )
-            if "\r" in src_text:
-                invariant_errors.append(
-                    f"{sid} ({src_rel}): forbidden CR ('\\r') in tier0 source"
-                )
-            src_spliced = splice_c_continuations(src_text)
-            src_stripped, src_pp_text, src_code_only, src_spl_cmt = _lex_c_views_with_state(src_spliced)
-            exp_hit = _find_export_hit_in_view("raw", src_text)
-            if exp_hit is None and src_spliced is not src_text:
-                exp_hit = _find_export_hit_in_view("spliced", src_spliced)
-            if exp_hit is None and src_stripped is not src_spliced:
-                exp_hit = _find_export_hit_in_view("stripped", src_stripped)
-            if exp_hit is not None:
-                invariant_errors.append(
-                    f"{sid} ({src_rel}): forbidden export/ksymtab/paste pattern ({exp_hit}) "
-                    f"in tier0 source (EXPORT_SYMBOL delta forbidden)"
-                )
-            extra_hit = find_tier0_extra_forbidden_hit(
-                src_text,
-                spliced=src_spliced,
-                stripped=src_stripped,
-                pp_text=src_pp_text,
-                code_only=src_code_only,
-                file_label=dest_rel if dest_path_ok else "",
-                spl_cmt_state=src_spl_cmt,
-            )
-            if extra_hit is not None:
-                invariant_errors.append(
-                    f"{sid} ({src_rel}): forbidden C preprocessor/trigraph/continuation pattern ({extra_hit}) "
-                    f"in tier0 source (EXPORT_SYMBOL delta forbidden)"
-                )
+                if extra_hit is not None:
+                    invariant_errors.append(
+                        f"{sid} ({src_rel}): forbidden C preprocessor/trigraph/continuation pattern ({extra_hit}) "
+                        f"in tier0 source (EXPORT_SYMBOL delta forbidden)"
+                    )
 
-        if ssha_valid and actual_sha == expected_ssha:
-            bundle_lines.append(f"{sid}:{actual_sha}")
-            loaded_tier0_sources.append((src_entry, raw_src_bytes))
+            if ssha_valid and actual_sha == expected_ssha:
+                bundle_lines.append(f"{sid}:{actual_sha}")
+                loaded_tier0_sources.append((src_entry, raw_src_bytes))
+    finally:
+        close_prefetch()
 
     # 2b. Recompute & verify manifest bundle_sha256 (and bundle_sha8) over all verified artifacts
     if not sha_errors and not invariant_errors:
@@ -4905,12 +6305,18 @@ def _run_main() -> int:
     target_paths_to_check.add("Makefile")
     for src_entry in valid_tier0_entries:
         target_paths_to_check.add(src_entry["dest_relpath"])
+    real_kdir = kernel_dir
     for rel in sorted(target_paths_to_check):
         try:
-            check_no_symlink_escape(kernel_dir, rel, root_label="kernel_dir")
+            check_no_symlink_escape(
+                kernel_dir,
+                rel,
+                root_label="kernel_dir",
+                real_root=real_kdir,
+                verified_dirs=verified_kdir_dirs,
+            )
         except ValueError as exc:
             symlink_errors.append(f"kernel_dir target '{rel}': {exc}")
-    real_kdir = os.path.realpath(str(kernel_dir))
     for src_entry in valid_tier0_entries:
         dest_rel = src_entry["dest_relpath"]
         dest_parts = dest_rel.split("/")
@@ -4933,103 +6339,76 @@ def _run_main() -> int:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    # 3. Verify sequential 0-reject / 0-fuzz apply & whole-file export conservation
+    # 3. Verify sequential 0-reject / 0-fuzz apply & whole-file export/asm/include/Kconfig conservation
     import tempfile
     apply_failures: List[str] = []
     applied_count = 0
     patch_ch_files = sorted(
         f for f in patch_touched_files if f.endswith(".c") or f.endswith(".h")
     )
+    patch_kc_files = sorted(f for f in patch_touched_files if is_kconfig_file(f))
+
+    def _apply_and_verify_dir(target_dir: str, track_count: bool) -> int:
+        cnt = 0
+        b_snap = _snapshot_whole_file_export_counts(target_dir, patch_ch_files)
+        b_kc_snap = _snapshot_kconfig_blocks(target_dir, patch_kc_files)
+        for entry, raw_bytes in loaded_patches:
+            ok_chk, err_chk = run_git_apply(target_dir, raw_bytes, check_only=True)
+            if not ok_chk:
+                apply_failures.append(f"{entry['id']} ({entry['patch_file']}): {err_chk}")
+                break
+            ok_app, err_app = run_git_apply(target_dir, raw_bytes, check_only=False)
+            if not ok_app:
+                apply_failures.append(f"{entry['id']} ({entry['patch_file']}): {err_app}")
+                break
+            if track_count:
+                cnt += 1
+        if not apply_failures:
+            apply_failures.extend(_verify_whole_file_export_conservation(target_dir, patch_ch_files, b_snap))
+            if patch_kc_files:
+                apply_failures.extend(_verify_kconfig_conservation(target_dir, patch_kc_files, b_kc_snap, tier0_kc_syms))
+            ok_post_mf, post_mf_errs = check_makefile_sublevel_lock(target_dir, sublevel_lock)
+            if not ok_post_mf:
+                apply_failures.extend(post_mf_errs)
+        return cnt
 
     if args.check_only:
         with tempfile.TemporaryDirectory(prefix="bt10_patch_chk_") as tmpdir:
             missing_targets = copy_touched_subset(kernel_dir, tmpdir, patch_touched_files)
             if missing_targets:
-                print(
-                    f"ERROR: kernel-dir missing target files: {missing_targets}",
-                    file=sys.stderr,
-                )
+                print(f"ERROR: kernel-dir missing target files: {missing_targets}", file=sys.stderr)
                 return 1
-            before_snap = _snapshot_whole_file_export_counts(tmpdir, patch_ch_files)
-            for entry, raw_bytes in loaded_patches:
-                ok_chk, err_chk = run_git_apply(tmpdir, raw_bytes, check_only=True)
-                if not ok_chk:
-                    apply_failures.append(f"{entry['id']} ({entry['patch_file']}): {err_chk}")
-                    break
-                ok_app, err_app = run_git_apply(tmpdir, raw_bytes, check_only=False)
-                if not ok_app:
-                    apply_failures.append(f"{entry['id']} ({entry['patch_file']}): {err_app}")
-                    break
-                applied_count += 1
-            if not apply_failures:
-                apply_failures.extend(
-                    _verify_whole_file_export_conservation(
-                        tmpdir, patch_ch_files, before_snap
-                    )
-                )
-                ok_post_mf, post_mf_errs = check_makefile_sublevel_lock(tmpdir, sublevel_lock)
-                if not ok_post_mf:
-                    apply_failures.extend(post_mf_errs)
+            applied_count = _apply_and_verify_dir(tmpdir, track_count=True)
     else:
         # Atomic dry-run preflight in temporary directory so kernel_dir stays untouched
-        # if any patch conflict or whole-file export conservation violation occurs.
+        # if any patch conflict or whole-file conservation violation occurs.
         with tempfile.TemporaryDirectory(prefix="bt10_patch_pre_") as tmpdir:
             missing_targets = copy_touched_subset(kernel_dir, tmpdir, patch_touched_files)
             if missing_targets:
-                print(
-                    f"ERROR: kernel-dir missing target files: {missing_targets}",
-                    file=sys.stderr,
-                )
+                print(f"ERROR: kernel-dir missing target files: {missing_targets}", file=sys.stderr)
                 return 1
-            pre_snap = _snapshot_whole_file_export_counts(tmpdir, patch_ch_files)
-            for entry, raw_bytes in loaded_patches:
-                ok_chk, err_chk = run_git_apply(tmpdir, raw_bytes, check_only=True)
-                if not ok_chk:
-                    apply_failures.append(f"{entry['id']} ({entry['patch_file']}): {err_chk}")
-                    break
-                ok_app, err_app = run_git_apply(tmpdir, raw_bytes, check_only=False)
-                if not ok_app:
-                    apply_failures.append(f"{entry['id']} ({entry['patch_file']}): {err_app}")
-                    break
-            if not apply_failures:
-                apply_failures.extend(
-                    _verify_whole_file_export_conservation(
-                        tmpdir, patch_ch_files, pre_snap
-                    )
-                )
-                ok_pre_mf, pre_mf_errs = check_makefile_sublevel_lock(tmpdir, sublevel_lock)
-                if not ok_pre_mf:
-                    apply_failures.extend(pre_mf_errs)
+            _apply_and_verify_dir(tmpdir, track_count=False)
 
         if not apply_failures:
-            before_snap = _snapshot_whole_file_export_counts(kernel_dir, patch_ch_files)
-            for entry, raw_bytes in loaded_patches:
-                ok_chk, err_chk = run_git_apply(kernel_dir, raw_bytes, check_only=True)
-                if not ok_chk:
-                    apply_failures.append(f"{entry['id']} ({entry['patch_file']}): {err_chk}")
-                    break
-                ok_app, err_app = run_git_apply(kernel_dir, raw_bytes, check_only=False)
-                if not ok_app:
-                    apply_failures.append(f"{entry['id']} ({entry['patch_file']}): {err_app}")
-                    break
-                applied_count += 1
-
-        if not apply_failures:
-            apply_failures.extend(
-                _verify_whole_file_export_conservation(
-                    kernel_dir, patch_ch_files, before_snap
-                )
-            )
+            applied_count = _apply_and_verify_dir(kernel_dir, track_count=True)
 
         if not apply_failures:
             zero_counts = (0,) * 15
             for src_entry, raw_src_bytes in loaded_tier0_sources:
                 try:
                     check_no_symlink_escape(
-                        repo_root, src_entry["source_file"], root_label="repo_root"
+                        repo_root,
+                        src_entry["source_file"],
+                        root_label="repo_root",
+                        real_root=real_repo_root,
+                        verified_dirs=verified_repo_dirs,
                     )
                     check_no_symlink_escape(
-                        kernel_dir, src_entry["dest_relpath"], root_label="kernel_dir"
+                        kernel_dir,
+                        src_entry["dest_relpath"],
+                        root_label="kernel_dir",
+                        real_root=real_kdir,
+                        verified_dirs=verified_kdir_dirs,
                     )
                 except ValueError as exc:
                     apply_failures.append(f"{src_entry['id']}: {exc}")
