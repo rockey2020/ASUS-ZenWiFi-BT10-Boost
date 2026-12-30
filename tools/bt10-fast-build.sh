@@ -23101,7 +23101,8 @@ PYEOF
     python3 "$SRC_SNAP/tools/test-bt10-defaults.py" --lib "$R/usr/lib/libshared.so" >/dev/null
     (cd "$R/usr/share/sing-box/feeds" && grep -v '  feeds\.json$' "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/SHA256SUMS" | sha256sum -c - >/dev/null)
     FEEDS_BUILTIN=$(sed -n 's/^#define FEEDS_BUILTIN \([0-9][0-9]*\)$/\1/p' "$SRC_SNAP/asuswrt/release/src/router/singbox/geo/store.h")
-    [[ "$FEEDS_BUILTIN" == "4" ]]
+    EXPECTED_FEEDS_REV=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/feeds.json")
+    [[ -n "$FEEDS_BUILTIN" && "$FEEDS_BUILTIN" == "$EXPECTED_FEEDS_REV" ]]
 
     for bin in sbin/rc usr/sbin/httpd usr/sbin/bt10-bhd usr/sbin/bt10-diag usr/sbin/bt10-probe usr/sbin/bt10-core usr/sbin/bt10-geo-update; do
         LD_OUT=$(qemu-arm -L "$R" "$R/lib/ld-linux.so.3" --list "$R/$bin")

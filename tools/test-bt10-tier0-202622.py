@@ -103,6 +103,20 @@ Covers:
          .directive & macro-param (\s/\()/\@) bans + --verify-manifest-only inline-asm template
          context lock + ASM_QUAL_OPEN __volatile/__inline + pp_stack-bound asm(...) conservation
          (3A P2-R13-3, Obs-R13-1 & 3B P2-R13-2).
+ 18. Stage R14-BE full-tree 1..inf hop macro call-graph fixed-point closure (Suite 20):
+     (1) 3A P2-R14-1: _compiletime_assert (include/linux/compiler.h:405) EXPORT_SYMBOL_GPL &
+         __asm__ synthesis dual-payload x dual-carrier x 3-mode (12/12 controlled rejections);
+     (2) 3A P2-R14-2: all 20 .h section/initcall/percpu/driver-registration wrapper macros
+         (8 omap_*_initcall + 10 DEFINE_PER_CPU/SRCU/rwsem/torture + board_staging +
+         FBTFT_REGISTER_DRIVER) x dual-carrier x 3-mode controlled rejections;
+     (3) Full-tree 45,531 .c+.h + included non-.h coupled 4-channel (a/b/c/d) fixed-point
+         closure (delta == 0; +485 new synced bare words -> 2,206 total) including _Pragma
+         (__diag*) wrappers, __app__/__app, CONFIGFS_ATTR*, BUILD_SALT, CLK/IRQCHIP/TIMER/
+         CLOCKSOURCE/EARLYCON/RESERVEDMEM OF_DECLARE, module_phy_driver, module_usb_serial_driver,
+         DECLARE_BUILTIN_FIRMWARE*, early_param/core_param/MODULE_ALIAS*, FTRACE_ENTRY_PACKED,
+         DEFINE_*_DEFERRED_EVENT, SYM_FUNC_START, __put_user_nocheck_8, UNWIND_HINT, BLOCK,
+         ia64_ldf8..stfs with 100% 5-channel sync & fast-path non-short-circuit assertions;
+     (4) Positive anchors: compiletime_assert(1, "ok") / BUILD_BUG_ON(0) + real 161+2 3-mode PASS.
 """
 
 import copy
@@ -9983,6 +9997,517 @@ def test_r13_kconfig_choice_bool_c_paste_macros_and_universal_gas_strlit_closure
     )
 
 
+def test_r14_multihop_header_paste_and_section_percpu_initcall_fixed_point_closure(work: Path):
+    """Stage R14-BE (Suite 20): Full-tree 1..inf hop macro call-graph fixed-point closure (delta == 0):
+      1. 3A P2-R14-1: _compiletime_assert (EXPORT_SYMBOL_GPL & __asm__ dual payloads) x dual carriers x 3 modes = 12/12;
+      2. 3A P2-R14-2: all 20 .h wrappers (8 omap_*_initcall + 10 DEFINE_PER_CPU/SRCU/rwsem/torture +
+         board_staging + FBTFT_REGISTER_DRIVER) x dual carriers x 3 modes;
+      3. Coupled 4-channel (a/b/c/d) fixed-point closure representatives x dual carriers x 3 modes +
+         dual-hunk fast-path non-short-circuit checks;
+      4. Exhaustive 5-channel 100% synchronization & fast-path non-short-circuit assertions across ALL 2,206
+         banned bare identifiers + 0 conflicts with real 161+2;
+      5. Positive anchors: compiletime_assert(1, "ok") / BUILD_BUG_ON(0) + real 161+2 3-mode 0/0/0 PASS.
+    """
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    applier_bytes = applier_path.read_bytes()
+    applier_src = applier_bytes.decode("utf-8")
+    assert b"\r" not in applier_bytes, "CR (0x0d) forbidden in apply-bt10-kernel-patches.py"
+    assert ".splitlines(" not in applier_src, ".splitlines( forbidden in apply-bt10-kernel-patches.py"
+    assert r"\d" not in applier_src, r"\d forbidden in apply-bt10-kernel-patches.py"
+    assert "else: pass" not in applier_src, "'else: pass' forbidden in apply-bt10-kernel-patches.py"
+    assert "isinstance(" not in applier_src, "isinstance( forbidden in apply-bt10-kernel-patches.py"
+
+    spec = importlib.util.spec_from_file_location("bt10_applier_r14", str(applier_path))
+    applier_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(applier_mod)
+
+    # === 20A. Exhaustive 5-channel sync, fast-path non-short-circuit, and zero-conflict assertions ===
+    all_banned_r14 = applier_mod.ALL_BANNED_BARE_IDENT_SET
+    expected_union_r14 = (
+        applier_mod.BARE_SECTION_ATTR_SET
+        | applier_mod.BARE_PRAGMA_SET
+        | applier_mod.BARE_INLINE_ASM_SET
+        | applier_mod.FORBIDDEN_HEADER_PASTE_MACROS
+        | applier_mod.FORBIDDEN_SECTION_WRAPPER_MACROS
+        | applier_mod.FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS
+        | applier_mod.FORBIDDEN_STRINGIFY_MACROS
+    )
+    assert all_banned_r14 == expected_union_r14 and len(all_banned_r14) == 2206, len(all_banned_r14)
+
+    p2_r14_1_macro = "_compiletime_assert"
+    p2_r14_2_macros = (
+        # 8 omap_*_initcall (arch/arm/mach-omap2/soc.h:491-498)
+        "omap_early_initcall", "omap_core_initcall", "omap_postcore_initcall",
+        "omap_arch_initcall", "omap_subsys_initcall", "omap_device_initcall",
+        "omap_late_initcall", "omap_late_initcall_sync",
+        # 10 DEFINE_PER_CPU 1/2-hop wrappers
+        "_SRCU_NOTIFIER_HEAD", "SRCU_NOTIFIER_HEAD", "SRCU_NOTIFIER_HEAD_STATIC",
+        "__DEFINE_SRCU", "DEFINE_SRCU", "DEFINE_STATIC_SRCU",
+        "DEFINE_STATIC_PERCPU_RWSEM", "DEFINE_EARLY_PER_CPU",
+        "DEFINE_EARLY_PER_CPU_READ_MOSTLY", "DEFINE_TORTURE_RANDOM_PERCPU",
+        # 2 driver section registration wrappers
+        "board_staging", "FBTFT_REGISTER_DRIVER",
+    )
+    assert p2_r14_1_macro in applier_mod.FORBIDDEN_HEADER_PASTE_MACROS
+    for tok in p2_r14_2_macros:
+        assert tok in applier_mod.FORBIDDEN_SECTION_WRAPPER_MACROS, f"Missing P2-R14-2 macro: {tok!r}"
+
+    # Verify closed safe prefix wrappers remain allowed (no false positive on compiletime_assert / BUILD_BUG_ON)
+    assert "compiletime_assert" not in all_banned_r14
+    assert "BUILD_BUG_ON" not in all_banned_r14
+
+    # 5-channel synchronization on ALL 2,206 bare banned identifiers (0 missing, 0 drift)
+    hunk_trig_re = applier_mod.HUNK_SECURITY_TRIGGER_RE
+    macro_define_union = (
+        applier_mod.FORBIDDEN_HEADER_PASTE_MACROS
+        | applier_mod.FORBIDDEN_SECTION_WRAPPER_MACROS
+        | applier_mod.FORBIDDEN_ASM_EXPORT_WRAPPER_MACROS
+        | applier_mod.FORBIDDEN_STRINGIFY_MACROS
+    )
+    for tok in sorted(all_banned_r14):
+        assert applier_mod._hunk_needs_security_check(f"\t{tok}(x);")[0] is True, (
+            f"_hunk_needs_security_check short-circuited {tok!r}"
+        )
+        assert hunk_trig_re.search(tok) is not None, f"HUNK_SECURITY_TRIGGER_RE missed {tok!r}"
+        assert applier_mod._find_banned_bare_ident([tok]) is not None, (
+            f"_find_banned_bare_ident missed {tok!r}"
+        )
+        if tok in macro_define_union:
+            assert tok in applier_mod.FORBIDDEN_UPPERCASE_DEFINE_EXACT, (
+                f"FORBIDDEN_UPPERCASE_DEFINE_EXACT missed {tok!r}"
+            )
+
+    # Zero conflict with ALL 161 real patches (+/-/ctx lines) + 2 Tier 0 .c sources (except special-cased __stringify)
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+    ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
+    real_hunk_t0_idents = set()
+    for p in base_manifest["patches"]:
+        ptxt = (ROOT / p["patch_file"]).read_text(encoding="utf-8", errors="replace")
+        in_diff = False
+        for ln in ptxt.split("\n"):
+            if ln.startswith("diff --git "):
+                in_diff = True
+            if in_diff and ln and ln[0] in ("+", "-", " ") and not ln.startswith("+++ ") and not ln.startswith("--- "):
+                real_hunk_t0_idents.update(ident_re.findall(ln[1:]))
+    for s in base_manifest["tier0_sources"]:
+        real_hunk_t0_idents.update(ident_re.findall((ROOT / s["source_file"]).read_text(encoding="utf-8", errors="replace")))
+    real_conflicts = sorted((all_banned_r14 - {"__stringify"}) & real_hunk_t0_idents)
+    assert not real_conflicts, f"Unexpected conflicts with real 161+2: {real_conflicts}"
+
+    # === 20B-20E. Isolated dual-carrier (.patch + tier0_sources[]) 3-mode harness ===
+    repo = work / "r14_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+
+    clean_t0 = repo / "src/tier0_r14_clean.c"
+    clean_t0.write_text("/* clean r14 tier0 */\nstatic int r14_clean(void) { return 0; }\n", encoding="utf-8")
+    clean_t0_sha = hashlib.sha256(clean_t0.read_bytes()).hexdigest()
+
+    makefile_orig = (
+        "# SPDX-License-Identifier: GPL-2.0\n"
+        "VERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n"
+    )
+    cubic_orig = (
+        "/* synthetic net/ipv4/tcp_cubic.c */\n"
+        "static int cubic_helper(void)\n"
+        "{\n"
+        "\tint v = 0;\n"
+        "\treturn v;\n"
+        "}\n"
+        "\n"
+        "int cubic_entry(void)\n"
+        "{\n"
+        "\tint w = cubic_helper();\n"
+        "\treturn w;\n"
+        "}\n"
+    )
+    omap_clock_orig = (
+        "/* synthetic arch/arm/mach-omap2/clock.c */\n"
+        "static int omap_clk_helper(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+    )
+
+    base_p = repo / "patches/r14_base.patch"
+    base_p.write_text(
+        "diff --git a/net/ipv4/tcp_cubic.c b/net/ipv4/tcp_cubic.c\n"
+        "--- a/net/ipv4/tcp_cubic.c\n"
+        "+++ b/net/ipv4/tcp_cubic.c\n"
+        "@@ -2,5 +2,5 @@\n"
+        " static int cubic_helper(void)\n"
+        " {\n"
+        "-\tint v = 0;\n"
+        "+\tint v = 1;\n"
+        " \treturn v;\n"
+        " }\n",
+        encoding="utf-8",
+    )
+    base_p_sha = hashlib.sha256(base_p.read_bytes()).hexdigest()
+
+    def base_patch_entry() -> dict:
+        return {
+            "id": "T1-R14-BASE",
+            "group": "tier1-lts",
+            "patch_file": "patches/r14_base.patch",
+            "patch_sha256": base_p_sha,
+            "files": ["net/ipv4/tcp_cubic.c"],
+            "enabled": True,
+        }
+
+    def base_tier0_entry() -> dict:
+        return {
+            "id": "T0-R14-CLEAN",
+            "name": "tier0_r14_clean",
+            "source_file": "src/tier0_r14_clean.c",
+            "dest_relpath": "net/ipv4/tier0_r14_clean.c",
+            "module_ko": "kernel/net/ipv4/tier0_r14_clean.ko",
+            "kconfig": "CONFIG_TCP_CONG_R14_CLEAN",
+            "sha256": clean_t0_sha,
+        }
+
+    kdir_seq = 0
+
+    def make_kdir(tag: str) -> Path:
+        nonlocal kdir_seq
+        kdir_seq += 1
+        kd = work / f"r14_kdir_{kdir_seq:03d}_{tag}"
+        (kd / "net/ipv4").mkdir(parents=True, exist_ok=True)
+        (kd / "arch/arm/mach-omap2").mkdir(parents=True, exist_ok=True)
+        (kd / "Makefile").write_text(makefile_orig, encoding="utf-8")
+        (kd / "net/ipv4/tcp_cubic.c").write_text(cubic_orig, encoding="utf-8")
+        (kd / "arch/arm/mach-omap2/clock.c").write_text(omap_clock_orig, encoding="utf-8")
+        return kd
+
+    def assert_kdir_clean(kd: Path):
+        assert (kd / "Makefile").read_text(encoding="utf-8") == makefile_orig
+        assert (kd / "net/ipv4/tcp_cubic.c").read_text(encoding="utf-8") == cubic_orig
+        assert (kd / "arch/arm/mach-omap2/clock.c").read_text(encoding="utf-8") == omap_clock_orig
+        assert not (kd / "net/ipv4/tier0_r14_clean.c").exists()
+
+    def assert_controlled_reject(proc, label: str, mode: str, err_sub: str = ""):
+        assert proc.returncode == 1, f"[{label}:{mode}] expected rc=1, got {proc.returncode}\nstderr={proc.stderr}"
+        assert "Traceback" not in proc.stderr and "Traceback" not in proc.stdout, (
+            f"[{label}:{mode}] uncaught Traceback:\n{proc.stderr}"
+        )
+        if err_sub:
+            assert err_sub in proc.stderr, f"[{label}:{mode}] expected {err_sub!r} in stderr:\n{proc.stderr}"
+
+    r14_neg_3mode = 0
+    r14_pos_3mode = 0
+
+    def run_3mode(label: str, m_dict: dict, expect_fail: bool = True, err_sub: str = ""):
+        nonlocal r14_neg_3mode, r14_pos_3mode
+        mpath = repo / f"manifest_r14_{label}.json"
+        mpath.write_text(json.dumps(m_dict), encoding="utf-8")
+        r_v = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--manifest", str(mpath), "--verify-manifest-only"],
+            capture_output=True, text=True,
+        )
+        kd = make_kdir(label)
+        r_c = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(mpath), "--check-only"],
+            capture_output=True, text=True,
+        )
+        r_a = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(mpath)],
+            capture_output=True, text=True,
+        )
+        if expect_fail:
+            assert_controlled_reject(r_v, label, "verify-manifest-only", err_sub)
+            assert_controlled_reject(r_c, label, "check-only", err_sub)
+            assert_controlled_reject(r_a, label, "apply", err_sub)
+            assert_kdir_clean(kd)
+            r14_neg_3mode += 1
+        else:
+            for mode, pr in (("verify", r_v), ("check-only", r_c), ("apply", r_a)):
+                assert pr.returncode == 0, f"[{label}:{mode}] expected PASS, got rc={pr.returncode}: {pr.stderr}"
+            r14_pos_3mode += 1
+        return kd
+
+    def run_dual_carrier_reject(tag: str, code_line: str, err_sub: str, target_rel: str = "net/ipv4/tcp_cubic.c"):
+        # Carrier 1: .patch
+        if target_rel == "arch/arm/mach-omap2/clock.c":
+            ptxt = (
+                "diff --git a/arch/arm/mach-omap2/clock.c b/arch/arm/mach-omap2/clock.c\n"
+                "--- a/arch/arm/mach-omap2/clock.c\n"
+                "+++ b/arch/arm/mach-omap2/clock.c\n"
+                "@@ -2,4 +2,5 @@\n"
+                " static int omap_clk_helper(void)\n"
+                " {\n"
+                f"+{code_line}\n"
+                " \treturn 0;\n"
+                " }\n"
+            )
+        else:
+            ptxt = (
+                "diff --git a/net/ipv4/tcp_cubic.c b/net/ipv4/tcp_cubic.c\n"
+                "--- a/net/ipv4/tcp_cubic.c\n"
+                "+++ b/net/ipv4/tcp_cubic.c\n"
+                "@@ -8,5 +8,6 @@\n"
+                " int cubic_entry(void)\n"
+                " {\n"
+                " \tint w = cubic_helper();\n"
+                f"+{code_line}\n"
+                " \treturn w;\n"
+                " }\n"
+            )
+        pf = repo / f"patches/r14_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        m_p = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": f"T1-R14-{tag}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/r14_{tag}.patch",
+                    "patch_sha256": hashlib.sha256(pf.read_bytes()).hexdigest(),
+                    "files": [target_rel],
+                    "enabled": True,
+                }
+            ],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r14-test",
+        )
+        run_3mode(f"p_{tag}", m_p, expect_fail=True, err_sub=err_sub)
+
+        # Carrier 2: tier0_sources[] standalone C file
+        t0_src = (
+            "#include <linux/module.h>\n"
+            "static int r14_t0_fn(void)\n{\n"
+            f"{code_line}\n"
+            "\treturn 0;\n}\n"
+        )
+        sf = repo / f"src/r14_t0_{tag}.c"
+        sf.write_text(t0_src, encoding="utf-8")
+        m_t0 = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[base_patch_entry()],
+            tier0_entries=[
+                {
+                    "id": f"T0-R14-{tag}",
+                    "name": f"r14_t0_{tag}",
+                    "source_file": f"src/r14_t0_{tag}.c",
+                    "dest_relpath": f"net/ipv4/r14_t0_{tag}.c",
+                    "module_ko": f"kernel/net/ipv4/r14_t0_{tag}.ko",
+                    "kconfig": f"CONFIG_TCP_CONG_R14_{tag.upper()}",
+                    "sha256": hashlib.sha256(sf.read_bytes()).hexdigest(),
+                }
+            ],
+            kpatch_tag="bt10-r14-test",
+        )
+        run_3mode(f"t0_{tag}", m_t0, expect_fail=True, err_sub=err_sub)
+
+    # === 20B. P2-R14-1: _compiletime_assert EXPORT_SYMBOL_GPL + __asm__ dual payloads x dual carriers x 3 modes = 12/12 ===
+    run_dual_carrier_reject(
+        "p2_r14_1_export_gpl",
+        '\t_compiletime_assert(1, "ok", f1(); { EXP, ORT_SYMBOL_GPL(bt10_smuggled_export); } extern void f2);',
+        "header-paste-macro:_compiletime_assert",
+    )
+    run_dual_carrier_reject(
+        "p2_r14_1_asm_synth",
+        '\t_compiletime_assert(1, "ok", f1(); { __a, sm__("nop"); } extern void f2);',
+        "header-paste-macro:_compiletime_assert",
+    )
+
+    # === 20C. P2-R14-2: ALL 20 .h section/initcall/percpu/driver wrappers x dual carriers x 3 modes ===
+    for idx, tok in enumerate(p2_r14_2_macros):
+        t_rel = "arch/arm/mach-omap2/clock.c" if tok.startswith("omap_") else "net/ipv4/tcp_cubic.c"
+        run_dual_carrier_reject(
+            f"p2_r14_2_{idx:02d}_{tok.lower()}",
+            f"\t{tok}(bt10_r14_hook);",
+            f"section-wrapper-macro:{tok}",
+            target_rel=t_rel,
+        )
+
+    # === 20D. Coupled 4-channel (a/b1/b2+_Pragma/c/d) fixed-point closure representative macros x dual carriers x 3 modes ===
+    fp_rep_vectors = [
+        # Channel (a) object-like macro aliases
+        ("fp_a_bmap_deferred", "\tDEFINE_BMAP_DEFERRED_EVENT(bt10_ev);", "section-wrapper-macro:DEFINE_BMAP_DEFERRED_EVENT"),
+        ("fp_a_sym_func_start", "\tSYM_FUNC_START(bt10_fn);", "asm-export-wrapper-macro:SYM_FUNC_START"),
+        ("fp_a_put_user_nocheck_8", "\t__put_user_nocheck_8(x, ptr);", "asm-export-wrapper-macro:__put_user_nocheck_8"),
+        # Channel (b1) 1..inf hop token-paste closure
+        ("fp_b1_app2", "\t__app__(EXP, ORT_SYMBOL);", "header-paste-macro:__app__"),
+        ("fp_b1_app1", "\t__app(EXP, ORT_SYMBOL);", "header-paste-macro:__app"),
+        ("fp_b1_configfs_attr", "\tCONFIGFS_ATTR(EXP, ORT_SYMBOL);", "header-paste-macro:CONFIGFS_ATTR"),
+        ("fp_b1_fsg_mod_params", "\t__FSG_MODULE_PARAMETERS(p, q);", "header-paste-macro:__FSG_MODULE_PARAMETERS"),
+        ("fp_b1_cpumf_event_ptr", "\tCPUMF_EVENT_PTR(bt10_ev);", "header-paste-macro:CPUMF_EVENT_PTR"),
+        ("fp_b1_ddc_clk_regs", "\tddc_clk_regs(0);", "header-paste-macro:ddc_clk_regs"),
+        ("fp_b1_nodemask_scratch", "\tNODEMASK_SCRATCH(bt10_nm);", "header-paste-macro:NODEMASK_SCRATCH"),
+        # Channel (b2) 1..inf hop stringify & _Pragma (__diag*) closure
+        ("fp_b2_diag", "\t__diag(push);", "stringify-macro:__diag"),
+        ("fp_b2_diag_gcc", "\t__diag_GCC(8, ignore, bt10);", "stringify-macro:__diag_GCC"),
+        ("fp_b2_diag_gcc8", "\t__diag_GCC_8(push);", "stringify-macro:__diag_GCC_8"),
+        ("fp_b2_diag_ignore", "\t__diag_ignore(GCC, 8, bt10, ok);", "stringify-macro:__diag_ignore"),
+        ("fp_b2_unwind_hint", "\tUNWIND_HINT(0, 0, 0, 0);", "stringify-macro:UNWIND_HINT"),
+        ("fp_b2_altinstr_cb", "\tALTINSTR_ENTRY_CB(0, bt10_cb);", "stringify-macro:ALTINSTR_ENTRY_CB"),
+        ("fp_b2_m68k_fixup", "\tm68k_fixup(0, bt10_sym);", "stringify-macro:m68k_fixup"),
+        # Channel (c) 1..inf hop section/initcall/percpu/param/modinfo/trace closure
+        ("fp_c_build_salt", "\tBUILD_SALT;", "section-wrapper-macro:BUILD_SALT"),
+        ("fp_c_clk_of_declare", "\tCLK_OF_DECLARE(bt10, bt10_c, bt10_fn);", "section-wrapper-macro:CLK_OF_DECLARE"),
+        ("fp_c_clocksource_of", "\tCLOCKSOURCE_OF_DECLARE(bt10, bt10_c, bt10_fn);", "section-wrapper-macro:CLOCKSOURCE_OF_DECLARE"),
+        ("fp_c_irqchip_declare", "\tIRQCHIP_DECLARE(bt10, bt10_c, bt10_fn);", "section-wrapper-macro:IRQCHIP_DECLARE"),
+        ("fp_c_earlycon_declare", "\tEARLYCON_DECLARE(bt10, bt10_fn);", "section-wrapper-macro:EARLYCON_DECLARE"),
+        ("fp_c_reservedmem_of", "\tRESERVEDMEM_OF_DECLARE(bt10, bt10_c, bt10_fn);", "section-wrapper-macro:RESERVEDMEM_OF_DECLARE"),
+        ("fp_c_builtin_fw", "\tDECLARE_BUILTIN_FIRMWARE(bt10, bt10_blob);", "section-wrapper-macro:DECLARE_BUILTIN_FIRMWARE"),
+        ("fp_c_mod_phy_drv", "\tmodule_phy_driver(bt10_drv);", "section-wrapper-macro:module_phy_driver"),
+        ("fp_c_mod_usb_ser_drv", "\tmodule_usb_serial_driver(bt10_d, bt10_id);", "section-wrapper-macro:module_usb_serial_driver"),
+        ("fp_c_early_param", "\tearly_param(bt10_p, bt10_fn);", "section-wrapper-macro:early_param"),
+        ("fp_c_core_param", "\tcore_param(bt10_p, bt10_v, int, 0444);", "section-wrapper-macro:core_param"),
+        ("fp_c_mod_alias_netdev", "\tMODULE_ALIAS_NETDEV(bt10_dev);", "section-wrapper-macro:MODULE_ALIAS_NETDEV"),
+        ("fp_c_ftrace_packed", "\tFTRACE_ENTRY_PACKED(bt10, bt10_t, 0, 0, 0);", "section-wrapper-macro:FTRACE_ENTRY_PACKED"),
+        # Channel (d) 1..inf hop parameterized inline-asm template closure
+        ("fp_d_block", "\tBLOCK(0);", "asm-export-wrapper-macro:BLOCK"),
+        ("fp_d_ia64_ldf8", "\tia64_ldf8(0, ptr);", "asm-export-wrapper-macro:ia64_ldf8"),
+    ]
+    for tag, code_ln, err_s in fp_rep_vectors:
+        run_dual_carrier_reject(tag, code_ln, err_s)
+
+    # Dual-hunk fast-path non-short-circuit tests (hunk 1 benign, hunk 2 bare call with zero quotes & zero '#')
+    for dh_tag, dh_ln, dh_err in (
+        ("dh_compiletime_assert", "+\t_compiletime_assert(1, m, A, B);", "header-paste-macro:_compiletime_assert"),
+        ("dh_omap_device_initcall", "+\tomap_device_initcall(bt10_hook);", "section-wrapper-macro:omap_device_initcall"),
+        ("dh_define_srcu", "+\tDEFINE_SRCU(bt10_srcu);", "section-wrapper-macro:DEFINE_SRCU"),
+        ("dh_diag_gcc8", "+\t__diag_GCC_8(push);", "stringify-macro:__diag_GCC_8"),
+        ("dh_clocksource_of", "+\tCLOCKSOURCE_OF_DECLARE(a, b, c);", "section-wrapper-macro:CLOCKSOURCE_OF_DECLARE"),
+    ):
+        pf_dh = repo / f"patches/r14_{dh_tag}.patch"
+        pf_dh.write_text(
+            "diff --git a/net/ipv4/tcp_cubic.c b/net/ipv4/tcp_cubic.c\n"
+            "--- a/net/ipv4/tcp_cubic.c\n"
+            "+++ b/net/ipv4/tcp_cubic.c\n"
+            "@@ -2,5 +2,5 @@\n"
+            " static int cubic_helper(void)\n"
+            " {\n"
+            "-\tint v = 0;\n"
+            "+\tint v = 1;\n"
+            " \treturn v;\n"
+            " }\n"
+            "@@ -8,5 +8,6 @@\n"
+            " int cubic_entry(void)\n"
+            " {\n"
+            " \tint w = cubic_helper();\n"
+            f"{dh_ln}\n"
+            " \treturn w;\n"
+            " }\n",
+            encoding="utf-8",
+        )
+        m_dh = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": f"T1-R14-{dh_tag}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/r14_{dh_tag}.patch",
+                    "patch_sha256": hashlib.sha256(pf_dh.read_bytes()).hexdigest(),
+                    "files": ["net/ipv4/tcp_cubic.c"],
+                    "enabled": True,
+                }
+            ],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r14-test",
+        )
+        run_3mode(dh_tag, m_dh, expect_fail=True, err_sub=dh_err)
+
+    # === 20E. Positive anchors: compiletime_assert(1, "ok") + BUILD_BUG_ON(0) + real 161+2 (0/0/0 PASS) ===
+    pf_pos_r14 = repo / "patches/r14_pos_asserts.patch"
+    pf_pos_r14.write_text(
+        "diff --git a/net/ipv4/tcp_cubic.c b/net/ipv4/tcp_cubic.c\n"
+        "--- a/net/ipv4/tcp_cubic.c\n"
+        "+++ b/net/ipv4/tcp_cubic.c\n"
+        "@@ -8,5 +8,7 @@\n"
+        " int cubic_entry(void)\n"
+        " {\n"
+        " \tint w = cubic_helper();\n"
+        "+\tcompiletime_assert(1, \"ok\");\n"
+        "+\tBUILD_BUG_ON(0);\n"
+        " \treturn w;\n"
+        " }\n",
+        encoding="utf-8",
+    )
+    pos_t0 = repo / "src/r14_pos_tier0.c"
+    pos_t0.write_text(
+        "#include <linux/module.h>\n"
+        "static int r14_pos_check(void)\n"
+        "{\n"
+        "\tcompiletime_assert(1, \"ok\");\n"
+        "\tBUILD_BUG_ON(0);\n"
+        "\treturn 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    m_pos_r14 = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R14-POS-ASSERTS",
+                "group": "tier1-lts",
+                "patch_file": "patches/r14_pos_asserts.patch",
+                "patch_sha256": hashlib.sha256(pf_pos_r14.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/tcp_cubic.c"],
+                "enabled": True,
+            }
+        ],
+        tier0_entries=[
+            {
+                "id": "T0-R14-POS",
+                "name": "r14_pos_tier0",
+                "source_file": "src/r14_pos_tier0.c",
+                "dest_relpath": "net/ipv4/r14_pos_tier0.c",
+                "module_ko": "kernel/net/ipv4/r14_pos_tier0.ko",
+                "kconfig": "CONFIG_TCP_CONG_R14_POS",
+                "sha256": hashlib.sha256(pos_t0.read_bytes()).hexdigest(),
+            }
+        ],
+        kpatch_tag="bt10-r14-pos",
+    )
+    kd_pos = run_3mode("pos_r14_asserts", m_pos_r14, expect_fail=False)
+    assert 'compiletime_assert(1, "ok");' in (kd_pos / "net/ipv4/tcp_cubic.c").read_text(encoding="utf-8")
+    assert "BUILD_BUG_ON(0);" in (kd_pos / "net/ipv4/r14_pos_tier0.c").read_text(encoding="utf-8")
+
+    # Real 161 patches + 2 Tier 0 .c sources in ALL THREE MODES (0/0/0 PASS)
+    r_real_v = sp.run([sys.executable, str(applier_path), "--verify-manifest-only"], capture_output=True, text=True)
+    assert r_real_v.returncode == 0, f"Real repo --verify-manifest-only failed: {r_real_v.stderr}"
+    real_v_sum = json.loads(r_real_v.stdout)
+    assert real_v_sum["status"] == "PASS" and real_v_sum["total_patches"] == 161 and real_v_sum["tier0_sources_verified"] == 2
+
+    kprefix = "asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19"
+    real_touched = sorted({f for p in base_manifest["patches"] for f in p["files"]} | {"Makefile"})
+    tar_bytes = sp.check_output(
+        ["git", "-C", str(ROOT), "archive", "--format=tar", "HEAD", "--"]
+        + [f"{kprefix}/{rel}" for rel in real_touched]
+    )
+    import io
+    import tarfile
+
+    real_kdir = work / "r14_real_kdir_161"
+    real_kdir.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for mem in tf.getmembers():
+            if not mem.isfile():
+                continue
+            rel = mem.name[len(kprefix) + 1 :]
+            dst = real_kdir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(tf.extractfile(mem).read())
+
+    r_real_c = sp.run([sys.executable, str(applier_path), "--kernel-dir", str(real_kdir), "--check-only"], capture_output=True, text=True)
+    assert r_real_c.returncode == 0, f"Real repo --check-only failed: {r_real_c.stderr}"
+    r_real_a = sp.run([sys.executable, str(applier_path), "--kernel-dir", str(real_kdir)], capture_output=True, text=True)
+    assert r_real_a.returncode == 0, f"Real repo apply failed: {r_real_a.stderr}"
+    real_a_sum = json.loads(r_real_a.stdout)
+    assert real_a_sum["status"] == "PASS" and real_a_sum["applied_patches"] == 161 and real_a_sum["tier0_sources_copied"] == 2
+
+    print(
+        f"[PASS] 20. Stage R14-BE full-tree 1..inf hop macro fixed-point closure (delta == 0): "
+        f"{len(all_banned_r14)} 5-channel synced bare words (+485, 0 conflicts with real 161+2), "
+        f"P2-R14-1 (_compiletime_assert 2x2x3=12/12) + P2-R14-2 (20x2x3=120/120) + "
+        f"4-channel closure reps & dual-hunk non-short-circuit: "
+        f"{r14_neg_3mode}/{r14_neg_3mode} 3-mode vectors = {r14_neg_3mode * 3}/{r14_neg_3mode * 3} runs blocked "
+        f"with 0 Tracebacks + {r14_pos_3mode} synthetic (compiletime_assert/BUILD_BUG_ON) & real 161+2 3-mode 0/0/0 PASS"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -10005,6 +10530,7 @@ def main():
         test_r11_five_channel_pure_positive_whitelists(work)
         test_r12_kbuild_boundaries_existing_asm_include_conservation_and_c_local_export_macros(work)
         test_r13_kconfig_choice_bool_c_paste_macros_and_universal_gas_strlit_closure(work)
+        test_r14_multihop_header_paste_and_section_percpu_initcall_fixed_point_closure(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 
