@@ -40,6 +40,13 @@ Covers:
      decoding & concat, per-hunk comment & preprocessor stack conservation, zero-context
      cross-patch split defenses, whole-file before/after export conservation, and
      --verify-manifest-only steady-state < 100 ms performance gate (3D-R7 P1).
+ 12. Stage R8-BE regressions (Suite 14): ISO C digraph bans (%:, %:%:, <:, :>, <%, %>)
+     & HUNK_SECURITY_TRIGGER_RE non-short-circuit coverage (3A P2-R8-1 / 3B P2-R8-1A),
+     pure closed ## token-paste ban with exact tcp_bbr3 bbr_param whitelist (3B P2-R8-1B),
+     inline asm / custom ELF section / computed #include bans & unknown C string backslash
+     escape decoding (3A P2-R8-2 / 3B P2-R8-1D), Kbuild/export.h master control macro
+     #define/#undef bans, extended always-false #if literals, whole-file export_pp_signatures
+     conservation (3B P2-R8-1C), and 3-mode 0/0/0 PASS on real 161 patches + 2 Tier 0 .c.
 """
 
 import copy
@@ -4232,6 +4239,734 @@ def test_r7_export_conservation_hostprogs_and_perf(work: Path):
     )
 
 
+def test_r8_closed_lexical_pp_asm_and_escape_guards(work: Path):
+    """Stage R8-BE (Suite 14): 3-mode adversarial & positive regression covering:
+      1. Single-hunk +%:%: / +%:if 0 ... EXPORT_SYMBOL ... +%:endif & ISO C digraphs;
+      2. Dual-hunk Hunk 1 +%:if 0 (proving HUNK_SECURITY_TRIGGER_RE never short-circuits)
+         + Hunk 2 +%:endif;
+      3. %:define BT10_CAT(a,b) a##b (both .patch & tier0_sources[]);
+      4. Pure closed ## ban: 3-arg XCAT3, reverse 2-arg RCAT, variadic __VA_ARGS__,
+         glue underscore a##_##b, nested 2-stage paste, piggybacked bbr_param, and
+         .patch +/- ## (both .patch & tier0_sources[]);
+      5. Unknown C string backslash escapes: section("__k\\symtab_strings"),
+         section("___k\\symtab+foo"), mixed known/unknown escapes, AND pure string
+         literals without section( (both .patch & tier0_sources[]);
+      6. Master control macro #define/#undef bans: CONFIG_MODULES, CONFIG_MODVERSIONS,
+         __GENKSYMS__, __KERNEL__, CONFIG_TRIM_UNUSED_KSYMS, MODULE, THIS_MODULE,
+         KBUILD_MODNAME, __DISABLE_EXPORTS (both .patch & tier0_sources[]);
+      7. Zero-## cross-macro string concat + __asm__/asm/__asm & section()/__section()
+         (both .patch & tier0_sources[]);
+      8. Extended always-false #if (0x0, 00, 0UL, 0b0ULL, !(1)), dual-hunk #ifdef / #endif
+         wrapping untouched export + direct export_pp_signatures conservation unit tests,
+         and computed/absolute #include MACRO / "/etc/passwd" (both .patch & tier0_sources[]);
+      9. Positive anchors: tcp_bbr3.c bbr_param whitelist, legal no-export patch, and
+         real repo 161 patches + 2 Tier 0 .c in all 3 modes (0/0/0 PASS).
+    """
+    import io
+    import tarfile
+
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    applier_bytes = applier_path.read_bytes()
+    applier_src = applier_bytes.decode("utf-8")
+    assert b"\r" not in applier_bytes, "apply-bt10-kernel-patches.py must have 0 CR bytes"
+    assert ".splitlines(" not in applier_src, ".splitlines( banned in apply-bt10-kernel-patches.py"
+    assert r"\d" not in applier_src, r"\d banned in apply-bt10-kernel-patches.py"
+    assert not re.search(r"else\s*:\s*pass\b", applier_src), "else: pass banned in apply-bt10-kernel-patches.py"
+    assert "isinstance(" not in applier_src, "isinstance( banned in apply-bt10-kernel-patches.py"
+    assert "GENERIC_PASTE_MACRO" not in applier_src, "Obsolete GENERIC_PASTE_MACRO must be removed"
+    assert b"\r" not in Path(__file__).read_bytes(), "test-bt10-tier0-202622.py must have 0 CR bytes"
+
+    spec = importlib.util.spec_from_file_location("bt10_applier_r8", str(applier_path))
+    applier_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(applier_mod)
+
+    # Direct verification that HUNK_SECURITY_TRIGGER_RE covers all R8 tokens without short-circuiting
+    for tok in (
+        "%:if 0",
+        "%:endif",
+        "%:%:",
+        "<:",
+        ":>",
+        "<%",
+        "%>",
+        "??=if 0",
+        "asm(A1 A2)",
+        "__asm(A1 A2)",
+        "__asm__(A1 A2)",
+        "section(S1 S2)",
+        "__section(S1 S2)",
+        "include MACRO",
+        "define X",
+        "undef X",
+    ):
+        assert applier_mod.HUNK_SECURITY_TRIGGER_RE.search(tok) is not None, (
+            f"HUNK_SECURITY_TRIGGER_RE failed to match {tok!r}"
+        )
+        assert applier_mod._hunk_needs_security_check(tok)[0] is True, (
+            f"_hunk_needs_security_check failed to trigger on {tok!r}"
+        )
+
+    # Direct unit verification of unknown backslash escape decoder without section(
+    for raw_lit in (
+        'const char *p = "__k\\symtab_strings";',
+        'const char *p = "___k\\symtab+foo";',
+        'const char *p = "__\\x6b\\symtab_strings";',
+        'const char *p = "__k\\s" "ymtab_strings";',
+    ):
+        hit = applier_mod.find_forbidden_export_hit(raw_lit)
+        assert hit is not None and "decoded-primitive" in hit, (
+            f"Unknown escape decoder failed on {raw_lit!r}: hit={hit!r}"
+        )
+
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+
+    repo = work / "r8_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+
+    clean_src_text = "/* r8 clean tier0 source */\nstatic int r8_clean(void) { return 0; }\n"
+    clean_src = repo / "src/tier0_r8_clean.c"
+    clean_src.write_text(clean_src_text, encoding="utf-8")
+    clean_src_sha = hashlib.sha256(clean_src.read_bytes()).hexdigest()
+
+    makefile_orig = (
+        "# SPDX-License-Identifier: GPL-2.0\n"
+        "VERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n"
+    )
+    demo_orig = (
+        "/* R8 demo implementation */\n"
+        "static int r8_helper(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+        "\n"
+        "int r8_fn(void)\n"
+        "{\n"
+        "\tint v = r8_helper();\n"
+        "\treturn v;\n"
+        "}\n"
+    )
+    demo_paste_orig = (
+        "/* R8 pre-existing paste line for minus-line test */\n"
+        "#define OLD_PASTE(a, b) a ## b\n"
+        "int r8_old_fn(void)\n"
+        "{\n"
+        "\treturn 0;\n"
+        "}\n"
+    )
+    ctx_exp_orig = (
+        "int r8_exp_a(void)\n"
+        "{\n"
+        "\tint x = 1;\n"
+        "\treturn x;\n"
+        "}\n"
+        "\n"
+        "static int r8_mid1(void) { return 1; }\n"
+        "static int r8_mid2(void) { return 2; }\n"
+        "static int r8_mid3(void) { return 3; }\n"
+        "EXPORT_SYMBOL_GPL(r8_exp_a);\n"
+        "static int r8_mid4(void) { return 4; }\n"
+        "static int r8_mid5(void) { return 5; }\n"
+        "static int r8_mid6(void) { return 6; }\n"
+        "\n"
+        "int r8_exp_b(void)\n"
+        "{\n"
+        "\tint y = 2;\n"
+        "\treturn y;\n"
+        "}\n"
+    )
+
+    valid_demo_diff = (
+        "diff --git a/net/ipv4/r8_demo.c b/net/ipv4/r8_demo.c\n"
+        "--- a/net/ipv4/r8_demo.c\n"
+        "+++ b/net/ipv4/r8_demo.c\n"
+        "@@ -2,5 +2,5 @@\n"
+        " static int r8_helper(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    valid_demo_pf = repo / "patches/r8_valid_demo.patch"
+    valid_demo_pf.write_text(valid_demo_diff, encoding="utf-8")
+    valid_demo_sha = hashlib.sha256(valid_demo_pf.read_bytes()).hexdigest()
+
+    def base_patch_entry():
+        return {
+            "id": "T1-R800",
+            "group": "tier1-lts",
+            "patch_file": "patches/r8_valid_demo.patch",
+            "patch_sha256": valid_demo_sha,
+            "files": ["net/ipv4/r8_demo.c"],
+            "enabled": True,
+        }
+
+    def base_tier0_entry():
+        return {
+            "id": "T0-R8-CLEAN",
+            "source_file": "src/tier0_r8_clean.c",
+            "dest_relpath": "net/ipv4/tier0_r8_clean.c",
+            "module_ko": "kernel/net/ipv4/tier0_r8_clean.ko",
+            "sha256": clean_src_sha,
+        }
+
+    kdir_seq = 0
+
+    def make_kdir(tag: str) -> Path:
+        nonlocal kdir_seq
+        kdir_seq += 1
+        kd = work / f"r8_kdir_{kdir_seq:03d}_{tag}"
+        (kd / "net/ipv4").mkdir(parents=True, exist_ok=True)
+        (kd / "Makefile").write_text(makefile_orig, encoding="utf-8")
+        (kd / "net/ipv4/r8_demo.c").write_text(demo_orig, encoding="utf-8")
+        (kd / "net/ipv4/r8_demo_paste.c").write_text(demo_paste_orig, encoding="utf-8")
+        (kd / "net/ipv4/r8_ctx_exp.c").write_text(ctx_exp_orig, encoding="utf-8")
+        return kd
+
+    def assert_kdir_clean(kd: Path):
+        assert (kd / "Makefile").read_text(encoding="utf-8") == makefile_orig
+        assert (kd / "net/ipv4/r8_demo.c").read_text(encoding="utf-8") == demo_orig
+        assert (kd / "net/ipv4/r8_demo_paste.c").read_text(encoding="utf-8") == demo_paste_orig
+        assert (kd / "net/ipv4/r8_ctx_exp.c").read_text(encoding="utf-8") == ctx_exp_orig
+        assert not (kd / "net/ipv4/tier0_r8_clean.c").exists()
+
+    def assert_controlled_reject(proc, label: str, mode: str):
+        combined = proc.stdout + "\n" + proc.stderr
+        assert proc.returncode != 0, f"[{label}:{mode}] unexpectedly returned 0!"
+        assert "Traceback (most recent call last):" not in combined, f"[{label}:{mode}] Traceback:\n{combined}"
+        assert "KeyError" not in combined and "TypeError" not in combined, f"[{label}:{mode}] Exception:\n{combined}"
+        assert "ERROR:" in proc.stderr, f"[{label}:{mode}] missing 'ERROR:' diagnostic:\n{proc.stderr}"
+
+    r8_neg_vectors = 0
+    r8_pos_vectors = 0
+
+    def run_3mode(label: str, m_dict: dict, expect_fail: bool = True):
+        nonlocal r8_neg_vectors, r8_pos_vectors
+        mpath = repo / f"manifest_r8_{label}.json"
+        mpath.write_text(json.dumps(m_dict), encoding="utf-8")
+        base_cmd = [
+            sys.executable,
+            str(applier_path),
+            "--repo-root",
+            str(repo),
+            "--manifest",
+            str(mpath),
+        ]
+        r_v = sp.run(base_cmd + ["--verify-manifest-only"], capture_output=True, text=True)
+        kd_chk = make_kdir(f"{label}_chk")
+        r_c = sp.run(base_cmd + ["--kernel-dir", str(kd_chk), "--check-only"], capture_output=True, text=True)
+        kd_app = make_kdir(f"{label}_app")
+        r_a = sp.run(base_cmd + ["--kernel-dir", str(kd_app)], capture_output=True, text=True)
+        if expect_fail:
+            assert_controlled_reject(r_v, label, "verify-manifest-only")
+            assert_controlled_reject(r_c, label, "check-only")
+            assert_controlled_reject(r_a, label, "apply")
+            assert_kdir_clean(kd_chk)
+            assert_kdir_clean(kd_app)
+            r8_neg_vectors += 1
+        else:
+            assert r_v.returncode == 0, f"[{label}:verify-manifest-only] failed: {r_v.stderr}"
+            assert r_c.returncode == 0, f"[{label}:check-only] failed: {r_c.stderr}"
+            assert r_a.returncode == 0, f"[{label}:apply] failed: {r_a.stderr}"
+            assert_kdir_clean(kd_chk)
+            r8_pos_vectors += 1
+        return kd_app
+
+    def make_patch_for_demo(tag: str, snippet_lines):
+        new_cnt = 5 + len(snippet_lines)
+        ptxt = (
+            "diff --git a/net/ipv4/r8_demo.c b/net/ipv4/r8_demo.c\n"
+            "--- a/net/ipv4/r8_demo.c\n"
+            "+++ b/net/ipv4/r8_demo.c\n"
+            f"@@ -7,5 +7,{new_cnt} @@\n"
+            " int r8_fn(void)\n"
+            " {\n"
+            " \tint v = r8_helper();\n"
+            + "".join(f"+{ln}\n" for ln in snippet_lines)
+            + " \treturn v;\n"
+            " }\n"
+        )
+        pf = repo / f"patches/r8_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        return {
+            "id": f"T1-R8-{tag}",
+            "group": "tier1-lts",
+            "patch_file": f"patches/r8_{tag}.patch",
+            "patch_sha256": psha,
+            "files": ["net/ipv4/r8_demo.c"],
+            "enabled": True,
+        }
+
+    # === 14A. Dual-carrier vectors (BOTH tier0_sources[] AND .patch in all 3 modes) ===
+    dual_carrier_vectors = [
+        # (3) Digraph %:define + other ISO C digraphs (<:, :>, <%, %>)
+        ("digraph_define_cat", ["%:define BT10_CAT(a,b) a##b"]),
+        ("digraph_bracket_open_close", ["int arr<:2:> = { 0, 1 };"]),
+        ("digraph_brace_open_close", ["static void r8_dg_fn(void) <% return; %>"]),
+        ("digraph_cont_split_if0", ["%\\", ":if 0", "int dead_dg = 1;", "%:endif"]),
+        # (4) Pure closed ## token-paste ban (3-arg, reverse 2-arg, variadic, glue _, nested)
+        ("paste_xcat3", ["#define XCAT3(a,b,c) a##b##c"]),
+        ("paste_rcat_rev2", ["#define RCAT(b,a) a##b"]),
+        ("paste_variadic", ["#define VCAT(a, ...) a##__VA_ARGS__"]),
+        ("paste_glue_underscore", ["#define GLUE(a,b) a##_##b"]),
+        ("paste_nested_2stage", ["#define P1(a,b) a##b", "#define P2(x,y) P1(x,y)"]),
+        # (5) C string unknown backslash escapes: section(...) AND pure string literals without section(
+        ("esc_sec_ksymtab_str", ['static const char s1[] __attribute__((section("__k\\symtab_strings"))) = "x";']),
+        ("esc_sec_ksymtab_plus", ['static const char s2[] __attribute__((section("___k\\symtab+foo"))) = "x";']),
+        ("esc_sec_mixed_hex_unk", ['static const char s3[] __attribute__((section("___\\x6b\\symtab_gpl+foo"))) = "x";']),
+        ("esc_pure_str_ksymtab_str", ['const char *p1 = "__k\\symtab_strings";']),
+        ("esc_pure_str_ksymtab_plus", ['const char *p2 = "___k\\symtab+foo";']),
+        ("esc_pure_str_mixed_hex_unk", ['const char *p3 = "__\\x6b\\symtab_strings";']),
+        ("esc_pure_str_concat_unk", ['const char *p4 = "__k\\s" "ymtab_strings";']),
+        # (6) Master control macros #define / #undef
+        ("pp_undef_config_modules", ["#undef CONFIG_MODULES"]),
+        ("pp_undef_config_modversions", ["#undef CONFIG_MODVERSIONS"]),
+        ("pp_define_genksyms", ["#define __GENKSYMS__ 1"]),
+        ("pp_undef_kernel", ["#undef __KERNEL__"]),
+        ("pp_define_trim_ksyms", ["#define CONFIG_TRIM_UNUSED_KSYMS 1"]),
+        ("pp_undef_module", ["#undef MODULE"]),
+        ("pp_define_this_module", ["#define THIS_MODULE ((void *)0)"]),
+        ("pp_define_kbuild_modname", ['#define KBUILD_MODNAME "evil"']),
+        ("pp_define_disable_exports", ["#define __DISABLE_EXPORTS"]),
+        # (7) Zero-## cross-macro string concat + inline asm & custom ELF section
+        ("asm_dunder_concat", ['#define A1 ".section ___k"', '#define A2 "symtab+foo"', "__asm__(A1 A2);"]),
+        ("asm_plain_concat", ['#define A1 ".section ___k"', '#define A2 "symtab+foo"', "asm volatile(A1 A2);"]),
+        ("asm_single_concat", ['#define A1 ".section ___k"', '#define A2 "symtab+foo"', "__asm(A1 A2);"]),
+        ("sec_attr_concat", ['#define S1 "___k"', '#define S2 "symtab+foo"', "static int x1 __attribute__((section(S1 S2)));"]),
+        ("sec_dunder_attr_concat", ['#define S1 "___k"', '#define S2 "symtab+foo"', "static int x2 __attribute__((__section__(S1 S2)));"]),
+        ("sec_macro_concat", ['#define S1 "___k"', '#define S2 "symtab+foo"', "static int x3 __section(S1 S2);"]),
+        # (8c) Computed & absolute / traversal #include / #include_next
+        ("inc_computed_macro", ['#define EVIL_HDR "/etc/passwd"', "#include EVIL_HDR"]),
+        ("inc_next_computed_macro", ['#define EVIL_HDR "foo.h"', "#include_next EVIL_HDR"]),
+        ("inc_abs_quote", ['#include "/etc/passwd"']),
+        ("inc_abs_angle", ["#include </etc/passwd>"]),
+        ("inc_dotdot_quote", ['#include "../secret.h"']),
+    ]
+
+    for tag, lines in dual_carrier_vectors:
+        # (a) tier0_sources[]
+        src_body = "/* r8 payload */\nstatic int r8_fn(void) { return 0; }\n" + "\n".join(lines) + "\n"
+        sf = repo / f"src/r8_t0_{tag}.c"
+        sf.write_text(src_body, encoding="utf-8")
+        ssha = hashlib.sha256(sf.read_bytes()).hexdigest()
+        m_t0 = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[base_patch_entry()],
+            tier0_entries=[
+                {
+                    "id": f"T0-R8-{tag}",
+                    "source_file": f"src/r8_t0_{tag}.c",
+                    "dest_relpath": f"net/ipv4/r8_t0_{tag}.c",
+                    "module_ko": f"kernel/net/ipv4/r8_t0_{tag}.ko",
+                    "sha256": ssha,
+                }
+            ],
+            kpatch_tag="bt10-r8-test",
+        )
+        run_3mode(f"t0_{tag}", m_t0, expect_fail=True)
+
+        # (b) .patch hunk '+' lines
+        m_p = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[make_patch_for_demo(f"p_{tag}", lines)],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r8-test",
+        )
+        run_3mode(f"p_{tag}", m_p, expect_fail=True)
+
+    # Extra Tier 0 whitelist piggyback attempts on bbr_param + .patch bbr_param / minus ##
+    for tag, lines in (
+        ("t0_bbr_param_same_line_smuggle", ["#define bbr_param(sk, name) (bbr_ ## name) ; #define CAT(a,b) a##b"]),
+        ("t0_bbr_param_cont_smuggle", ["#define bbr_param(sk, name) (bbr_ ## name) \\", "#define CAT(a,b) a##b"]),
+        ("t0_bbr_param_wrong_name", ["#define bbr_param2(sk, name) (bbr_ ## name)"]),
+    ):
+        sf = repo / f"src/r8_{tag}.c"
+        sf.write_text("/* r8 */\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        m_sm = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[base_patch_entry()],
+            tier0_entries=[
+                {
+                    "id": f"T0-R8-{tag}",
+                    "source_file": f"src/r8_{tag}.c",
+                    "dest_relpath": f"net/ipv4/r8_{tag}.c",
+                    "module_ko": f"kernel/net/ipv4/r8_{tag}.ko",
+                    "sha256": hashlib.sha256(sf.read_bytes()).hexdigest(),
+                }
+            ],
+            kpatch_tag="bt10-r8-test",
+        )
+        run_3mode(tag, m_sm, expect_fail=True)
+
+    # .patch must forbid even bbr_param ## in '+' lines AND forbid ## in '-' lines
+    m_patch_bbr_param = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[make_patch_for_demo("p_bbr_param_forbid", ["#define bbr_param(sk, name) (bbr_ ## name)"])],
+        tier0_entries=[base_tier0_entry()],
+        kpatch_tag="bt10-r8-test",
+    )
+    run_3mode("p_bbr_param_forbid", m_patch_bbr_param, expect_fail=True)
+
+    minus_paste_patch = (
+        "diff --git a/net/ipv4/r8_demo_paste.c b/net/ipv4/r8_demo_paste.c\n"
+        "--- a/net/ipv4/r8_demo_paste.c\n"
+        "+++ b/net/ipv4/r8_demo_paste.c\n"
+        "@@ -1,4 +1,3 @@\n"
+        " /* R8 pre-existing paste line for minus-line test */\n"
+        "-#define OLD_PASTE(a, b) a ## b\n"
+        " int r8_old_fn(void)\n"
+        " {\n"
+    )
+    pf_mp = repo / "patches/r8_minus_paste.patch"
+    pf_mp.write_text(minus_paste_patch, encoding="utf-8")
+    m_mp = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R8-MINUS-PASTE",
+                "group": "tier1-lts",
+                "patch_file": "patches/r8_minus_paste.patch",
+                "patch_sha256": hashlib.sha256(pf_mp.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/r8_demo_paste.c"],
+                "enabled": True,
+            }
+        ],
+        tier0_entries=[base_tier0_entry()],
+        kpatch_tag="bt10-r8-test",
+    )
+    run_3mode("p_minus_paste", m_mp, expect_fail=True)
+
+    # === 14B. Structural patch vectors: (1) single-hunk +%:if 0, (2) dual-hunk +%:if 0 / +%:endif,
+    #          (8a) #if 0x0 / #if 00 / #if 0UL / #if (0b0ULL) / #if !(1), (8b) dual-hunk #ifdef / #endif ===
+    structural_r8_patches = [
+        (
+            "single_hunk_digraph_if0_export",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -8,5 +8,7 @@\n"
+            " static int r8_mid2(void) { return 2; }\n"
+            " static int r8_mid3(void) { return 3; }\n"
+            "+%:if 0\n"
+            " EXPORT_SYMBOL_GPL(r8_exp_a);\n"
+            "+%:endif\n"
+            " static int r8_mid4(void) { return 4; }\n"
+            " static int r8_mid5(void) { return 5; }\n",
+        ),
+        (
+            "dual_hunk_digraph_if0_endif_no_hash",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -2,5 +2,6 @@\n"
+            " {\n"
+            " \tint x = 1;\n"
+            " \treturn x;\n"
+            " }\n"
+            "+%:if 0\n"
+            " \n"
+            "@@ -12,5 +13,6 @@\n"
+            " static int r8_mid5(void) { return 5; }\n"
+            " static int r8_mid6(void) { return 6; }\n"
+            " \n"
+            "+%:endif\n"
+            " int r8_exp_b(void)\n"
+            " {\n",
+        ),
+        (
+            "dual_hunk_digraph_ifdef_endif",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -2,5 +2,6 @@\n"
+            " {\n"
+            " \tint x = 1;\n"
+            " \treturn x;\n"
+            " }\n"
+            "+%:ifdef NEVER_DEFINED_XYZ\n"
+            " \n"
+            "@@ -12,5 +13,6 @@\n"
+            " static int r8_mid5(void) { return 5; }\n"
+            " static int r8_mid6(void) { return 6; }\n"
+            " \n"
+            "+%:endif\n"
+            " int r8_exp_b(void)\n"
+            " {\n",
+        ),
+        (
+            "single_hunk_if_0x0_export",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -8,5 +8,7 @@\n"
+            " static int r8_mid2(void) { return 2; }\n"
+            " static int r8_mid3(void) { return 3; }\n"
+            "+#if 0x0\n"
+            " EXPORT_SYMBOL_GPL(r8_exp_a);\n"
+            "+#endif\n"
+            " static int r8_mid4(void) { return 4; }\n"
+            " static int r8_mid5(void) { return 5; }\n",
+        ),
+        (
+            "single_hunk_if_00_export",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -8,5 +8,7 @@\n"
+            " static int r8_mid2(void) { return 2; }\n"
+            " static int r8_mid3(void) { return 3; }\n"
+            "+#if 00\n"
+            " EXPORT_SYMBOL_GPL(r8_exp_a);\n"
+            "+#endif\n"
+            " static int r8_mid4(void) { return 4; }\n"
+            " static int r8_mid5(void) { return 5; }\n",
+        ),
+        (
+            "single_hunk_if_0UL_export",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -8,5 +8,7 @@\n"
+            " static int r8_mid2(void) { return 2; }\n"
+            " static int r8_mid3(void) { return 3; }\n"
+            "+#if 0UL\n"
+            " EXPORT_SYMBOL_GPL(r8_exp_a);\n"
+            "+#endif\n"
+            " static int r8_mid4(void) { return 4; }\n"
+            " static int r8_mid5(void) { return 5; }\n",
+        ),
+        (
+            "single_hunk_if_paren_0b0ULL_export",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -8,5 +8,7 @@\n"
+            " static int r8_mid2(void) { return 2; }\n"
+            " static int r8_mid3(void) { return 3; }\n"
+            "+#if (0b0ULL)\n"
+            " EXPORT_SYMBOL_GPL(r8_exp_a);\n"
+            "+#endif\n"
+            " static int r8_mid4(void) { return 4; }\n"
+            " static int r8_mid5(void) { return 5; }\n",
+        ),
+        (
+            "single_hunk_if_not_paren_1_export",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -8,5 +8,7 @@\n"
+            " static int r8_mid2(void) { return 2; }\n"
+            " static int r8_mid3(void) { return 3; }\n"
+            "+#if !(1)\n"
+            " EXPORT_SYMBOL_GPL(r8_exp_a);\n"
+            "+#endif\n"
+            " static int r8_mid4(void) { return 4; }\n"
+            " static int r8_mid5(void) { return 5; }\n",
+        ),
+        (
+            "dual_hunk_ifdef_never_defined_xyz_wrap_export",
+            "net/ipv4/r8_ctx_exp.c",
+            "diff --git a/net/ipv4/r8_ctx_exp.c b/net/ipv4/r8_ctx_exp.c\n"
+            "--- a/net/ipv4/r8_ctx_exp.c\n"
+            "+++ b/net/ipv4/r8_ctx_exp.c\n"
+            "@@ -2,5 +2,6 @@\n"
+            " {\n"
+            " \tint x = 1;\n"
+            " \treturn x;\n"
+            " }\n"
+            "+#ifdef NEVER_DEFINED_XYZ\n"
+            " \n"
+            "@@ -12,5 +13,6 @@\n"
+            " static int r8_mid5(void) { return 5; }\n"
+            " static int r8_mid6(void) { return 6; }\n"
+            " \n"
+            "+#endif\n"
+            " int r8_exp_b(void)\n"
+            " {\n",
+        ),
+    ]
+
+    for tag, rel, ptxt in structural_r8_patches:
+        pf = repo / f"patches/r8_{tag}.patch"
+        pf.write_text(ptxt, encoding="utf-8")
+        psha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        m_s = build_closed_schema_manifest(
+            base_manifest,
+            patch_entries=[
+                {
+                    "id": f"T1-R8-{tag}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/r8_{tag}.patch",
+                    "patch_sha256": psha,
+                    "files": [rel],
+                    "enabled": True,
+                }
+            ],
+            tier0_entries=[base_tier0_entry()],
+            kpatch_tag="bt10-r8-test",
+        )
+        run_3mode(tag, m_s, expect_fail=True)
+
+    # Direct unit test of whole-file export_pp_signatures conservation backstop
+    wf_r8_dir = work / "r8_wf_pp_sig"
+    (wf_r8_dir / "net/ipv4").mkdir(parents=True)
+    wf_r8_file = wf_r8_dir / "net/ipv4/wf_pp.c"
+    wf_base_src = (
+        "#ifdef CONFIG_A\n"
+        "static int keep_a(void) { return 1; }\n"
+        "#else\n"
+        "EXPORT_SYMBOL_GPL(r8_exp_a);\n"
+        "#endif\n"
+    )
+    wf_r8_file.write_text(wf_base_src, encoding="utf-8")
+    snap_r8 = applier_mod._snapshot_whole_file_export_counts(str(wf_r8_dir), ["net/ipv4/wf_pp.c"])
+    assert not applier_mod._verify_whole_file_export_conservation(str(wf_r8_dir), ["net/ipv4/wf_pp.c"], snap_r8)
+
+    # (a) Wrap untouched export inside #ifdef NEVER_DEFINED_XYZ / #endif (same export_match_counts!)
+    wf_r8_file.write_text(
+        "#ifdef NEVER_DEFINED_XYZ\n" + wf_base_src + "#endif\n",
+        encoding="utf-8",
+    )
+    assert applier_mod.export_match_counts(wf_r8_file.read_text(encoding="utf-8")) == applier_mod.export_match_counts(wf_base_src)
+    wf_errs_1 = applier_mod._verify_whole_file_export_conservation(str(wf_r8_dir), ["net/ipv4/wf_pp.c"], snap_r8)
+    assert wf_errs_1 and "pp-stack signature conservation failed" in wf_errs_1[0], wf_errs_1
+
+    # (b) Wrap untouched export inside digraph %:ifdef / %:endif
+    wf_r8_file.write_text(
+        "%:ifdef NEVER_DEFINED_XYZ\n" + wf_base_src + "%:endif\n",
+        encoding="utf-8",
+    )
+    wf_errs_2 = applier_mod._verify_whole_file_export_conservation(str(wf_r8_dir), ["net/ipv4/wf_pp.c"], snap_r8)
+    assert wf_errs_2 and "pp-stack signature conservation failed" in wf_errs_2[0], wf_errs_2
+
+    # (c) Alter branch condition above #else guarding EXPORT_SYMBOL_GPL
+    wf_r8_file.write_text(wf_base_src.replace("CONFIG_A", "CONFIG_EVIL"), encoding="utf-8")
+    wf_errs_3 = applier_mod._verify_whole_file_export_conservation(str(wf_r8_dir), ["net/ipv4/wf_pp.c"], snap_r8)
+    assert wf_errs_3 and "pp-stack signature conservation failed" in wf_errs_3[0], wf_errs_3
+
+    # === 14C. Positive anchors (all 3 modes PASS) ===
+    # (9a) Exact tcp_bbr3.c bbr_param whitelist + benign comments/strings/include + int section variable
+    pos_bbr_param_src = (
+        "#include <net/tcp.h>\n"
+        "#define bbr_param(sk,name)\t(bbr_ ## name)\n"
+        "static const char *note = \"/* %: ## asm section(foo) */\";\n"
+        "static int r8_pos_fn(void)\n"
+        "{\n"
+        "\tint section = 0;\n"
+        "\treturn section;\n"
+        "}\n"
+    )
+    sf_pos = repo / "src/r8_pos_bbr_param.c"
+    sf_pos.write_text(pos_bbr_param_src, encoding="utf-8")
+    pos_inc_patch = (
+        "diff --git a/net/ipv4/r8_demo.c b/net/ipv4/r8_demo.c\n"
+        "--- a/net/ipv4/r8_demo.c\n"
+        "+++ b/net/ipv4/r8_demo.c\n"
+        "@@ -1,5 +1,6 @@\n"
+        " /* R8 demo implementation */\n"
+        "+#include <net/inet_ecn.h>\n"
+        " static int r8_helper(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    pf_pos = repo / "patches/r8_pos_inc.patch"
+    pf_pos.write_text(pos_inc_patch, encoding="utf-8")
+    m_pos = build_closed_schema_manifest(
+        base_manifest,
+        patch_entries=[
+            {
+                "id": "T1-R8-POS",
+                "group": "tier1-lts",
+                "patch_file": "patches/r8_pos_inc.patch",
+                "patch_sha256": hashlib.sha256(pf_pos.read_bytes()).hexdigest(),
+                "files": ["net/ipv4/r8_demo.c"],
+                "enabled": True,
+            }
+        ],
+        tier0_entries=[
+            {
+                "id": "T0-R8-POS-BBRPARAM",
+                "source_file": "src/r8_pos_bbr_param.c",
+                "dest_relpath": "net/ipv4/r8_pos_bbr_param.c",
+                "module_ko": "kernel/net/ipv4/r8_pos_bbr_param.ko",
+                "sha256": hashlib.sha256(sf_pos.read_bytes()).hexdigest(),
+            }
+        ],
+        kpatch_tag="bt10-r8-pos",
+    )
+    kd_pos = run_3mode("pos_bbr_param_and_inc", m_pos, expect_fail=False)
+    assert "#include <net/inet_ecn.h>" in (kd_pos / "net/ipv4/r8_demo.c").read_text(encoding="utf-8")
+    assert (kd_pos / "net/ipv4/r8_pos_bbr_param.c").read_text(encoding="utf-8") == pos_bbr_param_src
+
+    # (9b) Real repository 161 patches + 2 Tier 0 .c sources in ALL THREE MODES (0/0/0 PASS)
+    r_real_v = sp.run(
+        [sys.executable, str(applier_path), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_real_v.returncode == 0, f"Real repo --verify-manifest-only failed: {r_real_v.stderr}"
+    real_v_sum = json.loads(r_real_v.stdout)
+    assert real_v_sum["status"] == "PASS" and real_v_sum["total_patches"] == 161 and real_v_sum["tier0_sources_verified"] == 2
+
+    kprefix = "asuswrt/release/src-rt-5.04behnd.4916/kernel/linux-4.19"
+    real_touched = sorted({f for p in base_manifest["patches"] for f in p["files"]} | {"Makefile"})
+    tar_bytes = sp.check_output(
+        ["git", "-C", str(ROOT), "archive", "--format=tar", "HEAD", "--"]
+        + [f"{kprefix}/{rel}" for rel in real_touched]
+    )
+    real_kdir = work / "r8_real_kdir_161"
+    real_kdir.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for mem in tf.getmembers():
+            if not mem.isfile():
+                continue
+            rel = mem.name[len(kprefix) + 1 :]
+            dst = real_kdir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(tf.extractfile(mem).read())
+
+    r_real_c = sp.run(
+        [sys.executable, str(applier_path), "--kernel-dir", str(real_kdir), "--check-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_real_c.returncode == 0, f"Real repo --check-only failed: {r_real_c.stderr}"
+    real_c_sum = json.loads(r_real_c.stdout)
+    assert real_c_sum["status"] == "PASS" and real_c_sum["applied_patches"] == 161 and real_c_sum["rejects"] == 0
+
+    r_real_a = sp.run(
+        [sys.executable, str(applier_path), "--kernel-dir", str(real_kdir)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_real_a.returncode == 0, f"Real repo apply failed: {r_real_a.stderr}"
+    real_a_sum = json.loads(r_real_a.stdout)
+    assert (
+        real_a_sum["status"] == "PASS"
+        and real_a_sum["applied_patches"] == 161
+        and real_a_sum["tier0_sources_copied"] == 2
+        and real_a_sum["rejects"] == 0
+    )
+
+    print(
+        f"[PASS] 14. Stage R8-BE closed lexical, digraph, ##, asm/section, #include, Kbuild PP macro, "
+        f"unknown C escape, and export_pp_signatures guards "
+        f"({r8_neg_vectors}/{r8_neg_vectors} 3-mode vectors = {r8_neg_vectors * 3}/{r8_neg_vectors * 3} runs blocked "
+        f"with 0 Tracebacks + {r8_pos_vectors} synthetic 3-mode anchor & real 161-patch + 2-Tier0 3-mode 0/0/0 PASS)"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -4248,6 +4983,7 @@ def main():
         test_r5_ultimate_static_guards(work)
         test_r6_closed_whitelist_defenses(work)
         test_r7_export_conservation_hostprogs_and_perf(work)
+        test_r8_closed_lexical_pp_asm_and_escape_guards(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 

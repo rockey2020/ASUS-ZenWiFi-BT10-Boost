@@ -17,13 +17,7 @@ import re
 import sys
 
 
-FORBIDDEN_CTRL_RE = re.compile(r"[\x00\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
-DIFF_GIT_START_RE = re.compile(r"^diff --git ", re.M)
 DIFF_GIT_RE = re.compile(r"^diff --git a/([^\s]+) b/([^\s]+)$")
-PREAMBLE_FORBID_M_RE = re.compile(
-    r"^(?:--- |\+\+\+ |@@ -|GIT binary patch\r?$|Binary files |Index: )",
-    re.M,
-)
 INDEX_HDR_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?$", re.ASCII)
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 SHA8_HEX_RE = re.compile(r"^[0-9a-f]{8}$", re.ASCII)
@@ -52,16 +46,6 @@ C_COMMENT_LEX_RE = re.compile(
     r"|//[^\n]*)",
     re.ASCII,
 )
-C_COMMENT_STATE_RE = re.compile(
-    r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"'
-    r"|'[^'\\\n]*(?:\\.[^'\\\n]*)*'"
-    r"|//[^\n]*"
-    r"|/\*[\s\S]*?\*/"
-    r"|(/\*)"
-    r"|(\*/)"
-    r'|(")',
-    re.ASCII,
-)
 _SIMPLE_C_ESCAPES = {
     "a": "\a",
     "b": "\b",
@@ -76,7 +60,9 @@ _SIMPLE_C_ESCAPES = {
     "?": "?",
 }
 HUNK_SECURITY_TRIGGER_RE = re.compile(
-    r'export|symbol|ksymtab|kstrtab|kcrctab|crc_symbol|disable_exports|paste|##|%:%:|\\|\?\?|/\*|\*/|#|"',
+    r'export|symbol|ksymtab|kstrtab|kcrctab|crc_symbol|disable_exports|paste|'
+    r'##|%:|<:|:>|<%|%>|\\|\?\?|/\*|\*/|#|"'
+    r'|\b(?:__asm__|__asm|asm)\b|section|include|define|undef',
     re.ASCII | re.IGNORECASE,
 )
 ASCII_TOKEN_RE = re.compile(r"[!-~]+", re.ASCII)
@@ -95,16 +81,45 @@ NO_NEWLINE_LINE = "\\ No newline at end of file"
 
 # Lazily compiled regex cache for rare security/kbuild branches (saves startup compile time).
 _LAZY_RE_SPECS = {
+    "FORBIDDEN_CTRL": (r"[\x00\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", 0),
+    "PREAMBLE_FORBID_M": (
+        r"^(?:--- |\+\+\+ |@@ -|GIT binary patch\r?$|Binary files |Index: )",
+        re.M,
+    ),
+    "C_COMMENT_STATE": (
+        r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"'
+        r"|'[^'\\\n]*(?:\\.[^'\\\n]*)*'"
+        r"|//[^\n]*"
+        r"|/\*[\s\S]*?\*/"
+        r"|(/\*)"
+        r"|(\*/)"
+        r'|(")',
+        re.ASCII,
+    ),
     "BARE_CR": (r"\r(?!\n)", 0),
     "DIFF_GIT_BYTES": (rb"(?m)^diff --git ", 0),
     "BINARY_PATCH": (r"^(?:GIT binary patch\r?$|Binary files )", 0),
     "PASTE_BUILTIN": (r"___?PASTE\s*\(", re.ASCII | re.IGNORECASE),
-    "GENERIC_PASTE_MACRO": (
-        r"#[ \t]*define[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\([ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*,[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\)[ \t]*(?:\([ \t]*)*\1[ \t]*(?:##|%:%:)[ \t]*\2(?![A-Za-z0-9_])",
-        re.ASCII,
-    ),
     "C_TRIGRAPH": (r"\?\?[=/'()!<>-]", re.ASCII),
     "C_TRIGRAPH_SUB": (r"\?\?[=/]", re.ASCII),
+    "C_DIGRAPH": (r"%:%:|%:|<:|:>|<%|%>", re.ASCII),
+    "C_DIGRAPH_HASH_SUB": (r"%:%:|%:", re.ASCII),
+    "C_RAW_DIGRAPH_PP": (r"^[ \t]*%:", re.ASCII | re.M),
+    "BBR_PARAM_WHITELIST": (
+        r"^[ \t]*#[ \t]*define[ \t]+bbr_param[ \t]*\([ \t]*sk[ \t]*,[ \t]*name[ \t]*\)[ \t]*\([ \t]*bbr_[ \t]*##[ \t]*name[ \t]*\)[ \t]*$",
+        re.ASCII,
+    ),
+    "C_INLINE_ASM": (r"\b(?:__asm__|__asm|asm)\b", re.ASCII),
+    "C_CUSTOM_SECTION": (r"\b(?:__)?section(?:__)?\s*\(|\b__section(?:__)?\b", re.ASCII),
+    "PP_INCLUDE": (r"^[ \t]*#[ \t]*include(?:_next)?(?![A-Za-z0-9_])(.*)$", re.ASCII | re.M),
+    "PP_INCLUDE_VALID_ARG": (
+        r'^(?:<[^<>\"\\\r\n/][^<>\"\\\r\n]*>|"[^\"\\\r\n/][^\"\\\r\n]*")$',
+        re.ASCII,
+    ),
+    "PP_DEFINE_UNDEF_CTRL": (
+        r"^[ \t]*#[ \t]*(?:define|undef)[ \t]+(?:CONFIG_[A-Za-z0-9_]*|KBUILD_[A-Za-z0-9_]*|__GENKSYMS__|__KSYM_DEPS__|__KERNEL__|MODULE|THIS_MODULE|__DISABLE_EXPORTS)(?![A-Za-z0-9_])",
+        re.ASCII | re.M,
+    ),
     "DANGLING_CONT": (r"(?:\\|\?\?/)[ \t]*\Z", re.ASCII),
     "ORPHAN_EXPORT_CONT": (
         r"(?:EXPORT|SYMBOL|KSYMTAB|KSTRTAB|KCRCTAB|CRC_SYMBOL|DISABLE_EXPORTS)[A-Za-z0-9_]*(?:\\|\?\?/)[ \t]*\Z",
@@ -116,19 +131,23 @@ _LAZY_RE_SPECS = {
         r"___?PASTE\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
         re.ASCII | re.IGNORECASE,
     ),
-    "C_STRLIT_NEED": (r'\\(?:[xuU]|[0-7])|"\s*"', re.ASCII),
+    "C_STRLIT_NEED": (r'\\|"\s*"', re.ASCII),
     "C_STRLIT_WORK": (
-        r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"(?:\s*"[^"\\\n]*(?:\\.[^"\\\n]*)*")*',
+        r'"(?:[^"\\\n]*(?:\\.[^"\\\n]*)*"(?:\s*"[^"\\\n]*(?:\\.[^"\\\n]*)*")+|[^"\\\n]*\\.(?:[^"\\\n]|\\.)*")',
         re.ASCII,
     ),
     "C_STRLIT_SINGLE": (r'"([^"\\\n]*(?:\\.[^"\\\n]*)*)"', re.ASCII),
     "C_STR_ESCAPE": (
-        r"\\(?:x0*([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([abfnrtv\\'\"?]))",
+        r"\\(?:x0*([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([abfnrtv\\'\"?])|([^\n]))",
         re.ASCII,
     ),
     "PP_COND": (r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)(?![A-Za-z0-9_])(.*)$", re.ASCII),
     "ALWAYS_FALSE_PP_IF": (
-        r"^[ \t]*#[ \t]*if[ \t]+(?:\([ \t]*)*(?:0(?![A-Za-z0-9_])|false(?![A-Za-z0-9_])|![ \t]*1(?![A-Za-z0-9_]))",
+        r"^[ \t]*#[ \t]*if[ \t]+(?:\([ \t]*)*(?:"
+        r"(?:0[xX]0+|0[bB]0+|0+)[uUlL]*(?![A-Za-z0-9_])"
+        r"|false(?![A-Za-z0-9_])"
+        r"|![ \t]*(?:\([ \t]*)*(?:0[xX]0*1|0[bB]0*1|0*1)[uUlL]*(?![A-Za-z0-9_])"
+        r")",
         re.ASCII | re.IGNORECASE | re.M,
     ),
     "PP_DEFINE_UNDEF_EXP": (
@@ -380,7 +399,7 @@ def validate_canonical_relpath(p: object) -> str:
         raise ValueError(
             f"non-canonical path (does not match canonical relpath grammar): {p!r}"
         )
-    if "." in p:
+    if "." in p and (p[0] == "." or "/." in p):
         for seg in p.split("/"):
             if seg == "." or seg == "..":
                 raise ValueError(
@@ -435,17 +454,36 @@ def _trigraph_sub_cb(m: re.Match) -> str:
     return "\\" if m.group(0) == "??/" else "#"
 
 
-def splice_c_continuations(text: str) -> str:
-    """Normalize C trigraphs ('??/' -> '\\', '??=' -> '#') and splice line continuations."""
-    if "\\" not in text and "??" not in text:
+def _digraph_hash_sub_cb(m: re.Match) -> str:
+    return "##" if len(m.group(0)) == 4 else "#"
+
+
+def _splice_bs_continuations_only(text: str) -> str:
+    """Normalize '??/' -> '\\' and splice line continuations without converting digraphs."""
+    if "\\" not in text and "??/" not in text:
         return text
-    cur = _get_re("C_TRIGRAPH_SUB").sub(_trigraph_sub_cb, text) if "??" in text else text
+    cur = text.replace("??/", "\\") if "??/" in text else text
     if "\\" not in cur:
         return cur
     prev: Optional[str] = None
     while cur != prev:
         prev = cur
         cur = C_BACKSLASH_CONT_RE.sub("", cur)
+    return cur
+
+
+def splice_c_continuations(text: str) -> str:
+    """Normalize C trigraphs ('??/' -> '\\', '??=' -> '#'), splice line continuations, and normalize '%:'/'%:%:'."""
+    if "\\" not in text and "??" not in text and "%:" not in text:
+        return text
+    cur = _get_re("C_TRIGRAPH_SUB").sub(_trigraph_sub_cb, text) if "??" in text else text
+    if "\\" in cur:
+        prev: Optional[str] = None
+        while cur != prev:
+            prev = cur
+            cur = C_BACKSLASH_CONT_RE.sub("", cur)
+    if "%:" in cur:
+        cur = _get_re("C_DIGRAPH_HASH_SUB").sub(_digraph_hash_sub_cb, cur)
     return cur
 
 
@@ -460,6 +498,20 @@ def _strip_comment_space_cb(m: re.Match) -> str:
     tok = m.group(0)
     if tok[0] == '"' or tok[0] == "'":
         return tok
+    if "\n" in tok:
+        return "\n" * tok.count("\n")
+    return " "
+
+
+def _strip_comments_and_str_cb(m: re.Match) -> str:
+    tok = m.group(0)
+    ch0 = tok[0]
+    if ch0 == '"':
+        return '""'
+    if ch0 == "'":
+        return "''"
+    if "\n" in tok:
+        return "\n" * tok.count("\n")
     return " "
 
 
@@ -475,8 +527,49 @@ def _strip_comments_to_space(joined: str) -> str:
     return C_COMMENT_LEX_RE.sub(_strip_comment_space_cb, joined)
 
 
+def _strip_comments_and_str_contents(joined: str) -> str:
+    if "/*" not in joined and "//" not in joined and '"' not in joined and "'" not in joined:
+        return joined
+    return C_COMMENT_LEX_RE.sub(_strip_comments_and_str_cb, joined)
+
+
+def _lex_c_views(spl: str) -> Tuple[str, str, str]:
+    """Single C-lexer pass returning (comments_deleted, comments_to_space_keep_nl, code_only)."""
+    if "/*" not in spl and "//" not in spl:
+        if '"' not in spl and "'" not in spl:
+            return (spl, spl, spl)
+        return (spl, spl, _strip_comments_and_str_contents(spl))
+    parts = C_COMMENT_LEX_RE.split(spl)
+    del_parts: List[str] = []
+    pp_parts: List[str] = []
+    code_parts: List[str] = []
+    for idx, part in enumerate(parts):
+        if idx & 1:
+            ch0 = part[0]
+            if ch0 == '"':
+                del_parts.append(part)
+                pp_parts.append(part)
+                code_parts.append('""')
+            elif ch0 == "'":
+                del_parts.append(part)
+                pp_parts.append(part)
+                code_parts.append("''")
+            elif "\n" in part:
+                nls = "\n" * part.count("\n")
+                pp_parts.append(nls)
+                code_parts.append(nls)
+            else:
+                pp_parts.append(" ")
+                code_parts.append(" ")
+        else:
+            del_parts.append(part)
+            pp_parts.append(part)
+            code_parts.append(part)
+    return ("".join(del_parts), "".join(pp_parts), "".join(code_parts))
+
+
 def strip_c_comments_and_continuations(src_text: str) -> str:
-    """Expand C trigraphs/line continuations, then strip // and /*...*/ comments.
+    """Expand C trigraphs/line continuations/digraphs, then strip // and /*...*/ comments.
 
     Uses a single precompiled C-engine regex lexer that preserves balanced single-line
     string and character literals intact while deleting // and /*...*/ comments
@@ -499,7 +592,11 @@ def _decode_c_escape_cb(m: re.Match) -> str:
     if g_u8 is not None:
         val = int(g_u8, 16)
         return chr(val) if val <= 0x10FFFF else ""
-    return _SIMPLE_C_ESCAPES.get(m.group(5), m.group(0))
+    g_simp = m.group(5)
+    if g_simp is not None:
+        return _SIMPLE_C_ESCAPES[g_simp]
+    g_unk = m.group(6)
+    return g_unk if g_unk is not None else m.group(0)
 
 
 def _join_and_decode_strlit_seq(m: re.Match) -> str:
@@ -539,7 +636,7 @@ def _has_never_primitive_kw(text_low: str) -> bool:
 
 
 def _find_forbidden_paste_hit(view: str, low: str) -> Optional[str]:
-    """Fast exact matcher for forbidden token-pasting, ___?PASTE(, and generic 2-arg paste #define."""
+    """Fast exact matcher for forbidden export-adjacent token-pasting and ___?PASTE(."""
     if "paste" in low:
         mp = _get_re("PASTE_BUILTIN").search(view)
         if mp is not None:
@@ -547,8 +644,6 @@ def _find_forbidden_paste_hit(view: str, low: str) -> Optional[str]:
     if "##" not in view and "%:%:" not in view:
         return None
     n = len(view)
-    checked_lines: Set[int] = set()
-    gen_re: Optional[re.Pattern] = None
     for m in PASTE_OP_RE.finditer(view):
         s = m.start()
         e = m.end()
@@ -575,29 +670,15 @@ def _find_forbidden_paste_hit(view: str, low: str) -> Optional[str]:
             right_id = view[k:r]
             if PASTE_SIDE_KW_RE.search(right_id) is not None:
                 return f"{op_tok}{right_id}"
-        # Generic 2-arg token-pasting #define on the enclosing line
-        ls = view.rfind("\n", 0, s) + 1
-        if ls not in checked_lines:
-            checked_lines.add(ls)
-            le = view.find("\n", e)
-            line_seg = view[ls:] if le < 0 else view[ls:le]
-            if "#" in line_seg:
-                if gen_re is None:
-                    gen_re = _get_re("GENERIC_PASTE_MACRO")
-                mg = gen_re.search(line_seg)
-                if mg is not None:
-                    return mg.group(0).strip()
     return None
 
 
 def _count_forbidden_paste(view: str, low: str) -> int:
-    """Count forbidden paste / ___?PASTE / generic 2-arg paste #define hits."""
+    """Count forbidden export-adjacent paste and ___?PASTE hits."""
     cnt = len(_get_re("PASTE_BUILTIN").findall(view)) if "paste" in low else 0
     if "##" not in view and "%:%:" not in view:
         return cnt
     n = len(view)
-    checked_lines: Set[int] = set()
-    gen_re: Optional[re.Pattern] = None
     for m in PASTE_OP_RE.finditer(view):
         s = m.start()
         e = m.end()
@@ -619,16 +700,6 @@ def _count_forbidden_paste(view: str, low: str) -> int:
                 r += 1
             if PASTE_SIDE_KW_RE.search(view[k:r]) is not None:
                 cnt += 1
-        ls = view.rfind("\n", 0, s) + 1
-        if ls not in checked_lines:
-            checked_lines.add(ls)
-            le = view.find("\n", e)
-            line_seg = view[ls:] if le < 0 else view[ls:le]
-            if "#" in line_seg:
-                if gen_re is None:
-                    gen_re = _get_re("GENERIC_PASTE_MACRO")
-                if gen_re.search(line_seg) is not None:
-                    cnt += 1
     return cnt
 
 
@@ -658,10 +729,9 @@ def _collapse_paste_and_strlit(text: str, text_low: Optional[str] = None) -> str
     has_quote = '"' in text
     low = text.lower() if text_low is None else text_low
     has_paste_kw = "paste" in low
-    needs_str_work = (
-        has_quote
-        and ("\\" in text or text.count('"') >= 4)
-        and _get_re("C_STRLIT_NEED").search(text) is not None
+    needs_str_work = has_quote and (
+        "\\" in text
+        or (text.count('"') >= 4 and _get_re("C_STRLIT_NEED").search(text) is not None)
     )
     if not has_hash_paste and not has_paste_kw and not needs_str_work:
         return text
@@ -675,10 +745,9 @@ def _collapse_paste_and_strlit(text: str, text_low: Optional[str] = None) -> str
             if nxt == cur:
                 break
             cur = nxt
-    if (
-        '"' in cur
-        and ("\\" in cur or cur.count('"') >= 4)
-        and _get_re("C_STRLIT_NEED").search(cur) is not None
+    if '"' in cur and (
+        "\\" in cur
+        or (cur.count('"') >= 4 and _get_re("C_STRLIT_NEED").search(cur) is not None)
     ):
         cur = _get_re("C_STRLIT_WORK").sub(_join_and_decode_strlit_seq, cur)
     return cur
@@ -697,6 +766,38 @@ def _single_view_export_counts(view: str) -> Tuple[int, int, int, int, int]:
         c_exp = 0
         c_never = 0
     c_paste = _count_forbidden_paste(view, low)
+    has_hash_paste = "##" in view or "%:%:" in view
+    has_paste_kw = "paste" in low
+    if not has_hash_paste and not has_paste_kw:
+        if '"' not in view or (
+            "\\" not in view
+            and (view.count('"') < 4 or _get_re("C_STRLIT_NEED").search(view) is None)
+        ):
+            return (c_exp, c_paste, c_never, c_exp, c_never)
+        d_exp = 0
+        d_never = 0
+        for m in _get_re("C_STRLIT_WORK").finditer(view):
+            raw_tok = m.group(0)
+            dec_tok = _join_and_decode_strlit_seq(m)
+            if dec_tok == raw_tok:
+                continue
+            rlow = raw_tok.lower()
+            r_exp = len(FORBIDDEN_EXPORT_RE.findall(raw_tok)) if _has_export_kw(rlow) else 0
+            r_never = (
+                len(NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE_RE.findall(raw_tok))
+                if r_exp and _has_never_primitive_kw(rlow)
+                else 0
+            )
+            dlow = dec_tok.lower()
+            a_exp = len(FORBIDDEN_EXPORT_RE.findall(dec_tok)) if _has_export_kw(dlow) else 0
+            a_never = (
+                len(NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE_RE.findall(dec_tok))
+                if a_exp and _has_never_primitive_kw(dlow)
+                else 0
+            )
+            d_exp += a_exp - r_exp
+            d_never += a_never - r_never
+        return (c_exp, c_paste, c_never, c_exp + d_exp, c_never + d_never)
     collapsed = _collapse_paste_and_strlit(view, low)
     if collapsed is view:
         return (c_exp, c_paste, c_never, c_exp, c_never)
@@ -744,27 +845,65 @@ def _find_export_hit_in_view(vname: str, view: str) -> Optional[str]:
     paste_hit = _find_forbidden_paste_hit(view, low)
     if paste_hit is not None:
         return f"{vname}:paste:{paste_hit}"
-    collapsed = _collapse_paste_and_strlit(view, low)
-    if collapsed is not view:
-        clow = collapsed.lower()
-        if _has_export_kw(clow):
-            if _has_never_primitive_kw(clow):
-                m_cnever = NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE_RE.search(collapsed)
-                if m_cnever is not None:
-                    return f"{vname}:decoded-primitive:{m_cnever.group(0)}"
-            m_coll = FORBIDDEN_EXPORT_RE.search(collapsed)
-            if m_coll is not None:
-                return f"{vname}:pasted:{m_coll.group(0)}"
+    has_hash_paste = "##" in view or "%:%:" in view
+    has_paste_kw = "paste" in low
+    if has_hash_paste or has_paste_kw:
+        if len(view) > 4096 and not has_paste_kw:
+            paste_segs: List[str] = []
+            if "##" in view:
+                paste_segs.append(_extract_lines_with_sub(view, "##"))
+            if "%:%:" in view:
+                paste_segs.append(_extract_lines_with_sub(view, "%:%:"))
+            paste_seg = "\n".join(paste_segs)
+            p_coll = _collapse_paste_and_strlit(paste_seg)
+            if p_coll is not paste_seg:
+                plow = p_coll.lower()
+                if _has_export_kw(plow):
+                    if _has_never_primitive_kw(plow):
+                        m_cnever = NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE_RE.search(p_coll)
+                        if m_cnever is not None:
+                            return f"{vname}:decoded-primitive:{m_cnever.group(0)}"
+                    m_coll = FORBIDDEN_EXPORT_RE.search(p_coll)
+                    if m_coll is not None:
+                        return f"{vname}:pasted:{m_coll.group(0)}"
+        else:
+            collapsed = _collapse_paste_and_strlit(view, low)
+            if collapsed is not view:
+                clow = collapsed.lower()
+                if _has_export_kw(clow):
+                    if _has_never_primitive_kw(clow):
+                        m_cnever = NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE_RE.search(collapsed)
+                        if m_cnever is not None:
+                            return f"{vname}:decoded-primitive:{m_cnever.group(0)}"
+                    m_coll = FORBIDDEN_EXPORT_RE.search(collapsed)
+                    if m_coll is not None:
+                        return f"{vname}:pasted:{m_coll.group(0)}"
+            return None
+    if '"' in view and (
+        "\\" in view
+        or (view.count('"') >= 4 and _get_re("C_STRLIT_NEED").search(view) is not None)
+    ):
+        for m in _get_re("C_STRLIT_WORK").finditer(view):
+            dec_tok = _join_and_decode_strlit_seq(m)
+            dlow = dec_tok.lower()
+            if _has_export_kw(dlow):
+                if _has_never_primitive_kw(dlow):
+                    m_cnever = NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE_RE.search(dec_tok)
+                    if m_cnever is not None:
+                        return f"{vname}:decoded-primitive:{m_cnever.group(0)}"
+                m_coll = FORBIDDEN_EXPORT_RE.search(dec_tok)
+                if m_coll is not None:
+                    return f"{vname}:pasted:{m_coll.group(0)}"
     return None
 
 
-def find_forbidden_export_hit(text: str) -> Optional[str]:
+def find_forbidden_export_hit(text: str, spliced: Optional[str] = None) -> Optional[str]:
     """Return a short diagnostic token if any of Views A/B/C hits export/ksymtab/paste rules."""
     view_a = text
     hit = _find_export_hit_in_view("raw", view_a)
     if hit is not None:
         return hit
-    view_b = splice_c_continuations(view_a)
+    view_b = splice_c_continuations(view_a) if spliced is None else spliced
     if view_b is not view_a:
         hit = _find_export_hit_in_view("spliced", view_b)
         if hit is not None:
@@ -777,12 +916,138 @@ def find_forbidden_export_hit(text: str) -> Optional[str]:
     return None
 
 
+def _extract_lines_with_sub(text: str, sub: str) -> str:
+    """Extract only lines containing sub (preserving order) via C str.find."""
+    if len(text) <= 2048:
+        return text
+    out: List[str] = []
+    pos = 0
+    last_ls = -1
+    while True:
+        idx = text.find(sub, pos)
+        if idx < 0:
+            break
+        ls = text.rfind("\n", 0, idx) + 1
+        le = text.find("\n", idx)
+        if ls != last_ls:
+            out.append(text[ls:] if le < 0 else text[ls:le])
+            last_ls = ls
+        if le < 0:
+            break
+        pos = le + 1
+    return "\n".join(out)
+
+
+def _check_c_lexical_pp_guards(
+    raw_text: str,
+    is_tier0: bool,
+    check_includes: bool,
+    spliced: Optional[str] = None,
+    pp_text_pre: Optional[str] = None,
+    code_only_pre: Optional[str] = None,
+) -> Optional[str]:
+    """Enforce closed R8 C lexical, token-paste, inline asm, ELF section, #include, and PP control guards."""
+    spl = splice_c_continuations(raw_text) if spliced is None else spliced
+
+    # 1. Explicit ISO C digraph ban (%:, %:%:, <:, :>, <%, %>) outside comments & string/char literals
+    has_raw_dg = (
+        "%:" in raw_text
+        or "<:" in raw_text
+        or ":>" in raw_text
+        or "<%" in raw_text
+        or "%>" in raw_text
+    )
+    if has_raw_dg or (
+        ("\\" in raw_text or "??/" in raw_text)
+        and ("%" in raw_text or "<" in raw_text or ":" in raw_text)
+    ):
+        bs_spl = _splice_bs_continuations_only(raw_text)
+        if (
+            "%:" in bs_spl
+            or "<:" in bs_spl
+            or ":>" in bs_spl
+            or "<%" in bs_spl
+            or "%>" in bs_spl
+        ):
+            if not is_tier0 and check_includes and "%:" in bs_spl:
+                if _get_re("C_RAW_DIGRAPH_PP").search(bs_spl) is not None:
+                    return "digraph-pp:%:"
+            bs_code = _strip_comments_and_str_contents(bs_spl)
+            m_dg = _get_re("C_DIGRAPH").search(bs_code)
+            if m_dg is not None:
+                return f"digraph:{m_dg.group(0)}"
+
+    # 2. Pure closed ## ban, inline asm ban, and custom ELF section attribute ban (outside comments & strings)
+    has_paste_cand = "##" in spl
+    has_asm_cand = "asm" in spl
+    has_sec_cand = "section" in spl
+    if has_paste_cand or has_asm_cand or has_sec_cand:
+        code_only = (
+            _strip_comments_and_str_contents(spl)
+            if code_only_pre is None
+            else code_only_pre
+        )
+        if has_paste_cand and "##" in code_only:
+            if not is_tier0:
+                return "token-paste:##"
+            wl_re = _get_re("BBR_PARAM_WHITELIST")
+            paste_lines = _extract_lines_with_sub(code_only, "##")
+            for ln in paste_lines.split("\n"):
+                if "##" in ln and wl_re.fullmatch(ln) is None:
+                    return f"token-paste:{ln.strip()[:80]}"
+        if has_asm_cand and "asm" in code_only:
+            m_asm = _get_re("C_INLINE_ASM").search(code_only)
+            if m_asm is not None:
+                return f"inline-asm:{m_asm.group(0)}"
+        if has_sec_cand and "section" in code_only:
+            m_sec = _get_re("C_CUSTOM_SECTION").search(code_only)
+            if m_sec is not None:
+                return f"custom-section:{m_sec.group(0).strip()}"
+
+    # 3. Preprocessor directive guards (#define/#undef export & Kbuild control macros, #include, always-false #if)
+    if "#" in spl:
+        pp_text = (
+            _strip_comments_to_space(spl)
+            if pp_text_pre is None
+            else pp_text_pre
+        )
+        pp_lines = _extract_lines_with_sub(pp_text, "#")
+        if pp_lines:
+            low_pp = pp_lines.lower()
+            if "define" in low_pp or "undef" in low_pp:
+                m_ctrl = _get_re("PP_DEFINE_UNDEF_CTRL").search(pp_lines)
+                if m_ctrl is not None:
+                    return f"pp-ctrl-macro:{m_ctrl.group(0).strip()}"
+                if (
+                    "export" in low_pp
+                    or "symbol" in low_pp
+                    or _has_never_primitive_kw(low_pp)
+                ):
+                    m_ppdef = _get_re("PP_DEFINE_UNDEF_EXP").search(pp_lines)
+                    if m_ppdef is not None:
+                        return f"pp-export-macro:{m_ppdef.group(0).strip()}"
+            if check_includes and "include" in pp_lines:
+                valid_inc_re = _get_re("PP_INCLUDE_VALID_ARG")
+                for m_inc in _get_re("PP_INCLUDE").finditer(pp_lines):
+                    inc_arg = m_inc.group(1).strip()
+                    if valid_inc_re.fullmatch(inc_arg) is None or ".." in inc_arg:
+                        return f"pp-computed-include:{m_inc.group(0).strip()[:80]}"
+            if check_includes and "if" in low_pp:
+                m_if0 = _get_re("ALWAYS_FALSE_PP_IF").search(pp_lines)
+                if m_if0 is not None:
+                    return f"always-false-if:{m_if0.group(0).strip()}"
+
+    return None
+
+
 def find_tier0_extra_forbidden_hit(
     src_text: str,
     spliced: Optional[str] = None,
     stripped: Optional[str] = None,
+    pp_text: Optional[str] = None,
+    code_only: Optional[str] = None,
 ) -> Optional[str]:
-    """Check Tier 0 C source for forbidden digraph/trigraph/dangling-cont/macro-redef tokens."""
+    """Check Tier 0 C source for forbidden digraph/trigraph/dangling-cont/paste/asm/section/pp tokens."""
     if "%:%:" in src_text:
         return "digraph:%:%:"
     if "??" in src_text:
@@ -797,29 +1062,27 @@ def find_tier0_extra_forbidden_hit(
         m_orph = _get_re("ORPHAN_SYM").search(src_text)
         if m_orph is not None:
             return f"orphan-symbol:{m_orph.group(0).strip()}"
-    if "#" in src_text or "??=" in src_text:
-        spl = splice_c_continuations(src_text) if spliced is None else spliced
-        low_spl = low_src if spl is src_text else spl.lower()
-        # Only strip comments to space when export/symbol/primitive keywords appear (or check stripped view).
+    spl = splice_c_continuations(src_text) if spliced is None else spliced
+    lex_hit = _check_c_lexical_pp_guards(
+        src_text,
+        is_tier0=True,
+        check_includes=True,
+        spliced=spl,
+        pp_text_pre=pp_text,
+        code_only_pre=code_only,
+    )
+    if lex_hit is not None:
+        return lex_hit
+    if stripped is not None and stripped is not spl and "#" in stripped:
+        low_str = stripped.lower()
         if (
-            "export" in low_spl
-            or "symbol" in low_spl
-            or _has_never_primitive_kw(low_spl)
+            "export" in low_str
+            or "symbol" in low_str
+            or _has_never_primitive_kw(low_str)
         ):
-            pp_text = _strip_comments_to_space(spl)
-            m_ppdef = _get_re("PP_DEFINE_UNDEF_EXP").search(pp_text)
+            m_ppdef = _get_re("PP_DEFINE_UNDEF_EXP").search(stripped)
             if m_ppdef is not None:
                 return f"pp-export-macro:{m_ppdef.group(0).strip()}"
-        elif stripped is not None and stripped is not spl:
-            low_str = stripped.lower()
-            if (
-                "export" in low_str
-                or "symbol" in low_str
-                or _has_never_primitive_kw(low_str)
-            ):
-                m_ppdef = _get_re("PP_DEFINE_UNDEF_EXP").search(stripped)
-                if m_ppdef is not None:
-                    return f"pp-export-macro:{m_ppdef.group(0).strip()}"
     return None
 
 
@@ -830,7 +1093,7 @@ def _scan_comment_string_state(text: str) -> Tuple[int, int, int]:
     unclosed_open = 0
     stray_close = 0
     unclosed_quote = 0
-    for m in C_COMMENT_STATE_RE.finditer(text):
+    for m in _get_re("C_COMMENT_STATE").finditer(text):
         if m.group(1) is not None:
             unclosed_open += 1
         elif m.group(2) is not None:
@@ -888,6 +1151,14 @@ def _norm_lines_preserve_count(lines: List[str]) -> List[str]:
                 i = j
                 continue
         i += 1
+    # Phase 2b: normalize ISO C digraphs '%:%:' -> '##' and '%:' -> '#' after continuation splicing
+    dg_re: Optional[re.Pattern] = None
+    for i in range(n):
+        ln = work[i]
+        if "%:" in ln:
+            if dg_re is None:
+                dg_re = _get_re("C_DIGRAPH_HASH_SUB")
+            work[i] = dg_re.sub(_digraph_hash_sub_cb, ln)
     # Phase 3: strip comments while keeping exact line count
     joined = "\n".join(work)
     if "/*" in joined or "//" in joined:
@@ -902,7 +1173,7 @@ def _simulate_pp_stack(
     """Track preprocessor conditional stack across aligned hunk stream entries (idx, op, line)."""
     norm_lines = _norm_lines_preserve_count([b for _, _, b in entries])
     delta = 0
-    stack: List[Tuple[str, str]] = []
+    stack: List[Tuple[Tuple[str, str], ...]] = []
     outer_branches: List[Tuple[int, str, str]] = []
     outer_endifs = 0
     ctx_exp_states: Dict[int, Tuple[object, ...]] = {}
@@ -930,10 +1201,10 @@ def _simulate_pp_stack(
                 rest = " ".join(mm.group(2).split())
                 if kw in ("if", "ifdef", "ifndef"):
                     delta += 1
-                    stack.append((kw, rest))
+                    stack.append(((kw, rest),))
                 elif kw in ("elif", "else"):
                     if stack:
-                        stack[-1] = (kw, rest)
+                        stack[-1] = stack[-1] + ((kw, rest),)
                     else:
                         outer_branches.append((delta, kw, rest))
                 elif kw == "endif":
@@ -946,19 +1217,50 @@ def _simulate_pp_stack(
     return (delta, outer_endifs, tuple(outer_branches), ctx_exp_states, plus_false_ifs)
 
 
+def export_pp_signatures(text: str) -> Tuple[Tuple[str, int, Tuple[Tuple[Tuple[str, str], ...], ...]], ...]:
+    """Compute whole-file (normalized_export_line, unmatched_endif, active_pp_stack) signatures."""
+    norm_lines = _norm_lines_preserve_count(split_lf_lines(text))
+    pp_stack: List[Tuple[Tuple[str, str], ...]] = []
+    unmatched_endif = 0
+    sigs: List[Tuple[str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
+    pp_cond_re = _get_re("PP_COND")
+    for nln in norm_lines:
+        if "#" in nln:
+            mm = pp_cond_re.match(nln)
+            if mm is not None:
+                kw = mm.group(1)
+                rest = " ".join(mm.group(2).split())
+                if kw in ("if", "ifdef", "ifndef"):
+                    pp_stack.append(((kw, rest),))
+                elif kw in ("elif", "else"):
+                    if pp_stack:
+                        pp_stack[-1] = pp_stack[-1] + ((kw, rest),)
+                    else:
+                        pp_stack.append(((kw, rest),))
+                elif kw == "endif":
+                    if pp_stack:
+                        pp_stack.pop()
+                    else:
+                        unmatched_endif += 1
+                continue
+        if _has_export_kw(nln.lower()) and FORBIDDEN_EXPORT_RE.search(nln) is not None:
+            sigs.append((" ".join(nln.split()), unmatched_endif, tuple(pp_stack)))
+    return tuple(sigs)
+
+
 def _snapshot_whole_file_export_counts(
     root_dir: str,
     ch_files: List[str],
-) -> Dict[str, Optional[Tuple[int, ...]]]:
-    """Snapshot whole-file 3-view export_match_counts for every affected .c/.h file."""
+) -> Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...]]]]:
+    """Snapshot whole-file 3-view export_match_counts and export_pp_signatures for every affected .c/.h file."""
     root_str = os.fspath(root_dir)
-    snap: Dict[str, Optional[Tuple[int, ...]]] = {}
+    snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...]]]] = {}
     for rel in ch_files:
         p = os.path.join(root_str, rel)
         if os.path.isfile(p):
             with open(p, "rb") as fh:
                 txt = fh.read().decode("utf-8", errors="replace")
-            snap[rel] = export_match_counts(txt)
+            snap[rel] = (export_match_counts(txt), export_pp_signatures(txt))
         else:
             snap[rel] = None
     return snap
@@ -967,12 +1269,13 @@ def _snapshot_whole_file_export_counts(
 def _verify_whole_file_export_conservation(
     root_dir: str,
     ch_files: List[str],
-    before_snap: Dict[str, Optional[Tuple[int, ...]]],
+    before_snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...]]]],
 ) -> List[str]:
-    """Verify strict whole-file before == after export conservation across all affected .c/.h files."""
+    """Verify strict whole-file before == after export count & pp-stack signature conservation across all affected .c/.h files."""
     root_str = os.fspath(root_dir)
     errs: List[str] = []
     zero_counts = (0,) * 15
+    empty_sigs: Tuple[object, ...] = ()
     for rel in ch_files:
         p = os.path.join(root_str, rel)
         if not os.path.isfile(p):
@@ -981,12 +1284,22 @@ def _verify_whole_file_export_conservation(
         with open(p, "rb") as fh:
             after_txt = fh.read().decode("utf-8", errors="replace")
         after_counts = export_match_counts(after_txt)
-        before_counts = before_snap.get(rel)
-        expected = zero_counts if before_counts is None else before_counts
-        if after_counts != expected:
+        after_sigs = export_pp_signatures(after_txt)
+        before_entry = before_snap.get(rel)
+        if before_entry is None:
+            expected_counts = zero_counts
+            expected_sigs = empty_sigs
+        else:
+            expected_counts, expected_sigs = before_entry
+        if after_counts != expected_counts:
             errs.append(
                 f"whole-file EXPORT_SYMBOL conservation failed for '{rel}': "
-                f"before={expected}, after={after_counts}"
+                f"before={expected_counts}, after={after_counts}"
+            )
+        if after_sigs != expected_sigs:
+            errs.append(
+                f"whole-file EXPORT_SYMBOL pp-stack signature conservation failed for '{rel}': "
+                f"before_count={len(expected_sigs)}, after_count={len(after_sigs)}"
             )
     return errs
 
@@ -1012,10 +1325,13 @@ def check_patch_target_allowed(
     if rel_low in forbid_files_low:
         errs.append(f"{pid}: forbidden file modified: {relpath}")
 
-    for pref in forbid_m_prefixes_low:
-        if rel_low == pref or rel_low.startswith(pref):
-            errs.append(f"{pid}: frozen =m module source path forbidden: {relpath}")
-            break
+    forbid_m_tup = (
+        forbid_m_prefixes_low
+        if type(forbid_m_prefixes_low) is tuple
+        else tuple(forbid_m_prefixes_low)
+    )
+    if forbid_m_tup and rel_low.startswith(forbid_m_tup):
+        errs.append(f"{pid}: frozen =m module source path forbidden: {relpath}")
 
     # Branch 1: Explicit kbuild allowlist (root-level kbuild files without subdirectory always forbidden)
     if is_kbuild_file(relpath):
@@ -1150,34 +1466,43 @@ def check_no_symlink_escape(
         )
 
 
+_O_RDONLY_NOFOLLOW = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+
+
 def _read_regular_no_symlink(
     real_root: str,
     relpath: str,
     root_label: str,
     verified_dirs: Set[str],
+    skip_relpath_check: bool = False,
 ) -> Optional[bytes]:
-    """Verify no directory or leaf symlink and read file bytes in one O_NOFOLLOW open."""
-    validate_canonical_relpath(relpath)
-    parts = relpath.split("/")
-    cur = real_root
-    last_idx = len(parts) - 1
-    for idx in range(last_idx):
-        cur = os.path.join(cur, parts[idx])
-        if cur not in verified_dirs:
-            if os.path.islink(cur):
-                rel_prefix = "/".join(parts[: idx + 1])
-                raise ValueError(
-                    f"symlink component forbidden under {root_label}: '{rel_prefix}' -> {os.readlink(cur)!r}"
-                )
-            verified_dirs.add(cur)
-    leaf = os.path.join(cur, parts[last_idx])
+    """Verify no directory or leaf symlink and read file bytes in one O_NOFOLLOW open + single read."""
+    if not skip_relpath_check:
+        validate_canonical_relpath(relpath)
+    slash_pos = relpath.rfind("/")
+    root_prefix = "" if real_root == "/" else real_root
+    if slash_pos >= 0:
+        dir_rel = relpath[:slash_pos]
+        if dir_rel not in verified_dirs:
+            cur = real_root
+            parts = dir_rel.split("/")
+            for idx, seg in enumerate(parts):
+                cur = f"{root_prefix}/{seg}" if idx == 0 else f"{cur}/{seg}"
+                if cur not in verified_dirs:
+                    if os.path.islink(cur):
+                        rel_prefix = "/".join(parts[: idx + 1])
+                        raise ValueError(
+                            f"symlink component forbidden under {root_label}: '{rel_prefix}' -> {os.readlink(cur)!r}"
+                        )
+                    verified_dirs.add(cur)
+            verified_dirs.add(dir_rel)
+    leaf = f"{root_prefix}/{relpath}"
     if not leaf.startswith(real_root + "/") and real_root != "/":
         raise ValueError(
             f"path escapes {root_label}: '{relpath}' resolves to {leaf!r} outside {real_root!r}"
         )
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(leaf, flags)
+        fd = os.open(leaf, _O_RDONLY_NOFOLLOW)
     except OSError as exc:
         import errno as _errno
         if exc.errno == _errno.ELOOP or os.path.islink(leaf):
@@ -1189,12 +1514,21 @@ def _read_regular_no_symlink(
         st = os.fstat(fd)
         if (st.st_mode & 0o170000) != 0o100000:
             return None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            return fh.read()
+        size = st.st_size
+        if size == 0:
+            return b""
+        data = os.read(fd, size + 1)
+        if len(data) == size:
+            return data
+        chunks = [data]
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
     finally:
-        if fd >= 0:
-            os.close(fd)
+        os.close(fd)
 
 
 def _find_relpath_under_root(root_dir: str, abs_raw_path: str) -> Optional[str]:
@@ -1253,7 +1587,7 @@ def sha256_file(path: str) -> str:
 
 
 def _find_forbidden_ctrls(text: str) -> List[str]:
-    """Fast exact check for FORBIDDEN_CTRL_RE using O(1) isascii() + C memchr."""
+    """Fast exact check for FORBIDDEN_CTRL using O(1) isascii() + C memchr."""
     if text.isascii():
         if (
             "\x00" not in text
@@ -1267,9 +1601,46 @@ def _find_forbidden_ctrls(text: str) -> List[str]:
         return sorted(
             ch for ch in ("\x00", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e") if ch in text
         )
-    if FORBIDDEN_CTRL_RE.search(text) is None:
+    ctrl_re = _get_re("FORBIDDEN_CTRL")
+    if ctrl_re.search(text) is None:
         return []
-    return sorted({m.group(0) for m in FORBIDDEN_CTRL_RE.finditer(text)})
+    return sorted({m.group(0) for m in ctrl_re.finditer(text)})
+
+
+def _hunk_needs_security_check(all_hunk_bodies: str) -> Tuple[bool, Optional[str]]:
+    """Fast C-substring pre-filter mathematically equivalent to HUNK_SECURITY_TRIGGER_RE."""
+    if (
+        "#" in all_hunk_bodies
+        or '"' in all_hunk_bodies
+        or "\\" in all_hunk_bodies
+        or "/*" in all_hunk_bodies
+        or "*/" in all_hunk_bodies
+        or "??" in all_hunk_bodies
+        or "%:" in all_hunk_bodies
+        or "<:" in all_hunk_bodies
+        or ":>" in all_hunk_bodies
+        or "<%" in all_hunk_bodies
+        or "%>" in all_hunk_bodies
+    ):
+        return (True, None)
+    all_low = all_hunk_bodies.lower()
+    if (
+        "export" not in all_low
+        and "symbol" not in all_low
+        and "ksymtab" not in all_low
+        and "kstrtab" not in all_low
+        and "kcrctab" not in all_low
+        and "crc_symbol" not in all_low
+        and "disable_exports" not in all_low
+        and "paste" not in all_low
+        and "asm" not in all_low
+        and "section" not in all_low
+        and "include" not in all_low
+        and "define" not in all_low
+        and "undef" not in all_low
+    ):
+        return (False, None)
+    return (HUNK_SECURITY_TRIGGER_RE.search(all_hunk_bodies) is not None, all_low)
 
 
 def parse_diff_files_and_check_invariants(
@@ -1313,7 +1684,7 @@ def parse_diff_files_and_check_invariants(
         or "Binary files " in preamble
         or "Index: " in preamble
     ):
-        for m_pre in PREAMBLE_FORBID_M_RE.finditer(preamble):
+        for m_pre in _get_re("PREAMBLE_FORBID_M").finditer(preamble):
             le = preamble.find("\n", m_pre.start())
             raw_pre_line = preamble[m_pre.start():] if le < 0 else preamble[m_pre.start():le]
             pre_line = raw_pre_line[:-1] if raw_pre_line.endswith("\r") else raw_pre_line
@@ -1370,15 +1741,19 @@ def parse_diff_files_and_check_invariants(
 
     seen_targets_in_patch: Set[str] = set()
 
-    def check_touched_pair(fa: str, fb: str) -> None:
+    def check_touched_pair(fa: str, fb: str) -> bool:
         canonical_ok = True
-        for side, path_val in (("a", fa), ("b", fb)):
+        try:
+            validate_canonical_relpath(fa)
+        except ValueError as exc:
+            errors.append(f"{pid}: unsafe path 'a/{fa}': {exc}")
+            canonical_ok = False
+        if fb != fa:
             try:
-                validate_canonical_relpath(path_val)
+                validate_canonical_relpath(fb)
             except ValueError as exc:
-                errors.append(f"{pid}: unsafe path '{side}/{path_val}': {exc}")
+                errors.append(f"{pid}: unsafe path 'b/{fb}': {exc}")
                 canonical_ok = False
-        if fa != fb:
             errors.append(f"{pid}: rename/mismatch forbidden: {fa} -> {fb}")
         section_targets = {
             cand.lower()
@@ -1405,6 +1780,7 @@ def parse_diff_files_and_check_invariants(
                     forbid_m_prefixes_low,
                 )
             )
+        return canonical_ok
 
     def check_hunk_export_streams(file_label: str, ops: List[Tuple[str, str]]) -> None:
         if not ops:
@@ -1418,7 +1794,8 @@ def parse_diff_files_and_check_invariants(
                 )
 
         all_hunk_bodies = "\n".join(body for _, body in ops)
-        if HUNK_SECURITY_TRIGGER_RE.search(all_hunk_bodies) is None:
+        need_sec, all_low_cached = _hunk_needs_security_check(all_hunk_bodies)
+        if not need_sec:
             return
 
         plus_blocks: List[str] = []
@@ -1472,7 +1849,8 @@ def parse_diff_files_and_check_invariants(
                 ctx_blocks.append(joined_blk)
 
         for blk in plus_blocks:
-            hit = find_forbidden_export_hit(blk)
+            blk_spl = splice_c_continuations(blk)
+            hit = find_forbidden_export_hit(blk, spliced=blk_spl)
             if hit is not None:
                 errors.append(
                     f"{pid} ({file_label}): EXPORT_SYMBOL delta forbidden in added block ({hit})"
@@ -1503,33 +1881,30 @@ def parse_diff_files_and_check_invariants(
                         errors.append(
                             f"{pid} ({file_label}): orphan SYMBOL continuation suffix forbidden ({m_osym.group(0).strip()})"
                         )
-                if "#" in blk or "??=" in blk:
-                    spliced_blk = splice_c_continuations(blk)
-                    pp_blk = _strip_comments_to_space(spliced_blk)
-                    m_ppdef = _get_re("PP_DEFINE_UNDEF_EXP").search(pp_blk)
-                    if m_ppdef is not None:
-                        errors.append(
-                            f"{pid} ({file_label}): preprocessor export macro define/undef forbidden ({m_ppdef.group(0).strip()})"
-                        )
-                    m_if0 = _get_re("ALWAYS_FALSE_PP_IF").search(pp_blk)
-                    if m_if0 is not None:
-                        errors.append(
-                            f"{pid} ({file_label}): unconditional always-false #if directive forbidden in added block ({m_if0.group(0).strip()})"
-                        )
+                lex_hit = _check_c_lexical_pp_guards(
+                    blk, is_tier0=False, check_includes=True, spliced=blk_spl
+                )
+                if lex_hit is not None:
+                    errors.append(
+                        f"{pid} ({file_label}): forbidden C lexical/preprocessor/section/asm construct "
+                        f"in added block ({lex_hit})"
+                    )
 
         for blk in minus_blocks:
-            hit = find_forbidden_export_hit(blk)
+            blk_spl = splice_c_continuations(blk)
+            hit = find_forbidden_export_hit(blk, spliced=blk_spl)
             if hit is not None:
                 errors.append(
                     f"{pid} ({file_label}): EXPORT_SYMBOL delta forbidden in removed block ({hit})"
                 )
-            if is_ch and ("#" in blk or "??=" in blk):
-                spliced_blk = splice_c_continuations(blk)
-                pp_blk = _strip_comments_to_space(spliced_blk)
-                m_ppdef = _get_re("PP_DEFINE_UNDEF_EXP").search(pp_blk)
-                if m_ppdef is not None:
+            if is_ch:
+                lex_hit = _check_c_lexical_pp_guards(
+                    blk, is_tier0=False, check_includes=False, spliced=blk_spl
+                )
+                if lex_hit is not None:
                     errors.append(
-                        f"{pid} ({file_label}): preprocessor export macro define/undef forbidden in removed block ({m_ppdef.group(0).strip()})"
+                        f"{pid} ({file_label}): forbidden C lexical/preprocessor/section/asm construct "
+                        f"in removed block ({lex_hit})"
                     )
 
         pm_combined = "\n".join(plus_blocks) + "\n" + "\n".join(minus_blocks)
@@ -1574,7 +1949,12 @@ def parse_diff_files_and_check_invariants(
                                 f"continuation splice (old={old_cmt_spl}, new={new_cmt_spl})"
                             )
 
-            if "#" in all_hunk_bodies or "??=" in all_hunk_bodies:
+            if (
+                "#" in all_hunk_bodies
+                or "??=" in all_hunk_bodies
+                or "%:" in all_hunk_bodies
+                or ("%" in all_hunk_bodies and ("\\" in all_hunk_bodies or "??" in all_hunk_bodies))
+            ):
                 old_d, old_oe, old_ob, old_cexp, _ = _simulate_pp_stack(old_entries)
                 new_d, new_oe, new_ob, new_cexp, new_false = _simulate_pp_stack(new_entries)
                 if new_false:
@@ -1592,12 +1972,38 @@ def parse_diff_files_and_check_invariants(
                         f"around context EXPORT_SYMBOL"
                     )
 
-        all_low = all_hunk_bodies.lower()
+            if (
+                "asm" in all_hunk_bodies
+                or "section" in all_hunk_bodies
+                or "##" in all_hunk_bodies
+                or "%:" in all_hunk_bodies
+                or "??" in all_hunk_bodies
+            ):
+                old_code = _strip_comments_and_str_contents(splice_c_continuations(old_text))
+                new_code = _strip_comments_and_str_contents(splice_c_continuations(new_text))
+                if old_code.count("##") != new_code.count("##"):
+                    errors.append(
+                        f"{pid} ({file_label}): token-paste '##' delta forbidden across hunk stream"
+                    )
+                if "asm" in old_code or "asm" in new_code:
+                    asm_re = _get_re("C_INLINE_ASM")
+                    if len(asm_re.findall(old_code)) != len(asm_re.findall(new_code)):
+                        errors.append(
+                            f"{pid} ({file_label}): inline asm delta forbidden across hunk stream"
+                        )
+                if "section" in old_code or "section" in new_code:
+                    sec_re = _get_re("C_CUSTOM_SECTION")
+                    if len(sec_re.findall(old_code)) != len(sec_re.findall(new_code)):
+                        errors.append(
+                            f"{pid} ({file_label}): custom ELF section delta forbidden across hunk stream"
+                        )
+
+        all_low = all_hunk_bodies.lower() if all_low_cached is None else all_low_cached
         needs_export_counts = (
             "\\" in all_hunk_bodies
             or "??" in all_hunk_bodies
             or "##" in all_hunk_bodies
-            or "%:%:" in all_hunk_bodies
+            or "%:" in all_hunk_bodies
             or "export" in all_low
             or "symbol" in all_low
             or "paste" in all_low
@@ -1615,24 +2021,25 @@ def parse_diff_files_and_check_invariants(
         new_counts = export_match_counts(new_text)
         zero_counts = (0,) * len(old_counts)
         if old_counts == zero_counts and new_counts == zero_counts:
-            # Check ctx_blocks only if a ctx block itself could hold an export/paste/split token
-            # (e.g. if both old and new commented out an identical context export).
+            # Check ctx_blocks only if +/- lines have comment/quote/backslash lexers that could
+            # swallow an identical context export in both old and new views.
             ctx_counts = zero_counts
-            for cb in ctx_blocks:
-                cb_low = cb.lower()
-                if (
-                    _has_export_kw(cb_low)
-                    or "##" in cb
-                    or "%:%:" in cb
-                    or "paste" in cb_low
-                    or "\\" in cb
-                    or "??" in cb
-                    or "/*" in cb
-                    or ('"' in cb and cb.count('"') >= 4)
-                ):
-                    cb_cnt = export_match_counts(cb)
-                    if cb_cnt != zero_counts:
-                        ctx_counts = tuple(a + b for a, b in zip(ctx_counts, cb_cnt))
+            if pm_has_lex:
+                for cb in ctx_blocks:
+                    cb_low = cb.lower()
+                    if (
+                        _has_export_kw(cb_low)
+                        or "##" in cb
+                        or "%:" in cb
+                        or "paste" in cb_low
+                        or "\\" in cb
+                        or "??" in cb
+                        or "/*" in cb
+                        or ('"' in cb and cb.count('"') >= 4)
+                    ):
+                        cb_cnt = export_match_counts(cb)
+                        if cb_cnt != zero_counts:
+                            ctx_counts = tuple(a + b for a, b in zip(ctx_counts, cb_cnt))
         elif ctx_blocks:
             ctx_counts = tuple(
                 sum(vals) for vals in zip(*(export_match_counts(cb) for cb in ctx_blocks))
@@ -1660,6 +2067,7 @@ def parse_diff_files_and_check_invariants(
     # Export and SUBLEVEL guards are unconditionally active regardless of manifest tampering.
     cur_fa = ""
     cur_fb = ""
+    cur_fa_valid = False
     is_root_mf = False
     is_ipv4_mf = False
     is_ipv4_kc = False
@@ -1847,6 +2255,7 @@ def parse_diff_files_and_check_invariants(
             if not m:
                 errors.append(f"{pid}: malformed diff --git line: {line!r}")
                 cur_fa = cur_fb = ""
+                cur_fa_valid = False
                 is_root_mf = is_ipv4_mf = is_ipv4_kc = False
             else:
                 cur_fa, cur_fb = m.group(1), m.group(2)
@@ -1854,7 +2263,7 @@ def parse_diff_files_and_check_invariants(
                 is_root_mf = cur_fa_low == "makefile"
                 is_ipv4_mf = cur_fa_low == "net/ipv4/makefile"
                 is_ipv4_kc = cur_fa_low == "net/ipv4/kconfig"
-                check_touched_pair(cur_fa, cur_fb)
+                cur_fa_valid = check_touched_pair(cur_fa, cur_fb)
             continue
         elif ch0 == "i" and INDEX_HDR_RE.match(line):
             if not in_section or saw_index or saw_old or saw_new or saw_hunk:
@@ -1868,10 +2277,11 @@ def parse_diff_files_and_check_invariants(
             m_old = HEADER_OLD_RE.match(line)
             if m_old:
                 old_p = m_old.group(1)
-                try:
-                    validate_canonical_relpath(old_p)
-                except ValueError as exc:
-                    errors.append(f"{pid} ({cur_fa}): unsafe '---' path: {exc}")
+                if not (cur_fa_valid and old_p == cur_fa):
+                    try:
+                        validate_canonical_relpath(old_p)
+                    except ValueError as exc:
+                        errors.append(f"{pid} ({cur_fa}): unsafe '---' path: {exc}")
                 if not in_section or saw_old or saw_new or saw_hunk:
                     errors.append(
                         f"{pid} ({cur_fa}): unexpected/duplicate '---' header outside allowed position: {line!r}"
@@ -1887,10 +2297,11 @@ def parse_diff_files_and_check_invariants(
             m_new = HEADER_NEW_RE.match(line)
             if m_new:
                 new_p = m_new.group(1)
-                try:
-                    validate_canonical_relpath(new_p)
-                except ValueError as exc:
-                    errors.append(f"{pid} ({cur_fb}): unsafe '+++' path: {exc}")
+                if not (cur_fa_valid and new_p == cur_fb):
+                    try:
+                        validate_canonical_relpath(new_p)
+                    except ValueError as exc:
+                        errors.append(f"{pid} ({cur_fb}): unsafe '+++' path: {exc}")
                 if not in_section or not saw_old or saw_new or saw_hunk:
                     errors.append(
                         f"{pid} ({cur_fb}): unexpected/duplicate '+++' header outside allowed position: {line!r}"
@@ -2725,6 +3136,7 @@ def _run_main() -> int:
                     kb_allow_map.setdefault(map_pid, set()).add(item)
 
     # Cross-check per-patch optional allowlist annotations & declared files against closed whitelist
+    forbid_m_prefixes_tup = tuple(forbid_m_prefixes_low)
     all_declared_patch_files: Set[str] = set()
     all_declared_patch_files_low: Set[str] = set()
     for _, entry, eid, _ in patches_checked:
@@ -2765,12 +3177,13 @@ def _run_main() -> int:
             patch_hdrs = hdr_allow_map.get(eid, set())
             patch_kbs = kb_allow_map.get(eid, set())
             for df in df_val:
-                try:
-                    validate_canonical_relpath(df)
-                except ValueError:
-                    continue
-                all_declared_patch_files.add(df)
-                all_declared_patch_files_low.add(df.lower())
+                if df not in all_declared_patch_files:
+                    try:
+                        validate_canonical_relpath(df)
+                    except ValueError:
+                        continue
+                    all_declared_patch_files.add(df)
+                    all_declared_patch_files_low.add(df.lower())
                 invariant_errors.extend(
                     check_patch_target_allowed(
                         eid,
@@ -2779,7 +3192,7 @@ def _run_main() -> int:
                         patch_hdrs,
                         patch_kbs,
                         forbid_files_low,
-                        forbid_m_prefixes_low,
+                        forbid_m_prefixes_tup,
                     )
                 )
 
@@ -2853,14 +3266,15 @@ def _run_main() -> int:
         hdr_allow_map,
         kb_allow_map,
         forbid_files_low,
-        forbid_m_prefixes_low,
+        forbid_m_prefixes_tup,
     )
     for _, entry, eid, _ in patches_checked:
         pfile_rel = entry.get("patch_file")
-        try:
-            validate_canonical_relpath(pfile_rel)
-        except ValueError:
-            continue
+        if type(pfile_rel) is not str or pfile_rel not in seen_patch_files:
+            try:
+                validate_canonical_relpath(pfile_rel)
+            except ValueError:
+                continue
 
         expected_psha = entry.get("patch_sha256")
         psha_valid = False
@@ -2876,6 +3290,7 @@ def _run_main() -> int:
                 pfile_rel,
                 "repo_root",
                 verified_repo_dirs,
+                skip_relpath_check=True,
             )
         except ValueError as exc:
             invariant_errors.append(f"{eid}: patch_file symlink/escape check failed: {exc}")
@@ -3057,6 +3472,7 @@ def _run_main() -> int:
                 src_rel,
                 "repo_root",
                 verified_repo_dirs,
+                skip_relpath_check=True,
             )
         except ValueError as exc:
             invariant_errors.append(f"{sid}: source_file symlink/escape check failed: {exc}")
@@ -3090,7 +3506,7 @@ def _run_main() -> int:
                     f"{sid} ({src_rel}): forbidden bare CR ('\\r') in tier0 source"
                 )
             src_spliced = splice_c_continuations(src_text)
-            src_stripped = _strip_comments_only(src_spliced)
+            src_stripped, src_pp_text, src_code_only = _lex_c_views(src_spliced)
             exp_hit = _find_export_hit_in_view("raw", src_text)
             if exp_hit is None and src_spliced is not src_text:
                 exp_hit = _find_export_hit_in_view("spliced", src_spliced)
@@ -3102,7 +3518,11 @@ def _run_main() -> int:
                     f"in tier0 source (EXPORT_SYMBOL delta forbidden)"
                 )
             extra_hit = find_tier0_extra_forbidden_hit(
-                src_text, spliced=src_spliced, stripped=src_stripped
+                src_text,
+                spliced=src_spliced,
+                stripped=src_stripped,
+                pp_text=src_pp_text,
+                code_only=src_code_only,
             )
             if extra_hit is not None:
                 invariant_errors.append(
@@ -3333,7 +3753,10 @@ def _run_main() -> int:
                 else:
                     with open(dfile, "rb") as chk_fh:
                         post_t0_txt = chk_fh.read().decode("utf-8", errors="replace")
-                    if export_match_counts(post_t0_txt) != zero_counts:
+                    if (
+                        export_match_counts(post_t0_txt) != zero_counts
+                        or find_tier0_extra_forbidden_hit(post_t0_txt) is not None
+                    ):
                         apply_failures.append(
                             f"{src_entry['id']}: post-copy EXPORT_SYMBOL conservation failed"
                         )
