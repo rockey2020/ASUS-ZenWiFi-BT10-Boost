@@ -1576,6 +1576,7 @@ static int g_srv_reapply_cnt;
 static struct sb_instance g_mock_live;
 static void srv_reapply(void) {{ g_srv_reapply_cnt++; }}
 static void sb_ready_cache_invalidate(void) {{}}
+static void modprobe(const char *m) {{ (void)m; }}
 static int file_lock(const char *name) {{ (void)name; return 1; }}
 static void file_unlock(int lock) {{ (void)lock; }}
 static int sb_read(struct sb_instance *s) {{ *s = g_mock_live; return 1; }}

@@ -406,7 +406,22 @@ int main(void) {{
     assert(append_proxy_rule_split(root, rules, parse("{{\\"network\\":\\"tcp\\",\\"port\\":[3074],\\"action\\":\\"route\\",\\"outbound\\":\\"proxy\\"}}")));
     assert(count(rules) == 1 && !strcmp(str(json_object_array_get_idx(rules, 0), "outbound"), "proxy"));
 
-    puts("PASS port/port_range split semantics");
+    /* 6. Stage 1-R2 hardening: parse(NULL) == NULL and SOCKS4/4a excluded from UDP shadow outbound */
+    assert(parse(NULL) == NULL);
+    {{
+        Json *s4 = parse("{{\\"type\\":\\"socks\\",\\"version\\":\\"4\\",\\"server\\":\\"192.0.2.1\\",\\"server_port\\":1080}}");
+        Json *s4a = parse("{{\\"type\\":\\"socks\\",\\"version\\":\\"4a\\",\\"server\\":\\"192.0.2.1\\",\\"server_port\\":1080}}");
+        Json *s5 = parse("{{\\"type\\":\\"socks\\",\\"version\\":\\"5\\",\\"server\\":\\"192.0.2.1\\",\\"server_port\\":1080}}");
+        Json *sdef = parse("{{\\"type\\":\\"socks\\",\\"server\\":\\"192.0.2.1\\",\\"server_port\\":1080}}");
+        assert(outbound_supports_udp(NULL) == 0);
+        assert(outbound_supports_udp(s4) == 0);
+        assert(outbound_supports_udp(s4a) == 0);
+        assert(outbound_supports_udp(s5) == 1);
+        assert(outbound_supports_udp(sdef) == 1);
+        json_object_put(s4); json_object_put(s4a); json_object_put(s5); json_object_put(sdef);
+    }}
+
+    puts("PASS port/port_range split + parse(NULL) + SOCKS4/4a UDP exclusion semantics");
     return 0;
 }}
 """, encoding="utf-8")
@@ -604,10 +619,17 @@ def test_singbox_c_launch_watchdog_firewall(work: Path):
     assert "CPU_SET(2, &mask);" not in sb_src
     assert "setrlimit(RLIMIT_NOFILE" in sb_src and "16384" in sb_src
     assert 'setenv("GOMEMLIMIT", "128MiB", 1)' in srv_src and "srv_launch(" in srv_src
+    assert 'setenv("GOMAXPROCS", "2", 1)' in srv_src
+    assert "CPU_SET(0, &mask);" in srv_src and "CPU_SET(1, &mask);" in srv_src and "CPU_SET(3, &mask);" in srv_src
+    assert "CPU_SET(2, &mask);" not in srv_src
     assert 'setenv("GOMEMLIMIT", "192MiB", 1)' in agh_src
+    assert "--hashlimit-mode dstip --hashlimit-name sb_lan_rt" in sb_src
+    assert "dstip,dstport" not in sb_src
     # Strictly NO -m socket or --transparent in code (strip C comments first)
     sb_code_only = re.sub(r"/\*.*?\*/", "", sb_src, flags=re.S)
     assert "-m socket" not in sb_code_only and "--transparent" not in sb_code_only
+
+    srv_launch_slice = slice_between(srv_src, "static int srv_launch(", "void start_bt10_server(")
 
     # Live C harness exercising REAL bt10_singbox.c functions:
     # - sb_launch() actual child env vars (GOMAXPROCS=3, GOGC=200, GOMEMLIMIT=192MiB)
@@ -662,6 +684,7 @@ def test_singbox_c_launch_watchdog_firewall(work: Path):
 static char g_eval_log[32768];
 static char g_modprobe_log[1024];
 static int g_c_exists_qos = 0, g_c_exists_out = 0, g_c_exists_tp = 0, g_c_exists_in = 0;
+static int g_fail_qos_restore = 0;
 static int g_restore_count = 0;
 static char g_last_rules[16384];
 static time_t g_mono = 1000;
@@ -672,7 +695,12 @@ static void log_append(char *dst, size_t cap, const char *s) {{
     size_t cur = strlen(dst), add = strlen(s);
     if (cur + add + 2 < cap) {{ memcpy(dst + cur, s, add); dst[cur + add] = '\\n'; dst[cur + add + 1] = 0; }}
 }}
-static void modprobe(const char *m) {{ log_append(g_modprobe_log, sizeof(g_modprobe_log), m); }}
+static void modprobe(const char *m) {{
+    char ev[64];
+    log_append(g_modprobe_log, sizeof(g_modprobe_log), m);
+    snprintf(ev, sizeof(ev), "modprobe %s", m);
+    log_append(g_eval_log, sizeof(g_eval_log), ev);
+}}
 static time_t mock_mono_sec(void) {{ return g_mono; }}
 static int mock_kill_zero(pid_t pid) {{ (void)pid; return g_alive ? 0 : -1; }}
 static int mock_sb_process(pid_t pid, const char *cfg) {{ (void)pid; (void)cfg; return g_proc_ok; }}
@@ -722,25 +750,36 @@ static int mock_eval(char *const argv[]) {{
             size_t n = fread(g_last_rules, 1, sizeof(g_last_rules) - 1, fp);
             g_last_rules[n] = 0;
             fclose(fp);
-            if (strstr(g_last_rules, "-A POSTROUTING -j BT10_SB_QOS")) g_c_exists_qos = 1;
-            if (strstr(g_last_rules, "-A OUTPUT -o br0 -j BT10_SB_OUT")) g_c_exists_out = 1;
-            if (strstr(g_last_rules, "-A PREROUTING -i br0 -j BT10_SB_TP")) g_c_exists_tp = 1;
-            if (strstr(g_last_rules, "-I INPUT -j BT10_SB_IN")) g_c_exists_in = 1;
+            if (g_fail_qos_restore && strstr(g_last_rules, ":BT10_SB_QOS"))
+                return 1;
+            if (strstr(g_last_rules, "-A POSTROUTING -j BT10_SB_QOS")) g_c_exists_qos++;
+            if (strstr(g_last_rules, "-A OUTPUT -o br0 -j BT10_SB_OUT")) g_c_exists_out++;
+            if (strstr(g_last_rules, "-A PREROUTING -i br0 -j BT10_SB_TP")) g_c_exists_tp++;
+            if (strstr(g_last_rules, "-I INPUT -j BT10_SB_IN")) g_c_exists_in++;
         }}
         return 0;
     }}
     if (argv[1] && !strcmp(argv[1], "-t") && argv[3] && !strcmp(argv[3], "-C")) {{
-        if (argv[4] && !strcmp(argv[4], "POSTROUTING")) return g_c_exists_qos ? 0 : 1;
-        if (argv[4] && !strcmp(argv[4], "OUTPUT")) return g_c_exists_out ? 0 : 1;
-        if (argv[4] && !strcmp(argv[4], "PREROUTING")) return g_c_exists_tp ? 0 : 1;
+        if (argv[4] && !strcmp(argv[4], "POSTROUTING")) return g_c_exists_qos > 0 ? 0 : 1;
+        if (argv[4] && !strcmp(argv[4], "OUTPUT")) return g_c_exists_out > 0 ? 0 : 1;
+        if (argv[4] && !strcmp(argv[4], "PREROUTING")) return g_c_exists_tp > 0 ? 0 : 1;
         return 0;
     }}
     if (argv[1] && !strcmp(argv[1], "-C") && argv[2] && !strcmp(argv[2], "INPUT"))
-        return g_c_exists_in ? 0 : 1;
+        return g_c_exists_in > 0 ? 0 : 1;
     if (argv[1] && !strcmp(argv[1], "-t") && argv[3] && !strcmp(argv[3], "-D")) {{
-        if (argv[4] && !strcmp(argv[4], "POSTROUTING")) g_c_exists_qos = 0;
-        if (argv[4] && !strcmp(argv[4], "OUTPUT")) g_c_exists_out = 0;
-        if (argv[4] && !strcmp(argv[4], "PREROUTING")) g_c_exists_tp = 0;
+        if (argv[4] && !strcmp(argv[4], "POSTROUTING")) {{
+            if (g_c_exists_qos > 0) {{ g_c_exists_qos--; return 0; }}
+            return 1;
+        }}
+        if (argv[4] && !strcmp(argv[4], "OUTPUT")) {{
+            if (g_c_exists_out > 0) {{ g_c_exists_out--; return 0; }}
+            return 1;
+        }}
+        if (argv[4] && !strcmp(argv[4], "PREROUTING")) {{
+            if (g_c_exists_tp > 0) {{ g_c_exists_tp--; return 0; }}
+            return 1;
+        }}
     }}
     return 0;
 }}
@@ -762,6 +801,7 @@ char *sb_request(const char *b, const char *i, int r, int hp, int sp, int *n) {{
 void sb_notify_failed(char **r) {{ (void)r; }}
 
 {patched}
+{srv_launch_slice}
 
 static struct json_object *parse_j(const char *s) {{
     return json_tokener_parse(s);
@@ -791,11 +831,35 @@ int main(void) {{
 #endif
     }}
 
-    /* 2. sb_ready() 60s monotonic cache + expiry + PID/invalidation */
+    /* 1b. srv_launch() inherits GOMAXPROCS=2, GOMEMLIMIT=128MiB and excludes CPU2 (mask 0xB on >=4 CPUs) */
+    {{
+        char out_env[256];
+        snprintf(out_env, sizeof(out_env), "{work}/srv_env.txt");
+        char *argv[] = {{ "{env_dumper}", out_env, NULL }};
+        pid_t cpid = -1;
+        assert(srv_launch(argv, &cpid) == 0 && cpid > 1);
+        int st = 0;
+        assert(waitpid(cpid, &st, 0) == cpid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        char buf[128] = "";
+        assert(f_read(out_env, buf, sizeof(buf) - 1) > 0);
+        assert(!strncmp(buf, "2||128MiB|", 10));
+#ifdef __linux__
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu >= 4) {{
+            char *aff = strrchr(buf, '|');
+            assert(aff != NULL);
+            unsigned long mask = strtoul(aff + 1, NULL, 16);
+            assert((mask & 0x4UL) == 0 && (mask & 0xBUL) == 0xBUL);
+        }}
+#endif
+    }}
+
+    /* 2. sb_ready() 60s monotonic cache + expiry + revision/PID/invalidation + now<=0 fail-safe */
     {{
         struct sb_instance s;
         memset(&s, 0, sizeof(s));
         s.pid = 4242;
+        s.revision = 10;
         s.mode = SB_MIXED | SB_TRANSPARENT;
         s.port = 7890;
         inet_pton(AF_INET, "192.168.50.1", &s.ip);
@@ -807,23 +871,89 @@ int main(void) {{
         /* Repeated calls within < 60s MUST be 0 scans */
         g_mono = 1005; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans);
         g_mono = 1059; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans);
+        /* Revision change within < 60s MUST force immediate rescan */
+        s.revision = 11; g_mono = 1059; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 2);
         /* At +60s cache expires -> rescans once */
-        g_mono = 1060; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 2);
+        g_mono = 1119; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 3);
         /* PID change -> immediate rescan */
-        s.pid = 4243; g_mono = 1065; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 3);
+        s.pid = 4243; g_mono = 1125; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 4);
         /* Explicit invalidate (reapply/stop) -> immediate rescan */
         sb_ready_cache_invalidate();
-        assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 4);
+        assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 5);
         /* Process death -> immediate 0 and cache cleared */
         g_alive = 0; assert(sb_ready(&s) == 0);
-        g_alive = 1; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 5);
+        g_alive = 1; assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 6);
+        /* Clock failure (sb_mono_sec() == 0) MUST never cache or reuse cache */
+        g_mono = 0;
+        assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 7);
+        assert(sb_ready(&s) == 1 && g_socket_scans == first_scans * 8);
+        assert(sb_ready_cache.valid == 0);
     }}
 
-    /* 3. sb_enable() / sb_apply_qos() idempotency / sb_clear() 100% cleanup + conntrack clear */
+    /* 2b. BT10_SB_TP strict P1-1 rule order (IPv4 & IPv6):
+     *     local/reserved/control-port RETURN -> MAC RETURN -> CONNMARK bit-18 TPROXY -> ipset -> catch-all TPROXY */
+    {{
+        struct sb_instance s;
+        memset(&s, 0, sizeof(s));
+        s.mode = SB_MIXED | SB_TRANSPARENT;
+        s.v6 = 1;
+        s.count = 1;
+        strcpy(s.prefix[0], "2001:db8:cafe::/48");
+        s.bypass.count = 1;
+        s.bypass.mac[0][0] = 0x02; s.bypass.mac[0][5] = 0x01;
+        s.ipset_flags = SB_IPSET_D4 | SB_IPSET_D6 | SB_IPSET_P4 | SB_IPSET_P6;
+        inet_pton(AF_INET, "192.168.50.1", &s.ip);
+        inet_pton(AF_INET, "255.255.255.0", &s.mask);
+
+        char tp4[8192] = "", tp6[8192] = "";
+        FILE *fp4 = tmpfile(); assert(fp4);
+        sb_intercept(fp4, &s, 0, "192.168.50.1", "255.255.255.0");
+        rewind(fp4); fread(tp4, 1, sizeof(tp4) - 1, fp4); fclose(fp4);
+
+        char *p_not_lan = strstr(tp4, "-A BT10_SB_TP ! -s 192.168.50.1/255.255.255.0 -j RETURN\\n");
+        char *p_lan_dst = strstr(tp4, "-A BT10_SB_TP -d 192.168.50.1/255.255.255.0 -j RETURN\\n");
+        char *p_local   = strstr(tp4, "-A BT10_SB_TP -m addrtype --dst-type LOCAL -j RETURN\\n");
+        char *p_res15   = strstr(tp4, "-A BT10_SB_TP -d 240.0.0.0/4 -j RETURN\\n");
+        char *p_tcp_ctl = strstr(tp4, "-A BT10_SB_TP -p tcp -m multiport --dports 53,853 -j RETURN\\n");
+        char *p_udp_ctl = strstr(tp4, "-A BT10_SB_TP -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\\n");
+        char *p_mac     = strstr(tp4, "-A BT10_SB_TP -m mac --mac-source 02:00:00:00:00:01 -j RETURN\\n");
+        char *p_cm_udp  = strstr(tp4, "-A BT10_SB_TP -p udp -m connmark --mark 0x00040000/0x00040000 -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000\\n");
+        char *p_cm_tcp  = strstr(tp4, "-A BT10_SB_TP -p tcp -m connmark --mark 0x00040000/0x00040000 -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000\\n");
+        char *p_ip_p4   = strstr(tp4, "-A BT10_SB_TP -m set --match-set bt10_sb_proxy4 dst -p tcp -j CONNMARK --set-mark 0x00040000/0x00040000\\n");
+        char *p_ip_d4   = strstr(tp4, "-A BT10_SB_TP -m set --match-set bt10_sb_direct4 dst -j RETURN\\n");
+        char *p_catch   = strstr(tp4, "-A BT10_SB_TP -p tcp -j CONNMARK --set-mark 0x00040000/0x00040000\\n");
+        assert(p_not_lan && p_lan_dst && p_local && p_res15 && p_tcp_ctl && p_udp_ctl && p_mac && p_cm_udp && p_cm_tcp && p_ip_p4 && p_ip_d4 && p_catch);
+        assert(p_not_lan < p_lan_dst && p_lan_dst < p_local && p_local < p_res15 && p_res15 < p_tcp_ctl &&
+               p_tcp_ctl < p_udp_ctl && p_udp_ctl < p_mac && p_mac < p_cm_udp && p_cm_udp < p_cm_tcp &&
+               p_cm_tcp < p_ip_p4 && p_ip_p4 < p_ip_d4 && p_ip_d4 < p_catch);
+
+        FILE *fp6 = tmpfile(); assert(fp6);
+        sb_intercept(fp6, &s, 1, "192.168.50.1", "255.255.255.0");
+        rewind(fp6); fread(tp6, 1, sizeof(tp6) - 1, fp6); fclose(fp6);
+
+        char *q_global  = strstr(tp6, "-A BT10_SB_TP ! -d 2000::/3 -j RETURN\\n");
+        char *q_fe80    = strstr(tp6, "-A BT10_SB_TP -s fe80::/10 -j RETURN\\n");
+        char *q_pfx     = strstr(tp6, "-A BT10_SB_TP -d 2001:db8:cafe::/48 -j RETURN\\n");
+        char *q_tcp_ctl = strstr(tp6, "-A BT10_SB_TP -p tcp -m multiport --dports 53,853 -j RETURN\\n");
+        char *q_udp_ctl = strstr(tp6, "-A BT10_SB_TP -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\\n");
+        char *q_mac     = strstr(tp6, "-A BT10_SB_TP -m mac --mac-source 02:00:00:00:00:01 -j RETURN\\n");
+        char *q_cm_udp  = strstr(tp6, "-A BT10_SB_TP -p udp -m connmark --mark 0x00040000/0x00040000 -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000\\n");
+        char *q_cm_tcp  = strstr(tp6, "-A BT10_SB_TP -p tcp -m connmark --mark 0x00040000/0x00040000 -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000\\n");
+        char *q_ip_p6   = strstr(tp6, "-A BT10_SB_TP -m set --match-set bt10_sb_proxy6 dst -p tcp -j CONNMARK --set-mark 0x00040000/0x00040000\\n");
+        char *q_ip_d6   = strstr(tp6, "-A BT10_SB_TP -m set --match-set bt10_sb_direct6 dst -j RETURN\\n");
+        char *q_catch   = strstr(tp6, "-A BT10_SB_TP -p tcp -j CONNMARK --set-mark 0x00040000/0x00040000\\n");
+        assert(q_global && q_fe80 && q_pfx && q_tcp_ctl && q_udp_ctl && q_mac && q_cm_udp && q_cm_tcp && q_ip_p6 && q_ip_d6 && q_catch);
+        assert(q_global < q_fe80 && q_fe80 < q_pfx && q_pfx < q_tcp_ctl && q_tcp_ctl < q_udp_ctl &&
+               q_udp_ctl < q_mac && q_mac < q_cm_udp && q_cm_udp < q_cm_tcp && q_cm_tcp < q_ip_p6 &&
+               q_ip_p6 < q_ip_d6 && q_ip_d6 < q_catch);
+    }}
+
+    /* 3. sb_enable() / sb_apply_qos() idempotency / sb_clear() bounded-loop cleanup + conntrack clear + reapply */
     {{
         struct sb_instance s;
         memset(&s, 0, sizeof(s));
         s.pid = 5555;
+        s.revision = 42;
         s.mode = SB_MIXED | SB_TRANSPARENT;
         s.port = 7890;
         s.v6 = 1;
@@ -831,6 +961,7 @@ int main(void) {{
         inet_pton(AF_INET, "255.255.255.0", &s.mask);
         g_eval_log[0] = 0; g_modprobe_log[0] = 0;
         g_c_exists_qos = g_c_exists_out = g_c_exists_tp = g_c_exists_in = 0;
+        g_fail_qos_restore = 0;
 
         assert(sb_enable(&s) == 0);
         assert(s.routes == 3 && s.qos_applied == 3);
@@ -839,18 +970,61 @@ int main(void) {{
         assert(strstr(g_modprobe_log, "xt_hashlimit\\n"));
         assert(strstr(g_eval_log, "{fake_ct} -U --mark 0/0x00040000\\n"));
         assert(strstr(g_eval_log, "{fake_ct} -f ipv6 -U --mark 0/0x00040000\\n"));
-        /* Verify BT10_SB_QOS and BT10_SB_OUT rule syntax */
+        /* Verify BT10_SB_QOS and BT10_SB_OUT rule syntax (--hashlimit-mode dstip!) */
         assert(strstr(g_last_rules, "-A BT10_SB_QOS -o lo -j RETURN\\n"));
         assert(strstr(g_last_rules, "-A BT10_SB_QOS -o br0 -j RETURN\\n"));
         assert(strstr(g_last_rules, "-m mark --mark 0x00010000/0x00010000 -m length --length 0:600 -m hashlimit --hashlimit 400/sec --hashlimit-burst 64 --hashlimit-mode srcip --hashlimit-name sb_rt6 -j CLASSIFY --set-class 0:7\\n"));
         assert(strstr(g_last_rules, "-A BT10_SB_OUT -p udp -m multiport --sports 53,443,5353,1900 -j RETURN\\n"));
-        assert(strstr(g_last_rules, "-A BT10_SB_OUT -p udp -m length --length 0:512 -m hashlimit --hashlimit 250/sec --hashlimit-burst 64 --hashlimit-mode dstip,dstport --hashlimit-name sb_lan_rt6 -j DSCP --set-dscp-class CS4\\n"));
+        assert(strstr(g_last_rules, "-A BT10_SB_OUT -p udp -m length --length 0:512 -m hashlimit --hashlimit 250/sec --hashlimit-burst 64 --hashlimit-mode dstip --hashlimit-name sb_lan_rt6 -j DSCP --set-dscp-class CS4\\n"));
+        assert(!strstr(g_last_rules, "dstip,dstport"));
         /* Second idempotent sb_apply_qos must NOT append duplicate jump lines */
         assert(sb_apply_qos(&s, 0) == 0);
         assert(!strstr(g_last_rules, "-A POSTROUTING -j BT10_SB_QOS"));
         assert(!strstr(g_last_rules, "-A OUTPUT -o br0 -j BT10_SB_OUT"));
+
+        /* Bounded-loop sb_clear_qos removes multiple residual jumps AND caps at 4 */
+        g_c_exists_qos = 3; g_c_exists_out = 2;
+        sb_clear_qos(0);
+        assert(g_c_exists_qos == 0 && g_c_exists_out == 0);
+        g_c_exists_qos = 10; g_c_exists_out = 10;
+        sb_clear_qos(0);
+        assert(g_c_exists_qos == 6 && g_c_exists_out == 6);
+        g_c_exists_qos = 1; g_c_exists_out = 1;
+
+        /* bt10_singbox_reapply() calls modprobe(xt_length/xt_hashlimit) before QoS, clears connmark, and writes SB_RETRY on QoS fail */
+        assert(f_write(SB_STATE, &s, sizeof(s), FW_SILENT, 0600) == (int)sizeof(s));
+        unlink(SB_RETRY);
+        g_eval_log[0] = 0; g_modprobe_log[0] = 0;
+        g_c_exists_qos = 0; g_c_exists_out = 0;
+        bt10_singbox_reapply("firewall");
+        assert(!f_exists(SB_RETRY));
+        assert(strstr(g_modprobe_log, "xt_length\\n") && strstr(g_modprobe_log, "xt_hashlimit\\n"));
+        assert(strstr(g_eval_log, "{fake_ct} -U --mark 0/0x00040000\\n"));
+        assert(strstr(g_eval_log, "{fake_ct} -f ipv6 -U --mark 0/0x00040000\\n"));
+        char *mp_len = strstr(g_eval_log, "modprobe xt_length\\n");
+        char *mp_hl  = strstr(g_eval_log, "modprobe xt_hashlimit\\n");
+        char *ct_v4  = strstr(g_eval_log, "{fake_ct} -U --mark 0/0x00040000\\n");
+        assert(mp_len && mp_hl && ct_v4 && mp_len < ct_v4 && mp_hl < ct_v4);
+
+        /* Fault-inject QoS failure on /tmp/mangle_rules -> MUST write SB_RETRY */
+        unlink(SB_RETRY);
+        g_eval_log[0] = 0; g_modprobe_log[0] = 0;
+        g_fail_qos_restore = 1;
+        bt10_singbox_reapply("/tmp/mangle_rules");
+        assert(f_exists(SB_RETRY));
+        assert(strstr(g_eval_log, "{fake_ct} -U --mark 0/0x00040000\\n"));
+        unlink(SB_RETRY);
+        g_eval_log[0] = 0;
+        bt10_singbox_reapply("/tmp/mangle_rules_ipv6");
+        assert(f_exists(SB_RETRY));
+        assert(strstr(g_eval_log, "{fake_ct} -f ipv6 -U --mark 0/0x00040000\\n"));
+        g_fail_qos_restore = 0;
+        unlink(SB_RETRY);
+        unlink(SB_STATE);
+
         /* Clean unload removes BT10_SB_TP, BT10_SB_QOS, BT10_SB_OUT and clears connmark */
         g_eval_log[0] = 0;
+        g_c_exists_qos = 2; g_c_exists_out = 2; g_c_exists_tp = 2;
         sb_clear(&s);
         assert(strstr(g_eval_log, "iptables -t mangle -D POSTROUTING -j BT10_SB_QOS\\n"));
         assert(strstr(g_eval_log, "iptables -t mangle -X BT10_SB_QOS\\n"));
@@ -1062,6 +1236,20 @@ int main(void) {{
 def test_rootfs_xtables_and_version_and_redlines():
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     assert ver == "asus-2026.23", f"Expected VERSION=asus-2026.23, got {ver!r}"
+    # Verify tools/bt10-fast-build.sh decouples KERNEL_EPOCH from top-level HEAD %ct
+    fb_src = (TOOLS / "bt10-fast-build.sh").read_text(encoding="utf-8")
+    assert 'KERNEL_EPOCH=$(git -C "$WORK_SRC" log -1 --format=%ct HEAD --' in fb_src
+    assert ':${KERNEL_EPOCH}:${KPATCH_TAG}"' in fb_src
+    assert 'date -u -d "@${KERNEL_EPOCH}"' in fb_src
+    assert 'SOURCE_DATE_EPOCH="$KERNEL_EPOCH"' in fb_src
+    k_epoch = sp.check_output([
+        "git", "-C", str(ROOT), "log", "-1", "--format=%ct", "HEAD", "--",
+        "asuswrt/release/src-rt-5.04behnd.4916/kernel",
+        "patches/kernel-4.19",
+        "tools/bt10-kernel-patches.json",
+        "tools/apply-bt10-kernel-patches.py",
+    ], text=True).strip()
+    assert k_epoch == "1798649393", f"Unexpected KERNEL_EPOCH={k_epoch!r}"
     # Verify frozen redlines untouched vs 57c90e072eec
     frozen = {
         "asuswrt/release/src-rt/Makefile",

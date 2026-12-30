@@ -216,8 +216,10 @@ static int valid_pair(Json *o)
 
 static Json *parse(const char *data)
 {
-	struct json_tokener *t = json_tokener_new_ex(12);
+	struct json_tokener *t;
 	Json *o;
+	if (!data) return NULL;
+	t = json_tokener_new_ex(12);
 	if (!t) return NULL;
 	json_tokener_set_flags(t, JSON_TOKENER_STRICT);
 	o = json_tokener_parse_ex(t, data, strlen(data)+1);
@@ -582,7 +584,12 @@ static Json *runtime_node(Json *o)
 
 static int outbound_supports_udp(Json *o)
 {
-	return o && strcmp(str(o,"type"),"http") != 0 && supports_network(o,"udp");
+	if (!o || !strcmp(str(o,"type"),"http")) return 0;
+	if (!strcmp(str(o,"type"),"socks") && get(o,"version")) {
+		const char *ver = str(o,"version");
+		if (!strcmp(ver,"4") || !strcmp(ver,"4a")) return 0;
+	}
+	return supports_network(o,"udp");
 }
 
 static int has_outbound(Json *root, const char *tag)

@@ -28,14 +28,21 @@ for program in iptables ip6tables; do
     suf=4
     if [[ $program == ip6tables ]]; then suf=6; fi
 
-    # BT10_SB_TP: CONNMARK bit 18 fast-path (no -m socket --transparent for UDP!)
+    # BT10_SB_TP: local/reserved/control-port exemptions -> MAC bypass -> CONNMARK bit 18 fast-path -> catch-all TPROXY
+    if [[ $program == ip6tables ]]; then
+        parse_rule "$program" -t mangle -A BT10_SB_TP ! -d 2000::/3 -j RETURN
+        parse_rule "$program" -t mangle -A BT10_SB_TP -s fe80::/10 -j RETURN
+    else
+        parse_rule "$program" -t mangle -A BT10_SB_TP -m addrtype --dst-type LOCAL -j RETURN
+        parse_rule "$program" -t mangle -A BT10_SB_TP -d 192.168.0.0/16 -j RETURN
+    fi
+    parse_rule "$program" -t mangle -A BT10_SB_TP -p tcp -m multiport --dports 53,853 -j RETURN
+    parse_rule "$program" -t mangle -A BT10_SB_TP -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN
     parse_rule "$program" -t mangle -A BT10_SB_TP -m mac --mac-source 02:00:00:00:00:01 -j RETURN
     parse_rule "$program" -t mangle -A BT10_SB_TP -p udp -m connmark --mark 0x00040000/0x00040000 \
         -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000
     parse_rule "$program" -t mangle -A BT10_SB_TP -p tcp -m connmark --mark 0x00040000/0x00040000 \
         -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000
-    parse_rule "$program" -t mangle -A BT10_SB_TP -p tcp -m multiport --dports 53,853 -j RETURN
-    parse_rule "$program" -t mangle -A BT10_SB_TP -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN
     parse_rule "$program" -t mangle -A BT10_SB_TP -p tcp -j CONNMARK --set-mark 0x00040000/0x00040000
     parse_rule "$program" -t mangle -A BT10_SB_TP -p tcp -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000
     parse_rule "$program" -t mangle -A BT10_SB_TP -p udp -j CONNMARK --set-mark 0x00040000/0x00040000
@@ -50,11 +57,11 @@ for program in iptables ip6tables; do
         --hashlimit-mode srcip --hashlimit-name "sb_rt${suf}" -j CLASSIFY --set-class 0:7
     parse_rule "$program" -t mangle -A POSTROUTING -j BT10_SB_QOS
 
-    # BT10_SB_OUT: LAN/Wi-Fi downlink priority (exclude 53,443,5353,1900, <=512B, 250/sec burst 64 -> DSCP CS4)
+    # BT10_SB_OUT: LAN/Wi-Fi downlink priority (exclude 53,443,5353,1900, <=512B, 250/sec burst 64 per dstip -> DSCP CS4)
     parse_rule "$program" -t mangle -A BT10_SB_OUT -p udp -m multiport --sports 53,443,5353,1900 -j RETURN
     parse_rule "$program" -t mangle -A BT10_SB_OUT -p udp -m length --length 0:512 \
         -m hashlimit --hashlimit 250/sec --hashlimit-burst 64 \
-        --hashlimit-mode dstip,dstport --hashlimit-name "sb_lan_rt${suf}" -j DSCP --set-dscp-class CS4
+        --hashlimit-mode dstip --hashlimit-name "sb_lan_rt${suf}" -j DSCP --set-dscp-class CS4
     parse_rule "$program" -t mangle -A OUTPUT -o br0 -j BT10_SB_OUT
 
     # BT10_SB_IN: filter INPUT guards

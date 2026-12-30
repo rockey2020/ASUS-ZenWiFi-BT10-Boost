@@ -226,6 +226,18 @@ static int srv_launch(char *const argv[], pid_t *out_pid)
 		for (fd = 3; fd < 1024; fd++)
 			close(fd);
 	}
+#ifdef __linux__
+	{
+		/* Pin to CPU0 + CPU1 + CPU3 (0xB), isolating from 5GHz heavy core CPU2. */
+		cpu_set_t mask;
+		CPU_ZERO(&mask);
+		CPU_SET(0, &mask);
+		CPU_SET(1, &mask);
+		CPU_SET(3, &mask);
+		(void)sched_setaffinity(0, sizeof(mask), &mask);
+	}
+#endif
+	setenv("GOMAXPROCS", "2", 1);
 	setenv("GOMEMLIMIT", "128MiB", 1);
 	execv(argv[0], argv);
 	_exit(127);

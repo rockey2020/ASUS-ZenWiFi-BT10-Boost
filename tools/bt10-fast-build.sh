@@ -1164,9 +1164,16 @@ python3 "$SRC_SNAP/tools/apply-bt10-kernel-patches.py" \
 MANIFEST_SHA=$(sha256sum "$SRC_SNAP/tools/bt10-kernel-patches.json" | awk '{print substr($1, 1, 16)}')
 [[ "$MANIFEST_SHA" =~ ^[0-9a-f]{16}$ ]] || { echo "ERROR: failed to compute MANIFEST_SHA" >&2; exit 1; }
 
+KERNEL_EPOCH=$(git -C "$WORK_SRC" log -1 --format=%ct HEAD -- \
+    asuswrt/release/src-rt-5.04behnd.4916/kernel \
+    patches/kernel-4.19 \
+    tools/bt10-kernel-patches.json \
+    tools/apply-bt10-kernel-patches.py)
+[[ -n "$KERNEL_EPOCH" ]] || KERNEL_EPOCH="$SOURCE_DATE_EPOCH"
+
 KABI_BASE_OBJ="${KABI_BASE_CACHE}/${BASE_KSRC_TREE_SHA}_${KABI_PROBE_SHA:0:16}_${MANIFEST_SHA}_${BASELINE_SHA:0:16}_${TC_SHA:0:12}/kabi_baseline.o"
 KERNEL_OUT="${KERNEL_WORK}/out"
-KERNEL_CACHE_KEY="${BASE_KSRC_TREE_SHA}:${KABI_PROBE_SHA:0:16}:${KPATCH_BUNDLE_SHA}:${MANIFEST_SHA}:${BASELINE_SHA:0:16}:${TC_SHA:0:12}:${SOURCE_DATE_EPOCH}:${KPATCH_TAG}"
+KERNEL_CACHE_KEY="${BASE_KSRC_TREE_SHA}:${KABI_PROBE_SHA:0:16}:${KPATCH_BUNDLE_SHA}:${MANIFEST_SHA}:${BASELINE_SHA:0:16}:${TC_SHA:0:12}:${KERNEL_EPOCH}:${KPATCH_TAG}"
 
 if [[ "$CACHE_WRITABLE" -eq 1 ]] &&
    [[ "$(cat "$KERNEL_WORK/.kernel-build.key" 2>/dev/null || true)" == "$KERNEL_CACHE_KEY" ]] &&
@@ -1174,9 +1181,9 @@ if [[ "$CACHE_WRITABLE" -eq 1 ]] &&
    [[ -f "$KERNEL_OUT/vmlinux" && -f "$KERNEL_OUT/vmlinux.bin" && -f "$KERNEL_OUT/vmlinux.bin.lzma" &&
       -f "$KERNEL_OUT/Module.symvers" && -f "$KERNEL_OUT/kabi_patched.o" &&
       -f "$KERNEL_OUT/tcp_bbr3.ko" && -f "$KERNEL_OUT/tcp_roccet.ko" && -f "$KERNEL_OUT/sch_cake.ko" ]]; then
-    echo "==> [phase] kernel 4.19.294 + Tier 0 .ko cache hit (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8})"
+    echo "==> [phase] kernel 4.19.294 + Tier 0 .ko cache hit (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8}, kernel_epoch=${KERNEL_EPOCH})"
 else
-    echo "==> [phase] Building deterministic Linux 4.19.294 (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8})..."
+    echo "==> [phase] Building deterministic Linux 4.19.294 (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8}, kernel_epoch=${KERNEL_EPOCH})..."
     rm -rf "$KERNEL_WORK/tree" "$KERNEL_OUT"
     mkdir -p "$KERNEL_WORK/tree" "$KERNEL_OUT" "$(dirname "$KABI_BASE_OBJ")"
 
@@ -1233,7 +1240,7 @@ SWVER_EOF
     touch "$KWORK_RT/router/.config" "$K_SRCBASE/.config"
 
     K_BUILD_VER="1 ${KPATCH_TAG}"
-    K_BUILD_TS="$(TZ=UTC LC_ALL=C date -u -d "@${SOURCE_DATE_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ')"
+    K_BUILD_TS="$(TZ=UTC LC_ALL=C date -u -d "@${KERNEL_EPOCH}" '+%Y-%m-%dT%H:%M:%SZ')"
     K_PREFIX_FLAGS="-frandom-seed=bt10 -ffile-prefix-map=${KWORK_RT}=. -fdebug-prefix-map=${KWORK_RT}=. -fmacro-prefix-map=${KWORK_RT}=. -Wa,--debug-prefix-map=${KWORK_RT}=."
     K_APREFIX_FLAGS="-Wa,--debug-prefix-map=${KWORK_RT}=."
 
@@ -1267,7 +1274,7 @@ SWVER_EOF
             KBUILD_BUILD_USER="root" \
             KBUILD_BUILD_HOST="asus" \
             KBUILD_BUILD_TIMESTAMP="$K_BUILD_TS" \
-            SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            SOURCE_DATE_EPOCH="$KERNEL_EPOCH" \
             KCFLAGS="$K_PREFIX_FLAGS" \
             KAFLAGS="$K_APREFIX_FLAGS" \
             LC_ALL="C" LANG="C" TZ="UTC" ZERO_AR_DATE="1" CONFIG_SHELL="/bin/bash" \
@@ -1303,6 +1310,7 @@ SWVER_EOF
             CROSS_COMPILE="${KTC_BIN}/arm-buildroot-linux-gnueabi-" \
             KCROSS_COMPILE="${KTC_BIN}/arm-buildroot-linux-gnueabi-" \
             LC_ALL="C" LANG="C" TZ="UTC" ZERO_AR_DATE="1" CONFIG_SHELL="/bin/bash" \
+            SOURCE_DATE_EPOCH="$KERNEL_EPOCH" \
             PATH="${SDK_DIR}/.hostbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${KTC_BIN}" \
             make -C "$KWORK_RT/build" -f Bcmkernel.mk \
                 BUILD_DIR="$KWORK_RT" PROFILE="96766GW" BUILD_NAME="BT10" \
