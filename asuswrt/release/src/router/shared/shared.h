@@ -5887,4 +5887,8 @@ extern int check_allow_nvram_caller(const char *name);
 extern int safe_do_system(const char *fmt, ...);
 extern int safe_fork_do_system(const char *fmt, ...);
 extern int safe_do_system_to_file(const char *outfile, int append, const char *fmt, ...);
+
+#ifdef RTCONFIG_MLO
+extern void bt10_converge_bh_sta_policy(void);
+#endif
 #endif	/* !__SHARED_H__ */

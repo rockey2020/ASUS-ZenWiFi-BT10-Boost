@@ -26,37 +26,128 @@ number() {
 }
 now() { awk '{print int($1)}' /proc/uptime; }
 
-# Only a single unambiguous associated STA forwarding on the LAN bridge.
+is_valid_unicast_mac() {
+    case "$1" in 00:00:00:00:00:00) return 1 ;; esac
+    printf '%s\n' "$1" | awk -F: '
+      NR == 1 && NF == 6 && $1 ~ /^[0-9A-F][02468ACE]$/ {
+        ok = 1
+        for (i = 2; i <= 6; i++)
+          if ($i !~ /^[0-9A-F][0-9A-F]$/) ok = 0
+      }
+      END { exit (NR == 1 && ok ? 0 : 1) }
+    '
+}
+
+# Read-only per-BSS AP mode check: on APSTA radios `wl ap` can return
+# radio-wide 1 even when BSS 0 (wlN) is STA. Disambiguate AP vs STA strictly
+# fail-closed via cur_etheraddr, bssid, and line-anchored status output.
+bss_ap_mode() {
+    local mode raw_self self bssid_out bssid st st_kind
+    mode=$(wl -i "$1" ap 2>/dev/null) || return 1
+    case "$mode" in
+        0) echo 0; return 0 ;;
+        1)
+            raw_self=$(wl -i "$1" cur_etheraddr 2>/dev/null) || return 1
+            self=$(printf '%s\n' "$raw_self" | awk '
+              NR == 1 && ((NF == 2 && $1 == "cur_etheraddr") || NF == 1) { m = toupper($NF) }
+              END { if (NR == 1 && m != "") print m; else exit 1 }
+            ') || return 1
+            is_valid_unicast_mac "$self" || return 1
+
+            if bssid_out=$(wl -i "$1" bssid 2>/dev/null); then
+                bssid=$(printf '%s\n' "$bssid_out" | awk '
+                  NR == 1 && NF == 1 { m = toupper($1) }
+                  END { if (NR == 1 && m != "") print m; else exit 1 }
+                ') || return 1
+                if [ "$bssid" != "00:00:00:00:00:00" ]; then
+                    is_valid_unicast_mac "$bssid" || return 1
+                    if [ "$bssid" = "$self" ]; then
+                        echo 1; return 0
+                    fi
+                    echo 0; return 0
+                fi
+            fi
+
+            st=$(wl -i "$1" status 2>/dev/null) || return 1
+            [ -n "$st" ] || return 1
+            st_kind=$(printf '%s\n' "$st" | awk -v self="$self" '
+              /^Not associated\.($| Last associated with )/ { not_assoc++ }
+              /^BSSID:[[:space:]]*/ {
+                s = $0
+                sub(/^BSSID:[[:space:]]*/, "", s)
+                sub(/[[:space:]].*$/, "", s)
+                bssid_val = toupper(s)
+                bssid_cnt++
+              }
+              END {
+                if (not_assoc == 1 && bssid_cnt == 0 && NR == 1)
+                  print "STA"
+                else if (not_assoc == 0 && bssid_cnt == 1 && bssid_val == self)
+                  print "AP"
+                else
+                  exit 1
+              }
+            ') || return 1
+            case "$st_kind" in
+                STA) echo 0; return 0 ;;
+                AP) echo 1; return 0 ;;
+                *) return 1 ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+}
+
+# Only a single unambiguous forwarding wireless STA on the LAN bridge.
+# Allows multi-link MLO when auxiliary STA radios have distinct BSSIDs and
+# are not independently forwarding on br0.
 role() {
-    local names phy i mode bssid status active=""
+    local names phy i mode bssid status target_bssid="" extra="" mlo_ok=0
     [ "$(nvram get productid)" = BT10 ] && [ "$(nvram get re_mode)" = 1 ] || return 1
     names=$(nvram get sta_ifnames) || return 1
     phy=$(nvram get sta_phy_ifnames) || return 1
     case " $phy " in *" dpsta "*) return 1 ;; *" $dev "*) ;; *) return 1 ;; esac
     [ "$(cat "$net/br0/brif/$dev/state")" = 3 ] || return 1
+    [ "$(nvram get mld_enable 2>/dev/null)" = 1 ] && mlo_ok=1
     for i in $names; do
         valid_if "$i" || return 1
-        mode=$(wl -i "$i" ap) || return 1
+        mode=$(bss_ap_mode "$i") || return 1
         case "$mode" in 1) continue ;; 0) ;; *) return 1 ;; esac
         # wl returns an error for the unassociated standby STAs that are
         # also present in sta_ifnames. Require positive confirmation.
         if ! bssid=$(wl -i "$i" bssid 2>/dev/null); then
             [ "$i" != "$dev" ] || return 1
-            status=$(wl -i "$i" status) || return 1
-            case "$status" in
-                "Not associated."|"Not associated. Last associated with "*) continue ;;
-                *) return 1 ;;
-            esac
+            status=$(wl -i "$i" status 2>/dev/null) || return 1
+            printf '%s\n' "$status" | awk '
+              NR == 1 && /^Not associated\.($| Last associated with )/ { ok = 1 }
+              END { exit (NR == 1 && ok ? 0 : 1) }
+            ' || return 1
+            continue
         fi
-        case "$bssid" in 00:00:00:00:00:00) continue ;; esac
-        echo "$bssid" | awk -F: '
-          NF != 6 || $1 !~ /[02468aAcCeE]$/ {exit 1}
-          {for(i=1;i<=6;i++) if ($i !~ /^[0-9a-fA-F][0-9a-fA-F]$/) exit 1}
-        ' || return 1
-        [ -z "$active" ] && [ "$i" = "$dev" ] || return 1
-        active=$bssid
+        bssid=$(printf '%s\n' "$bssid" | awk '
+          NR == 1 && NF == 1 { m = toupper($1) }
+          END { if (NR == 1 && m != "") print m; else exit 1 }
+        ') || return 1
+        case "$bssid" in 00:00:00:00:00:00) [ "$i" != "$dev" ] && continue || return 1 ;; esac
+        is_valid_unicast_mac "$bssid" || return 1
+        if [ "$i" = "$dev" ]; then
+            target_bssid=$bssid
+        else
+            # Reject a second forwarding STA or non-MLO multi-radio association.
+            [ "$mlo_ok" = 1 ] || return 1
+            if [ -r "$net/br0/brif/$i/state" ] && [ "$(cat "$net/br0/brif/$i/state")" = 3 ]; then
+                return 1
+            fi
+            case " $extra " in *"=$bssid "*) return 1 ;; esac
+            extra="$extra $i=$bssid"
+        fi
     done
-    [ -n "$active" ] && echo "$active"
+    [ -n "$target_bssid" ] || return 1
+    case " $extra " in *"=$target_bssid "*) return 1 ;; esac
+    if [ -n "$extra" ]; then
+        echo "${dev}=${target_bssid}${extra}"
+    else
+        echo "$target_bssid"
+    fi
 }
 
 # Refuse explicit handles, multi-queue hierarchies, clsact and ingress.
@@ -64,7 +155,7 @@ plain() {
     local q
     q=$(tc qdisc show dev "$1") || return 1
     echo "$q" | awk '
-      NR == 1 && $1 == "qdisc" && ($2 == "fq" || $2 == "noqueue") &&
+      NR == 1 && $1 == "qdisc" && ($2 == "fq" || $2 == "fq_codel" || $2 == "pfifo_fast" || $2 == "noqueue") &&
           $3 == "0:" && $4 == "root" {kind=$2}
       END { if (NR != 1 || !kind) exit 1; print kind }'
 }
@@ -116,13 +207,14 @@ probe() {
 # Count the leaf only. Root and leaf count the same traffic. Do arithmetic
 # in awk because ARM sh arithmetic may wrap large byte counters.
 snapshot() {
-    local bytes stats t
+    local bytes stats t scope
+    scope=${2:-root}
     t=$(now) || return 1
     bytes=$(cat "$net/$dev/statistics/tx_bytes") || return 1
     stats=$(tc -s qdisc show dev "$dev") || return 1
-    echo "$stats" | awk -v tx="$bytes" -v kind="$1" -v t="$t" '
-      /^qdisc / {pick=($2 == kind && ((kind=="fq_codel" && $3=="b711:" && $4=="parent" && $5=="b710:1") ||
-                (kind!="fq_codel" && $3=="0:" && $4=="root"))); next}
+    echo "$stats" | awk -v tx="$bytes" -v kind="$1" -v scope="$scope" -v t="$t" '
+      /^qdisc / {pick=($2 == kind && ((scope=="leaf" && $3=="b711:" && $4=="parent" && $5=="b710:1") ||
+                (scope!="leaf" && $3=="0:" && $4=="root"))); next}
       pick && $1=="Sent" && $2~/^[0-9]+$/ && $3=="bytes" {sent=$2; n++; pick=0}
       END {if(tx !~ /^[0-9]+$/ || t !~ /^[0-9]+([.][0-9]+)?$/ || n!=1) exit 1
            print t,tx,sent}'
@@ -150,7 +242,7 @@ egress() {
       $1=="qdisc" && $4=="root" {
          roots++
          if($2=="htb" && $3=="b710:") ours=1
-         if($3=="0:" && ($2=="fq" || $2=="noqueue")) kind=$2
+         if($3=="0:" && ($2=="fq" || $2=="fq_codel" || $2=="pfifo_fast" || $2=="noqueue")) kind=$2
          next
       }
       $1=="qdisc" && $4=="parent" && $5=="b710:1" &&
@@ -344,9 +436,9 @@ while still_ours; do
     [ "$left" -gt 0 ] || break
     if [ "$left" -le 4 ]; then sleep 1; continue; fi
     kill -0 "$watch" 2>/dev/null || fail "watchdog stopped"
-    first=$(snapshot fq_codel) || fail "missing trial counters"
+    first=$(snapshot fq_codel leaf) || fail "missing trial counters"
     avg=$(probe) || fail "gateway packet loss"
-    last=$(snapshot fq_codel) || fail "missing trial counters"
+    last=$(snapshot fq_codel leaf) || fail "missing trial counters"
     guard || fail "role, gateway or QoS changed"
     echo "avg_ms=$avg"
     awk -v a="$avg" -v b="$baseline" 'BEGIN {exit (a>b*2+5 || a>b+20)}' || fail "RTT regression"

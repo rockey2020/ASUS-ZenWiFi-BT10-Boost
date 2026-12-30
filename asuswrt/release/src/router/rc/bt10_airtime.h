@@ -59,19 +59,19 @@ static int air_delta(const struct bh_air_sample *a, const struct bh_air_sample *
 		const iov_bs_data_counters_t *x = a->count + i, *y = b->count + i;
 		uint64_t dt, air, ack, retry, drop, delivered, wall;
 		if (!(b->mask & (1u << i))) continue;
-		if (!same(&a->addr[i], &b->addr[i]) || y->time_delta <= x->time_delta ||
-		    y->throughput < x->throughput || y->acked < x->acked ||
-		    y->airtime < x->airtime || y->retry < x->retry ||
-		    y->retry_drop < x->retry_drop) return -1;
-		dt = y->time_delta - x->time_delta;
+		if (!same(&a->addr[i], &b->addr[i]) || y->throughput < x->throughput)
+			return -1;
+		dt = (uint32_t)(y->time_delta - x->time_delta);
 		wall = (uint64_t)(b->when-a->when)*1000000;
-		air = y->airtime - x->airtime;
-		ack = y->acked - x->acked;
-		retry = y->retry - x->retry;
-		drop = y->retry_drop - x->retry_drop;
+		air = (uint32_t)(y->airtime - x->airtime);
+		ack = (uint32_t)(y->acked - x->acked);
+		retry = (uint32_t)(y->retry - x->retry);
+		drop = (uint32_t)(y->retry_drop - x->retry_drop);
 		delivered = y->throughput - x->throughput;
 		/* Reject stale timebases, resets and impossible counter changes. */
-		if (dt < 500000 || dt + 1000000 < wall || dt > wall + 1000000 ||
+		if (!dt || dt > 0x80000000u ||
+		    ack > 0x80000000u || retry > 0x80000000u || drop > 0x80000000u ||
+		    dt < 500000 || dt + 1000000 < wall || dt > wall + 1000000 ||
 		    air > dt || delivered > 3000 * dt || (delivered && !ack)) return -1;
 		total += air;
 		bytes += delivered;

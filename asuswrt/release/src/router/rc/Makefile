@@ -409,6 +409,8 @@ OBJS := rc.o init.o interface.o lan.o wireless.o $(if $(RTCONFIG_SOFTWIRE46), s4
 OBJS += firewall.o ppp.o services.o common.o conn_diag_log.o
 ifeq ($(BUILD_NAME),BT10)
 OBJS += bt10_adguard.o bt10_singbox.o bt10_singbox_config.o
+CFLAGS += -I$(TOP)/zlib
+LDFLAGS += -L$(TOP)/zlib -lz
 endif
 OBJS += watchdog.o check_watchdog.o fwupg_flashing.o ntp.o udhcpc.o ate.o
 ifeq ($(RTCONFIG_MULTIWAN_IF),y)
@@ -2028,7 +2030,7 @@ ifeq ($(RTCONFIG_AFC_POSITIONING),y)
 endif
 
 clean:
-	rm -f rc bt10-geo-update bt10-core bt10-probe bt10-diag bt10-bhd *.o .*.depend *.prep libconn_diag.so
+	rm -f rc bt10-geo-update bt10-core bt10-probe bt10-diag bt10-bhd *.o *.d .*.d .*.depend *.prep libconn_diag.so
 ifeq ($(RTCONFIG_BRCM_HOSTAPD),y)
 	rm -f $(WPS_PBCD)
 endif
@@ -2629,16 +2631,24 @@ endif
 
 ifeq ($(BUILD_NAME),BT10)
 smarthaul.o: smarthaul.h bt10_mlo.h
-bt10-bhd: bt10_bhd.c bt10_mlo.h bt10_airtime.h $(addprefix bt10_bh_,control.c queue.c topology.c control.h queue.h topology.h)
-	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -o $@ $(filter %.c,$^) \
+BT10_BHD_OBJS := bt10_bhd.o bt10_bh_control.o bt10_bh_queue.o bt10_bh_topology.o
+$(BT10_BHD_OBJS): %.o: %.c
+	@echo " [rc] CC $@"
+	@$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+bt10-bhd: $(BT10_BHD_OBJS) bt10_wl_abi.h bt10_mlo.h bt10_airtime.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h $(addprefix bt10_bh_,control.h queue.h topology.h)
+	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -o $@ $(BT10_BHD_OBJS) \
 		-L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
 
-bt10-diag: bt10_diag.c bt10_diag_peer.c bt10_diag_peer.h bt10_diag_re.h bt10_diag_radio.h ../shared/bt10_diag.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h
-	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/openssl/include -o $@ bt10_diag.c bt10_diag_peer.c \
+BT10_DIAG_OBJS := bt10_diag.o bt10_diag_peer.o
+$(BT10_DIAG_OBJS): %.o: %.c
+	@echo " [rc] CC $@"
+	@$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/openssl/include -MMD -MP -MF $(@:.o=.d) -c $< -o $@
+bt10-diag: $(BT10_DIAG_OBJS) bt10_wl_abi.h bt10_diag_peer.h bt10_diag_re.h bt10_diag_radio.h bt10_diag_clients.h bt10_diag_runtime.h bt10_mumimo_sync.h ../shared/bt10_diag.h ../shared/bt10_probe.h ../cfg_mnt/cfg_slavelist.h
+	$(CC) $(CFLAGS) -std=gnu99 -I$(TOP)/json-c -I$(TOP)/openssl/include -o $@ $(BT10_DIAG_OBJS) \
 		-L$(TOP)/json-c/.libs -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -L$(TOP)/openssl -ljson-c -lshared -lnvram -lssl -lcrypto
 
-bt10-probe: bt10_probe.c ../shared/bt10_probe.h
-	$(CC) $(CFLAGS) -std=gnu99 -o $@ bt10_probe.c -lm -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
+bt10-probe: bt10_probe.c bt10_wl_abi.h ../shared/bt10_probe.h
+	$(CC) $(CFLAGS) -std=gnu99 -MMD -MP -MF .bt10-probe.d -MT $@ -o $@ bt10_probe.c -lm -L$(TOP)/shared -L$(TOP_PLATFORM)/nvram -lshared -lnvram
 
 BT10_GEO := ../singbox/geo
 bt10-geo-update: $(addprefix $(BT10_GEO)/,update.c fetch.c feeds.c convert.c store.h cdn.h fetch.h feeds.h convert.h regions.h) ../singbox/config.h
@@ -2653,17 +2663,18 @@ bt10-core: $(addprefix $(BT10_CORE)/,worker.c fetch.c unpack.c legacy.c state.h 
 		$(filter %.c,$^) -o $@ -L$(TOP)/curl/lib/.libs -L$(TOP)/zlib -L$(TOP)/openssl \
 		-L$(TOP)/json-c/.libs -ljson-c -lcurl -lz -lssl -lcrypto
 
-bt10_singbox.o: ../singbox/config.h bt10_server.h bt10_core.h ../singbox/core/state.h ../singbox/core/fetch.h
-bt10_adguard.o: ../singbox/config.h bt10_doh.h ../adguardhome/credentials.h
+bt10_singbox.o: ../singbox/config.h ../singbox/wan_dns.h bt10_server.h bt10_core.h ../singbox/core/state.h ../singbox/core/fetch.h
+bt10_adguard.o: ../singbox/config.h ../singbox/wan_dns.h bt10_doh.h ../adguardhome/credentials.h
+wan.o: ../singbox/wan_dns.h
 firewall.o: bt10_doh.h
-bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/outbound.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
+bt10_singbox_config.o: ../singbox/config.c ../singbox/config.h ../singbox/wan_dns.h ../singbox/outbound.h ../singbox/server.h ../singbox/server_keys.h ../singbox/probe.h ../singbox/probe_job.h ../singbox/catalog.h ../singbox/policy.h ../singbox/geo/regions.h ../singbox/geo/store.h ../singbox/geo/job.h ../singbox/core/state.h ../singbox/core/job.h ../singbox/core/fetch.h
 	@echo " [rc] CC $@"
-	@$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 endif
 
 %.o: %.c
 	@echo " [rc] CC $@"
-	@$(CC) $(CFLAGS) -c $<
+	@$(CC) $(CFLAGS) -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 .%.depend: %.c
 	@$(CC) $(CFLAGS) -M $< > $@
@@ -2706,4 +2717,9 @@ libbcm_afc.so:
 		fi \
 	done
 	$(LD) -L$(TOP_PLATFORM)/nvram -lnvram -L$(TOP)/shared -lshared -shared $(if $(RTCONFIG_BCM_502L07P2),-L$(TOP_PLATFORM)/ethctl_lib -lethctl) -o $@ $(BCMAFC_OBJS)
+endif
+
+-include $(OBJS:.o=.d)
+ifeq ($(BUILD_NAME),BT10)
+-include $(BT10_BHD_OBJS:.o=.d) $(BT10_DIAG_OBJS:.o=.d) .bt10-probe.d
 endif

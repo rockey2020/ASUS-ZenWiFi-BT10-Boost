@@ -1,0 +1,48 @@
+# Subsystem: net/ipv4
+# Apply-Mode: KBUILD_WIRING
+---
+Subject: net/ipv4: wire TCP_CONG_BBR3 and TCP_CONG_ROCCET into Kconfig and Makefile
+
+Adds tristate entries (default n) for TCP_CONG_BBR3 (tcp_bbr3.o) and
+TCP_CONG_ROCCET (tcp_roccet.o) without altering TCP_CONG_BBR.
+---
+
+diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig
+index 6da8c22..ab0d540 100644
+--- a/net/ipv4/Kconfig
++++ b/net/ipv4/Kconfig
+@@ -676,6 +676,21 @@ config TCP_CONG_CDG
+ 	  D.A. Hayes and G. Armitage. "Revisiting TCP congestion control using
+ 	  delay gradients." In Networking 2011. Preprint: http://goo.gl/No3vdg
+ 
++config TCP_CONG_BBR3
++	tristate "BBRv3 TCP"
++	default n
++	---help---
++	BBRv3 (Bottleneck Bandwidth and RTT, version 3) congestion control
++	module, coexisting alongside built-in BBRv1 (TCP_CONG_BBR) under the
++	name "bbr3". Requires the fq ("Fair Queue") pacing packet scheduler.
++
++config TCP_CONG_ROCCET
++	tristate "ROCCET TCP"
++	default n
++	---help---
++	ROCCET (RTT-Oriented CUBIC Congestion Control Extension) from Linux 7.4,
++	registered under the name "roccet".
++
+ config TCP_CONG_BBR
+ 	tristate "BBR TCP"
+ 	default n
+diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile
+index 7446b98..13b459b 100644
+--- a/net/ipv4/Makefile
++++ b/net/ipv4/Makefile
+@@ -48,6 +48,8 @@ obj-$(CONFIG_INET_TCP_DIAG) += tcp_diag.o
+ obj-$(CONFIG_INET_UDP_DIAG) += udp_diag.o
+ obj-$(CONFIG_INET_RAW_DIAG) += raw_diag.o
+ obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o
++obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o
++obj-$(CONFIG_TCP_CONG_ROCCET) += tcp_roccet.o
+ obj-$(CONFIG_TCP_CONG_BIC) += tcp_bic.o
+ obj-$(CONFIG_TCP_CONG_CDG) += tcp_cdg.o
+ obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o

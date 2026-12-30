@@ -238,6 +238,9 @@ get_process_name()
         dhd)
             echo "dhd${radio}_dpc";
             ;;
+        dhd-rxf)
+            echo "dhd${radio}_rxf";
+            ;;
         wfd)
             echo "wfd${radio}-thrd";
             ;;
@@ -282,16 +285,19 @@ get_process_name()
 getIntrNum()
 {
   local int_name=$1
-  local hndler
+  local hndler interrupt_line msi_core
 
-  # BusyBox [[ does not implement Bash prefix matching. The brackets
-  # in a Crossbow socket name are literal. Never guess at shared IRQs.
+  [ -n "$int_name" ] || return 1
+
+  # BusyBox ash does not support [[. The brackets in a Crossbow socket
+  # name are literal. Never guess at shared IRQs or duplicate matches.
+  # archer_gpl.c registers IRQ names as crossbow_socket[N]:<hwirq>.
   case "$WL_AFFINITY_MODEL:$int_name" in
-    BT10:crossbow_socket\[[0-3]\])
+    BT10:crossbow_socket\[[0-4]\])
       awk -v name="$int_name" '
         $1 ~ /^[0-9]+:$/ {
           shared = gsub(/,/, " ")
-          for (i = 2; i <= NF; i++) if ($i == name) {
+          for (i = 2; i <= NF; i++) if ($i == name || (index($i, name ":") == 1 && substr($i, length(name) + 2) ~ /^[0-9]+$/)) {
             count++
             irq = $1
             sub(/:$/, "", irq)
@@ -304,31 +310,132 @@ getIntrNum()
       ;;
   esac
 
-  if [ -z "$2" ]; then
-    hndler="wl"
-  else
-    hndler=$2
-  fi
+  case "$int_name" in
+    crossbow*)
+      hndler=""
+      ;;
+    *)
+      if [ -z "$2" ]; then
+        hndler="wl"
+      else
+        hndler=$2
+      fi
+      ;;
+  esac
 
-  if [[ "$int_name" == "crossbow"* ]]; then
-      local interrupt_line=`cat /proc/interrupts |grep -F "$int_name"`
-  else
-      local interrupt_line=`cat /proc/interrupts |grep $int_name |grep $hndler`
-  fi
+  interrupt_line=$(awk -v name="$int_name" -v hndler="$hndler" '
+    $1 ~ /^[0-9]+:$/ {
+      orig = $0
+      desc = $0
+      sub(/^[[:space:]]*[0-9]+:[[:space:]]*/, "", desc)
+      while (desc ~ /^[0-9]+[[:space:]]+/)
+        sub(/^[0-9]+[[:space:]]+/, "", desc)
+      if (!sub(/^[^[:space:]]+[[:space:]]+/, "", desc))
+        next
+      if (desc ~ /^[0-9]+[[:space:]]+/)
+        sub(/^[0-9]+[[:space:]]+/, "", desc)
+      else if (desc ~ /^[0-9]+$/)
+        next
+      if (desc ~ /^(Level|Edge)(-[^[:space:]]+)?[[:space:]]+/)
+        sub(/^(Level|Edge)(-[^[:space:]]+)?[[:space:]]+/, "", desc)
+      else if (desc ~ /^(Level|Edge)(-[^[:space:]]+)?$/)
+        next
+      sub(/[[:space:]]+$/, "", desc)
+      if (desc == "")
+        next
+
+      # Strip at most one Broadcom PCIe single-driver prefix (e.g.
+      # "dhdpcie:0002:01:00.0, wl0" or "wlpcie:0000:01:00.0,wl1").
+      # Any remaining comma indicates a genuinely shared IRQ line.
+      dev = desc
+      sub(/^(dhdpcie|wlpcie):[^,[:space:]]+,[[:space:]]*/, "", dev)
+      has_comma = (index(dev, ",") > 0)
+      matched = 0
+      n = split(dev, items, ",")
+      for (i = 1; i <= n; i++) {
+        tok = items[i]
+        sub(/^[[:space:]]+/, "", tok)
+        sub(/[[:space:]]+$/, "", tok)
+        if (tok == name ||
+            (index(tok, name ":") == 1 && substr(tok, length(name) + 2) ~ /^[0-9]+$/) ||
+            (hndler != "" && tok == hndler ":" name)) {
+          matched = 1
+          break
+        }
+      }
+      if (matched && (hndler == "" || index(desc, hndler) > 0)) {
+        count++
+        line = orig
+        if (has_comma)
+          ambiguous = 1
+      }
+    }
+    END { if (count == 1 && !ambiguous) print line; else exit 1 }
+  ' /proc/interrupts) || return 1
 
   # Check if interrupt is PCIe MSI interrupt
   # contains "msi_pcie:"X string, where [X] is msi core
-  local msi_interrupt_line=`echo $interrupt_line | grep "msi_pcie:" | sed -r -e 's/[ ]+/ /g'`
-  if [ ! -z "$msi_interrupt_line" ]; then
-    # get the msi core
-    msi_core=$(getStrByPos "$(getStrByPos "${msi_interrupt_line}" ":" 3)" " " 1)
-    # get the parent msi core interrupt
-    local interrupt_line=`cat /proc/interrupts |grep "msi_pcie:$msi_core"`
+  msi_core=$(printf '%s\n' "$interrupt_line" | awk '
+    {
+      for (i = 2; i <= NF; i++) {
+        if (index($i, "msi_pcie:") == 1) {
+          c = substr($i, 10)
+          if (c ~ /^[0-9]+$/) { print c; exit }
+        }
+      }
+    }
+  ')
+  if [ -n "$msi_core" ]; then
+    # get the parent msi core interrupt; allow same-controller PCIe companions
+    # (bcm963xx-pcie, bcm-pcie, pcie_errlog, brcm-pcie*, <hex>.pcie*) while rejecting foreign devices.
+    interrupt_line=$(awk -v target="msi_pcie:$msi_core" '
+      $1 ~ /^[0-9]+:$/ {
+        orig = $0
+        desc = $0
+        sub(/^[[:space:]]*[0-9]+:[[:space:]]*/, "", desc)
+        while (desc ~ /^[0-9]+[[:space:]]+/)
+          sub(/^[0-9]+[[:space:]]+/, "", desc)
+        if (!sub(/^[^[:space:]]+[[:space:]]+/, "", desc))
+          next
+        if (desc ~ /^[0-9]+[[:space:]]+/)
+          sub(/^[0-9]+[[:space:]]+/, "", desc)
+        else if (desc ~ /^[0-9]+$/)
+          next
+        if (desc ~ /^(Level|Edge)(-[^[:space:]]+)?[[:space:]]+/)
+          sub(/^(Level|Edge)(-[^[:space:]]+)?[[:space:]]+/, "", desc)
+        else if (desc ~ /^(Level|Edge)(-[^[:space:]]+)?$/)
+          next
+        sub(/[[:space:]]+$/, "", desc)
+        if (desc == "")
+          next
+
+        hits = 0
+        foreign = 0
+        n = split(desc, items, ",")
+        for (i = 1; i <= n; i++) {
+          tok = items[i]
+          sub(/^[[:space:]]+/, "", tok)
+          sub(/[[:space:]]+$/, "", tok)
+          if (tok == target ||
+              (index(tok, target ":") == 1 && substr(tok, length(target) + 2) ~ /^[0-9]+$/)) {
+            hits++
+          } else if (tok !~ /^(bcm963xx-pcie([.:_-][0-9A-Za-z._-]+)?|bcm-pcie([.:_-][0-9A-Za-z._-]+)?|pcie_errlog([.:_-][0-9A-Za-z._-]+)?|brcm-pcie[^[:space:],]*|[0-9a-fA-F]+\.pcie([0-9]+)?)$/) {
+            foreign = 1
+          }
+        }
+        if (hits > 0) {
+          count++
+          line = orig
+          if (hits > 1 || foreign)
+            ambiguous = 1
+        }
+      }
+      END { if (count == 1 && !ambiguous) print line; else exit 1 }
+    ' /proc/interrupts) || return 1
   fi
 
-  if [ ! -z "$interrupt_line" ]; then
-      interrupt=$(getStrByPos "${interrupt_line}" ":" 1)
-      echo $(trim $interrupt);
+  if [ -n "$interrupt_line" ]; then
+      printf '%s\n' "$interrupt_line" | awk '$1 ~ /^[0-9]+:$/ { sub(/:$/, "", $1); print $1 }'
   fi
 }
 
@@ -446,7 +553,10 @@ setProcAffinity() {
     local affinity=$4
     # BT10 BusyBox taskset accepts decimal masks (including 10) directly.
     if [ "$WL_AFFINITY_MODEL" != BT10 ]; then
-        [[ $4 =~ ^[0-9]+$ ]] && affinity=`printf \%x $4`
+        case "$4" in
+            ''|*[!0-9]*) ;;
+            *) affinity=$(printf '%x' "$4") ;;
+        esac
     fi
     echo "set $proc_name $pid to aff:$affinity"
     echo ""
@@ -1251,17 +1361,38 @@ set_default_affinity_Archer_NRCPUS4()
     fi
 }
 
+# BT10 4-core conflict-free topology (high-weight CFS, zero RT yield() throttling):
+#   CPU0 (1): ENET (bcmsw_rx nice -14 / skb_free_task nice -15 / bcmsw_recycle) + xbow_*_stq (nice -10) + system control (0 Wi-Fi IRQ)
+#   CPU1 (2): wl0 (6 GHz DHD MSI) + crossbow_socket[0] + xbow_wlan_0_fwq (nice -12) / dhd0_rxf (nice -10)
+#   CPU2 (4): wl1 (5 GHz wlpcie) + crossbow_socket[1] + wl1-kthrd (nice -12) / wl1-scheduler (nice -10) / wl1-avs (nice -5) / xbow_wlan_1_fwq (nice -12)
+#   CPU3 (8): wl2 (2.4 GHz wlpcie) + crossbow_socket[2..4] + wl2-kthrd (nice -12) / wl2-scheduler (nice -10) / wl2-avs (nice -5) / xbow_wlan_2_fwq (nice -12)
+bt10_radio_cpu()
+{
+    if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
+        case "$1" in
+            0) echo 1 ;;
+            1) echo 2 ;;
+            2) echo 3 ;;
+            3|4) echo 3 ;;
+            *) echo $(( ($1 % NUM_PROCESSOR) )) ;;
+        esac
+    else
+        echo $(( ($1 % NUM_PROCESSOR) + 1 ))
+    fi
+}
+
 set_xBow_socket_affinity()
 {
     echo "wlaffinity: delayed affinity operation"
     if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
-        # Each socket registers independently. Keep the original CPU map,
-        # leave configured masks alone and retry only missing IRQs.
+        # Each socket registers independently. Apply the conflict-free BT10
+        # 4-core CPU map, leave configured NVRAM masks alone and retry only
+        # missing radio IRQs before pinning GDX [4] (and unused [3]) to CPU3.
         local pending="$WL_INTF_LIST" retry radio cpu name mask rc elapsed=0 failed=0
         while [ -n "$pending" ]; do
             retry=""
             for radio in $pending; do
-                cpu=$((radio + 1))
+                cpu=$(bt10_radio_cpu "$radio")
                 [ "$cpu" -lt "$NUM_PROCESSOR" ] || continue
                 name=$(get_interrupt_nv_name xbow_socket "$radio")
                 mask=$(nvram kget "$name")
@@ -1275,16 +1406,30 @@ set_xBow_socket_affinity()
                     *) failed=1 ;;
                 esac
             done
-            [ -n "$retry" ] || return "$failed"
+            [ -n "$retry" ] || break
             if [ "$elapsed" -ge 60 ]; then
                 echo "wlaffinity: unresolved Crossbow radios:$retry" >&2
-                return 1
+                failed=1
+                break
             fi
             pending=$retry
             sleep 1 || return 1
             elapsed=$((elapsed + 1))
         done
-        return 0
+        if [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
+            for radio in 3 4; do
+                cpu=$(bt10_radio_cpu "$radio")
+                [ "$cpu" -lt "$NUM_PROCESSOR" ] || continue
+                name=$(get_interrupt_nv_name xbow_socket "$radio")
+                mask=$(nvram kget "$name")
+                [ -z "$mask" ] || continue
+                name=$(get_interrupt_name xbow_socket "$radio")
+                if getIntrNum "$name" >/dev/null 2>&1; then
+                    setIntrAffinity "$name" "$((1 << cpu))" || failed=1
+                fi
+            done
+        fi
+        return "$failed"
     fi
     # wait 60 seconds for bcm_enet to load and run a worklet that makes
     # archer register the crossbow_socket irq with the kernel
@@ -1327,7 +1472,12 @@ extra_cpu_for_xBow()
 {
 	is_dhd_radio=$(isDHDRadio 0)
 
-	if [ $is_dhd_radio -eq 1 ]; then
+	if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ] && [ "$is_dhd_radio" -eq 1 ]; then
+		# Keep 5 GHz xbow_wlan_1_fwq strictly on CPU2 (4) so high-OBSS
+		# 5 GHz bursts never spill into the dedicated 6 GHz CPU1 (2).
+		extra_cpu_affinity=4 # cpu 2 only
+		xbow_fwq_unit=1
+	elif [ $is_dhd_radio -eq 1 ]; then
 		extra_cpu_affinity=6 # cpu 1 + cpu 2
 		xbow_fwq_unit=1
 	else
@@ -1342,6 +1492,63 @@ extra_cpu_for_xBow()
 	if [ $proc_pid -gt 0 ]; then
 		setProcAffinity "" $proc_name $proc_pid $extra_cpu_affinity
 	fi
+}
+
+bt10_set_wifi_rps()
+{
+    local net_path dev suf rps_mask rps_file
+
+    for net_path in /sys/class/net/*; do
+        [ -e "$net_path" ] || continue
+        dev=${net_path##*/}
+        [ "${#dev}" -ge 3 ] && [ "${#dev}" -le 15 ] || continue
+        rps_mask=""
+        case "$dev" in
+            wl0|wl1|wl2) rps_mask=0 ;;
+            wl0.*|wl1.*|wl2.*)
+                suf="${dev#*.}"
+                case "$suf" in
+                    ''|*[!0-9]*) continue ;;
+                esac
+                rps_mask=0
+                ;;
+            wds0.*|wds1.*|wds2.*)
+                suf="${dev#*.}"
+                case "$suf" in
+                    ''|.*|*.|*..*|*[!0-9.]*) continue ;;
+                esac
+                rps_mask=0
+                ;;
+            *) continue ;;
+        esac
+        [ -n "$rps_mask" ] || continue
+        for rps_file in "$net_path"/queues/rx-*/rps_cpus; do
+            if [ -w "$rps_file" ]; then
+                echo "$rps_mask" > "$rps_file" 2>/dev/null || true
+            fi
+        done
+    done
+}
+
+bt10_set_cfs_nice()
+{
+    local pids="$1"
+    local nice_val="$2"
+    local pid
+    for pid in $pids; do
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        [ "$pid" -gt 1 ] 2>/dev/null || continue
+        if type chrt >/dev/null 2>&1; then
+            chrt -o -p 0 "$pid" >/dev/null 2>&1 || true
+        fi
+        # BusyBox renice -n is a relative increment (would accumulate);
+        # pass absolute priority "$nice_val" -p so repeated calls stay idempotent.
+        if type renice >/dev/null 2>&1; then
+            renice "$nice_val" -p "$pid" >/dev/null 2>&1 || true
+        fi
+    done
 }
 
 # All SDK housekeeping processes:                      CPU0
@@ -1370,7 +1577,7 @@ set_default_affinity_priority_xBow()
     # Affine WiFi Radio interface specific processes and interrupts
     for radio in $WL_INTF_LIST
     do
-        cpu=$((radio%NUM_PROCESSOR + 1))
+        cpu=$(bt10_radio_cpu "$radio")
 
         # /* bind WLAN processes to CPU{x} */
         affinity=$((1 << cpu))
@@ -1381,9 +1588,30 @@ set_default_affinity_priority_xBow()
             proc_pid=$(getPidByName $proc_name);
             if [ $proc_pid -gt 0 ]; then
                 setProcAffinity "" $proc_name $proc_pid $affinity
-                setProcPriority "" $proc_name $proc_pid $priority
+                if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
+                    case "$ctl_item" in
+                        wl) bt10_set_cfs_nice "$proc_pid" -12 ;;
+                        wl-scheduler) bt10_set_cfs_nice "$proc_pid" -10 ;;
+                        wl-avs) bt10_set_cfs_nice "$proc_pid" -5 ;;
+                        *) setProcPriority "" $proc_name $proc_pid $priority ;;
+                    esac
+                else
+                    setProcPriority "" $proc_name $proc_pid $priority
+                fi
             fi
         done
+        if [ "$WL_AFFINITY_MODEL" = BT10 ]; then
+            proc_name=$(get_process_name "dhd-rxf" "$radio")
+            proc_pid=$(getPidByName "$proc_name")
+            if [ "${proc_pid:-0}" -le 0 ] && [ "$(isDHDRadio "$radio")" -eq 1 ]; then
+                proc_name="dhd_rxf"
+                proc_pid=$(getPidByName "$proc_name")
+            fi
+            if [ "${proc_pid:-0}" -gt 0 ]; then
+                setProcAffinity "" "$proc_name" "$proc_pid" "$affinity"
+                bt10_set_cfs_nice "$proc_pid" -10
+            fi
+        fi
 
         priority=1
         for ctl_item in $PLTDRV_PROC_CPU_LIST
@@ -1392,7 +1620,11 @@ set_default_affinity_priority_xBow()
             proc_pid=$(getPidByName $proc_name);
             if [ $proc_pid -gt 0 ]; then
                 setProcAffinity "" $proc_name $proc_pid $affinity
-                setProcPriority "" $proc_name $proc_pid $priority
+                if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "$ctl_item" = "xbow_fwq" ]; then
+                    bt10_set_cfs_nice "$proc_pid" -12
+                else
+                    setProcPriority "" $proc_name $proc_pid $priority
+                fi
             fi
         done
 
@@ -1404,7 +1636,11 @@ set_default_affinity_priority_xBow()
             proc_pid=$(getPidByName $proc_name);
             if [ $proc_pid -gt 0 ]; then
                 setProcAffinity "" $proc_name $proc_pid $cmn_affinity
-                setProcPriority "" $proc_name $proc_pid $priority
+                if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "$ctl_item" = "xbow_stq" ]; then
+                    bt10_set_cfs_nice "$proc_pid" -10
+                else
+                    setProcPriority "" $proc_name $proc_pid $priority
+                fi
             fi
         done
         # bind WLAN interrupts to CPU{x+1}
@@ -1417,7 +1653,7 @@ set_default_affinity_priority_xBow()
 
     for ctl_item in $PROC_LIST_COMMON
     do
-        if [ "$ctl_item" == "bcm_archer_us" ]; then
+        if [ "$ctl_item" = "bcm_archer_us" ]; then
             # exclude bcm_archer_us from default affinity setting
             continue
         fi
@@ -1430,6 +1666,10 @@ set_default_affinity_priority_xBow()
 
     if [ -n "$CROSSBOWFOL" -a -n "$CROSSBOWSPC" ]; then
 	    extra_cpu_for_xBow
+    fi
+
+    if [ "$WL_AFFINITY_MODEL" = BT10 ] && [ "${NUM_PROCESSOR:-0}" -ge 4 ]; then
+        bt10_set_wifi_rps
     fi
 
     # Set xbow_socket affinities but can't do it here, because these are

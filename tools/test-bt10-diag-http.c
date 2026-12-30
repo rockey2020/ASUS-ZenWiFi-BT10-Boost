@@ -59,9 +59,20 @@ static int do_ssl = 1, ssl_stream_fd = 19;
 static const char *source;
 static int fixture_peer(int fd, struct sockaddr *addr, socklen_t *len)
 {
-	struct sockaddr_in v = {0};
-	assert(fd == ssl_stream_fd && *len >= sizeof(v));
+	if (do_ssl) assert(fd == ssl_stream_fd);
+	else assert(fd >= 0);
 	if (!source) return -1;
+	if (strchr(source, ':')) {
+		struct sockaddr_in6 v6 = {0};
+		assert(*len >= sizeof(v6));
+		v6.sin6_family = AF_INET6;
+		assert(inet_pton(AF_INET6, source, &v6.sin6_addr) == 1);
+		memcpy(addr, &v6, sizeof(v6));
+		*len = sizeof(v6);
+		return 0;
+	}
+	struct sockaddr_in v = {0};
+	assert(*len >= sizeof(v));
 	v.sin_family = AF_INET;
 	assert(inet_pton(AF_INET, source, &v.sin_addr) == 1);
 	memcpy(addr, &v, sizeof(v));
@@ -92,8 +103,8 @@ static int launch(char *const argv[])
 	close(fd);
 	assert(!strcmp(argv[0], "/usr/sbin/bt10-diag") && !strcmp(argv[1], NODE));
 	assert(bt10_diag_job(argv[2]) && !argv[4]);
-	if (source && !strcmp(source,"192.168.8.10"))
-		assert(argv[3] && !strcmp(argv[3],source));
+	if (source && (!strcmp(source,"192.168.8.10") || !strcmp(source,"::ffff:192.168.8.10")))
+		assert(argv[3] && !strcmp(argv[3],"192.168.8.10"));
 	else
 		assert(!argv[3]);
 	assert(o && !strcmp(bt10_diag_str(o,"job"),argv[2]) &&
@@ -277,6 +288,210 @@ int main(void)
 	post(STATUS, query, "expired");
 	json_object_put(post(START, FORM, NULL));
 	assert(calls == 4);
-	puts("PASS diagnostic CGI origin/port/POST, session, node, job, lock race, atomic JSON, report size, privacy, expiry");
+
+	/* [2026.17] Client &req=<32hex> lockless idempotency, peer binding & strict validation */
+	{
+		const char *req1 = "abcdef0123456789abcdef0123456789";
+		const char *req2 = "11112222333344445555666677778888";
+		char start_enc[96], start_rev[96], start_alt[96], bad[128], adopted[33];
+		/* 69-byte %3A-encoded form (matches jQuery $.ajax({node, req}) wire format) */
+		snprintf(start_enc, sizeof(start_enc), "%s&req=%s", FORM, req1);
+		assert(strlen(start_enc) == 69);
+		snprintf(start_rev, sizeof(start_rev), "req=%s&%s", req1, FORM);
+		snprintf(start_alt, sizeof(start_alt), "%s&req=%s", ALT, req1);
+		/* Reject malformed, uppercase, short, duplicate, trailing-&, unknown keys */
+		snprintf(bad, sizeof(bad), "%s&req=", FORM); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=ABCDEF0123456789abcdef0123456789", FORM); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=abcdef0123456789", FORM); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=%s&req=%s", FORM, req1, req1); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=%s&%s", FORM, req1, ALT); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=%s&foo=bar", FORM, req1); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "%s&req=%s&", FORM, req1); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "&req=%s&%s", req1, FORM); post(START, bad, "invalid");
+		snprintf(bad, sizeof(bad), "req=%s", req1); post(START, bad, "invalid");
+		/* Failed _eval must not populate bt10_diag_last_req */
+		tick = 320; clients.reportStartTime[1] = 315; clients.reportStartTime[2] = 315;
+		source = "192.168.8.10";
+		fail = 1; post(START, start_enc, "unavailable"); fail = 0;
+		assert(calls == 5 && !bt10_diag_read());
+		/* Start with 69-byte node=...&req=... -> server-generated job != req1 */
+		o = post(START, start_enc, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), token) && strcmp(token, req1) != 0);
+		strcpy(adopted, token);
+		json_object_put(o);
+		/* Hold BT10_DIAG_LOCK to prove retry adoption is completely lockless */
+		fd = open(BT10_DIAG_LOCK, O_RDWR);
+		assert(fd >= 0 && !flock(fd, LOCK_EX|LOCK_NB));
+		/* Same peer + same node + same req (both param orders) -> adopts while "running" */
+		o = post(START, start_enc, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		o = post(START, start_rev, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		/* Legacy no-req start still gets "busy" while running/locked */
+		post(START, FORM, "busy");
+		/* Different peer IP or missing peer MUST NOT adopt -> "busy" while locked */
+		source = "192.168.8.11"; post(START, start_enc, "busy");
+		source = NULL; post(START, start_enc, "busy");
+		source = "192.168.8.10";
+		/* Different node with same req & peer MUST NOT adopt -> "busy" while locked */
+		post(START, start_alt, "busy");
+		/* Different req with same node & peer MUST NOT adopt -> "busy" while locked */
+		snprintf(bad, sizeof(bad), "%s&req=%s", FORM, req2);
+		post(START, bad, "busy");
+		/* Adopts seamlessly in "done" and "partial" states too (even while lock held) */
+		assert(bt10_diag_write(NODE, adopted, "done", 3, "CAP\nPEER state=done reason=ok\n", tick));
+		o = post(START, start_enc, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		assert(bt10_diag_write(NODE, adopted, "partial", 2, "CAP\nPEER state=partial reason=ok\n", tick));
+		o = post(START, start_enc, NULL);
+		assert(calls == 6 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		/* "error" state MUST NOT adopt -> once lock released, starts a fresh job */
+		assert(bt10_diag_write(NODE, adopted, "error", 1, NULL, tick));
+		close(fd);
+		o = post(START, start_enc, NULL);
+		assert(calls == 7 && strcmp(bt10_diag_str(o, "job"), adopted) != 0);
+		strcpy(adopted, token);
+		json_object_put(o);
+		/* Expired snapshot MUST NOT adopt -> starts a fresh job */
+		tick = 400; clients.reportStartTime[1] = 395;
+		o = post(START, start_enc, NULL);
+		assert(calls == 8 && strcmp(bt10_diag_str(o, "job"), adopted) != 0);
+		strcpy(adopted, token);
+		json_object_put(o);
+		/* Legacy no-req launch clears bt10_diag_last_req so stale req1 cannot adopt */
+		tick = 460; clients.reportStartTime[1] = 455;
+		o = post(START, FORM, NULL);
+		assert(calls == 9 && strcmp(bt10_diag_str(o, "job"), adopted) != 0);
+		json_object_put(o);
+		post(START, start_enc, "busy");
+		/* Peerless unit-test context (source == NULL on both start and retry) adopts cleanly,
+		 * while a subsequent LAN peer request cannot adopt a peerless cache entry. */
+		tick = 520; clients.reportStartTime[1] = 515;
+		source = NULL;
+		snprintf(bad, sizeof(bad), "%s&req=%s", FORM, req2);
+		o = post(START, bad, NULL);
+		assert(calls == 10);
+		strcpy(adopted, token);
+		json_object_put(o);
+		o = post(START, bad, NULL);
+		assert(calls == 10 && !strcmp(bt10_diag_str(o, "job"), adopted));
+		json_object_put(o);
+		source = "192.168.8.10";
+		post(START, bad, "busy");
+
+		/* [2026.17 R1-BE P2-1] Full-protocol raw socket peer isolation for &req= idempotency:
+		 * non-LAN VPN IPv4, native IPv6, LAN vs non-LAN isolation, and ::ffff: IPv4-mapped normalization. */
+		{
+			const char *req_vpn = "aaaa1111bbbb2222cccc3333dddd4444";
+			const char *req_v6  = "5555eeee6666ffff7777000088889999";
+			const char *req_v4m = "99998888777766665555444433332222";
+			const char *req_lan = "1234567890abcdef1234567890abcdef";
+			char form_vpn[96], form_v6[96], form_v4m[96], form_lan[96], peer_out[INET6_ADDRSTRLEN];
+
+			snprintf(form_vpn, sizeof(form_vpn), "%s&req=%s", FORM, req_vpn);
+			snprintf(form_v6,  sizeof(form_v6),  "%s&req=%s", FORM, req_v6);
+			snprintf(form_v4m, sizeof(form_v4m), "%s&req=%s", FORM, req_v4m);
+			snprintf(form_lan, sizeof(form_lan), "%s&req=%s", FORM, req_lan);
+
+			/* 1. Two distinct non-LAN VPN IPv4 peers (10.8.0.2 vs 10.8.0.3):
+			 *    cross-peer adoption MUST fail; same-peer retry MUST adopt; --peer stays NULL. */
+			tick = 580; clients.reportStartTime[1] = 575;
+			source = "10.8.0.2";
+			o = post(START, form_vpn, NULL);
+			assert(calls == 11 && !strcmp(bt10_diag_str(o, "job"), token));
+			strcpy(adopted, token);
+			json_object_put(o);
+			fd = open(BT10_DIAG_LOCK, O_RDWR);
+			assert(fd >= 0 && !flock(fd, LOCK_EX|LOCK_NB));
+			source = "10.8.0.3"; post(START, form_vpn, "busy");
+			source = "192.168.8.10"; post(START, form_vpn, "busy");
+			source = "2001:db8::1"; post(START, form_vpn, "busy");
+			source = NULL; post(START, form_vpn, "busy");
+			source = "10.8.0.2";
+			o = post(START, form_vpn, NULL);
+			assert(calls == 11 && !strcmp(bt10_diag_str(o, "job"), adopted));
+			json_object_put(o);
+			close(fd);
+
+			/* 2. Two distinct native IPv6 peers (2001:db8::1 vs 2001:db8::2):
+			 *    cross-peer adoption MUST fail; same-peer (even uncompressed) MUST adopt; --peer stays NULL. */
+			tick = 640; clients.reportStartTime[1] = 635;
+			source = "2001:db8::1";
+			o = post(START, form_v6, NULL);
+			assert(calls == 12 && !strcmp(bt10_diag_str(o, "job"), token));
+			strcpy(adopted, token);
+			json_object_put(o);
+			fd = open(BT10_DIAG_LOCK, O_RDWR);
+			assert(fd >= 0 && !flock(fd, LOCK_EX|LOCK_NB));
+			source = "2001:db8::2"; post(START, form_v6, "busy");
+			source = "10.8.0.2"; post(START, form_v6, "busy");
+			source = "192.168.8.10"; post(START, form_v6, "busy");
+			source = NULL; post(START, form_v6, "busy");
+			source = "2001:0db8:0000:0000::1";
+			o = post(START, form_v6, NULL);
+			assert(calls == 12 && !strcmp(bt10_diag_str(o, "job"), adopted));
+			json_object_put(o);
+			close(fd);
+
+			/* 3. Dual-stack IPv4 <-> ::ffff: IPv4-mapped equivalence (non-LAN 192.168.50.10 & LAN 192.168.8.10). */
+			tick = 700; clients.reportStartTime[1] = 695;
+			source = "192.168.50.10";
+			o = post(START, form_v4m, NULL);
+			assert(calls == 13 && !strcmp(bt10_diag_str(o, "job"), token));
+			strcpy(adopted, token);
+			json_object_put(o);
+			fd = open(BT10_DIAG_LOCK, O_RDWR);
+			assert(fd >= 0 && !flock(fd, LOCK_EX|LOCK_NB));
+			source = "::ffff:192.168.50.11"; post(START, form_v4m, "busy");
+			source = "::ffff:192.168.50.10";
+			o = post(START, form_v4m, NULL);
+			assert(calls == 13 && !strcmp(bt10_diag_str(o, "job"), adopted));
+			json_object_put(o);
+			close(fd);
+
+			tick = 760; clients.reportStartTime[1] = 755;
+			source = "::ffff:192.168.8.10";
+			o = post(START, form_lan, NULL);
+			assert(calls == 14 && !strcmp(bt10_diag_str(o, "job"), token));
+			strcpy(adopted, token);
+			json_object_put(o);
+			fd = open(BT10_DIAG_LOCK, O_RDWR);
+			assert(fd >= 0 && !flock(fd, LOCK_EX|LOCK_NB));
+			source = "192.168.8.11"; post(START, form_lan, "busy");
+			source = "192.168.8.10";
+			o = post(START, form_lan, NULL);
+			assert(calls == 14 && !strcmp(bt10_diag_str(o, "job"), adopted));
+			json_object_put(o);
+			close(fd);
+
+			/* 4. Non-socket stream (do_ssl=0 + fmemopen/tmpfile) explicit ip normalization path. */
+			do_ssl = 0;
+			source = NULL;
+			{
+				FILE *mem = fmemopen((void *)"x", 1, "r");
+				FILE *tf = tmpfile();
+				assert(mem && tf);
+				assert(bt10_diag_idemp_peer(mem, "10.8.0.2", peer_out) == 1 && !strcmp(peer_out, "10.8.0.2"));
+				assert(bt10_diag_idemp_peer(mem, "::ffff:192.168.50.10", peer_out) == 1 && !strcmp(peer_out, "192.168.50.10"));
+				assert(bt10_diag_idemp_peer(mem, "2001:0db8:0000::0001", peer_out) == 1 && !strcmp(peer_out, "2001:db8::1"));
+				assert(bt10_diag_idemp_peer(mem, NULL, peer_out) == 0 && peer_out[0] == '\0');
+				assert(bt10_diag_idemp_peer(mem, "", peer_out) == 0 && peer_out[0] == '\0');
+				assert(bt10_diag_idemp_peer(mem, "not-an-ip", peer_out) == 0 && peer_out[0] == '\0');
+				assert(bt10_diag_idemp_peer(tf, "::ffff:10.8.0.9", peer_out) == 1 && !strcmp(peer_out, "10.8.0.9"));
+				source = "10.8.0.7";
+				assert(bt10_diag_idemp_peer(tf, "1.2.3.4", peer_out) == 1 && !strcmp(peer_out, "10.8.0.7"));
+				source = "2001:0db8::2";
+				assert(bt10_diag_idemp_peer(tf, "1.2.3.4", peer_out) == 1 && !strcmp(peer_out, "2001:db8::2"));
+				assert(!fclose(mem) && !fclose(tf));
+			}
+			do_ssl = 1;
+			source = "192.168.8.10";
+		}
+	}
+	puts("PASS diagnostic CGI origin/port/POST, session, node, job, lock race, atomic JSON, report size, privacy, expiry, and &req full-protocol peer-bound idempotency");
 	return 0;
 }

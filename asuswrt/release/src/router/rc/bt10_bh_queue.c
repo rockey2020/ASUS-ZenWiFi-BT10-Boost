@@ -72,18 +72,25 @@ static void init(struct request *r, unsigned index, int type, unsigned parent,
 /* Builders below use fixed-size attributes only. */
 static struct rtattr *put(struct request *r, unsigned type, const void *p, unsigned n)
 {
-	struct rtattr *a = (void *)((char *)r + r->h.nlmsg_len);
+	unsigned off = r->h.nlmsg_len;
+	if (off > sizeof(*r) - RTA_SPACE(0) || RTA_SPACE(n) > sizeof(*r) - off)
+		return NULL;
+	struct rtattr *a = (void *)((char *)r + off);
 	a->rta_type = type;
 	a->rta_len = RTA_LENGTH(n);
 	if (n)
 		memcpy(RTA_DATA(a), p, n);
-	r->h.nlmsg_len += RTA_SPACE(n);
+	r->h.nlmsg_len = off + RTA_SPACE(n);
 	return a;
 }
 
 static void end_nest(struct request *r, struct rtattr *a)
 {
-	a->rta_len = (char *)r + r->h.nlmsg_len - (char *)a;
+	if (!a)
+		return;
+	unsigned off = (unsigned)((char *)a - (char *)r);
+	if (off <= sizeof(*r) - sizeof(*a))
+		((struct rtattr *)((char *)r + off))->rta_len = (char *)r + r->h.nlmsg_len - (char *)a;
 }
 
 static const struct rtattr *find_attr(const void *p, int len, unsigned type)
@@ -124,6 +131,17 @@ static int counters(const struct rtattr *stats, struct bh_qstat *out)
 static unsigned burst(unsigned bytes_sec)
 {
 	return ((uint64_t)(bytes_sec / 1000 + 1600) * 15625000U) / bytes_sec;
+}
+
+/* Scale HTB quantum at >= 2 Gbps (3028..4542) to reduce token-loop overhead
+ * on high-throughput Wi-Fi 7 backhauls while keeping fq_codel leaf at 1514. */
+static unsigned htb_quantum(unsigned rate_kbit)
+{
+	if (rate_kbit >= 5000000U)
+		return 4542U;
+	if (rate_kbit >= 2000000U)
+		return 3028U;
+	return QUANTUM;
 }
 
 static int matching_leaf(const struct rtattr *opts)
@@ -170,7 +188,8 @@ static int parse(struct view *v, const struct nlmsghdr *h)
 		    t->tcm_parent != TC_H_ROOT || t->tcm_info != (v->leaf ? LEAF_ID : 0) ||
 		    field(opts, TCA_HTB_PARMS, &c, sizeof(c)) ||
 		    !c.rate.rate || c.rate.rate % 125 || c.rate.rate != c.ceil.rate ||
-		    c.level || c.prio || c.quantum != QUANTUM || c.rate.overhead ||
+		    c.level || c.prio || c.quantum != htb_quantum(c.rate.rate / 125) ||
+		    c.rate.overhead ||
 		    c.ceil.overhead || c.rate.mpu || c.ceil.mpu ||
 		    c.buffer != burst(c.rate.rate) || c.cbuffer != c.buffer)
 			return -1;
@@ -234,15 +253,18 @@ static int64_t millis(void)
 static int exchange(struct request *r, struct view *v)
 {
 	struct sockaddr_nl peer = { .nl_family = AF_NETLINK };
-	struct pollfd p = { .events = POLLIN };
-	union { struct nlmsghdr align; char data[32768]; } buf;
+	struct pollfd p = { .fd = -1, .events = POLLIN };
+	union { struct nlmsghdr align; char data[32768]; } *buf = NULL;
 	int64_t start = millis();
 	int rc = -1;
 	if (start < 0)
 		return -1;
+	buf = malloc(sizeof(*buf));
+	if (!buf)
+		return -1;
 	p.fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
 	if (p.fd < 0)
-		return -1;
+		goto out;
 	if (sendto(p.fd, r, r->h.nlmsg_len, 0, (struct sockaddr *)&peer, sizeof(peer))
 	    != (ssize_t)r->h.nlmsg_len)
 		goto out;
@@ -258,10 +280,10 @@ static int exchange(struct request *r, struct view *v)
 			continue;
 		if (wait != 1 || p.revents != POLLIN)
 			break;
-		n = recvfrom(p.fd, buf.data, sizeof(buf.data), MSG_TRUNC, (struct sockaddr *)&peer, &size);
-		if (n <= 0 || (unsigned)n > sizeof(buf.data) || size != sizeof(peer) || peer.nl_pid)
+		n = recvfrom(p.fd, buf->data, sizeof(buf->data), MSG_TRUNC, (struct sockaddr *)&peer, &size);
+		if (n <= 0 || (unsigned)n > sizeof(buf->data) || size != sizeof(peer) || peer.nl_pid)
 			break;
-		for (h = &buf.align; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+		for (h = &buf->align; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
 			if (h->nlmsg_seq != r->h.nlmsg_seq || (h->nlmsg_flags & NLM_F_DUMP_INTR))
 				goto out;
 			if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
@@ -281,7 +303,9 @@ static int exchange(struct request *r, struct view *v)
 			break;
 	}
 out:
-	close(p.fd);
+	if (p.fd >= 0)
+		close(p.fd);
+	free(buf);
 	return rc;
 }
 #else
@@ -358,7 +382,7 @@ static int class_op(unsigned index, unsigned rate, int add)
 	struct tc_htb_opt c = { 0 };
 	/* An explicit quantum overrides the r2q calculation. This leaves a
 	 * per-installation tag in the root, even across a daemon crash. */
-	c.quantum = QUANTUM;
+	c.quantum = htb_quantum(rate);
 	c.rate.rate = c.ceil.rate = rate * 125;
 	c.rate.linklayer = c.ceil.linklayer = TC_LINKLAYER_ETHERNET;
 	c.buffer = c.cbuffer = burst(c.rate.rate);

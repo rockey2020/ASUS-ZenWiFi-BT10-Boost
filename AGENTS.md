@@ -22,7 +22,7 @@
 
 ## 2. 其他跨平台仓库注意事项
 
-- **构建目录需区分大小写且面向 Linux x86_64**：不要将不区分大小写的宿主机挂载目录直接作为固件构建目录；`tools/prepare-bt10.sh` 从 `HEAD` 检出构建副本，未提交改动不会进入构建。
+- **构建目录需区分大小写且面向 Linux 环境**：不要将不区分大小写的宿主机挂载目录直接作为固件构建目录；日常确定性构建请使用 `tools/bt10-fast-build.sh`（在 Linux Docker 容器 `bt10-builder:local` 内以只读挂载宿主机仓库、隔离可变构建态，默认 `--source head`，可选 `--source worktree`）；离线完整 SDK 副本脚本 `tools/prepare-bt10.sh` 从 `HEAD` 检出，未提交改动不会进入构建。
 - **换行符（LF）**：Shell 脚本、Makefile、C/H 源码及配置保持 `LF`，避免引入 `CRLF`。
 - **文件权限位**：不要误提交整批无意义的权限位变更，也不要破坏脚本原有的可执行权限。
 - **符号链接与空目录**：`asuswrt/` 中存在大量符号链接及 `tools/asus-empty-dirs.txt` 记录的空目录，不要将其替换为普通文件或随意删除。

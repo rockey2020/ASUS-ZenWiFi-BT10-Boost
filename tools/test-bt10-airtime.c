@@ -1,11 +1,14 @@
 /* No radio access. Verify sampling without resetting the driver's counters. */
 #include <assert.h>
+#define BT10_BHD_TEST 1
 #include "../asuswrt/release/src/router/rc/bt10_bh_topology.c"
 static mac_t peers[2] = {{{2,1,2,3,4,5}},{{2,1,2,3,4,6}}};
 static int calls[2], bad, tick;
 char *nvram_get(const char *key) { (void)key; return NULL; }
 int wl_ioctl(char *d, int op, void *out, int len)
 { (void)d; (void)op; (void)out; (void)len; return -1; }
+int wl_iovar_getint(char *d, char *k, int *v)
+{ (void)d; (void)k; (void)v; return -1; }
 int wl_iovar_getbuf(char *dev, char *key, void *arg, int len, void *buf, int cap)
 {
 	int u = unit(dev);
@@ -69,10 +72,39 @@ int main(void)
 	t=b; t.when+=7; assert(air_delta(&a,&t,&air_us)==-1);
 	a.mask=b.mask=1;
 	assert(air_delta(&a,&b,&air_us)==1 && air_us==1500000);
+	/* 32-bit unsigned wraparound across UINT32_MAX (71.6 min boundary). */
+	{
+		struct bh_air_sample wa = a, wb = b;
+		wa.mask = wb.mask = 3;
+		wa.count[0].time_delta = 0xfff00000u;
+		wb.count[0].time_delta = 0xfff00000u + 2000000u; /* wraps past UINT32_MAX */
+		wa.count[0].airtime = 0xfff80000u;
+		wb.count[0].airtime = 0xfff80000u + 1500000u;
+		wa.count[0].acked = 0xfffffe00u;
+		wb.count[0].acked = 0xfffffe00u + 1000u;
+		wa.count[0].retry = 0xffffff9cu;
+		wb.count[0].retry = 0xffffff9cu + 200u;
+		wa.count[0].retry_drop = 0xfffffff0u;
+		wb.count[0].retry_drop = 0xfffffff0u + 25u;
+		assert(air_delta(&wa, &wb, &air_us) == 1 && air_us == 1800000);
+		/* Wrap directly onto 0. */
+		wa.count[0].time_delta = (uint32_t)(0u - 2000000u);
+		wb.count[0].time_delta = 0u;
+		wa.count[0].airtime = (uint32_t)(0u - 1500000u);
+		wb.count[0].airtime = 0u;
+		assert(air_delta(&wa, &wb, &air_us) == 1 && air_us == 1800000);
+		/* True backwards rollback must still be rejected. */
+		t = wb; t.count[0].time_delta = wa.count[0].time_delta - 1000u;
+		assert(air_delta(&wa, &t, &air_us) == -1);
+		t = wb; t.count[0].retry = wa.count[0].retry - 10u;
+		assert(air_delta(&wa, &t, &air_us) == -1);
+		t = wb; t.count[0].retry_drop = wa.count[0].retry_drop - 5u;
+		assert(air_delta(&wa, &t, &air_us) == -1);
+	}
 	for (bad=1;bad<=5;bad++) {
 		air_table[0].status=0;
 		assert(!air_fetch(0,s.wl[0].dev,peers,&x));
 	}
-	puts("PASS read-only bs_data v2, cache, MLO weighting, counters, bounds and identity");
+	puts("PASS read-only bs_data v2, cache, MLO weighting, counters, uint32 wrap, bounds and identity");
 	return 0;
 }

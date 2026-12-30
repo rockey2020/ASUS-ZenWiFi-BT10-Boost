@@ -312,9 +312,9 @@ endif
 ifeq ($(BUILD_NAME),BT10)
 	# The ASUS dictionary tools discard non-ASCII text. Escape only the staging copies.
 	perl -CSD -pi -e 's/([^\x00-\x7f])/sprintf("&#%d;",ord($$1))/ge' $(INSTALLDIR)/www/Advanced_SingBox.asp
-	perl -CSD -pi -e 's/([^\x00-\x7f])/sprintf("\\u%04x",ord($$1))/ge' $(INSTALLDIR)/www/js/singbox.js $(INSTALLDIR)/www/js/bt10-adguard.js
+	perl -CSD -pi -e 's/^\x{feff}//; s/([^\x00-\x7f])/sprintf("\\u%04x",ord($$1))/ge' $(INSTALLDIR)/www/js/singbox.js $(INSTALLDIR)/www/js/bt10-adguard.js $(INSTALLDIR)/www/js/bt10-wireless-diag.js $(INSTALLDIR)/www/require/menuTrees/menuTree.js $(INSTALLDIR)/www/aimesh/aimesh_topology.html
 else
-	cd $(INSTALLDIR)/www && rm -f Advanced_SingBox.asp js/singbox.js css/singbox.css js/bt10-adguard.js
+	cd $(INSTALLDIR)/www && rm -f Advanced_SingBox.asp js/singbox.js css/singbox.css js/bt10-adguard.js Main_WirelessDiag_Content.asp js/bt10-wireless-diag.js
 endif
 
 ifeq ($(RTCONFIG_AUTODICT), y)

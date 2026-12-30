@@ -37,6 +37,12 @@
 #include <time.h>
 #include <sys/time.h>
 #include <sys/reboot.h>
+#ifdef BT10
+#include <sys/klog.h>
+#include <sys/file.h>
+#include <sys/shm.h>
+#include <sys/sysinfo.h>
+#endif
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -143,6 +149,9 @@ int mkdir_if_none(const char *path)
 #include <amas_lib.h>
 int init_x_Setting = -1;
 void start_amas_lldpd(void);
+#endif
+#ifdef BT10
+#include "bt10_mumimo_sync.h"
 #endif
 
 #ifdef RTCONFIG_AMAS_WGN
@@ -1603,6 +1612,10 @@ void start_dnsmasq(void)
 	if(sdn_idx != ALL_SDN && sdn_idx != LAN_IN_SDN_IDX)	//handle one sdn
 	{
 		handle_sdn_feature(sdn_idx, SDN_FEATURE_DNSMASQ, RC_SERVICE_STOP | RC_SERVICE_START);
+#ifdef BT10
+		if (adguard)
+			bt10_sync_wan_dns_file(0);
+#endif
 		return;
 	}
 	else
@@ -1636,9 +1649,10 @@ void start_dnsmasq(void)
 	write_etc_hosts();
 
 #ifdef BT10
-	if (adguard)
+	if (adguard) {
+		bt10_sync_wan_dns_file(0);
 		start_bt10_adguard();
-	else
+	} else
 		stop_bt10_adguard();
 #endif
 #ifdef RTCONFIG_REDIRECT_DNAME
@@ -5914,6 +5928,47 @@ reload_syslogd(void)
 		kill_pidfile_s("/var/run/syslogd.pid", SIGHUP);
 }
 
+#ifdef BT10
+static int bt10_read_printk_console_level(void)
+{
+	char buf[32];
+	int cur = -1;
+
+	if (f_read_string("/proc/sys/kernel/printk", buf, sizeof(buf)) > 0 &&
+	    sscanf(buf, "%d", &cur) == 1 && cur >= 0 && cur <= 8)
+		return cur;
+	return -1;
+}
+
+static int bt10_effective_console_loglevel(int cur_override)
+{
+	int level = nvram_get_int("console_loglevel");
+	int cur;
+
+	if (access("/tmp/bt10_uart_debug", F_OK) == 0)
+		return level;
+	if (level <= 0 || level > 4)
+		level = 4;
+	cur = (cur_override >= 0) ? cur_override : bt10_read_printk_console_level();
+	if (cur >= 1 && cur <= 3 && cur < level)
+		return cur;
+	return level;
+}
+
+static void bt10_clamp_console_loglevel(int cur_override)
+{
+	int level;
+	char buf[8];
+
+	if (access("/tmp/bt10_uart_debug", F_OK) == 0)
+		return;
+	level = bt10_effective_console_loglevel(cur_override);
+	klogctl(8, NULL, level);
+	snprintf(buf, sizeof(buf), "%d\n", level);
+	f_write_string("/proc/sys/kernel/printk", buf, 0, 0);
+}
+#endif
+
 int
 start_klogd(void)
 {
@@ -5922,22 +5977,46 @@ start_klogd(void)
 		NULL, NULL,				/* -c console_loglevel */
 		NULL
 	};
+#ifdef BT10
+	char level_buf[8];
+	int cur_level = bt10_read_printk_console_level();
+	int ret;
+#endif
 
 	for (argc = 0; klogd_argv[argc]; argc++);
 
+#ifdef BT10
+	if (access("/tmp/bt10_uart_debug", F_OK) != 0) {
+		snprintf(level_buf, sizeof(level_buf), "%d", bt10_effective_console_loglevel(cur_level));
+		klogd_argv[argc++] = "-c";
+		klogd_argv[argc++] = level_buf;
+	} else
+#endif
 	if (nvram_invmatch("console_loglevel", "")) {
 		klogd_argv[argc++] = "-c";
 		klogd_argv[argc++] = nvram_safe_get("console_loglevel");
 	}
 
+#ifdef BT10
+	ret = _eval(klogd_argv, NULL, 0, NULL);
+	bt10_clamp_console_loglevel(cur_level);
+	return ret;
+#else
 	return _eval(klogd_argv, NULL, 0, NULL);
+#endif
 }
 
 void
 stop_klogd(void)
 {
+#ifdef BT10
+	int prev_level = bt10_read_printk_console_level();
+#endif
 	if (pids("klogd"))
 		killall_tk("klogd");
+#ifdef BT10
+	bt10_clamp_console_loglevel(prev_level);
+#endif
 }
 #endif
 
@@ -6348,6 +6427,80 @@ int no_need_acsd()
 	return 0;
 }
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
+static void bt10_acsd_guard_unit(int u)
+{
+	static const struct {
+		const char *suffix;
+		const char *want;
+	} rules[] = {
+		{ "acs_ignore_txfail", "1" },
+		{ "acs_cs_scan_timer", "0" },
+		{ "acs_ci_scan_timeout", "0" },
+		{ "acs_bgdfs_enab", "0" },
+		{ "acs_bgdfs_ahead", "0" },
+		{ "acs_boot_only", "1" },
+	};
+	char key[40];
+	unsigned i;
+
+	if (u < 0 || u >= MAX_NVPARSE)
+		return;
+	for (i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+		snprintf(key, sizeof(key), "wl%d_%s", u, rules[i].suffix);
+		if (!nvram_match(key, rules[i].want))
+			nvram_set(key, rules[i].want);
+	}
+}
+
+static void bt10_acsd_guard(void)
+{
+	char wl_buf[128], word[64], *next;
+	unsigned int seen = 0;
+	int count = 0;
+
+	if (restore_defaults_g || nvram_match("restore_defaults", "1") ||
+	    nvram_match("acsd_ctrl", "1"))
+		return;
+
+	strlcpy(wl_buf, nvram_safe_get("wl_ifnames"), sizeof(wl_buf));
+	foreach(word, wl_buf, next) {
+		int unit = -1, subunit = -1;
+		if (!strncmp(word, "wl", 2)) {
+			if (get_ifname_unit(word, &unit, &subunit) < 0)
+				continue;
+		} else {
+			int k;
+			for (k = 0; k < MAX_NVPARSE; k++) {
+				char ifk[24];
+				snprintf(ifk, sizeof(ifk), "wl%d_ifname", k);
+				if (nvram_match(ifk, word)) {
+					unit = k;
+					break;
+				}
+			}
+		}
+		if (unit < 0 || unit >= MAX_NVPARSE || unit >= 32)
+			continue;
+		if (seen & (1U << (unsigned)unit))
+			continue;
+		seen |= (1U << (unsigned)unit);
+		bt10_acsd_guard_unit(unit);
+		count++;
+	}
+
+	if (!count) {
+		int n = num_of_wl_if();
+		int u;
+		if (n > MAX_NVPARSE)
+			n = MAX_NVPARSE;
+		for (u = 0; u < n; u++)
+			bt10_acsd_guard_unit(u);
+	}
+}
+
+#endif
+
 int
 start_acsd()
 {
@@ -6359,6 +6512,10 @@ start_acsd()
 	char *acsd_argv[] = { "/usr/sbin/acsd", NULL };
 #endif
 	int pid;
+#endif
+
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_AX)
+	bt10_acsd_guard();
 #endif
 
 	if (no_need_acsd())
@@ -12886,6 +13043,86 @@ void check_bt10_diag(void)
 		_eval(argv, NULL, 0, &pid);
 }
 
+/* Lightweight CAP-side MU-MIMO sync trigger. Steady state with all online REs
+ * cached in /var/run/bt10-mumimo-sync.state performs 0 fork and 0 socket ops. */
+void check_bt10_mumimo_sync(int force)
+{
+	char spec[192];
+	struct bt10_mu_node *nodes = NULL;
+	int n_nodes, lock_fd, has_stale = 0;
+	pid_t pid;
+
+	if (restore_defaults_g || !bt10_mu_cap_eligible())
+		return;
+	if (!bt10_mu_build_cap_spec(spec, sizeof(spec)))
+		return;
+
+	nodes = calloc(CFG_CLIENT_NUM, sizeof(*nodes));
+	if (!nodes)
+		return;
+	n_nodes = bt10_mu_collect_online_res(nodes, CFG_CLIENT_NUM);
+	if (n_nodes < 0) {
+		free(nodes);
+		return;
+	}
+	if (n_nodes == 0) {
+		if (f_exists(BT10_MUMIMO_STATE_FILE)) {
+			lock_fd = open(BT10_MUMIMO_LOCK_FILE, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+			if (lock_fd >= 0) {
+				if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+					int cur_n = bt10_mu_collect_online_res(nodes, CFG_CLIENT_NUM);
+					if (cur_n == 0)
+						unlink(BT10_MUMIMO_STATE_FILE);
+				}
+				close(lock_fd);
+			}
+		}
+		free(nodes);
+		return;
+	}
+	if (!force && !f_exists(BT10_MUMIMO_DIRTY_FILE) &&
+	    !bt10_mu_state_needs_sync(spec, nodes, n_nodes, bt10_mu_mono_sec(), &has_stale)) {
+		if (has_stale) {
+			lock_fd = open(BT10_MUMIMO_LOCK_FILE, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+			if (lock_fd >= 0) {
+				if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+					int cur_n = bt10_mu_collect_online_res(nodes, CFG_CLIENT_NUM);
+					if (cur_n == 0)
+						unlink(BT10_MUMIMO_STATE_FILE);
+					else if (cur_n > 0)
+						bt10_mu_prune_state_under_lock(spec, nodes, cur_n);
+				}
+				close(lock_fd);
+			}
+		}
+		free(nodes);
+		return;
+	}
+	free(nodes);
+
+	if (force) {
+		int dfd = open(BT10_MUMIMO_DIRTY_FILE, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (dfd >= 0)
+			close(dfd);
+	}
+
+	lock_fd = open(BT10_MUMIMO_LOCK_FILE, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (lock_fd >= 0) {
+		int busy = flock(lock_fd, LOCK_EX | LOCK_NB) != 0;
+		close(lock_fd);
+		if (busy)
+			return;
+	}
+
+	if (force) {
+		char *argv[] = { "/usr/sbin/bt10-diag", "--sync-mumimo", "--force", NULL };
+		_eval(argv, NULL, 0, &pid);
+	} else {
+		char *argv[] = { "/usr/sbin/bt10-diag", "--sync-mumimo", NULL };
+		_eval(argv, NULL, 0, &pid);
+	}
+}
+
 /* The service owns only verified wireless egress queues on CAP and RE.
  * Keep the shutdown interlock across the watchdog's asynchronous checks. */
 void check_bt10_bh_qos(void)
@@ -12925,6 +13162,10 @@ void stop_bt10_bh_qos(void)
 int
 start_services(void)
 {
+#ifdef BT10
+	/* Demote Broadcom rtpolicy auto ALL RT-promoted threads to high-weight CFS. */
+	bt10_tune_rt_threads();
+#endif
 	if(nvram_match("no_service", "1")) {
 		start_telnetd();
 		return 0;
@@ -12967,6 +13208,9 @@ start_services(void)
 #ifdef CONFIG_BCMWL5
 	start_eapd();
 	start_acsd();
+#ifdef BT10
+	check_bt10_mumimo_sync(0);
+#endif
 	start_nas();
 #elif defined(RTCONFIG_RALINK) || defined(RTCONFIG_REALTEK)
 	start_8021x();
@@ -20268,6 +20512,9 @@ retry_wps_enr:
 
 		if(action & RC_SERVICE_START) 
 		{
+#if defined(BT10) && defined(RTCONFIG_MLO)
+			bt10_converge_bh_sta_policy();
+#endif
 			start_hapd_wpasupp(2);	// skip hostapd
 		}
 	}
@@ -20283,6 +20530,9 @@ retry_wps_enr:
 		if (action & RC_SERVICE_START) 
 		{
 			if (!nvram_match("hapd_enable", "0")) {
+#if defined(BT10) && defined(RTCONFIG_MLO)
+				bt10_converge_bh_sta_policy();
+#endif
 				start_hapd_wpasupp(0);
 			}
 		}
@@ -22294,6 +22544,9 @@ void start_amas_wlcconnect(void)
 
 	killall("amas_wlcconnect", SIGTERM);
 
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 	_eval(amas_wlcconnect_argv, NULL, 0, &pid);
 	nvram_set_int("amas_wlcconnect_service_ready", 1);
 #endif /* RTCONFIG_SW_HW_AUTH */
@@ -22375,6 +22628,9 @@ void start_amas_status(void)
 
 	killall("amas_status", SIGTERM);
 
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 	_eval(amas_status_argv, NULL, 0, &pid);
 	nvram_set_int("amas_status_service_ready", 1);
 #endif /* RTCONFIG_SW_HW_AUTH */
@@ -22457,6 +22713,9 @@ void start_amas_bhctrl(void)
 
 	killall("amas_bhctrl", SIGTERM);
 
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 	_eval(amas_bhctrl_argv, NULL, 0, &pid);
 	nvram_set_int("amas_bhctrl_service_ready", 1);
 #endif /* RTCONFIG_SW_HW_AUTH */

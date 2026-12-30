@@ -1,0 +1,3011 @@
+{
+  "schema_version": 1,
+  "target_firmware": "asus-2026.22",
+  "base_kernel": "4.19.294",
+  "sublevel_lock": 294,
+  "frozen_ko_count": 136,
+  "kpatch_tag": "bt10-2026.22-p161",
+  "bundle_sha256": "5936a86a4d095d3d9e7f26834a9eaa1464023c8eab8f6066fb33503c46e0bdd8",
+  "bundle_sha8": "5936a86a",
+  "counts": {
+    "tier1_lts": 150,
+    "tier1_post419": 7,
+    "tier1_fq": 2,
+    "tier0_cc": 2,
+    "total_patches": 161,
+    "tier0_sources": 2,
+    "unique_cves": 86
+  },
+  "invariants": {
+    "allow_headers": [
+      "include/uapi/linux/pkt_sched.h",
+      "include/net/tcp.h"
+    ],
+    "header_allowlist_by_patch_id": {
+      "T1-0302": [
+        "include/uapi/linux/pkt_sched.h"
+      ],
+      "T0-0401": [
+        "include/net/tcp.h"
+      ]
+    },
+    "kbuild_allowlist_by_patch_id": {
+      "T0-0402": [
+        "net/ipv4/Kconfig",
+        "net/ipv4/Makefile"
+      ]
+    },
+    "forbid_files": [
+      "Makefile",
+      "net/ipv4/tcp_bbr.c",
+      "net/sched/sch_cake.c"
+    ],
+    "forbid_makefile_sublevel_change": true,
+    "forbid_export_symbol_delta": true,
+    "forbid_existing_ko_source_change": true,
+    "forbid_m_module_prefixes": [
+      "net/netfilter/nf_tables",
+      "net/netfilter/nft_",
+      "net/netfilter/xt_HL.c",
+      "net/netfilter/xt_hl.c",
+      "net/ipv4/netfilter/ipt_TOS.c",
+      "net/ipv4/netfilter/ipt_tos.c",
+      "net/ipv4/tcp_bic.c",
+      "net/ipv4/tcp_htcp.c",
+      "net/ipv4/tcp_westwood.c",
+      "net/sched/sch_hfsc.c",
+      "net/wireless/",
+      "net/wireguard/",
+      "net/bridge/br_netfilter",
+      "net/netfilter/nf_conntrack_h323",
+      "drivers/net/tun.c",
+      "drivers/net/bonding/",
+      "drivers/usb/"
+    ]
+  },
+  "tier0_sources": [
+    {
+      "id": "T0-SRC-BBR3",
+      "name": "tcp_bbr3",
+      "source_file": "patches/kernel-4.19/src/tcp_bbr3.c",
+      "dest_relpath": "net/ipv4/tcp_bbr3.c",
+      "sha256": "d2d72ec4f83aace51015e7a28057ab31fe109bf73b0d4097bf4dddb01dbb1b19",
+      "upstream_ref": "google/bbr bbr-v3-2026-09-16-01 (674859761ded9f32690c7bdaf22ef585531452ed / 5dee74110da3)",
+      "module_ko": "kernel/net/ipv4/tcp_bbr3.ko",
+      "kconfig": "CONFIG_TCP_CONG_BBR3"
+    },
+    {
+      "id": "T0-SRC-ROCCET",
+      "name": "tcp_roccet",
+      "source_file": "patches/kernel-4.19/src/tcp_roccet.c",
+      "dest_relpath": "net/ipv4/tcp_roccet.c",
+      "sha256": "1dbe5e6a52e7adf7a938390c862a4bf7dc3d00a910b9da23ffb9f75a2e06386c",
+      "upstream_ref": "torvalds/linux v7.4 (87b69755cfd30f028f8f8822a7f1ea88036f7d88) + 19764eae57946b28df024c638eeb28b803ec67ea",
+      "module_ko": "kernel/net/ipv4/tcp_roccet.ko",
+      "kconfig": "CONFIG_TCP_CONG_ROCCET"
+    }
+  ],
+  "patches": [
+    {
+      "id": "T1-0001",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0001-3b2531ba7800-fs-fix-error-checking-for-d-hash-and-lookup.patch",
+      "stable_sha": "3b2531ba780099c8cfde73d2b426ae52e6afbff1",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/namei.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "fs: Fix error checking for d_hash_and_lookup()",
+      "patch_sha256": "d9f77854e5740786ee2d807092d77008aa8362925e6499898ef03cf4fc392341",
+      "enabled": true
+    },
+    {
+      "id": "T1-0002",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0002-76ce657a5db9-igmp-limit-igmpv3-newpack-packet-size-to-ip-max.patch",
+      "stable_sha": "76ce657a5db97ff4e26b284fedc33e8591a4be17",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/igmp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "igmp: limit igmpv3_newpack() packet size to IP_MAX_MTU",
+      "patch_sha256": "23c4d2e711c7894eb041355267165478e20ba31dfb85de0b6a7cd62c5e34b610",
+      "enabled": true
+    },
+    {
+      "id": "T1-0003",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0003-e632d09dffc6-netfilter-ipset-add-the-missing-ip-set-hash-with.patch",
+      "stable_sha": "e632d09dffc68b9602d6893a99bfe3001d36cefc",
+      "stable_version": "4.19.295",
+      "cves": [
+        "CVE-2023-53179"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/ipset/ip_set_hash_netportnet.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: ipset: add the missing IP_SET_HASH_WITH_NET0 macro for ip_set_hash_netportnet.c",
+      "patch_sha256": "29b4f4c79ec3334b74328bf079d9761cbc8c1670a58bb94a7947bf04730fc336",
+      "enabled": true
+    },
+    {
+      "id": "T1-0004",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0004-ddf190be80ef-netfilter-xt-u32-validate-user-space-input.patch",
+      "stable_sha": "ddf190be80ef0677629416a128f9da91e5800d21",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/xt_u32.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: xt_u32: validate user space input",
+      "patch_sha256": "8e38005177fb84db5d685fdb2567756a6b00230e46196c9abff917d4dc9c3cf5",
+      "enabled": true
+    },
+    {
+      "id": "T1-0005",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0005-fcab3f661dbf-skbuff-skb-segment-call-zero-copy-functions-befo.patch",
+      "stable_sha": "fcab3f661dbfd88e27ddbbe65368f3fa2d823175",
+      "stable_version": "4.19.295",
+      "cves": [
+        "CVE-2023-53354"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/skbuff.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "skbuff: skb_segment, Call zero copy functions before using skbuff frags",
+      "patch_sha256": "ac14490e3aed755a1f25223311b540ce558b1c8a23d32ef4c39a7f798280cf25",
+      "enabled": true
+    },
+    {
+      "id": "T1-0006",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0006-c63323119b9a-procfs-block-chmod-on-proc-thread-self-comm.patch",
+      "stable_sha": "c63323119b9a5fc1d95f38e8673f0a8482f64c31",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/proc/base.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "procfs: block chmod on /proc/thread-self/comm",
+      "patch_sha256": "ac841b9b2fe7cb9c0bf197e24f53af92857c82dfc1161856254746c7460fceba",
+      "enabled": true
+    },
+    {
+      "id": "T1-0007",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0007-e918d0211ffb-net-read-sk-sk-family-once-in-sk-mc-loop.patch",
+      "stable_sha": "e918d0211ffbaf039447334c3460cafee1ce0157",
+      "stable_version": "4.19.295",
+      "cves": [
+        "CVE-2023-53831"
+      ],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/sock.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: read sk->sk_family once in sk_mc_loop()",
+      "patch_sha256": "d40b4b8328a94e33741bda95f06bcde1873419360238184a4bbff0250e3ac659",
+      "enabled": true
+    },
+    {
+      "id": "T1-0008",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0008-897bd8f5823d-net-ipv6-addrconf-avoid-integer-underflow-in-ipv.patch",
+      "stable_sha": "897bd8f5823d28f7e8c9d6cece94b13185f9a213",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/addrconf.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: ipv6/addrconf: avoid integer underflow in ipv6_create_tempaddr",
+      "patch_sha256": "26e78af6e239b11be0c3bd8eac95a35f5fb65241093a60fca129b45fff16110c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0009",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0009-03d133dfbcec-af-unix-fix-data-races-around-user-unix-inflight.patch",
+      "stable_sha": "03d133dfbcec9d439729cc64706c7eb6d1663a24",
+      "stable_version": "4.19.295",
+      "cves": [
+        "CVE-2023-53204"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "net/unix/scm.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "af_unix: Fix data-races around user->unix_inflight.",
+      "patch_sha256": "83d2e60658f04a48c1a3acd1645d98d3eed9165a226e28c2c4995d896c5be971",
+      "enabled": true
+    },
+    {
+      "id": "T1-0010",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0010-20aa8325464d-af-unix-fix-data-race-around-unix-tot-inflight.patch",
+      "stable_sha": "20aa8325464d8905450089eed96ca102a074d853",
+      "stable_version": "4.19.295",
+      "cves": [
+        "CVE-2023-54006"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "net/unix/af_unix.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "af_unix: Fix data-race around unix_tot_inflight.",
+      "patch_sha256": "a38603a287c10c52db3a401eecd6a3ebc575949116fa110b289b5eb951759a45",
+      "enabled": true
+    },
+    {
+      "id": "T1-0011",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0011-e93c77c400be-af-unix-fix-data-races-around-sk-sk-shutdown.patch",
+      "stable_sha": "e93c77c400be5a024a69557d4600ce75e2abd17c",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/sock.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "af_unix: Fix data-races around sk->sk_shutdown.",
+      "patch_sha256": "db0b961b21621ba8bba8006544e9553381339fd975cc2c9df47c87bd03222461",
+      "enabled": true
+    },
+    {
+      "id": "T1-0012",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0012-9a371bb50458-af-unix-fix-data-race-around-sk-sk-err.patch",
+      "stable_sha": "9a371bb50458f7fe3c59b0218eb528abfabd176f",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/sock.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "af_unix: Fix data race around sk->sk_err.",
+      "patch_sha256": "885bab3f4a08f693366728f8815e864721c8ec090d73567e27b9dd8c1e9112ab",
+      "enabled": true
+    },
+    {
+      "id": "T1-0013",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0013-ae63e84ffda7-crypto-lib-mpi-avoid-null-pointer-deref-in-mpi-c.patch",
+      "stable_sha": "ae63e84ffda74267bf7277c38415ba38389229a0",
+      "stable_version": "4.19.295",
+      "cves": [
+        "CVE-2023-53817"
+      ],
+      "cvss": 7.5,
+      "subsystem": "tier1_ext",
+      "files": [
+        "lib/mpi/mpi-cmp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "crypto: lib/mpi - avoid null pointer deref in mpi_cmp_ui()",
+      "patch_sha256": "26ad0e45790cf8bafd8c95c69f03f6fdc29d89bd96f6f48c034142f9454aae00",
+      "enabled": true
+    },
+    {
+      "id": "T1-0014",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0014-b94e604307f1-attr-block-mode-changes-of-symlinks.patch",
+      "stable_sha": "b94e604307f12f35f676990cd0ae3a9f17ad55d3",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/attr.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "attr: block mode changes of symlinks",
+      "patch_sha256": "d3834a163122c5c719af5e0f12d6bd6642c5c3d88aa85643f63917e587055a11",
+      "enabled": true
+    },
+    {
+      "id": "T1-0015",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0015-4f38dc8496d1-net-sched-cls-fw-no-longer-copy-tcf-result-on-up.patch",
+      "stable_sha": "4f38dc8496d1991e2c055a0068dd98fb48affcc6",
+      "stable_version": "4.19.295",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/sched",
+      "files": [
+        "net/sched/cls_fw.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net/sched: cls_fw: No longer copy tcf_result on update to avoid use-after-free",
+      "patch_sha256": "1a4fd8306e0452ad5f36a08644c0bddc2021f5ec4ffb5d6440f4750372a0dcb8",
+      "enabled": true
+    },
+    {
+      "id": "T1-0016",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0016-a2cf7bd75b39-ipv4-fix-null-deref-in-ipv4-link-failure.patch",
+      "stable_sha": "a2cf7bd75b3992e8df68dd5fdc6499b67d45f6e0",
+      "stable_version": "4.19.296",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/route.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv4: fix null-deref in ipv4_link_failure",
+      "patch_sha256": "8f42bd9eef0b63d475b2aaa8e0f2ea91765fed7947523136acafeda42fd3104c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0017",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0017-9041b39020c2-tcp-fix-delayed-acks-for-mss-boundary-condition.patch",
+      "stable_sha": "9041b39020c2672f1ee7ca539aba09fdfd69e364",
+      "stable_version": "4.19.296",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: fix delayed ACKs for MSS boundary condition",
+      "patch_sha256": "0cb6307482a71566a8a74601a58ba615c286858a41c40e83b39c1b01a21a8988",
+      "enabled": true
+    },
+    {
+      "id": "T1-0018",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0018-788621afda41-sched-idle-rcu-push-rcu-idle-deeper-into-the-idl.patch",
+      "stable_sha": "788621afda4101ca0fae48de424040cda78193fe",
+      "stable_version": "4.19.297",
+      "cves": [
+        "CVE-2023-53859"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "drivers/cpuidle/cpuidle.c",
+        "kernel/sched/idle.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "sched,idle,rcu: Push rcu_idle deeper into the idle path",
+      "patch_sha256": "3299360a4635da5fedbd0de8afc900fadba0737dbdfbd938da256aa25bb7cd77",
+      "enabled": true
+    },
+    {
+      "id": "T1-0019",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0019-2756641a204e-net-ipv6-fix-return-value-check-in-esp-remove-tr.patch",
+      "stable_sha": "2756641a204e791c12aad56e7992a5e5e9f09227",
+      "stable_version": "4.19.297",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/esp6.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: ipv6: fix return value check in esp_remove_trailer",
+      "patch_sha256": "3b7ef709739e61e314d190601630249f4b47628a2e45f6559aba9bed6a633b81",
+      "enabled": true
+    },
+    {
+      "id": "T1-0020",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0020-e480bfcf5fec-tcp-tsq-relax-tcp-small-queue-check-when-rtx-que.patch",
+      "stable_sha": "e480bfcf5fec910730b7eae6984bd2ea33d7a4d7",
+      "stable_version": "4.19.297",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_output.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: tsq: relax tcp_small_queue_check() when rtx queue contains a single skb",
+      "patch_sha256": "6472aa9eab89ed8eaa4928a9130e2129e2f27fbf3f3318a8bf163cacbb78da6f",
+      "enabled": true
+    },
+    {
+      "id": "T1-0021",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0021-0939d7817d5c-xfrm6-fix-inet6-dev-refcount-underflow-problem.patch",
+      "stable_sha": "0939d7817d5c0dc3900527a54d1cdec2e9f8fe78",
+      "stable_version": "4.19.297",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/xfrm6_policy.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "xfrm6: fix inet6_dev refcount underflow problem",
+      "patch_sha256": "b41dbe690ba9411fbf5f76f1ad7f1fa19ee9674a182573c5f830c8b6e21f1706",
+      "enabled": true
+    },
+    {
+      "id": "T1-0022",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0022-70409dcd485a-vfs-fix-readahead-2-on-block-devices.patch",
+      "stable_sha": "70409dcd485a244b9f508aa6cdb21ac899a85dc1",
+      "stable_version": "4.19.299",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "mm/readahead.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "vfs: fix readahead(2) on block devices",
+      "patch_sha256": "43d621ec5a266fd8bc2bbada0f3bb62022649f298d2078febd63c3ca05b392d0",
+      "enabled": true
+    },
+    {
+      "id": "T1-0023",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0023-73fb232859f2-tcp-metrics-add-missing-barriers-on-delete.patch",
+      "stable_sha": "73fb232859f2849abf35515eff679eefd7afcab6",
+      "stable_version": "4.19.299",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_metrics.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp_metrics: add missing barriers on delete",
+      "patch_sha256": "d8927e69c42f4f1884fe207b6d6cbdafe5d4948966441d9a63764ab4d45440bf",
+      "enabled": true
+    },
+    {
+      "id": "T1-0024",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0024-68229f84c3c1-tcp-metrics-properly-set-tp-snd-ssthresh-in-tcp.patch",
+      "stable_sha": "68229f84c3c19ca920df1ec62fadff0c08500fac",
+      "stable_version": "4.19.299",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_metrics.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp_metrics: properly set tp->snd_ssthresh in tcp_init_metrics()",
+      "patch_sha256": "a945ae09e2902916aecea81da1889bcded59302fef23b159006ed734d5dbda48",
+      "enabled": true
+    },
+    {
+      "id": "T1-0025",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0025-febd9f4d7cb8-tcp-metrics-do-not-create-an-entry-from-tcp-init.patch",
+      "stable_sha": "febd9f4d7cb8b9d9adff87b105f3afd55902127e",
+      "stable_version": "4.19.299",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_metrics.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp_metrics: do not create an entry from tcp_init_metrics()",
+      "patch_sha256": "c81b7eadb6517dcad4ae4efba7010dd67c828b43d474d89573a081aeaa26439d",
+      "enabled": true
+    },
+    {
+      "id": "T1-0026",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0026-c9faed4c8c97-ipv6-avoid-atomic-fragment-on-gso-packets.patch",
+      "stable_sha": "c9faed4c8c975f941bad8a47d75759e1c397158e",
+      "stable_version": "4.19.299",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/ip6_output.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: avoid atomic fragment on GSO packets",
+      "patch_sha256": "8f17855ff5a8a0fbeae63da176950cfe04e4b6160b51c2c5174c12b4eb82d143",
+      "enabled": true
+    },
+    {
+      "id": "T1-0027",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0027-9a3f9054a522-llc-verify-mac-len-before-reading-mac-header.patch",
+      "stable_sha": "9a3f9054a5227d7567cba1fb821df48ccecad10c",
+      "stable_version": "4.19.299",
+      "cves": [
+        "CVE-2023-52843"
+      ],
+      "cvss": null,
+      "subsystem": "tier1_ext",
+      "files": [
+        "net/llc/llc_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "llc: verify mac len before reading mac header",
+      "patch_sha256": "bd6c371e2e944a596aefad8e9477315021f48aeb5af575351d7666e7e5b7cbb2",
+      "enabled": true
+    },
+    {
+      "id": "T1-0028",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0028-f782929b90b5-net-sched-fix-race-condition-in-qdisc-graft.patch",
+      "stable_sha": "f782929b90b5ac88d4445c853949d9efa6db6bae",
+      "stable_version": "4.19.300",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/sched",
+      "files": [
+        "net/sched/sch_api.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: sched: fix race condition in qdisc_graft()",
+      "patch_sha256": "909619b6272c2a09523b54bc92bc35f57957f6cbf8dbe7f27fb33a2cac28a182",
+      "enabled": true
+    },
+    {
+      "id": "T1-0029",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0029-6b6f5c6671fd-ipv4-igmp-fix-refcnt-uaf-issue-when-receiving-ig.patch",
+      "stable_sha": "6b6f5c6671fdfde9c94efe6409fa9f39436017e7",
+      "stable_version": "4.19.301",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/igmp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv4: igmp: fix refcnt uaf issue when receiving igmp query packet",
+      "patch_sha256": "d46d6794581111c2748fd4dbc6eb42816e2dce6e93e9859ec6ddc66b21fa40fb",
+      "enabled": true
+    },
+    {
+      "id": "T1-0030",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0030-a12606e5ad0c-netfilter-ipset-fix-race-condition-between-swap.patch",
+      "stable_sha": "a12606e5ad0cee8f4ba3ec68561c4d6275d2df57",
+      "stable_version": "4.19.302",
+      "cves": [
+        "CVE-2024-26910"
+      ],
+      "cvss": null,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/ipset/ip_set_core.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: ipset: fix race condition between swap/destroy and kernel side add/del/test",
+      "patch_sha256": "c91744ee16b1034d02631d13c76f80ab5ce6f9d9c392770cbd0d89ff6e03ebd9",
+      "enabled": true
+    },
+    {
+      "id": "T1-0031",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0031-22a9d5047484-ipv6-fix-potential-null-deref-in-fib6-add.patch",
+      "stable_sha": "22a9d504748433f079aa1633697c05de68fb352d",
+      "stable_version": "4.19.302",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/ip6_fib.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: fix potential NULL deref in fib6_add()",
+      "patch_sha256": "b9166b3f4af1fc1a752c75262d8f7c2eb49acf28e8eddb3c5d340158d5c516ed",
+      "enabled": true
+    },
+    {
+      "id": "T1-0032",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0032-1fbcc804891c-ipv4-ip-gre-avoid-skb-pull-failure-in-ipgre-xmit.patch",
+      "stable_sha": "1fbcc804891c4eafd7155e72ebec9001537711c8",
+      "stable_version": "4.19.302",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/ip_gre.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv4: ip_gre: Avoid skb_pull() failure in ipgre_xmit()",
+      "patch_sha256": "11afc62da6d2dad0c18fff2da5775193e9963075a4526aecc127873c7b7b48dd",
+      "enabled": true
+    },
+    {
+      "id": "T1-0033",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0033-6b5bf47c023b-netfilter-xt-owner-fix-for-unsafe-access-of-sk-s.patch",
+      "stable_sha": "6b5bf47c023b1f71afcba818804756aae901822f",
+      "stable_version": "4.19.302",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/xt_owner.c"
+      ],
+      "apply_mode": "CONTEXT_ADAPT",
+      "subject": "netfilter: xt_owner: Fix for unsafe access of sk->sk_socket",
+      "patch_sha256": "f671a7607f29b0deaf9696b6a6aa033699dc44a83f5238127a30d2c776276663",
+      "enabled": true
+    },
+    {
+      "id": "T1-0034",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0034-458f07ffeccd-tcp-do-not-accept-ack-of-bytes-we-never-sent.patch",
+      "stable_sha": "458f07ffeccd17f99942311e09ef574ddf4a414a",
+      "stable_version": "4.19.302",
+      "cves": [
+        "CVE-2023-52881"
+      ],
+      "cvss": 9.8,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: do not accept ACK of bytes we never sent",
+      "patch_sha256": "9ed97b6afe0dc6eac43b81e46339eee6426ab9dd01684550400bff30f7424fb7",
+      "enabled": true
+    },
+    {
+      "id": "T1-0035",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0035-6145a82d87ea-net-remove-acked-syn-flag-from-packet-in-the-tra.patch",
+      "stable_sha": "6145a82d87ea2225258bda77a0cf5b3810f18359",
+      "stable_version": "4.19.303",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_output.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: Remove acked SYN flag from packet in the transmit queue correctly",
+      "patch_sha256": "0b5d0a2f2d1c196d63977a7d787d70d52bd34594012425eca8471647956a94ea",
+      "enabled": true
+    },
+    {
+      "id": "T1-0036",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0036-e2be74aa42c6-net-warn-if-gso-type-isn-t-set-for-a-gso-skb.patch",
+      "stable_sha": "e2be74aa42c66aa26cca41998c36df35d0c729c9",
+      "stable_version": "4.19.304",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/dev.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: warn if gso_type isn't set for a GSO SKB",
+      "patch_sha256": "ea4694f8587b28948cfa34d11d1f4e1964ac9422d5e71e9d9f69e91ed6e89e71",
+      "enabled": true
+    },
+    {
+      "id": "T1-0037",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0037-0ab47ec3874a-net-check-dev-gso-max-size-in-gso-features-check.patch",
+      "stable_sha": "0ab47ec3874a88e75ecca7be8994d41823c3b560",
+      "stable_version": "4.19.304",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/dev.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: check dev->gso_max_size in gso_features_check()",
+      "patch_sha256": "cefef1e5fe641ed1ff7f9476d26f8f9e4edc838c3f8bf7f013d3bc028cd7851c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0038",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0038-2db1c46c3913-mm-fix-unmap-mapping-range-high-bits-shift-bug.patch",
+      "stable_sha": "2db1c46c3913b8bc92fed235a344de2671fe9d8d",
+      "stable_version": "4.19.305",
+      "cves": [
+        "CVE-2026-99654"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "mm/memory.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "mm: fix unmap_mapping_range high bits shift bug",
+      "patch_sha256": "d68775d58acc8b97d942f37364cd6eedfcfd799f10278a98933cba2104db7ab9",
+      "enabled": true
+    },
+    {
+      "id": "T1-0039",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0039-437d8898fbf4-fuse-nlookup-missing-decrement-in-fuse-direntplu.patch",
+      "stable_sha": "437d8898fbf40b92516aef697b5638acccb7a6f9",
+      "stable_version": "4.19.305",
+      "cves": [
+        "CVE-2026-143604"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/fuse/dir.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "fuse: nlookup missing decrement in fuse_direntplus_link",
+      "patch_sha256": "626ad415d3e34fa64e7abc923add35a79374739079ade34875645fff1569bdf3",
+      "enabled": true
+    },
+    {
+      "id": "T1-0040",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0040-135414f300c5-ip6-tunnel-fix-nexthdr-fragment-handling-in-ip6.patch",
+      "stable_sha": "135414f300c5db995e2a2f3bf0f455de9d014aee",
+      "stable_version": "4.19.306",
+      "cves": [
+        "CVE-2024-26633"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/ip6_tunnel.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ip6_tunnel: fix NEXTHDR_FRAGMENT handling in ip6_tnl_parse_tlv_enc_lim()",
+      "patch_sha256": "2bc95db058abe1f4cb3adce20e1062e022ac9876a13856e877e7949f609a8c23",
+      "enabled": true
+    },
+    {
+      "id": "T1-0041",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0041-52c46caf283b-tcp-add-memory-barrier-to-tcp-push.patch",
+      "stable_sha": "52c46caf283bfa3016a5e41363df93c02037f788",
+      "stable_version": "4.19.307",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: Add memory barrier to tcp_push()",
+      "patch_sha256": "fb0f607222766819d9b112f8016b04a98071d3882977cc1ad185cac5e2260b2b",
+      "enabled": true
+    },
+    {
+      "id": "T1-0042",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0042-fabeeafdab5e-fast-dput-handle-underflows-gracefully.patch",
+      "stable_sha": "fabeeafdab5e1239e794b8ce72df02503d0ced83",
+      "stable_version": "4.19.307",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/dcache.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "fast_dput(): handle underflows gracefully",
+      "patch_sha256": "61d45d90169f129658beecda7cb8f7e4309718a17aacfe62ebda6498b4168d11",
+      "enabled": true
+    },
+    {
+      "id": "T1-0043",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0043-e6b0f4f7e3b2-ipv6-ensure-natural-alignment-of-const-ipv6-loop.patch",
+      "stable_sha": "e6b0f4f7e3b2429d78a54ad5ec705b4119010c32",
+      "stable_version": "4.19.307",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/addrconf_core.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: Ensure natural alignment of const ipv6 loopback and router addresses",
+      "patch_sha256": "ba0aa3a552217d512d83549f6435301060ced1b8e7a97a41c2ebdab805c1439e",
+      "enabled": true
+    },
+    {
+      "id": "T1-0044",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0044-b0b2937fda85-netfilter-nf-log-replace-bug-on-by-warn-on-once.patch",
+      "stable_sha": "b0b2937fda85f1eaf885527518993a035cfa13bc",
+      "stable_version": "4.19.307",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/nf_log.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: nf_log: replace BUG_ON by WARN_ON_ONCE when putting logger",
+      "patch_sha256": "9bd113ac54651d052a4d61424fdd91b41a0f9a1994e1e57852811aee512cf9ad",
+      "enabled": true
+    },
+    {
+      "id": "T1-0045",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0045-3241813266b6-net-ipv4-fix-a-memleak-in-ip-setup-cork.patch",
+      "stable_sha": "3241813266b623a1153db37f0204cf4225bd6864",
+      "stable_version": "4.19.307",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/ip_output.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: ipv4: fix a memleak in ip_setup_cork",
+      "patch_sha256": "7cf28fb88ba37294746c78e6bfdf41776212961b34aba63860f220db34dc50b4",
+      "enabled": true
+    },
+    {
+      "id": "T1-0046",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0046-caa064c3c239-inet-read-sk-sk-family-once-in-inet-recv-error.patch",
+      "stable_sha": "caa064c3c2394d03e289ebd6b0be5102eb8a5b40",
+      "stable_version": "4.19.307",
+      "cves": [
+        "CVE-2024-26679"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/af_inet.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "inet: read sk->sk_family once in inet_recv_error()",
+      "patch_sha256": "29e83c0ac9ac273526103f6982718b3f2676465fea66b4f854366790c1423f69",
+      "enabled": true
+    },
+    {
+      "id": "T1-0047",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0047-b4fbb89d722c-ext4-fix-double-free-of-blocks-due-to-wrong-exte.patch",
+      "stable_sha": "b4fbb89d722cbb16beaaea234b7230faaaf68c71",
+      "stable_version": "4.19.307",
+      "cves": [
+        "CVE-2024-26704"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/move_extent.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: fix double-free of blocks due to wrong extents moved_len",
+      "patch_sha256": "16ed9e57b739be431e73160dfd36dc9f5f080166050421480e1c5a8668732233",
+      "enabled": true
+    },
+    {
+      "id": "T1-0048",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0048-3cd139875e9a-sched-membarrier-reduce-the-ability-to-hammer-on.patch",
+      "stable_sha": "3cd139875e9a7688b3fc715264032620812a5fa3",
+      "stable_version": "4.19.307",
+      "cves": [
+        "CVE-2024-26602"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/sched/membarrier.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "sched/membarrier: reduce the ability to hammer on sys_membarrier",
+      "patch_sha256": "2845fcc9bc2a04bb928e5a4a1133fa6ad44d2a6d22c3049f332bf602403ed695",
+      "enabled": true
+    },
+    {
+      "id": "T1-0049",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0049-2d931472d474-sched-rt-disallow-writing-invalid-values-to-sche.patch",
+      "stable_sha": "2d931472d4740d3ada7011cc4c3499948d3a22fa",
+      "stable_version": "4.19.308",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/sched/rt.c",
+        "kernel/sysctl.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "sched/rt: Disallow writing invalid values to sched_rt_period_us",
+      "patch_sha256": "9643958044574f442ae90a08e7836396e3580bf422e086068969fcbd9c64b4b8",
+      "enabled": true
+    },
+    {
+      "id": "T1-0050",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0050-21f8cfe79f77-ext4-avoid-allocating-blocks-from-corrupted-grou.patch",
+      "stable_sha": "21f8cfe79f776287459343e9cfa6055af61328ea",
+      "stable_version": "4.19.308",
+      "cves": [
+        "CVE-2024-26773"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/mballoc.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: avoid allocating blocks from corrupted group in ext4_mb_try_best_found()",
+      "patch_sha256": "ce40afea049347df59f586e6f92d4babed2673439cba0b0f2c1b7940f64e80f0",
+      "enabled": true
+    },
+    {
+      "id": "T1-0051",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0051-5a6dcc4ad0f7-ext4-avoid-allocating-blocks-from-corrupted-grou.patch",
+      "stable_sha": "5a6dcc4ad0f7f7fa8e8d127b5526e7c5f2d38a43",
+      "stable_version": "4.19.308",
+      "cves": [
+        "CVE-2024-26772"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/mballoc.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: avoid allocating blocks from corrupted group in ext4_mb_find_by_goal()",
+      "patch_sha256": "e013bc0c6330c8190cd0e8e872094d330678f34bee9a28d6bb0f45461f84afbe",
+      "enabled": true
+    },
+    {
+      "id": "T1-0052",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0052-953f42934533-ipv6-sr-fix-possible-use-after-free-and-null-ptr.patch",
+      "stable_sha": "953f42934533c151f440cd32390044d2396b87aa",
+      "stable_version": "4.19.308",
+      "cves": [
+        "CVE-2024-26735"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/seg6.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: sr: fix possible use-after-free and null-ptr-deref",
+      "patch_sha256": "4e38f3cc98d2af7bdc810de140d4445b5eeda08a5fc6d73ae5505157f3d94a2b",
+      "enabled": true
+    },
+    {
+      "id": "T1-0053",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0053-ec343a55b687-netlink-fix-kernel-infoleak-after-free-in-skb-da.patch",
+      "stable_sha": "ec343a55b687a452f5e87f3b52bf9f155864df65",
+      "stable_version": "4.19.309",
+      "cves": [
+        "CVE-2024-26805"
+      ],
+      "cvss": null,
+      "subsystem": "tier1_ext",
+      "files": [
+        "net/netlink/af_netlink.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netlink: Fix kernel-infoleak-after-free in __skb_datagram_iter",
+      "patch_sha256": "8b98bf2cd74aa63b1dbcd244e4da44aa48f53366d00bc70887113b395f47f3ff",
+      "enabled": true
+    },
+    {
+      "id": "T1-0054",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0054-31ea5bcc7d4c-net-ipv6-avoid-possible-uaf-in-ip6-route-mpath-n.patch",
+      "stable_sha": "31ea5bcc7d4cd1423de6be327a2c034725704136",
+      "stable_version": "4.19.310",
+      "cves": [
+        "CVE-2024-26852"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/route.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net/ipv6: avoid possible UAF in ip6_route_mpath_notify()",
+      "patch_sha256": "291f3f9fdad7b06eb10881862208b7386853efe8e8cf0ea6e7484a26100fabc7",
+      "enabled": true
+    },
+    {
+      "id": "T1-0055",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0055-0c41412330b8-af-unix-annotate-data-race-of-gc-in-progress-in.patch",
+      "stable_sha": "0c41412330b8804ec9829ecb929a21d8cc2e06c5",
+      "stable_version": "4.19.311",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "net/unix/garbage.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "af_unix: Annotate data-race of gc_in_progress in wait_for_unix_gc().",
+      "patch_sha256": "ce21671f1a16ff0f1d9be5dbd8c2400fc438b9b6c4b9630c0426162665c37d57",
+      "enabled": true
+    },
+    {
+      "id": "T1-0056",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0056-95db6e62a2d9-ipv6-fib6-rules-flush-route-cache-when-rule-is-c.patch",
+      "stable_sha": "95db6e62a2d920abf43c169e51046adb9f394ef0",
+      "stable_version": "4.19.311",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/fib6_rules.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: fib6_rules: flush route cache when rule is changed",
+      "patch_sha256": "50629e09d1e5284da5edd37d8da69d0ed6245c3582ae86c78a3c4f7f99947e6c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0057",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0057-d909b53ff5b8-tcp-fix-incorrect-parameter-validation-in-the-do.patch",
+      "stable_sha": "d909b53ff5b8f005b474b4417ee271f5a4adca94",
+      "stable_version": "4.19.311",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: fix incorrect parameter validation in the do_tcp_getsockopt() function",
+      "patch_sha256": "ca9aeaabca9c850fe918d23d5e784bb326feebadfe97eeaaf85aa6103060e9df",
+      "enabled": true
+    },
+    {
+      "id": "T1-0058",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0058-f21612ee652c-udp-fix-incorrect-parameter-validation-in-the-ud.patch",
+      "stable_sha": "f21612ee652c08b4a5a0bb11528035f57935fae1",
+      "stable_version": "4.19.311",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/udp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "udp: fix incorrect parameter validation in the udp_lib_getsockopt() function",
+      "patch_sha256": "41bbed4a05981fa91149b9124b3773dbbf646e11d77890b234c8079abe21d81c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0059",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0059-4aa554832b9d-ubifs-set-page-uptodate-in-the-correct-place.patch",
+      "stable_sha": "4aa554832b9dc9e66249df75b8f447d87853e12e",
+      "stable_version": "4.19.312",
+      "cves": [
+        "CVE-2024-35821"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ubifs/file.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ubifs: Set page uptodate in the correct place",
+      "patch_sha256": "506fa053ac97c001f51a5c37caa4140241e0d49754a6677c8cc8829223ec7974",
+      "enabled": true
+    },
+    {
+      "id": "T1-0060",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0060-f190a4aa03cb-net-sched-act-skbmod-prevent-kernel-infoleak.patch",
+      "stable_sha": "f190a4aa03cbd518bd9c62a66e1233984f5fd2ec",
+      "stable_version": "4.19.312",
+      "cves": [
+        "CVE-2024-35893"
+      ],
+      "cvss": null,
+      "subsystem": "net/sched",
+      "files": [
+        "net/sched/act_skbmod.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net/sched: act_skbmod: prevent kernel-infoleak",
+      "patch_sha256": "a0f852c8067e6fafb596dce0102b80fb7a98f9fe5d96d9ad46345988e17f99a7",
+      "enabled": true
+    },
+    {
+      "id": "T1-0061",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0061-9472d07cd095-ipv6-fix-infinite-recursion-in-fib6-dump-done.patch",
+      "stable_sha": "9472d07cd095cbd3294ac54c42f304a38fbe9bfe",
+      "stable_version": "4.19.312",
+      "cves": [
+        "CVE-2024-35886"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/ip6_fib.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: Fix infinite recursion in fib6_dump_done().",
+      "patch_sha256": "2c5640874f436ce7394a5513c693817a7718df27bbd48cb4d40126dd000912ab",
+      "enabled": true
+    },
+    {
+      "id": "T1-0062",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0062-06a939f72a24-erspan-make-sure-erspan-base-hdr-is-present-in-s.patch",
+      "stable_sha": "06a939f72a24a7d8251f84cf4c042df86c6666ac",
+      "stable_version": "4.19.312",
+      "cves": [
+        "CVE-2024-35888"
+      ],
+      "cvss": 7.3,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/ip_gre.c",
+        "net/ipv6/ip6_gre.c"
+      ],
+      "apply_mode": "CONTEXT_ADAPT",
+      "subject": "erspan: make sure erspan_base_hdr is present in skb->head",
+      "patch_sha256": "ae2b2403ffb0bca8df5ea9f92442e07a86dce2ecea0fb2778e2df800fbc35791",
+      "enabled": true
+    },
+    {
+      "id": "T1-0063",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0063-f28bba37fe24-fs-sysfs-fix-reference-leak-in-sysfs-break-activ.patch",
+      "stable_sha": "f28bba37fe244889b81bb5c508d3f6e5c6e342c5",
+      "stable_version": "4.19.313",
+      "cves": [
+        "CVE-2024-26993"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/sysfs/file.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "fs: sysfs: Fix reference leak in sysfs_break_active_protection()",
+      "patch_sha256": "16ceaa7611a62305ede69a25cbbbb37f994c74f4c521e136260f3a982debf7cf",
+      "enabled": true
+    },
+    {
+      "id": "T1-0064",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0064-9f06ebd1daf5-tcp-clean-up-kernel-listener-s-reqsk-in-inet-tws.patch",
+      "stable_sha": "9f06ebd1daf5914afb21b95781cf637a025e9f9a",
+      "stable_version": "4.19.313",
+      "cves": [
+        "CVE-2026-146167"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/inet_timewait_sock.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: Clean up kernel listener's reqsk in inet_twsk_purge()",
+      "patch_sha256": "6bbe59e67d9312cc68858786c5b8277a6a2c1d5e7ed55cadcf2dead281486efa",
+      "enabled": true
+    },
+    {
+      "id": "T1-0065",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0065-4212fa80f700-tcp-fix-new-syn-recv-handling-in-inet-twsk-purge.patch",
+      "stable_sha": "4212fa80f700b06358a13cc7ea9d25788beff877",
+      "stable_version": "4.19.313",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/inet_timewait_sock.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: Fix NEW_SYN_RECV handling in inet_twsk_purge()",
+      "patch_sha256": "4845c9077e81e8dcb34a72f57c92b18b60e27384e481e1bd29e2eaabb5736b9c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0066",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0066-4fc0b7838c25-udp-preserve-the-connected-status-if-only-udp-cm.patch",
+      "stable_sha": "4fc0b7838c253cf443de3a40a9acb224377740e6",
+      "stable_version": "4.19.313",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/udp.c",
+        "net/ipv6/udp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "udp: preserve the connected status if only UDP cmsg",
+      "patch_sha256": "86454bc969ef8daa05bb9de8bf39b4ca4f5536d6a73576cc64f3449d2d1b8b2d",
+      "enabled": true
+    },
+    {
+      "id": "T1-0067",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0067-9e7538cb8131-net-mark-racy-access-on-sk-sk-rcvbuf.patch",
+      "stable_sha": "9e7538cb8131946817218f793ceb334c63cfcdb8",
+      "stable_version": "4.19.314",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/sock.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: mark racy access on sk->sk_rcvbuf",
+      "patch_sha256": "024d89a251930a410bbd5eb8a6af8cd0b6001a0f1520bc77c939769a75fb385c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0068",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0068-34e41a031fd7-tcp-defer-shutdown-send-shutdown-for-tcp-syn-rec.patch",
+      "stable_sha": "34e41a031fd7523bf1cd00a2adca2370aebea270",
+      "stable_version": "4.19.314",
+      "cves": [
+        "CVE-2024-36484",
+        "CVE-2024-36905"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp.c",
+        "net/ipv4/tcp_input.c",
+        "net/ipv4/tcp_output.c"
+      ],
+      "apply_mode": "CONTEXT_ADAPT",
+      "subject": "tcp: defer shutdown(SEND_SHUTDOWN) for TCP_SYN_RECV sockets",
+      "patch_sha256": "40f2bb39a8defb3dbcd2ec56ba228720a766c0f85b600c15c36d2c3663ae9bb5",
+      "enabled": true
+    },
+    {
+      "id": "T1-0069",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0069-84546cc1aeeb-tcp-use-refcount-inc-not-zero-in-tcp-twsk-unique.patch",
+      "stable_sha": "84546cc1aeeb4df3e444b18a4293c9823f974be9",
+      "stable_version": "4.19.314",
+      "cves": [
+        "CVE-2024-36904"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_ipv4.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: Use refcount_inc_not_zero() in tcp_twsk_unique().",
+      "patch_sha256": "d7de4a1a6476bd76be3300a35df0f7abdde42f065c3d4e460c4dc374d61e5e91",
+      "enabled": true
+    },
+    {
+      "id": "T1-0070",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0070-8ac69ff2d0d5-rtnetlink-correct-nested-ifla-vf-vlan-list-attri.patch",
+      "stable_sha": "8ac69ff2d0d5be9734c4402de932aa3dc8549c1a",
+      "stable_version": "4.19.314",
+      "cves": [
+        "CVE-2024-36017"
+      ],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/rtnetlink.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "rtnetlink: Correct nested IFLA_VF_VLAN_LIST attribute validation",
+      "patch_sha256": "9b654244060ec523e2f319d1382b571184a8afe0d3305275492980f67b258099",
+      "enabled": true
+    },
+    {
+      "id": "T1-0071",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0071-4a5a573387da-ipv6-fib6-rules-avoid-possible-null-dereference.patch",
+      "stable_sha": "4a5a573387da6a6b23a4cc62147453ff1bc32afa",
+      "stable_version": "4.19.314",
+      "cves": [
+        "CVE-2024-36902"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/fib6_rules.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: fib6_rules: avoid possible NULL dereference in fib6_rule_action()",
+      "patch_sha256": "cb821ab6c3c75f9a36ecff8665711b7f21db7dfadfd3a1caf4d515670001e092",
+      "enabled": true
+    },
+    {
+      "id": "T1-0072",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0072-a36ae0ec2353-af-unix-fix-garbage-collector-racing-against-con.patch",
+      "stable_sha": "a36ae0ec2353015f0f6762e59f4c2dbc0c906423",
+      "stable_version": "4.19.314",
+      "cves": [
+        "CVE-2024-26923"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "net/unix/garbage.c"
+      ],
+      "apply_mode": "CONTEXT_ADAPT",
+      "subject": "af_unix: Fix garbage collector racing against connect()",
+      "patch_sha256": "c3c1925c0c0193260d4a810088e98234bee327b3811a5246a77fe52f3541efed",
+      "enabled": true
+    },
+    {
+      "id": "T1-0073",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0073-3cdc34d76c4f-net-fix-out-of-bounds-access-in-ops-init.patch",
+      "stable_sha": "3cdc34d76c4f777579e28ad373979d36c030cfd3",
+      "stable_version": "4.19.314",
+      "cves": [
+        "CVE-2024-36883"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/net_namespace.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: fix out-of-bounds access in ops_init",
+      "patch_sha256": "1da34eea3e2d5e548a5b260e1247c4f5e8f009838fab0322e78cac064cac4adc",
+      "enabled": true
+    },
+    {
+      "id": "T1-0074",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0074-fca6072e1a7b-af-unix-fix-data-races-in-unix-release-sock-unix.patch",
+      "stable_sha": "fca6072e1a7b1e709ada5604b951513b89b4bd0a",
+      "stable_version": "4.19.316",
+      "cves": [
+        "CVE-2024-38596"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "net/unix/af_unix.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "af_unix: Fix data races in unix_release_sock/unix_stream_sendmsg",
+      "patch_sha256": "bfa68b7bf8638d8e220404de87588cbf3d5b3b8cdb81cd1a03b7166169665245",
+      "enabled": true
+    },
+    {
+      "id": "T1-0075",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0075-9acb7ed4ff0e-ipv6-sr-add-missing-seg6-local-exit.patch",
+      "stable_sha": "9acb7ed4ff0e57b29326768aa8780f2ba2310090",
+      "stable_version": "4.19.316",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/seg6.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: sr: add missing seg6_local_exit",
+      "patch_sha256": "de8fba74f95fa1a0c00ef53c7255d1b0969694f0e327b76eaea467204ca3e329",
+      "enabled": true
+    },
+    {
+      "id": "T1-0076",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0076-d55cf7ced48c-ipv6-sr-fix-incorrect-unregister-order.patch",
+      "stable_sha": "d55cf7ced48c5054a79829a0b14203710006a277",
+      "stable_version": "4.19.316",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/seg6.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: sr: fix incorrect unregister order",
+      "patch_sha256": "cf60f43905abfdf33095fb2b83fa308f3805b8da13644c37b069cbfed5f9a089",
+      "enabled": true
+    },
+    {
+      "id": "T1-0077",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0077-10610575a3ac-ipv6-sr-fix-invalid-unregister-error-path.patch",
+      "stable_sha": "10610575a3ac2a702bf5c57aa931beaf847949c7",
+      "stable_version": "4.19.316",
+      "cves": [
+        "CVE-2024-38612"
+      ],
+      "cvss": 7.0,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/seg6.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: sr: fix invalid unregister error path",
+      "patch_sha256": "1b873089f19c320753013d9c7ab66276502606343e92f8ff9d7e51d77755dc6e",
+      "enabled": true
+    },
+    {
+      "id": "T1-0078",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0078-8658bd777cbf-netfilter-nfnetlink-queue-acquire-rcu-read-lock.patch",
+      "stable_sha": "8658bd777cbfcb0c13df23d0ea120e70517761b9",
+      "stable_version": "4.19.316",
+      "cves": [
+        "CVE-2024-36286"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/nfnetlink_queue.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: nfnetlink_queue: acquire rcu_read_lock() in instance_destroy_rcu()",
+      "patch_sha256": "e619993ac50600e52697562833093a5db94450533327eeb5ad4791672eadbf71",
+      "enabled": true
+    },
+    {
+      "id": "T1-0079",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0079-06f208ae0670-tcp-fix-race-in-tcp-v6-syn-recv-sock.patch",
+      "stable_sha": "06f208ae0670ef97b0bf253a5523863e113026b6",
+      "stable_version": "4.19.317",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/tcp_ipv6.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: fix race in tcp_v6_syn_recv_sock()",
+      "patch_sha256": "40b112ab2b55f680a1ab0a990dac57adbd16d13d3dfd467f79b8e05facee3b35",
+      "enabled": true
+    },
+    {
+      "id": "T1-0080",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0080-f00c343be6f2-ipv6-route-add-a-missing-check-on-proc-dointvec.patch",
+      "stable_sha": "f00c343be6f25a6a3736fd6b332c918da57d81d8",
+      "stable_version": "4.19.317",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/route.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6/route: Add a missing check on proc_dointvec",
+      "patch_sha256": "d89508bc7b523468e419d057f0d77131ecdf0c86a32fef3d5c4651869e544576",
+      "enabled": true
+    },
+    {
+      "id": "T1-0081",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0081-f0cda984e4e6-ipv6-prevent-possible-null-dereference-in-rt6-pr.patch",
+      "stable_sha": "f0cda984e4e634b221dbf9642b8ecc5b4806b41e",
+      "stable_version": "4.19.317",
+      "cves": [
+        "CVE-2024-40960"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/route.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: prevent possible NULL dereference in rt6_probe()",
+      "patch_sha256": "521cf8713fd353bc51af8f808e0eea9c3d18f60de8b1e42ad48c7bd6328d8c5f",
+      "enabled": true
+    },
+    {
+      "id": "T1-0082",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0082-c71761292d4d-xfrm6-check-ip6-dst-idev-return-value-in-xfrm6-g.patch",
+      "stable_sha": "c71761292d4d002a8eccb57b86792c4e3b3eb3c7",
+      "stable_version": "4.19.317",
+      "cves": [
+        "CVE-2024-40959"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/xfrm6_policy.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "xfrm6: check ip6_dst_idev() return value in xfrm6_get_saddr()",
+      "patch_sha256": "db7b89934555beb4afc665ac6569d9fd3ae6e4d769f39f0f749cbb9c652330d9",
+      "enabled": true
+    },
+    {
+      "id": "T1-0083",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0083-b6c8b3e31eb8-jffs2-fix-potential-illegal-address-access-in-jf.patch",
+      "stable_sha": "b6c8b3e31eb88c85094d848a0bd8b4bafe67e4d8",
+      "stable_version": "4.19.318",
+      "cves": [
+        "CVE-2024-42115"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/jffs2/super.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "jffs2: Fix potential illegal address access in jffs2_free_inode",
+      "patch_sha256": "16e12d8e16a853c6fccb860e233ecadd43d659603135f0298ba3ee0a51a7a0ed",
+      "enabled": true
+    },
+    {
+      "id": "T1-0084",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0084-0cb018bf9217-tcp-take-care-of-compressed-acks-in-tcp-add-reno.patch",
+      "stable_sha": "0cb018bf9217805f97740fe83261e18199fc2773",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: take care of compressed acks in tcp_add_reno_sack()",
+      "patch_sha256": "3e017e20b8843b2241b956e5fcef677a357a579d187b230099fd78966c8cabca",
+      "enabled": true
+    },
+    {
+      "id": "T1-0085",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0085-552970cb7281-tcp-tcp-mark-head-lost-is-only-valid-for-sack-tc.patch",
+      "stable_sha": "552970cb728120695820ef9decb0933b3f9ce774",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: tcp_mark_head_lost is only valid for sack-tcp",
+      "patch_sha256": "303d9d63d5c2d707a5b0440812f84d3cca3c0e33c46689c6db72001a3589ccc8",
+      "enabled": true
+    },
+    {
+      "id": "T1-0086",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0086-57a672a35020-tcp-add-ece-ack-flag-to-reno-sack-functions.patch",
+      "stable_sha": "57a672a35020884512ae64fbbcb5c70149424781",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: add ece_ack flag to reno sack functions",
+      "patch_sha256": "7b9633a26a074a0d130038ec27b82614eb848ce1ed573a83bbf9b1161eb6ae18",
+      "enabled": true
+    },
+    {
+      "id": "T1-0087",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0087-550968385e2f-net-tcp-better-handling-of-reordering-then-loss.patch",
+      "stable_sha": "550968385e2f0df8e29c6431ab2dc0961499acb0",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: tcp better handling of reordering then loss cases",
+      "patch_sha256": "44e558626312b1b9960bd51177dca316bff7d0d1f0a07efceb652d036dc30f5d",
+      "enabled": true
+    },
+    {
+      "id": "T1-0088",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0088-8b5fd51b3040-upstream-tcp-fix-dsack-undo-in-fast-recovery-to.patch",
+      "stable_sha": "8b5fd51b3040ce2596d22a72767c66d7435853b6",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "UPSTREAM: tcp: fix DSACK undo in fast recovery to call tcp_try_to_open()",
+      "patch_sha256": "37c8f110e95bdd12e23c18f6adc18f20a592f65f4d605bd65cf1fb0a7a9f92fd",
+      "enabled": true
+    },
+    {
+      "id": "T1-0089",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0089-19d997b59fa1-tcp-metrics-validate-source-addr-length.patch",
+      "stable_sha": "19d997b59fa1fd7a02e770ee0881c0652b9c32c9",
+      "stable_version": "4.19.318",
+      "cves": [
+        "CVE-2024-42154"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_metrics.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp_metrics: validate source addr length",
+      "patch_sha256": "5d7447808ad72d5ab7866f72dafb922313f4c50ab371ee87b79877d2f864565e",
+      "enabled": true
+    },
+    {
+      "id": "T1-0090",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0090-83f5eb01c4be-tcp-fix-incorrect-undo-caused-by-dsack-of-tlp-re.patch",
+      "stable_sha": "83f5eb01c4beb9741bc1600bcd8b6e94a1774abe",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c",
+        "net/ipv4/tcp_timer.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: fix incorrect undo caused by DSACK of TLP retransmit",
+      "patch_sha256": "1b09a04ed11730d72b23815dcb5ab85eeb1b9279cb15a58294bf204946e1e048",
+      "enabled": true
+    },
+    {
+      "id": "T1-0091",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0091-e5a1f7427f97-tcp-refactor-tcp-retransmit-timer.patch",
+      "stable_sha": "e5a1f7427f97bde4bda73c02106c3bde87696f8f",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_timer.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: refactor tcp_retransmit_timer()",
+      "patch_sha256": "5870a08de7ba70c930d4855d9ad2c5a600651d1166a1d4fbacebd3953fcd1fdc",
+      "enabled": true
+    },
+    {
+      "id": "T1-0092",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0092-faa0a1fc2a0b-net-tcp-fix-unexcepted-socket-die-when-snd-wnd-i.patch",
+      "stable_sha": "faa0a1fc2a0bb510b2381a5c7aa5b46e9a83d64a",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_timer.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: tcp: fix unexcepted socket die when snd_wnd is 0",
+      "patch_sha256": "5639f3b54c87d32659b21c2101a703040814762b2f103149c0c70b3559a37d01",
+      "enabled": true
+    },
+    {
+      "id": "T1-0093",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0093-0fe651646239-tcp-use-signed-arithmetic-in-tcp-rtx-probe0-time.patch",
+      "stable_sha": "0fe6516462392ffe355a45a1ada8d264a783430f",
+      "stable_version": "4.19.318",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_timer.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: use signed arithmetic in tcp_rtx_probe0_timed_out()",
+      "patch_sha256": "d104e27ddcd8eabd12535cf38650d3b6e5887102d5a6c3643c5123169a56dfb6",
+      "enabled": true
+    },
+    {
+      "id": "T1-0094",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0094-7bb7670f92bf-tcp-avoid-too-many-retransmit-packets.patch",
+      "stable_sha": "7bb7670f92bfbd05fc41a8f9a8f358b7ffed65f4",
+      "stable_version": "4.19.318",
+      "cves": [
+        "CVE-2024-41007"
+      ],
+      "cvss": 7.5,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_timer.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: avoid too many retransmit packets",
+      "patch_sha256": "d9f1774a2524fd4372875b53bc0507f10c35e775b2de85d63a99938bd7c062ca",
+      "enabled": true
+    },
+    {
+      "id": "T1-0095",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0095-5611e1198853-fs-file-fix-the-check-in-find-next-fd.patch",
+      "stable_sha": "5611e11988535125b3a05305680851ff587702a9",
+      "stable_version": "4.19.319",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/file.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "fs/file: fix the check in find_next_fd()",
+      "patch_sha256": "5f305631047794c37af49962c60b8cf9d8a4807289adbc9fb71ab1157cb629a5",
+      "enabled": true
+    },
+    {
+      "id": "T1-0096",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0096-a5c4645346b0-fs-better-handle-deep-ancestor-chains-in-is-subd.patch",
+      "stable_sha": "a5c4645346b0efb5a10ed28ae281a9af29037608",
+      "stable_version": "4.19.319",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/dcache.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "fs: better handle deep ancestor chains in is_subdir()",
+      "patch_sha256": "e34bec2180552ee0e6e860b14f17b23eeb9ce80637f7c920b029568224fb12d3",
+      "enabled": true
+    },
+    {
+      "id": "T1-0097",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0097-d30ff3304083-filelock-remove-locks-reliably-when-fcntl-close.patch",
+      "stable_sha": "d30ff33040834c3b9eee29740acd92f9c7ba2250",
+      "stable_version": "4.19.319",
+      "cves": [
+        "CVE-2024-41012"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/locks.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "filelock: Remove locks reliably when fcntl/close race is detected",
+      "patch_sha256": "49382c08c18e14818c9c5aad043b4f99109a0ca1b1a6775edd4f00b91c0429ae",
+      "enabled": true
+    },
+    {
+      "id": "T1-0098",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0098-7de00adc9bd0-net-relax-socket-state-check-at-accept-time.patch",
+      "stable_sha": "7de00adc9bd035d861ba4177848ca0bfa5ed1e04",
+      "stable_version": "4.19.319",
+      "cves": [
+        "CVE-2024-36484"
+      ],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/af_inet.c"
+      ],
+      "apply_mode": "CONTEXT_ADAPT",
+      "subject": "net: relax socket state check at accept time.",
+      "patch_sha256": "587ed22b9b787a402cf4d492c7aa27351b40c40264a52ff8e96b1f2c924f048c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0099",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0099-a561145f3ae9-filelock-fix-fcntl-close-race-recovery-compat-pa.patch",
+      "stable_sha": "a561145f3ae973ebf3e0aee41624e92a6c5cb38d",
+      "stable_version": "4.19.319",
+      "cves": [
+        "CVE-2024-41020"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/locks.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "filelock: Fix fcntl/close race recovery compat path",
+      "patch_sha256": "ea609f1859518615ff853c6ecc24f46cd06386ff696aa9118c45edd86c4cd1d3",
+      "enabled": true
+    },
+    {
+      "id": "T1-0100",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0100-66e7650dbbb8-netfilter-ctnetlink-use-helper-function-to-calcu.patch",
+      "stable_sha": "66e7650dbbb8e236e781c670b167edc81e771450",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-44944"
+      ],
+      "cvss": null,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/nf_conntrack_netlink.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: ctnetlink: use helper function to calculate expect ID",
+      "patch_sha256": "076e51cfc971c31ce069efc7650d4135adb3378c94bcfb46fe7364c343c05a76",
+      "enabled": true
+    },
+    {
+      "id": "T1-0101",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0101-dfe19aa91378-tick-broadcast-make-takeover-of-broadcast-hrtime.patch",
+      "stable_sha": "dfe19aa91378972f10530635ad83b2d77f481044",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-44968"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/time/tick-broadcast.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tick/broadcast: Make takeover of broadcast hrtimer reliable",
+      "patch_sha256": "d5505fa6c438d87bfeff215290b4cddcd11c0b4297d6d0ae248a44cf40a21a52",
+      "enabled": true
+    },
+    {
+      "id": "T1-0102",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0102-3dfd84aa72fa-af-packet-handle-outgoing-vlan-packets-without-h.patch",
+      "stable_sha": "3dfd84aa72fa7329ed4a257c8f40e0c9aff4dc8f",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-57901",
+        "CVE-2024-57902"
+      ],
+      "cvss": 7.3,
+      "subsystem": "tier1_ext",
+      "files": [
+        "net/packet/af_packet.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "af_packet: Handle outgoing VLAN packets without hardware offloading",
+      "patch_sha256": "fc1bea4d85704c9af521db206307667479b3938ff8d8288e001205dfddc6b176",
+      "enabled": true
+    },
+    {
+      "id": "T1-0103",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0103-b4f67f092873-ipv6-take-care-of-scope-when-choosing-the-src-ad.patch",
+      "stable_sha": "b4f67f09287392e0a2f7422199a193e37f2737af",
+      "stable_version": "4.19.320",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/addrconf.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: take care of scope when choosing the src addr",
+      "patch_sha256": "2f3245a805e7e6a9bcce3b8e47257ce7d61718819eb133e6fdd1ca3fd703348a",
+      "enabled": true
+    },
+    {
+      "id": "T1-0104",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0104-b80575ffa98b-ext4-check-dot-and-dotdot-of-dx-root-before-maki.patch",
+      "stable_sha": "b80575ffa98b5bb3a5d4d392bfe4c2e03e9557db",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-42305"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/namei.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: check dot and dotdot of dx_root before making dir indexed",
+      "patch_sha256": "c1fc89c3ff89b40a579ddac864a741bc1efdbf7f98d2a6caaaa1a68a79c250e8",
+      "enabled": true
+    },
+    {
+      "id": "T1-0105",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0105-d81d7e347d1f-ext4-make-sure-the-first-directory-block-is-not.patch",
+      "stable_sha": "d81d7e347d1f1f48a5634607d39eb90c161c8afe",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-42304"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/namei.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: make sure the first directory block is not a hole",
+      "patch_sha256": "736849c0afd1edebecdfc0d776903b868010064adb7b0513e910c9fb6e4c89a3",
+      "enabled": true
+    },
+    {
+      "id": "T1-0106",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0106-fe2d246080f0-dma-fix-call-order-in-dmam-free-coherent.patch",
+      "stable_sha": "fe2d246080f035e0af5793cb79067ba125e4fb63",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-43856"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/dma/mapping.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "dma: fix call order in dmam_free_coherent",
+      "patch_sha256": "5fa0b7bf2700cbf1067e858bb8bce98fd9d841354eea92cd97bda89b7baccdb8",
+      "enabled": true
+    },
+    {
+      "id": "T1-0107",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0107-2b2d2b8766db-mm-avoid-overflows-in-dirty-throttling-logic.patch",
+      "stable_sha": "2b2d2b8766db028bd827af34075f221ae9e9efff",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-42131"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "mm/page-writeback.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "mm: avoid overflows in dirty throttling logic",
+      "patch_sha256": "80fbefcb012f44918297e5f29f8f5a853ec4c3192adc455e35a2b21802ad7c63",
+      "enabled": true
+    },
+    {
+      "id": "T1-0108",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0108-97a4f78feadc-ipv6-fix-ndisc-is-useropt-handling-for-pio.patch",
+      "stable_sha": "97a4f78feadc431a050cc26355f95ac3d73a4d4c",
+      "stable_version": "4.19.320",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/ndisc.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: fix ndisc_is_useropt() handling for PIO",
+      "patch_sha256": "0e95ec92cbc184e146bf8e6ee8e467f11fa57613c629f51c7b176e3cf8ae637e",
+      "enabled": true
+    },
+    {
+      "id": "T1-0109",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0109-ed42e8ff509d-protect-the-fetch-of-fd-fd-in-do-dup2-from-mispr.patch",
+      "stable_sha": "ed42e8ff509d2a61c6642d1825032072dab79f26",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-42265"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/file.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "protect the fetch of ->fd[fd] in do_dup2() from mispredictions",
+      "patch_sha256": "0b076afe3324265530b3c44ddaebd7d7879139bf092935f5ceea10d6d4992892",
+      "enabled": true
+    },
+    {
+      "id": "T1-0110",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0110-3840189e4619-net-linkwatch-use-system-unbound-wq.patch",
+      "stable_sha": "3840189e4619af11f558e6faff80813f008246a6",
+      "stable_version": "4.19.320",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/link_watch.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: linkwatch: use system_unbound_wq",
+      "patch_sha256": "fb81b22c1af50644d132d8aef736400259cc04114fbd7f08bd676db7590da54d",
+      "enabled": true
+    },
+    {
+      "id": "T1-0111",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0111-f54abf332a2b-tick-broadcast-move-per-cpu-pointer-access-into.patch",
+      "stable_sha": "f54abf332a2bc0413cfa8bd6a8511f7aa99faea0",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-44968"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/time/tick-broadcast.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tick/broadcast: Move per CPU pointer access into the atomic section",
+      "patch_sha256": "1b1e38730ceba2a22bfa2c996809650d953be68e447c4d5ac2eca08e2c6f5972",
+      "enabled": true
+    },
+    {
+      "id": "T1-0112",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0112-9dfe2eef1ecf-ntp-clamp-maxerror-and-esterror-to-operating-ran.patch",
+      "stable_sha": "9dfe2eef1ecfbb1f29e678700247de6010784eb9",
+      "stable_version": "4.19.320",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/time/ntp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ntp: Clamp maxerror and esterror to operating range",
+      "patch_sha256": "ea937d84ee02e9943ae2f4f9a3caab88c0e0f28381fdf6b27caa1d247e4ee505",
+      "enabled": true
+    },
+    {
+      "id": "T1-0113",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0113-a13f8b269b6f-ntp-safeguard-against-time-constant-overflow.patch",
+      "stable_sha": "a13f8b269b6f4c9371ab149ecb65d2edb52e9669",
+      "stable_version": "4.19.320",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/time/ntp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ntp: Safeguard against time_constant overflow",
+      "patch_sha256": "38b99a535741f075451672110713d43d0fb8fe6a30ccdf304c7674ba6efa6fde",
+      "enabled": true
+    },
+    {
+      "id": "T1-0114",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0114-d5c3c7e26275-exec-fix-toctou-between-perm-check-and-set-uid-g.patch",
+      "stable_sha": "d5c3c7e26275a2d83b894d30f7582a42853a958f",
+      "stable_version": "4.19.320",
+      "cves": [
+        "CVE-2024-43882"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/exec.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "exec: Fix ToCToU between perm check and set-uid/gid usage",
+      "patch_sha256": "3e64557d8b3e68b73354abcdd7a8f1a78d8680777aadeb8276017de83e6a86db",
+      "enabled": true
+    },
+    {
+      "id": "T1-0115",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0115-49934861514d-fuse-initialize-beyond-eof-page-contents-before.patch",
+      "stable_sha": "49934861514d36d0995be8e81bb3312a499d8d9a",
+      "stable_version": "4.19.321",
+      "cves": [
+        "CVE-2024-44947"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/fuse/dev.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "fuse: Initialize beyond-EOF page contents before setting uptodate",
+      "patch_sha256": "116ddbbc9b7bd2afc5689a24e4f6bde9927530caad98818d9246250e1c8c41e1",
+      "enabled": true
+    },
+    {
+      "id": "T1-0116",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0116-ccef3adcb848-hrtimer-prevent-queuing-of-hrtimer-without-a-fun.patch",
+      "stable_sha": "ccef3adcb84816a30b8e535c8c4fcb167904e7b1",
+      "stable_version": "4.19.321",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/time/hrtimer.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "hrtimer: Prevent queuing of hrtimer without a function callback",
+      "patch_sha256": "15d98ad13052da9486950673bed762f10026c6ac9e8dd55952d49da35f7a7919",
+      "enabled": true
+    },
+    {
+      "id": "T1-0117",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0117-571567e02770-ipv6-prevent-uaf-in-ip6-send-skb.patch",
+      "stable_sha": "571567e0277008459750f0728f246086b2659429",
+      "stable_version": "4.19.321",
+      "cves": [
+        "CVE-2024-44987"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/ipv6",
+      "files": [
+        "net/ipv6/ip6_output.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: prevent UAF in ip6_send_skb()",
+      "patch_sha256": "a8a83a0b1e2d0d227ab9fc932126b4038e17d8a9bf6ca96d43f00c7cff4cd3fe",
+      "enabled": true
+    },
+    {
+      "id": "T1-0118",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0118-a1177ea83da8-filelock-correct-the-filelock-owner-in-fcntl-set.patch",
+      "stable_sha": "a1177ea83da87a87cc352aa41f24d61c08c80b5d",
+      "stable_version": "4.19.321",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/locks.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "filelock: Correct the filelock owner in fcntl_setlk/fcntl_setlk64",
+      "patch_sha256": "2bce3a715d2eb52ea8d20f0f9567d40032128faa105098476227879b512d2a8a",
+      "enabled": true
+    },
+    {
+      "id": "T1-0119",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0119-0d3ffbbf8631-net-prevent-mss-overflow-in-skb-segment.patch",
+      "stable_sha": "0d3ffbbf8631d6db0552f46250015648991c856f",
+      "stable_version": "4.19.321",
+      "cves": [
+        "CVE-2023-52435"
+      ],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/skbuff.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: prevent mss overflow in skb_segment()",
+      "patch_sha256": "640222bfda3756ee6587e8028d202382536a01b969bf2ad16256ac43f718ca8f",
+      "enabled": true
+    },
+    {
+      "id": "T1-0120",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0120-406fb2bc6548-af-unix-remove-put-pid-put-cred-in-copy-peercred.patch",
+      "stable_sha": "406fb2bc6548bbd61489637d1443606feaa7037a",
+      "stable_version": "4.19.322",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "net/unix/af_unix.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "af_unix: Remove put_pid()/put_cred() in copy_peercred().",
+      "patch_sha256": "24eaac573dc926e01fa267d70825d3c28ba6a2030c8ab759dc101018b0e6e374",
+      "enabled": true
+    },
+    {
+      "id": "T1-0121",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0121-471b1417b35e-netfilter-nf-conncount-fix-wrong-variable-type.patch",
+      "stable_sha": "471b1417b35eb52913a48ca97492f06ab918569d",
+      "stable_version": "4.19.322",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/nf_conncount.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: nf_conncount: fix wrong variable type",
+      "patch_sha256": "67a9201399fdb42361db1a274d3059449cb87dfd5976d258038c1eee24534f5d",
+      "enabled": true
+    },
+    {
+      "id": "T1-0122",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0122-2d6a7a1ee386-smp-add-missing-destroy-work-on-stack-call-in-sm.patch",
+      "stable_sha": "2d6a7a1ee3862d129c0e0fbd3cc147e185a379dc",
+      "stable_version": "4.19.322",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/smp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "smp: Add missing destroy_work_on_stack() call in smp_call_on_cpu()",
+      "patch_sha256": "ba8a32ab5c9b9fe1e2f34f3cdb3188452cec266410d59dc965ad5be810d535a5",
+      "enabled": true
+    },
+    {
+      "id": "T1-0123",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0123-f82cb7f24032-squashfs-sanity-check-symbolic-link-size.patch",
+      "stable_sha": "f82cb7f24032ed023fc67d26ea9bf322d8431a90",
+      "stable_version": "4.19.322",
+      "cves": [
+        "CVE-2024-46744"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/squashfs/inode.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "Squashfs: sanity check symbolic link size",
+      "patch_sha256": "e67ce81f742b5ae18916f6b3f512479ce65c3ecb9f427b2b67206dd3dfed63c7",
+      "enabled": true
+    },
+    {
+      "id": "T1-0124",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0124-432efdbe7da5-rtmutex-drop-rt-mutex-wait-lock-before-schedulin.patch",
+      "stable_sha": "432efdbe7da5ecfcbc0c2180cfdbab1441752a38",
+      "stable_version": "4.19.322",
+      "cves": [
+        "CVE-2024-46829"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/locking/rtmutex.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "rtmutex: Drop rt_mutex::wait_lock before scheduling",
+      "patch_sha256": "f8beff467fa336acd478f862f4d600e267088a52e05e97c37fe6e70950bd66c3",
+      "enabled": true
+    },
+    {
+      "id": "T1-0125",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0125-ce8f41fca0b6-ext4-return-error-on-ext4-find-inline-entry.patch",
+      "stable_sha": "ce8f41fca0b6bc69753031afea8fc01f97b5e1af",
+      "stable_version": "4.19.323",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/inline.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: return error on ext4_find_inline_entry",
+      "patch_sha256": "436b5dd3ab94dab263bac577c062a0d3a94835732fd1dac5fec60ba73108b6bf",
+      "enabled": true
+    },
+    {
+      "id": "T1-0126",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0126-5b076d37e8d9-ext4-avoid-oob-when-system-data-xattr-changes-un.patch",
+      "stable_sha": "5b076d37e8d99918e9294bd6b35a8bbb436819b0",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-47701"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/inline.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: avoid OOB when system.data xattr changes underneath the filesystem",
+      "patch_sha256": "f5ec887316aa6760fd8282adb4d85a9869a4875ed4855a436c76ede4a962f2fc",
+      "enabled": true
+    },
+    {
+      "id": "T1-0127",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0127-872eca64c326-netfilter-nf-reject-ipv6-fix-nf-reject-ip6-tcphd.patch",
+      "stable_sha": "872eca64c3267dbc5836b715716fc6c03a18eda7",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-47685"
+      ],
+      "cvss": null,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/ipv6/netfilter/nf_reject_ipv6.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: nf_reject_ipv6: fix nf_reject_ip6_tcphdr_put()",
+      "patch_sha256": "dec6e67f42356e46c04ebf54f04b28b03f92bb2322e72645d93ba6df50799873",
+      "enabled": true
+    },
+    {
+      "id": "T1-0128",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0128-89b9b6fa4463-crypto-aead-cipher-zeroize-key-buffer-after-use.patch",
+      "stable_sha": "89b9b6fa4463daf820e6a5ef65c3b0c2db239513",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-42229"
+      ],
+      "cvss": null,
+      "subsystem": "tier1_ext",
+      "files": [
+        "crypto/aead.c",
+        "crypto/cipher.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "crypto: aead,cipher - zeroize key buffer after use",
+      "patch_sha256": "daba583939c9730f9fff4c7ce12437ea733683bd9298f126df1bf61579a76dd3",
+      "enabled": true
+    },
+    {
+      "id": "T1-0129",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0129-6cc13a80a26e-vfs-fix-race-between-evice-inodes-and-find-inode.patch",
+      "stable_sha": "6cc13a80a26e6b48f78c725c01b91987d61563ef",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-47679"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/inode.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "vfs: fix race between evice_inodes() and find_inode()&iput()",
+      "patch_sha256": "12d4b05c0981488f7ba14902ae9c91c9ed946b5c17d88da5b095f4403601e226",
+      "enabled": true
+    },
+    {
+      "id": "T1-0130",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0130-d70ca7598943-net-avoid-potential-underflow-in-qdisc-pkt-len-i.patch",
+      "stable_sha": "d70ca7598943572d5e384227bd268acb5109bf72",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-49949"
+      ],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/dev.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: avoid potential underflow in qdisc_pkt_len_init() with UFO",
+      "patch_sha256": "20ee441109aaae3958461e41ba0036f0cb7c39a3e6d2e0452197251c327f6963",
+      "enabled": true
+    },
+    {
+      "id": "T1-0131",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0131-d7d1a28f5dd5-net-add-more-sanity-checks-to-qdisc-pkt-len-init.patch",
+      "stable_sha": "d7d1a28f5dd57b4d83def876f8d7b4403bd37df9",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-49948"
+      ],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/dev.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: add more sanity checks to qdisc_pkt_len_init()",
+      "patch_sha256": "7af671d82a38f7ce8def2a6282a87f1d30327b0162bf8f05b3b666f9180ef580",
+      "enabled": true
+    },
+    {
+      "id": "T1-0132",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0132-098a9b686df8-ipv4-check-in-dev-earlier-for-ioctl-siocsifaddr.patch",
+      "stable_sha": "098a9b686df8c560f5f7683a1a388646aae0f023",
+      "stable_version": "4.19.323",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/devinet.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv4: Check !in_dev earlier for ioctl(SIOCSIFADDR).",
+      "patch_sha256": "47fbbe6106d0f9214ee646621b44eddf3a61e63bf7dc91480cc0ac0001494922",
+      "enabled": true
+    },
+    {
+      "id": "T1-0133",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0133-05905659e259-ipv4-mask-upper-dscp-bits-and-ecn-bits-in-netlin.patch",
+      "stable_sha": "05905659e2591368b50eaa79d94c75aeb18c46ef",
+      "stable_version": "4.19.323",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/fib_frontend.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv4: Mask upper DSCP bits and ECN bits in NETLINK_FIB_LOOKUP family",
+      "patch_sha256": "05ffac27b22e651367ec31cd458443a97aa14b34cddb200028fb8ad22a7dec3a",
+      "enabled": true
+    },
+    {
+      "id": "T1-0134",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0134-09e4ae353c0a-tcp-avoid-reusing-fin-wait2-when-trying-to-find.patch",
+      "stable_sha": "09e4ae353c0ae9e1c54ec566a31c9e4f7cda97b1",
+      "stable_version": "4.19.323",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_ipv4.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: avoid reusing FIN_WAIT2 when trying to find port in connect() process",
+      "patch_sha256": "7e6c979be57f5ec9e33c62e48633ce3fa2982d64a0fdfb5f05feeec5a1a565a3",
+      "enabled": true
+    },
+    {
+      "id": "T1-0135",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0135-e17ebe4fdd76-ext4-aovid-use-after-free-in-ext4-ext-insert-ext.patch",
+      "stable_sha": "e17ebe4fdd7665c93ae9459ba40fcdfb76769ac1",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-49883"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/extents.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: aovid use-after-free in ext4_ext_insert_extent()",
+      "patch_sha256": "9fef9f8bd17ecefed9b3b81a33d3f9565c93e3613030110350319b767e927ba7",
+      "enabled": true
+    },
+    {
+      "id": "T1-0136",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0136-d4574bda6390-ext4-fix-double-brelse-the-buffer-of-the-extents.patch",
+      "stable_sha": "d4574bda63906bf69660e001470bfe1a0ac524ae",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-49882"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/extents.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ext4: fix double brelse() the buffer of the extents path",
+      "patch_sha256": "c18ede7689c43d515b9e2322107aff7fd1f65efaa4f1c01be743283f38673dc0",
+      "enabled": true
+    },
+    {
+      "id": "T1-0137",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0137-393a46f60ea4-ext4-fix-slab-use-after-free-in-ext4-split-exten.patch",
+      "stable_sha": "393a46f60ea4f249dc9d496d4eb2d542f5e11ade",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-49884"
+      ],
+      "cvss": 7.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/ext4/extents.c"
+      ],
+      "apply_mode": "CONTEXT_ADAPT",
+      "subject": "ext4: fix slab-use-after-free in ext4_split_extent_at()",
+      "patch_sha256": "50966f92a37e9b7da8224b809d1df94b98abcca6addccc4c1fcc6448ed181edf",
+      "enabled": true
+    },
+    {
+      "id": "T1-0138",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0138-a58878d7106b-tcp-fix-tcp-enter-recovery-to-zero-retrans-stamp.patch",
+      "stable_sha": "a58878d7106b229a2d91a647629a0a7bedccaa8a",
+      "stable_version": "4.19.323",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/tcp_input.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "tcp: fix tcp_enter_recovery() to zero retrans_stamp when it's safe",
+      "patch_sha256": "6f13c4c5f919ebab13cffc331b25332f14a1691e239946b54b38b509178695d8",
+      "enabled": true
+    },
+    {
+      "id": "T1-0139",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0139-29f085345cde-posix-clock-fix-missing-timespec64-check-in-pc-c.patch",
+      "stable_sha": "29f085345cde24566efb751f39e5d367c381c584",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-50195",
+        "CVE-2024-50210"
+      ],
+      "cvss": 7.1,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/time/posix-clock.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "posix-clock: Fix missing timespec64 check in pc_clock_settime()",
+      "patch_sha256": "cb288d2f5315a1a5f8e21e9bf441f22b8d8fc38a6dfa57a2c2de6c2b15d2830c",
+      "enabled": true
+    },
+    {
+      "id": "T1-0140",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0140-d005400262dd-posix-clock-posix-clock-fix-unbalanced-locking-i.patch",
+      "stable_sha": "d005400262ddaf1ca1666bbcd1acf42fe81d57ce",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-50210"
+      ],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "kernel/time/posix-clock.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "posix-clock: posix-clock: Fix unbalanced locking in pc_clock_settime()",
+      "patch_sha256": "87d4f3e48f25f382f0355987fed4410ac1bf5b77219e177b7ad3e4e9b511d943",
+      "enabled": true
+    },
+    {
+      "id": "T1-0141",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0141-e7f9a6f97eb0-net-sched-stop-qdisc-tree-reduce-backlog-on-tc-h.patch",
+      "stable_sha": "e7f9a6f97eb067599a74f3bcb6761976b0ed303e",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2024-53057"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/sched",
+      "files": [
+        "net/sched/sch_api.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net/sched: stop qdisc_tree_reduce_backlog on TC_H_ROOT",
+      "patch_sha256": "e9cf459cd03b73d5f8cce92bcfa6c17d58dee3e92356ade1e3b86c13105335c0",
+      "enabled": true
+    },
+    {
+      "id": "T1-0142",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0142-2c88668d5773-net-support-ip-generic-csum-processing-in-skb-cs.patch",
+      "stable_sha": "2c88668d57735d4ff65ce35747c8aa6662cc5013",
+      "stable_version": "4.19.323",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/dev.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: support ip generic csum processing in skb_csum_hwoffload_help",
+      "patch_sha256": "3f0d106096dd59c27d14d3a61ab04ff3757ff7132e6ff95edef7d208c3e861d0",
+      "enabled": true
+    },
+    {
+      "id": "T1-0143",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0143-bcefc3cd7f59-net-skip-offload-for-netif-f-ipv6-csum-if-ipv6-h.patch",
+      "stable_sha": "bcefc3cd7f592a70fcbbbfd7ad1fbc69172ea78b",
+      "stable_version": "4.19.323",
+      "cves": [
+        "CVE-2025-21629",
+        "CVE-2025-39770"
+      ],
+      "cvss": 8.2,
+      "subsystem": "net/core",
+      "files": [
+        "net/core/dev.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: skip offload for NETIF_F_IPV6_CSUM if ipv6 header contains extension",
+      "patch_sha256": "795600145db42d3462b47e6828528b9ad2724cce589385acf4255b8c91acc250",
+      "enabled": true
+    },
+    {
+      "id": "T1-0144",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0144-c3ce634ad953-security-keys-fix-slab-out-of-bounds-in-key-task.patch",
+      "stable_sha": "c3ce634ad953ce48c75c39bdfd8b711dd95f346f",
+      "stable_version": "4.19.324",
+      "cves": [
+        "CVE-2024-50301"
+      ],
+      "cvss": 7.8,
+      "subsystem": "tier1_ext",
+      "files": [
+        "security/keys/keyring.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "security/keys: fix slab-out-of-bounds in key_task_permission",
+      "patch_sha256": "0a4cfe95f3cc9bd9f6c1b3ca21d55b610fad6db8c9c61cfacad130090549812f",
+      "enabled": true
+    },
+    {
+      "id": "T1-0145",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0145-67b9a278b80f-sctp-properly-validate-chunk-size-in-sctp-sf-oot.patch",
+      "stable_sha": "67b9a278b80f71ec62091ded97c6bcbea33b5ec3",
+      "stable_version": "4.19.324",
+      "cves": [
+        "CVE-2024-50299"
+      ],
+      "cvss": 8.2,
+      "subsystem": "tier1_ext",
+      "files": [
+        "net/sctp/sm_statefuns.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "sctp: properly validate chunk size in sctp_sf_ootb()",
+      "patch_sha256": "bf3fed5ffdb085cf97fef638b9854451af22aeb3301d49077efa7aa2fa7d7acc",
+      "enabled": true
+    },
+    {
+      "id": "T1-0146",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0146-25ffd294fef8-nfs-fix-kmsan-warning-in-decode-getfattr-attrs.patch",
+      "stable_sha": "25ffd294fef81a7f3cd9528adf21560c04d98747",
+      "stable_version": "4.19.324",
+      "cves": [
+        "CVE-2024-53066"
+      ],
+      "cvss": 9.8,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/nfs/inode.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "nfs: Fix KMSAN warning in decode_getfattr_attrs()",
+      "patch_sha256": "bdd706673365c0f47259671116c0f0ac0067078ef3b313ad46709e2feb700269",
+      "enabled": true
+    },
+    {
+      "id": "T1-0147",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0147-3e01fc3c66e6-net-bridge-xmit-make-sure-we-have-at-least-eth-h.patch",
+      "stable_sha": "3e01fc3c66e65d9afe98f1489047a1b2dd8741ca",
+      "stable_version": "4.19.324",
+      "cves": [
+        "CVE-2024-38538"
+      ],
+      "cvss": 7.3,
+      "subsystem": "tier1_ext",
+      "files": [
+        "net/bridge/br_device.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "net: bridge: xmit: make sure we have at least eth header len bytes",
+      "patch_sha256": "d20819c6174a076c68e42f1bf14c1c75c5c6865b59bd53a4c19ee63e0eb46a88",
+      "enabled": true
+    },
+    {
+      "id": "T1-0148",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0148-bb7ac96670ab-initramfs-avoid-filename-buffer-overrun.patch",
+      "stable_sha": "bb7ac96670ab1d8d681015f9d66e45dad579af4d",
+      "stable_version": "4.19.325",
+      "cves": [
+        "CVE-2024-53142"
+      ],
+      "cvss": null,
+      "subsystem": "tier1_ext",
+      "files": [
+        "init/initramfs.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "initramfs: avoid filename buffer overrun",
+      "patch_sha256": "a612ef4a40c51f3920e71165e6507d3bed755cac9a20eb49fe44e63477043062",
+      "enabled": true
+    },
+    {
+      "id": "T1-0149",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0149-3c20b5948f11-netfilter-ipset-add-missing-range-check-in-bitma.patch",
+      "stable_sha": "3c20b5948f119ae61ee35ad8584d666020c91581",
+      "stable_version": "4.19.325",
+      "cves": [
+        "CVE-2024-53141"
+      ],
+      "cvss": 7.8,
+      "subsystem": "net/netfilter",
+      "files": [
+        "net/netfilter/ipset/ip_set_bitmap_ip.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: ipset: add missing range check in bitmap_ip_uadt",
+      "patch_sha256": "d07fb325fd7540a5bdcfd1f04f0249ae17adbb6f4a33b6f436efb01bab2a1df5",
+      "enabled": true
+    },
+    {
+      "id": "T1-0150",
+      "group": "tier1-lts",
+      "patch_file": "patches/kernel-4.19/tier1-lts/0150-b4cf0e755156-jffs2-fix-use-of-uninitialized-variable.patch",
+      "stable_sha": "b4cf0e755156c277755bf572567c19f5e9a1c61d",
+      "stable_version": "4.19.325",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "core_fs_mm_unix",
+      "files": [
+        "fs/jffs2/erase.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "jffs2: fix use of uninitialized variable",
+      "patch_sha256": "973f85ae46d473b7bca814a574e8bd9d3bfccefb8253d8d710bdc04ae52d5a89",
+      "enabled": true
+    },
+    {
+      "id": "T1-0201",
+      "group": "tier1-post419",
+      "patch_file": "patches/kernel-4.19/tier1-post419/0201-ac1499fcd40f-ipv4-route-fnhe-remove-oldest-daddr.patch",
+      "upstream_sha": "ac1499fcd40fe06479e9b933347b837ccabc2a40",
+      "cves": [
+        "CVE-2025-68241"
+      ],
+      "cvss": 7.5,
+      "subsystem": "net",
+      "files": [
+        "net/ipv4/route.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv4: route: Prevent rt_bind_exception() from rebinding stale",
+      "patch_sha256": "6f0081b3d42df644770473ca344e3145ba198a78faacd858462147bac3f78aae",
+      "enabled": true
+    },
+    {
+      "id": "T1-0202",
+      "group": "tier1-post419",
+      "patch_file": "patches/kernel-4.19/tier1-post419/0202-2edfa31769a4-ip6-tunnel-clear-skb2-cb-ip4ip6-err.patch",
+      "upstream_sha": "2edfa31769a4add828a7e604b21cb82aaaa05925",
+      "cves": [
+        "CVE-2026-43037"
+      ],
+      "cvss": 9.8,
+      "subsystem": "net",
+      "files": [
+        "net/ipv6/ip6_tunnel.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ip6_tunnel: clear skb2->cb[] in ip4ip6_err()",
+      "patch_sha256": "c25a72834d3c2ff59c3977455ca91809755854c28fa61f2de8e2ea65a288e813",
+      "enabled": true
+    },
+    {
+      "id": "T1-0203",
+      "group": "tier1-post419",
+      "patch_file": "patches/kernel-4.19/tier1-post419/0203-86ab3e55673a-ipv6-icmp-clear-skb2-cb-unreach.patch",
+      "upstream_sha": "86ab3e55673a7a49a841838776f1ab18d23a67b5",
+      "cves": [
+        "CVE-2026-43038"
+      ],
+      "cvss": 9.8,
+      "subsystem": "net",
+      "files": [
+        "net/ipv6/icmp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: icmp: clear skb2->cb[] in ip6_err_gen_icmpv6_unreach()",
+      "patch_sha256": "fc0bd1a7504cf1d31a8676cbd4c6c665e95dda4a942c58db0fd87fe42ecd9ece",
+      "enabled": true
+    },
+    {
+      "id": "T1-0204",
+      "group": "tier1-post419",
+      "patch_file": "patches/kernel-4.19/tier1-post419/0204-cfe770220ac2-netfilter-xt-tcpudp-option-walker-oob.patch",
+      "upstream_sha": "cfe770220ac2dbd3e104c6b45094037455da81d4",
+      "cves": [
+        "CVE-2026-43452"
+      ],
+      "cvss": 8.2,
+      "subsystem": "net",
+      "files": [
+        "net/netfilter/xt_tcpudp.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "netfilter: x_tables: guard option walkers against 1-byte tail",
+      "patch_sha256": "2845ed3e664f055b6ded8a19a909ae7d474d7cd4220d3d28416b41c438bbd8f2",
+      "enabled": true
+    },
+    {
+      "id": "T1-0205",
+      "group": "tier1-post419",
+      "patch_file": "patches/kernel-4.19/tier1-post419/0205-d0f86fb36eb2-udp-offload-tunnel-segmentation-uaf.patch",
+      "upstream_sha": "d0f86fb36eb260abd10007b62c9dcc1028e03e61",
+      "cves": [
+        "CVE-2026-74705"
+      ],
+      "cvss": 10.0,
+      "subsystem": "net",
+      "files": [
+        "net/ipv4/udp_offload.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "udp: fix potential use-after-free in tunnel segmentation",
+      "patch_sha256": "43db39da3a42fb94f600a714050a915ed0d002a9aec4419549a1f5fb7954cbbf",
+      "enabled": true
+    },
+    {
+      "id": "T1-0206",
+      "group": "tier1-post419",
+      "patch_file": "patches/kernel-4.19/tier1-post419/0206-d5dc1e69fd72-inet-frags-strip-gso-state.patch",
+      "upstream_sha": "d5dc1e69fd7258ea605c9952e5d5947539159ae3",
+      "cves": [
+        "CVE-2026-80590"
+      ],
+      "cvss": 8.6,
+      "subsystem": "net",
+      "files": [
+        "net/ipv4/inet_fragment.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "inet: frags: strip GSO state from fragments before reassembly",
+      "patch_sha256": "127fec74ab113d2335c1ae17ee9df2487d70600f2a1c94ea34620fa1a52b27d1",
+      "enabled": true
+    },
+    {
+      "id": "T1-0207",
+      "group": "tier1-post419",
+      "patch_file": "patches/kernel-4.19/tier1-post419/0207-ee319bd3a0e9-ipv6-find-hdr-past-end.patch",
+      "upstream_sha": "ee319bd3a0e976af5087cbe59ebc50a66f31d202",
+      "cves": [
+        "CVE-2026-98532"
+      ],
+      "cvss": 8.1,
+      "subsystem": "net",
+      "files": [
+        "net/ipv6/exthdrs_core.c"
+      ],
+      "apply_mode": "CLEAN",
+      "subject": "ipv6: do not let ipv6_find_hdr() return an offset past the",
+      "patch_sha256": "3d87f31857224d330fcb92e125d5e9144cd49a182f4d5ced74596a2d7bdb31e8",
+      "enabled": true
+    },
+    {
+      "id": "T1-0301",
+      "group": "tier1-fq",
+      "patch_file": "patches/kernel-4.19/tier1-fq/0301-7041101ff6c3-sch-fq-initial-quantum-overflow.patch",
+      "upstream_sha": "7041101ff6c3a94eb51e0f418f2b12e4f2885db4",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/sched",
+      "files": [
+        "net/sched/sch_fq.c"
+      ],
+      "apply_mode": "ADAPTED_419",
+      "subject": "net/sched: sch_fq: fix integer overflow of initial_quantum / credit",
+      "patch_sha256": "31760cecb91271b12b97e0d34a3c8855a3997c302a060a8f7b6a22de382e13d4",
+      "enabled": true
+    },
+    {
+      "id": "T1-0302",
+      "group": "tier1-fq",
+      "patch_file": "patches/kernel-4.19/tier1-fq/0302-sch-fq-ce-threshold-timer-slack-horizon.patch",
+      "upstream_sha": "48872c11b772/583396f4ca4d",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/sched",
+      "files": [
+        "include/uapi/linux/pkt_sched.h",
+        "net/sched/sch_fq.c"
+      ],
+      "allowed_headers": [
+        "include/uapi/linux/pkt_sched.h"
+      ],
+      "apply_mode": "ZERO_KABI_BACKPORT",
+      "subject": "net/sched: sch_fq: add ce_threshold and timer_slack support",
+      "patch_sha256": "c2ca6ebd781fc1b64318e4c33c222b04bf5dc5cad6b26937098a318af61fb84a",
+      "enabled": true
+    },
+    {
+      "id": "T0-0401",
+      "group": "tier0-cc",
+      "patch_file": "patches/kernel-4.19/tier0-cc/0401-bbr3-zero-offset-hooks.patch",
+      "upstream_sha": "674859761ded9f32690c7bdaf22ef585531452ed",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "include/net/tcp.h",
+        "net/ipv4/tcp_rate.c",
+        "net/ipv4/tcp_input.c",
+        "net/ipv4/tcp_output.c",
+        "net/ipv4/tcp_timer.c"
+      ],
+      "allowed_headers": [
+        "include/net/tcp.h"
+      ],
+      "apply_mode": "ZERO_KABI_HOOKS",
+      "subject": "net/ipv4: add zero-offset BBRv3 rate_sample, skb_cb[72..79], and ops_ext hooks",
+      "patch_sha256": "f845d974d8a2a85ca95d1ac27fdd6832805d14671d667ca82535d038d3d8fdf1",
+      "enabled": true
+    },
+    {
+      "id": "T0-0402",
+      "group": "tier0-cc",
+      "patch_file": "patches/kernel-4.19/tier0-cc/0402-kconfig-makefile-bbr3-roccet.patch",
+      "upstream_sha": "bt10-tier0-kbuild-wiring",
+      "cves": [],
+      "cvss": null,
+      "subsystem": "net/ipv4",
+      "files": [
+        "net/ipv4/Kconfig",
+        "net/ipv4/Makefile"
+      ],
+      "allow_kbuild_wiring": true,
+      "apply_mode": "KBUILD_WIRING",
+      "subject": "net/ipv4: wire TCP_CONG_BBR3 and TCP_CONG_ROCCET into Kconfig and Makefile",
+      "patch_sha256": "6c9c0aff025b7deef4dfa4743b7135187855a204ad4b8be2da70a23dac0c4386",
+      "enabled": true
+    }
+  ]
+}

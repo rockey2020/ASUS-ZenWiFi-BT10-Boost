@@ -22,6 +22,7 @@
 
 */
 
+#ifndef BT10_TIER0_LAN_ONLY
 #include <shared.h>
 #include <rc.h>
 #if defined(BT10) && defined(RTCONFIG_AMAS)
@@ -85,6 +86,12 @@ typedef u_int8_t u8;
 #ifdef HND_ROUTER
 #include <linux/if_bridge.h>
 #endif /* HND_ROUTER */
+#ifdef BT10
+#include <sched.h>
+#include <sys/file.h>
+#include <sys/klog.h>
+#include <sys/resource.h>
+#endif
 #ifdef RTCONFIG_AMAS
 #include <cfg_onboarding.h>
 #endif
@@ -467,6 +474,386 @@ static void bt10_vif_apsd(char *ifname, int unit, int subunit)
 			logmessage("BT10", "wl%d.%d APSD inheritance unconfirmed", unit, b);
 	}
 }
+
+/* Keep per-BSS pspretend_retry_limit active across all three bands' fronthaul
+ * AP VIFs (including RE fronthaul VIFs while never touching RE STA primaries)
+ * without writing NVRAM. Respects explicit non-5 user overrides. */
+static void bt10_vif_pspretend(char *ifname, int unit, int subunit)
+{
+	char radio[16], key[48], vif[16];
+	int b, instance = -1, re;
+	const char *mode, *ov;
+
+	if (!ifname || unit < 0 || unit > 2 || subunit > 15)
+		return;
+	snprintf(key, sizeof(key), "wl%d_radio", unit);
+	if (nvram_match(key, "0"))
+		return;
+	snprintf(radio, sizeof(radio), "wl%d", unit);
+	if (wl_ioctl(radio, WLC_GET_INSTANCE, &instance, sizeof(instance)) ||
+	    instance != unit)
+		return;
+	re = nvram_match("re_mode", "1");
+	if (subunit <= 0) {
+		if (strcmp(ifname, radio))
+			return;
+		snprintf(key, sizeof(key), "wl%d_bss_enabled", unit);
+		if (!nvram_match(key, "0") &&
+		    !find_in_list(nvram_safe_get("apg_br0_bh_wlifnames"), radio)) {
+			snprintf(key, sizeof(key), "wl%d_mode", unit);
+			mode = nvram_safe_get(key);
+			if ((!*mode && !(re && find_in_list(nvram_safe_get("sta_phy_ifnames"), radio))) ||
+			    !strcmp(mode, "ap")) {
+				snprintf(key, sizeof(key), "wl%d_pspretend_retry_limit", unit);
+				ov = nvram_get(key);
+				if (!ov || !ov[0] || !strcmp(ov, "5")) {
+					int cur = -1;
+					if (wl_bssiovar_get(radio, "pspretend_retry_limit", 0, &cur, sizeof(cur)) == 0 &&
+					    cur == 0)
+						wl_bssiovar_setint(radio, "pspretend_retry_limit", 0, 5);
+				}
+			}
+		}
+	}
+	for (b = (subunit > 0) ? subunit : 1; b <= ((subunit > 0) ? subunit : 15); b++) {
+		int cur = -1;
+		snprintf(vif, sizeof(vif), "wl%d.%d", unit, b);
+		if (subunit > 0 && strcmp(ifname, vif))
+			continue;
+		if (subunit <= 0) {
+			snprintf(key, sizeof(key), "wl%d_vifs", unit);
+			if (!find_in_list(nvram_safe_get(key), vif))
+				continue;
+		}
+		if (find_in_list(nvram_safe_get("apg_br0_bh_wlifnames"), vif))
+			continue;
+		snprintf(key, sizeof(key), "%s_bss_enabled", vif);
+		if (!nvram_match(key, "1"))
+			continue;
+		snprintf(key, sizeof(key), "%s_mode", vif);
+		mode = nvram_safe_get(key);
+		if (*mode && strcmp(mode, "ap"))
+			continue;
+		snprintf(key, sizeof(key), "%s_pspretend_retry_limit", vif);
+		ov = nvram_get(key);
+		if (ov && ov[0] && strcmp(ov, "5"))
+			continue;
+		if (wl_bssiovar_get(radio, "pspretend_retry_limit", b, &cur, sizeof(cur)) == 0 &&
+		    cur == 0)
+			wl_bssiovar_setint(radio, "pspretend_retry_limit", b, 5);
+	}
+}
+
+static void bt10_apply_wifi_rps(const char *ifname)
+{
+	char path[80];
+	const char *mask = NULL;
+	size_t len, i;
+	int n;
+
+	if (!ifname)
+		return;
+	for (len = 0; len < 16 && ifname[len]; len++)
+		;
+	if (len < 3 || len > 15)
+		return;
+	if (ifname[0] == 'w' && ifname[1] == 'l' &&
+	    ifname[2] >= '0' && ifname[2] <= '2') {
+		if (len == 3) {
+			mask = "0";
+		} else if (ifname[3] == '.' && ifname[4] != '\0') {
+			for (i = 4; i < len; i++) {
+				if (ifname[i] < '0' || ifname[i] > '9')
+					return;
+			}
+			mask = "0";
+		}
+	} else if (len >= 6 && ifname[0] == 'w' && ifname[1] == 'd' &&
+		   ifname[2] == 's' && ifname[3] >= '0' && ifname[3] <= '2' &&
+		   ifname[4] == '.') {
+		if (ifname[5] < '0' || ifname[5] > '9' ||
+		    ifname[len - 1] < '0' || ifname[len - 1] > '9')
+			return;
+		for (i = 5; i < len; i++) {
+			if (ifname[i] == '.') {
+				if (ifname[i - 1] == '.')
+					return;
+			} else if (ifname[i] < '0' || ifname[i] > '9') {
+				return;
+			}
+		}
+		mask = "0";
+	}
+	if (!mask)
+		return;
+	n = snprintf(path, sizeof(path), "/sys/class/net/%s/queues", ifname);
+	if (n <= 0 || (size_t)n >= sizeof(path))
+		return;
+	{
+		DIR *qdir = opendir(path);
+		struct dirent *qde;
+		unsigned qn;
+		if (!qdir)
+			return;
+		for (qn = 0; qn < 64 && (qde = readdir(qdir)) != NULL; qn++) {
+			char rps_path[96];
+			const char *qname = qde->d_name;
+			size_t qlen;
+			if (strncmp(qname, "rx-", 3) != 0 || qname[3] == '\0')
+				continue;
+			for (qlen = 3; qname[qlen] >= '0' && qname[qlen] <= '9'; qlen++)
+				;
+			if (qname[qlen] != '\0' || qlen > 8)
+				continue;
+			n = snprintf(rps_path, sizeof(rps_path), "%s/%s/rps_cpus", path, qname);
+			if (n > 0 && (size_t)n < sizeof(rps_path) && access(rps_path, W_OK) == 0)
+				f_write_string(rps_path, mask, 0, 0);
+		}
+		closedir(qdir);
+	}
+}
+
+static void bt10_apply_all_wifi_rps(void)
+{
+	DIR *dir = opendir("/sys/class/net");
+	struct dirent *de;
+	unsigned n;
+
+	if (!dir)
+		return;
+	for (n = 0; n < 256 && (de = readdir(dir)) != NULL; n++)
+		bt10_apply_wifi_rps(de->d_name);
+	closedir(dir);
+}
+#endif
+
+#ifdef BT10
+static int bt10_read_printk_console_level(void)
+{
+	char buf[32];
+	int cur = -1;
+
+	if (f_read_string("/proc/sys/kernel/printk", buf, sizeof(buf)) > 0 &&
+	    sscanf(buf, "%d", &cur) == 1 && cur >= 0 && cur <= 8)
+		return cur;
+	return -1;
+}
+
+static void bt10_clamp_printk_console(void)
+{
+	int level, cur;
+	char buf[8];
+
+	if (access("/tmp/bt10_uart_debug", F_OK) == 0)
+		return;
+	level = nvram_get_int("console_loglevel");
+	if (level <= 0 || level > 4)
+		level = 4;
+	cur = bt10_read_printk_console_level();
+	if (cur >= 1 && cur <= 3 && cur < level)
+		return;
+	klogctl(8, NULL, level);
+	snprintf(buf, sizeof(buf), "%d\n", level);
+	f_write_string("/proc/sys/kernel/printk", buf, 0, 0);
+}
+
+static void bt10_restore_default_sched_rt(void)
+{
+	/* Restore Linux kernel default RT bandwidth (1000000 / 950000 us).
+	 * Expand sched_rt_period_us FIRST so setting runtime=950000 never fails
+	 * with EINVAL if a prior hot-restart left period at 100000 us; if shrinking
+	 * from a larger period/runtime, lower runtime first then period. */
+	if (f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0) < 0) {
+		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);
+		f_write_string("/proc/sys/kernel/sched_rt_period_us", "1000000", 0, 0);
+	} else {
+		f_write_string("/proc/sys/kernel/sched_rt_runtime_us", "950000", 0, 0);
+	}
+}
+
+#ifndef BT10_PROC_ROOT
+#define BT10_PROC_ROOT "/proc"
+#endif
+
+static int bt10_is_digits_only(const char *s)
+{
+	if (!s || *s < '0' || *s > '9')
+		return 0;
+	while (*s >= '0' && *s <= '9')
+		s++;
+	return *s == '\0';
+}
+
+static int bt10_match_prefix_digits_suffix(const char *comm, const char *prefix, const char *suffix)
+{
+	size_t plen = strlen(prefix);
+	const char *p;
+
+	if (strncmp(comm, prefix, plen) != 0)
+		return 0;
+	p = comm + plen;
+	if (*p < '0' || *p > '9')
+		return 0;
+	while (*p >= '0' && *p <= '9')
+		p++;
+	return strcmp(p, suffix) == 0;
+}
+
+/* Return negative CFS nice target for allowlisted Broadcom/wireless RT-prone
+ * threads, or +1 when untouched (never touch migration/N, irq/N, button,
+ * bcmsw_recycle, sing-box, AdGuardHome, or dhdN_dpc). */
+static int bt10_rt_target_nice(const char *comm)
+{
+	if (!comm || !*comm)
+		return 1;
+	/* Tier -15: softirq & skb_free_task */
+	if ((strncmp(comm, "ksoftirqd/", 10) == 0 && bt10_is_digits_only(comm + 10)) ||
+	    strcmp(comm, "skb_free_task") == 0)
+		return -15;
+	/* Tier -14: Ethernet RX */
+	if (strcmp(comm, "bcmsw_rx") == 0)
+		return -14;
+	/* Tier -12: primary WLAN/Crossbow FWQ & TCP/GSO offload */
+	if (bt10_match_prefix_digits_suffix(comm, "wl", "-kthrd") ||
+	    bt10_match_prefix_digits_suffix(comm, "xbow_wlan_", "_fwq") ||
+	    strcmp(comm, "xbow_gdx_fwq") == 0 ||
+	    strcmp(comm, "bcm_tcp_task") == 0 ||
+	    (strncmp(comm, "sw_gso_", 7) == 0 && bt10_is_digits_only(comm + 7)))
+		return -12;
+	/* Tier -10: WLAN scheduler, Crossbow STQ, BPM monitor, DHD RXF */
+	if (bt10_match_prefix_digits_suffix(comm, "wl", "-scheduler") ||
+	    bt10_match_prefix_digits_suffix(comm, "xbow_wlan_", "_stq") ||
+	    strcmp(comm, "xbow_gdx_stq") == 0 ||
+	    strcmp(comm, "bpm_monitor") == 0 ||
+	    strcmp(comm, "dhd_rxf") == 0 ||
+	    bt10_match_prefix_digits_suffix(comm, "dhd", "_rxf"))
+		return -10;
+	/* Tier -5: WLAN AVS & multicast proxy */
+	if (bt10_match_prefix_digits_suffix(comm, "wl", "-avs") ||
+	    strcmp(comm, "mcpd") == 0)
+		return -5;
+	return 1;
+}
+
+static long bt10_parse_positive_pid(const char *name)
+{
+	long pid = 0;
+	size_t i;
+
+	if (!name || name[0] < '1' || name[0] > '9')
+		return -1;
+	for (i = 0; name[i] >= '0' && name[i] <= '9'; i++) {
+		if (pid > (INT_MAX - (name[i] - '0')) / 10)
+			return -1;
+		pid = pid * 10 + (name[i] - '0');
+	}
+	return name[i] == '\0' ? pid : -1;
+}
+
+static void bt10_apply_cfs_nice(pid_t tid, int target_nice)
+{
+	struct sched_param sp;
+
+	memset(&sp, 0, sizeof(sp));
+	(void)sched_setscheduler(tid, SCHED_OTHER, &sp);
+	(void)setpriority(PRIO_PROCESS, (id_t)tid, target_nice);
+}
+
+static void bt10_tune_pid_tasks(long pid, int target_nice)
+{
+	char task_dir[96];
+	DIR *tdir;
+	struct dirent *tde;
+	unsigned tn;
+	int applied = 0;
+	int r;
+
+	r = snprintf(task_dir, sizeof(task_dir), BT10_PROC_ROOT "/%ld/task", pid);
+	if (r > 0 && (size_t)r < sizeof(task_dir) && (tdir = opendir(task_dir)) != NULL) {
+		for (tn = 0; tn < 256 && (tde = readdir(tdir)) != NULL; tn++) {
+			long tid = bt10_parse_positive_pid(tde->d_name);
+			if (tid <= 1)
+				continue;
+			bt10_apply_cfs_nice((pid_t)tid, target_nice);
+			applied = 1;
+		}
+		closedir(tdir);
+	}
+	if (!applied)
+		bt10_apply_cfs_nice((pid_t)pid, target_nice);
+}
+
+/* Demote allowlisted Broadcom rtpolicy / wlinc RT-promoted threads to high-weight
+ * CFS (SCHED_OTHER + negative nice) so busy-polling/yield() loops never exhaust
+ * Linux's 950ms/1000ms RT bandwidth and trigger sched RT throttling. */
+void bt10_tune_rt_threads(void)
+{
+	DIR *dir = opendir(BT10_PROC_ROOT);
+	struct dirent *de;
+	unsigned n;
+
+	if (!dir)
+		return;
+	for (n = 0; n < 4096 && (de = readdir(dir)) != NULL; n++) {
+		char path[96], comm[32];
+		long pid = bt10_parse_positive_pid(de->d_name);
+		size_t len;
+		int r, target_nice;
+
+		if (pid <= 1)
+			continue;
+		r = snprintf(path, sizeof(path), BT10_PROC_ROOT "/%ld/comm", pid);
+		if (r <= 0 || (size_t)r >= sizeof(path))
+			continue;
+		if (f_read_string(path, comm, sizeof(comm)) <= 0)
+			continue;
+		comm[sizeof(comm) - 1] = '\0';
+		len = strlen(comm);
+		while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r'))
+			comm[--len] = '\0';
+		target_nice = bt10_rt_target_nice(comm);
+		if (target_nice >= 0)
+			continue;
+		bt10_tune_pid_tasks(pid, target_nice);
+	}
+	closedir(dir);
+}
+
+/* One-time versioned wireless NVRAM convergence on upgrade from 2026.18/19.
+ * Runs in start_lan() BEFORE the first wlconf/start_wireless on CAP and RE so
+ * both nodes boot identically (0 runtime restart_wireless), then never
+ * overwrites subsequent manual WebUI edits. */
+static void bt10_converge_wireless_profile(void)
+{
+	if (nvram_match("restore_defaults", "1"))
+		return;
+	if (nvram_match("bt10_wireless_profile", "2026.20"))
+		return;
+	if (nvram_match("wl_ofdma", "0"))
+		nvram_set("wl_ofdma", "1");
+	if (nvram_match("wl_mumimo", "0"))
+		nvram_set("wl_mumimo", "1");
+	if (nvram_match("wl0_ofdma", "0"))
+		nvram_set("wl0_ofdma", "1");
+	if (nvram_match("wl1_ofdma", "0"))
+		nvram_set("wl1_ofdma", "1");
+	if (nvram_match("wl0_mumimo", "0"))
+		nvram_set("wl0_mumimo", "1");
+	if (nvram_match("wl1_mumimo", "0"))
+		nvram_set("wl1_mumimo", "1");
+	if (!nvram_match("wl2_ofdma", "0"))
+		nvram_set("wl2_ofdma", "0");
+	if (!nvram_match("wl2_mumimo", "0"))
+		nvram_set("wl2_mumimo", "0");
+	if (nvram_match("wl0_frameburst", "off"))
+		nvram_set("wl0_frameburst", "on");
+	if (nvram_match("wl1_frameburst", "off"))
+		nvram_set("wl1_frameburst", "on");
+	if (nvram_match("wl2_frameburst", "off"))
+		nvram_set("wl2_frameburst", "on");
+	nvram_set("bt10_wireless_profile", "2026.20");
+	nvram_commit();
+}
 #endif
 
 void start_wl(void)
@@ -534,6 +921,10 @@ void start_wl(void)
 			free(lan_ifnames);
 #ifdef RTCONFIG_MLO
 			bring_up_wifi_in_mlo_config();
+#endif
+#ifdef BT10
+			bt10_apply_all_wifi_rps();
+			bt10_tune_rt_threads();
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 			set_wltxpower();
@@ -1458,6 +1849,221 @@ static void set_ai_vlan_itf(void) {
 }
 #endif
 
+#endif /* !BT10_TIER0_LAN_ONLY */
+
+#if defined(BT10)
+#ifndef BT10_TIER0_LOCK_PATH
+#define BT10_TIER0_LOCK_PATH "/var/lock/bt10-tier0.lock"
+#endif
+#ifndef BT10_TIER0_SYS_MOD
+#define BT10_TIER0_SYS_MOD "/sys/module"
+#endif
+#ifndef BT10_TIER0_MOD_BASE
+#define BT10_TIER0_MOD_BASE "/lib/modules/4.19.294"
+#endif
+#ifndef BT10_TIER0_PROC_AVAIL_CC
+#define BT10_TIER0_PROC_AVAIL_CC "/proc/sys/net/ipv4/tcp_available_congestion_control"
+#endif
+#ifndef BT10_TIER0_PROC_CC
+#define BT10_TIER0_PROC_CC "/proc/sys/net/ipv4/tcp_congestion_control"
+#endif
+#ifndef BT10_TIER0_MODPROBE
+#define BT10_TIER0_MODPROBE(name) modprobe((char *)(name))
+#endif
+#ifndef BT10_TIER0_INSMOD
+#define BT10_TIER0_INSMOD(path) eval("/sbin/insmod", (char *)(path))
+#endif
+
+static int bt10_has_token(const char *buf, const char *tok)
+{
+	size_t toklen;
+	const char *p;
+
+	if (!buf || !tok || !*tok)
+		return 0;
+	toklen = strlen(tok);
+	p = buf;
+	while (*p) {
+		const char *start;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+			p++;
+		if (!*p)
+			break;
+		start = p;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+			p++;
+		if ((size_t)(p - start) == toklen && memcmp(start, tok, toklen) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+static __attribute__((noinline)) ssize_t bt10_tier0_read_file(const char *path, char *buf, size_t cap)
+{
+	int fd;
+	size_t total = 0;
+
+	if (!path || !buf || cap < 2)
+		return -1;
+	do {
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0) {
+		buf[0] = '\0';
+		return -1;
+	}
+	while (total < cap - 1) {
+		ssize_t n = read(fd, buf + total, (cap - 1) - total);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			buf[0] = '\0';
+			return -1;
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
+	close(fd);
+	buf[total] = '\0';
+	return (ssize_t)total;
+}
+
+static __attribute__((noinline)) int bt10_tier0_write_file(const char *path, const char *val)
+{
+	int fd;
+	size_t len, written = 0;
+
+	if (!path || !val)
+		return -1;
+	len = strlen(val);
+	do {
+		fd = open(path, O_WRONLY | O_CLOEXEC);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0)
+		return -1;
+	while (written < len) {
+		ssize_t n = write(fd, val + written, len - written);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		if (n == 0) {
+			close(fd);
+			return -1;
+		}
+		written += (size_t)n;
+	}
+	if (close(fd) != 0)
+		return -1;
+	return 0;
+}
+
+static __attribute__((noinline)) int bt10_tier0_cur_cc_is(const char *want)
+{
+	char cur[32];
+	ssize_t n = bt10_tier0_read_file(BT10_TIER0_PROC_CC, cur, sizeof(cur));
+	const char *p = cur;
+	size_t len;
+
+	if (n <= 0 || !want)
+		return 0;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	len = strcspn(p, " \t\r\n");
+	return len == strlen(want) && memcmp(p, want, len) == 0;
+}
+
+static __attribute__((noinline)) int bt10_tier0_lock(void)
+{
+	int fd, rc;
+
+	do {
+		fd = open(BT10_TIER0_LOCK_PATH, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0)
+		return -1;
+	do {
+		rc = flock(fd, LOCK_EX);
+	} while (rc < 0 && errno == EINTR);
+	if (rc < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static __attribute__((noinline)) void bt10_tier0_unlock(int fd)
+{
+	if (fd < 0)
+		return;
+	while (flock(fd, LOCK_UN) < 0 && errno == EINTR)
+		;
+	close(fd);
+}
+
+static __attribute__((noinline)) void bt10_tier0_load_modules(void)
+{
+	static const struct {
+		const char *name;
+		const char *path;
+	} tier0_mods[] = {
+		{ "tcp_bbr3",   BT10_TIER0_MOD_BASE "/kernel/net/ipv4/tcp_bbr3.ko" },
+		{ "tcp_roccet", BT10_TIER0_MOD_BASE "/kernel/net/ipv4/tcp_roccet.ko" },
+		{ "sch_cake",   BT10_TIER0_MOD_BASE "/kernel/net/sched/sch_cake.ko" },
+	};
+	char sys_path[64];
+	size_t i;
+
+	for (i = 0; i < sizeof(tier0_mods) / sizeof(tier0_mods[0]); i++) {
+		int r = snprintf(sys_path, sizeof(sys_path), "%s/%s",
+				 BT10_TIER0_SYS_MOD, tier0_mods[i].name);
+		if (r > 0 && (size_t)r < sizeof(sys_path) && access(sys_path, F_OK) == 0)
+			continue;
+		if (BT10_TIER0_MODPROBE(tier0_mods[i].name) == 0)
+			continue;
+		if (BT10_TIER0_INSMOD(tier0_mods[i].path) == 0)
+			continue;
+		logmessage("bt10-tier0", "module %s load failed (fallback active)",
+			   tier0_mods[i].name);
+	}
+}
+
+static __attribute__((noinline)) void bt10_tier0_select_cc(void)
+{
+	char avail[256];
+	ssize_t n = bt10_tier0_read_file(BT10_TIER0_PROC_AVAIL_CC, avail, sizeof(avail));
+
+	if (n > 0 && bt10_has_token(avail, "bbr3")) {
+		if (bt10_tier0_cur_cc_is("bbr3"))
+			return;
+		if (bt10_tier0_write_file(BT10_TIER0_PROC_CC, "bbr3\n") == 0 &&
+		    bt10_tier0_cur_cc_is("bbr3"))
+			return;
+	}
+	if (!bt10_tier0_cur_cc_is("bbr"))
+		(void)bt10_tier0_write_file(BT10_TIER0_PROC_CC, "bbr\n");
+	logmessage("bt10-tier0", "bbr3 unavailable; keeping built-in bbr");
+}
+
+/* Idempotent, lock-serialized Tier 0 kernel module loader and BBRv3 default CC
+ * activator (CAP + RE). Never attaches sch_cake to any interface and falls back
+ * cleanly to built-in bbr without blocking start_lan(). */
+static __attribute__((noinline)) void bt10_init_tier0_net(void)
+{
+	int lock_fd = bt10_tier0_lock();
+
+	bt10_tier0_load_modules();
+	bt10_tier0_select_cc();
+	bt10_tier0_unlock(lock_fd);
+}
+#endif
+
+#ifndef BT10_TIER0_LAN_ONLY
 void start_lan(void)
 {
 	char *lan_ifname;
@@ -1501,6 +2107,23 @@ void start_lan(void)
 	if (!is_routing_enabled())
 		fc_init();
 #endif /* HND_ROUTER */
+
+#if defined(BT10)
+	/* One-time versioned wireless profile convergence before first wlconf (CAP + RE). */
+	bt10_converge_wireless_profile();
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
+	/* Runtime softirq, backlog, default RT scheduling, printk & native BBR+FQ tuning (CAP + RE). */
+	bt10_clamp_printk_console();
+	bt10_restore_default_sched_rt();
+	bt10_tune_rt_threads();
+	f_write_string("/proc/sys/net/core/default_qdisc", "fq\n", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_budget", "600", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_budget_usecs", "4000", 0, 0);
+	f_write_string("/proc/sys/net/core/netdev_max_backlog", "4096", 0, 0);
+	bt10_init_tier0_net();
+#endif
 
 #if defined(RTCONFIG_AMAS) && defined(RTCONFIG_PSR_GUEST) && !defined(RTCONFIG_HND_ROUTER_BE_4916)
 	update_wlx_psr_mbss();
@@ -2159,6 +2782,7 @@ void start_lan(void)
 				if ((find_in_list(nvram_safe_get("wl_ifnames"), ifname) || wl_vif_enabled(ifname, tmp)) && wlconf(ifname, unit, subunit) == 0) {
 #ifdef BT10
 					bt10_vif_apsd(ifname, unit, subunit);
+					bt10_vif_pspretend(ifname, unit, subunit);
 #endif
 					snprintf(mode, sizeof(mode), "%s", nvram_safe_get(wl_nvname("mode", unit, subunit)));
 
@@ -2882,6 +3506,10 @@ _dprintf("nat_rule: stop_nat_rules 1.\n");
 	if (!pids("sw_btnd"))
 		start_sw_btn();
 #endif
+#ifdef BT10
+	bt10_apply_all_wifi_rps();
+	bt10_tune_rt_threads();
+#endif
 	post_start_lan();
 #ifdef BT10
 	start_bt10_bh_qos();
@@ -3375,6 +4003,14 @@ void hotplug_net(void)
 		link_down = (link != NULL && !strcmp(link, "down"));
 			if (link_down)
 				system("echo flush > /proc/dpsta/stalist");
+	}
+#endif
+
+#ifdef BT10
+	if (add_event) {
+		bt10_apply_wifi_rps(interface);
+		if (interface && (!strncmp(interface, "wl", 2) || !strncmp(interface, "wds", 3)))
+			bt10_tune_rt_threads();
 	}
 #endif
 
@@ -5747,6 +6383,7 @@ void start_lan_wl(void)
 				if ((find_in_list(nvram_safe_get("wl_ifnames"), ifname) || wl_vif_enabled(ifname, tmp)) && wlconf(ifname, unit, subunit) == 0) {
 #ifdef BT10
 					bt10_vif_apsd(ifname, unit, subunit);
+					bt10_vif_pspretend(ifname, unit, subunit);
 #endif
 					snprintf(mode, sizeof(mode), "%s", nvram_safe_get(wl_nvname("mode", unit, subunit)));
 
@@ -6186,6 +6823,10 @@ void restart_wl(void)
 		free(wl_ifnames);
 #ifdef RTCONFIG_MLO
 		bring_up_wifi_in_mlo_config();
+#endif
+#ifdef BT10
+		bt10_apply_all_wifi_rps();
+		bt10_tune_rt_threads();
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 		set_wltxpower();
@@ -6835,6 +7476,9 @@ void restart_wireless(void)
 		nvram_unset("wps_reset");
 		wl_defaults_wps();
 	}
+#if defined(BT10) && defined(RTCONFIG_MLO)
+	bt10_converge_bh_sta_policy();
+#endif
 
 #if defined(RTBE86U) || defined(RTBE92U) || defined(RTBE58U) || defined(TUFBE3600) || defined(RTBE58U_V2) || defined(TUFBE3600_V2) || defined(RTBE55) || defined(RTBE82U) || defined(TUFBE82) || defined(RTBE82M) || defined(RTBE58U_PRO) || defined(GSBE18000) || defined(GSBE12000) || defined(GS7_PRO) || defined(GT7)
 	reload_wl_check();
@@ -6892,6 +7536,9 @@ void restart_wireless(void)
 #ifdef CONFIG_BCMWL5
 	start_eapd();
 	start_acsd();
+#ifdef BT10
+	check_bt10_mumimo_sync(1);
+#endif
 	start_nas();
 #elif defined(RTCONFIG_RALINK) || defined(RTCONFIG_REALTEK)
 	start_8021x();
@@ -7592,3 +8239,4 @@ void set_onboarding_vif_status()
 		nvram_set_int("obvif_bss", 0);
 }
 #endif
+#endif /* !BT10_TIER0_LAN_ONLY */

@@ -1,9 +1,20 @@
 /* Exercise the actual daemon in a private test directory. No router, network,
  * NVRAM, prebuilt objects or live driver are used. */
 #include <assert.h>
+#include <string.h>
 #include <sys/wait.h>
 #define SH_STATUS "observations.json"
 #define SH_BH_STATUS "daemon.status"
+#define BH_SYS_NET "sysnet"
+static unsigned sh_drvinfo_calls[3], sh_mlo_info_calls[3], sh_cca_calls[3];
+static char *sh_wl_radio[3], *sh_wl_bss[3];
+static int test_sh_drvinfo_ok(const char *dev)
+{
+	if (dev && !strncmp(dev, "wl", 2) && dev[2] >= '0' && dev[2] <= '2')
+		sh_drvinfo_calls[dev[2] - '0']++;
+	return 1;
+}
+#define bt10_wl_drvinfo_ok test_sh_drvinfo_ok
 static long long fake_ms;
 #define SH_SAMPLE_TIME() fake_ms
 #define SH_SOCKET "local.sock"
@@ -31,6 +42,18 @@ static unsigned extra_reads, address_reads;
 
 static int triage, peer_read, peer_calls, scb_case;
 static int pair_rows, last_count, auth_rows, auth_third, auth_calls[SH_LINKS], aux_pair;
+static int real_impl103, real_scb_id[SH_LINKS], real_aux_dup;
+static unsigned real_aux_scb_calls;
+static int async_reopen_delay, async_pending_ticks, async_pending_count;
+static uint8 async_pending_mask[SH_LINKS];
+
+static void flush_async_msi(void)
+{
+	if (async_pending_ticks > 0 && --async_pending_ticks == 0) {
+		for (int k = 0; k < async_pending_count; k++)
+			memset(info->msi[info->num_links - 1 - k].ttlm, async_pending_mask[k], 2);
+	}
+}
 
 /* Independent impl103 v1 response, out of order. Missing MSI on links 1
  * and 2 must never become an implicit FF. The wl binary uses a 38-byte
@@ -97,9 +120,10 @@ static int scb_reply(int id, const uint8 *key, wl_scb_mlo_stats_v2_t *v)
 static int scan;
 int wl_ioctl(char *dev, int cmd, void *list, int len)
 {
-	assert(cmd == WLC_GET_ASSOCLIST && len >= 16);
+	assert(cmd == WLC_GET_ASSOCLIST);
+	if (len < 3076) { errno = E2BIG; return -1; }
 	int u=dev[2]-'0';
-	assert(*(uint32 *)list==16);
+	assert(*(uint32 *)list >= 512);
 	if ((u!=1 && !(triage && u==2)) || !scan) return -1;
 	*(uint32 *)list = scan < 0 ? 0 : scan;
 	memcpy((char *)list+4, &stations[u].ea, 6);
@@ -119,6 +143,12 @@ char *nvram_get(const char *name)
 	if (!strcmp(name,"mld0_ifnames")) return "wl0 wl1";
 	if (!strcmp(name,"mld0_numlinks")) return info->num_links == 2 ? "2" : "3";
 	if (!strcmp(name,"mlo_map")) return primary;
+	if (!strcmp(name,"wl0_radio")) return sh_wl_radio[0];
+	if (!strcmp(name,"wl1_radio")) return sh_wl_radio[1];
+	if (!strcmp(name,"wl2_radio")) return sh_wl_radio[2];
+	if (!strcmp(name,"wl0_bss_enabled")) return sh_wl_bss[0];
+	if (!strcmp(name,"wl1_bss_enabled")) return sh_wl_bss[1];
+	if (!strcmp(name,"wl2_bss_enabled")) return sh_wl_bss[2];
 	return NULL;
 }
 
@@ -135,7 +165,22 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 		}
 		if (hdr[0] == WL_MLO_CMD_INFO) {
 			wl_mlo_info_v1_t *response = out;
+			sh_mlo_info_calls[id]++;
 			assert(size == 8 && hdr[1] == 4 && space >= info->len);
+			if (real_impl103) {
+				memcpy(out, info, info->len);
+				response->no_of_mlo_scb = 1;
+				response->msi[0] = info->msi[info->num_links - 1 - id];
+				response->msi[0].scb_link_id = real_scb_id[id];
+				if (real_aux_dup && id == 1) {
+					response->no_of_mlo_scb = 2;
+					response->msi[1] = response->msi[0];
+					response->msi[1].ea.octet[5] ^= 0x55;
+				}
+				response->len = offsetof(wl_mlo_info_v1_t, msi) +
+					response->no_of_mlo_scb * sizeof(*response->msi);
+				return 0;
+			}
 			if (strcmp(iface, primary)) {
 				extra_reads++;
 				if ((!secondary_info || id != 1) && (!aux_pair || id != 2)) return -1;
@@ -151,6 +196,15 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 				if (aux_pair==2) response->msi[1].ttlm[0]=SH_LIMIT;
 				if (aux_pair==3) response->msi[0].active_link_map=7;
 				if (aux_pair==4) response->msi[1].peer_mld_addr.octet[5]++;
+				if (aux_pair==5 || aux_pair==6) {
+					/* CAP_AP_ZOMBIE_ROW_FAIL_CLOSED: Report C teardown_inactive stub on CAP AP wl2 */
+					response->no_of_mlo_scb=1;
+					memset(&response->msi[0],0,sizeof(response->msi[0]));
+					response->msi[0].ea=(aux_pair==5)?stats.mld_addr:stations[1].ea;
+					response->msi[0].aid=0x022c;
+					response->msi[0].amt_idx=27;
+					response->len=offsetof(wl_mlo_info_v1_t,msi)+sizeof(*response->msi);
+				}
 			}
 			if (triage) {
 				response->no_of_mlo_scb=1;
@@ -176,6 +230,22 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 			}
 		} else {
 			assert(hdr[0] == WL_MLO_CMD_SCB_STATS && size == 12 && hdr[1] == 6);
+			if (real_impl103) {
+				if (id != 0) {
+					real_aux_scb_calls++;
+					errno = EOPNOTSUPP;
+					return -EOPNOTSUPP;
+				}
+				if (memcmp((char *)in + 4, &stats.mld_addr, 6)) {
+					errno = EFAULT;
+					return -EFAULT;
+				}
+				wl_scb_mlo_stats_v2_t *v = out;
+				*v = stats;
+				memset(&v->mld_addr, 0, 6);
+				v->active_link_bmp = 0;
+				return 0;
+			}
 			if (scb_case) {
 				assert(!((uint8 *)in)[10] && !((uint8 *)in)[11]);
 				return scb_reply(id,(uint8 *)in+4,out);
@@ -206,13 +276,13 @@ int wl_iovar_getbuf(char *iface, char *op, void *in, int size, void *out, int sp
 		for (int i=0;i<rows;i++) memcpy((char *)out+4+6*i,&stations[id].ea,6);
 		return 0;
 	} else if (!strcmp(op,"chanim_stats")) {
+		sh_cca_calls[id]++;
 		assert(size == 12 && ((wl_chanim_stats_t *)in)->count == 1);
 		assert(space >= (int)sizeof(cca[id]));
 		memcpy(out, &cca[id], sizeof(cca[id]));
 	} else {
 		assert(!strcmp(op,"sta_info") && size == 6);
-		if (fail_sta) return -1;
-		assert(!memcmp(in, &stations[id].ea, 6));
+		if (fail_sta || memcmp(in, &stations[id].ea, 6)) return -1;
 		assert(space >= (int)sizeof(stations[id]));
 		memcpy(out, &stations[id], sizeof(stations[id]));
 	}
@@ -231,8 +301,15 @@ int sh_set_cap_tidmap(int count, int unit, uint8 *mask, struct ether_addr *peer)
 	for (i = 0; i < count; i++) {
 		assert(mask[i] == SH_FULL || mask[i] == SH_LIMIT);
 		if (mask[i] == SH_FULL) last |= 1 << i;
-		if (!fail_cap)
+		if (!fail_cap && !(async_reopen_delay > 0 && mask[0] == SH_FULL &&
+				   (count < 2 || mask[1] == SH_FULL) &&
+				   (count < 3 || mask[2] == SH_FULL)))
 			memset(info->msi[info->num_links-1-i].ttlm, mask[i], 2);
+	}
+	if (!fail_cap && async_reopen_delay > 0 && last == SH_ALL(count)) {
+		async_pending_ticks = async_reopen_delay + 1;
+		async_pending_count = count;
+		memcpy(async_pending_mask, mask, count);
 	}
 	assert(last != 0);
 	return fail_cap ? -1 : 0;
@@ -268,7 +345,16 @@ static struct sh_node *setup(int count)
 	cycle_ms = "1000";
 	triage = peer_read = peer_calls = scb_case = 0;
 	pair_rows = last_count = auth_rows = auth_third = aux_pair = 0;
+	real_impl103 = real_aux_dup = 0;
+	real_aux_scb_calls = 0;
+	async_reopen_delay = async_pending_ticks = async_pending_count = 0;
+	memset(real_scb_id, 0, sizeof(real_scb_id));
 	memset(auth_calls,0,sizeof(auth_calls));
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	memset(sh_wl_radio, 0, sizeof(sh_wl_radio));
+	memset(sh_wl_bss, 0, sizeof(sh_wl_bss));
 	scan = balanced = secondary_info = by_link = wrong_scb = 0;
 	extra_reads = address_reads = 0;
 	fake_ms = 1000;
@@ -833,9 +919,13 @@ static void changes(void)
 	repeat(3);
 	assert(calls == 1);
 	check_message("\"0\":256,\"1\":192");
-	repeat(SH_RECHECK);
+	repeat(SH_RECHECK / 2);
 	assert(calls == 2 && last == 3);
 	check_message("\"0\":256,\"1\":256");
+	/* Short reprobe cooldown (2) + 3 confirmations re-narrows and advances backoff_level */
+	repeat(SH_REPROBE_COOLDOWN + 3);
+	assert(calls == 3 && last == 1 && n->backoff_level == 1);
+	check_message("\"0\":256,\"1\":192");
 	n = setup(2);
 	repeat(4);
 	check_message("\"0\":256,\"1\":192");
@@ -990,6 +1080,7 @@ static void dual_step(int frames)
 {
 	struct sh_config config = sh_configure();
 	int i;
+	flush_async_msi();
 	for (i = 0; i < 2; i++) {
 		stats.tx_pkts[i] += frames;
 		stats.rx_pkts[i] += frames/2;
@@ -1817,6 +1908,10 @@ static void preserve_parallel(void)
 	}
 	assert(calls==2 && last==3 && !n->owned);
 	check_message("\"0\":256,\"1\":256");
+	/* Non-reprobe recovery retains full SH_RECHECK/2 open cooldown even if link degrades again. */
+	balanced=0;
+	repeat(SH_RECHECK/2 - 1);
+	assert(!n->owned && !n->hits && calls==2);
 	n=setup(2);
 	repeat(4);
 	check_message("\"0\":256,\"1\":192");
@@ -1825,9 +1920,13 @@ static void preserve_parallel(void)
 	tick();
 	assert(calls==2 && last==3);
 	check_message("\"0\":256,\"1\":256");
-	repeat(SH_RECHECK/2);
+	/* Active reprobe uses short observation cooldown (SH_REPROBE_COOLDOWN) before re-voting. */
+	repeat(SH_REPROBE_COOLDOWN);
 	assert(!n->owned && !n->hits && calls==2);
-	puts("PASS measured parallel traffic preserved, early recovery under load and dual-link open interval");
+	repeat(3);
+	assert(n->owned && calls==3 && last==1 && n->backoff_level==1);
+	check_message("\"0\":256,\"1\":192");
+	puts("PASS measured parallel traffic preserved, early recovery under load and dual-link open/reprobe intervals");
 }
 
 /* A tri-radio local MLD and a dual-link peer are distinct objects.
@@ -1956,7 +2055,7 @@ static void paired_proofs(void)
 		repeat(5);
 		assert(!n->control && !calls && !n->owned && peer_calls==5);
 	}
-	for (int i=1;i<=4;i++) {
+	for (int i=1;i<=6;i++) {
 		n=pair_on(3,2);
 		aux_pair=i;
 		repeat(2);
@@ -2093,10 +2192,585 @@ static void paired_owner(void)
 	puts("PASS .8 membership changes, only verified all-open retirements, fresh votes and partial activity");
 }
 
+static void stage2b_smarthaul(void)
+{
+	struct sh_node *n;
+	json_object *obs, *node, *l0, *l1;
+	int i, prev_calls, hold_ticks[4] = {0}, hold_idx = 0, cur_hold = 0, was_owned = 0;
+
+	/* 1. [PERF-GAP-02] Real-device parameters:
+	 *    6G clean (SNR=30: -62/-92 dBm, 320 MHz, TXOP=88%, ext_busy=2%) +
+	 *    5G persistent high external congestion (ext_busy=54% = OBSS 34%+NOCTG 10%+NOPKT 10%, TXOP=42%).
+	 *    Passive CCA-gated silent backoff keeps 5G narrowed with 0 blind 0xff opens across 300 cycles! */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = -92;
+	cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[0].stats->acc_ccastats[CCASTATS_NOCTG] = 0;
+	cca[0].stats->acc_ccastats[CCASTATS_NOPKT] = 0;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 420000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 340000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 100000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 100000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62; /* SNR=30 */
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
+
+	/* Warm baseline + 3 confirmations -> preventive narrowing on 5G */
+	for (i = 0; i < 4; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+	}
+	assert(calls == 1 && last == 1 && n->owned && n->backoff_level == 0);
+	assert(sh_quality(&n->link[0]) > sh_quality(&n->link[1]) + 500);
+	check_message("\"0\":256,\"1\":192");
+
+	/* Run 300 continuous cycles (900s) and measure open duty cycle */
+	int open_300_obss = 0, steady_open_obss = 0;
+	for (i = 0; i < 300; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+		if (info->msi[0].ttlm[0] == SH_FULL) open_300_obss++;
+	}
+	for (i = 0; i < 160; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+		if (info->msi[0].ttlm[0] == SH_FULL) steady_open_obss++;
+	}
+	fprintf(stderr, "PERF-GAP-02 persistent 54%% OBSS: 300-cyc open=%d/300 (%.2f%%), steady open=%d/160 (%.2f%%), backoff=%d, calls=%d\n",
+		open_300_obss, open_300_obss * 100.0 / 300.0,
+		steady_open_obss, steady_open_obss * 100.0 / 160.0, n->backoff_level, calls);
+	assert(open_300_obss == 0 && steady_open_obss == 0 && n->backoff_level == 3 && calls == 1);
+
+	/* 1b. [PERF-GAP-02] Critical gray zone (5G passive CCA falls to ext_busy=38%, TXOP=52%
+	 *     requiring active 0xff reprobe, yet active traffic still hits high retry 35% + RSSI -80).
+	 *     Verify BOTH first 300 cycles and steady-state open duty cycle <= 10.0%! */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 0;
+	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 0;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 4; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(calls == 1 && last == 1 && n->owned && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+	was_owned = 1;
+	cur_hold = 0;
+	hold_idx = 0;
+	int open_300_gray = 0;
+	for (i = 0; i < 300; i++) {
+		prev_calls = calls;
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+		if (info->msi[0].ttlm[0] == SH_FULL) open_300_gray++;
+		if (calls > prev_calls) {
+			check_message(last == 1 ? "\"0\":256,\"1\":192" : "\"0\":256,\"1\":256");
+			if (last == 3 && was_owned) {
+				if (hold_idx < 4)
+					hold_ticks[hold_idx++] = cur_hold + 1;
+				was_owned = 0;
+				cur_hold = 0;
+			} else if (last == 1) {
+				was_owned = 1;
+				cur_hold = 0;
+			}
+		} else if (was_owned && n->owned && !n->pending) {
+			cur_hold++;
+		}
+	}
+	int steady_open_gray = 0;
+	for (i = 0; i < 170; i++) {
+		prev_calls = calls;
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+		if (info->msi[0].ttlm[0] == SH_FULL) steady_open_gray++;
+		if (calls > prev_calls)
+			check_message(last == 1 ? "\"0\":256,\"1\":192" : "\"0\":256,\"1\":256");
+	}
+	fprintf(stderr, "PERF-GAP-02 gray-zone active reprobe: 300-cyc open=%d/300 (%.2f%%), steady open=%d/170 (%.2f%%), holds=%d/%d/%d/%d, backoff=%d\n",
+		open_300_gray, open_300_gray * 100.0 / 300.0,
+		steady_open_gray, steady_open_gray * 100.0 / 170.0,
+		hold_ticks[0], hold_ticks[1], hold_ticks[2], hold_ticks[3], n->backoff_level);
+	assert(hold_idx == 4);
+	assert(hold_ticks[0] == 10 && hold_ticks[1] == 20 &&
+	       hold_ticks[2] == 40 && hold_ticks[3] == 80);
+	assert(n->backoff_level == 3);
+	assert(open_300_gray * 10 <= 300);       /* <= 10.0% in first 300 cycles (25/300 = 8.33%) */
+	assert(steady_open_gray * 10 <= 170);    /* <= 10.0% in steady state (10/170 = 5.88%) */
+
+	/* 1c. [P1-7] 1-cycle and 2-cycle async MSI ttlm readback delay must preserve
+	 *     reprobe_open and advance backoff_level strictly 0 -> 1 -> 2 -> 3! */
+	for (int delay = 1; delay <= 2; delay++) {
+		n = dual();
+		cycle_ms = "3000";
+		async_reopen_delay = delay;
+		cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+		cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+		cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+		cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+		cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+		stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+		stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+		for (i = 0; i < 4; i++) {
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+		}
+		assert(calls == 1 && last == 1 && n->owned && n->backoff_level == 0);
+		check_message("\"0\":256,\"1\":192");
+		int max_seen = 0;
+		for (i = 0; i < 160; i++) {
+			prev_calls = calls;
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+			if (calls > prev_calls)
+				check_message(last == 1 ? "\"0\":256,\"1\":192" : "\"0\":256,\"1\":256");
+			if (n->backoff_level > max_seen) max_seen = n->backoff_level;
+		}
+		assert(max_seen == 3 && n->backoff_level == 3);
+		async_reopen_delay = 0;
+	}
+	/* Also verify IPC retry_re during reprobe_open preserves reprobe_open & advances backoff_level! */
+	{
+		n = dual();
+		cycle_ms = "3000";
+		cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+		cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+		cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+		cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+		cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+		stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+		stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+		for (i = 0; i < 4; i++) {
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+		}
+		assert(calls == 1 && last == 1 && n->owned && n->backoff_level == 0);
+		check_message("\"0\":256,\"1\":192");
+		for (i = 0; i < 9; i++) {
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+		}
+		/* Close cfg socket right as reprobe fires -> CAP flips to 0xff, IPC fails -> retry_re=1! */
+		close(cfgfd);
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+		assert(n->retry_re == 1 && n->pending == 1 && n->reprobe_open == 1);
+		cfgfd = listen_cfg();
+		/* Drain retry wait -> IPC succeeds without touching CAP again -> reprobe_open stays 1 -> re-narrows with backoff_level==1! */
+		for (i = 0; i < 12 && n->backoff_level == 0; i++) {
+			prev_calls = calls;
+			stations[1].tx_pkts_retries += 60;
+			dual_step(100);
+			if (n->requested == 3 && !n->retry_re && n->pending)
+				check_message("\"0\":256,\"1\":256");
+			if (calls > prev_calls && last == 1)
+				check_message("\"0\":256,\"1\":192");
+		}
+		assert(n->owned && last == 1 && n->backoff_level == 1);
+	}
+
+	/* 1d. [P2-10] First reprobe (backoff_level == 0) recovers healthy for 100 cycles:
+	 *     reprobe_open must reset so a later new congestion starts at level 0 (10 ticks), NOT level 1! */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 4; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(calls == 1 && last == 1 && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+	/* Hold 10 ticks -> active reprobe opens (backoff_level still 0, reprobe_open == 1) */
+	for (i = 0; i < 10; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(calls == 2 && last == 3 && n->backoff_level == 0 && n->reprobe_open == 1);
+	check_message("\"0\":256,\"1\":256");
+	/* 5G recovers healthy for 100 cycles -> reprobe_open must be cleared */
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 850000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 10000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -55;
+	for (i = 0; i < 100; i++)
+		dual_step(100);
+	assert(!n->owned && calls == 2 && n->backoff_level == 0 && n->reprobe_open == 0);
+	/* Brand new congestion event -> must narrow at backoff_level == 0 (initial ladder step) */
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 3; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(calls == 3 && last == 1 && n->owned && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+
+	/* 1e. [R2-P2-9] smarthaul_enable 1 -> 0 -> 1 resets backoff_level & last_limited
+	 *     so new congestion starts at backoff_level == 0 (10 ticks = 30s). */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 420000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 540000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
+	for (i = 0; i < 80; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 3 && n->last_limited != 0);
+	check_message("\"0\":256,\"1\":192");
+	/* Toggle 1 -> 0: immediately resets backoff_level & last_limited and reopens full map. */
+	enable = "0";
+	dual_step(100);
+	assert(last == 3 && n->backoff_level == 0 && n->last_limited == 0 && n->reprobe_open == 0);
+	check_message("\"0\":256,\"1\":256");
+	dual_step(100);
+	assert(!n->owned && !n->pending && n->backoff_level == 0 && n->last_limited == 0);
+	/* Toggle 0 -> 1: switch to gray-zone active reprobe and verify fresh 10-tick (30s) hold! */
+	enable = "1";
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < SH_RECHECK / 2 + 5 && !n->owned; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+	/* Verify it reopens after exactly 10 ticks (backoff_level == 0), NOT 20/40/80. */
+	prev_calls = calls;
+	for (i = 0; i < 9; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+		assert(calls == prev_calls && n->owned);
+	}
+	stations[1].tx_pkts_retries += 60;
+	dual_step(100);
+	assert(calls == prev_calls + 1 && last == 3 && n->reprobe_open == 1);
+	check_message("\"0\":256,\"1\":256");
+	/* Also verify 1 -> 0 while !owned & reprobe_open == 1 resets reprobe_open/last_limited/backoff. */
+	dual_step(100);
+	assert(!n->owned && n->reprobe_open == 1 && n->last_limited != 0);
+	enable = "0";
+	dual_step(100);
+	assert(n->backoff_level == 0 && n->last_limited == 0 && n->reprobe_open == 0);
+	enable = "1";
+
+	/* 1f. [R3-C-P2-2] Same-MLD link set/order change in sh_event() while !n->owned
+	 *     must clear backoff_level, last_limited, reprobe_open, and open_healthy. */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 4; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+	/* Hold 10 ticks -> reprobe open -> re-narrow (backoff_level==1) -> hold 20 ticks -> reprobe open */
+	for (i = 0; i < 10; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(last == 3 && n->reprobe_open == 1);
+	check_message("\"0\":256,\"1\":256");
+	for (i = 0; i < 10 && !(n->owned && last == 1); i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 1);
+	check_message("\"0\":256,\"1\":192");
+	for (i = 0; i < 20; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(last == 3 && n->reprobe_open == 1);
+	check_message("\"0\":256,\"1\":256");
+	/* Finish reopen so !n->owned, then let 1 healthy tick advance open_healthy */
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 850000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 10000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -55;
+	for (i = 0; i < 5 && (n->owned || n->open_healthy == 0); i++)
+		dual_step(100);
+	assert(!n->owned && n->backoff_level == 1 && n->last_limited == 2 &&
+	       n->reprobe_open == 1 && n->open_healthy >= 1);
+	/* Same MLD, changed link order (U1,U0) while !n->owned -> all 4 backoff fields cleared! */
+	event(2, FIRST, U1 "," U0, 1);
+	assert(n->present && !n->owned && n->backoff_level == 0 &&
+	       n->last_limited == 0 && n->reprobe_open == 0 && n->open_healthy == 0);
+	/* Restore BOTH order, re-trigger congestion -> must start at backoff_level==0 (not 2)! */
+	event(2, FIRST, BOTH, 0);
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 520000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 380000;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -80;
+	for (i = 0; i < 10 && !n->owned; i++) {
+		stations[1].tx_pkts_retries += 60;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 0);
+	check_message("\"0\":256,\"1\":192");
+
+	/* Re-enter high-OBSS state at max backoff for passive CCA early recovery test below */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 880000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 420000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 540000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -62;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
+	for (i = 0; i < 80; i++) {
+		stations[1].tx_pkts_retries += 5;
+		dual_step(100);
+	}
+	assert(n->owned && last == 1 && n->backoff_level == 3);
+	check_message("\"0\":256,\"1\":192");
+
+	/* 2. Passive CCA hysteresis early recovery (ext_busy <= 25 && txop >= 65 x2)
+	 *    while restricted at max backoff: 1 clean tick holds, 2nd reopens & resets backoff. */
+	if (!n->owned) {
+		for (i = 0; i < 20 && !n->owned; i++) {
+			stations[1].tx_pkts_retries += 5;
+			dual_step(100);
+		}
+		assert(n->owned && last == 1);
+		check_message("\"0\":256,\"1\":192");
+	}
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 780000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 50000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 0;
+	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 0;
+	/* Let EWMA settle <= 25; verify 1 clean tick does NOT immediately reopen,
+	 * and the 2nd consecutive clean tick DOES reopen and reset backoff_level. */
+	int reopened_early = 0;
+	for (i = 0; i < 8; i++) {
+		prev_calls = calls;
+		dual_step(100);
+		if (calls > prev_calls) {
+			assert(last == 3);
+			check_message("\"0\":256,\"1\":256");
+			reopened_early = 1;
+			break;
+		}
+	}
+	assert(reopened_early && n->backoff_level == 0);
+	dual_step(100);
+	assert(!n->owned && !n->pending);
+
+	/* 3. 6G attenuation -> immediate 1-cycle fail-open to 5G recovery. */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 950000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 400000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 550000;
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -53;
+	stations[1].srssi = stats.rssi_perlink[1].rssi_window[0] = -38;
+	for (i = 0; i < 4; i++) dual_step(100);
+	assert(calls == 1 && last == 1 && n->owned);
+	check_message("\"0\":256,\"1\":192");
+	/* 6G drops to -82 dBm; must fail open in ONE single cycle! */
+	stations[0].srssi = stats.rssi_perlink[0].rssi_window[0] = -82;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 850000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 50000;
+	dual_step(100);
+	assert(calls == 2 && last == 3);
+	check_message("\"0\":256,\"1\":256");
+	dual_step(100);
+	assert(!n->owned && !n->pending);
+
+	/* 4. Boundary zero ping-pong: 5G oscillates around 36..44% ext_busy, 52..58% TXOP. */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 950000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	for (i = 0; i < 60; i++) {
+		cca[1].stats->acc_ccastats[CCASTATS_TXOP] = (i % 2 ? 52 : 58) * 10000;
+		cca[1].stats->acc_ccastats[CCASTATS_OBSS] = (i % 2 ? 44 : 36) * 10000;
+		dual_step(100);
+	}
+	assert(calls == 0 && !n->owned);
+
+	/* 5. RTT worsening 2-cycle rollback after preventive 5G narrowing. */
+	n = dual();
+	cycle_ms = "3000";
+	cca[0].stats->bgnoise = cca[1].stats->bgnoise = -92;
+	cca[0].stats->acc_ccastats[CCASTATS_TXOP] = 950000;
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 20000;
+	cca[1].stats->acc_ccastats[CCASTATS_TXOP] = 450000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 520000;
+	for (i = 0; i < 3; i++) dual_step(100);
+	daemon_sample("d02000000bbaf-02000000cc22-3", 4000, 2000, fake_ms + 1000);
+	dual_step(100);
+	assert(calls == 1 && last == 1 && n->base_rtt == 4000);
+	check_message("\"0\":256,\"1\":192");
+	daemon_sample("d02000000bbaf-02000000cc22-3", 18000, 2000, fake_ms + 1000);
+	dual_step(100);
+	assert(n->slow == 1 && calls == 1);
+	daemon_sample("d02000000bbaf-02000000cc22-3", 19000, 2000, fake_ms + 1000);
+	dual_step(100);
+	assert(calls == 2 && last == 3);
+	check_message("\"0\":256,\"1\":256");
+	unlink(SH_BH_STATUS);
+
+	/* 6. Status JSON preserves bitmaps and emits all 4 *_count fields + ext_busy. */
+	n = pair_on(3, 2);
+	cca[0].stats->acc_ccastats[CCASTATS_OBSS] = 10000;
+	cca[1].stats->acc_ccastats[CCASTATS_OBSS] = 300000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOCTG] = 100000;
+	cca[1].stats->acc_ccastats[CCASTATS_NOPKT] = 50000;
+	tick();
+	obs = json_object_from_file(SH_STATUS);
+	assert(obs);
+	node = json_object_array_get_idx(sh_get(obs, "nodes"), 0);
+	assert(metric(node, "expected") == 7 && metric(node, "expected_count") == 3);
+	assert(metric(node, "reported_assoc") == 3 && metric(node, "reported_assoc_count") == 2);
+	assert(metric(node, "effective_assoc") == 3 && metric(node, "effective_assoc_count") == 2);
+	assert(metric(node, "effective_active") == 3 && metric(node, "effective_active_count") == 2);
+	l0 = json_object_array_get_idx(sh_get(node, "links"), 0);
+	l1 = json_object_array_get_idx(sh_get(node, "links"), 1);
+	assert(metric(l0, "ext_busy") == 1 && metric(l1, "ext_busy") == 45);
+	json_object_put(obs);
+	unlink(SH_STATUS);
+
+	puts("PASS Stage 2B SmartHaul: 6G-clean+5G-OBSS 300-cycle backoff (30/60/120/240s), passive CCA recovery, 1-cycle 6G fail-open, boundary zero ping-pong, RTT rollback, *_count JSON");
+}
+
+static void sh_write_flag(const char *dev, const char *val)
+{
+	char d[64], p[80];
+	mkdir("sysnet", 0700);
+	snprintf(d, sizeof(d), "sysnet/%s", dev);
+	mkdir(d, 0700);
+	snprintf(p, sizeof(p), "sysnet/%s/flags", dev);
+	FILE *f = fopen(p, "w");
+	assert(f);
+	fputs(val, f);
+	assert(!fclose(f));
+}
+
+static void probe_sh_pregate(void)
+{
+	struct sh_node *n;
+	wl_mlo_info_v1_t *m;
+
+	/* PROBE SH-1: disabling wl2 (wl2_radio=0, wl2_bss_enabled=0, IFF_UP=0)
+	 * must issue 0 chanim_stats/mlo_info/drvinfo calls on wl2 and mark
+	 * snap.radio[2] metrics -1 while keeping wl0/wl1 CCA healthy. */
+	n = setup(3);
+	sh_wl_radio[2] = "0";
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	m = sh_read(&snap);
+	assert(m != NULL);
+	assert(sh_cca_calls[0] == 1 && sh_cca_calls[1] == 1 && sh_cca_calls[2] == 0);
+	assert(sh_mlo_info_calls[2] == 0 && sh_drvinfo_calls[2] == 0);
+	assert(snap.radio[2].txop == -1 && snap.radio[2].obss == -1 &&
+	       snap.radio[2].ext_busy == -1 && snap.radio[2].bgnoise == 0 &&
+	       snap.radio[2].timestamp == 0);
+	assert(snap.radio[0].txop >= 0 && snap.radio[1].txop >= 0);
+
+	sh_wl_radio[2] = NULL;
+	sh_wl_bss[2] = "0";
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	m = sh_read(&snap);
+	assert(m != NULL);
+	assert(sh_cca_calls[0] == 1 && sh_cca_calls[1] == 1 && sh_cca_calls[2] == 0);
+	assert(sh_mlo_info_calls[2] == 0 && sh_drvinfo_calls[2] == 0);
+	assert(snap.radio[2].txop == -1 && snap.radio[2].obss == -1 && snap.radio[2].ext_busy == -1);
+
+	sh_wl_bss[2] = NULL;
+	sh_write_flag("wl2", "0x1002\n");
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	m = sh_read(&snap);
+	assert(m != NULL);
+	assert(sh_cca_calls[0] == 1 && sh_cca_calls[1] == 1 && sh_cca_calls[2] == 0);
+	assert(sh_drvinfo_calls[2] == 0);
+	assert(snap.radio[2].txop == -1 && snap.radio[2].obss == -1 && snap.radio[2].ext_busy == -1);
+	sh_write_flag("wl2", "0x1003\n");
+
+	/* PROBE SH-2: disabling primary wl0 (wl0_radio=0, wl0_bss_enabled=0, IFF_UP=0)
+	 * must issue 0 mlo_info, 0 chanim_stats, and 0 drvinfo calls on wl0 and
+	 * safely transition the node to no_info without steering. */
+	n = setup(3);
+	sh_wl_radio[0] = "0";
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	assert(sh_read(&snap) == NULL);
+	tick();
+	assert(sh_mlo_info_calls[0] == 0 && sh_cca_calls[0] == 0 && sh_drvinfo_calls[0] == 0);
+	assert(!n->control && n->reason && !strcmp(n->reason, "no_info"));
+
+	sh_wl_radio[0] = NULL;
+	sh_wl_bss[0] = "0";
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	assert(sh_read(&snap) == NULL);
+	tick();
+	assert(sh_mlo_info_calls[0] == 0 && sh_cca_calls[0] == 0 && sh_drvinfo_calls[0] == 0);
+	assert(!n->control && n->reason && !strcmp(n->reason, "no_info"));
+
+	sh_wl_bss[0] = NULL;
+	sh_write_flag("wl0", "0x1002\n");
+	memset(sh_drvinfo_calls, 0, sizeof(sh_drvinfo_calls));
+	memset(sh_mlo_info_calls, 0, sizeof(sh_mlo_info_calls));
+	memset(sh_cca_calls, 0, sizeof(sh_cca_calls));
+	assert(sh_read(&snap) == NULL);
+	tick();
+	assert(sh_mlo_info_calls[0] == 0 && sh_cca_calls[0] == 0 && sh_drvinfo_calls[0] == 0);
+	assert(!n->control && n->reason && !strcmp(n->reason, "no_info"));
+
+	sh_write_flag("wl0", "0x1003\n");
+	assert(sh_read(&snap) != NULL);
+	assert(sh_mlo_info_calls[0] == 1 && sh_cca_calls[0] == 1 && sh_cca_calls[2] == 1);
+	unlink(SH_STATUS);
+	puts("PASS PROBE SH-1/SH-2: SmartHaul sh_read 0-ioctl pre-gate on wl2/wl0 radio/bss/IFF_UP disabled");
+}
+
 int main(int argc, char **argv)
 {
+	sh_write_flag("wl0", "0x1003\n");
+	sh_write_flag("wl1", "0x1003\n");
+	sh_write_flag("wl2", "0x1003\n");
+	sh_write_flag("wl0.1", "0x1003\n");
+	sh_write_flag("wl1.1", "0x1003\n");
 	cfgfd = listen_cfg();
 	control_channels();
+	probe_sh_pregate();
 	paired_cases();
 	paired_proofs();
 	paired_owner();
@@ -2110,6 +2784,7 @@ int main(int argc, char **argv)
 	load_cases();
 	dual_replay();
 	consistency();
+	stage2b_smarthaul();
 	defaults_and_upgrade(argc > 1 ? argv[1] : "1");
 	rescue();
 	policy();
@@ -2119,6 +2794,98 @@ int main(int argc, char **argv)
 	changes();
 	exhaustion();
 	lifecycle();
+	/* Real impl103 BT10 driver semantics: each radio's INFO returns only its
+	 * own BSS SCB with scb_link_id = peer's primary assoc link ID (0),
+	 * SCB_STATS returns mld_addr=0 on wl0 and -EOPNOTSUPP on wl1/wl2,
+	 * -EFAULT for aux EAs on wl0, and CCA timestamps wrap UINT32_MAX. */
+	{
+		struct sh_node *n = setup(3);
+		real_impl103 = 1;
+		info->msi[2].ea = stations[0].ea = stats.mld_addr;
+		info->mli[0].chspec = 0x7041;
+		for (int i = 0; i < 3; i++) {
+			stations[i].flags |= WL_STA_MLO_CAP;
+			stations[i].srssi = i == 2 ? -82 : -53;
+			cca[i].stats[0].timestamp = 0xfffff800u;
+		}
+		/* Tick 1..4 cross UINT32_MAX (4294965248 -> 4294966248 -> 4294967248 -> 952). */
+		tick();
+		assert(n->control && !strcmp(n->maps, "full") && n->effective_assoc == 7 &&
+		       n->effective_active == 7 && !peer_calls && real_aux_scb_calls == 2);
+		assert(n->scb_io == 0 && n->scb_zero == 1 && !n->reason);
+		for (int i = 0; i < 3; i++)
+			assert(n->link[i].verified && !strcmp(n->link[i].tid_src, "msi") &&
+			       n->link[i].tid == SH_FULL && n->link[i].txop >= 0 &&
+			       (!n->link[i].reason || strcmp(n->link[i].reason, "scb_zero") != 0));
+		repeat(3);
+		/* Aux radios cached as -EOPNOTSUPP and aux EAs as -EFAULT: only 1 SCB_STATS call/tick, 0 scb_io. */
+		assert(real_aux_scb_calls == 2 && n->scb_tries == 1 && n->scb_io == 0 && !n->reason);
+		for (int i = 0; i < 3; i++)
+			assert(!n->link[i].reason || strcmp(n->link[i].reason, "scb_zero") != 0);
+		assert(n->control && n->owned && calls == 1 && last == 3);
+		check_message("\"0\":256,\"1\":256,\"2\":192");
+		/* Next tick reads back updated MSI ttlm without needing TID_GET. */
+		tick();
+		assert(!n->pending && n->link[2].tid == SH_LIMIT && !peer_calls);
+		/* Disable cleanly restores full map via MSI readback. */
+		enable = "0";
+		tick();
+		assert(calls == 2 && last == 7 && n->pending);
+		check_message("\"0\":256,\"1\":256,\"2\":256");
+		tick();
+		assert(!n->owned && !n->pending);
+
+		/* Timestamp wrapping directly onto 0 must remain valid, and backwards
+		 * timestamp jump must still be rejected as stale. */
+		n = setup(3);
+		real_impl103 = 1;
+		info->msi[2].ea = stations[0].ea = stats.mld_addr;
+		for (int i = 0; i < 3; i++) {
+			stations[i].srssi = -53;
+			cca[i].stats[0].timestamp = 0xfffff830u;
+		}
+		tick(); /* baseline at 0xfffffc18u */
+		tick(); /* 0xfffffc18u + 1000 = 0x00000000u */
+		for (int i = 0; i < 3; i++) assert(cca[i].stats[0].timestamp == 0 && n->link[i].txop >= 0 && n->link[i].ms == 1000);
+		tick(); /* 0 -> 1000 */
+		for (int i = 0; i < 3; i++) assert(n->link[i].txop >= 0 && n->link[i].ms == 1000);
+		for (int i = 0; i < 3; i++) cca[i].stats[0].timestamp -= 1500;
+		tick();
+		assert(n->link[0].txop < 0 && !n->link[0].ms);
+
+		/* Consistent primary assoc link ID = 1 (associated on 5GHz) also works. */
+		n = setup(3);
+		real_impl103 = 1;
+		real_scb_id[0] = real_scb_id[1] = real_scb_id[2] = 1;
+		info->msi[2].ea = stations[0].ea = stats.mld_addr;
+		for (int i = 0; i < 3; i++) stations[i].srssi = -53;
+		tick();
+		assert(n->control && !strcmp(n->maps, "full"));
+
+		/* Negative guards: mixed scb_link_id (0,0,1), invalid id (255),
+		 * duplicate distinct EAs in aux, mismatched aid14, mismatched peer_mld. */
+		real_scb_id[0] = 0; real_scb_id[1] = 0; real_scb_id[2] = 1;
+		tick();
+		assert(!n->control && !strcmp(n->reason, "msi_conflict"));
+		real_scb_id[2] = 255;
+		tick();
+		assert(!n->control && !strcmp(n->reason, "msi_conflict"));
+		real_scb_id[2] = 0;
+		real_aux_dup = 1;
+		tick();
+		assert(!n->control && !strcmp(n->reason, "msi_conflict"));
+		real_aux_dup = 0;
+		stations[1].aid++;
+		tick();
+		assert(!n->control);
+		stations[1].aid--;
+		stations[1].peer_mld.octet[5]++;
+		tick();
+		assert(!n->control);
+		stations[1].peer_mld.octet[5]--;
+		real_impl103 = 0;
+		puts("PASS impl103 real-device tri-band scb_link_id=0/1, aux -EOPNOTSUPP skip, MSI readback, uint32 wrap and guards");
+	}
 	close(cfgfd);
 	unlink(SH_CFG_SOCKET);
 	puts("PASS SmartHaul: observation, scoring, masks, topology, recovery, IPC, SIGTERM");

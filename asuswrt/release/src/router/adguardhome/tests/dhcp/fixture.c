@@ -111,6 +111,7 @@ static char *nvram_safe_get(const char *key)
 #define fopen(name,mode) fopen(strrchr(name,'/') + 1, mode)
 #include "generated.inc"
 
+int bt10_sync_wan_dns_file(int notify) { (void)notify; return 0; }
 void start_bt10_adguard(void) { started = 1; }
 void stop_bt10_adguard(void) { started = 0; }
 

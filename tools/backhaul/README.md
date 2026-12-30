@@ -1,5 +1,8 @@
 # 现场实验手册
 
+> [!TIP]
+> 日常排查无线回程、中断/调度与队列状态时，请优先在主路由管理页使用 **网络工具 → 无线诊断**（[一键采集并导出诊断](../../docs/backhaul.md#一键采集并导出诊断)），报告已内置 `KERNEL_TIER0`、`WLPID_RT`、`RT_THREAD`、`IFACE_RT`、`PKTFWD`、`RADIO_RT`、`ACS_RT`、`BHD`/`RE_BHD` 与 120 秒同步短测。本手册仅用于电脑端长窗口离线压测或估算 `rate_advice.py` 上行试验速率。
+
 实验不需要刷机。主路由、节点、两台电脑的时钟应先校准。不要在公网开放管理服务或测试端口。压测会占用带宽，避开重要业务。工具不调整路由器配置。
 
 ## 在 macOS 或 Linux 上对照接入和回程
@@ -47,12 +50,12 @@ python3 lan_trial.py 192.168.123.20 saturated --up max --down max
 仅在已授权的本地管理终端使用。将两个 sh 采样器放到 /tmp。先在本地确认接口和角色。接口、无线链路对端 MAC 与 MLD 地址须一一匹配，两种地址不能混用。
 
 ```sh
-for k in re_mode mlo_map mld0_ifnames mld0_numlinks wl_ifnames wl0_ifname wl1_ifname wl2_ifname acs_ifnames amas_adtbw_unit; do
-    printf '%s=%s\\n' "$k" "$(nvram get "$k")"
+for k in re_mode wl_mlo_config mlo_map mld0_ifnames mld0_numlinks wl_ifnames wl0_ifname wl1_ifname wl2_ifname acs_ifnames amas_adtbw_unit; do
+    printf '%s=%s\n' "$k" "$(nvram get "$k")"
 done
 ```
 
-`MAIN_IF` 表示 MLO 主接口，`LINK_IF` 表示实际无线链路的发送接口。可先用 `wl -i "$MAIN_IF" mlo info` 在本地核对活动链路、关联位图、TID 和对端 MLD，通过 `wl -i "$LINK_IF" assoclist` 结合拓扑核对链路对端。命令涉及设备地址，原始输出留在本机。设置好四个变量后，在一次对应的 60 秒窗口内启动以下采样。修改文件名区分方向、接口和各轮实验。
+`asus-2026.22` 默认锁定 `6G + 5G` 纯净双链回程（`wl_mlo_config="0 1 -1 -1"`、`mld0_numlinks=2`）。`MAIN_IF` 表示 MLO 主接口，`LINK_IF` 表示实际无线链路的发送接口。可先用 `wl -i "$MAIN_IF" mlo info` 在本地核对活动链路、关联位图、TID 和对端 MLD，通过 `wl -i "$LINK_IF" assoclist` 结合拓扑核对链路对端。命令涉及设备地址，原始输出留在本机。设置好四个变量后，在一次对应的 60 秒窗口内启动以下采样。修改文件名区分方向、接口和各轮实验。
 
 ```sh
 sh /tmp/bt10-observe.sh "$MAIN_IF" 13 "$PEER_MLD" > /tmp/main.log &

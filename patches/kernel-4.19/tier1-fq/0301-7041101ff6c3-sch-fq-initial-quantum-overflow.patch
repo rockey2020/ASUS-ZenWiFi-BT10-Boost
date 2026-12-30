@@ -1,0 +1,33 @@
+# Upstream-Mainline-Commit: 7041101ff6c3a94eb51e0f418f2b12e4f2885db4
+# Subsystem: net/sched
+# Apply-Mode: ADAPTED_419
+---
+Subject: net/sched: sch_fq: fix integer overflow of initial_quantum / credit
+
+Backport of upstream commit 7041101ff6c3 ("net/sched: sch_fq: fix integer
+overflow of "credit"") to Linux 4.19 without modifying NLA policy macros.
+Rejects TCA_FQ_INITIAL_QUANTUM > INT_MAX with -EINVAL to prevent signed
+overflow of f->credit and soft-lockup in fq_dequeue().
+---
+
+diff --git a/net/sched/sch_fq.c b/net/sched/sch_fq.c
+index ba60a8d..4c7515d 100644
+--- a/net/sched/sch_fq.c
++++ b/net/sched/sch_fq.c
+@@ -744,8 +744,14 @@ static int fq_change(struct Qdisc *sch, struct nlattr *opt,
+ 		}
+ 	}
+ 
+-	if (tb[TCA_FQ_INITIAL_QUANTUM])
+-		q->initial_quantum = nla_get_u32(tb[TCA_FQ_INITIAL_QUANTUM]);
++	if (tb[TCA_FQ_INITIAL_QUANTUM]) {
++		u32 initial_quantum = nla_get_u32(tb[TCA_FQ_INITIAL_QUANTUM]);
++
++		if (initial_quantum <= INT_MAX)
++			q->initial_quantum = initial_quantum;
++		else
++			err = -EINVAL;
++	}
+ 
+ 	if (tb[TCA_FQ_FLOW_DEFAULT_RATE])
+ 		pr_warn_ratelimited("sch_fq: defrate %u ignored.\n",

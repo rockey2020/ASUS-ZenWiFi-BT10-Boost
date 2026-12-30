@@ -30,13 +30,14 @@ for program in iptables ip6tables; do
     for proto in udp tcp; do
         dns=(-p "$proto" --dport 53)
         owner=(-m owner '!' --gid-owner 45353)
+        sbmark=(-m mark '!' --mark 0x00020000/0x00020000)
         redirect=(-j REDIRECT --to-ports 53)
         parse_rule "$program" -t nat -I PREROUTING -i br0 "${dns[@]}" "${redirect[@]}"
-        parse_rule "$program" -t nat -I OUTPUT "${dns[@]}" "${owner[@]}" "${redirect[@]}"
-        parse_rule "$program" -I OUTPUT '!' -d "$loopback" "${dns[@]}" "${owner[@]}" -j DROP
+        parse_rule "$program" -t nat -I OUTPUT "${dns[@]}" "${owner[@]}" "${sbmark[@]}" "${redirect[@]}"
+        parse_rule "$program" -I OUTPUT '!' -d "$loopback" "${dns[@]}" "${owner[@]}" "${sbmark[@]}" -j DROP
         parse_rule "$program" -I OUTPUT '!' -o lo -p "$proto" --dport 853 "${owner[@]}" -j DROP
         parse_rule "$program" -I INPUT "${dns[@]}" -m policy --dir in --pol ipsec -j ACCEPT
-        echo "PASS $program $proto REDIRECT, owner and IPsec policy syntax"
+        echo "PASS $program $proto REDIRECT, owner, mark and IPsec policy syntax"
     done
 done
 for port in 65536 60-53 53junk; do

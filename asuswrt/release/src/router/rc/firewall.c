@@ -1231,6 +1231,10 @@ void write_yandexdns_filter6(FILE *fp, char *lan_if, char *lan_ip)
  * Use the LAN IP on point-to-point and IPsec paths: their incoming interface
  * may have no local IPv4 address, or (for IPsec) may be a WAN interface. */
 static char bt10_dns_proto[][4] = { "udp", "tcp" };
+/* Orthogonal skb->mark bit 17 (BCM6766 free zone [17:11], outside A.QoS [2:0],
+ * Limiter [10:5], SB_MARK [18], IQPRIO [19], Multi-WAN/Switch [31:20]).
+ * Exempts sing-box regional wan_direct DNS queries from local :53 hijacking. */
+#define BT10_SB_DNS_DIRECT_MARK "0x00020000/0x00020000"
 
 #ifdef RTCONFIG_IPSEC_SERVER
 static int bt10_ipsec_dns_enabled(void)
@@ -1284,7 +1288,7 @@ static void bt10_dns_nat(FILE *fp)
 		if (lan)
 			for (j = 0; j < count; j++)
 				fprintf(fp, "-I PREROUTING %s -p %s --dport 53 -j DNAT --to-destination %s\n", vpn[j], proto, lan);
-		fprintf(fp, "-I OUTPUT -p %s --dport 53 -m owner ! --gid-owner %d -j REDIRECT --to-ports 53\n", proto, BT10_AGH_GID);
+		fprintf(fp, "-I OUTPUT -p %s --dport 53 -m owner ! --gid-owner %d -m mark ! --mark " BT10_SB_DNS_DIRECT_MARK " -j REDIRECT --to-ports 53\n", proto, BT10_AGH_GID);
 	}
 }
 
@@ -1316,7 +1320,9 @@ static void bt10_dns_nat6(void)
 		}
 #endif
 		if (eval("ip6tables", "-t", "nat", "-I", "OUTPUT", "-p", proto, "--dport", "53",
-		         "-m", "owner", "!", "--gid-owner", gid, "-j", "REDIRECT", "--to-ports", "53"))
+		         "-m", "owner", "!", "--gid-owner", gid,
+		         "-m", "mark", "!", "--mark", BT10_SB_DNS_DIRECT_MARK,
+		         "-j", "REDIRECT", "--to-ports", "53"))
 			syslog(LOG_ERR, "BT10: failed to redirect local IPv6 %s DNS", proto);
 	}
 }
@@ -1346,7 +1352,7 @@ static void bt10_dns_filter(FILE *fp, int ipv6)
 		const char *proto = bt10_dns_proto[i];
 		/* After OUTPUT REDIRECT the hook may retain the original egress
 		 * device. Inspect the translated destination, not the device. */
-		fprintf(fp, "-I OUTPUT ! -d %s -p %s --dport 53 -m owner ! --gid-owner %d -j DROP\n",
+		fprintf(fp, "-I OUTPUT ! -d %s -p %s --dport 53 -m owner ! --gid-owner %d -m mark ! --mark " BT10_SB_DNS_DIRECT_MARK " -j DROP\n",
 			ipv6 ? "::1" : "127.0.0.1", proto, BT10_AGH_GID);
 		fprintf(fp, "-I OUTPUT ! -o lo -p %s --dport 853 -m owner ! --gid-owner %d -j DROP\n", proto, BT10_AGH_GID);
 		fprintf(fp, "-I INPUT -p %s --dport 53 -j DROP\n", proto);
@@ -3183,10 +3189,10 @@ start_default_filter(int lanunit)
 	}
 #endif
 
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 
@@ -3256,10 +3262,10 @@ start_default_filter(int lanunit)
 		fprintf(fp, "-A FORWARD -i %s -o %s -j ACCEPT\n", "lo", "lo");
 	}
 
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 
@@ -6012,23 +6018,23 @@ TRACE_PT("write wl filter\n");
 	fprintf(fp, "-A SECURITY -j RETURN\n");
 
 	// logaccept chain
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #endif
 
 	// logdrop chain
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #endif
@@ -7896,24 +7902,24 @@ TRACE_PT("write wl filter\n");
 	fprintf(fp, "-A SECURITY -j RETURN\n");
 
 	// logaccept chain
-	fprintf(fp, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -j LOG --log-prefix \"ACCEPT \" "
+	fprintf(fp_ipv6, "-A logaccept -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"ACCEPT \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logaccept -j ACCEPT\n");
 #endif
 
 	// logdrop chain
-	fprintf(fp,"-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp,"-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #ifdef RTCONFIG_IPV6
 	if (ipv6_enabled())
-	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -j LOG --log-prefix \"DROP \" "
+	fprintf(fp_ipv6, "-A logdrop -m state --state NEW -m limit --limit 5/sec --limit-burst 10 -j LOG --log-level 6 --log-prefix \"DROP \" "
 		  "--log-tcp-sequence --log-tcp-options --log-ip-options\n"
 		  "-A logdrop -j DROP\n");
 #endif
@@ -8403,9 +8409,37 @@ mangle_setting(char *wan_if, char *wan_ip, char *lan_if, char *lan_ip, char *log
 #endif
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 	strlcpy(wan_ifname, get_wan_ifname(wan_primary_ifunit()), sizeof(wan_ifname));
+#ifdef BT10
+	{
+		const char *sk_lan_ip = nvram_safe_get("lan_ipaddr");
+		int sk_http_port_i = nvram_get_int("http_lanport");
+		int sk_https_port_i = nvram_get_int("https_lanport");
+		char sk_http_port[8], sk_https_port[8];
+		int has_valid_ip = (sk_lan_ip[0] != '\0' && !illegal_ipv4_address((char *)sk_lan_ip));
+		int has_valid_https = (nvram_get_int("http_enable") &&
+		                       sk_https_port_i >= 1 && sk_https_port_i <= 65535);
+
+		if (sk_http_port_i < 1 || sk_http_port_i > 65535)
+			sk_http_port_i = 80;
+		snprintf(sk_http_port, sizeof(sk_http_port), "%d", sk_http_port_i);
+		if (has_valid_https)
+			snprintf(sk_https_port, sizeof(sk_https_port), "%d", sk_https_port_i);
+
+		if (has_valid_ip) {
+			eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-d", (char *)sk_lan_ip, "-p", "tcp", "--dport", sk_http_port, "-j", "SKIPLOG");
+			if (has_valid_https)
+				eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-d", (char *)sk_lan_ip, "-p", "tcp", "--dport", sk_https_port, "-j", "SKIPLOG");
+		} else {
+			eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", sk_http_port, "-j", "SKIPLOG");
+			if (has_valid_https)
+				eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", sk_https_port, "-j", "SKIPLOG");
+		}
+	}
+#else
 	eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", "80", "-j", "SKIPLOG");
 	if(nvram_get_int("http_enable"))
 		eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", "br0", "-p", "tcp", "--dport", nvram_safe_get("https_lanport"), "-j", "SKIPLOG");
+#endif
 	if(nvram_get_int("misc_http_x"))
 		eval("iptables", "-t", "mangle", "-I", "PREROUTING", "-i", wan_ifname, "-p", "tcp", "--dport", nvram_safe_get("misc_httpsport_x"), "-j", "SKIPLOG");
 	if (nvram_get_int("webdav_aidisk"))

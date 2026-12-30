@@ -83,6 +83,30 @@ static void WGN_ifname(int i, int j, char *wl_if)
 	}
 }
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+#define BT10_QOS_LIM_PRE      "BT10_QOS_LIM"
+#define BT10_QOS_LIM_POST     "BT10_QOS_LIM_POST"
+#define BT10_QOS_EBT_PRE      "BT10_QOS_EBT_PRE"
+#define BT10_QOS_EBT_POST     "BT10_QOS_EBT_POST"
+/* Inverse mask clearing only LIMITER_MASK (bits 5..10 = 0x07E0),
+ * preserving Adaptive QoS (0x7), sing-box (0x00040000), MTWAN (0xf7000000). */
+#define BT10_LIMITER_INV_MASK "0xfffff81f"
+/* Fits cleanly inside LIMITER_MASK (0x3F << 5 = 0x07E0), disjoint from
+ * guest marks (1..12 << 5) and LAN client marks (16..63 << 5). */
+#define BT10_ROUTER_LIMITER_MARK (15 << SHIFT_BIT)
+
+static int bt10_valid_ipv4_netmask(const char *netmask)
+{
+	struct in_addr a;
+	uint32_t m;
+
+	if (!netmask || !*netmask || inet_pton(AF_INET, netmask, &a) != 1)
+		return 0;
+	m = ntohl(a.s_addr);
+	return m != 0U && (~m & (~m + 1U)) == 0U;
+}
+#endif
+
 static void add_iptables_AMAS_WGN(FILE *fn, const char *action)
 {
 	/* Setup guest network's ebtables rules */
@@ -90,7 +114,7 @@ static void add_iptables_AMAS_WGN(FILE *fn, const char *action)
 	int  g_mark = guest_mark_calc(guest_mark);
 	char wl[128] = {0}, wlv[128] = {0}, tmp[128] = {0}, *next = NULL, *next2 = NULL;
 	char prefix[32] = {0};
-	char mssid_mark[4] = {0};
+	char mssid_mark[32] = {0};
 	int  i = 0;
 	int  j = 1;
 	char net[64] = {0};
@@ -109,11 +133,25 @@ static void add_iptables_AMAS_WGN(FILE *fn, const char *action)
 			if(nvram_get_int(strcat_r(wlv, "_bss_enabled", tmp)) && 
 			   nvram_get_int(strcat_r(wlv, "_bw_enabled" , tmp))) {
 				wl_vif_to_subnet(wlv, net, sizeof(net)); // shared/misc.c
+				if (!strcmp(net, "")) {
+					j++;
+					continue;
+				}
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+				if (guest_mark < GUEST_INIT_MARKNUM || guest_mark >= 15) {
+					j++;
+					continue;
+				}
+				g_mark = guest_mark_calc(guest_mark) & LIMITER_MASK;
+				snprintf(mssid_mark, sizeof(mssid_mark), "0x%x/0x%x", g_mark, LIMITER_MASK);
+				fprintf(fn, "-A " BT10_QOS_LIM_PRE " -s %s -j %s %s\n", net, action, mssid_mark);
+				fprintf(fn, "-A " BT10_QOS_LIM_PRE " -s %s -j RETURN\n", net);
+#else
 				g_mark = guest_mark_calc(guest_mark);
 				snprintf(mssid_mark, sizeof(mssid_mark), "%d", g_mark);
-				if (!strcmp(net, "")) continue;
 				fprintf(fn, "-A PREROUTING -s %s -j %s %s\n", net, action, mssid_mark);
 				fprintf(fn, "-A PREROUTING -s %s -j RETURN\n", net);
+#endif
 				guest_mark++;
 			} //bss_enabled
 			j++;
@@ -366,8 +404,26 @@ static unsigned calc(unsigned bw, unsigned pct)
 
 void del_EbtablesRules(void)
 {
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	int guard;
+
+	/* NEVER flush global ebtables nat table on BT10 (preserves bt10-bhd's
+	 * BT10_BH_SKIP chain). Idempotently detach and destroy only QoS subchains. */
+	for (guard = 0; guard < 16 &&
+	     eval("ebtables", "-t", "nat", "-D", "PREROUTING", "-j", BT10_QOS_EBT_PRE) == 0;
+	     guard++) {}
+	eval("ebtables", "-t", "nat", "-F", BT10_QOS_EBT_PRE);
+	eval("ebtables", "-t", "nat", "-X", BT10_QOS_EBT_PRE);
+
+	for (guard = 0; guard < 16 &&
+	     eval("ebtables", "-t", "nat", "-D", "POSTROUTING", "-j", BT10_QOS_EBT_POST) == 0;
+	     guard++) {}
+	eval("ebtables", "-t", "nat", "-F", BT10_QOS_EBT_POST);
+	eval("ebtables", "-t", "nat", "-X", BT10_QOS_EBT_POST);
+#else
 	/* Flush all rules in nat table of ebtable*/
 	eval("ebtables", "-t", "nat", "-F");
+#endif
 
 	etable_flag = 0;
 }
@@ -416,13 +472,36 @@ void add_EbtablesRules(void)
 {
 	if(etable_flag == 1) return;
 	char *nv, *p, *g;
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	int guard;
+
+	for (guard = 0; guard < 16 &&
+	     eval("ebtables", "-t", "nat", "-D", "PREROUTING", "-j", BT10_QOS_EBT_PRE) == 0;
+	     guard++) {}
+	for (guard = 0; guard < 16 &&
+	     eval("ebtables", "-t", "nat", "-D", "POSTROUTING", "-j", BT10_QOS_EBT_POST) == 0;
+	     guard++) {}
+	eval("ebtables", "-t", "nat", "-N", BT10_QOS_EBT_PRE, "-P", "RETURN");
+	eval("ebtables", "-t", "nat", "-P", BT10_QOS_EBT_PRE, "RETURN");
+	eval("ebtables", "-t", "nat", "-F", BT10_QOS_EBT_PRE);
+	eval("ebtables", "-t", "nat", "-N", BT10_QOS_EBT_POST, "-P", "RETURN");
+	eval("ebtables", "-t", "nat", "-P", BT10_QOS_EBT_POST, "RETURN");
+	eval("ebtables", "-t", "nat", "-F", BT10_QOS_EBT_POST);
+#endif
 	nv = g = strdup(nvram_safe_get("wl_ifnames"));
 	if(nv){
 		while ((p = strsep(&g, " ")) != NULL){
 			SKIP_ABSENT_FAKE_IFACE(p);
 			QOSLOG("p=%s", p);
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+			if (!*p)
+				continue;
+			eval("ebtables", "-t", "nat", "-A", BT10_QOS_EBT_PRE, "-i", p, "-j", "mark", "--mark-or", "6", "--mark-target", "RETURN");
+			eval("ebtables", "-t", "nat", "-A", BT10_QOS_EBT_POST, "-o", p, "-j", "mark", "--mark-or", "6", "--mark-target", "RETURN");
+#else
 			eval("ebtables", "-t", "nat", "-A", "PREROUTING", "-i", p, "-j", "mark", "--mark-or", "6", "--mark-target", "ACCEPT");
 			eval("ebtables", "-t", "nat", "-A", "POSTROUTING", "-o", p, "-j", "mark", "--mark-or", "6", "--mark-target", "ACCEPT");
+#endif
 		}
 		free(nv);
 	}
@@ -439,11 +518,21 @@ void add_EbtablesRules(void)
 			snprintf(mssid_enable, sizeof(mssid_enable), "%s_bss_enabled", mssid_if);
 			QOSLOG("mssid_enable=%s", mssid_enable);
 			if(!strcmp(nvram_safe_get(mssid_enable), "1")){
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+				eval("ebtables", "-t", "nat", "-A", BT10_QOS_EBT_PRE, "-i", mssid_if, "-j", "mark", "--mark-or", "6", "--mark-target", "RETURN");
+				eval("ebtables", "-t", "nat", "-A", BT10_QOS_EBT_POST, "-o", mssid_if, "-j", "mark", "--mark-or", "6", "--mark-target", "RETURN");
+#else
 				eval("ebtables", "-t", "nat", "-A", "PREROUTING", "-i", mssid_if, "-j", "mark", "--mark-or", "6", "--mark-target", "ACCEPT");
 				eval("ebtables", "-t", "nat", "-A", "POSTROUTING", "-o", mssid_if, "-j", "mark", "--mark-or", "6", "--mark-target", "ACCEPT");
+#endif
 			}
 		}
 	}
+
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	eval("ebtables", "-t", "nat", "-A", "PREROUTING", "-j", BT10_QOS_EBT_PRE);
+	eval("ebtables", "-t", "nat", "-A", "POSTROUTING", "-j", BT10_QOS_EBT_POST);
+#endif
 
 #ifdef RTCONFIG_FBWIFI
 	if(sw_mode() == SW_MODE_ROUTER){
@@ -464,11 +553,27 @@ void add_EbtablesRules_BW()
 	int  g_mark = guest_mark_calc(guest_mark);
 	char wl[128], wlv[128], tmp[128], *next, *next2;
 	char prefix[32];
-	char mssid_mark[4];
+	char mssid_mark[16];
 	char wl_ifname[IFNAMSIZ];
 	char *wl_if = wl_ifname;
 	int  i = 0;
 	int  j = 1;
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	int guard;
+
+	for (guard = 0; guard < 16 &&
+	     eval("ebtables", "-t", "nat", "-D", "PREROUTING", "-j", BT10_QOS_EBT_PRE) == 0;
+	     guard++) {}
+	for (guard = 0; guard < 16 &&
+	     eval("ebtables", "-t", "nat", "-D", "POSTROUTING", "-j", BT10_QOS_EBT_POST) == 0;
+	     guard++) {}
+	eval("ebtables", "-t", "nat", "-N", BT10_QOS_EBT_PRE, "-P", "RETURN");
+	eval("ebtables", "-t", "nat", "-P", BT10_QOS_EBT_PRE, "RETURN");
+	eval("ebtables", "-t", "nat", "-F", BT10_QOS_EBT_PRE);
+	eval("ebtables", "-t", "nat", "-N", BT10_QOS_EBT_POST, "-P", "RETURN");
+	eval("ebtables", "-t", "nat", "-P", BT10_QOS_EBT_POST, "RETURN");
+	eval("ebtables", "-t", "nat", "-F", BT10_QOS_EBT_POST);
+#endif
 	foreach(wl, nvram_safe_get("wl_ifnames"), next) {
 		SKIP_ABSENT_BAND_AND_INC_UNIT(i);
 		snprintf(prefix, sizeof(prefix), "wl%d_", i);
@@ -477,19 +582,41 @@ void add_EbtablesRules_BW()
 			if(nvram_get_int(strcat_r(wlv, "_bss_enabled", tmp)) && 
 			   nvram_get_int(strcat_r(wlv, "_bw_enabled" , tmp))) {
 				WGN_ifname(i, j, wl_if);
-				if (!strcmp(wl_if, "")) continue;
+				if (!strcmp(wl_if, "")) {
+					j++;
+					continue;
+				}
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+				if (guest_mark < GUEST_INIT_MARKNUM || guest_mark >= 15) {
+					j++;
+					continue;
+				}
+				g_mark = guest_mark_calc(guest_mark) & LIMITER_MASK;
+				snprintf(mssid_mark, sizeof(mssid_mark), "0x%x", g_mark);
+				/* Clear only LIMITER_MASK (0x07E0) before ORing guest mark so prior
+				 * limiter bits never collide while preserving 0x7/0x00040000/0xf7000000. */
+				eval("ebtables", "-t", "nat", "-A", BT10_QOS_EBT_PRE,  "-i", wl_if, "-j", "mark", "--mark-and", BT10_LIMITER_INV_MASK, "--mark-target", "CONTINUE");
+				eval("ebtables", "-t", "nat", "-A", BT10_QOS_EBT_PRE,  "-i", wl_if, "-j", "mark", "--mark-or",  mssid_mark,            "--mark-target", "RETURN");
+				eval("ebtables", "-t", "nat", "-A", BT10_QOS_EBT_POST, "-o", wl_if, "-j", "mark", "--mark-and", BT10_LIMITER_INV_MASK, "--mark-target", "CONTINUE");
+				eval("ebtables", "-t", "nat", "-A", BT10_QOS_EBT_POST, "-o", wl_if, "-j", "mark", "--mark-or",  mssid_mark,            "--mark-target", "RETURN");
+#else
 				g_mark = guest_mark_calc(guest_mark);
 				snprintf(mssid_mark, sizeof(mssid_mark), "%d", g_mark);
 				eval("ebtables", "-t", "nat", "-D", "PREROUTING",  "-i", wl_if, "-j", "mark", "--set-mark", mssid_mark, "--mark-target", "ACCEPT");
 				eval("ebtables", "-t", "nat", "-D", "POSTROUTING", "-o", wl_if, "-j", "mark", "--set-mark", mssid_mark, "--mark-target", "ACCEPT");
 				eval("ebtables", "-t", "nat", "-A", "PREROUTING",  "-i", wl_if, "-j", "mark", "--set-mark", mssid_mark, "--mark-target", "ACCEPT");
 				eval("ebtables", "-t", "nat", "-A", "POSTROUTING", "-o", wl_if, "-j", "mark", "--set-mark", mssid_mark, "--mark-target", "ACCEPT");
+#endif
 				guest_mark++;
 			} //bss_enabled
 			j++;
 		}
 		i++; j = 1;
 	}
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	eval("ebtables", "-t", "nat", "-A", "PREROUTING",  "-j", BT10_QOS_EBT_PRE);
+	eval("ebtables", "-t", "nat", "-A", "POSTROUTING", "-j", BT10_QOS_EBT_POST);
+#endif
 
 	etable_flag = 1;
 	QOSDBG("[BWLIT_GUEST] Create ebtables rules done.\n");
@@ -503,10 +630,71 @@ void del_iQosRules(void)
 
 	del_EbtablesRules(); // flush ebtables nat table
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	{
+		const char *wan_if = get_wan_ifname(wan_primary_ifunit());
+		int guard;
+
+		/* NEVER flush global iptables/ip6tables mangle tables on BT10:
+		 * preserves BT10_SB_TP (v4/v6), SKIPLOG -d lan_ip, MTWAN_PRE, BWDPI_FILTER. */
+		for (guard = 0; guard < 16 &&
+		     eval("iptables", "-t", "mangle", "-D", "PREROUTING", "-j", BT10_QOS_LIM_PRE) == 0;
+		     guard++) {}
+		eval("iptables", "-t", "mangle", "-F", BT10_QOS_LIM_PRE);
+		eval("iptables", "-t", "mangle", "-X", BT10_QOS_LIM_PRE);
+
+		for (guard = 0; guard < 16 &&
+		     eval("iptables", "-t", "mangle", "-D", "POSTROUTING", "-j", BT10_QOS_LIM_POST) == 0;
+		     guard++) {}
+		eval("iptables", "-t", "mangle", "-F", BT10_QOS_LIM_POST);
+		eval("iptables", "-t", "mangle", "-X", BT10_QOS_LIM_POST);
+
+		for (guard = 0; guard < 16 &&
+		     eval("iptables", "-t", "mangle", "-D", "POSTROUTING", "-o", "br0", "-j", "QOSO") == 0;
+		     guard++) {}
+		if (wan_if && is_valid_ifname((char *)wan_if)) {
+			for (guard = 0; guard < 16 &&
+			     eval("iptables", "-t", "mangle", "-D", "FORWARD", "-o", (char *)wan_if, "-j", "QOSO") == 0;
+			     guard++) {}
+			for (guard = 0; guard < 16 &&
+			     eval("iptables", "-t", "mangle", "-D", "OUTPUT", "-o", (char *)wan_if, "-j", "QOSO") == 0;
+			     guard++) {}
+			for (guard = 0; guard < 16 &&
+			     eval("iptables", "-t", "mangle", "-D", "PREROUTING", "-i", (char *)wan_if,
+			          "-j", "CONNMARK", "--restore-mark", "--mask", "0x7") == 0;
+			     guard++) {}
+		}
+		eval("iptables", "-t", "mangle", "-F", "QOSO");
+		eval("iptables", "-t", "mangle", "-X", "QOSO");
+#ifdef RTCONFIG_IPV6
+		{
+			const char *wan6_if = get_wan6face();
+			for (guard = 0; guard < 16 &&
+			     eval("ip6tables", "-t", "mangle", "-D", "POSTROUTING", "-o", "br0", "-j", "QOSO") == 0;
+			     guard++) {}
+			if (wan6_if && is_valid_ifname((char *)wan6_if)) {
+				for (guard = 0; guard < 16 &&
+				     eval("ip6tables", "-t", "mangle", "-D", "FORWARD", "-o", (char *)wan6_if, "-j", "QOSO") == 0;
+				     guard++) {}
+				for (guard = 0; guard < 16 &&
+				     eval("ip6tables", "-t", "mangle", "-D", "OUTPUT", "-o", (char *)wan6_if, "-j", "QOSO") == 0;
+				     guard++) {}
+				for (guard = 0; guard < 16 &&
+				     eval("ip6tables", "-t", "mangle", "-D", "PREROUTING", "-i", (char *)wan6_if,
+				          "-j", "CONNMARK", "--restore-mark", "--mask", "0x7") == 0;
+				     guard++) {}
+			}
+			eval("ip6tables", "-t", "mangle", "-F", "QOSO");
+			eval("ip6tables", "-t", "mangle", "-X", "QOSO");
+		}
+#endif
+	}
+#else
 	/* Flush all rules in mangle table */
 	eval("iptables", "-t", "mangle", "-F");
 #ifdef RTCONFIG_IPV6
 	eval("ip6tables", "-t", "mangle", "-F");
+#endif
 #endif
 }
 
@@ -564,6 +752,15 @@ static int add_qos_rules(char *pcWANIF)
 #endif
 	QOSDBG("[qos] iptables START\n");
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	fprintf(fn,
+		"*mangle\n"
+		":QOSO - [0:0]\n"
+		"-F QOSO\n"
+		"-A QOSO -j CONNMARK --restore-mark --mask 0x7\n"
+		"-A QOSO -m connmark ! --mark 0/0xff00 -j RETURN\n"
+		);
+#else
 	fprintf(fn,
 		"*mangle\n"
 		":PREROUTING ACCEPT [0:0]\n"
@@ -572,6 +769,7 @@ static int add_qos_rules(char *pcWANIF)
 		"-A QOSO -j CONNMARK --restore-mark --mask 0x7\n"
 		"-A QOSO -m connmark ! --mark 0/0xff00 -j RETURN\n"
 		);
+#endif
 #ifdef RTCONFIG_IPV6
 	if (fn_ipv6 && ipv6_enabled())
 	fprintf(fn_ipv6,
@@ -934,7 +1132,11 @@ static int add_qos_rules(char *pcWANIF)
 	fprintf(fn, "COMMIT\n");
 	fclose(fn);
 	chmod(mangle_fn, 0700);
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	evalRet = eval("iptables-restore", "-n", (char*)mangle_fn);
+#else
 	evalRet = eval("iptables-restore", (char*)mangle_fn);
+#endif
 	rule_apply_checking("qos", __LINE__, (char*)mangle_fn, evalRet);
 #ifdef RTCONFIG_IPV6
 	if (fn_ipv6 && ipv6_enabled())
@@ -1270,7 +1472,7 @@ void stop_iQos(void)
 static int add_bandwidth_limiter_rules(char *pcWANIF)
 {
 	FILE *fn = NULL;
-	char *buf, *g, *p;
+	char *buf = NULL, *g, *p;
 	char *enable, *addr, *dlc, *upc, *prio;
 	char lan_addr[32];
 	char addr_new[40];
@@ -1278,6 +1480,12 @@ static int add_bandwidth_limiter_rules(char *pcWANIF)
 	char *action = NULL;
 	int evalRet;
 	int class = 0;
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	const char *lan_ip;
+	const char *lan_mask;
+	int lan_valid;
+	int guard;
+#endif
 
 	if ((fn = fopen(mangle_fn, "w")) == NULL) return -2;
 	del_iQosRules(); // flush all rules in mangle table
@@ -1287,7 +1495,11 @@ static int add_bandwidth_limiter_rules(char *pcWANIF)
 		manual_return = 0;
 	}
 	else if (qos_action_manual() == 1) {
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+		action = "MARK --set-xmark";
+#else
 		action = "MARK --set-mark";
+#endif
 		manual_return = 1;
 	}
 
@@ -1301,6 +1513,43 @@ static int add_bandwidth_limiter_rules(char *pcWANIF)
 		prio : priority for client
 	*/
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	lan_ip = nvram_safe_get("lan_ipaddr");
+	lan_mask = nvram_safe_get("lan_netmask");
+	lan_valid = (lan_ip[0] != '\0' && !illegal_ipv4_address((char *)lan_ip) &&
+	             bt10_valid_ipv4_netmask(lan_mask));
+	if (lan_valid)
+		snprintf(lan_addr, sizeof(lan_addr), "%s/%s", lan_ip, lan_mask);
+	else
+		lan_addr[0] = '\0';
+
+	fprintf(fn,
+		"*mangle\n"
+		":" BT10_QOS_LIM_PRE " - [0:0]\n"
+		":" BT10_QOS_LIM_POST " - [0:0]\n"
+		"-F " BT10_QOS_LIM_PRE "\n"
+		"-F " BT10_QOS_LIM_POST "\n"
+		);
+
+	if (lan_valid) {
+		// access router : masked mark inside LIMITER_MASK (bits 5..10)
+		fprintf(fn,
+			"-A " BT10_QOS_LIM_POST " -s %s -d %s -j %s 0x%x/0x%x\n"
+			"-A " BT10_QOS_LIM_PRE " -s %s -d %s -j %s 0x%x/0x%x\n"
+			, lan_ip, lan_addr, action, BT10_ROUTER_LIMITER_MARK, LIMITER_MASK
+			, lan_addr, lan_ip, action, BT10_ROUTER_LIMITER_MARK, LIMITER_MASK
+			);
+
+		if(manual_return){
+		fprintf(fn,
+			"-A " BT10_QOS_LIM_POST " -s %s -d %s -j RETURN\n"
+			"-A " BT10_QOS_LIM_PRE " -s %s -d %s -j RETURN\n"
+			, lan_ip, lan_addr
+			, lan_addr, lan_ip
+			);
+		}
+	}
+#else
 	snprintf(lan_addr, sizeof(lan_addr), "%s/%s", nvram_safe_get("lan_ipaddr"), nvram_safe_get("lan_netmask"));
 
 	fprintf(fn,
@@ -1325,7 +1574,12 @@ static int add_bandwidth_limiter_rules(char *pcWANIF)
 		, lan_addr, nvram_safe_get("lan_ipaddr")
 		);
 	}
+#endif
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	if (!lan_valid)
+		goto QOS_BW_END;
+#endif
 	g = buf = strdup(nvram_safe_get("qos_bw_rulelist"));
 
 	if(!validate_apply_input_value(g, "qos_bw_rulelist"))
@@ -1338,6 +1592,56 @@ static int add_bandwidth_limiter_rules(char *pcWANIF)
 		memset(addr_new, 0, sizeof(addr_new));
 		address_format_checker(&addr_type, addr, addr_new, sizeof(addr_new));
 		QOSDBG("[BWLIT] addr_type=%d, addr=%s, add_new=%s, lan_addr=%s\n", addr_type, addr, addr_new, lan_addr);
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+		{
+			int id = safe_atoi(prio) + INITIAL_MARKNUM;
+			if (id < INITIAL_MARKNUM || id > QOS_MASK)
+				continue;
+			class = (id << SHIFT_BIT) & LIMITER_MASK;
+		}
+		if (addr_type == TYPE_IP){
+			fprintf(fn,
+				"-A " BT10_QOS_LIM_POST " ! -s %s -d %s -j %s 0x%x/0x%x\n"
+				"-A " BT10_QOS_LIM_PRE " -s %s ! -d %s -j %s 0x%x/0x%x\n"
+				, lan_addr, addr_new, action, class, LIMITER_MASK
+				, addr_new, lan_addr, action, class, LIMITER_MASK
+				);
+			if(manual_return){
+			fprintf(fn,
+				"-A " BT10_QOS_LIM_POST " ! -s %s -d %s -j RETURN\n"
+				"-A " BT10_QOS_LIM_PRE " -s %s ! -d %s -j RETURN\n"
+				, lan_addr, addr_new, addr_new, lan_addr
+				);
+			}
+		}
+		else if (addr_type == TYPE_MAC){
+			fprintf(fn,
+				"-A " BT10_QOS_LIM_PRE " -m mac --mac-source %s ! -d %s -j %s 0x%x/0x%x\n"
+				, addr_new, lan_addr, action, class, LIMITER_MASK
+				);
+			if(manual_return){
+			fprintf(fn,
+				"-A " BT10_QOS_LIM_PRE " -m mac --mac-source %s ! -d %s -j RETURN\n"
+				, addr_new, lan_addr
+				);
+			}
+		}
+		else if (addr_type == TYPE_IPRANGE){
+			fprintf(fn,
+				"-A " BT10_QOS_LIM_POST " ! -s %s -m iprange --dst-range %s -j %s 0x%x/0x%x\n"
+				"-A " BT10_QOS_LIM_PRE " -m iprange --src-range %s ! -d %s -j %s 0x%x/0x%x\n"
+				, lan_addr, addr_new, action, class, LIMITER_MASK
+				, addr_new, lan_addr, action, class, LIMITER_MASK
+				);
+			if(manual_return){
+			fprintf(fn,
+				"-A " BT10_QOS_LIM_POST " ! -s %s -m iprange --dst-range %s -j RETURN\n"
+				"-A " BT10_QOS_LIM_PRE " -m iprange --src-range %s ! -d %s -j RETURN\n"
+				, lan_addr, addr_new, addr_new, lan_addr
+				);
+			}
+		}
+#else
 #if defined(RTCONFIG_HND_ROUTER_BE_4916)
 		class = (safe_atoi(prio) + INITIAL_MARKNUM) << SHIFT_BIT;
 #else
@@ -1386,6 +1690,7 @@ static int add_bandwidth_limiter_rules(char *pcWANIF)
 				);
 			}
 		}
+#endif
 	}
 QOS_BW_END:
 	free(buf);
@@ -1393,10 +1698,28 @@ QOS_BW_END:
 	// AMAS non-RE mode
 	if (nvram_get_int("re_mode") == 0) add_iptables_AMAS_WGN(fn, action);
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	fprintf(fn,
+		"-A PREROUTING -j " BT10_QOS_LIM_PRE "\n"
+		"-A POSTROUTING -j " BT10_QOS_LIM_POST "\n"
+		);
+	fprintf(fn, "COMMIT\n");
+	fclose(fn);
+	chmod(mangle_fn, 0700);
+	/* Ensure zero duplicate PREROUTING/POSTROUTING jumps under --noflush. */
+	for (guard = 0; guard < 16 &&
+	     eval("iptables", "-t", "mangle", "-D", "PREROUTING", "-j", BT10_QOS_LIM_PRE) == 0;
+	     guard++) {}
+	for (guard = 0; guard < 16 &&
+	     eval("iptables", "-t", "mangle", "-D", "POSTROUTING", "-j", BT10_QOS_LIM_POST) == 0;
+	     guard++) {}
+	evalRet = eval("iptables-restore", "-n", (char*)mangle_fn);
+#else
 	fprintf(fn, "COMMIT\n");
 	fclose(fn);
 	chmod(mangle_fn, 0700);
 	evalRet = eval("iptables-restore", (char*)mangle_fn);
+#endif
 	rule_apply_checking("qos", __LINE__, (char*)mangle_fn, evalRet);
 	QOSDBG("[BWLIT] Create iptables rules done.\n");
 
@@ -1458,8 +1781,22 @@ static int start_bandwidth_limiter(void)
 		, qsched
 		, wan
 	);
-	// access router : mark 9
+	// access router : masked mark
 	// default : 10Gbps
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+	fprintf(f,
+		"\n"
+		"\t$TCA parent 1:1 classid 1:9 htb rate 10240000kbit ceil 10240000kbit prio 1\n"
+		"\t$TQA parent 1:9 handle 9: $SCH\n"
+		"\t$TFA parent 1: prio 1 protocol ip handle 0x%x/0x%x fw flowid 1:9\n"
+		"\n"
+		"\t$TCAU parent 2:1 classid 2:9 htb rate 10240000kbit ceil 10240000kbit prio 1\n"
+		"\t$TQAU parent 2:9 handle 9: $SCH\n"
+		"\t$TFAU parent 2: prio 1 protocol ip handle 0x%x/0x%x fw flowid 2:9\n",
+		BT10_ROUTER_LIMITER_MARK, LIMITER_MASK,
+		BT10_ROUTER_LIMITER_MARK, LIMITER_MASK
+	);
+#else
 	fprintf(f,
 		"\n"
 		"\t$TCA parent 1:1 classid 1:9 htb rate 10240000kbit ceil 10240000kbit prio 1\n"
@@ -1472,6 +1809,7 @@ static int start_bandwidth_limiter(void)
 		LIMITER_MASK,
 		LIMITER_MASK
 	);
+#endif
 
 	/* ASUSWRT
 	qos_bw_rulelist :
@@ -1494,7 +1832,14 @@ static int start_bandwidth_limiter(void)
 		if (!strcmp(enable, "0")) continue;
 
 		address_format_checker(&addr_type, addr, addr_new, sizeof(addr_new));
-#if defined(RTCONFIG_HND_ROUTER_BE_4916)
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+		{
+			int id = safe_atoi(prio) + INITIAL_MARKNUM;
+			if (id < INITIAL_MARKNUM || id > QOS_MASK)
+				continue;
+			class = (id << SHIFT_BIT) & LIMITER_MASK;
+		}
+#elif defined(RTCONFIG_HND_ROUTER_BE_4916)
 		class = (safe_atoi(prio) + INITIAL_MARKNUM) << SHIFT_BIT;
 #else
 		class = safe_atoi(prio) + INITIAL_MARKNUM;
@@ -1510,7 +1855,7 @@ static int start_bandwidth_limiter(void)
 				"\n"
 				"\t$TCAU parent 2:1 classid 2:%d htb rate %skbit ceil %skbit prio %d\n"
 				"\t$TQAU parent 2:%d handle %d: $SCH\n"
-				"\t$TFAU parent 2: prio %d protocol ip handle %d/0x%x fw flowid 2:%d\n"
+				"\t$TFAU parent 2: prio %d protocol ip handle 0x%x/0x%x fw flowid 2:%d\n"
 				, class, dlc, dlc, class
 				, class, class
 				, class, s[2], s[3], s[4], s[5], s[0], s[1], class
@@ -1525,11 +1870,11 @@ static int start_bandwidth_limiter(void)
 				"\n"
 				"\t$TCA parent 1:1 classid 1:%d htb rate %skbit ceil %skbit prio %d\n"
 				"\t$TQA parent 1:%d handle %d: $SCH\n"
-				"\t$TFA parent 1: prio %d protocol ip handle %d/0x%x fw flowid 1:%d\n"
+				"\t$TFA parent 1: prio %d protocol ip handle 0x%x/0x%x fw flowid 1:%d\n"
 				"\n"
 				"\t$TCAU parent 2:1 classid 2:%d htb rate %skbit ceil %skbit prio %d\n"
 				"\t$TQAU parent 2:%d handle %d: $SCH\n"
-				"\t$TFAU parent 2: prio %d protocol ip handle %d/0x%x fw flowid 2:%d\n"
+				"\t$TFAU parent 2: prio %d protocol ip handle 0x%x/0x%x fw flowid 2:%d\n"
 				, class, dlc, dlc, class
 				, class, class
 				, class, class, LIMITER_MASK, class
@@ -1570,7 +1915,15 @@ QOS_BW_END:
 
 				QOSDBG("[BWLIT_GUEST] Processor [%s] Interface \n", wl_if);
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+				if (guest_mark < GUEST_INIT_MARKNUM || guest_mark >= 15) {
+					j++;
+					continue;
+				}
+				g_mark = guest_mark_calc(guest_mark) & LIMITER_MASK;
+#else
 				g_mark = guest_mark_calc(guest_mark);
+#endif
 				fprintf(f,
 					"\n"
 					"\ttc qdisc del dev %s root 2>/dev/null\n"
@@ -1584,11 +1937,11 @@ QOS_BW_END:
 					"\n"
 					"\t$TCA%d%d parent %d:1 classid %d:%d htb rate 1kbit ceil %skbit prio %d\n"
 					"\t$TQA%d%d parent %d:%d handle %d: $SCH\n"
-					"\t$TFA%d%d parent %d: prio %d protocol ip handle %d/0x%x fw flowid %d:%d\n" // 10
+					"\t$TFA%d%d parent %d: prio %d protocol ip handle 0x%x/0x%x fw flowid %d:%d\n" // 10
 					"\n"
 					"\t$TCAU parent 2:1 classid 2:%d htb rate 1kbit ceil %skbit prio %d\n"
 					"\t$TQAU parent 2:%d handle %d: $SCH\n"
-					"\t$TFAU parent 2: prio %d protocol ip handle %d/0x%x fw flowid 2:%d\n" // 13
+					"\t$TFAU parent 2: prio %d protocol ip handle 0x%x/0x%x fw flowid 2:%d\n" // 13
 					, wl_if
 					, i, j, wl_if
 					, i, j, i, j
@@ -1718,9 +2071,20 @@ static int start_bandwidth_limiter_AMAS_WGN(void)
 			}
 			WGN_ifname(i, j, wl_if);
 			QOSDBG("[BWLIT_GUEST] Processor [%s] Interface \n", wl_if);
-			if (!strcmp(wl_if, "")) continue;
+			if (!strcmp(wl_if, "")) {
+				j++;
+				continue;
+			}
 
+#if defined(BT10) && defined(RTCONFIG_HND_ROUTER_BE_4916)
+			if (guest_mark < GUEST_INIT_MARKNUM || guest_mark >= 15) {
+				j++;
+				continue;
+			}
+			g_mark = guest_mark_calc(guest_mark) & LIMITER_MASK;
+#else
 			g_mark = guest_mark_calc(guest_mark);
+#endif
 			fprintf(f, "\n"
 				   "\ttc qdisc del dev %s root 2>/dev/null\n", wl_if);
 			fprintf(f, "\tGUEST%d%d=%s\n", i, j, wl_if);
@@ -1762,7 +2126,10 @@ static int start_bandwidth_limiter_AMAS_WGN(void)
 			   nvram_get_int(strcat_r(wlv, "_bw_enabled" , tmp))) {
 				wl_if = wl_ifname;
 				WGN_ifname(i, j, wl_if);
-				if (!strcmp(wl_if, "")) continue;
+				if (!strcmp(wl_if, "")) {
+					j++;
+					continue;
+				}
 				fprintf(f, "\ttc qdisc del dev %s root 2>/dev/null\n", wl_if);
 			}
 			j++;
@@ -1787,7 +2154,10 @@ static int start_bandwidth_limiter_AMAS_WGN(void)
 			   nvram_get_int(strcat_r(wlv, "_bw_enabled" , tmp))) {
 				wl_if = wl_ifname;
 				WGN_ifname(i, j, wl_if);
-				if (!strcmp(wl_if, "")) continue;
+				if (!strcmp(wl_if, "")) {
+					j++;
+					continue;
+				}
 				fprintf(f, "\ttc -s -d class ls dev %s\n", wl_if);
 			}
 			j++;

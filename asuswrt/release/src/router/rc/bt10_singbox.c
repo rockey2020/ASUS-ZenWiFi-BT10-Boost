@@ -1,13 +1,23 @@
 /* Independent sing-box client and server for BT10. Only PID 1 may change the process.
  * No proxy credentials or user-controlled strings go into iptables or argv. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "rc.h"
 #include "../singbox/config.h"
+#include "../singbox/wan_dns.h"
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
+#include <json.h>
 #include <net/if.h>
+#include <signal.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <zlib.h>
 
 #define SB_RULES SB_RUNTIME "/rules"
 #define SB_RETRY SB_RUNTIME "/reload"
@@ -15,10 +25,31 @@
 #define SB_IN "BT10_SB_IN"
 #define SB_ACL "BT10_SB_ACL"
 #define SB_TP "BT10_SB_TP"
-#define SB_MARK "0x08000000/0x08000000"
+#define SB_MARK "0x00040000/0x00040000"
+#define SB_MARK_VAL 0x00040000U
 #define SB_TABLE "17890"
 #define SB_MAX_PREFIX 32
 #define SB_FAILED SB_RUNTIME "/failed"
+#ifndef SB_IPSET_BIN
+#define SB_IPSET_BIN "/usr/sbin/ipset"
+#endif
+#define SB_SET_D4 "bt10_sb_direct4"
+#define SB_SET_D6 "bt10_sb_direct6"
+#define SB_SET_P4 "bt10_sb_proxy4"
+#define SB_SET_P6 "bt10_sb_proxy6"
+#define SB_SET_D4_TMP "bt10_sb_d4_tmp"
+#define SB_SET_D6_TMP "bt10_sb_d6_tmp"
+#define SB_SET_P4_TMP "bt10_sb_p4_tmp"
+#define SB_SET_P6_TMP "bt10_sb_p6_tmp"
+#define SB_IPSET_D4 1
+#define SB_IPSET_D6 2
+#define SB_IPSET_P4 4
+#define SB_IPSET_P6 8
+#define SB_SRS_MAX_COMPRESSED (12U * 1024U * 1024U)
+#define SB_SRS_MAX_EXPANDED   (16U * 1024U * 1024U)
+#define SB_SRS_MAX_RULES      4096U
+#define SB_SRS_MAX_RANGES     2000000U
+#define SB_SRS_MAX_DEPTH      16
 
 /* Local, volatile record. Changes to the profile use atomic replacement. */
 struct sb_instance {
@@ -29,6 +60,8 @@ struct sb_instance {
 	char prefix[SB_MAX_PREFIX][INET6_ADDRSTRLEN + 8];
 	struct in_addr ip, mask;
 	struct sb_bypass bypass;
+	int ipset_flags;
+	char wan_dns[192];
 };
 
 static int sb_read(struct sb_instance *s)
@@ -104,7 +137,27 @@ static int sb_wanted(struct sb_instance *s)
 	    !sb_lan(&s->ip, &s->mask))
 		return 0;
 	if (!s->revision) s->revision = st.st_ino; /* Legacy single-node profile. */
-	return sb_addresses(s);
+	if (!sb_addresses(s))
+		return 0;
+	s->wan_dns[0] = '\0';
+	if (s->geo_version) {
+		struct {
+			struct bt10_wan_dns_ctx ctx;
+			struct bt10_wan_dns_list list;
+		} *w = calloc(1, sizeof(*w));
+		if (w) {
+			int i;
+			bt10_wan_dns_add_lan_net_u32(&w->ctx,
+			                             ntohl(s->ip.s_addr),
+			                             ntohl(s->mask.s_addr));
+			for (i = 0; i < s->count; i++)
+				bt10_wan_dns_add_local_v6(&w->ctx, s->prefix[i]);
+			bt10_wan_dns_parse_file(SB_ROOT "/tmp/resolv.dnsmasq", &w->ctx, &w->list);
+			bt10_wan_dns_format(&w->list, s->wan_dns, sizeof(s->wan_dns));
+			free(w);
+		}
+	}
+	return 1;
 }
 
 static int sb_same(const struct sb_instance *a, const struct sb_instance *b)
@@ -113,7 +166,8 @@ static int sb_same(const struct sb_instance *a, const struct sb_instance *b)
 	       !memcmp(a->feeds, b->feeds, sizeof(a->feeds)) && a->geo_version == b->geo_version &&
 	       a->v6 == b->v6 && a->count == b->count && !memcmp(a->prefix, b->prefix, sizeof(a->prefix)) &&
 	       a->revision == b->revision && a->mode == b->mode && a->port == b->port &&
-	       a->ip.s_addr == b->ip.s_addr && a->mask.s_addr == b->mask.s_addr;
+	       a->ip.s_addr == b->ip.s_addr && a->mask.s_addr == b->mask.s_addr &&
+	       !strcmp(a->wan_dns, b->wan_dns);
 }
 
 /* Use the Ethernet source on br0, independent of DHCP or temporary IPv6
@@ -157,6 +211,18 @@ static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const ch
 	fprintf(fp, "-A " SB_TP " -p tcp -m multiport --dports 53,853 -j RETURN\n");
 	fprintf(fp, "-A " SB_TP " -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\n");
 	sb_devices(fp, s, SB_TP, "RETURN");
+	/* Proxy ipset rules MUST precede direct ipset RETURN for strict precedence. */
+	if (v6 ? (s->ipset_flags & SB_IPSET_P6) : (s->ipset_flags & SB_IPSET_P4)) {
+		const char *pset = v6 ? SB_SET_P6 : SB_SET_P4;
+		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
+		        pset, SB_TRANSPARENT_PORT);
+		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
+		        pset, SB_TRANSPARENT_PORT);
+	}
+	if (v6 ? (s->ipset_flags & SB_IPSET_D6) : (s->ipset_flags & SB_IPSET_D4)) {
+		const char *dset = v6 ? SB_SET_D6 : SB_SET_D4;
+		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -j RETURN\n", dset);
+	}
 	fprintf(fp, "-A " SB_TP " -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
 	fprintf(fp, "-A " SB_TP " -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
 }
@@ -231,9 +297,1086 @@ static int sb_apply(const struct sb_instance *s, int v6, int mangle)
 	return ret;
 }
 
-/* Use a single otherwise unused bit, outside the ASUS 0xf7000000 multi-WAN
- * mask and traditional QoS fields. No OUTPUT rule, so neither local traffic nor the
- * proxy's own upstream can loop into the transparent listener. */
+/* Heap-streaming sing-box .srs (v1/v2/v3) IP-CIDR parser & atomic ipset loader.
+ * Keeps stack frames small (< 1 KiB), zero VLA/alloca, zero /tmp staging files. */
+typedef int (*sb_cidr_cb)(void *ctx, int v6, const char *cidr);
+
+struct sb_srs_stream {
+	z_stream zs;
+	unsigned char in[4096];
+	unsigned char out[4096];
+	size_t out_pos;
+	size_t out_len;
+	size_t total_in;
+	size_t total_out;
+	int fd;
+	int z_init;
+	int z_done;
+	int in_eof;
+};
+
+static int sb_srs_fill(struct sb_srs_stream *st)
+{
+	while (st->out_pos == st->out_len) {
+		int zrc;
+		size_t produced;
+
+		if (st->z_done)
+			return 0;
+		if (st->zs.avail_in == 0 && !st->in_eof) {
+			ssize_t r;
+			do {
+				r = read(st->fd, st->in, sizeof(st->in));
+			} while (r < 0 && errno == EINTR);
+			if (r < 0)
+				return -1;
+			if (r == 0) {
+				st->in_eof = 1;
+			} else {
+				if ((size_t)r > SB_SRS_MAX_COMPRESSED - st->total_in)
+					return -1;
+				st->total_in += (size_t)r;
+				st->zs.next_in = st->in;
+				st->zs.avail_in = (uInt)r;
+			}
+		}
+		st->zs.next_out = st->out;
+		st->zs.avail_out = (uInt)sizeof(st->out);
+		zrc = inflate(&st->zs, Z_NO_FLUSH);
+		produced = sizeof(st->out) - st->zs.avail_out;
+		if (produced > SB_SRS_MAX_EXPANDED - st->total_out)
+			return -1;
+		st->total_out += produced;
+		st->out_pos = 0;
+		st->out_len = produced;
+		if (zrc == Z_STREAM_END) {
+			st->z_done = 1;
+			return st->out_len > 0 ? 1 : 0;
+		}
+		if (zrc != Z_OK)
+			return -1;
+		if (produced == 0 && st->in_eof && st->zs.avail_in == 0)
+			return -1;
+	}
+	return 1;
+}
+
+static int sb_srs_read_bytes(struct sb_srs_stream *st, unsigned char *dst, size_t n)
+{
+	while (n > 0) {
+		size_t avail, take;
+		int rc;
+
+		if (st->out_pos == st->out_len) {
+			rc = sb_srs_fill(st);
+			if (rc <= 0)
+				return -1;
+		}
+		avail = st->out_len - st->out_pos;
+		take = n < avail ? n : avail;
+		memcpy(dst, st->out + st->out_pos, take);
+		st->out_pos += take;
+		dst += take;
+		n -= take;
+	}
+	return 0;
+}
+
+static int sb_srs_finish(struct sb_srs_stream *st)
+{
+	unsigned char extra;
+	ssize_t r;
+
+	if (st->out_pos != st->out_len)
+		return -1;
+	while (!st->z_done) {
+		int rc = sb_srs_fill(st);
+		if (rc != 0)
+			return -1;
+	}
+	if (st->zs.avail_in != 0)
+		return -1;
+	if (!st->in_eof) {
+		do {
+			r = read(st->fd, &extra, 1);
+		} while (r < 0 && errno == EINTR);
+		if (r != 0)
+			return -1;
+	}
+	return 0;
+}
+
+static int sb_srs_read_u8(struct sb_srs_stream *st, unsigned char *v)
+{
+	return sb_srs_read_bytes(st, v, 1);
+}
+
+static int sb_srs_read_uvarint(struct sb_srs_stream *st, uint64_t *out)
+{
+	uint64_t x = 0;
+	unsigned s = 0;
+	int i;
+
+	for (i = 0; i < 10; i++) {
+		unsigned char b = 0;
+		if (sb_srs_read_u8(st, &b))
+			return -1;
+		if (b < 0x80U) {
+			if (i == 9 && b > 1U)
+				return -1;
+			*out = x | ((uint64_t)b << s);
+			return 0;
+		}
+		x |= (uint64_t)(b & 0x7fU) << s;
+		s += 7U;
+	}
+	return -1;
+}
+
+static int sb_srs_read_be64(struct sb_srs_stream *st, uint64_t *out)
+{
+	unsigned char b[8];
+	uint64_t v = 0;
+	int i;
+
+	if (sb_srs_read_bytes(st, b, sizeof(b)))
+		return -1;
+	for (i = 0; i < 8; i++)
+		v = (v << 8) | (uint64_t)b[i];
+	*out = v;
+	return 0;
+}
+
+static int sb_emit_range_v4(const unsigned char from[4], const unsigned char to[4],
+                            sb_cidr_cb cb, void *ctx)
+{
+	uint32_t cur = ((uint32_t)from[0] << 24) | ((uint32_t)from[1] << 16) |
+	               ((uint32_t)from[2] << 8) | (uint32_t)from[3];
+	uint32_t end = ((uint32_t)to[0] << 24) | ((uint32_t)to[1] << 16) |
+	               ((uint32_t)to[2] << 8) | (uint32_t)to[3];
+	char cidr[32];
+
+	if (cur > end)
+		return -1;
+	if (cur == 0U && end == 0xFFFFFFFFU)
+		return -1;
+	for (;;) {
+		unsigned tz = (cur == 0U) ? 32U : (unsigned)__builtin_ctz(cur);
+		uint32_t rem = end - cur;
+		unsigned k = tz;
+		unsigned prefix;
+		uint32_t step;
+
+		while (k > 0U) {
+			uint32_t span = (k == 32U) ? 0xFFFFFFFFU : ((1U << k) - 1U);
+			if (span <= rem)
+				break;
+			k--;
+		}
+		prefix = 32U - k;
+		if (prefix == 0U)
+			return -1;
+		snprintf(cidr, sizeof(cidr), "%u.%u.%u.%u/%u",
+		         (cur >> 24) & 0xFFU, (cur >> 16) & 0xFFU,
+		         (cur >> 8) & 0xFFU, cur & 0xFFU, prefix);
+		if (cb(ctx, 0, cidr))
+			return -1;
+		step = 1U << k;
+		if (cur > 0xFFFFFFFFU - step)
+			break;
+		cur += step;
+		if (cur > end)
+			break;
+	}
+	return 0;
+}
+
+static uint64_t sb_be64_bytes(const unsigned char b[8])
+{
+	uint64_t v = 0;
+	int i;
+	for (i = 0; i < 8; i++)
+		v = (v << 8) | (uint64_t)b[i];
+	return v;
+}
+
+static void sb_store_be64(unsigned char b[8], uint64_t v)
+{
+	int i;
+	for (i = 7; i >= 0; i--) {
+		b[i] = (unsigned char)(v & 0xFFU);
+		v >>= 8;
+	}
+}
+
+static unsigned sb_u128_ctz(uint64_t hi, uint64_t lo)
+{
+	if (lo != 0ULL)
+		return (unsigned)__builtin_ctzll(lo);
+	if (hi != 0ULL)
+		return 64U + (unsigned)__builtin_ctzll(hi);
+	return 128U;
+}
+
+static int sb_u128_span_le(unsigned k, uint64_t rem_hi, uint64_t rem_lo)
+{
+	uint64_t s_hi, s_lo;
+	if (k == 0U) {
+		s_hi = 0ULL; s_lo = 0ULL;
+	} else if (k < 64U) {
+		s_hi = 0ULL; s_lo = (1ULL << k) - 1ULL;
+	} else if (k == 64U) {
+		s_hi = 0ULL; s_lo = ~0ULL;
+	} else if (k < 128U) {
+		s_hi = (1ULL << (k - 64U)) - 1ULL; s_lo = ~0ULL;
+	} else {
+		s_hi = ~0ULL; s_lo = ~0ULL;
+	}
+	return (s_hi < rem_hi) || (s_hi == rem_hi && s_lo <= rem_lo);
+}
+
+static int sb_u128_add_pow2(uint64_t *hi, uint64_t *lo, unsigned k)
+{
+	if (k >= 128U)
+		return 1;
+	if (k < 64U) {
+		uint64_t step = 1ULL << k;
+		uint64_t old_lo = *lo;
+		*lo = old_lo + step;
+		if (*lo < old_lo) {
+			if (*hi == ~0ULL)
+				return 1;
+			(*hi)++;
+		}
+	} else {
+		uint64_t step = 1ULL << (k - 64U);
+		if (*hi > ~0ULL - step)
+			return 1;
+		*hi += step;
+	}
+	return 0;
+}
+
+static int sb_emit_range_v6(const unsigned char from[16], const unsigned char to[16],
+                            sb_cidr_cb cb, void *ctx)
+{
+	uint64_t cur_hi = sb_be64_bytes(from);
+	uint64_t cur_lo = sb_be64_bytes(from + 8);
+	uint64_t end_hi = sb_be64_bytes(to);
+	uint64_t end_lo = sb_be64_bytes(to + 8);
+	unsigned char raw[16];
+	char ip[INET6_ADDRSTRLEN], cidr[INET6_ADDRSTRLEN + 16];
+
+	if (cur_hi > end_hi || (cur_hi == end_hi && cur_lo > end_lo))
+		return -1;
+	if (cur_hi == 0ULL && cur_lo == 0ULL && end_hi == ~0ULL && end_lo == ~0ULL)
+		return -1;
+	for (;;) {
+		unsigned tz = sb_u128_ctz(cur_hi, cur_lo);
+		uint64_t rem_lo = end_lo - cur_lo;
+		uint64_t rem_hi = end_hi - cur_hi - (end_lo < cur_lo ? 1ULL : 0ULL);
+		unsigned k = tz;
+		unsigned prefix;
+
+		while (k > 0U && !sb_u128_span_le(k, rem_hi, rem_lo))
+			k--;
+		prefix = 128U - k;
+		if (prefix == 0U)
+			return -1;
+		sb_store_be64(raw, cur_hi);
+		sb_store_be64(raw + 8, cur_lo);
+		if (!inet_ntop(AF_INET6, raw, ip, sizeof(ip)))
+			return -1;
+		snprintf(cidr, sizeof(cidr), "%s/%u", ip, prefix);
+		if (cb(ctx, 1, cidr))
+			return -1;
+		if (sb_u128_add_pow2(&cur_hi, &cur_lo, k))
+			break;
+		if (cur_hi > end_hi || (cur_hi == end_hi && cur_lo > end_lo))
+			break;
+	}
+	return 0;
+}
+
+static int sb_srs_parse_ipset(struct sb_srs_stream *st, sb_cidr_cb cb, void *ctx)
+{
+	unsigned char ver = 0;
+	uint64_t count = 0, i;
+
+	if (sb_srs_read_u8(st, &ver) || ver != 1U)
+		return -1;
+	if (sb_srs_read_be64(st, &count) || count > SB_SRS_MAX_RANGES)
+		return -1;
+	for (i = 0; i < count; i++) {
+		uint64_t flen = 0, tlen = 0;
+		unsigned char from[16], to[16];
+
+		if (sb_srs_read_uvarint(st, &flen) || (flen != 4ULL && flen != 16ULL))
+			return -1;
+		if (sb_srs_read_bytes(st, from, (size_t)flen))
+			return -1;
+		if (sb_srs_read_uvarint(st, &tlen) || tlen != flen)
+			return -1;
+		if (sb_srs_read_bytes(st, to, (size_t)tlen))
+			return -1;
+		if (memcmp(from, to, (size_t)flen) > 0)
+			return -1;
+		if (flen == 4ULL) {
+			if (sb_emit_range_v4(from, to, cb, ctx))
+				return -1;
+		} else {
+			if (sb_emit_range_v6(from, to, cb, ctx))
+				return -1;
+		}
+	}
+	return 0;
+}
+
+/* Returns 0 on pure-IP non-inverted rule, 1 on unsupported/inverted/non-IP
+ * rule (fail-safe), or -1 on corrupt/truncated stream / callback failure. */
+static int sb_srs_parse_rule(struct sb_srs_stream *st, int depth,
+                             sb_cidr_cb cb, void *ctx, int *has_ip)
+{
+	unsigned char rule_type = 0;
+
+	if (depth > SB_SRS_MAX_DEPTH)
+		return -1;
+	if (sb_srs_read_u8(st, &rule_type))
+		return -1;
+	if (rule_type == 0U) {
+		int got_ip = 0;
+		for (;;) {
+			unsigned char item = 0;
+			if (sb_srs_read_u8(st, &item))
+				return -1;
+			if (item == 0x06U) { /* ruleItemIPCIDR */
+				if (got_ip)
+					return 1;
+				if (sb_srs_parse_ipset(st, cb, ctx))
+					return -1;
+				got_ip = 1;
+			} else if (item == 0xFFU) { /* ruleItemFinal */
+				unsigned char invert = 0;
+				if (sb_srs_read_u8(st, &invert) || invert > 1U)
+					return -1;
+				if (invert || !got_ip)
+					return 1;
+				*has_ip = 1;
+				return 0;
+			} else {
+				/* Non-IP item (domain, port, source_ip_cidr, etc.) -> fail-safe. */
+				return 1;
+			}
+		}
+	} else if (rule_type == 1U) {
+		unsigned char mode = 0, invert = 0;
+		uint64_t sub_count = 0, i;
+
+		if (sb_srs_read_u8(st, &mode) || mode > 1U)
+			return -1;
+		if (sb_srs_read_uvarint(st, &sub_count) || sub_count == 0ULL || sub_count > 64ULL)
+			return -1;
+		if (mode == 0U && sub_count != 1ULL)
+			return 1;
+		for (i = 0; i < sub_count; i++) {
+			int rc = sb_srs_parse_rule(st, depth + 1, cb, ctx, has_ip);
+			if (rc != 0)
+				return rc;
+		}
+		if (sb_srs_read_u8(st, &invert) || invert > 1U)
+			return -1;
+		return invert ? 1 : 0;
+	}
+	return -1;
+}
+
+/* Stream-parse a sing-box binary .srs file (v1/v2/v3) using heap buffers only.
+ * Returns 0 if pure-IP valid, 1 if non-pure-IP/inverted (fail-safe), -1 on error. */
+static int sb_srs_stream_file(const char *path, sb_cidr_cb cb, void *ctx)
+{
+	struct stat sb;
+	unsigned char hdr[4];
+	struct sb_srs_stream *st = NULL;
+	uint64_t rule_count = 0, i;
+	int fd = -1, rc = -1, has_ip = 0;
+	ssize_t r;
+
+	if (!path || !*path || !cb)
+		return -1;
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &sb) || !S_ISREG(sb.st_mode) ||
+	    sb.st_size <= 4 || (uint64_t)sb.st_size > SB_SRS_MAX_COMPRESSED)
+		goto out;
+	do {
+		r = read(fd, hdr, sizeof(hdr));
+	} while (r < 0 && errno == EINTR);
+	if (r != 4 || memcmp(hdr, "SRS", 3) != 0 || hdr[3] < 1U || hdr[3] > 3U)
+		goto out;
+
+	st = calloc(1, sizeof(*st));
+	if (!st)
+		goto out;
+	st->fd = fd;
+	st->total_in = 4;
+	if (inflateInit(&st->zs) != Z_OK)
+		goto out;
+	st->z_init = 1;
+
+	if (sb_srs_read_uvarint(st, &rule_count) ||
+	    rule_count == 0ULL || rule_count > SB_SRS_MAX_RULES)
+		goto out;
+	for (i = 0; i < rule_count; i++) {
+		rc = sb_srs_parse_rule(st, 0, cb, ctx, &has_ip);
+		if (rc != 0)
+			goto out;
+	}
+	if (sb_srs_finish(st)) {
+		rc = -1;
+		goto out;
+	}
+	rc = has_ip ? 0 : 1;
+out:
+	if (st) {
+		if (st->z_init)
+			inflateEnd(&st->zs);
+		free(st);
+	}
+	if (fd >= 0)
+		close(fd);
+	return rc;
+}
+
+static void sb_ipset_destroy_all(void)
+{
+	static const char *const sets[] = {
+		SB_SET_D4, SB_SET_D6, SB_SET_P4, SB_SET_P6,
+		SB_SET_D4_TMP, SB_SET_D6_TMP, SB_SET_P4_TMP, SB_SET_P6_TMP,
+		NULL
+	};
+	int i;
+
+	if (access(SB_IPSET_BIN, X_OK) != 0)
+		return;
+	for (i = 0; sets[i]; i++)
+		eval(SB_IPSET_BIN, "destroy", (char *)sets[i]);
+}
+
+struct sb_ipset_session {
+	pid_t pid;
+	FILE *fp;
+	int allow_v6;
+	int cur_proxy;
+	unsigned cnt_d4, cnt_d6, cnt_p4, cnt_p6;
+	uint8_t half_d4, half_d6, half_p4, half_p6;
+	sigset_t old_mask;
+	struct sigaction old_pipe;
+	struct sigaction old_chld;
+	int sig_saved;
+};
+
+static int sb_ipset_commit(struct sb_ipset_session *sess, int commit);
+
+static int sb_ipset_cb(void *vctx, int v6, const char *cidr)
+{
+	struct sb_ipset_session *sess = (struct sb_ipset_session *)vctx;
+	const char *set_name, *sl;
+	uint8_t *half_mask;
+
+	if (!cidr || !*cidr)
+		return -1;
+	sl = strchr(cidr, '/');
+	if (sl && strcmp(sl, "/0") == 0)
+		return -1;
+	if (sess->cur_proxy) {
+		set_name = v6 ? SB_SET_P6_TMP : SB_SET_P4_TMP;
+		half_mask = v6 ? &sess->half_p6 : &sess->half_p4;
+	} else {
+		set_name = v6 ? SB_SET_D6_TMP : SB_SET_D4_TMP;
+		half_mask = v6 ? &sess->half_d6 : &sess->half_d4;
+	}
+	if (!v6) {
+		if (!strcmp(cidr, "0.0.0.0/1"))
+			*half_mask |= 0x01U;
+		else if (!strcmp(cidr, "128.0.0.0/1"))
+			*half_mask |= 0x02U;
+	} else {
+		if (!strcmp(cidr, "::/1"))
+			*half_mask |= 0x01U;
+		else if (!strcmp(cidr, "8000::/1"))
+			*half_mask |= 0x02U;
+	}
+	if ((*half_mask & 0x03U) == 0x03U)
+		return -1;
+	if (v6 && !sess->allow_v6)
+		return 0;
+	if (sess->cur_proxy) {
+		if (v6) sess->cnt_p6++; else sess->cnt_p4++;
+	} else {
+		if (v6) sess->cnt_d6++; else sess->cnt_d4++;
+	}
+	if (fprintf(sess->fp, "add %s %s\n", set_name, cidr) < 0 || ferror(sess->fp))
+		return -1;
+	return 0;
+}
+
+static int sb_ipset_emit_literal(struct sb_ipset_session *sess, const char *raw)
+{
+	char addr[INET6_ADDRSTRLEN], norm[INET6_ADDRSTRLEN + 16];
+	const char *slash;
+	int af, v6;
+	unsigned maxbits, prefix, byte_len, full_bytes, rem_bits;
+	struct in6_addr bin;
+	unsigned char *bytes;
+
+	if (!raw || !*raw || strlen(raw) >= sizeof(norm))
+		return -1;
+	if (strspn(raw, "0123456789abcdefABCDEF:./") != strlen(raw))
+		return -1;
+	slash = strchr(raw, '/');
+	if (slash) {
+		size_t alen = (size_t)(slash - raw);
+		if (!alen || alen >= sizeof(addr) || !slash[1] ||
+		    strspn(slash + 1, "0123456789") != strlen(slash + 1) ||
+		    strlen(slash + 1) > 3)
+			return -1;
+		memcpy(addr, raw, alen);
+		addr[alen] = 0;
+	} else {
+		if (strlen(raw) >= sizeof(addr))
+			return -1;
+		strcpy(addr, raw);
+	}
+	v6 = strchr(addr, ':') != NULL;
+	af = v6 ? AF_INET6 : AF_INET;
+	maxbits = v6 ? 128U : 32U;
+	if (inet_pton(af, addr, &bin) != 1)
+		return -1;
+	prefix = slash ? (unsigned)atoi(slash + 1) : maxbits;
+	if (prefix == 0U || prefix > maxbits)
+		return -1;
+	/* Canonicalize host bits so non-canonical /1 literals cannot evade half_mask. */
+	byte_len = v6 ? 16U : 4U;
+	full_bytes = prefix / 8U;
+	rem_bits = prefix % 8U;
+	bytes = (unsigned char *)&bin;
+	if (full_bytes < byte_len) {
+		if (rem_bits) {
+			bytes[full_bytes] &= (unsigned char)(0xFFU << (8U - rem_bits));
+			full_bytes++;
+		}
+		if (full_bytes < byte_len)
+			memset(bytes + full_bytes, 0, byte_len - full_bytes);
+	}
+	if (!inet_ntop(af, &bin, addr, sizeof(addr)))
+		return -1;
+	snprintf(norm, sizeof(norm), "%s/%u", addr, prefix);
+	return sb_ipset_cb(sess, v6, norm);
+}
+
+static int sb_ipset_start(struct sb_ipset_session *sess, int allow_v6)
+{
+	int pfd[2];
+	struct sigaction ign, dfl;
+	sigset_t chld_mask;
+	pid_t pid;
+
+	memset(sess, 0, sizeof(*sess));
+	sess->pid = -1;
+	sess->allow_v6 = allow_v6;
+	if (access(SB_IPSET_BIN, X_OK) != 0)
+		return -1;
+	memset(&ign, 0, sizeof(ign));
+	ign.sa_handler = SIG_IGN;
+	sigemptyset(&ign.sa_mask);
+	memset(&dfl, 0, sizeof(dfl));
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	sigemptyset(&chld_mask);
+	sigaddset(&chld_mask, SIGCHLD);
+	if (sigaction(SIGPIPE, &ign, &sess->old_pipe) != 0)
+		return -1;
+	/* Block SIGCHLD before switching handler to SIG_DFL so PID 1's handle_reap
+	 * cannot steal the child before waitpid, while pending SIGCHLD for other
+	 * children is safely delivered once old_chld and old_mask are restored. */
+	if (sigprocmask(SIG_BLOCK, &chld_mask, &sess->old_mask) != 0) {
+		sigaction(SIGPIPE, &sess->old_pipe, NULL);
+		return -1;
+	}
+	if (sigaction(SIGCHLD, &dfl, &sess->old_chld) != 0) {
+		sigprocmask(SIG_SETMASK, &sess->old_mask, NULL);
+		sigaction(SIGPIPE, &sess->old_pipe, NULL);
+		return -1;
+	}
+	sess->sig_saved = 1;
+	if (pipe(pfd) != 0) {
+		sb_ipset_commit(sess, 0);
+		return -1;
+	}
+	pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		sb_ipset_commit(sess, 0);
+		return -1;
+	}
+	if (pid == 0) {
+		static const int reset_sigs[] = {
+			SIGPIPE, SIGCHLD, SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGUSR1, SIGUSR2
+		};
+		struct sigaction child_dfl;
+		sigset_t empty;
+		int nullfd, fd;
+		size_t si;
+		char *argv[] = { "ipset", "restore", "-!", NULL };
+
+		close(pfd[1]);
+		if (dup2(pfd[0], STDIN_FILENO) < 0)
+			_exit(126);
+		if (pfd[0] > STDERR_FILENO)
+			close(pfd[0]);
+		nullfd = open("/dev/null", O_WRONLY);
+		if (nullfd >= 0) {
+			dup2(nullfd, STDOUT_FILENO);
+			dup2(nullfd, STDERR_FILENO);
+			if (nullfd > STDERR_FILENO)
+				close(nullfd);
+		}
+		for (fd = 3; fd < 1024; fd++)
+			close(fd);
+		memset(&child_dfl, 0, sizeof(child_dfl));
+		child_dfl.sa_handler = SIG_DFL;
+		sigemptyset(&child_dfl.sa_mask);
+		for (si = 0; si < sizeof(reset_sigs) / sizeof(reset_sigs[0]); si++)
+			sigaction(reset_sigs[si], &child_dfl, NULL);
+		sigemptyset(&empty);
+		sigprocmask(SIG_SETMASK, &empty, NULL);
+		execv(SB_IPSET_BIN, argv);
+		_exit(127);
+	}
+	close(pfd[0]);
+	sess->pid = pid;
+	sess->fp = fdopen(pfd[1], "w");
+	if (!sess->fp) {
+		close(pfd[1]);
+		kill(sess->pid, SIGKILL);
+		sb_ipset_commit(sess, 0);
+		return -1;
+	}
+	if (fprintf(sess->fp,
+	            "create " SB_SET_D4_TMP " hash:net family inet hashsize 4096 maxelem 524288 -exist\n"
+	            "flush " SB_SET_D4_TMP "\n"
+	            "create " SB_SET_P4_TMP " hash:net family inet hashsize 4096 maxelem 524288 -exist\n"
+	            "flush " SB_SET_P4_TMP "\n") < 0 ||
+	    (allow_v6 && fprintf(sess->fp,
+	            "create " SB_SET_D6_TMP " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
+	            "flush " SB_SET_D6_TMP "\n"
+	            "create " SB_SET_P6_TMP " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
+	            "flush " SB_SET_P6_TMP "\n") < 0) ||
+	    ferror(sess->fp)) {
+		sb_ipset_commit(sess, 0);
+		return -1;
+	}
+	return 0;
+}
+
+static int sb_ipset_commit(struct sb_ipset_session *sess, int commit)
+{
+	int status = 0, i, ok = 0;
+
+	if (sess->fp) {
+		if (commit) {
+			if (sess->cnt_d4) {
+				fprintf(sess->fp,
+				        "create " SB_SET_D4 " hash:net family inet hashsize 4096 maxelem 524288 -exist\n"
+				        "swap " SB_SET_D4_TMP " " SB_SET_D4 "\n");
+			}
+			if (sess->cnt_p4) {
+				fprintf(sess->fp,
+				        "create " SB_SET_P4 " hash:net family inet hashsize 4096 maxelem 524288 -exist\n"
+				        "swap " SB_SET_P4_TMP " " SB_SET_P4 "\n");
+			}
+			if (sess->allow_v6 && sess->cnt_d6) {
+				fprintf(sess->fp,
+				        "create " SB_SET_D6 " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
+				        "swap " SB_SET_D6_TMP " " SB_SET_D6 "\n");
+			}
+			if (sess->allow_v6 && sess->cnt_p6) {
+				fprintf(sess->fp,
+				        "create " SB_SET_P6 " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
+				        "swap " SB_SET_P6_TMP " " SB_SET_P6 "\n");
+			}
+		}
+		fprintf(sess->fp,
+		        "destroy " SB_SET_D4_TMP "\n"
+		        "destroy " SB_SET_P4_TMP "\n");
+		if (sess->allow_v6) {
+			fprintf(sess->fp,
+			        "destroy " SB_SET_D6_TMP "\n"
+			        "destroy " SB_SET_P6_TMP "\n");
+		}
+		if (fflush(sess->fp) == 0 && !ferror(sess->fp))
+			ok = 1;
+		if (fclose(sess->fp) != 0)
+			ok = 0;
+		sess->fp = NULL;
+	}
+	if (sess->pid > 0) {
+		pid_t r = 0;
+		for (i = 0; i < 1500; i++) {
+			do {
+				r = waitpid(sess->pid, &status, WNOHANG);
+			} while (r < 0 && errno == EINTR);
+			if (r != 0)
+				break;
+			usleep(10000);
+		}
+		if (r == 0) {
+			kill(sess->pid, SIGKILL);
+			do {
+				r = waitpid(sess->pid, &status, 0);
+			} while (r < 0 && errno == EINTR);
+			ok = 0;
+		} else if (r != sess->pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			ok = 0;
+		}
+		sess->pid = -1;
+	}
+	if (sess->sig_saved) {
+		sigaction(SIGPIPE, &sess->old_pipe, NULL);
+		sigaction(SIGCHLD, &sess->old_chld, NULL);
+		sigprocmask(SIG_SETMASK, &sess->old_mask, NULL);
+		sess->sig_saved = 0;
+	}
+	return (commit && ok) ? 0 : -1;
+}
+
+static struct json_object *sb_jget(struct json_object *o, const char *k)
+{
+	struct json_object *v = NULL;
+	if (o && json_object_is_type(o, json_type_object))
+		json_object_object_get_ex(o, k, &v);
+	return v;
+}
+
+static const char *sb_jstr(struct json_object *o, const char *k)
+{
+	struct json_object *v = sb_jget(o, k);
+	return (v && json_object_is_type(v, json_type_string)) ? json_object_get_string(v) : NULL;
+}
+
+static int sb_rule_applies_tproxy(struct json_object *rule)
+{
+	struct json_object *in = sb_jget(rule, "inbound");
+	int i, n;
+
+	if (!in)
+		return 1;
+	if (json_object_is_type(in, json_type_string))
+		return !strcmp(json_object_get_string(in), "tproxy");
+	if (json_object_is_type(in, json_type_array)) {
+		n = (int)json_object_array_length(in);
+		if (n == 0)
+			return 1;
+		for (i = 0; i < n; i++) {
+			struct json_object *el = json_object_array_get_idx(in, i);
+			if (el && json_object_is_type(el, json_type_string) &&
+			    !strcmp(json_object_get_string(el), "tproxy"))
+				return 1;
+		}
+		return 0;
+	}
+	return 1;
+}
+
+/* Strict whitelist check: returns 1 iff rule applies to TPROXY and matches
+ * purely by destination IP (exactly one of ip_cidr or rule_set) with no
+ * extra constraint keys (port, protocol, domain*, source_*, invert, etc.). */
+static int sb_rule_is_pure_ip_tproxy(struct json_object *rule)
+{
+	const char *outbound;
+	int has_cidr = 0, has_rs = 0;
+
+	if (!rule || !json_object_is_type(rule, json_type_object))
+		return 0;
+	if (!sb_rule_applies_tproxy(rule))
+		return 0;
+	outbound = sb_jstr(rule, "outbound");
+	if (!outbound || !*outbound)
+		return 0;
+	json_object_object_foreach(rule, k, v) {
+		if (!strcmp(k, "outbound") || !strcmp(k, "inbound")) {
+			continue;
+		} else if (!strcmp(k, "action")) {
+			if (!v || !json_object_is_type(v, json_type_string) ||
+			    strcmp(json_object_get_string(v), "route") != 0)
+				return 0;
+		} else if (!strcmp(k, "ip_cidr")) {
+			has_cidr = 1;
+		} else if (!strcmp(k, "rule_set")) {
+			has_rs = 1;
+		} else {
+			return 0;
+		}
+	}
+	return (has_cidr ^ has_rs) ? 1 : 0;
+}
+
+static const char *sb_find_ruleset_path(struct json_object *rsets, const char *tag)
+{
+	int i, n;
+
+	if (!rsets || !tag || !json_object_is_type(rsets, json_type_array))
+		return NULL;
+	n = (int)json_object_array_length(rsets);
+	for (i = 0; i < n; i++) {
+		struct json_object *rs = json_object_array_get_idx(rsets, i);
+		const char *t = sb_jstr(rs, "tag");
+		const char *type = sb_jstr(rs, "type");
+		const char *fmt = sb_jstr(rs, "format");
+		const char *path = sb_jstr(rs, "path");
+		if (t && !strcmp(t, tag) && type && !strcmp(type, "local") &&
+		    fmt && !strcmp(fmt, "binary") && path && *path)
+			return path;
+	}
+	return NULL;
+}
+
+/* Validate whether a rendered sing-box config is eligible for 100% policy-
+ * equivalent kernel ipset direct bypass. Returns 1 if eligible, 0 otherwise. */
+static int sb_config_allows_bypass(struct json_object *cfg)
+{
+	struct json_object *route = sb_jget(cfg, "route");
+	struct json_object *rsets = sb_jget(route, "rule_set");
+	struct json_object *rules = sb_jget(route, "rules");
+	int i, n, direct_sources = 0;
+
+	/* Global proxy mode has no route.rule_set array: never bypass in kernel. */
+	if (!rsets || !json_object_is_type(rsets, json_type_array) ||
+	    json_object_array_length(rsets) <= 0 ||
+	    !rules || !json_object_is_type(rules, json_type_array))
+		return 0;
+
+	n = (int)json_object_array_length(rules);
+	for (i = 0; i < n; i++) {
+		struct json_object *rule = json_object_array_get_idx(rules, i);
+		const char *action, *outbound;
+		int is_direct;
+
+		if (!rule || !json_object_is_type(rule, json_type_object))
+			return 0;
+		if (!sb_rule_applies_tproxy(rule))
+			continue;
+		action = sb_jstr(rule, "action");
+		if (action && (!strcmp(action, "resolve") || !strcmp(action, "sniff") ||
+		               !strcmp(action, "reject")))
+			continue;
+		if (action && strcmp(action, "route") != 0)
+			return 0;
+		outbound = sb_jstr(rule, "outbound");
+		if (!outbound || !*outbound)
+			return 0;
+		is_direct = !strcmp(outbound, "direct");
+		if (!sb_rule_is_pure_ip_tproxy(rule)) {
+			/* Any non-pure-IP rule (domain, port, protocol, invert, etc.)
+			 * targeting a non-direct outbound disables kernel bypass so
+			 * user-space sing-box evaluates the exact policy. */
+			if (!is_direct)
+				return 0;
+			continue;
+		}
+		if (is_direct)
+			direct_sources++;
+	}
+	return direct_sources > 0;
+}
+
+static int sb_stream_rule_item(struct sb_ipset_session *sess, struct json_object *rsets,
+                               struct json_object *rule)
+{
+	struct json_object *cidr = sb_jget(rule, "ip_cidr");
+	struct json_object *rs = sb_jget(rule, "rule_set");
+	int i, n;
+
+	if (cidr) {
+		if (json_object_is_type(cidr, json_type_string))
+			return sb_ipset_emit_literal(sess, json_object_get_string(cidr));
+		if (json_object_is_type(cidr, json_type_array)) {
+			n = (int)json_object_array_length(cidr);
+			for (i = 0; i < n; i++) {
+				struct json_object *el = json_object_array_get_idx(cidr, i);
+				if (!el || !json_object_is_type(el, json_type_string) ||
+				    sb_ipset_emit_literal(sess, json_object_get_string(el)))
+					return -1;
+			}
+			return 0;
+		}
+		return -1;
+	}
+	if (rs) {
+		if (json_object_is_type(rs, json_type_string)) {
+			const char *p = sb_find_ruleset_path(rsets, json_object_get_string(rs));
+			return p ? sb_srs_stream_file(p, sb_ipset_cb, sess) : -1;
+		}
+		if (json_object_is_type(rs, json_type_array)) {
+			n = (int)json_object_array_length(rs);
+			for (i = 0; i < n; i++) {
+				struct json_object *el = json_object_array_get_idx(rs, i);
+				const char *p;
+				int rc;
+				if (!el || !json_object_is_type(el, json_type_string))
+					return -1;
+				p = sb_find_ruleset_path(rsets, json_object_get_string(el));
+				if (!p)
+					return -1;
+				rc = sb_srs_stream_file(p, sb_ipset_cb, sess);
+				if (rc != 0)
+					return rc;
+			}
+			return 0;
+		}
+		return -1;
+	}
+	return -1;
+}
+
+static struct json_object *sb_load_json_file(const char *path)
+{
+	struct stat st;
+	struct json_tokener *tok;
+	struct json_object *obj = NULL;
+	char *buf;
+	ssize_t n, total = 0;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+
+	if (fd < 0)
+		return NULL;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 262144) {
+		close(fd);
+		return NULL;
+	}
+	buf = malloc((size_t)st.st_size + 1);
+	if (!buf) {
+		close(fd);
+		return NULL;
+	}
+	while (total < st.st_size) {
+		n = read(fd, buf + total, (size_t)(st.st_size - total));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		total += n;
+	}
+	close(fd);
+	if (total != st.st_size || memchr(buf, 0, (size_t)total)) {
+		free(buf);
+		return NULL;
+	}
+	buf[total] = 0;
+	tok = json_tokener_new_ex(12);
+	if (tok) {
+		obj = json_tokener_parse_ex(tok, buf, (int)total + 1);
+		if (json_tokener_get_error(tok) != json_tokener_success ||
+		    !obj || !json_object_is_type(obj, json_type_object)) {
+			if (obj)
+				json_object_put(obj);
+			obj = NULL;
+		}
+		json_tokener_free(tok);
+	}
+	free(buf);
+	return obj;
+}
+
+static void sb_ipset_prepare(struct sb_instance *s)
+{
+	struct json_object *cfg = NULL, *route, *rsets, *rules;
+	struct sb_ipset_session *sess = NULL;
+	int i, n, ok = 0;
+
+	s->ipset_flags = 0;
+	if (!(s->mode & SB_TRANSPARENT) || access(SB_IPSET_BIN, X_OK) != 0)
+		return;
+	cfg = sb_load_json_file(SB_CONFIG);
+	if (!cfg || !sb_config_allows_bypass(cfg))
+		goto done;
+	route = sb_jget(cfg, "route");
+	rsets = sb_jget(route, "rule_set");
+	rules = sb_jget(route, "rules");
+	sess = calloc(1, sizeof(*sess));
+	if (!sess || sb_ipset_start(sess, s->v6) != 0)
+		goto done;
+
+	ok = 1;
+	n = (int)json_object_array_length(rules);
+	for (i = 0; i < n && ok; i++) {
+		struct json_object *rule = json_object_array_get_idx(rules, i);
+		const char *outbound;
+
+		if (!sb_rule_is_pure_ip_tproxy(rule))
+			continue;
+		outbound = sb_jstr(rule, "outbound");
+		sess->cur_proxy = (strcmp(outbound, "direct") != 0);
+		if (sb_stream_rule_item(sess, rsets, rule) != 0)
+			ok = 0;
+	}
+	if (ok && (sess->cnt_d4 > 0 || (s->v6 && sess->cnt_d6 > 0)) &&
+	    sb_ipset_commit(sess, 1) == 0) {
+		if (sess->cnt_d4) s->ipset_flags |= SB_IPSET_D4;
+		if (s->v6 && sess->cnt_d6) s->ipset_flags |= SB_IPSET_D6;
+		if (sess->cnt_p4) s->ipset_flags |= SB_IPSET_P4;
+		if (s->v6 && sess->cnt_p6) s->ipset_flags |= SB_IPSET_P6;
+	} else {
+		sb_ipset_commit(sess, 0);
+		sb_ipset_destroy_all();
+		s->ipset_flags = 0;
+	}
+done:
+	free(sess);
+	if (cfg)
+		json_object_put(cfg);
+}
+
+static int sb_launch(char *const argv[], pid_t *out_pid)
+{
+	pid_t pid = fork();
+
+	if (pid < 0)
+		return -1;
+	if (pid > 0) {
+		if (out_pid)
+			*out_pid = pid;
+		return 0;
+	}
+	setsid();
+	{
+		sigset_t empty;
+		int sig, fd;
+		for (sig = 1; sig < _NSIG; sig++)
+			signal(sig, SIG_DFL);
+		sigemptyset(&empty);
+		sigprocmask(SIG_SETMASK, &empty, NULL);
+		if ((fd = open("/dev/null", O_RDWR)) >= 0) {
+			dup2(fd, STDIN_FILENO);
+			dup2(fd, STDOUT_FILENO);
+			dup2(fd, STDERR_FILENO);
+			if (fd > STDERR_FILENO)
+				close(fd);
+		}
+		for (fd = 3; fd < 1024; fd++)
+			close(fd);
+	}
+	setenv("GOMAXPROCS", "2", 1);
+	execv(argv[0], argv);
+	_exit(127);
+}
+
+/* Use a single otherwise unused bit (bit 18 = 0x00040000), outside the ASUS
+ * 0xf7000000 multi-WAN mask, Adaptive QoS bits 0..2, and Bandwidth Limiter
+ * bits 5..10. No OUTPUT rule, so neither local traffic nor the proxy's own
+ * upstream can loop into the transparent listener. */
 static int sb_route(int v6, char *action)
 {
 	return eval("ip", v6 ? "-6" : "-4", "route", action, "local", "default",
@@ -251,6 +1394,7 @@ static int sb_enable(struct sb_instance *s)
 	int v6;
 	if (!(s->mode & SB_TRANSPARENT))
 		return 0;
+	sb_ipset_prepare(s);
 	modprobe("xt_TPROXY");
 	for (v6 = 0; v6 <= s->v6; v6++) {
 		if (sb_route(v6, "add"))
@@ -286,6 +1430,8 @@ static void sb_clear(const struct sb_instance *s)
 			eval(cmd, "-X", SB_ACL);
 		}
 	}
+	if (s->routes || s->ipset_flags)
+		sb_ipset_destroy_all();
 }
 
 /* add_multi_routes can flush the policy database after start_firewall.
@@ -303,7 +1449,7 @@ static int sb_policy(int v6)
 		if (sscanf(line, "%u:", &pref) == 1 && pref == 60 &&
 		    (mark = strstr(line, "fwmark ")) &&
 		    sscanf(mark, "fwmark %x/%x", &value, &mask) == 2 &&
-		    value == 0x08000000 && mask == value && strstr(line, "iif br0 ") &&
+		    value == SB_MARK_VAL && mask == value && strstr(line, "iif br0 ") &&
 		    strstr(line, "lookup " SB_TABLE))
 			found = 1;
 	}
@@ -362,15 +1508,20 @@ static void sb_terminate(pid_t pid, const char *config);
 void bt10_singbox_reapply(const char *path)
 {
 	struct sb_instance s;
-	int v4 = !strcmp(path, "/tmp/filter_rules") || !strcmp(path, "/tmp/filter.default");
-	int v6 = !strcmp(path, "/tmp/filter_rules_ipv6") || !strcmp(path, "/tmp/filter_ipv6.default");
-	int all = !strcmp(path, "firewall");
-	int routes = !strcmp(path, "routes");
-	int lock;
+	int v4, v6, m4, m6, all, routes, lock;
+
+	if (!path)
+		return;
+	v4 = !strcmp(path, "/tmp/filter_rules") || !strcmp(path, "/tmp/filter.default");
+	v6 = !strcmp(path, "/tmp/filter_rules_ipv6") || !strcmp(path, "/tmp/filter_ipv6.default");
+	m4 = !strcmp(path, "/tmp/mangle_rules");
+	m6 = !strcmp(path, "/tmp/mangle_rules_ipv6");
+	all = !strcmp(path, "firewall");
+	routes = !strcmp(path, "routes");
 
 	if (all || v4 || routes)
 		srv_reapply();
-	if ((!all && !v4 && !v6 && !routes) || (lock = file_lock(SB_LOCK)) < 0)
+	if ((!all && !v4 && !v6 && !m4 && !m6 && !routes) || (lock = file_lock(SB_LOCK)) < 0)
 		return;
 	if (!sb_read(&s) || !sb_process(s.pid, SB_CONFIG))
 		goto done;
@@ -380,9 +1531,10 @@ void bt10_singbox_reapply(const char *path)
 		goto done;
 	}
 	if (all ? (sb_apply(&s, 0, 0) || sb_apply(&s, 1, 0) ||
-	            sb_apply(&s, 0, 1) || sb_apply(&s, 1, 1)) : sb_apply(&s, v6, 0)) {
+	            sb_apply(&s, 0, 1) || sb_apply(&s, 1, 1)) :
+	    (m4 || m6) ? sb_apply(&s, m6, 1) : sb_apply(&s, v6, 0)) {
 		/* A filter reload may already have removed the mixed port ACL. */
-		if (s.bypass.count && (s.mode & SB_MIXED))
+		if ((all || v4 || v6) && s.bypass.count && (s.mode & SB_MIXED))
 			sb_terminate(s.pid, SB_CONFIG);
 		f_write_string(SB_RETRY, "1", 0, 0600);
 	}
@@ -509,43 +1661,56 @@ void start_bt10_singbox(void)
 #endif
 	char *argv[] = { SB_BINARY, "run", "-c", SB_CONFIG, NULL };
 	char ip[INET_ADDRSTRLEN];
-	struct sb_instance s = {0}, old;
-	int i, lock = file_lock(SB_LOCK);
+	struct sb_instance *pair = calloc(2, sizeof(*pair));
+	struct sb_instance *s, *old;
+	int i, lock;
 
-	if (lock < 0)
+	if (!pair)
 		return;
-	if (!sb_wanted(&s)) {
+	s = &pair[0];
+	old = &pair[1];
+	lock = file_lock(SB_LOCK);
+	if (lock < 0) {
+		free(pair);
+		return;
+	}
+	if (!sb_wanted(s)) {
 		sb_stop();
 		goto done;
 	}
-	if (sb_read(&old) && sb_same(&old, &s) && sb_ready(&old) && !f_exists(SB_RETRY))
+	if (sb_read(old) && sb_same(old, s) && sb_ready(old) && !f_exists(SB_RETRY))
 		goto done;
 	stop_bt10_adguard();
 	sb_stop();
-	if (!inet_ntop(AF_INET, &s.ip, ip, sizeof(ip)) || sb_render(ip) ||
-	    sb_apply(&s, 0, 0) || sb_apply(&s, 1, 0) || _eval(argv, NULL, 0, &s.pid))
+	if (!inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)) || sb_render(ip) ||
+	    sb_apply(s, 0, 0) || sb_apply(s, 1, 0) || sb_launch(argv, &s->pid))
 		goto error;
 	/* Cold boots can contend with ASUS services for several seconds. */
-	for (i = 0; i < 100 && !sb_ready(&s); ++i) {
-		if (waitpid(s.pid, NULL, WNOHANG) == s.pid || kill(s.pid, 0))
+	for (i = 0; i < 100 && !sb_ready(s); ++i) {
+		pid_t wr;
+		do {
+			wr = waitpid(s->pid, NULL, WNOHANG);
+		} while (wr < 0 && errno == EINTR);
+		if (wr == s->pid || kill(s->pid, 0))
 			break;
 		usleep(50000);
 	}
-	if (!sb_ready(&s) || sb_enable(&s) ||
-	    f_write(SB_STATE ".next", &s, sizeof(s), FW_SILENT, 0600) != sizeof(s) ||
+	if (!sb_ready(s) || sb_enable(s) ||
+	    f_write(SB_STATE ".next", s, sizeof(*s), FW_SILENT, 0600) != sizeof(*s) ||
 	    rename(SB_STATE ".next", SB_STATE))
 		goto error;
 	goto done;
 
 error:
-	sb_terminate(s.pid, SB_CONFIG);
-	sb_clear(&s);
+	sb_terminate(s->pid, SB_CONFIG);
+	sb_clear(s);
 	unlink(SB_STATE ".next");
 	unlink(SB_CONFIG);
 	f_write_string(SB_FAILED, "1", 0, 0600);
 	syslog(LOG_ERR, "BT10: sing-box start failed, proxy rules removed");
 done:
 	file_unlock(lock);
+	free(pair);
 	start_bt10_adguard();
 }
 
@@ -553,10 +1718,19 @@ done:
 #include "bt10_core.h"
 #endif
 
+static int bt10_sb_rc_busy(void)
+{
+	const char *svc = nvram_safe_get("rc_service");
+
+	return svc && *svc &&
+	       (strstr(svc, "singbox") != NULL ||
+	        strstr(svc, "sbcore") != NULL);
+}
+
 void check_bt10_singbox(void)
 {
 	static long retry_after, next_probe;
-	struct sb_instance want = {0}, live;
+	struct sb_instance *pair, *want, *live;
 	long now = uptime();
 	int running;
 
@@ -565,7 +1739,8 @@ void check_bt10_singbox(void)
 #ifdef SB_MANAGED_CORE
 	if (bt10_adguard_enabled()) {
 		if (f_exists(CORE_REQUEST) && core_busy()) {
-			notify_rc("start_sbcore");
+			if (!bt10_sb_rc_busy())
+				notify_rc("start_sbcore");
 			return;
 		}
 		/* Version checks are independent of proxy and server activity. */
@@ -574,24 +1749,34 @@ void check_bt10_singbox(void)
 	}
 #endif
 	srv_check();
-	running = sb_read(&live);
-	if (!sb_wanted(&want)) {
+	if (bt10_sb_rc_busy())
+		return;
+	pair = calloc(2, sizeof(*pair));
+	if (!pair)
+		return;
+	want = &pair[0];
+	live = &pair[1];
+	running = sb_read(live);
+	if (!sb_wanted(want)) {
 		if (running || f_exists(SB_FAILED))
 			notify_rc("stop_singbox");
 		retry_after = 0;
-	} else if (running && sb_same(&want, &live) && sb_ready(&live) && !f_exists(SB_RETRY)) {
+	} else if (running && sb_same(want, live) && sb_ready(live) && !f_exists(SB_RETRY)) {
 		retry_after = 0;
-		if (want.geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want.feeds[0]!=0);
-		if (((live.mode & SB_TRANSPARENT) || live.bypass.count) && now >= next_probe) {
+		if (want->geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want->feeds[0]!=0);
+		if (((live->mode & SB_TRANSPARENT) || live->bypass.count) && now >= next_probe) {
 			next_probe = now + 30;
-			if (!sb_healthy(&live)) {
-				f_write_string(SB_RETRY, "1", 0, 0600);
-				notify_rc("restart_singbox");
+			if (!sb_healthy(live)) {
+				if (f_write_string(SB_RETRY, "1", 0, 0600) > 0)
+					notify_rc("start_singbox");
+				else
+					notify_rc("restart_singbox");
 				retry_after = now + 30;
 			}
 		}
 	} else if (now >= retry_after) {
 		retry_after = now + 30;
-		notify_rc("restart_singbox");
+		notify_rc("start_singbox");
 	}
+	free(pair);
 }

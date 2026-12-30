@@ -6,9 +6,12 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <errno.h>
 #include <signal.h>
+#include <dirent.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <time.h>
 #include <fcntl.h>
@@ -16,6 +19,10 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#ifdef __linux__
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#endif
 #include <syslog.h>
 #include <json.h>
 #ifndef OFFSETOF
@@ -41,6 +48,15 @@ extern int sh_set_cap_tidmap(int, int, uint8 *, struct ether_addr *);
 #ifndef SH_BH_STATUS
 #define SH_BH_STATUS "/var/run/bt10-backhaul-qos.status"
 #endif
+#ifndef SH_SYS_NET
+#define SH_SYS_NET "/sys/class/net"
+#endif
+#define SH_IDLE_MIN_ROUNDS 3U
+#define SH_IDLE_BW_KBIT 2000U
+#define SH_IDLE_BACKOFF_MS 24000LL
+#define SH_IDLE_DEVS 24
+#define SH_NETLINK_MIN_WAKE_MS 1100LL
+#define SH_NETLINK_DRAIN_MAX 256
 #ifndef SH_SAMPLE_TIME
 #define SH_SAMPLE_TIME() sh_time()
 #endif
@@ -177,15 +193,17 @@ static int sh_parse(json_object *dev, struct sh_report *r)
 	end = json_object_iter_end(links);
 	while (!json_object_iter_equal(&it, &end)) {
 		json_object *v = json_object_iter_peek_value(&it);
-		int i, k = r->count;
+		int i;
+		unsigned k = (unsigned)r->count;
 		int u = sh_number(json_object_iter_peek_name(&it), 0, SH_LINKS - 1, -1);
 		if (k >= SH_LINKS || u < 0 || !sh_mac(sh_get(v, "pap_bssid"), &r->bssid[k]))
 			return 0;
-		for (i = 0; i < k; i++)
+		for (i = 0; i < (int)k; i++)
 			if (u == r->unit[i] || sh_equal(&r->bssid[k], &r->bssid[i]))
 				return 0;
-		r->unit[k] = u;
-		r->count++;
+		if (k < SH_LINKS)
+			r->unit[k] = u;
+		r->count = (int)(k + 1);
 		json_object_iter_next(&it);
 	}
 	return r->count > 0;
@@ -193,7 +211,7 @@ static int sh_parse(json_object *dev, struct sh_report *r)
 
 struct sh_radio {
 	char iface[16];
-	int band, txop, obss;
+	int band, txop, obss, ext_busy, bgnoise;
 	uint32 timestamp;
 };
 
@@ -215,7 +233,9 @@ static void sh_cca(struct sh_radio *radio, uint16 channel)
 	union { wl_chanim_stats_t stats; char bytes[1536]; } result = {0};
 	wl_chanim_stats_t req = {0}, *p = &result.stats;
 	chanim_stats_t *cs = p->stats;
-	radio->txop = radio->obss = -1;
+	unsigned long long ext_us, ext_pct;
+	radio->txop = radio->obss = radio->ext_busy = -1;
+	radio->bgnoise = 0;
 	radio->timestamp = 0;
 	req.buflen = sizeof(result);
 	req.version = WL_CHANIM_STATS_VERSION_4;
@@ -224,7 +244,7 @@ static void sh_cca(struct sh_radio *radio, uint16 channel)
 			    offsetof(wl_chanim_stats_t, stats), p, sizeof(result)) ||
 	    p->version != req.version || p->count != 1 ||
 	    p->buflen < sizeof(*p) || p->buflen > sizeof(result) ||
-	    !cs->acc_ms || !cs->timestamp)
+	    !cs->acc_ms)
 		return;
 	/* impl103 chanim_stats uses the control chanspec. Accept the exact
 	 * link or its band-qualified primary 20, never another wide block. */
@@ -232,21 +252,58 @@ static void sh_cca(struct sh_radio *radio, uint16 channel)
 	    (cs->chanspec != channel &&
 	     cs->chanspec != wf_chspec_primary20_chspec(channel)))
 		return;
-	/* Same v4 units as wl chanim_stats -d 2, not the raw byte fields. */
+	/* Same v4 units as wl chanim_stats -d 2, not the raw byte fields.
+	 * External channel busy includes OBSS + NOCTG + NOPKT interference. */
 	radio->timestamp = cs->timestamp;
 	radio->txop = sh_percent(cs->acc_ccastats[CCASTATS_TXOP], cs->acc_ms);
 	radio->obss = sh_percent(cs->acc_ccastats[CCASTATS_OBSS], cs->acc_ms);
+	ext_us = (unsigned long long)cs->acc_ccastats[CCASTATS_OBSS] +
+		(unsigned long long)cs->acc_ccastats[CCASTATS_NOCTG] +
+		(unsigned long long)cs->acc_ccastats[CCASTATS_NOPKT];
+	ext_pct = ext_us / (10ULL * cs->acc_ms);
+	radio->ext_busy = ext_pct > 100 ? 100 : (int)ext_pct;
+	if (cs->bgnoise < 0 && cs->bgnoise > -127)
+		radio->bgnoise = cs->bgnoise;
+}
+
+static int sh_iface_unit(const char *name)
+{
+	int u, found = -1;
+	if (!name || !*name)
+		return -1;
+	if (!strncmp(name, "wl", 2) && name[2] >= '0' && name[2] < '0' + SH_LINKS) {
+		if (!name[3])
+			return name[2] - '0';
+		if (name[3] == '.' && name[4] >= '0' && name[4] <= '9' &&
+		    !name[4 + strspn(name + 4, "0123456789")])
+			return name[2] - '0';
+	}
+	for (u = 0; u < SH_LINKS; u++) {
+		char key[24];
+		const char *ifn;
+		snprintf(key, sizeof(key), "wl%d_ifname", u);
+		ifn = nvram_get(key);
+		if (ifn && !strcmp(ifn, name)) {
+			if (found >= 0)
+				return -1;
+			found = u;
+		}
+	}
+	return found;
 }
 
 static wl_mlo_info_v1_t *sh_read(struct sh_snapshot *snap)
 {
 	wl_mlo_info_v1_t *m;
 	const char *name = nvram_get("mlo_map");
-	int i, j;
+	int i, j, unit;
 	if (!name || !*name || strlen(name) >= sizeof(snap->iface))
 		return NULL;
 	strcpy(snap->iface, name);
-	if (!sh_option("mld_enable", 0, 1, 0) || !(m = bt10_mlo_info(snap->iface, &snap->buf)))
+	unit = sh_iface_unit(snap->iface);
+	if (unit < 0 || !sh_option("mld_enable", 0, 1, 0) ||
+	    !bt10_mlo_iface_ready(unit, snap->iface) ||
+	    !(m = bt10_mlo_info(snap->iface, &snap->buf)))
 		return NULL;
 	if (m->num_links == 1) {
 		char *dev[] = {"wl0", "wl1", "wl2"};
@@ -287,7 +344,13 @@ static wl_mlo_info_v1_t *sh_read(struct sh_snapshot *snap)
 			snprintf(radio->iface, sizeof(radio->iface), "wl%u", l->wlc_unit);
 		if (l->link_id != i || l->bsscfg_unit || (!i && strcmp(snap->iface, radio->iface)))
 			snap->physical = 0;
-		sh_cca(radio, l->chspec);
+		if (bt10_mlo_iface_ready(l->wlc_unit, radio->iface)) {
+			sh_cca(radio, l->chspec);
+		} else {
+			radio->txop = radio->obss = radio->ext_busy = -1;
+			radio->bgnoise = 0;
+			radio->timestamp = 0;
+		}
 	}
 	return m;
 }
@@ -444,18 +507,34 @@ static int sh_delta(struct sh_link *l, struct sh_counts now)
 	struct sh_sample_counts *a = &l->sample;
 	unsigned long long frames, retries, drops;
 	long long dt = now.sampled - p.sampled;
+	uint32 dt_ts = (uint32)(now.timestamp - p.timestamp);
+	int stale_ts = !dt_ts || dt_ts > 0x80000000u;
 	l->prev = now;
 	l->retry = l->exhausted = -1;
 	l->successes = l->ms = l->tx_kbps = l->rx_kbps = 0;
 	l->traffic = 0;
-	if (p.valid && p.channel == now.channel && now.timestamp <= p.timestamp)
-		l->txop = l->obss = -1;
+	if (p.valid && p.channel == now.channel && stale_ts) {
+		l->txop = l->obss = l->ext_busy = l->ext_busy_raw = -1;
+		l->ext_valid = l->ext_ewma_q8 = 0;
+	} else if (l->ext_busy_raw >= 0) {
+		if (!l->ext_valid || (p.valid && p.channel != now.channel)) {
+			l->ext_ewma_q8 = l->ext_busy_raw << 8;
+			l->ext_valid = 1;
+		} else {
+			/* Fixed-point EWMA with alpha = 3/8. */
+			l->ext_ewma_q8 = (5 * l->ext_ewma_q8 + 3 * (l->ext_busy_raw << 8) + 4) / 8;
+		}
+		l->ext_busy = (l->ext_ewma_q8 + 128) >> 8;
+	} else {
+		l->ext_busy = -1;
+		l->ext_valid = l->ext_ewma_q8 = 0;
+	}
 	if (!now.valid || !p.valid || !sh_equal(&now.station, &p.station) ||
 	    !sh_equal(&now.mld,&p.mld) || !sh_equal(&now.cap,&p.cap) ||
 	    now.aid != p.aid || now.authorized != p.authorized || now.scb != p.scb ||
 	    now.members != p.members ||
 	    dt > SH_SAMPLE_MAX_MS || dt < 250 ||
-	    now.channel != p.channel || now.timestamp <= p.timestamp ||
+	    now.channel != p.channel || stale_ts ||
 	    now.age < p.age || now.tx < p.tx || now.rx < p.rx ||
 	    now.success < p.success || now.exhausted < p.exhausted || now.retries < p.retries ||
 	    now.tx_bytes < p.tx_bytes || now.rx_bytes < p.rx_bytes)
@@ -546,6 +625,7 @@ static void sh_retire(struct sh_node *n)
 {
 	int i;
 	n->owned = n->pending = n->limited = n->retry_re = 0;
+	n->backoff_level = n->clean_hits = n->open_healthy = n->last_limited = n->reprobe_open = 0;
 	n->requested = n->candidate = n->hits = n->control = 0;
 	n->wait = n->failures = n->held = n->idle = 0;
 	n->reason = "identity";
@@ -554,6 +634,7 @@ static void sh_retire(struct sh_node *n)
 		memset(&l->sample,0,sizeof(l->sample));
 		l->windows = l->ms = 0;
 		l->retry = l->exhausted = -1;
+		l->ext_valid = l->ext_ewma_q8 = 0;
 	}
 }
 
@@ -584,7 +665,9 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 	}
 	n->observed.report = *r;
 	n->observed.cap = m->self_mld_addr;
-	for (i=0; i<m->num_links; i++) ifaces[m->mli[i].wlc_unit] = snap->radio[i].iface;
+	for (i=0; i<m->num_links && i<SH_LINKS; i++)
+		if (m->mli[i].wlc_unit < SH_LINKS)
+			ifaces[m->mli[i].wlc_unit] = snap->radio[i].iface;
 	valid = bt10_mlo_collect(&g,m,snap->iface,ifaces,&r->mld,NULL);
 	n->expected = g.ids;
 	n->reported_assoc = g.reported_assoc;
@@ -662,6 +745,8 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		}
 		l->txop = radio->txop;
 		l->obss = radio->obss;
+		l->ext_busy_raw = radio->ext_busy;
+		l->bgnoise = radio->bgnoise;
 		l->tid = l->tid_dl = l->tid_ul = l->active = l->assoc = -1;
 		l->rssi = l->tx_phy = l->rx_phy = l->tx_rspec = l->rx_rspec = 0;
 		memset(&l->sta, 0, sizeof(l->sta));
@@ -743,7 +828,7 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 			if (!sta && !n->owned) n->control = 0;
 		}
 		now.valid = sta && l->txop >= 0;
-		if (!l->reason && g.scb) l->reason = g.scb;
+		if (!l->reason && g.scb && !(valid && !strcmp(g.scb, "scb_zero"))) l->reason = g.scb;
 		if (!l->reason && !usable) l->reason = valid && g.active != g.assoc ? "partial_active" : "bitmap";
 		if (!l->reason && !sta) l->reason = "no_sta";
 		if (!l->reason && !l->rssi) l->reason = "no_rssi";
@@ -801,7 +886,7 @@ static int sh_sample(struct sh_node *n, struct sh_snapshot *snap, wl_mlo_info_v1
 		n->control = 0;
 		if (!n->reason) n->reason = "partial_active";
 	}
-	if (!n->reason && g.scb) n->reason = g.scb;
+	if (!n->reason && g.scb && !(valid && !strcmp(g.scb, "scb_zero"))) n->reason = g.scb;
 	return fresh && n->control && active == all;
 }
 
@@ -906,8 +991,24 @@ static int sh_request(struct sh_node *n, int set, const struct sh_config *c)
 	}
 	n->owned = 1;
 	/* Remember what actually reached CAP, independent of IPC delivery.
-	 * The published request still requires both operations to succeed. */
-	if (set != all) n->limited = all ^ set;
+	 * Track exponential reprobe backoff across consecutive re-restrictions
+	 * of the same degraded auxiliary link (30s -> 60s -> 120s -> 240s). */
+	if (set != all) {
+		int lim = all ^ set;
+		if (n->reprobe_open && lim == n->last_limited) {
+			if (n->backoff_level < 3)
+				n->backoff_level++;
+		} else if (lim != n->last_limited) {
+			n->backoff_level = 0;
+		}
+		n->limited = lim;
+		n->last_limited = lim;
+		n->reprobe_open = 0;
+		n->clean_hits = 0;
+		n->open_healthy = 0;
+	} else {
+		n->clean_hits = 0;
+	}
 	if (!sh_send(msg)) {
 		n->retry_re = set == all;
 		if (set != all) {
@@ -938,15 +1039,40 @@ static int sh_matches(const struct sh_node *n, int set)
 	return n->control && sh_readback(n, set);
 }
 
+/* Q8 fixed-point log2(x) via clz (no floating point; returns 0 for x == 0). */
+static int sh_log2_q8(uint32 x)
+{
+	int exp;
+	uint32 frac;
+	if (!x) return 0;
+	exp = 31 - __builtin_clz(x);
+	if (exp >= 8)
+		frac = (x >> (exp - 8)) & 0xffu;
+	else
+		frac = (x << (8 - exp)) & 0xffu;
+	return (exp << 8) + (int)frac;
+}
+
 static int sh_quality(const struct sh_link *l)
 {
-	/* TXOP, RSSI, competing BSS airtime and measured retry pressure.
-	 * Use traffic only as a bounded tie breaker, never reward load alone. */
-	int q = l->txop + l->rssi + 90 - l->obss / 2;
+	/* Eliminate raw RSSI path-loss bias across 6/5/2.4 GHz by using a
+	 * saturated SNR term [0..30], Q8 clz log2 effective idle capacity,
+	 * and progressive heavy external-busy penalty. Traffic stays a
+	 * bounded tie-breaker only. */
+	int noise = (l->bgnoise < 0 && l->bgnoise > -127) ? l->bgnoise : -92;
+	int snr = l->rssi ? l->rssi - noise : 0;
+	int snr_term = snr < 0 ? 0 : snr > 30 ? 30 : snr;
+	uint32 bw_mhz = l->bw > 0 ? (uint32)l->bw : 20u;
+	uint32 nominal_mbps = l->tx_phy >= 10000 ? l->tx_phy / 1000 : bw_mhz * 10u;
+	uint32 eff_cap = l->txop > 0 ? (nominal_mbps * (uint32)l->txop) / 100u : 0;
+	int cap_term = eff_cap ? (sh_log2_q8(eff_cap) * 8) >> 8 : 0;
+	int ext = l->ext_busy >= 0 ? l->ext_busy : (l->obss >= 0 ? l->obss : 0);
+	int ext_pen = ext / 2 + (ext > 30 ? ((ext - 30) * 3) / 2 : 0);
+	int q = l->txop + 2 * snr_term + cap_term - ext_pen;
 	if (l->retry >= 0)
-		q -= l->windows >= 2 ? (l->retry+l->mean_retry)/2 : l->retry;
+		q -= l->windows >= 2 ? (l->retry + l->mean_retry) / 2 : l->retry;
 	if (l->windows >= 2)
-		q -= (100-l->stability)/4;
+		q -= (100 - l->stability) / 4;
 	if (l->exhausted >= 0)
 		q -= 2 * l->exhausted;
 	return q * 10 + (l->traffic > 900 ? 9 : (int)(l->traffic / 100));
@@ -1013,36 +1139,72 @@ static int sh_score(struct sh_node *n, const struct sh_config *c, int *next)
 		    (l->sample.traffic < SH_MIN_FRAMES || l->retry < 0)))
 			continue;
 		/* Severe exhaustion is sufficient evidence even when the retry
-		 * counter is missing or no successful traffic was observed. */
-		poor = (l->txop <= c->low) + (l->rssi <= -78) +
-			(l->retry >= c->retry) + (l->obss >= 50) +
-			(l->exhausted >= SH_EXHAUST_WARN) + (l->exhausted >= SH_EXHAUST_HIGH);
-		score = sh_quality(&n->link[anchor]) - sh_quality(l);
-		if (poor >= 2 && score >= 150 && score > best) {
-			best = score;
-			*next = current & ~(1 << i);
+		 * counter is missing or no successful traffic was observed.
+		 * Preventive narrowing: when the anchor is ultra-clean and an
+		 * auxiliary link suffers persistent heavy external busy, narrow
+		 * the congested auxiliary link after min_cnt consecutive cycles. */
+		{
+			struct sh_link *a = &n->link[anchor];
+			int ext = l->ext_busy >= 0 ? l->ext_busy : l->obss;
+			int anchor_clean = a->txop >= 75 && a->ext_busy >= 0 && a->ext_busy <= 15;
+			int preventive = anchor_clean && ext >= 0 &&
+				((ext >= 45 && l->txop >= 0 && l->txop <= 50) || ext >= 60);
+			poor = (l->txop <= c->low) + (l->rssi <= -78) +
+				(l->retry >= c->retry) + (ext >= 50) +
+				(l->exhausted >= SH_EXHAUST_WARN) + (l->exhausted >= SH_EXHAUST_HIGH);
+			score = sh_quality(a) - sh_quality(l);
+			if ((poor >= 2 || preventive) && score >= 150 && score > best) {
+				best = score;
+				*next = current & ~(1 << i);
+			}
 		}
 	}
 	return best;
 }
 
+static int sh_reprobe_ticks(const struct sh_node *n)
+{
+	int base = n->count == 2 ? SH_RECHECK / 2 : SH_RECHECK;
+	int level = n->backoff_level < 0 ? 0 : n->backoff_level > 3 ? 3 : n->backoff_level;
+	int limit = base << level;
+	return limit > SH_RECHECK_MAX ? SH_RECHECK_MAX : limit;
+}
+
 static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 {
-	int next = 0, score = 0, all = SH_ALL(n->count), i, healthy = 0, high_load = 0;
+	int next = 0, score = 0, all = SH_ALL(n->count), i, healthy = 0, sig_healthy = 0, high_load = 0;
+	int passive_clean = 0, passive_congested = 0, has_restricted = 0;
+	if (!c->enabled) {
+		n->reprobe_open = 0;
+		n->open_healthy = 0;
+		n->backoff_level = 0;
+		n->last_limited = 0;
+	}
 	if (n->owned && n->requested == all &&
 	    (n->control || n->reopen) && sh_readback(n, all)) {
+		int reprobe = n->reprobe_open;
 		n->owned = n->pending = n->limited = n->reopen = n->retry_re = 0;
-		/* A dual-link pair must spend at least as many open cycles as
-		 * its recheck interval before considering another reduction. */
-		n->wait = n->count == 2 && c->cooldown < SH_RECHECK/2 ?
-			SH_RECHECK/2 : c->cooldown;
+		n->clean_hits = 0;
+		/* Active reprobe uses a short observation cooldown (2 ticks + 3
+		 * confirmations = 5 ticks) to keep open duty cycle <= 10%;
+		 * safety and clean recoveries retain the full open interval. */
+		n->wait = reprobe ?
+			(c->cooldown < SH_REPROBE_COOLDOWN ? c->cooldown : SH_REPROBE_COOLDOWN) :
+			(n->count == 2 && c->cooldown < SH_RECHECK/2 ?
+			 SH_RECHECK/2 : c->cooldown);
 	}
 	if (n->owned && (!fresh || !c->enabled || !sh_matches(n, n->requested))) {
-		if (!n->pending)
+		if (!n->pending) {
 			n->wait = 0; /* recovery bypasses normal cooldown */
+			n->reprobe_open = 0;
+		}
 		n->pending = 1;
+		if (!c->enabled)
+			n->reprobe_open = 0;
 	}
 	if (n->owned && !n->pending) {
+		passive_clean = 1;
+		passive_congested = 1;
 		for (i = 0; i < n->count; i++) {
 			struct sh_link *l = &n->link[i];
 			/* Reopen early on a productive restricted path or rising
@@ -1055,11 +1217,26 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 			if ((n->requested & (1 << i)) && l->windows >= 2 &&
 			    ((l->tx_phy && l->mean_tx > l->tx_phy * 8 / 10) ||
 			     (l->rx_phy && l->mean_rx > l->rx_phy * 8 / 10))) high_load = 1;
-			if ((n->requested & (1 << i)) && (c->mode != 1 || c->anchor == i) &&
-			    l->rssi > -78 && l->txop > c->low && sh_tx_healthy(l, c))
-				healthy = 1;
+			if ((n->requested & (1 << i)) && (c->mode != 1 || c->anchor == i)) {
+				if (l->rssi > -78 && l->txop > c->low &&
+				    (l->ext_busy < 0 || l->ext_busy < 55))
+					sig_healthy = 1;
+				if (l->rssi > -78 && l->txop > c->low && sh_tx_healthy(l, c))
+					healthy = 1;
+			}
+			if (!(n->requested & (1 << i))) {
+				int ext = l->ext_busy >= 0 ? l->ext_busy : l->obss;
+				has_restricted = 1;
+				if (!(ext >= 0 && ext <= 25 && l->txop >= 65 &&
+				      l->rssi >= -75 &&
+				      (l->exhausted < 0 || l->exhausted < SH_EXHAUST_WARN)))
+					passive_clean = 0;
+				if (!(l->txop >= 0 && (ext >= 45 || l->txop <= c->low)))
+					passive_congested = 0;
+			}
 		}
 		n->busy = high_load ? n->busy + 1 : 0;
+		n->clean_hits = (has_restricted && passive_clean) ? n->clean_hits + 1 : 0;
 		/* Do not count the same daemon reading twice. Only a consistent
 		 * post-change RTT regression may restore the original full map. */
 		if (!n->rtt_us) n->slow = 0;
@@ -1071,11 +1248,33 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 				n->rtt_us > n->base_rtt + 3000;
 			n->slow = tail || n->rtt_us > 2*n->base_rtt + 5000 ? n->slow + 1 : 0;
 		}
-		/* Abort on sustained idle, poor remaining path or a lost anchor. */
+		/* Immediate 1-cycle fail-open if anchor signal/airtime degrades.
+		 * Early passive CCA hysteresis recovery after 2 clean cycles.
+		 * Passive CCA-gated silent backoff continuation under persistent
+		 * high external congestion; active reprobe only when CCA clears
+		 * the hard congestion zone. */
 		n->idle = healthy ? 0 : n->idle + 1;
-		if (n->slow >= 2 || n->busy >= 2 || n->idle >= c->hits || ++n->held >= (n->count == 2 ? SH_RECHECK/2 : SH_RECHECK)) {
+		if (!sig_healthy || n->slow >= 2 || n->busy >= 2 || n->idle >= c->hits) {
 			n->pending = 1;
 			n->wait = 0;
+			n->reprobe_open = 0;
+			n->backoff_level = 0;
+		} else if (n->clean_hits >= 2) {
+			n->pending = 1;
+			n->wait = 0;
+			n->reprobe_open = 0;
+			n->backoff_level = 0;
+			n->clean_hits = 0;
+		} else if (++n->held >= sh_reprobe_ticks(n)) {
+			if (healthy && has_restricted && passive_congested) {
+				if (n->backoff_level < 3)
+					n->backoff_level++;
+				n->held = 0;
+			} else {
+				n->pending = 1;
+				n->wait = 0;
+				n->reprobe_open = 1;
+			}
 		}
 	}
 	if (n->wait)
@@ -1086,6 +1285,18 @@ static int sh_prepare(struct sh_node *n, const struct sh_config *c, int fresh)
 		if (n->hits && n->link[0].prev.sampled - n->last_hit > SH_SAMPLE_MAX_MS)
 			n->hits = 0;
 		score = sh_score(n, c, &next);
+		if (!n->owned && n->control && !score && !n->hits &&
+		    (n->backoff_level > 0 || n->reprobe_open)) {
+			/* Staying open and healthy resets reprobe backoff and reprobe_open. */
+			if (++n->open_healthy >= (n->count == 2 ? SH_RECHECK / 2 : SH_RECHECK)) {
+				n->backoff_level = 0;
+				n->last_limited = 0;
+				n->reprobe_open = 0;
+				n->open_healthy = 0;
+			}
+		} else if (score) {
+			n->open_healthy = 0;
+		}
 		/* A third link that is still filling its sample must not
 		 * block two ready links. If either voter is waiting, keep
 		 * but never advance its streak. Idle and stale votes expire. */
@@ -1209,6 +1420,7 @@ static void sh_observation(FILE *out, struct sh_link *l)
 static void sh_publish(const struct sh_config *c)
 {
 	char path[] = SH_STATUS ".XXXXXX";
+	long long now_ms = SH_SAMPLE_TIME();
 	int fd = mkstemp(path), i, j, comma = 0, failed;
 	FILE *out;
 	if (fd < 0)
@@ -1218,12 +1430,15 @@ static void sh_publish(const struct sh_config *c)
 		unlink(path);
 		return;
 	}
-	fprintf(out, "{\"uptime\":%lld,\"enabled\":%d,\"nodes\":[", sh_time()/1000, c->enabled);
+	fprintf(out, "{\"uptime\":%lld,\"enabled\":%d,\"nodes\":[", now_ms/1000, c->enabled);
 	for (i = 0; i < SH_NODES; i++) {
 		struct sh_node *n = &nodes[i];
 		char mac[18];
+		int rtt_fresh;
 		if (!n->present)
 			continue;
+		rtt_fresh = (n->rtt_stamp > 0 && now_ms >= n->rtt_stamp &&
+		             (now_ms - n->rtt_stamp) <= 6000);
 		sh_format(&n->report.mac, mac);
 		fprintf(out, "%s{\"mac\":\"%s\",\"control\":%d,\"pending\":%d",
 			comma ? "," : "", mac, n->control, n->pending || (n->owned && n->requested &&
@@ -1239,19 +1454,22 @@ static void sh_publish(const struct sh_config *c)
 				n->scb,n->scb_tries,n->scb_exact,n->scb_zero,n->scb_alias,
 				n->scb_foreign,n->scb_local,n->scb_io,n->scb_bad);
 		if (n->expected)
-			fprintf(out, ",\"expected\":%d,\"maps\":\"%s\"", n->expected,n->maps);
+			fprintf(out, ",\"expected\":%d,\"expected_count\":%d,\"maps\":\"%s\"",
+				n->expected, __builtin_popcount((unsigned)n->expected), n->maps);
 		if (n->reported_assoc)
-			fprintf(out, ",\"reported_assoc\":%d", n->reported_assoc);
+			fprintf(out, ",\"reported_assoc\":%d,\"reported_assoc_count\":%d",
+				n->reported_assoc, __builtin_popcount((unsigned)n->reported_assoc));
 		if (n->effective_assoc)
-			fprintf(out, ",\"effective_assoc\":%d,\"effective_active\":%d",
-				n->effective_assoc,n->effective_active);
-		if (n->rtt_tail_us > 0)
+			fprintf(out, ",\"effective_assoc\":%d,\"effective_assoc_count\":%d,\"effective_active\":%d,\"effective_active_count\":%d",
+				n->effective_assoc, __builtin_popcount((unsigned)n->effective_assoc),
+				n->effective_active, __builtin_popcount((unsigned)n->effective_active));
+		if (rtt_fresh && n->rtt_tail_us > 0)
 			fprintf(out, ",\"rtt_tail_us\":%d,\"rtt_n\":%d", n->rtt_tail_us,n->rtt_n);
 		fprintf(out, ",\"mld\":\"%s\",\"reason\":\"%s\",\"hits\":%d,\"wait\":%d",
 			mac, sh_reason(n, c), n->hits, n->wait);
 		if (n->active >= 0) fprintf(out, ",\"active\":%d", n->active);
 		if (n->assoc >= 0) fprintf(out, ",\"assoc\":%d", n->assoc);
-		if (n->rtt_us > 0) fprintf(out, ",\"rtt_us\":%d", n->rtt_us);
+		if (rtt_fresh && n->rtt_us > 0) fprintf(out, ",\"rtt_us\":%d", n->rtt_us);
 		fputs(",\"links\":[", out);
 		comma = 1;
 		for (j = 0; j < n->count; j++) {
@@ -1260,8 +1478,11 @@ static void sh_publish(const struct sh_config *c)
 				j ? "," : "", l->id, l->unit, l->band);
 			if (l->rssi)
 				fprintf(out, ",\"rssi\":%d", l->rssi);
-			if (l->txop >= 0)
+			if (l->txop >= 0) {
 				fprintf(out, ",\"txop\":%d,\"obss\":%d", l->txop, l->obss);
+				if (l->ext_busy >= 0)
+					fprintf(out, ",\"ext_busy\":%d", l->ext_busy);
+			}
 			if (l->retry >= 0)
 				fprintf(out, ",\"retry\":%d", l->retry);
 			if (l->exhausted >= 0)
@@ -1300,11 +1521,13 @@ static struct sh_snapshot snap;
 /* bhd measures one RTT per peer, shared by every egress. Match the full
  * direction, management MAC, MLD and unit bitmap. Never score a single
  * link using group RTT. A stale or missing daemon is not a zero RTT. */
+static void sh_delay(struct sh_node *n, long long now) __attribute__((noinline));
 static void sh_delay(struct sh_node *n, long long now)
 {
+	static char line[768];
 	struct stat st;
 	const uint8 *a = n->report.mac.octet, *b = n->observed.mld.octet;
-	char line[768], want[40], group[40];
+	char want[40], group[40];
 	int fd, i, count, records = 0, rtt = 0, units = 0, tail = 0, samples = 0;
 	long long stamp;
 	FILE *f;
@@ -1448,15 +1671,17 @@ static void sh_event(json_object *root)
 	} else {
 		n->pending = n->owned;
 		n->count = n->control = n->hits = n->requested = n->wait = 0;
+		n->backoff_level = n->last_limited = n->reprobe_open = n->open_healthy = 0;
 		memset(n->link, 0, sizeof(n->link));
 	}
 	n->present = 1;
 	n->report = report;
 }
 
+static void sh_receive(int fd) __attribute__((noinline));
 static void sh_receive(int fd)
 {
-	char buf[4096];
+	static char buf[4096];
 	size_t used = 0;
 	long long end = sh_time() + 150;
 	while (!stopping && used < sizeof(buf)-1 && sh_wait(fd, POLLIN, end)) {
@@ -1491,11 +1716,336 @@ static int sh_listen(void)
 	return -1;
 }
 
+struct sh_idle_dev {
+	char name[16];
+	unsigned ifindex;
+	uint64_t tx;
+	uint64_t rx;
+};
+
+struct sh_idle_state {
+	int count;
+	struct sh_idle_dev dev[SH_IDLE_DEVS];
+	long long last_check_ms;
+	long long last_full_ms;
+	unsigned stable_rounds;
+	int backed_off;
+	int dirty;
+};
+
+static struct sh_idle_state sh_idle;
+static struct sh_idle_dev sh_idle_cur[SH_IDLE_DEVS];
+
+static int sh_idle_dev_match(const char *name)
+{
+	if (!name || !*name || strlen(name) >= 16)
+		return 0;
+	if (!strncmp(name, "wl", 2) && name[2] >= '0' && name[2] <= '2' && !name[3])
+		return 1;
+	if (!strncmp(name, "wds", 3) && name[3] >= '0' && name[3] <= '9')
+		return 1;
+	return 0;
+}
+
+static int sh_idle_read_u64(const char *dir, const char *dev, const char *leaf, uint64_t *out)
+{
+	char path[96], buf[64];
+	char *end = NULL;
+	unsigned long long v = 0;
+	int len;
+	FILE *fp;
+	len = snprintf(path, sizeof(path), "%s/%s/%s", dir, dev, leaf);
+	if (len <= 0 || (size_t)len >= sizeof(path))
+		return -1;
+	fp = fopen(path, "r");
+	if (!fp)
+		return -1;
+	if (!fgets(buf, sizeof(buf), fp)) {
+		fclose(fp);
+		return -1;
+	}
+	fclose(fp);
+	if (!isdigit((unsigned char)buf[0]))
+		return -1;
+	errno = 0;
+	v = strtoull(buf, &end, 10);
+	if (errno || !end || end == buf)
+		return -1;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+		end++;
+	if (*end != '\0')
+		return -1;
+	*out = (uint64_t)v;
+	return 0;
+}
+
+static uint64_t sh_add_sat_u64(uint64_t a, uint64_t b)
+{
+	return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+static long long sh_idle_backoff_budget(int cycle_ms)
+{
+	long long guard = (long long)cycle_ms + 3000LL;
+	long long limit;
+	if (cycle_ms <= 0 || (long long)SH_SAMPLE_MAX_MS <= guard)
+		return 0;
+	limit = (long long)SH_SAMPLE_MAX_MS - guard;
+	return limit < SH_IDLE_BACKOFF_MS ? limit : SH_IDLE_BACKOFF_MS;
+}
+
+static int sh_idle_scan_devs(struct sh_idle_dev *out, int max_out) __attribute__((noinline));
+static int sh_idle_scan_devs(struct sh_idle_dev *out, int max_out)
+{
+	DIR *dp = opendir(SH_SYS_NET);
+	struct dirent *de;
+	int n = 0, i, j;
+
+	if (!dp)
+		return -1;
+	while ((de = readdir(dp)) != NULL && n < max_out) {
+		uint64_t idx = 0, tx = 0, rx = 0;
+		if (!sh_idle_dev_match(de->d_name))
+			continue;
+		if (sh_idle_read_u64(SH_SYS_NET, de->d_name, "ifindex", &idx) != 0 ||
+		    sh_idle_read_u64(SH_SYS_NET, de->d_name, "statistics/tx_bytes", &tx) != 0 ||
+		    sh_idle_read_u64(SH_SYS_NET, de->d_name, "statistics/rx_bytes", &rx) != 0)
+			continue;
+		snprintf(out[n].name, sizeof(out[n].name), "%.15s", de->d_name);
+		out[n].ifindex = (unsigned)idx;
+		out[n].tx = tx;
+		out[n].rx = rx;
+		n++;
+	}
+	closedir(dp);
+	for (i = 0; i < n; i++) {
+		for (j = i + 1; j < n; j++) {
+			if (strcmp(out[j].name, out[i].name) < 0) {
+				struct sh_idle_dev tmp = out[i];
+				out[i] = out[j];
+				out[j] = tmp;
+			}
+		}
+	}
+	return n;
+}
+
+static int sh_nodes_steady_idle(void)
+{
+	int i, present = 0;
+	for (i = 0; i < SH_NODES; i++) {
+		const struct sh_node *n = &nodes[i];
+		if (!n->present)
+			continue;
+		present++;
+		if (!n->fresh || !n->control || n->owned || n->pending || n->limited ||
+		    n->requested || n->reopen || n->hits || n->wait)
+			return 0;
+		if (!n->effective_assoc || n->effective_active != n->effective_assoc)
+			return 0;
+	}
+	return present > 0;
+}
+
+static int sh_idle_check_quiet(long long now, int cycle_ms) __attribute__((noinline));
+static int sh_idle_check_quiet(long long now, int cycle_ms)
+{
+	long long budget = sh_idle_backoff_budget(cycle_ms);
+	uint64_t delta_bytes = 0, kbit;
+	long long dt_ms;
+	int n, i;
+
+	if (budget <= 0 || sh_idle.dirty || sh_idle.stable_rounds < SH_IDLE_MIN_ROUNDS ||
+	    !sh_nodes_steady_idle())
+		return 0;
+	if (now < sh_idle.last_check_ms || now < sh_idle.last_full_ms) {
+		sh_idle.dirty = 1;
+		sh_idle.stable_rounds = 0U;
+		return 0;
+	}
+	n = sh_idle_scan_devs(sh_idle_cur, SH_IDLE_DEVS);
+	if (n <= 0 || n != sh_idle.count) {
+		sh_idle.dirty = 1;
+		sh_idle.stable_rounds = 0U;
+		return 0;
+	}
+	for (i = 0; i < n; i++) {
+		if (strcmp(sh_idle_cur[i].name, sh_idle.dev[i].name) != 0 ||
+		    sh_idle_cur[i].ifindex != sh_idle.dev[i].ifindex ||
+		    sh_idle_cur[i].tx < sh_idle.dev[i].tx ||
+		    sh_idle_cur[i].rx < sh_idle.dev[i].rx) {
+			sh_idle.dirty = 1;
+			sh_idle.stable_rounds = 0U;
+			return 0;
+		}
+		delta_bytes = sh_add_sat_u64(delta_bytes, sh_idle_cur[i].tx - sh_idle.dev[i].tx);
+		delta_bytes = sh_add_sat_u64(delta_bytes, sh_idle_cur[i].rx - sh_idle.dev[i].rx);
+	}
+	dt_ms = now - sh_idle.last_check_ms;
+	if (dt_ms <= 0)
+		dt_ms = 1;
+	kbit = (delta_bytes > (UINT64_MAX / 8ULL)) ? UINT64_MAX : (delta_bytes * 8ULL) / (uint64_t)dt_ms;
+	if (kbit >= SH_IDLE_BW_KBIT) {
+		sh_idle.dirty = 1;
+		sh_idle.stable_rounds = 0U;
+		return 0;
+	}
+	if ((now - sh_idle.last_full_ms) >= budget)
+		return 0; /* clean periodic refresh: keep stable_rounds & last_check_ms for real cycle_ms denominator */
+	memcpy(sh_idle.dev, sh_idle_cur, (size_t)n * sizeof(sh_idle.dev[0]));
+	sh_idle.last_check_ms = now;
+	return 1;
+}
+
+static void sh_idle_observe_full(long long now, int cycle_ms) __attribute__((noinline));
+static void sh_idle_observe_full(long long now, int cycle_ms)
+{
+	int n = sh_idle_scan_devs(sh_idle_cur, SH_IDLE_DEVS);
+	int steady = (n > 0) && sh_nodes_steady_idle() && !sh_idle.dirty;
+	int same = steady && (n == sh_idle.count) && (now >= sh_idle.last_check_ms);
+	long long min_dt = cycle_ms >= 500 ? 500LL : 1LL;
+	uint64_t delta_bytes = 0;
+	int i;
+
+	if (same) {
+		for (i = 0; i < n; i++) {
+			if (strcmp(sh_idle_cur[i].name, sh_idle.dev[i].name) != 0 ||
+			    sh_idle_cur[i].ifindex != sh_idle.dev[i].ifindex ||
+			    sh_idle_cur[i].tx < sh_idle.dev[i].tx ||
+			    sh_idle_cur[i].rx < sh_idle.dev[i].rx) {
+				same = 0;
+				break;
+			}
+			delta_bytes = sh_add_sat_u64(delta_bytes, sh_idle_cur[i].tx - sh_idle.dev[i].tx);
+			delta_bytes = sh_add_sat_u64(delta_bytes, sh_idle_cur[i].rx - sh_idle.dev[i].rx);
+		}
+	}
+	if (same) {
+		long long dt_ms = now - sh_idle.last_check_ms;
+		if (dt_ms < min_dt) {
+			/* Avoid micro-window division when sampling intervals collapse. */
+			same = 0;
+		} else {
+			uint64_t kbit = (delta_bytes > (UINT64_MAX / 8ULL))
+				? UINT64_MAX : (delta_bytes * 8ULL) / (uint64_t)dt_ms;
+			if (kbit >= SH_IDLE_BW_KBIT)
+				steady = 0;
+		}
+	}
+	if (n > 0) {
+		memcpy(sh_idle.dev, sh_idle_cur, (size_t)n * sizeof(sh_idle.dev[0]));
+		sh_idle.count = n;
+	} else {
+		sh_idle.count = 0;
+	}
+	if (steady) {
+		if (same) {
+			if (sh_idle.stable_rounds < 1000U)
+				sh_idle.stable_rounds++;
+		} else {
+			sh_idle.stable_rounds = 1U;
+		}
+	} else {
+		sh_idle.stable_rounds = 0U;
+	}
+	sh_idle.last_check_ms = now;
+	sh_idle.last_full_ms = now;
+	sh_idle.backed_off = 0;
+	sh_idle.dirty = 0;
+}
+
+static void sh_tick_or_idle(const struct sh_config *c, int reset) __attribute__((noinline));
+static void sh_tick_or_idle(const struct sh_config *c, int reset)
+{
+	long long now;
+	if (reset) {
+		sh_idle.dirty = 1;
+		sh_idle.stable_rounds = 0U;
+	}
+	now = SH_SAMPLE_TIME();
+	if (!reset && sh_idle_check_quiet(now, c->cycle_ms)) {
+		int i;
+		sh_idle.backed_off = 1;
+		for (i = 0; i < SH_NODES; i++) {
+			if (nodes[i].present)
+				sh_delay(&nodes[i], now);
+		}
+		sh_publish(c);
+		return;
+	}
+	sh_idle.backed_off = 0;
+	sh_tick(c, reset);
+	sh_idle_observe_full(SH_SAMPLE_TIME(), c->cycle_ms);
+}
+
+static int sh_netlink_open(void) __attribute__((noinline));
+static int sh_netlink_open(void)
+{
+#ifdef __linux__
+	struct sockaddr_nl sa;
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0)
+		return -1;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	sa.nl_groups = RTMGRP_LINK;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+#else
+	return -1;
+#endif
+}
+
+static int sh_netlink_drain(int *nl_fd) __attribute__((noinline));
+static int sh_netlink_drain(int *nl_fd)
+{
+	int changed = 0;
+#ifdef __linux__
+	char buf[256];
+	int frames = 0;
+	if (!nl_fd || *nl_fd < 0)
+		return 0;
+	while (frames < SH_NETLINK_DRAIN_MAX) {
+		ssize_t n = recv(*nl_fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			if (errno == ENOBUFS) {
+				changed = 1;
+				frames++;
+				continue;
+			}
+			close(*nl_fd);
+			*nl_fd = -1;
+			changed = 1;
+			break;
+		}
+		if (n == 0) {
+			close(*nl_fd);
+			*nl_fd = -1;
+			changed = 1;
+			break;
+		}
+		changed = 1;
+		frames++;
+	}
+#else
+	(void)nl_fd;
+#endif
+	return changed;
+}
+
 int smarthaul_main(void)
 {
 	struct sigaction sa = {0};
 	struct sh_config prev = {0};
-	struct pollfd p = {-1, POLLIN, 0};
+	struct pollfd pfds[2];
+	int nfds = 1, nl_fd = -1;
 	long long due = 0;
 	int i, ret = 0;
 	if (sh_option("re_mode", 0, 1, 0))
@@ -1504,9 +2054,18 @@ int smarthaul_main(void)
 	sigemptyset(&sa.sa_mask);
 	if (sigaction(SIGTERM, &sa, NULL) || sigaction(SIGINT, &sa, NULL))
 		return 1;
-	p.fd = sh_listen();
-	if (p.fd < 0)
+	pfds[0].fd = sh_listen();
+	pfds[0].events = POLLIN;
+	pfds[0].revents = 0;
+	if (pfds[0].fd < 0)
 		return 1;
+	nl_fd = sh_netlink_open();
+	if (nl_fd >= 0) {
+		pfds[1].fd = nl_fd;
+		pfds[1].events = POLLIN;
+		pfds[1].revents = 0;
+		nfds = 2;
+	}
 	while (!stopping) {
 		long long left = due - sh_time();
 		int ready;
@@ -1514,32 +2073,61 @@ int smarthaul_main(void)
 			struct sh_config c = sh_configure();
 			if (sh_option("re_mode", 0, 1, 0))
 				break;
-			sh_tick(&c, memcmp(&prev, &c, sizeof(c)) != 0);
+			sh_tick_or_idle(&c, memcmp(&prev, &c, sizeof(c)) != 0);
 			prev = c;
 			due = sh_time() + c.cycle_ms;
 			continue;
 		}
-		ready = poll(&p, 1, left > 1000 ? 1000 : (int)left);
+		ready = poll(pfds, (nfds_t)nfds, left > 1000 ? 1000 : (int)left);
 		if (ready < 0 && errno == EINTR)
 			continue;
-		if (ready < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+		if (ready < 0 || (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
 			ret = 1;
 			break;
 		}
-		if (!ready && sh_configure().enabled != prev.enabled)
+		if (!ready && sh_configure().enabled != prev.enabled) {
+			sh_idle.dirty = 1;
 			due = 0;
-		if (ready > 0 && (p.revents & POLLIN)) {
-			int fd = accept(p.fd, NULL, NULL);
+		}
+		if (ready > 0 && (pfds[0].revents & POLLIN)) {
+			int fd = accept(pfds[0].fd, NULL, NULL);
 			if (fd >= 0) {
 				sh_receive(fd);
 				close(fd);
+				sh_idle.dirty = 1;
+				sh_idle.stable_rounds = 0U;
+				if (sh_idle.backed_off &&
+				    (sh_time() - sh_idle.last_full_ms) >= SH_NETLINK_MIN_WAKE_MS)
+					due = 0;
 			} else if (errno != EAGAIN && errno != EINTR) {
 				ret = 1;
 				break;
 			}
 		}
+		if (ready > 0 && nfds > 1) {
+			if (pfds[1].revents & (POLLHUP | POLLNVAL)) {
+				close(nl_fd);
+				nl_fd = -1;
+				nfds = 1;
+				sh_idle.dirty = 1;
+				sh_idle.stable_rounds = 0U;
+			} else if (pfds[1].revents & (POLLIN | POLLERR)) {
+				int nl_changed = sh_netlink_drain(&nl_fd);
+				if (nl_fd < 0)
+					nfds = 1;
+				if (nl_changed) {
+					sh_idle.dirty = 1;
+					sh_idle.stable_rounds = 0U;
+					if (sh_idle.backed_off &&
+					    (sh_time() - sh_idle.last_full_ms) >= SH_NETLINK_MIN_WAKE_MS)
+						due = 0;
+				}
+			}
+		}
 	}
-	close(p.fd);
+	if (nl_fd >= 0)
+		close(nl_fd);
+	close(pfds[0].fd);
 	unlink(SH_SOCKET);
 	for (i = 0; i < SH_NODES; i++)
 		sh_release(&nodes[i]);

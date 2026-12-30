@@ -29,6 +29,10 @@ static unsigned scale(unsigned x, unsigned num, unsigned den)
 static unsigned quantile(const unsigned *data, unsigned n, unsigned pct)
 {
 	unsigned sorted[BH_HISTORY], i, j;
+	if (!n)
+		return 0;
+	if (n > BH_HISTORY)
+		n = BH_HISTORY;
 	for (i = 0; i < n; i++) {
 		for (j = i; j && sorted[j - 1] > data[i]; j--)
 			sorted[j] = sorted[j - 1];
@@ -296,8 +300,11 @@ unsigned bh_step(struct bh_ctrl *c, const struct bh_sample *s)
 		}
 		return withdraw(c, c->wait_ms, "idle");
 	}
-	if (c->byte_gap || ((s->rate || s->qtx) &&
-	    (s->qtx < scale(s->tx, 80, 100) || s->qtx > scale(s->tx, 125, 100))))
+	/* Mode B coexistence: during observing (s->rate == 0), keep hardware
+	 * acceleration (Archer/FlowCache/PKTFWD) 100% active without false
+	 * coverage vetoes. Enforce strict byte coverage once HTB is installed. */
+	if (s->rate && (c->byte_gap ||
+	    s->qtx < scale(s->tx, 80, 100) || s->qtx > scale(s->tx, 125, 100)))
 		return withdraw(c, 30000, "coverage");
 	/* ACK traffic under heavy download is not an uplink bottleneck. */
 	if (s->rx > 2 * s->tx)

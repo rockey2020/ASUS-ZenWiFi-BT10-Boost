@@ -44,11 +44,11 @@ if command -v tc >/dev/null 2>&1; then
     tc qdisc show || echo "Could not list interface qdiscs" >&2
 fi
 case " $available " in
-    *" bbr "*) ;;
-    *) echo "BBR is unavailable" >&2; exit 1 ;;
+    *" bbr3 "*|*" bbr "*) ;;
+    *) echo "BBR/BBRv3 is unavailable" >&2; exit 1 ;;
 esac
-if [ "$cc" != bbr ] || [ "$qdisc" != fq ]; then
-    echo "Active defaults differ from the kernel configuration" >&2
+if { [ "$cc" != bbr3 ] && [ "$cc" != bbr ]; } || { [ "$qdisc" != fq ] && [ "$qdisc" != fq_codel ]; }; then
+    echo "Active defaults differ from the expected BBRv3/BBR + fq/fq_codel configuration" >&2
     exit 1
 fi
 echo "Active defaults OK"

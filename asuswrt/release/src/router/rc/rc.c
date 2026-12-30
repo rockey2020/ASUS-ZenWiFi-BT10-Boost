@@ -4286,6 +4286,9 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(base, "wpasupp")) {
                 _dprintf("restart wpasupp\n");
+#if defined(BT10) && defined(RTCONFIG_MLO)
+                bt10_converge_bh_sta_policy();
+#endif
                 start_hapd_wpasupp(2);  // skip hostapd
 
 		return 0;

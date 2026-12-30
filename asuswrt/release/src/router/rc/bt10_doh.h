@@ -23,6 +23,83 @@ static inline int bt10_doh_proxy_config(char *buf, size_t size)
 		return -1;
 	memmove(start + sizeof(replacement) - 1, next, strlen(next) + 1);
 	memcpy(start, replacement, sizeof(replacement) - 1);
+	/* Never forward client EDNS Client Subnet to proxied DoH resolvers.
+	 * Rewrite existing use_custom: in place instead of appending a duplicate. */
+	{
+		static const char ecs_hdr[] = "\n  edns_client_subnet:\n";
+		char *ecs = strstr(buf, ecs_hdr);
+		if (ecs) {
+			char *blk = ecs + sizeof(ecs_hdr) - 1;
+			char *cur = blk, *en_line = NULL;
+			int has_uc = 0;
+			while (*cur) {
+				char *nl = strchr(cur, '\n');
+				char *line_end = nl ? nl + 1 : cur + strlen(cur);
+				const char *p = cur;
+				while (p < line_end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+					++p;
+				if (p < line_end && *p != '#') {
+					if (strncmp(cur, "    ", 4) != 0)
+						break;
+					if (!en_line && strncmp(cur, "    enabled:", 12) == 0)
+						en_line = cur;
+					else if (strncmp(cur, "    use_custom:", 15) == 0)
+						has_uc = 1;
+				}
+				if (!nl || !*line_end)
+					break;
+				cur = line_end;
+			}
+			if (en_line) {
+				const char *rep = has_uc
+					? "    enabled: false\n"
+					: "    enabled: false\n    use_custom: false\n";
+				size_t rlen = strlen(rep);
+				char *en_nl = strchr(en_line, '\n');
+				char *en_end = en_nl ? en_nl + 1 : en_line + strlen(en_line);
+				size_t tail = strlen(en_end) + 1;
+				if ((size_t)(en_line - buf) + rlen + tail > size)
+					return -1;
+				memmove(en_line + rlen, en_end, tail);
+				memcpy(en_line, rep, rlen);
+			}
+			if (has_uc) {
+				static const char uc_off[] = "    use_custom: false\n";
+				int wrote_uc = 0;
+				cur = blk;
+				while (*cur) {
+					char *nl = strchr(cur, '\n');
+					char *line_end = nl ? nl + 1 : cur + strlen(cur);
+					const char *p = cur;
+					while (p < line_end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+						++p;
+					if (p < line_end && *p != '#') {
+						if (strncmp(cur, "    ", 4) != 0)
+							break;
+						if (strncmp(cur, "    use_custom:", 15) == 0) {
+							size_t tail = strlen(line_end) + 1;
+							if (!wrote_uc) {
+								if ((size_t)(cur - buf) + sizeof(uc_off) - 1 + tail > size)
+									return -1;
+								memmove(cur + sizeof(uc_off) - 1, line_end, tail);
+								memcpy(cur, uc_off, sizeof(uc_off) - 1);
+								cur += sizeof(uc_off) - 1;
+								wrote_uc = 1;
+							} else {
+								memmove(cur, line_end, tail);
+							}
+							if (!*cur)
+								break;
+							continue;
+						}
+					}
+					if (!nl || !*line_end)
+						break;
+					cur = line_end;
+				}
+			}
+		}
+	}
 	return 0;
 }
 
