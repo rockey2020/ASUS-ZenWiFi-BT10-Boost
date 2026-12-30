@@ -20,15 +20,25 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 
-DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.M)
+FORBIDDEN_CTRL_RE = re.compile(r"[\x00\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+BARE_CR_RE = re.compile(r"\r(?!\n)")
+DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
 DIFF_GIT_BYTES_RE = re.compile(rb"(?m)^diff --git ")
 PREAMBLE_FORBID_RE = re.compile(
     r"^(--- |\+\+\+ |@@ -|GIT binary patch$|Binary files |Index: )"
 )
-BINARY_PATCH_RE = re.compile(r"^(?:GIT binary patch$|Binary files )")
-HEADER_OLD_RE = re.compile(r"^--- (?:a/)?(.+?)(?:\t.*)?$", re.M)
-HEADER_NEW_RE = re.compile(r"^\+\+\+ (?:b/)?(.+?)(?:\t.*)?$", re.M)
-HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+BINARY_PATCH_RE = re.compile(r"^(?:GIT binary patch\r?$|Binary files )")
+INDEX_HDR_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?$")
+HEADER_OLD_RE = re.compile(r"^--- a/(.+?)$")
+HEADER_NEW_RE = re.compile(r"^\+\+\+ b/(.+?)$")
+HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:$| .*)")
+NO_NEWLINE_LINE = "\\ No newline at end of file"
+
+
+def split_lf_lines(s: str) -> List[str]:
+    if s.endswith("\n"):
+        s = s[:-1]
+    return s.split("\n") if s else []
 
 
 def sha256_file(path: Path) -> str:
@@ -49,24 +59,34 @@ def parse_diff_files_and_check_invariants(
     pid = patch_entry["id"]
     pfile = patch_entry["patch_file"]
 
+    bad_ctrls = sorted({m.group(0) for m in FORBIDDEN_CTRL_RE.finditer(patch_text)})
+    if bad_ctrls:
+        errors.append(
+            f"{pid} ({pfile}): forbidden control/non-LF linebreak character(s) in patch: "
+            f"{[repr(c) for c in bad_ctrls]}"
+        )
+
     m_start = re.search(r"^diff --git ", patch_text, re.M)
     if not m_start:
-        return [], [f"{pid} ({pfile}): missing line-anchored 'diff --git ' header"]
+        return [], errors + [f"{pid} ({pfile}): missing line-anchored 'diff --git ' header"]
 
     preamble = patch_text[:m_start.start()]
-    for raw_pre_line in preamble.splitlines():
-        pre_line = raw_pre_line.rstrip("\r")
+    if BARE_CR_RE.search(preamble):
+        errors.append(
+            f"{pid} ({pfile}): forbidden bare CR ('\\r') in preamble before 'diff --git '"
+        )
+    for raw_pre_line in split_lf_lines(preamble):
+        pre_line = raw_pre_line[:-1] if raw_pre_line.endswith("\r") else raw_pre_line
         if PREAMBLE_FORBID_RE.match(pre_line):
             errors.append(
                 f"{pid} ({pfile}): forbidden diff/binary line in preamble before 'diff --git ': {pre_line!r}"
             )
 
     diff_body = patch_text[m_start.start():]
-    diff_body_lf = diff_body.replace("\r\n", "\n")
-
-    pairs = DIFF_GIT_RE.findall(diff_body_lf)
-    if not pairs:
-        return [], errors + [f"{pid} ({pfile}): no diff file pairs found"]
+    if not diff_body.endswith("\n"):
+        errors.append(f"{pid} ({pfile}): diff body must end with LF ('\\n')")
+    if "\r" in diff_body:
+        errors.append(f"{pid} ({pfile}): forbidden CR ('\\r') in diff body")
 
     touched: List[str] = []
     global_allow_headers: Set[str] = set(invariants.get("allow_headers", []))
@@ -79,7 +99,7 @@ def parse_diff_files_and_check_invariants(
     forbid_files: Set[str] = set(invariants.get("forbid_files", []))
     forbid_m_prefixes: List[str] = invariants.get("forbid_m_module_prefixes", [])
 
-    for fa, fb in pairs:
+    def check_touched_pair(fa: str, fb: str) -> None:
         if fa != fb:
             errors.append(f"{pid}: rename/mismatch forbidden: {fa} -> {fb}")
         if fa.startswith("/") or ".." in Path(fa).parts:
@@ -108,41 +128,66 @@ def parse_diff_files_and_check_invariants(
                     f"{pid}: frozen =m module source path forbidden: {fa}"
                 )
 
-    declared_files = patch_entry.get("files")
-    if declared_files is not None and set(touched) != set(declared_files):
-        errors.append(
-            f"{pid}: diff files {sorted(touched)} != manifest files {sorted(declared_files)}"
-        )
-
-    # Scan per-file diff headers (--- / +++ must match diff --git, except /dev/null),
-    # forbid binary patches, ensure every diff --git section has both --- and +++,
-    # and scan hunk added/removed lines for EXPORT_SYMBOL* or SUBLEVEL changes.
+    # Strict closed-loop whitelist state machine over pure-LF lines (1:1 with git apply 0x0a).
     forbid_export = invariants.get("forbid_export_symbol_delta", True)
     forbid_sublevel = invariants.get("forbid_makefile_sublevel_change", True)
     cur_fa = ""
     cur_fb = ""
     in_section = False
+    saw_index = False
     saw_old = False
     saw_new = False
+    saw_hunk = False
     rem_old = 0
     rem_new = 0
-    for raw_line in diff_body.splitlines():
-        line = raw_line.rstrip("\r")
+    allow_no_newline = False
+
+    for line in split_lf_lines(diff_body):
         if rem_old > 0 or rem_new > 0:
-            if line.startswith("\\"):
+            if line == NO_NEWLINE_LINE:
+                if not allow_no_newline:
+                    errors.append(
+                        f"{pid} ({cur_fa}): unexpected '{NO_NEWLINE_LINE}' without preceding hunk body line"
+                    )
+                allow_no_newline = False
                 continue
-            if line == "" or line.startswith(" "):
-                rem_old -= 1
-                rem_new -= 1
+            if line.startswith(" "):
+                if rem_old <= 0 or rem_new <= 0:
+                    errors.append(
+                        f"{pid} ({cur_fa}): context line exceeds hunk count "
+                        f"(rem_old={rem_old}, rem_new={rem_new}): {line!r}"
+                    )
+                    allow_no_newline = False
+                else:
+                    rem_old -= 1
+                    rem_new -= 1
+                    allow_no_newline = True
                 continue
             if line.startswith("-"):
-                rem_old -= 1
+                if rem_old <= 0:
+                    errors.append(
+                        f"{pid} ({cur_fa}): removed line exceeds hunk count "
+                        f"(rem_old={rem_old}, rem_new={rem_new}): {line!r}"
+                    )
+                    allow_no_newline = False
+                else:
+                    rem_old -= 1
+                    allow_no_newline = True
             elif line.startswith("+"):
-                rem_new -= 1
+                if rem_new <= 0:
+                    errors.append(
+                        f"{pid} ({cur_fa}): added line exceeds hunk count "
+                        f"(rem_old={rem_old}, rem_new={rem_new}): {line!r}"
+                    )
+                    allow_no_newline = False
+                else:
+                    rem_new -= 1
+                    allow_no_newline = True
             else:
                 errors.append(
                     f"{pid} ({cur_fa}): malformed unified diff hunk line: {line!r}"
                 )
+                allow_no_newline = False
                 rem_old = 0
                 rem_new = 0
                 continue
@@ -165,20 +210,38 @@ def parse_diff_files_and_check_invariants(
                 )
             continue
 
-        if line.startswith("diff --git "):
-            if in_section and not (saw_old and saw_new):
+        # Outside hunk (rem_old == 0 and rem_new == 0): strict whitelist only, zero silent pass.
+        if line == NO_NEWLINE_LINE:
+            if not allow_no_newline:
                 errors.append(
-                    f"{pid} ({cur_fa}): diff --git section missing required '---'/'+++' headers"
+                    f"{pid} ({cur_fa}): unexpected '{NO_NEWLINE_LINE}' outside hunk"
                 )
+            allow_no_newline = False
+            continue
+        allow_no_newline = False
+
+        if line.startswith("diff --git "):
+            if in_section:
+                if not (saw_old and saw_new):
+                    errors.append(
+                        f"{pid} ({cur_fa}): diff --git section missing required '---'/'+++' headers"
+                    )
+                elif not saw_hunk:
+                    errors.append(
+                        f"{pid} ({cur_fa}): diff --git section missing required '@@' hunk"
+                    )
             in_section = True
+            saw_index = False
+            saw_old = False
+            saw_new = False
+            saw_hunk = False
             m = DIFF_GIT_RE.match(line)
             if not m:
                 errors.append(f"{pid}: malformed diff --git line: {line!r}")
                 cur_fa = cur_fb = ""
             else:
                 cur_fa, cur_fb = m.group(1), m.group(2)
-            saw_old = False
-            saw_new = False
+                check_touched_pair(cur_fa, cur_fb)
             continue
 
         if BINARY_PATCH_RE.match(line):
@@ -187,51 +250,87 @@ def parse_diff_files_and_check_invariants(
             )
             continue
 
+        if INDEX_HDR_RE.match(line):
+            if not in_section or saw_index or saw_old or saw_new or saw_hunk:
+                errors.append(
+                    f"{pid} ({cur_fa}): unexpected/duplicate 'index' header outside allowed position: {line!r}"
+                )
+            else:
+                saw_index = True
+            continue
+
         m_old = HEADER_OLD_RE.match(line)
         if m_old:
             old_p = m_old.group(1)
-            if saw_old:
+            if not in_section or saw_old or saw_new or saw_hunk:
                 errors.append(
-                    f"{pid} ({cur_fa}): duplicate '---' header outside hunk: {line!r}"
+                    f"{pid} ({cur_fa}): unexpected/duplicate '---' header outside allowed position: {line!r}"
                 )
-            saw_old = True
-            if old_p != "/dev/null" and (not line.startswith("--- a/") or old_p != cur_fa):
-                errors.append(
-                    f"{pid} ({cur_fa}): '---' path '{old_p}' does not match diff --git '{cur_fa}'"
-                )
+            else:
+                saw_old = True
+                if old_p != cur_fa:
+                    errors.append(
+                        f"{pid} ({cur_fa}): '---' path '{old_p}' does not match diff --git '{cur_fa}'"
+                    )
             continue
 
         m_new = HEADER_NEW_RE.match(line)
         if m_new:
             new_p = m_new.group(1)
-            if saw_new:
+            if not in_section or not saw_old or saw_new or saw_hunk:
                 errors.append(
-                    f"{pid} ({cur_fb}): duplicate '+++' header outside hunk: {line!r}"
+                    f"{pid} ({cur_fb}): unexpected/duplicate '+++' header outside allowed position: {line!r}"
                 )
-            saw_new = True
-            if new_p != "/dev/null" and (not line.startswith("+++ b/") or new_p != cur_fb):
-                errors.append(
-                    f"{pid} ({cur_fb}): '+++' path '{new_p}' does not match diff --git '{cur_fb}'"
-                )
+            else:
+                saw_new = True
+                if new_p != cur_fb:
+                    errors.append(
+                        f"{pid} ({cur_fb}): '+++' path '{new_p}' does not match diff --git '{cur_fb}'"
+                    )
             continue
 
         m_hunk = HUNK_HDR_RE.match(line)
         if m_hunk:
-            if not (saw_old and saw_new):
+            if not (in_section and saw_old and saw_new):
                 errors.append(
                     f"{pid} ({cur_fa}): hunk encountered before valid '---'/'+++' headers"
                 )
-            rem_old = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
-            rem_new = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            h_old = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
+            h_new = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            if h_old + h_new <= 0:
+                errors.append(
+                    f"{pid} ({cur_fa}): empty unified diff hunk forbidden: {line!r}"
+                )
+            else:
+                if in_section and saw_old and saw_new:
+                    saw_hunk = True
+                rem_old = h_old
+                rem_new = h_new
             continue
+
+        errors.append(
+            f"{pid} ({cur_fa}): unexpected line outside unified diff hunk: {line!r}"
+        )
 
     if rem_old > 0 or rem_new > 0:
         errors.append(
             f"{pid} ({cur_fa}): truncated unified diff hunk at EOF (rem_old={rem_old}, rem_new={rem_new})"
         )
-    if in_section and not (saw_old and saw_new):
+    if not in_section or not touched:
+        errors.append(f"{pid} ({pfile}): no diff file pairs found")
+    elif not (saw_old and saw_new):
         errors.append(
             f"{pid} ({cur_fa}): diff --git section missing required '---'/'+++' headers at EOF"
+        )
+    elif not saw_hunk:
+        errors.append(
+            f"{pid} ({cur_fa}): diff --git section missing required '@@' hunk at EOF"
+        )
+
+    declared_files = patch_entry.get("files")
+    if declared_files is not None and set(touched) != set(declared_files):
+        errors.append(
+            f"{pid}: diff files {sorted(touched)} != manifest files {sorted(declared_files)}"
         )
 
     return touched, errors
@@ -241,7 +340,7 @@ def check_makefile_sublevel_lock(kernel_dir: Path, expected_sublevel: int) -> Tu
     mf = kernel_dir / "Makefile"
     if not mf.is_file():
         return False, [f"Missing kernel Makefile at {mf}"]
-    top_lines = mf.read_text(encoding="utf-8", errors="replace").splitlines()[:5]
+    top_lines = split_lf_lines(mf.read_text(encoding="utf-8", errors="replace"))[:5]
     kv: Dict[str, str] = {}
     for line in top_lines:
         if "=" in line and not line.lstrip().startswith("#"):
@@ -273,6 +372,23 @@ def run_git_apply(target_dir: Path, patch_bytes: bytes, check_only: bool) -> Tup
     diff_bytes = slice_git_diff_bytes(patch_bytes)
     if diff_bytes is None:
         return False, "missing line-anchored 'diff --git ' header"
+    if not diff_bytes.endswith(b"\n"):
+        return False, "diff body must end with LF ('\\n')"
+    if b"\r" in diff_bytes or any(
+        tok in diff_bytes
+        for tok in (
+            b"\x00",
+            b"\x0b",
+            b"\x0c",
+            b"\x1c",
+            b"\x1d",
+            b"\x1e",
+            b"\xc2\x85",
+            b"\xe2\x80\xa8",
+            b"\xe2\x80\xa9",
+        )
+    ):
+        return False, "diff body contains forbidden CR or non-LF control/linebreak bytes"
     # Note: git apply strictly enforces 0-fuzz by default (exact 3-line context match).
     if check_only:
         cmd = ["git", "apply", "--check", "--whitespace=nowarn", "-"]
@@ -414,7 +530,13 @@ def main() -> int:
             continue
         bundle_lines.append(f"{entry['id']}:{actual_sha}")
         raw_bytes = pfile.read_bytes()
-        text = raw_bytes.decode("utf-8", errors="replace")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            invariant_errors.append(
+                f"{entry['id']} ({entry['patch_file']}): invalid UTF-8 encoding: {exc}"
+            )
+            continue
         touched, errs = parse_diff_files_and_check_invariants(entry, text, invariants)
         if errs:
             invariant_errors.extend(errs)

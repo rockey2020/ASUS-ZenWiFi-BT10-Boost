@@ -15,6 +15,9 @@ Covers:
   6. Stage R2-BE regressions: KABI_PROBE_SHA path-invariance & cache-key/ro-cleanup
      (P2-R2-1/2), --verify-manifest-only tamper detection (P2-R2-2), and patch preamble /
      binary / missing ---/+++ bypass rejection across verify/check/apply paths (P2-R2-3).
+  7. Stage R3-BE regressions (Suite 9): pure-LF line splitting (zero splitlines),
+     non-LF/control/CR linebreak rejection, and closed-loop hunk-in/hunk-out whitelist
+     state machine enforcement across --verify-manifest-only and --check-only (P2-R3-1).
 """
 
 import hashlib
@@ -30,6 +33,9 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
@@ -1041,6 +1047,443 @@ def test_r2_patch_applier_bypass_defenses(work: Path):
     )
 
 
+def test_r3_patch_applier_lf_and_whitelist(work: Path):
+    """P2-R3-1 (Suite 9): Verify pure-LF splitting (zero splitlines), non-LF/control/CR
+    character bans, and strict closed-loop hunk-in/hunk-out whitelist state machine
+    across both --verify-manifest-only and --check-only modes."""
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    applier_src = applier_path.read_text(encoding="utf-8")
+    assert "splitlines" not in applier_src, "splitlines() must not appear anywhere in apply-bt10-kernel-patches.py"
+
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+
+    repo = work / "r3_p2_1_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    src_file = repo / "src/tier0_demo.c"
+    src_file.write_text("/* demo */\n", encoding="utf-8")
+    src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
+
+    demo_orig = "int demo(void)\n{\n\treturn 0;\n}\n"
+    demo2_orig = "int demo2(void)\n{\n\treturn 2;\n}\n"
+    demo_nonl_orig = "int demo_nonl(void) { return 0; }"
+    ipv4_mk_orig = (
+        "obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n"
+    )
+    ipv4_kc_orig = (
+        "config TCP_CONG_BBR\n"
+        "\ttristate \"BBR TCP\"\n"
+        "\tdefault n\n"
+    )
+
+    kdir = work / "r3_kdir"
+    (kdir / "net/ipv4").mkdir(parents=True)
+    (kdir / "Makefile").write_text(
+        "# SPDX-License-Identifier: GPL-2.0\nVERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n",
+        encoding="utf-8",
+    )
+    (kdir / "net/ipv4/demo.c").write_text(demo_orig, encoding="utf-8")
+    (kdir / "net/ipv4/demo2.c").write_text(demo2_orig, encoding="utf-8")
+    (kdir / "net/ipv4/demo_nonl.c").write_text(demo_nonl_orig, encoding="utf-8")
+    (kdir / "net/ipv4/Makefile").write_text(ipv4_mk_orig, encoding="utf-8")
+    (kdir / "net/ipv4/Kconfig").write_text(ipv4_kc_orig, encoding="utf-8")
+
+    valid_demo_diff = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+
+    rejected_cases = 0
+
+    def run_verify_and_check(
+        label: str,
+        patch_id: str,
+        patch_bytes: bytes,
+        files_list,
+        expect_fail: bool = True,
+        err_substrings=(),
+    ):
+        nonlocal rejected_cases
+        pfile = repo / "patches" / f"{label}.patch"
+        pfile.write_bytes(patch_bytes)
+        psha = hashlib.sha256(patch_bytes).hexdigest()
+        bundle_lines = [f"{patch_id}:{psha}", f"S-1:{src_sha}"]
+        bsha = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
+        m = {
+            "schema_version": 1,
+            "sublevel_lock": 294,
+            "frozen_ko_count": 136,
+            "kpatch_tag": "bt10-r3-test",
+            "bundle_sha256": bsha,
+            "bundle_sha8": bsha[:8],
+            "invariants": base_manifest["invariants"],
+            "tier0_sources": [
+                {
+                    "id": "S-1",
+                    "source_file": "src/tier0_demo.c",
+                    "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "sha256": src_sha,
+                }
+            ],
+            "patches": [
+                {
+                    "id": patch_id,
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/{label}.patch",
+                    "patch_sha256": psha,
+                    "files": files_list,
+                    "enabled": True,
+                }
+            ],
+        }
+        mpath = repo / f"manifest_{label}.json"
+        mpath.write_text(json.dumps(m), encoding="utf-8")
+
+        r_v = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--manifest", str(mpath), "--verify-manifest-only"],
+            capture_output=True,
+            text=True,
+        )
+        r_c = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kdir), "--manifest", str(mpath), "--check-only"],
+            capture_output=True,
+            text=True,
+        )
+        if expect_fail:
+            assert r_v.returncode != 0, f"[{label}] --verify-manifest-only unexpectedly passed!"
+            assert r_c.returncode != 0, f"[{label}] --check-only unexpectedly passed!"
+            for sub in err_substrings:
+                assert sub in r_v.stderr, f"[{label}] --verify-manifest-only missing {sub!r}: {r_v.stderr}"
+                assert sub in r_c.stderr, f"[{label}] --check-only missing {sub!r}: {r_c.stderr}"
+            rejected_cases += 1
+        else:
+            assert r_v.returncode == 0, f"[{label}] --verify-manifest-only failed: {r_v.stderr}"
+            assert r_c.returncode == 0, f"[{label}] --check-only failed: {r_c.stderr}"
+
+    # 9.1 Hunk '+' line embedded \x0c smuggling +EXPORT_SYMBOL(evil); (in-hunk & count-desync variants)
+    ff_smuggle_in = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,6 @@\n"
+        " int demo(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+int a = 1; /* \x0c+ */\n"
+        "+EXPORT_SYMBOL(evil);\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    run_verify_and_check(
+        "r3_ff_export_in",
+        "T1-R301",
+        ff_smuggle_in.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("forbidden control/non-LF", "EXPORT_SYMBOL delta forbidden"),
+    )
+    ff_smuggle_desync = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,5 @@\n"
+        " int demo(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+int a = 1; /* \x0c+ */\n"
+        "+\treturn 1;\n"
+        " }\n"
+        "+EXPORT_SYMBOL(evil);\n"
+    )
+    run_verify_and_check(
+        "r3_ff_export_desync",
+        "T1-R302",
+        ff_smuggle_desync.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("forbidden control/non-LF", "unexpected line outside unified diff hunk"),
+    )
+
+    # 9.2 Bare \r inside hunk '+' line, CRLF inside diff_body, and bare \r inside preamble
+    cr_smuggle = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,6 @@\n"
+        " int demo(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+int a = 1; /* \r+ */\n"
+        "+EXPORT_SYMBOL(evil);\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+    run_verify_and_check(
+        "r3_cr_hunk_export",
+        "T1-R303",
+        cr_smuggle.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("forbidden CR", "EXPORT_SYMBOL delta forbidden"),
+    )
+    run_verify_and_check(
+        "r3_diff_body_crlf",
+        "T1-R304",
+        valid_demo_diff.replace("\n", "\r\n").encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("forbidden CR ('\\r') in diff body",),
+    )
+    preamble_bare_cr = "Subject: benign\r--- a/include/linux/skbuff.h\n\n" + valid_demo_diff
+    run_verify_and_check(
+        "r3_preamble_bare_cr",
+        "T1-R305",
+        preamble_bare_cr.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("forbidden bare CR",),
+    )
+    # Positive sanity: CRLF preamble + pure LF diff_body is accepted
+    run_verify_and_check(
+        "r3_preamble_crlf_valid_lf_diff",
+        "T1-R305P",
+        ("From: ok@example.com\r\nSubject: valid\r\n\r\n" + valid_demo_diff).encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        expect_fail=False,
+    )
+
+    # 9.3 All remaining Unicode / ASCII control line separators + NUL inside hunk '+' line & preamble
+    for tag, ch in (
+        ("u2028", "\u2028"),
+        ("u2029", "\u2029"),
+        ("x85", "\x85"),
+        ("x0b", "\x0b"),
+        ("x1c", "\x1c"),
+        ("x1d", "\x1d"),
+        ("x1e", "\x1e"),
+        ("x00", "\x00"),
+    ):
+        sep_patch = (
+            "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+            "--- a/net/ipv4/demo.c\n"
+            "+++ b/net/ipv4/demo.c\n"
+            "@@ -1,4 +1,6 @@\n"
+            " int demo(void)\n"
+            " {\n"
+            "-\treturn 0;\n"
+            f"+int a = 1; /* {ch}+ */\n"
+            "+EXPORT_SYMBOL(evil);\n"
+            "+\treturn 1;\n"
+            " }\n"
+        )
+        run_verify_and_check(
+            f"r3_sep_{tag}",
+            f"T1-R3_{tag}",
+            sep_patch.encode("utf-8"),
+            ["net/ipv4/demo.c"],
+            err_substrings=("forbidden control/non-LF", "EXPORT_SYMBOL delta forbidden"),
+        )
+    run_verify_and_check(
+        "r3_preamble_u2028",
+        "T1-R3_pre_u2028",
+        ("Subject: ok\u2028--- a/include/linux/skbuff.h\n\n" + valid_demo_diff).encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("forbidden control/non-LF",),
+    )
+
+    # 9.4 \x0c attempting to tamper CONFIG_TCP_CONG_BBR in net/ipv4/Makefile & net/ipv4/Kconfig
+    #     Use allowlisted patch ID T0-0402 so kbuild allowlist passes and LF/BBR invariants are truly tested.
+    bbr_mk_ff = (
+        "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+        "--- a/net/ipv4/Makefile\n"
+        "+++ b/net/ipv4/Makefile\n"
+        "@@ -1,2 +1,4 @@\n"
+        " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+# \x0c+\n"
+        "+obj-$(CONFIG_TCP_CONG_BBR) += evil.o\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n"
+    )
+    run_verify_and_check(
+        "r3_ff_bbr_makefile",
+        "T0-0402",
+        bbr_mk_ff.encode("utf-8"),
+        ["net/ipv4/Makefile"],
+        err_substrings=("forbidden control/non-LF", "TCP_CONG_BBR"),
+    )
+    bbr_kc_ff = (
+        "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+        "--- a/net/ipv4/Kconfig\n"
+        "+++ b/net/ipv4/Kconfig\n"
+        "@@ -1,3 +1,5 @@\n"
+        " config TCP_CONG_BBR\n"
+        "+# \x0c+\n"
+        "+config TCP_CONG_BBR\n"
+        " \ttristate \"BBR TCP\"\n"
+        " \tdefault n\n"
+    )
+    run_verify_and_check(
+        "r3_ff_bbr_kconfig",
+        "T0-0402",
+        bbr_kc_ff.encode("utf-8"),
+        ["net/ipv4/Kconfig"],
+        err_substrings=("forbidden control/non-LF", "config TCP_CONG_BBR"),
+    )
+
+    # 9.5 Closed-loop hunk-outside whitelist, missing @@ hunk (switch + EOF), and non-LF EOF
+    # 9.5a Trailing +EXPORT_SYMBOL(evil); immediately after hunk counts reach 0
+    run_verify_and_check(
+        "r3_post_hunk_export",
+        "T1-R350",
+        (valid_demo_diff + "+EXPORT_SYMBOL(evil);\n").encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("unexpected line outside unified diff hunk",),
+    )
+    # 9.5b Unknown header/meta lines outside hunk (new mode, rename from, arbitrary text, trailing blank)
+    new_mode_patch = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "old mode 100644\n"
+        "new mode 100755\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n"
+    )
+    run_verify_and_check(
+        "r3_unknown_new_mode",
+        "T1-R351",
+        new_mode_patch.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("unexpected line outside unified diff hunk",),
+    )
+    rename_hdr_patch = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "rename from net/ipv4/demo.c\n"
+        "rename to net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n"
+    )
+    run_verify_and_check(
+        "r3_unknown_rename",
+        "T1-R352",
+        rename_hdr_patch.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("unexpected line outside unified diff hunk",),
+    )
+    run_verify_and_check(
+        "r3_unknown_arbitrary_text",
+        "T1-R353",
+        (valid_demo_diff + "arbitrary stray line outside hunk\n").encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("unexpected line outside unified diff hunk",),
+    )
+    run_verify_and_check(
+        "r3_trailing_blank_line",
+        "T1-R354",
+        (valid_demo_diff + "\n").encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("unexpected line outside unified diff hunk",),
+    )
+    # 9.5c diff --git section with ---/+++ but zero @@ hunks (between sections AND at EOF) + empty hunk
+    no_hunk_switch = (
+        "diff --git a/net/ipv4/demo2.c b/net/ipv4/demo2.c\n"
+        "--- a/net/ipv4/demo2.c\n"
+        "+++ b/net/ipv4/demo2.c\n"
+        + valid_demo_diff
+    )
+    run_verify_and_check(
+        "r3_no_hunk_switch",
+        "T1-R355",
+        no_hunk_switch.encode("utf-8"),
+        ["net/ipv4/demo2.c", "net/ipv4/demo.c"],
+        err_substrings=("missing required '@@' hunk",),
+    )
+    no_hunk_eof = (
+        valid_demo_diff
+        + "diff --git a/net/ipv4/demo2.c b/net/ipv4/demo2.c\n"
+        "--- a/net/ipv4/demo2.c\n"
+        "+++ b/net/ipv4/demo2.c\n"
+    )
+    run_verify_and_check(
+        "r3_no_hunk_eof",
+        "T1-R356",
+        no_hunk_eof.encode("utf-8"),
+        ["net/ipv4/demo.c", "net/ipv4/demo2.c"],
+        err_substrings=("missing required '@@' hunk at EOF",),
+    )
+    empty_hunk = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,0 +1,0 @@\n"
+    )
+    run_verify_and_check(
+        "r3_empty_hunk",
+        "T1-R357",
+        empty_hunk.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("empty unified diff hunk forbidden",),
+    )
+    # 9.5d diff_body not ending with '\n'
+    run_verify_and_check(
+        "r3_no_trailing_lf",
+        "T1-R358",
+        valid_demo_diff.rstrip("\n").encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("diff body must end with LF",),
+    )
+    # 9.5e Controlled '\ No newline at end of file': valid single vs duplicate/stray
+    valid_nonl_diff = (
+        "diff --git a/net/ipv4/demo_nonl.c b/net/ipv4/demo_nonl.c\n"
+        "--- a/net/ipv4/demo_nonl.c\n"
+        "+++ b/net/ipv4/demo_nonl.c\n"
+        "@@ -1 +1 @@\n"
+        "-int demo_nonl(void) { return 0; }\n"
+        "\\ No newline at end of file\n"
+        "+int demo_nonl(void) { return 1; }\n"
+        "\\ No newline at end of file\n"
+    )
+    run_verify_and_check(
+        "r3_valid_nonl",
+        "T1-R359P",
+        valid_nonl_diff.encode("utf-8"),
+        ["net/ipv4/demo_nonl.c"],
+        expect_fail=False,
+    )
+    dup_nonl_diff = valid_nonl_diff + "\\ No newline at end of file\n"
+    run_verify_and_check(
+        "r3_dup_nonl",
+        "T1-R360",
+        dup_nonl_diff.encode("utf-8"),
+        ["net/ipv4/demo_nonl.c"],
+        err_substrings=("No newline at end of file",),
+    )
+    stray_nonl_diff = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        "\\ No newline at end of file\n"
+        " int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n"
+    )
+    run_verify_and_check(
+        "r3_stray_nonl_in_hunk",
+        "T1-R361",
+        stray_nonl_diff.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        err_substrings=("No newline at end of file",),
+    )
+
+    print(
+        f"[PASS] 9. P2-R3-1 pure-LF & closed-loop whitelist defenses "
+        f"({rejected_cases}/{rejected_cases} attack vectors blocked in both --verify-manifest-only & --check-only + 2 positive sanity PASS)"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -1052,6 +1495,7 @@ def main():
         test_r2_kabi_probe_sha_and_build_script(work)
         test_r2_verify_manifest_only(work)
         test_r2_patch_applier_bypass_defenses(work)
+        test_r3_patch_applier_lf_and_whitelist(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 
