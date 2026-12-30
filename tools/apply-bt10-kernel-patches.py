@@ -125,9 +125,9 @@ _LAZY_RE_SPECS = {
         r"___?PASTE\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)",
         re.ASCII | re.IGNORECASE,
     ),
-    "C_STRLIT_NEED": (r'\\|"\s*"', re.ASCII),
+    "C_STRLIT_NEED": (r'\\|/\*|"\s*"', re.ASCII),
     "C_STRLIT_WORK": (
-        r'"(?:[^"\\\n]*(?:\\.[^"\\\n]*)*"(?:\s*"[^"\\\n]*(?:\\.[^"\\\n]*)*")+|[^"\\\n]*\\.(?:[^"\\\n]|\\.)*")',
+        r'"(?:[^"\\\n]*(?:\\.[^"\\\n]*)*"(?:\s*"[^"\\\n]*(?:\\.[^"\\\n]*)*")+|[^"\\\n]*(?:\\.|/\*)(?:[^"\\\n]|\\.)*")',
         re.ASCII,
     ),
     "C_STRLIT_SINGLE": (r'"([^"\\\n]*(?:\\.[^"\\\n]*)*)"', re.ASCII),
@@ -135,6 +135,11 @@ _LAZY_RE_SPECS = {
         r"\\(?:x0*([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([abfnrtv\\'\"?])|([^\n]))",
         re.ASCII,
     ),
+    "GAS_OCT_HEX_ESCAPE": (
+        r"""\\(?:x0*([0-9a-fA-F]{1,2})|([0-7]{1,3})|([abfnrtv\\'"?]))""",
+        re.ASCII,
+    ),
+    "STR_BLOCK_CMT": (r"/\*[\s\S]*?(?:\*/|\Z)", re.ASCII),
     "PP_COND": (r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)(?![A-Za-z0-9_])(.*)$", re.ASCII),
     "ALWAYS_FALSE_PP_IF": (
         r"^[ \t]*#[ \t]*if[ \t]+(?:\([ \t]*)*(?:"
@@ -149,20 +154,31 @@ _LAZY_RE_SPECS = {
         re.ASCII | re.IGNORECASE | re.M,
     ),
     "GAS_DIRECTIVE_IN_STRLIT": (
-        r'''(?:^|[\s;:"'])\.(?:pushsection|popsection|section|previous|subsection|macro|endm|exitm|globl|global|weak|extern|asciz|ascii|string|byte|short|word|long|quad|octa|inst|hword|incbin|altmacro|noaltmacro|irp|irpc|rept|endr|symver|set|equ|equiv|eqv|type|size|comm|lcomm|balign|p2align|align|org|space|skip|fill|zero)\b|\\\(\)''',
+        r'''(?:^|[\s;:"'])\.(?:pushsection|popsection|section|sect|sec|previous|subsection|text|data|bss|rodata|macro|endm|exitm|purgem|globl|global|local|hidden|internal|protected|weak|extern|asciz|ascii|string|string8|string16|string32|string64|byte|2byte|4byte|8byte|short|word|hword|int|long|quad|octa|xword|dword|dc|dcb|ds|inst|incbin|include|reloc|altmacro|noaltmacro|irp|irpc|rept|rep|endr|symver|set|equ|equiv|eqv|type|size|comm|lcomm|balign|p2align|align|org|space|skip|fill|zero|if|ifdef|ifndef|ifeq|ifne|ifge|ifgt|ifle|iflt|ifb|ifnb|ifc|ifnc|ifs|ifns|ifnotdef|else|elseif|endif|sleb128|uleb128|cfi_[a-z0-9_]+|eabi_attribute|syntax|arch|cpu|fpu|arm|thumb|code)\b|\\\(\)''',
         re.ASCII | re.IGNORECASE,
+    ),
+    "GAS_ANY_DIRECTIVE": (
+        r'''(?:^|[\s;:"'])\.[A-Za-z0-9_.$]+''',
+        re.ASCII,
+    ),
+    "GAS_MACRO_PARAM": (
+        r"\\(?:[()@+]|[A-Za-z_])",
+        re.ASCII,
     ),
     "C_STRLIT_SEQ": (
         r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"(?:\s*"[^"\\\n]*(?:\\.[^"\\\n]*)*")*',
         re.ASCII,
     ),
     "ASM_QUAL_OPEN": (
-        r"^(?:\s+(?:__volatile__|volatile|goto|__inline__|inline))*\s*\(",
+        r"^(?:\s+(?:__volatile__|__volatile|volatile|goto|__inline__|__inline|inline))*\s*\(",
         re.ASCII,
     ),
 }
+KC_TOPLEVEL_STMT_KW_SET = frozenset({
+    "config", "menuconfig", "choice", "endchoice", "menu", "endmenu", "if", "endif", "comment", "source", "mainmenu",
+})
 KC_TOPLEVEL_KW_SET = frozenset({
-    "config", "menuconfig", "choice", "endchoice", "menu", "endmenu", "if", "endif", "comment",
+    "config", "menuconfig", "choice", "menu", "endmenu", "if", "endif", "comment",
 })
 KC_TOPLEVEL_CLOSE_KW_SET = frozenset({"endchoice", "endmenu", "endif", "comment"})
 _LAZY_RE_CACHE: Dict[str, re.Pattern] = {}
@@ -190,7 +206,38 @@ BARE_HEADER_PASTE_EXACT_WORDS = (
     "CAT", "CAT1", "CAT2", "CAT2_", "CAT3", "CAT3_", "__CAT",
     "EF4_VAL", "EFX_VAL", "REQUEST_VALUE__", "REQUEST_VALUE_",
     "STRUCT_NAME__", "STRUCT_NAME_", "_GP_ALL", "_PORT_ALL",
-)
+) + tuple((
+    # R13 full-tree (45,531 .c + .h) token-paste (##) dangerous-target synthesis & multi-hop closure (+171)
+    "ABM_SF ACT88xx_REG ACT89xx_REG APPEND_CMD_RAW_IMM2 ARIZONA_DSP_WIDGETS ATOMIC_BITOP "
+    "ATOMIC_LONG_OP ATTR ATTR_LIST AXP_DESC AXP_DESC_FIXED AXP_DESC_IO AXP_DESC_RANGES "
+    "AXP_DESC_SW BITSFUNC BITSFUNC2 BITSFUNC3 BPF_INSN_2_LBL BPF_INSN_3_LBL BTRFS_FEAT_ATTR "
+    "CHECK_BIT_IN_MASK_WORD CLK_SF COMPAT_SYSCALL_WRAP1 COMPAT_SYSCALL_WRAP2 COMPAT_SYSCALL_WRAP3 "
+    "COMPAT_SYSCALL_WRAP4 COMPAT_SYSCALL_WRAP5 COMPAT_SYSCALL_WRAP6 CRTC_REG_SET CRTC_REG_SET_2 "
+    "CRTC_REG_SET_3 CRTC_REG_UPDATE CRTC_REG_UPDATE_2 CRTC_REG_UPDATE_3 CRTC_REG_UPDATE_4 "
+    "CRTC_REG_UPDATE_5 CS_SF DA903x_DVC DA903x_LDO DA9063_BUCK DA9063_LDO DEBUGFS_FWSTATS_ADD "
+    "DEBUGFS_FWSTATS_DEL DEBUGFS_QUEUE_DUMP DEBUGGER_BOILERPLATE DEFINE_CLK_RPM "
+    "DEFINE_CLK_RPM_CXO_BRANCH DEFINE_CLK_RPM_FIXED DEFINE_CLK_RPM_PXO_BRANCH "
+    "DEFINE_CLK_RPM_XO_BUFFER DEFINE_SPUFS_ATTRIBUTE DMCU_SF DOTSYM DO_TESTCASE_1 DO_TESTCASE_1B "
+    "EF4_LOW_BIT EF4_WIDTH EFX_LOW_BIT EFX_WIDTH EVT_CFG FN FSE_CAT FSE_FUNCTION_NAME "
+    "FSE_TYPE_NAME FUNC GATE GATE_BUS GATE_ON GATE_SCLK GS_STRINGS_RW HDMI_SW_DI_N_HEAD_WORD "
+    "HDMI_SW_DI_N_PKT_WORD0 HDMI_SW_DI_N_PKT_WORD1 HDMI_SW_DI_N_PKT_WORD2 HDMI_SW_DI_N_PKT_WORD3 "
+    "HDMI_SW_DI_N_PKT_WORD4 HDMI_SW_DI_N_PKT_WORD5 HDMI_SW_DI_N_PKT_WORD6 HUBBUB_SF HUBP_SF "
+    "HWS_SF HWS_SF1 I2C_SF IA64_KR INT_CFG IPP_SF LE_SF MC13xxx_DEFINE MC13xxx_FIXED_DEFINE "
+    "MC13xxx_GPO_DEFINE MUX_CFG NODEMASK_ALLOC OPP_SF P4_ESCR_EMASK_BIT P4_GEN_ESCR_EMASK "
+    "PEDIT_FIELDS PFUZE100_COIN_REG PFUZE100_FIXED_REG PFUZE100_SWB_REG PFUZE100_SW_REG "
+    "PFUZE100_VGEN_REG PFUZE3000_SW3_REG PFUZE3000_SW_REG PFUZE3000_VCC_REG PRINT_CREG_16bit "
+    "PRINT_CREG_32bit PRINT_CREG_8bit PV88060_BUCK PV88060_LDO PV88060_SW PV88080_BUCK "
+    "PV88080_HVBUCK PV88090_BUCK PV88090_LDO QM_CMD_SET_FIELD READ_RADIO_REG2 REGJ REQUEST_VALUE "
+    "SE_SF SF SFB SF_DDC SF_HPD SMM665_ATTR STRUCT_NAME TF2_SF TF_SF UFS_POWER_DESC_PARAM "
+    "UVERBS_HANDLER UVERBS_METHOD UVERBS_OBJECT WM2200_DSP_WIDGETS WRITE_RADIO_REG2 XCAT XFM_SF "
+    "_CONST64_ _FSG_MODULE_PARAM _FSG_MODULE_PARAM_ARRAY _FUNC _IA64_KR_PREFIX "
+    "__BUILD_IOPORT_SINGLE __DEFINE_CLK_RPMH __DEFINE_CLK_SMD_RPM __DEFINE_CLK_SMD_RPM_BRANCH "
+    "__EXECUTE __FUNC __FUNCTION_TRANSFORM __GATE __GENERATE_SUMMARY __MAKE_PASS_NAME_PASS __MPN "
+    "__PASS_NAME_PASS __PASS_NAME_PASS_DATA __READ_OPTIMIZATION_SUMMARY __READ_SUMMARY "
+    "__STMT_FIXUP __TEST_F_IMPL __UNIQUE_ID __VARIABLE_TRANSFORM __WRITE_OPTIMIZATION_SUMMARY "
+    "__WRITE_SUMMARY ____MAKE_OP __compiletime_assert __io_reads_ins __io_writes_outs "
+    "__print_time_stat bitfs gb_loopback_ro_stats_attr omap_initcall setbitf test_key_func"
+).split())
 # Exhaustive Linux 4.19.294 (19,136 .h) + bcmkernel (76 .h) parameterized section / alias /
 # initcall / trace / syscall / PCI-fixup wrapper macro fixed-point closure.
 BARE_SECTION_WRAPPER_WORDS = tuple((
@@ -315,7 +362,8 @@ BARE_SECTION_WRAPPER_WORDS = tuple((
     "DEFINE_SMB3_EXIT_ERR_EVENT DEFINE_SMB3_FD_ERR_EVENT DEFINE_SMB3_INF_ERR_EVENT "
     "DEFINE_SMB3_MID_EVENT DEFINE_SMB3_OPEN_DONE_EVENT DEFINE_SMB3_OPEN_ERR_EVENT "
     "DEFINE_SMB3_RECONNECT_EVENT DEFINE_SMB3_RW_DONE_EVENT DEFINE_SMB3_RW_ERR_EVENT "
-    "DEFINE_STATEID_EVENT DEFINE_SWAPEXT_EVENT DEFINE_TRANS_EVENT NOKPROBE_SYMBOL"
+    "DEFINE_STATEID_EVENT DEFINE_SWAPEXT_EVENT DEFINE_TRANS_EVENT NOKPROBE_SYMBOL "
+    "COMPAT_SYSCALL_WRAPx"
 ).split())
 # Exhaustive Linux 4.19.294 (26,252 .c + 19,136 .h) + bcmkernel (67 .c + 76 .h) = 45,531 files
 # file-local & cross-tree EXPORT_SYMBOL* generator macro multi-hop fixed-point closure (+51).
@@ -533,9 +581,13 @@ BARE_STRINGIFY_MACRO_WORDS = tuple((
     "_GCC_PLUGIN_STRINGIFY __GCC_PLUGIN_STRINGIFY "
     "__rseq_str __rseq_str_1 CAT2_STR CAT2_STR_ "
     "DRX_VERSIONSTRING DRX_VERSIONSTRING_HELP "
-    "_EXPAND_EXTABLE_HANDLE _ASM_EXTABLE __KVM_EXTABLE __nops"
+    "_EXPAND_EXTABLE_HANDLE _ASM_EXTABLE __KVM_EXTABLE __nops "
+    # R13 full-tree (45,531 .c + .h) pure #param stringification macro closure (+16)
+    "ARMV7_EVENT_ATTR_RESOLVE ARMV8_EVENT_ATTR_RESOLVE BLOG_RULE_DECL GENERATE_STRING "
+    "QEDE_RQSTAT_STRING QEDE_STAT_STRING QEDE_TQSTAT_STRING RCU_STATE_NAME STRING STRINGX "
+    "TP_printk_btrfs VCPU_TP_PRINTK _STR __ASM_REG qstr sur40_str"
 ).split())
-BARE_INLINE_ASM_WORDS = ("__asm__", "__asm", "asm", "asm_volatile_goto")
+BARE_INLINE_ASM_WORDS = ("__asm__", "__asm", "asm", "asm_volatile_goto", "asm_inline")
 
 BARE_SECTION_ATTR_SET = frozenset(BARE_SECTION_ATTR_WORDS)
 BARE_PRAGMA_SET = frozenset(BARE_PRAGMA_WORDS)
@@ -1237,19 +1289,58 @@ def _decode_c_escape_cb(m: re.Match) -> str:
     return g_unk if g_unk is not None else m.group(0)
 
 
-def _join_and_decode_strlit_seq(m: re.Match) -> str:
-    raw_tok = m.group(0)
-    if "\\" not in raw_tok and raw_tok.count('"') == 2:
-        return raw_tok
-    parts: List[str] = []
+def _decode_gas_oct_hex_cb(m: re.Match) -> str:
+    g_hex = m.group(1)
+    if g_hex is not None:
+        return chr(int(g_hex, 16))
+    g_oct = m.group(2)
+    if g_oct is not None:
+        return chr(int(g_oct, 8) & 0xFF)
+    g_simp = m.group(3)
+    return _SIMPLE_C_ESCAPES[g_simp]
+
+
+def _decode_strlit_rounds(raw_tok: str, max_extra_rounds: int = 3) -> Tuple[str, List[str]]:
+    """Join adjacent C string literals and iteratively decode C/GAS octal/hex/simple escapes to fixed point."""
     single_re = _get_re("C_STRLIT_SINGLE")
-    esc_re = _get_re("C_STR_ESCAPE")
+    raw_parts: List[str] = []
+    dec_parts: List[str] = []
+    esc_re = None
     for sm in single_re.finditer(raw_tok):
         inner = sm.group(1)
+        raw_parts.append(inner)
         if "\\" in inner:
-            inner = esc_re.sub(_decode_c_escape_cb, inner)
-        parts.append(inner)
-    return '"' + "".join(parts) + '"'
+            if esc_re is None:
+                esc_re = _get_re("C_STR_ESCAPE")
+            dec_parts.append(esc_re.sub(_decode_c_escape_cb, inner))
+        else:
+            dec_parts.append(inner)
+    raw_inner = "".join(raw_parts)
+    dec1 = "".join(dec_parts)
+    rounds = [dec1]
+    cur = dec1
+    if "\\" in cur:
+        gas_esc_re = _get_re("GAS_OCT_HEX_ESCAPE")
+        for _ in range(max_extra_rounds):
+            if "\\" not in cur:
+                break
+            nxt = gas_esc_re.sub(_decode_gas_oct_hex_cb, cur)
+            if nxt == cur:
+                break
+            rounds.append(nxt)
+            cur = nxt
+    return (raw_inner, rounds)
+
+
+def _join_and_decode_strlit_seq(m: re.Match) -> str:
+    raw_tok = m.group(0)
+    if "\\" not in raw_tok and "/*" not in raw_tok and raw_tok.count('"') == 2:
+        return raw_tok
+    _, rounds = _decode_strlit_rounds(raw_tok, max_extra_rounds=3)
+    final_s = rounds[-1]
+    if "/*" in final_s:
+        final_s = _get_re("STR_BLOCK_CMT").sub("", final_s)
+    return '"' + final_s + '"'
 
 
 def _has_export_kw(text_low: str) -> bool:
@@ -1387,6 +1478,7 @@ def _collapse_paste_and_strlit(text: str, text_low: Optional[str] = None) -> str
             cur = nxt
     if '"' in cur and (
         "\\" in cur
+        or "/*" in cur
         or (cur.count('"') >= 4 and _get_re("C_STRLIT_NEED").search(cur) is not None)
     ):
         cur = _get_re("C_STRLIT_WORK").sub(_join_and_decode_strlit_seq, cur)
@@ -1411,6 +1503,7 @@ def _single_view_export_counts(view: str) -> Tuple[int, int, int, int, int]:
     if not has_hash_paste and not has_paste_kw:
         if '"' not in view or (
             "\\" not in view
+            and "/*" not in view
             and (view.count('"') < 4 or _get_re("C_STRLIT_NEED").search(view) is None)
         ):
             return (c_exp, c_paste, c_never, c_exp, c_never)
@@ -1521,23 +1614,37 @@ def _find_export_hit_in_view(vname: str, view: str, view_low: Optional[str] = No
             return None
     if '"' in view and (
         "\\" in view
+        or "/*" in view
         or (view.count('"') >= 4 and _get_re("C_STRLIT_NEED").search(view) is not None)
     ):
         str_view = _extract_lines_with_sub(view, '"') if len(view) > 2048 else view
-        if "\\" in str_view or (
+        if "\\" in str_view or "/*" in str_view or (
             str_view.count('"') >= 4 and _get_re("C_STRLIT_NEED").search(str_view) is not None
         ):
+            cmt_re = None
             for m in _get_re("C_STRLIT_WORK").finditer(str_view):
-                dec_tok = _join_and_decode_strlit_seq(m)
-                dlow = dec_tok.lower()
-                if _has_export_kw(dlow):
-                    if _has_never_primitive_kw(dlow):
-                        m_cnever = _get_re("NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE").search(dec_tok)
-                        if m_cnever is not None:
-                            return f"{vname}:decoded-primitive:{m_cnever.group(0)}"
-                    m_coll = _get_re("FORBIDDEN_EXPORT").search(dec_tok)
-                    if m_coll is not None:
-                        return f"{vname}:pasted:{m_coll.group(0)}"
+                raw_inner, rounds = _decode_strlit_rounds(m.group(0), max_extra_rounds=3)
+                cand_strs: List[str] = [raw_inner]
+                for r_str in rounds:
+                    if r_str != cand_strs[-1]:
+                        cand_strs.append(r_str)
+                for cs in cand_strs:
+                    variants = [cs]
+                    if "/*" in cs:
+                        if cmt_re is None:
+                            cmt_re = _get_re("STR_BLOCK_CMT")
+                        variants.append(cmt_re.sub(" ", cs))
+                        variants.append(cmt_re.sub("", cs))
+                    for var_s in variants:
+                        dlow = var_s.lower()
+                        if _has_export_kw(dlow):
+                            if _has_never_primitive_kw(dlow):
+                                m_cnever = _get_re("NEVER_ALLOWED_RAW_EXPORT_PRIMITIVE").search(var_s)
+                                if m_cnever is not None:
+                                    return f"{vname}:decoded-primitive:{m_cnever.group(0)}"
+                            m_coll = _get_re("FORBIDDEN_EXPORT").search(var_s)
+                            if m_coll is not None:
+                                return f"{vname}:pasted:{m_coll.group(0)}"
     return None
 
 
@@ -1787,8 +1894,6 @@ def _is_kc_type_line(body: str) -> bool:
     st = body.lstrip(" \t")
     if st.startswith(("tristate ", "tristate\t")):
         rest = st[8:].strip(" \t")
-    elif st.startswith(("bool ", "bool\t")):
-        rest = st[4:].strip(" \t")
     else:
         return False
     return (
@@ -1808,40 +1913,112 @@ def _is_mk_comment_line(body: str) -> bool:
 
 
 def _find_gas_directive_in_strlits(text: str) -> Optional[str]:
-    """Reject GAS assembler directives or macro concat '\\()' inside decoded/merged C string literals."""
-    if '"' not in text:
+    """Reject GAS directives (universal on asm-shaped literals, complete Binutils set on single-line) and GAS macro param escapes inside C string literals."""
+    if '"' not in text or ("." not in text and "\\" not in text):
         return None
-    if "." not in text:
-        if "\\" not in text:
-            return None
-        if (
-            "\\(" not in text
-            and "\\x" not in text
-            and "\\u" not in text
-            and "\\U" not in text
-            and "\\0" not in text
-            and "\\1" not in text
-            and "\\2" not in text
-            and "\\3" not in text
-            and "\\4" not in text
-            and "\\5" not in text
-            and "\\6" not in text
-            and "\\7" not in text
-        ):
-            return None
     scan_txt = _extract_lines_with_sub(text, '"') if len(text) > 2048 else text
     seq_re = _get_re("C_STRLIT_SEQ")
     gas_re = None
+    any_dir_re = None
+    gas_param_re = None
+    cmt_re = None
     for m in seq_re.finditer(scan_txt):
-        dec = _join_and_decode_strlit_seq(m)
-        inner = dec[1:-1]
-        if "." in inner or "\\()" in inner:
-            if gas_re is None:
-                gas_re = _get_re("GAS_DIRECTIVE_IN_STRLIT")
-            mg = gas_re.search(inner)
-            if mg is not None:
-                return f"gas-directive-in-strlit:{mg.group(0).strip()[:40]}"
+        raw_tok = m.group(0)
+        if "." not in raw_tok and "\\" not in raw_tok:
+            continue
+        raw_inner, rounds = _decode_strlit_rounds(raw_tok, max_extra_rounds=3)
+        for r_dec in rounds:
+            if "\\" in r_dec:
+                if gas_param_re is None:
+                    gas_param_re = _get_re("GAS_MACRO_PARAM")
+                mp = gas_param_re.search(r_dec)
+                if mp is not None:
+                    return f"gas-directive-in-strlit:macro-param:{mp.group(0)}"
+        all_views: List[str] = [raw_inner]
+        for r_dec in rounds:
+            if r_dec != all_views[-1]:
+                all_views.append(r_dec)
+        is_asm_shape = any(
+            ("\n" in v or "\t" in v or ";" in v or "/*" in v) for v in all_views
+        )
+        for v in all_views:
+            if "/*" in v:
+                if cmt_re is None:
+                    cmt_re = _get_re("STR_BLOCK_CMT")
+                v_clean = cmt_re.sub(" ", v)
+            else:
+                v_clean = v
+            if "." not in v_clean:
+                continue
+            if is_asm_shape:
+                if any_dir_re is None:
+                    any_dir_re = _get_re("GAS_ANY_DIRECTIVE")
+                ma = any_dir_re.search(v_clean)
+                if ma is not None:
+                    return f"gas-directive-in-strlit:{ma.group(0).strip()[:40]}"
+            else:
+                if gas_re is None:
+                    gas_re = _get_re("GAS_DIRECTIVE_IN_STRLIT")
+                mg = gas_re.search(v_clean)
+                if mg is not None:
+                    return f"gas-directive-in-strlit:{mg.group(0).strip()[:40]}"
     return None
+
+
+def _is_bare_strlit_line(body: str) -> Optional[str]:
+    if '"' not in body:
+        return None
+    nc = _strip_comments_only(body).strip(" \t")
+    if len(nc) < 2 or nc[0] != '"' or nc[-1] != '"':
+        return None
+    if _get_re("C_STRLIT_SEQ").fullmatch(nc) is None:
+        return None
+    return nc
+
+
+def _is_asm_template_bare_strlit(nc: str) -> bool:
+    return (
+        '\\n"' in nc
+        or '\\t"' in nc
+        or "\\n\\t" in nc
+        or ";\\n" in nc
+        or ';"' in nc
+        or "\\012" in nc
+        or "\\x0a" in nc
+        or "\\x0A" in nc
+        or "\\011" in nc
+        or "\\x09" in nc
+        or ";" in nc
+    )
+
+
+def _hunk_edits_asm_template_ctx(ops: List[Tuple[str, str]]) -> bool:
+    """Reject edits inside an inline-asm bare string-template context even when asm(...) header lies outside the hunk."""
+    has_pm_content = False
+    has_pm_bare_str = False
+    for op, b in ops:
+        if op != " ":
+            st = _strip_comments_only(b).strip(" \t")
+            if st:
+                has_pm_content = True
+                if _is_bare_strlit_line(b) is not None:
+                    has_pm_bare_str = True
+    if not has_pm_content:
+        return False
+    consec_bare = 0
+    for op, b in ops:
+        if op == "+":
+            continue
+        nc = _is_bare_strlit_line(b)
+        if nc is not None:
+            if _is_asm_template_bare_strlit(nc):
+                return True
+            consec_bare += 1
+            if consec_bare >= 2 and has_pm_bare_str:
+                return True
+        elif b.strip(" \t"):
+            consec_bare = 0
+    return False
 
 
 def _is_kc_default_line(body: str) -> bool:
@@ -2429,29 +2606,65 @@ def _strip_comments_keep_newlines(text: str) -> str:
     return "".join(out)
 
 
-def _extract_asm_statements(src_text: str) -> Tuple[str, ...]:
-    """Extract normalized balanced-paren inline asm(...) statements from C/H source."""
+def _extract_asm_statements(
+    src_text: str,
+) -> Tuple[Tuple[str, int, Tuple[Tuple[Tuple[str, str], ...], ...], int, Tuple[Tuple[Tuple[str, str], ...], ...]], ...]:
+    """Extract normalized balanced-paren inline asm(...) statements bound to their enclosing preprocessor conditional stacks."""
     if "asm" not in src_text:
         return ()
-    spl = splice_c_continuations(src_text)
-    if "asm" not in spl:
-        return ()
-    nc = _strip_comments_to_space(spl)
+    norm_lines = _norm_lines_preserve_count(split_lf_lines(src_text))
+    nc = "\n".join(norm_lines)
     if "asm" not in nc:
         return ()
+    pp_cond_re = _get_re("PP_COND")
+    pp_stack: List[Tuple[Tuple[str, str], ...]] = []
+    unmatched_endif = 0
+    line_stacks: List[Tuple[int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
+    for nln in norm_lines:
+        if "#" in nln:
+            mm = pp_cond_re.match(nln)
+            if mm is not None:
+                kw = mm.group(1)
+                rest = " ".join(mm.group(2).split())
+                if kw in ("if", "ifdef", "ifndef"):
+                    pp_stack.append(((kw, rest),))
+                elif kw in ("elif", "else"):
+                    if pp_stack:
+                        pp_stack[-1] = pp_stack[-1] + ((kw, rest),)
+                    else:
+                        pp_stack.append(((kw, rest),))
+                elif kw == "endif":
+                    if pp_stack:
+                        pp_stack.pop()
+                    else:
+                        unmatched_endif += 1
+        line_stacks.append((unmatched_endif, tuple(pp_stack)))
     qual_re = _get_re("ASM_QUAL_OPEN")
-    out: List[str] = []
+    out: List[Tuple[str, int, Tuple[Tuple[Tuple[str, str], ...], ...], int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     n = len(nc)
     i = 0
+    line_idx = 0
+    n_lines = len(line_stacks)
     while i < n:
         ch = nc[i]
+        if ch == "\n":
+            line_idx += 1
+            i += 1
+            continue
         if ch == '"' or ch == "'":
             q = ch
             i += 1
             while i < n:
-                if nc[i] == "\\":
+                c = nc[i]
+                if c == "\\":
+                    if i + 1 < n and nc[i + 1] == "\n":
+                        line_idx += 1
                     i += 2
-                elif nc[i] == q:
+                elif c == "\n":
+                    line_idx += 1
+                    i += 1
+                    break
+                elif c == q:
                     i += 1
                     break
                 else:
@@ -2465,17 +2678,31 @@ def _extract_asm_statements(src_text: str) -> Tuple[str, ...]:
             if tok in BARE_INLINE_ASM_SET:
                 qm = qual_re.match(nc[j:])
                 if qm is not None:
+                    s_uend, s_stk = line_stacks[line_idx] if line_idx < n_lines else (unmatched_endif, ())
+                    span_q = nc[j : j + qm.end()]
+                    line_idx += span_q.count("\n")
                     k = j + qm.end()
                     depth = 1
                     while k < n and depth > 0:
                         c2 = nc[k]
+                        if c2 == "\n":
+                            line_idx += 1
+                            k += 1
+                            continue
                         if c2 == '"' or c2 == "'":
                             q2 = c2
                             k += 1
                             while k < n:
-                                if nc[k] == "\\":
+                                c3 = nc[k]
+                                if c3 == "\\":
+                                    if k + 1 < n and nc[k + 1] == "\n":
+                                        line_idx += 1
                                     k += 2
-                                elif nc[k] == q2:
+                                elif c3 == "\n":
+                                    line_idx += 1
+                                    k += 1
+                                    break
+                                elif c3 == q2:
                                     k += 1
                                     break
                                 else:
@@ -2486,7 +2713,8 @@ def _extract_asm_statements(src_text: str) -> Tuple[str, ...]:
                         elif c2 == ")":
                             depth -= 1
                         k += 1
-                    out.append(nc[i:k])
+                    e_uend, e_stk = line_stacks[line_idx] if line_idx < n_lines else (unmatched_endif, ())
+                    out.append((nc[i:k], s_uend, s_stk, e_uend, e_stk))
                     i = k
                     continue
             i = j
@@ -2606,34 +2834,68 @@ def _hunk_edits_inside_asm(
     return False
 
 
-def _parse_kconfig_toplevel_blocks(text: str) -> Tuple[Tuple[str, ...], ...]:
-    """Split a Kconfig file into verbatim column-0 top-level blocks (trailing blank lines trimmed)."""
-    blocks: List[Tuple[str, ...]] = []
+def _kc_col0_stmt_kw(ln: str) -> str:
+    """Return real column-0 Kconfig top-level statement keyword, or '' for indented/blank/'#' comment lines."""
+    if not ln or ln[0] in (" ", "\t", "#"):
+        return ""
+    tok = ln.split(None, 1)[0]
+    return tok if tok in KC_TOPLEVEL_STMT_KW_SET else ""
+
+
+def _parse_kconfig_toplevel_blocks(text: str) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    """Split a Kconfig file into verbatim top-level blocks without splitting on '#' comments and keeping choice..endchoice compound containers intact."""
+    blocks: List[Tuple[str, Tuple[str, ...]]] = []
     cur: List[str] = []
-    for ln in split_lf_lines(text):
-        if ln and ln[0] not in (" ", "\t"):
+    cur_kind = ""
+    choice_depth = 0
+
+    def _flush() -> None:
+        nonlocal cur, cur_kind
+        if cur:
+            while cur and not cur[-1].strip(" \t"):
+                cur.pop()
             if cur:
-                while cur and not cur[-1].strip(" \t"):
-                    cur.pop()
-                if cur:
-                    blocks.append(tuple(cur))
+                blocks.append((cur_kind or "other", tuple(cur)))
+        cur = []
+        cur_kind = ""
+
+    for ln in split_lf_lines(text):
+        kw = _kc_col0_stmt_kw(ln)
+        if choice_depth > 0:
+            cur.append(ln)
+            if kw == "choice":
+                choice_depth += 1
+            elif kw == "endchoice":
+                choice_depth -= 1
+                if choice_depth == 0:
+                    _flush()
+            continue
+        if kw == "choice":
+            _flush()
+            choice_depth = 1
+            cur_kind = "choice"
+            cur = [ln]
+        elif kw == "endchoice":
+            _flush()
+            blocks.append(("choice_unbalanced", (ln,)))
+        elif kw:
+            _flush()
+            cur_kind = "config" if kw in ("config", "menuconfig") else "other"
             cur = [ln]
         else:
             cur.append(ln)
-    if cur:
-        while cur and not cur[-1].strip(" \t"):
-            cur.pop()
-        if cur:
-            blocks.append(tuple(cur))
+    if choice_depth > 0:
+        cur_kind = "choice_unbalanced"
+    _flush()
     return tuple(blocks)
 
 
 def _snapshot_kconfig_blocks(
     root_dir: str,
     kc_files: List[str],
-) -> Dict[str, Optional[Tuple[Tuple[str, ...], ...]]]:
+) -> Dict[str, Optional[Tuple[Tuple[str, Tuple[str, ...]], ...]]]:
     root_str = os.fspath(root_dir)
-    snap: Dict[str, Optional[Tuple[Tuple[str, ...], ...]]] = {}
+    snap: Dict[str, Optional[Tuple[Tuple[str, Tuple[str, ...]], ...]]] = {}
     for rel in kc_files:
         p = os.path.join(root_str, rel)
         if os.path.isfile(p):
@@ -2648,10 +2910,10 @@ def _snapshot_kconfig_blocks(
 def _verify_kconfig_conservation(
     root_dir: str,
     kc_files: List[str],
-    before_snap: Dict[str, Optional[Tuple[Tuple[str, ...], ...]]],
+    before_snap: Dict[str, Optional[Tuple[Tuple[str, Tuple[str, ...]], ...]]],
     tier0_kc_syms: Set[str],
 ) -> List[str]:
-    """Verify every pre-existing Kconfig top-level block is preserved verbatim and only allowed tier0 config blocks are added."""
+    """Verify every pre-existing choice..endchoice container and top-level Kconfig block is preserved verbatim and only allowed choice_depth==0 tier0 config blocks are added."""
     root_str = os.fspath(root_dir)
     errs: List[str] = []
     for rel in kc_files:
@@ -2665,23 +2927,41 @@ def _verify_kconfig_conservation(
         before_blocks = before_snap.get(rel)
         if before_blocks is None:
             before_blocks = ()
+        if any(kind == "choice_unbalanced" for kind, _ in after_blocks):
+            errs.append(
+                f"whole-file Kconfig choice-container conservation failed for '{rel}': "
+                f"unbalanced choice..endchoice structure"
+            )
+            continue
+        before_choices = [blk for kind, blk in before_blocks if kind == "choice"]
+        after_choices = [blk for kind, blk in after_blocks if kind == "choice"]
+        if after_choices != before_choices:
+            errs.append(
+                f"whole-file Kconfig choice-container conservation failed for '{rel}': "
+                f"choice..endchoice block altered or injected"
+            )
+            continue
         bi = 0
         nb = len(before_blocks)
-        extra_blocks: List[Tuple[str, ...]] = []
-        for blk in after_blocks:
-            if bi < nb and blk == before_blocks[bi]:
+        extra_blocks: List[Tuple[str, Tuple[str, ...]]] = []
+        for entry_blk in after_blocks:
+            if bi < nb and entry_blk == before_blocks[bi]:
                 bi += 1
             else:
-                extra_blocks.append(blk)
+                extra_blocks.append(entry_blk)
         if bi != nb:
             errs.append(
                 f"whole-file Kconfig symbol-block conservation failed for '{rel}': "
-                f"existing top-level block altered or split ({before_blocks[bi][0]!r})"
+                f"existing top-level block altered or split ({before_blocks[bi][1][0]!r})"
             )
             continue
-        for blk in extra_blocks:
+        for kind, blk in extra_blocks:
             hdr = blk[0]
-            if hdr.startswith("#"):
+            if kind != "config":
+                errs.append(
+                    f"whole-file Kconfig conservation failed for '{rel}': "
+                    f"unauthorized new non-config top-level block ({kind}: {hdr!r})"
+                )
                 continue
             kc_name = _parse_kc_config_hdr(hdr)
             if kc_name is None or ("CONFIG_" + kc_name) not in tier0_kc_syms:
@@ -2761,7 +3041,7 @@ def _compute_whole_file_pp_bundle(text: str):
     exported_syms: Set[str] = set()
     guard_syms: Set[str] = set()
     pp_defs_undefs: List[Tuple[str, str, str]] = []
-    file_define_bodies: List[Tuple[str, str, str]] = []
+    file_define_bodies: List[Tuple[str, str, str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     non_pp_lines: List[str] = []
     non_pp_with_stack: List[Tuple[str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     pp_cond_re = _get_re("PP_COND")
@@ -2797,7 +3077,7 @@ def _compute_whole_file_pp_bundle(text: str):
                 norm_def = " ".join(nln.split())
                 pp_defs_undefs.append((dkw, dname, norm_def))
                 if dkw == "define":
-                    file_define_bodies.append((dname, nln[md.end():], norm_def))
+                    file_define_bodies.append((dname, nln[md.end():], norm_def, unmatched_endif, tuple(pp_stack)))
                 continue
             if nln.lstrip().startswith("#"):
                 continue
@@ -2831,39 +3111,41 @@ def _compute_whole_file_pp_bundle(text: str):
         sorted({(kw, name, norm_ln) for kw, name, norm_ln in pp_defs_undefs if name in protected_syms})
     )
 
-    # Dynamic intra-file multi-hop closure of file-local EXPORT_SYMBOL* generator macros
+    # Dynamic intra-file multi-hop closure of file-local export / token-paste / stringify / asm / section / banned-ident macros
     local_exp_macros: Set[str] = set()
-    known_exp_gen = FORBIDDEN_FILE_LOCAL_EXPORT_GEN_MACROS | {
-        "EXPORT_WEXT_HANDLER", "__LL_SC_EXPORT", "__cond_export_sym_1",
-    }
-    def_ident_cache: List[Tuple[str, Set[str], str]] = []
+    def_ident_cache: List[Tuple[str, Set[str], str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     exp_re = _get_re("FORBIDDEN_EXPORT")
-    for dname, dbody, norm_def in file_define_bodies:
+    for dname, dbody, norm_def, def_uend, def_stk in file_define_bodies:
         if exp_re.search(dname) is not None:
             continue
         body_code = _strip_comments_and_str_contents(dbody)
         body_ids = set(IDENT_SCAN_RE.findall(body_code))
-        def_ident_cache.append((dname, body_ids, norm_def))
+        def_ident_cache.append((dname, body_ids, norm_def, def_uend, def_stk))
         if (
             (_has_export_kw(dbody.lower()) and exp_re.search(dbody) is not None)
-            or not known_exp_gen.isdisjoint(body_ids)
+            or "#" in body_code
+            or not ALL_BANNED_BARE_IDENT_SET.isdisjoint(body_ids)
         ):
             local_exp_macros.add(dname)
     if local_exp_macros:
         for _ in range(8):
             added_local: Set[str] = set()
-            for dname, body_ids, _ in def_ident_cache:
+            for dname, body_ids, _, _, _ in def_ident_cache:
                 if dname not in local_exp_macros and not local_exp_macros.isdisjoint(body_ids):
                     added_local.add(dname)
             if not added_local:
                 break
             local_exp_macros |= added_local
 
-    local_exp_defs: List[Tuple[str, str]] = []
+    local_exp_defs: List[Tuple[str, str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     local_exp_calls: List[Tuple[Tuple[str, ...], str, int, Tuple[Tuple[Tuple[str, str], ...], ...]]] = []
     if local_exp_macros:
         local_exp_defs = sorted(
-            {(dname, norm_def) for dname, _, norm_def in def_ident_cache if dname in local_exp_macros}
+            {
+                (dname, norm_def, def_uend, def_stk)
+                for dname, _, norm_def, def_uend, def_stk in def_ident_cache
+                if dname in local_exp_macros
+            }
         )
         for nln, u_end, stk_tup in non_pp_with_stack:
             if not nln.strip():
@@ -2898,10 +3180,10 @@ def export_pp_signatures(
 def _snapshot_whole_file_export_counts(
     root_dir: str,
     ch_files: List[str],
-) -> Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[str, ...]]]]:
+) -> Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[object, ...]]]]:
     """Snapshot whole-file 3-view export_match_counts, pp/include/local-export-macro signatures, and asm statements."""
     root_str = os.fspath(root_dir)
-    snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[str, ...]]]] = {}
+    snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[object, ...]]]] = {}
     for rel in ch_files:
         p = os.path.join(root_str, rel)
         if os.path.isfile(p):
@@ -2920,7 +3202,7 @@ def _snapshot_whole_file_export_counts(
 def _verify_whole_file_export_conservation(
     root_dir: str,
     ch_files: List[str],
-    before_snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[str, ...]]]],
+    before_snap: Dict[str, Optional[Tuple[Tuple[int, ...], Tuple[object, ...], Tuple[object, ...]]]],
 ) -> List[str]:
     """Verify strict whole-file before == after export count, pp-stack, asm-block, #include, and local export macro conservation."""
     root_str = os.fspath(root_dir)
@@ -2941,7 +3223,7 @@ def _verify_whole_file_export_conservation(
         if before_entry is None:
             expected_counts = zero_counts
             expected_sig_bundle = empty_sig_bundle
-            expected_asms: Tuple[str, ...] = ()
+            expected_asms: Tuple[object, ...] = ()
         else:
             expected_counts, expected_sig_bundle, expected_asms = before_entry
         if after_counts != expected_counts:
@@ -3699,48 +3981,116 @@ def _check_kconfig_hunk_boundaries(
             continue
 
         if s > 0:
-            prev_nonempty = None
+            # Never skip pre-boundary checks even when first '+' line is blank or '#' comment.
+            pre_choice_depth = 0
+            in_default_tcp_cong = False
+            saw_choice_member_in_pre = False
+            for k in range(0, s):
+                if ops[k][0] != " ":
+                    continue
+                ctx_ln = ops[k][1]
+                ctx_kw = _kc_col0_stmt_kw(ctx_ln)
+                if ctx_kw == "choice":
+                    pre_choice_depth += 1
+                    in_default_tcp_cong = False
+                    saw_choice_member_in_pre = False
+                elif ctx_kw == "endchoice":
+                    if pre_choice_depth > 0:
+                        pre_choice_depth -= 1
+                    in_default_tcp_cong = False
+                    saw_choice_member_in_pre = False
+                elif ctx_kw:
+                    in_default_tcp_cong = ctx_ln.strip(" \t") == "config DEFAULT_TCP_CONG"
+                    saw_choice_member_in_pre = False
+                elif ctx_ln and ctx_ln[0] in (" ", "\t"):
+                    c_st = ctx_ln.lstrip(" \t")
+                    if c_st and not c_st.startswith("#"):
+                        if (
+                            c_st.startswith(("config ", "config\t", "menuconfig ", "menuconfig\t", "choice"))
+                            or c_st.startswith(("bool ", "bool\t"))
+                            or c_st.startswith(('default "', 'default\t"'))
+                        ):
+                            saw_choice_member_in_pre = True
+            if pre_choice_depth > 0:
+                errors.append(
+                    f"{pid} ({file_label}): kconfig-pre-boundary-inside-open-choice-forbidden"
+                )
+            if in_default_tcp_cong:
+                errors.append(
+                    f"{pid} ({file_label}): kconfig-pre-boundary-inside-default-tcp-cong-forbidden"
+                )
+            if saw_choice_member_in_pre:
+                errors.append(
+                    f"{pid} ({file_label}): kconfig-pre-boundary-choice-or-string-default-member-forbidden"
+                )
+            # Penetrate ALL blank lines and '#...' comment lines backwards to inspect preceding real Kconfig line
+            prev_real = None
             for k in range(s - 1, -1, -1):
-                if ops[k][0] == " " and ops[k][1].strip(" \t"):
-                    prev_nonempty = ops[k][1]
-                    break
-            if prev_nonempty is not None:
-                if _kc_col0_tok(prev_nonempty) in ("config", "menuconfig"):
+                if ops[k][0] != " ":
+                    continue
+                cand_p = ops[k][1]
+                cand_p_st = cand_p.lstrip(" \t")
+                if not cand_p_st or cand_p_st.startswith("#"):
+                    continue
+                prev_real = cand_p
+                break
+            if prev_real is not None:
+                p_tok = _kc_col0_tok(prev_real)
+                p_st = prev_real.lstrip(" \t")
+                if p_tok in ("config", "menuconfig", "choice"):
                     errors.append(
                         f"{pid} ({file_label}): kconfig-pre-boundary-after-bare-config-header-forbidden: "
-                        f"{prev_nonempty.strip()[:60]!r}"
+                        f"{prev_real.strip()[:60]!r}"
                     )
-                elif _is_kc_help_start(prev_nonempty):
+                elif _is_kc_help_start(prev_real):
                     errors.append(
                         f"{pid} ({file_label}): kconfig-pre-boundary-after-help-header-forbidden: "
-                        f"{prev_nonempty.strip()[:60]!r}"
+                        f"{prev_real.strip()[:60]!r}"
+                    )
+                elif prev_real[0] in (" ", "\t") and (
+                    p_st.startswith(("config ", "config\t", "menuconfig ", "menuconfig\t", "choice"))
+                    or p_st.startswith(("bool ", "bool\t"))
+                    or p_st.startswith(('default "', 'default\t"'))
+                ):
+                    errors.append(
+                        f"{pid} ({file_label}): kconfig-pre-boundary-choice-member-or-string-default-forbidden: "
+                        f"{prev_real.strip()[:60]!r}"
                     )
             prev_ctx = ops[s - 1][1]
             if not first_plus_is_blank and prev_ctx.strip(" \t"):
-                if not (prev_ctx.startswith("#") or _kc_col0_tok(prev_ctx) in KC_TOPLEVEL_CLOSE_KW_SET):
+                if _kc_col0_tok(prev_ctx) not in KC_TOPLEVEL_CLOSE_KW_SET:
                     errors.append(
                         f"{pid} ({file_label}): kconfig-pre-boundary-requires-blank-or-closed-toplevel: "
                         f"{prev_ctx.strip()[:60]!r}"
                     )
 
-        if e < n_ops:
-            for k in range(e, n_ops):
-                if ops[k][0] != " ":
-                    break
-                cand = ops[k][1]
-                if not cand.strip(" \t"):
-                    continue
-                if cand[0] in (" ", "\t"):
-                    errors.append(
-                        f"{pid} ({file_label}): kconfig-post-boundary-indented-context-forbidden: "
-                        f"{cand.strip()[:60]!r}"
-                    )
-                elif not cand.startswith("#") and _kc_col0_tok(cand) not in KC_TOPLEVEL_KW_SET:
-                    errors.append(
-                        f"{pid} ({file_label}): kconfig-post-boundary-non-toplevel-context-forbidden: "
-                        f"{cand.strip()[:60]!r}"
-                    )
+        # Post-boundary penetration: penetrate blank lines & '#...' comments; never accept '#' or 'endchoice';
+        # reject any indented line and require at least 1 valid col-0 non-endchoice top-level Kconfig keyword.
+        found_valid_post = False
+        for k in range(e, n_ops):
+            if ops[k][0] != " ":
                 break
+            cand = ops[k][1]
+            cand_st = cand.lstrip(" \t")
+            if not cand_st or cand_st.startswith("#"):
+                continue
+            if cand[0] in (" ", "\t"):
+                errors.append(
+                    f"{pid} ({file_label}): kconfig-post-boundary-indented-context-forbidden: "
+                    f"{cand.strip()[:60]!r}"
+                )
+            elif _kc_col0_tok(cand) not in KC_TOPLEVEL_KW_SET:
+                errors.append(
+                    f"{pid} ({file_label}): kconfig-post-boundary-non-toplevel-context-forbidden: "
+                    f"{cand.strip()[:60]!r}"
+                )
+            else:
+                found_valid_post = True
+            break
+        if not found_valid_post:
+            errors.append(
+                f"{pid} ({file_label}): kconfig-post-boundary-missing-toplevel-keyword"
+            )
 
 
 def parse_diff_files_and_check_invariants(
@@ -3986,15 +4336,27 @@ def parse_diff_files_and_check_invariants(
                         str_scan_src = _strip_comments_only(all_hunk_bodies)
                         if _has_export_kw(str_scan_src.lower()):
                             fast_ok = False
-                    if fast_ok and '"' in str_scan_src and str_scan_src.count('"') >= 4:
+                    if fast_ok and '"' in str_scan_src and (
+                        "/*" in str_scan_src or str_scan_src.count('"') >= 4
+                    ):
                         if _get_re("C_STRLIT_NEED").search(str_scan_src) is not None:
                             for ms in _get_re("C_STRLIT_WORK").finditer(str_scan_src):
                                 if _has_export_kw(_join_and_decode_strlit_seq(ms).lower()):
                                     fast_ok = False
                                     break
-                    if fast_ok and is_ch and '"' in str_scan_src and "." in str_scan_src:
-                        if _find_gas_directive_in_strlits(str_scan_src) is not None:
+                    if fast_ok and is_ch and '"' in str_scan_src:
+                        if "." in str_scan_src and _find_gas_directive_in_strlits(str_scan_src) is not None:
                             fast_ok = False
+                        elif ops is None:
+                            for ln_q in hunk_raw:
+                                if ln_q[0] != "+" and '"' in ln_q and _is_bare_strlit_line(ln_q[1:]) is not None:
+                                    fast_ok = False
+                                    break
+                        else:
+                            for op_q, b_q in ops:
+                                if op_q != "+" and '"' in b_q and _is_bare_strlit_line(b_q) is not None:
+                                    fast_ok = False
+                                    break
                     if fast_ok:
                         if is_ch:
                             pm_lex = False
@@ -4177,6 +4539,11 @@ def parse_diff_files_and_check_invariants(
             if pm_has_lex:
                 _check_hunk_comment_quote_balance(
                     ops, old_text, new_text, pid, file_label, errors, check_spliced=True
+                )
+
+            if '"' in all_hunk_bodies and _hunk_edits_asm_template_ctx(ops):
+                errors.append(
+                    f"{pid} ({file_label}): edits inside inline asm string-template context forbidden"
                 )
 
             if (
