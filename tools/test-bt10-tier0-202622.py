@@ -12,9 +12,13 @@ Covers:
      'Verified OK' validation against real targets/keys/demo/GEN3/Krot-fld.pem.
   5. Static security & redline audit of rc/lan.c, rc/bt10_diag.c, tools/check-bt10-bbr.sh,
      VERSION, and tools/bt10-kernel-patches.json.
+  6. Stage R2-BE regressions: KABI_PROBE_SHA path-invariance & cache-key/ro-cleanup
+     (P2-R2-1/2), --verify-manifest-only tamper detection (P2-R2-2), and patch preamble /
+     binary / missing ---/+++ bypass rejection across verify/check/apply paths (P2-R2-3).
 """
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -24,6 +28,7 @@ import struct
 import subprocess as sp
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -607,6 +612,435 @@ def test_static_security_and_version_audit():
     print("[PASS] 5. Static security, VERSION, check-bt10-bbr.sh, and 161-patch manifest + bundle_sha256 audit")
 
 
+def test_r2_kabi_probe_sha_and_build_script(work: Path):
+    """P2-R2-1 + P2-R2-2: Verify bt10-fast-build.sh KABI_PROBE_SHA path invariance,
+    cache-key inputs (MANIFEST_SHA/BASELINE_SHA/TC_SHA), unconditional --verify-manifest-only
+    before cache hit, and :ro-safe stale /cache/kabi-baseline cleanup."""
+    script_text = (TOOLS / "bt10-fast-build.sh").read_text(encoding="utf-8")
+
+    # Extract real write_kabi_probe_src() and KABI_PROBE_SHA assignment from bt10-fast-build.sh
+    fn_m = re.search(r"(write_kabi_probe_src\(\) \{.*?\n\}\n)", script_text, re.S)
+    assert fn_m, "Missing write_kabi_probe_src() in tools/bt10-fast-build.sh"
+    sha_m = re.search(r"^(KABI_PROBE_SHA=.*)$", script_text, re.M)
+    assert sha_m, "Missing KABI_PROBE_SHA assignment in tools/bt10-fast-build.sh"
+    sha_line = sha_m.group(1)
+    assert '(cd "$BUILD_TMP/.kabi_probe_sig" && sha256sum Kbuild kabi_probe.c)' in sha_line, sha_line
+    assert 'sha256sum "$BUILD_TMP/' not in script_text, "Absolute $BUILD_TMP path still hashed in bt10-fast-build.sh"
+
+    # Provide portable sha256sum shim only if host lacks sha256sum
+    env = os.environ.copy()
+    if not shutil.which("sha256sum"):
+        shim_dir = work / "bin_shim"
+        shim_dir.mkdir(exist_ok=True)
+        shim = shim_dir / "sha256sum"
+        shim.write_text("#!/bin/sh\nexec shasum -a 256 \"$@\"\n", encoding="utf-8")
+        shim.chmod(0o755)
+        env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
+
+    dir_a = Path(tempfile.mkdtemp(prefix="bt10-build-a-", dir=str(work)))
+    dir_b = Path(tempfile.mkdtemp(prefix="bt10-build-b-", dir=str(work)))
+
+    def compute_kabi_probe_sha(build_tmp: Path, mutate_probe: bool = False) -> str:
+        mutate_cmd = 'printf "\\n/* 1B */\\n" >> "$BUILD_TMP/.kabi_probe_sig/kabi_probe.c"\n' if mutate_probe else ""
+        bash_prog = (
+            "set -euo pipefail\n"
+            f"BUILD_TMP={str(build_tmp)!r}\n"
+            + fn_m.group(1)
+            + 'write_kabi_probe_src "$BUILD_TMP/.kabi_probe_sig"\n'
+            + mutate_cmd
+            + sha_line + "\n"
+            + 'printf "%s\\n" "$KABI_PROBE_SHA"\n'
+        )
+        res = sp.run(["bash", "-c", bash_prog], check=True, capture_output=True, text=True, env=env)
+        return res.stdout.strip()
+
+    sha_a = compute_kabi_probe_sha(dir_a, mutate_probe=False)
+    sha_b = compute_kabi_probe_sha(dir_b, mutate_probe=False)
+    sha_mut = compute_kabi_probe_sha(dir_b, mutate_probe=True)
+    assert re.fullmatch(r"[0-9a-f]{64}", sha_a), f"Invalid KABI_PROBE_SHA: {sha_a!r}"
+    assert sha_a == sha_b, f"KABI_PROBE_SHA varied across random BUILD_TMP dirs: {sha_a} != {sha_b}"
+    assert sha_mut != sha_a, "KABI_PROBE_SHA failed to change after 1-byte mutation to kabi_probe.c"
+
+    # Assert P2-R2-2 structural invariants in bt10-fast-build.sh
+    idx_verify = script_text.index("--verify-manifest-only")
+    idx_cache_check = script_text.index('[[ "$(cat "$KERNEL_WORK/.kernel-build.key"')
+    assert idx_verify < idx_cache_check, "--verify-manifest-only must run BEFORE kernel cache hit check"
+
+    kabi_obj_m = re.search(r"^KABI_BASE_OBJ=(.*)$", script_text, re.M)
+    kern_key_m = re.search(r"^KERNEL_CACHE_KEY=(.*)$", script_text, re.M)
+    assert kabi_obj_m and kern_key_m
+    for label, expr in (("KABI_BASE_OBJ", kabi_obj_m.group(1)), ("KERNEL_CACHE_KEY", kern_key_m.group(1))):
+        for tok in ("MANIFEST_SHA", "BASELINE_SHA:0:16", "TC_SHA:0:12", "KABI_PROBE_SHA:0:16"):
+            assert tok in expr, f"{label} missing {tok}: {expr}"
+
+    # Verify stale /cache/kabi-baseline cleanup runs ONLY when CACHE_WRITABLE=1 and is safe under :ro
+    cleanup_m = re.search(
+        r'(if \[\[ "\$CACHE_WRITABLE" -eq 1 && -d "\$KABI_BASE_CACHE" \]\]; then.*?^fi\n)',
+        script_text,
+        re.M | re.S,
+    )
+    assert cleanup_m, "Missing CACHE_WRITABLE-gated stale KABI_BASE_CACHE cleanup in bt10-fast-build.sh"
+    cleanup_block = cleanup_m.group(1)
+
+    # Test cleanup snippet in writable mode (removes stale dirs, keeps active dir)
+    kabi_rw = work / "kabi_cache_rw"
+    active_dir = kabi_rw / "active_key_dir"
+    stale_1 = kabi_rw / "stale_dir_1"
+    stale_2 = kabi_rw / "stale_dir_2"
+    for d in (active_dir, stale_1, stale_2):
+        d.mkdir(parents=True)
+        (d / "kabi_baseline.o").write_bytes(b"obj")
+    sp.run(
+        [
+            "bash", "-c",
+            "set -euo pipefail\n"
+            "CACHE_WRITABLE=1\n"
+            f"KABI_BASE_CACHE={str(kabi_rw)!r}\n"
+            f"KABI_BASE_OBJ={str(active_dir / 'kabi_baseline.o')!r}\n"
+            + cleanup_block,
+        ],
+        check=True,
+    )
+    assert active_dir.is_dir() and (active_dir / "kabi_baseline.o").is_file()
+    assert not stale_1.exists() and not stale_2.exists()
+
+    # Test cleanup snippet in :ro mode (0 writes/deletes on read-only dir, exit 0)
+    kabi_ro = work / "kabi_cache_ro"
+    ro_active = kabi_ro / "active_key_dir"
+    ro_stale = kabi_ro / "stale_dir_1"
+    ro_active.mkdir(parents=True)
+    ro_stale.mkdir(parents=True)
+    kabi_ro.chmod(0o555)
+    try:
+        sp.run(
+            [
+                "bash", "-c",
+                "set -euo pipefail\n"
+                "CACHE_WRITABLE=0\n"
+                f"KABI_BASE_CACHE={str(kabi_ro)!r}\n"
+                f"KABI_BASE_OBJ={str(ro_active / 'kabi_baseline.o')!r}\n"
+                + cleanup_block,
+            ],
+            check=True,
+        )
+        assert ro_active.is_dir() and ro_stale.is_dir()
+    finally:
+        kabi_ro.chmod(0o755)
+
+    # Assert bash 3.2 set -u safety for empty DOCKER_EXTRA_ARGS / extra_rsync arrays
+    assert '"${DOCKER_EXTRA_ARGS[@]}"' not in script_text.replace('${DOCKER_EXTRA_ARGS[@]+"${DOCKER_EXTRA_ARGS[@]}"}', "")
+    assert '"${extra_rsync[@]}"' not in script_text.replace('${extra_rsync[@]+"${extra_rsync[@]}"}', "")
+    sp.run(
+        [
+            "bash", "-c",
+            "set -euo pipefail\n"
+            "DOCKER_EXTRA_ARGS=()\n"
+            "extra_rsync=()\n"
+            'ARR=(docker run ${DOCKER_EXTRA_ARGS[@]+"${DOCKER_EXTRA_ARGS[@]}"} ${extra_rsync[@]+"${extra_rsync[@]}"} img)\n'
+            '[[ "${#ARR[@]}" -eq 3 ]]\n'
+            'DOCKER_EXTRA_ARGS=(-v "/tmp/a b:/audit" -e "X=1")\n'
+            'ARR2=(docker ${DOCKER_EXTRA_ARGS[@]+"${DOCKER_EXTRA_ARGS[@]}"} img)\n'
+            '[[ "${#ARR2[@]}" -eq 6 && "${ARR2[2]}" == "/tmp/a b:/audit" ]]\n',
+        ],
+        check=True,
+    )
+
+    print(
+        f"[PASS] 6. P2-R2-1/2 KABI_PROBE_SHA path-invariance ({sha_a[:12]}), 1B mutation, "
+        "cache-key inputs, pre-cache --verify-manifest-only, :ro-safe stale cleanup, and bash 3.2 empty-array safety"
+    )
+
+
+def test_r2_verify_manifest_only(work: Path):
+    """P2-R2-2: Verify --verify-manifest-only returns 0 on clean repo and fails closed
+    on 1-byte tamper of any .patch or tcp_bbr3.c without bundle_sha256 update."""
+    applier = TOOLS / "apply-bt10-kernel-patches.py"
+    real_manifest = TOOLS / "bt10-kernel-patches.json"
+
+    # 7a. Clean real repo (no --repo-root, no --kernel-dir)
+    t0 = time.monotonic()
+    res = sp.run(
+        [sys.executable, str(applier), "--manifest", str(real_manifest), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert res.returncode == 0, f"--verify-manifest-only failed on clean repo: {res.stderr}"
+    summary = json.loads(res.stdout)
+    assert summary["status"] == "PASS"
+    assert summary["mode"] == "verify-manifest-only"
+    assert summary["total_patches"] == 161
+    assert summary["tier0_sources_verified"] == 2
+    assert summary["invariants_passed"] is True
+
+    # 7b. Isolated temporary copy of manifest + patches/kernel-4.19
+    iso = work / "iso_manifest_repo"
+    (iso / "tools").mkdir(parents=True)
+    shutil.copy2(real_manifest, iso / "tools/bt10-kernel-patches.json")
+    shutil.copytree(ROOT / "patches/kernel-4.19", iso / "patches/kernel-4.19")
+    iso_manifest = iso / "tools/bt10-kernel-patches.json"
+
+    r_ok = sp.run(
+        [sys.executable, str(applier), "--manifest", str(iso_manifest), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_ok.returncode == 0, f"Isolated clean copy failed: {r_ok.stderr}"
+
+    # 7c. Tamper 1 byte in a .patch file without updating JSON/bundle_sha256
+    mdata = json.loads(iso_manifest.read_text(encoding="utf-8"))
+    p0_path = iso / mdata["patches"][0]["patch_file"]
+    p0_orig = p0_path.read_bytes()
+    p0_path.write_bytes(p0_orig + b" ")
+    r_p_tamper = sp.run(
+        [sys.executable, str(applier), "--manifest", str(iso_manifest), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_p_tamper.returncode != 0, "1-byte .patch tamper was NOT rejected!"
+    assert "SHA-256 mismatch" in r_p_tamper.stderr, r_p_tamper.stderr
+    p0_path.write_bytes(p0_orig)
+
+    # 7d. Tamper 1 byte in patches/kernel-4.19/src/tcp_bbr3.c without updating JSON/bundle_sha256
+    bbr3_path = iso / "patches/kernel-4.19/src/tcp_bbr3.c"
+    bbr3_orig = bbr3_path.read_bytes()
+    bbr3_path.write_bytes(bbr3_orig + b"\n")
+    r_s_tamper = sp.run(
+        [sys.executable, str(applier), "--manifest", str(iso_manifest), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_s_tamper.returncode != 0, "1-byte tcp_bbr3.c tamper was NOT rejected!"
+    assert "SHA-256 mismatch" in r_s_tamper.stderr, r_s_tamper.stderr
+
+    # 7e. Even if individual sha256 is updated in JSON, stale bundle_sha256 must fail closed
+    mdata_stale = json.loads(iso_manifest.read_text(encoding="utf-8"))
+    mdata_stale["tier0_sources"][0]["sha256"] = hashlib.sha256(bbr3_path.read_bytes()).hexdigest()
+    iso_manifest.write_text(json.dumps(mdata_stale), encoding="utf-8")
+    r_b_tamper = sp.run(
+        [sys.executable, str(applier), "--manifest", str(iso_manifest), "--verify-manifest-only"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_b_tamper.returncode != 0, "Stale bundle_sha256 after source update was NOT rejected!"
+    assert "bundle_sha256 mismatch" in r_b_tamper.stderr, r_b_tamper.stderr
+
+    print(
+        f"[PASS] 7. P2-R2-2 --verify-manifest-only clean PASS ({elapsed_ms:.1f} ms) + "
+        "1B .patch / 1B tcp_bbr3.c / stale bundle_sha256 fail-closed rejections"
+    )
+
+
+def test_r2_patch_applier_bypass_defenses(work: Path):
+    """P2-R2-3: Verify preamble bare unified diff, GIT binary patch / Binary files,
+    and missing ---/+++ diff --git sections (middle + EOF) are rejected across
+    --verify-manifest-only, --check-only, and full apply paths, plus direct
+    run_git_apply() byte-slice defense-in-depth with UTF-8 preambles."""
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+
+    spec = importlib.util.spec_from_file_location("bt10_applier", str(applier_path))
+    applier_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(applier_mod)
+
+    repo = work / "r2_p2_3_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    src_file = repo / "src/tier0_demo.c"
+    src_file.write_text("/* demo */\n", encoding="utf-8")
+    src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
+
+    skbuff_orig = "struct sk_buff { int a; };\n"
+    demo_orig = "int demo(void)\n{\n\treturn 0;\n}\n"
+    demo2_orig = "int demo2(void)\n{\n\treturn 2;\n}\n"
+
+    def make_fake_kdir(tag: str) -> Path:
+        kd = work / f"r2_kdir_{tag}"
+        (kd / "net/ipv4").mkdir(parents=True)
+        (kd / "include/linux").mkdir(parents=True)
+        (kd / "Makefile").write_text(
+            "# SPDX-License-Identifier: GPL-2.0\nVERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n",
+            encoding="utf-8",
+        )
+        (kd / "include/linux/skbuff.h").write_text(skbuff_orig, encoding="utf-8")
+        (kd / "net/ipv4/demo.c").write_text(demo_orig, encoding="utf-8")
+        (kd / "net/ipv4/demo2.c").write_text(demo2_orig, encoding="utf-8")
+        return kd
+
+    valid_demo_diff = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n"
+    )
+
+    def assert_all_modes_rejected(label: str, patch_bytes: bytes, files_list, err_substr: str):
+        pfile = repo / "patches" / f"{label}.patch"
+        pfile.write_bytes(patch_bytes)
+        psha = hashlib.sha256(patch_bytes).hexdigest()
+        bundle_lines = [f"T1-{label}:{psha}", f"S-1:{src_sha}"]
+        bsha = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
+        m = {
+            "schema_version": 1,
+            "sublevel_lock": 294,
+            "frozen_ko_count": 136,
+            "kpatch_tag": "bt10-r2-test",
+            "bundle_sha256": bsha,
+            "bundle_sha8": bsha[:8],
+            "invariants": base_manifest["invariants"],
+            "tier0_sources": [
+                {
+                    "id": "S-1",
+                    "source_file": "src/tier0_demo.c",
+                    "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "sha256": src_sha,
+                }
+            ],
+            "patches": [
+                {
+                    "id": f"T1-{label}",
+                    "group": "tier1-lts",
+                    "patch_file": f"patches/{label}.patch",
+                    "patch_sha256": psha,
+                    "files": files_list,
+                    "enabled": True,
+                }
+            ],
+        }
+        mpath = repo / f"manifest_{label}.json"
+        mpath.write_text(json.dumps(m), encoding="utf-8")
+
+        # 1) --verify-manifest-only
+        r_v = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--manifest", str(mpath), "--verify-manifest-only"],
+            capture_output=True, text=True,
+        )
+        assert r_v.returncode != 0 and err_substr in r_v.stderr, f"[{label}] verify-manifest-only: rc={r_v.returncode} err={r_v.stderr}"
+
+        # 2) --check-only
+        kd = make_fake_kdir(label)
+        r_c = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(mpath), "--check-only"],
+            capture_output=True, text=True,
+        )
+        assert r_c.returncode != 0 and err_substr in r_c.stderr, f"[{label}] check-only: rc={r_c.returncode} err={r_c.stderr}"
+
+        # 3) full apply mode (must also reject before touching any kernel file)
+        r_a = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(mpath)],
+            capture_output=True, text=True,
+        )
+        assert r_a.returncode != 0 and err_substr in r_a.stderr, f"[{label}] apply: rc={r_a.returncode} err={r_a.stderr}"
+        assert (kd / "include/linux/skbuff.h").read_text(encoding="utf-8") == skbuff_orig
+        assert (kd / "net/ipv4/demo.c").read_text(encoding="utf-8") == demo_orig
+
+    # (1) Preamble bare unified diff targeting forbidden include/linux/skbuff.h (LF and CRLF)
+    preamble_skbuff = (
+        "From: evil@example.com\n"
+        "--- a/include/linux/skbuff.h\n"
+        "+++ b/include/linux/skbuff.h\n"
+        "@@ -1 +1 @@\n"
+        "-struct sk_buff { int a; };\n"
+        "+struct sk_buff { int a; int evil; };\n"
+        + valid_demo_diff
+    )
+    assert_all_modes_rejected("preamble_skbuff_lf", preamble_skbuff.encode("utf-8"), ["net/ipv4/demo.c"], "preamble")
+    assert_all_modes_rejected(
+        "preamble_skbuff_crlf",
+        preamble_skbuff.replace("\n", "\r\n").encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        "preamble",
+    )
+
+    # (1b) Preamble bare unified diff smuggling +EXPORT_SYMBOL into demo.c
+    preamble_export = (
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -2,3 +2,4 @@\n"
+        " {\n \treturn 0;\n }\n+EXPORT_SYMBOL(demo);\n"
+        + valid_demo_diff
+    )
+    assert_all_modes_rejected("preamble_export", preamble_export.encode("utf-8"), ["net/ipv4/demo.c"], "preamble")
+
+    # (1c) Direct run_git_apply() byte-slice defense-in-depth with multibyte UTF-8 preamble
+    kd_direct = make_fake_kdir("direct_slice")
+    utf8_preamble_attack = (
+        "Author: Jos\u00e9 \u2014 \u6e2c\u8a66\n"
+        "--- a/include/linux/skbuff.h\n"
+        "+++ b/include/linux/skbuff.h\n"
+        "@@ -1 +1 @@\n"
+        "-struct sk_buff { int a; };\n"
+        "+struct sk_buff { int a; int evil; };\n"
+        + valid_demo_diff
+    ).encode("utf-8")
+    ok_d, err_d = applier_mod.run_git_apply(kd_direct, utf8_preamble_attack, check_only=False)
+    assert ok_d, f"Direct sliced run_git_apply should apply only post-diff--git hunk: {err_d}"
+    assert (kd_direct / "include/linux/skbuff.h").read_text(encoding="utf-8") == skbuff_orig, \
+        "run_git_apply leaked preamble diff into skbuff.h!"
+    assert "return 1;" in (kd_direct / "net/ipv4/demo.c").read_text(encoding="utf-8")
+
+    # (2) GIT binary patch & Binary files (LF + CRLF + preamble)
+    git_bin_patch = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "index 1111111..2222222 100644\n"
+        "GIT binary patch\n"
+        "literal 0\n"
+        "HcmV?d00001\n"
+    )
+    assert_all_modes_rejected("git_binary_lf", git_bin_patch.encode("utf-8"), ["net/ipv4/demo.c"], "binary patch forbidden")
+    assert_all_modes_rejected(
+        "git_binary_crlf",
+        git_bin_patch.replace("\n", "\r\n").encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        "binary patch forbidden",
+    )
+    bin_files_patch = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "Binary files a/net/ipv4/demo.c and b/net/ipv4/demo.c differ\n"
+    )
+    assert_all_modes_rejected("binary_files", bin_files_patch.encode("utf-8"), ["net/ipv4/demo.c"], "binary patch forbidden")
+    preamble_bin = "GIT binary patch\r\nIndex: net/ipv4/demo.c\r\n" + valid_demo_diff
+    assert_all_modes_rejected("preamble_binary_index", preamble_bin.encode("utf-8"), ["net/ipv4/demo.c"], "preamble")
+
+    # (3) Missing ---/+++ in diff --git sections (middle section + EOF section + half-missing)
+    missing_mid = (
+        "diff --git a/net/ipv4/demo2.c b/net/ipv4/demo2.c\n"
+        "old mode 100644\nnew mode 100755\n"
+        + valid_demo_diff
+    )
+    assert_all_modes_rejected(
+        "missing_hdr_middle",
+        missing_mid.encode("utf-8"),
+        ["net/ipv4/demo2.c", "net/ipv4/demo.c"],
+        "missing required '---'/'+++' headers",
+    )
+    missing_eof = (
+        valid_demo_diff
+        + "diff --git a/net/ipv4/demo2.c b/net/ipv4/demo2.c\n"
+        "old mode 100644\nnew mode 100755\n"
+    )
+    assert_all_modes_rejected(
+        "missing_hdr_eof",
+        missing_eof.encode("utf-8"),
+        ["net/ipv4/demo.c", "net/ipv4/demo2.c"],
+        "missing required '---'/'+++' headers at EOF",
+    )
+    missing_plus_eof = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+    )
+    assert_all_modes_rejected(
+        "missing_plus_eof",
+        missing_plus_eof.encode("utf-8"),
+        ["net/ipv4/demo.c"],
+        "missing required '---'/'+++' headers at EOF",
+    )
+
+    print(
+        "[PASS] 8. P2-R2-3 bypass defenses: preamble bare diff (LF/CRLF/EXPORT_SYMBOL/UTF-8 byte-slice), "
+        "GIT binary patch / Binary files, and missing ---/+++ (middle + EOF) all 100% blocked"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -615,6 +1049,9 @@ def main():
         test_deterministic_fits_signing(work)
         test_kabi_guard_exit_codes(work)
         test_static_security_and_version_audit()
+        test_r2_kabi_probe_sha_and_build_script(work)
+        test_r2_verify_manifest_only(work)
+        test_r2_patch_applier_bypass_defenses(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 

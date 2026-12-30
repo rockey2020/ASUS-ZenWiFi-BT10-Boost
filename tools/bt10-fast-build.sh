@@ -102,7 +102,7 @@ else
         -v "$REPO_ROOT:/work:ro" \
         -v "$CACHE_MOUNT" \
         -v "$OUT_DIR:/out" \
-        "${DOCKER_EXTRA_ARGS[@]}" \
+        ${DOCKER_EXTRA_ARGS[@]+"${DOCKER_EXTRA_ARGS[@]}"} \
         -e "SOURCE_MODE=$SOURCE_MODE" \
         -e "BOOTSTRAP_ONLY=$BOOTSTRAP_ONLY" \
         -e "SKIP_VERIFY=$SKIP_VERIFY" \
@@ -758,7 +758,7 @@ for sub in shared rc httpd www singbox adguardhome; do
         extra_rsync=(--include='/prebuild/' --include='/prebuild/*.o')
     fi
     rsync -rlc --quiet \
-        "${extra_rsync[@]}" \
+        ${extra_rsync[@]+"${extra_rsync[@]}"} \
         --exclude='*.o' --exclude='*.d' --exclude='.*.d' --exclude='*.a' --exclude='*.so' \
         --exclude='.*.depend' --exclude='*.prep' \
         --exclude='version.h' --exclude='version' --exclude='rtconfig.h' --exclude='bbid.h' \
@@ -1151,11 +1151,22 @@ KPC
 }
 
 write_kabi_probe_src "$BUILD_TMP/.kabi_probe_sig"
-KABI_PROBE_SHA=$(sha256sum "$BUILD_TMP/.kabi_probe_sig/Kbuild" "$BUILD_TMP/.kabi_probe_sig/kabi_probe.c" | sha256sum | awk '{print $1}')
+KABI_PROBE_SHA=$( (cd "$BUILD_TMP/.kabi_probe_sig" && sha256sum Kbuild kabi_probe.c) | sha256sum | awk '{print $1}')
+[[ "$KABI_PROBE_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: failed to compute KABI_PROBE_SHA" >&2; exit 1; }
 rm -rf "$BUILD_TMP/.kabi_probe_sig"
-KABI_BASE_OBJ="${KABI_BASE_CACHE}/${BASE_KSRC_TREE_SHA}_${KABI_PROBE_SHA:0:16}/kabi_baseline.o"
+
+# Unconditionally verify manifest, all 161 patches, Tier 0 sources, static
+# KABI invariants, and bundle_sha256 BEFORE kernel cache hit check.
+python3 "$SRC_SNAP/tools/apply-bt10-kernel-patches.py" \
+    --manifest "$SRC_SNAP/tools/bt10-kernel-patches.json" \
+    --verify-manifest-only >/dev/null
+
+MANIFEST_SHA=$(sha256sum "$SRC_SNAP/tools/bt10-kernel-patches.json" | awk '{print substr($1, 1, 16)}')
+[[ "$MANIFEST_SHA" =~ ^[0-9a-f]{16}$ ]] || { echo "ERROR: failed to compute MANIFEST_SHA" >&2; exit 1; }
+
+KABI_BASE_OBJ="${KABI_BASE_CACHE}/${BASE_KSRC_TREE_SHA}_${KABI_PROBE_SHA:0:16}_${MANIFEST_SHA}_${BASELINE_SHA:0:16}_${TC_SHA:0:12}/kabi_baseline.o"
 KERNEL_OUT="${KERNEL_WORK}/out"
-KERNEL_CACHE_KEY="${BASE_KSRC_TREE_SHA}:${KABI_PROBE_SHA:0:16}:${KPATCH_BUNDLE_SHA}:${SOURCE_DATE_EPOCH}:${KPATCH_TAG}"
+KERNEL_CACHE_KEY="${BASE_KSRC_TREE_SHA}:${KABI_PROBE_SHA:0:16}:${KPATCH_BUNDLE_SHA}:${MANIFEST_SHA}:${BASELINE_SHA:0:16}:${TC_SHA:0:12}:${SOURCE_DATE_EPOCH}:${KPATCH_TAG}"
 
 if [[ "$CACHE_WRITABLE" -eq 1 ]] &&
    [[ "$(cat "$KERNEL_WORK/.kernel-build.key" 2>/dev/null || true)" == "$KERNEL_CACHE_KEY" ]] &&
@@ -1368,6 +1379,16 @@ SWVER_EOF
     done
     rm -f "$MAKE_LOG"
     printf '%s\n' "$KERNEL_CACHE_KEY" > "$KERNEL_WORK/.kernel-build.key"
+fi
+if [[ "$CACHE_WRITABLE" -eq 1 && -d "$KABI_BASE_CACHE" ]]; then
+    ACTIVE_KABI_DIR="$(basename "$(dirname "$KABI_BASE_OBJ")")"
+    if [[ -n "$ACTIVE_KABI_DIR" ]]; then
+        for stale_kabi in "$KABI_BASE_CACHE"/*; do
+            [[ -e "$stale_kabi" || -L "$stale_kabi" ]] || continue
+            [[ "$(basename "$stale_kabi")" == "$ACTIVE_KABI_DIR" ]] && continue
+            rm -rf "$stale_kabi"
+        done
+    fi
 fi
 T_KERN_END=$(date +%s)
 echo "==> [phase] kernel 4.19.294 + 3 Tier 0 .ko + DWARF probe: $((T_KERN_END - T_KERN_START))s (vmlinux.bin=$(stat -c%s "$KERNEL_OUT/vmlinux.bin") B, lzma=$(stat -c%s "$KERNEL_OUT/vmlinux.bin.lzma") B)"

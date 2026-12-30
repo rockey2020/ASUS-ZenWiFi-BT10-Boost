@@ -17,10 +17,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 
 DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.M)
+DIFF_GIT_BYTES_RE = re.compile(rb"(?m)^diff --git ")
+PREAMBLE_FORBID_RE = re.compile(
+    r"^(--- |\+\+\+ |@@ -|GIT binary patch$|Binary files |Index: )"
+)
+BINARY_PATCH_RE = re.compile(r"^(?:GIT binary patch$|Binary files )")
 HEADER_OLD_RE = re.compile(r"^--- (?:a/)?(.+?)(?:\t.*)?$", re.M)
 HEADER_NEW_RE = re.compile(r"^\+\+\+ (?:b/)?(.+?)(?:\t.*)?$", re.M)
 HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -47,11 +52,21 @@ def parse_diff_files_and_check_invariants(
     m_start = re.search(r"^diff --git ", patch_text, re.M)
     if not m_start:
         return [], [f"{pid} ({pfile}): missing line-anchored 'diff --git ' header"]
-    diff_body = patch_text[m_start.start():]
 
-    pairs = DIFF_GIT_RE.findall(diff_body)
+    preamble = patch_text[:m_start.start()]
+    for raw_pre_line in preamble.splitlines():
+        pre_line = raw_pre_line.rstrip("\r")
+        if PREAMBLE_FORBID_RE.match(pre_line):
+            errors.append(
+                f"{pid} ({pfile}): forbidden diff/binary line in preamble before 'diff --git ': {pre_line!r}"
+            )
+
+    diff_body = patch_text[m_start.start():]
+    diff_body_lf = diff_body.replace("\r\n", "\n")
+
+    pairs = DIFF_GIT_RE.findall(diff_body_lf)
     if not pairs:
-        return [], [f"{pid} ({pfile}): no diff file pairs found"]
+        return [], errors + [f"{pid} ({pfile}): no diff file pairs found"]
 
     touched: List[str] = []
     global_allow_headers: Set[str] = set(invariants.get("allow_headers", []))
@@ -99,17 +114,20 @@ def parse_diff_files_and_check_invariants(
             f"{pid}: diff files {sorted(touched)} != manifest files {sorted(declared_files)}"
         )
 
-    # Scan per-file diff headers (--- / +++ must match diff --git, except /dev/null)
-    # and hunk added/removed lines for EXPORT_SYMBOL* or SUBLEVEL changes.
+    # Scan per-file diff headers (--- / +++ must match diff --git, except /dev/null),
+    # forbid binary patches, ensure every diff --git section has both --- and +++,
+    # and scan hunk added/removed lines for EXPORT_SYMBOL* or SUBLEVEL changes.
     forbid_export = invariants.get("forbid_export_symbol_delta", True)
     forbid_sublevel = invariants.get("forbid_makefile_sublevel_change", True)
     cur_fa = ""
     cur_fb = ""
+    in_section = False
     saw_old = False
     saw_new = False
     rem_old = 0
     rem_new = 0
-    for line in diff_body.splitlines():
+    for raw_line in diff_body.splitlines():
+        line = raw_line.rstrip("\r")
         if rem_old > 0 or rem_new > 0:
             if line.startswith("\\"):
                 continue
@@ -148,6 +166,11 @@ def parse_diff_files_and_check_invariants(
             continue
 
         if line.startswith("diff --git "):
+            if in_section and not (saw_old and saw_new):
+                errors.append(
+                    f"{pid} ({cur_fa}): diff --git section missing required '---'/'+++' headers"
+                )
+            in_section = True
             m = DIFF_GIT_RE.match(line)
             if not m:
                 errors.append(f"{pid}: malformed diff --git line: {line!r}")
@@ -156,6 +179,12 @@ def parse_diff_files_and_check_invariants(
                 cur_fa, cur_fb = m.group(1), m.group(2)
             saw_old = False
             saw_new = False
+            continue
+
+        if BINARY_PATCH_RE.match(line):
+            errors.append(
+                f"{pid} ({cur_fa}): binary patch forbidden: {line!r}"
+            )
             continue
 
         m_old = HEADER_OLD_RE.match(line)
@@ -196,6 +225,15 @@ def parse_diff_files_and_check_invariants(
             rem_new = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
             continue
 
+    if rem_old > 0 or rem_new > 0:
+        errors.append(
+            f"{pid} ({cur_fa}): truncated unified diff hunk at EOF (rem_old={rem_old}, rem_new={rem_new})"
+        )
+    if in_section and not (saw_old and saw_new):
+        errors.append(
+            f"{pid} ({cur_fa}): diff --git section missing required '---'/'+++' headers at EOF"
+        )
+
     return touched, errors
 
 
@@ -223,7 +261,18 @@ def check_makefile_sublevel_lock(kernel_dir: Path, expected_sublevel: int) -> Tu
     return (len(errs) == 0), errs
 
 
+def slice_git_diff_bytes(patch_bytes: bytes) -> Optional[bytes]:
+    """Slice raw patch bytes from the exact byte offset of the first ^diff --git."""
+    m = DIFF_GIT_BYTES_RE.search(patch_bytes)
+    if not m:
+        return None
+    return patch_bytes[m.start():]
+
+
 def run_git_apply(target_dir: Path, patch_bytes: bytes, check_only: bool) -> Tuple[bool, str]:
+    diff_bytes = slice_git_diff_bytes(patch_bytes)
+    if diff_bytes is None:
+        return False, "missing line-anchored 'diff --git ' header"
     # Note: git apply strictly enforces 0-fuzz by default (exact 3-line context match).
     if check_only:
         cmd = ["git", "apply", "--check", "--whitespace=nowarn", "-"]
@@ -232,7 +281,7 @@ def run_git_apply(target_dir: Path, patch_bytes: bytes, check_only: bool) -> Tup
     proc = subprocess.run(
         cmd,
         cwd=str(target_dir),
-        input=patch_bytes,
+        input=diff_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -263,18 +312,23 @@ def main() -> int:
     )
     ap.add_argument(
         "--repo-root",
-        default=str(Path(__file__).resolve().parent.parent),
-        help="Repository root directory containing patches/ and tools/.",
+        default=None,
+        help="Repository root directory containing patches/ and tools/ (derived from --manifest when omitted).",
     )
     ap.add_argument(
         "--kernel-dir",
-        required=True,
-        help="Target case-sensitive Linux 4.19.294 kernel source directory.",
+        default=None,
+        help="Target case-sensitive Linux 4.19.294 kernel source directory (not required with --verify-manifest-only).",
     )
     ap.add_argument(
         "--manifest",
         default=None,
         help="Path to bt10-kernel-patches.json (default: <repo-root>/tools/bt10-kernel-patches.json).",
+    )
+    ap.add_argument(
+        "--verify-manifest-only",
+        action="store_true",
+        help="Verify manifest, all patch & Tier 0 source SHA-256 hashes, static invariants, and bundle_sha256 without touching a kernel tree.",
     )
     ap.add_argument(
         "--check-only",
@@ -288,20 +342,41 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    repo_root = Path(args.repo_root).resolve()
-    kernel_dir = Path(args.kernel_dir).resolve()
-    manifest_path = (
-        Path(args.manifest).resolve()
-        if args.manifest
-        else (repo_root / "tools" / "bt10-kernel-patches.json")
-    )
+    if args.repo_root is not None:
+        repo_root = Path(args.repo_root).resolve()
+        manifest_path = (
+            Path(args.manifest).resolve()
+            if args.manifest
+            else (repo_root / "tools" / "bt10-kernel-patches.json")
+        )
+    elif args.manifest is not None:
+        manifest_path = Path(args.manifest).resolve()
+        if manifest_path.parent.name == "tools":
+            repo_root = manifest_path.parent.parent
+        elif (manifest_path.parent / "patches").exists() or (manifest_path.parent / "tools").exists():
+            repo_root = manifest_path.parent
+        else:
+            repo_root = manifest_path.parent.parent
+    else:
+        repo_root = Path(__file__).resolve().parent.parent
+        manifest_path = repo_root / "tools" / "bt10-kernel-patches.json"
 
     if not manifest_path.is_file():
         print(f"ERROR: manifest not found: {manifest_path}", file=sys.stderr)
         return 2
-    if not (kernel_dir / "Makefile").is_file():
-        print(f"ERROR: kernel-dir missing Makefile: {kernel_dir}", file=sys.stderr)
-        return 2
+
+    kernel_dir: Optional[Path] = None
+    if not args.verify_manifest_only:
+        if not args.kernel_dir:
+            print(
+                "ERROR: --kernel-dir is required unless --verify-manifest-only is set",
+                file=sys.stderr,
+            )
+            return 2
+        kernel_dir = Path(args.kernel_dir).resolve()
+        if not (kernel_dir / "Makefile").is_file():
+            print(f"ERROR: kernel-dir missing Makefile: {kernel_dir}", file=sys.stderr)
+            return 2
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     sublevel_lock = int(manifest["sublevel_lock"])
@@ -309,11 +384,13 @@ def main() -> int:
     patches = [p for p in manifest["patches"] if p.get("enabled", True)]
     tier0_sources = manifest.get("tier0_sources", [])
 
-    # Pre-check kernel Makefile sublevel lock
-    ok_mf, mf_errs = check_makefile_sublevel_lock(kernel_dir, sublevel_lock)
-    if not ok_mf:
-        print(f"ERROR: pre-apply kernel Makefile lock failed: {mf_errs}", file=sys.stderr)
-        return 1
+    # Pre-check kernel Makefile sublevel lock (skipped in --verify-manifest-only mode)
+    if not args.verify_manifest_only:
+        assert kernel_dir is not None
+        ok_mf, mf_errs = check_makefile_sublevel_lock(kernel_dir, sublevel_lock)
+        if not ok_mf:
+            print(f"ERROR: pre-apply kernel Makefile lock failed: {mf_errs}", file=sys.stderr)
+            return 1
 
     invariant_errors: List[str] = []
     sha_errors: List[str] = []
@@ -374,7 +451,7 @@ def main() -> int:
                 f"bundle_sha256 mismatch (got {computed_bundle_sha}, expected {expected_bundle_sha!r})"
             )
         expected_bundle_sha8 = manifest.get("bundle_sha8")
-        if expected_bundle_sha8 and computed_bundle_sha[:8] != expected_bundle_sha8:
+        if not expected_bundle_sha8 or computed_bundle_sha[:8] != expected_bundle_sha8:
             sha_errors.append(
                 f"bundle_sha8 mismatch (got {computed_bundle_sha[:8]}, expected {expected_bundle_sha8!r})"
             )
@@ -383,6 +460,33 @@ def main() -> int:
         for e in sha_errors + invariant_errors:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
+
+    if args.verify_manifest_only:
+        summary = {
+            "status": "PASS",
+            "mode": "verify-manifest-only",
+            "manifest": str(manifest_path),
+            "repo_root": str(repo_root),
+            "kpatch_tag": manifest.get("kpatch_tag"),
+            "bundle_sha256": manifest.get("bundle_sha256"),
+            "bundle_sha8": manifest.get("bundle_sha8"),
+            "sublevel_lock": sublevel_lock,
+            "frozen_ko_count": manifest.get("frozen_ko_count"),
+            "total_patches": len(loaded_patches),
+            "group_counts": group_counts,
+            "tier0_sources_verified": len(tier0_sources),
+            "unique_files_modified": len(all_touched_files),
+            "headers_modified": sorted(touched_headers),
+            "invariants_passed": True,
+        }
+        if args.summary_json:
+            out_p = Path(args.summary_json)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    assert kernel_dir is not None
 
     # 3. Verify sequential 0-reject / 0-fuzz apply
     apply_failures: List[str] = []
