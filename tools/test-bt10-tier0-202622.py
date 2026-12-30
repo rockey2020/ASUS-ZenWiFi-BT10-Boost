@@ -18,6 +18,10 @@ Covers:
   7. Stage R3-BE regressions (Suite 9): pure-LF line splitting (zero splitlines),
      non-LF/control/CR linebreak rejection, and closed-loop hunk-in/hunk-out whitelist
      state machine enforcement across --verify-manifest-only and --check-only (P2-R3-1).
+  8. Stage R4-BE regressions (Suite 10): strict non-whitespace patch path headers
+     (P2-R4-1), canonical relative path grammar, pure-ASCII [0-9] hunk headers,
+     manifest path validation, kernel_dir symlink escape defenses (P2-R4-2), and
+     word-boundary CONFIG_TCP_CONG_BBR protection across verify/check/apply modes.
 """
 
 import hashlib
@@ -1484,6 +1488,551 @@ def test_r3_patch_applier_lf_and_whitelist(work: Path):
     )
 
 
+def test_r4_patch_applier_path_grammar_and_symlinks(work: Path):
+    """P2-R4-1 + P2-R4-2 (Suite 10): Strict non-whitespace diff/---/+++ path headers,
+    canonical relpath validation across patches & manifest (files + patch_file +
+    tier0_sources), pure-ASCII [0-9] hunk headers (zero \\d), kernel_dir symlink escape
+    defenses, and word-boundary CONFIG_TCP_CONG_BBR protection across all 3 modes
+    (--verify-manifest-only, --check-only, and isolated real apply)."""
+    applier_path = TOOLS / "apply-bt10-kernel-patches.py"
+    applier_src = applier_path.read_text(encoding="utf-8")
+    assert "splitlines" not in applier_src, "splitlines() must not appear in apply-bt10-kernel-patches.py"
+    assert r"\d" not in applier_src, "Unicode \\d regex escape must not appear in apply-bt10-kernel-patches.py"
+
+    base_manifest = json.loads((TOOLS / "bt10-kernel-patches.json").read_text(encoding="utf-8"))
+
+    repo = work / "r4_repo"
+    (repo / "patches").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    src_file = repo / "src/tier0_demo.c"
+    src_file.write_text("/* r4 tier0 demo */\n", encoding="utf-8")
+    src_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
+
+    demo_orig = "int demo(void)\n{\n\treturn 0;\n}\n"
+    skbuff_orig = "struct sk_buff { int a; };\n"
+    bbr_orig = "int bbr_orig(void)\n{\n\treturn 0;\n}\n"
+    cake_orig = "int cake_orig(void)\n{\n\treturn 0;\n}\n"
+    tun_orig = "int tun_orig(void)\n{\n\treturn 0;\n}\n"
+    wl_orig = "int wl_orig(void)\n{\n\treturn 0;\n}\n"
+    ipv4_mk_orig = (
+        "obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n"
+    )
+    ipv4_kc_orig = (
+        "config TCP_CONG_BBR\n"
+        "\ttristate \"BBR TCP\"\n"
+        "\tdefault n\n"
+        "\n"
+        "\tconfig DEFAULT_BBR\n"
+        "\t\tbool \"BBR\" if TCP_CONG_BBR=y\n"
+    )
+
+    kdir_counter = 0
+
+    def make_isolated_kdir(tag: str) -> Path:
+        nonlocal kdir_counter
+        kdir_counter += 1
+        kd = work / f"r4_kdir_{kdir_counter:03d}_{tag}"
+        for sub in ("net/ipv4", "net/sched", "net/wireless", "drivers/net", "include/linux"):
+            (kd / sub).mkdir(parents=True, exist_ok=True)
+        (kd / "Makefile").write_text(
+            "# SPDX-License-Identifier: GPL-2.0\nVERSION = 4\nPATCHLEVEL = 19\nSUBLEVEL = 294\nEXTRAVERSION =\n",
+            encoding="utf-8",
+        )
+        (kd / "net/ipv4/demo.c").write_text(demo_orig, encoding="utf-8")
+        (kd / "include/linux/skbuff.h").write_text(skbuff_orig, encoding="utf-8")
+        (kd / "net/ipv4/tcp_bbr.c").write_text(bbr_orig, encoding="utf-8")
+        (kd / "net/sched/sch_cake.c").write_text(cake_orig, encoding="utf-8")
+        (kd / "drivers/net/tun.c").write_text(tun_orig, encoding="utf-8")
+        (kd / "net/wireless/core.c").write_text(wl_orig, encoding="utf-8")
+        (kd / "net/ipv4/Makefile").write_text(ipv4_mk_orig, encoding="utf-8")
+        (kd / "net/ipv4/Kconfig").write_text(ipv4_kc_orig, encoding="utf-8")
+        return kd
+
+    def assert_kdir_untouched(kd: Path):
+        checks = (
+            ("net/ipv4/demo.c", demo_orig),
+            ("include/linux/skbuff.h", skbuff_orig),
+            ("net/ipv4/tcp_bbr.c", bbr_orig),
+            ("net/sched/sch_cake.c", cake_orig),
+            ("drivers/net/tun.c", tun_orig),
+            ("net/wireless/core.c", wl_orig),
+            ("net/ipv4/Makefile", ipv4_mk_orig),
+            ("net/ipv4/Kconfig", ipv4_kc_orig),
+        )
+        for rel, expected in checks:
+            p = kd / rel
+            if p.exists() and not p.is_symlink():
+                assert p.read_text(encoding="utf-8") == expected, f"Protected file mutated on reject: {rel}"
+
+    valid_demo_diff = (
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo(void)\n"
+        " {\n"
+        "-\treturn 0;\n"
+        "+\treturn 1;\n"
+        " }\n"
+    )
+
+    def write_manifest(
+        label: str,
+        patch_entries,
+        tier0_entries=None,
+    ) -> Path:
+        if tier0_entries is None:
+            tier0_entries = [
+                {
+                    "id": "S-1",
+                    "source_file": "src/tier0_demo.c",
+                    "dest_relpath": "net/ipv4/tier0_demo.c",
+                    "sha256": src_sha,
+                }
+            ]
+        bundle_lines = [f"{p['id']}:{p['patch_sha256']}" for p in patch_entries] + [
+            f"{s['id']}:{s['sha256']}" for s in tier0_entries
+        ]
+        bsha = hashlib.sha256(("\n".join(bundle_lines) + "\n").encode("utf-8")).hexdigest()
+        m = {
+            "schema_version": 1,
+            "sublevel_lock": 294,
+            "frozen_ko_count": 136,
+            "kpatch_tag": "bt10-r4-test",
+            "bundle_sha256": bsha,
+            "bundle_sha8": bsha[:8],
+            "invariants": base_manifest["invariants"],
+            "tier0_sources": tier0_entries,
+            "patches": patch_entries,
+        }
+        mpath = repo / f"manifest_{label}.json"
+        mpath.write_text(json.dumps(m), encoding="utf-8")
+        return mpath
+
+    three_mode_rejected = 0
+    symlink_rejected = 0
+
+    def run_all_three_modes(
+        label: str,
+        patch_id: str,
+        patch_text: str,
+        files_list,
+        expect_fail: bool = True,
+        patch_file_override: str = None,
+        tier0_override=None,
+    ):
+        nonlocal three_mode_rejected
+        pfile_disk = repo / "patches" / f"{label}.patch"
+        patch_bytes = patch_text.encode("utf-8")
+        pfile_disk.write_bytes(patch_bytes)
+        psha = hashlib.sha256(patch_bytes).hexdigest()
+        p_entry = {
+            "id": patch_id,
+            "group": "tier1-lts",
+            "patch_file": patch_file_override if patch_file_override is not None else f"patches/{label}.patch",
+            "patch_sha256": psha,
+            "files": files_list,
+            "enabled": True,
+        }
+        mpath = write_manifest(label, [p_entry], tier0_entries=tier0_override)
+
+        # 1) --verify-manifest-only
+        r_v = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--manifest", str(mpath), "--verify-manifest-only"],
+            capture_output=True, text=True,
+        )
+        # 2) --check-only
+        kd_chk = make_isolated_kdir(f"{label}_chk")
+        r_c = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd_chk), "--manifest", str(mpath), "--check-only"],
+            capture_output=True, text=True,
+        )
+        # 3) real apply in isolated kernel dir
+        kd_app = make_isolated_kdir(f"{label}_app")
+        r_a = sp.run(
+            [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd_app), "--manifest", str(mpath)],
+            capture_output=True, text=True,
+        )
+
+        if expect_fail:
+            assert r_v.returncode != 0, f"[{label}] --verify-manifest-only unexpectedly passed!"
+            assert r_c.returncode != 0, f"[{label}] --check-only unexpectedly passed!"
+            assert r_a.returncode != 0, f"[{label}] real apply unexpectedly passed!"
+            assert_kdir_untouched(kd_chk)
+            assert_kdir_untouched(kd_app)
+            three_mode_rejected += 1
+        else:
+            assert r_v.returncode == 0, f"[{label}] --verify-manifest-only failed: {r_v.stderr}"
+            assert r_c.returncode == 0, f"[{label}] --check-only failed: {r_c.stderr}"
+            assert r_a.returncode == 0, f"[{label}] real apply failed: {r_a.stderr}"
+            assert_kdir_untouched(kd_chk)
+        return kd_app
+
+    # --- 10A. P2-R4-1: Strict non-whitespace paths in diff --git, ---, and +++ ---
+    # 10A.1 --- a/include/linux/skbuff.h\t.c (both in all headers and header-only)
+    run_all_three_modes(
+        "r4_1_skbuff_tab_c_all",
+        "T1-R401",
+        "diff --git a/include/linux/skbuff.h\t.c b/include/linux/skbuff.h\t.c\n"
+        "--- a/include/linux/skbuff.h\t.c\n"
+        "+++ b/include/linux/skbuff.h\t.c\n"
+        "@@ -1 +1 @@\n"
+        "-struct sk_buff { int a; };\n"
+        "+struct sk_buff { int a; int evil; };\n",
+        ["include/linux/skbuff.h\t.c"],
+    )
+    run_all_three_modes(
+        "r4_1_skbuff_tab_c_hdr_only",
+        "T1-R402",
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/include/linux/skbuff.h\t.c\n"
+        "+++ b/include/linux/skbuff.h\t.c\n"
+        "@@ -1 +1 @@\n"
+        "-struct sk_buff { int a; };\n"
+        "+struct sk_buff { int a; int evil; };\n",
+        ["net/ipv4/demo.c"],
+    )
+    # 10A.2 net/ipv4/Makefile\t2026 (---/+++ containing \t2026, allowlisted T0-0402)
+    run_all_three_modes(
+        "r4_1_makefile_tab_2026",
+        "T0-0402",
+        "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+        "--- a/net/ipv4/Makefile\t2026\n"
+        "+++ b/net/ipv4/Makefile\t2026\n"
+        "@@ -1,2 +1,3 @@\n"
+        " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ["net/ipv4/Makefile"],
+    )
+    # 10A.3 net/ipv4/Kconfig\t2026 (---/+++ containing \t2026, allowlisted T0-0402)
+    run_all_three_modes(
+        "r4_1_kconfig_tab_2026",
+        "T0-0402",
+        "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+        "--- a/net/ipv4/Kconfig\t2026\n"
+        "+++ b/net/ipv4/Kconfig\t2026\n"
+        "@@ -1,3 +1,6 @@\n"
+        "+config TCP_CONG_BBR3\n"
+        "+\ttristate \"BBRv3 TCP\"\n"
+        "+\tdefault n\n"
+        " config TCP_CONG_BBR\n"
+        " \ttristate \"BBR TCP\"\n"
+        " \tdefault n\n",
+        ["net/ipv4/Kconfig"],
+    )
+    # 10A.4 diff --git containing \t (both sides and single side)
+    run_all_three_modes(
+        "r4_1_diff_git_tab_both",
+        "T0-0402",
+        "diff --git a/net/ipv4/Makefile\t2026 b/net/ipv4/Makefile\t2026\n"
+        "--- a/net/ipv4/Makefile\n"
+        "+++ b/net/ipv4/Makefile\n"
+        "@@ -1,2 +1,3 @@\n"
+        " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ["net/ipv4/Makefile"],
+    )
+    run_all_three_modes(
+        "r4_1_diff_git_tab_single",
+        "T1-R406",
+        "diff --git a/net/ipv4/tcp_bbr.c\t b/net/ipv4/tcp_bbr.c\n"
+        "--- a/net/ipv4/tcp_bbr.c\n"
+        "+++ b/net/ipv4/tcp_bbr.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int bbr_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n",
+        ["net/ipv4/tcp_bbr.c"],
+    )
+    # 10A.5 --- and +++ trailing spaces
+    run_all_three_modes(
+        "r4_1_old_trailing_space",
+        "T1-R407",
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c \n"
+        "+++ b/net/ipv4/demo.c\n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n",
+        ["net/ipv4/demo.c"],
+    )
+    run_all_three_modes(
+        "r4_1_new_trailing_space",
+        "T1-R408",
+        "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+        "--- a/net/ipv4/demo.c\n"
+        "+++ b/net/ipv4/demo.c \n"
+        "@@ -1,4 +1,4 @@\n"
+        " int demo(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n",
+        ["net/ipv4/demo.c"],
+    )
+
+    # --- 10B. P2-R4-2: Non-canonical patch paths ---
+    noncanon_patch_cases = [
+        ("r4_2_dbl_bbr", "net//ipv4/tcp_bbr.c", "int bbr_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_dbl_cake", "net//sched/sch_cake.c", "int cake_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_dbl_tun", "drivers//net/tun.c", "int tun_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_dot_bbr", "./net/ipv4/tcp_bbr.c", "int bbr_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_mid_dot_wl", "net/./wireless/core.c", "int wl_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_dotdot_skbuff", "net/../include/linux/skbuff.h", "-struct sk_buff { int a; };\n+struct sk_buff { int a; int e; };\n", 1),
+        ("r4_2_trail_slash", "net/ipv4/tcp_bbr.c/", "int bbr_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_dquote", '"net/ipv4/tcp_bbr.c"', "int bbr_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_squote", "'net/ipv4/tcp_bbr.c'", "int bbr_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_backslash", r"net\ipv4\tcp_bbr.c", "int bbr_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+        ("r4_2_colon", "net/ipv4/tcp:bbr.c", "int bbr_orig(void)\n {\n-\treturn 0;\n+\treturn 1;\n }\n", 4),
+    ]
+    for idx, (tag, bad_path, body_snippet, cnt) in enumerate(noncanon_patch_cases, start=1):
+        hunk = f"@@ -1,{cnt} +1,{cnt} @@\n " if cnt == 4 else "@@ -1,1 +1,1 @@\n"
+        patch_txt = (
+            f"diff --git a/{bad_path} b/{bad_path}\n"
+            f"--- a/{bad_path}\n"
+            f"+++ b/{bad_path}\n"
+            f"{hunk}{body_snippet}"
+        )
+        run_all_three_modes(tag, f"T1-R42{idx:02d}", patch_txt, [bad_path])
+
+    # --- 10C. P2-R4-2: Fullwidth Unicode digit hunk headers ---
+    for tag, hdr in (
+        ("r4_2_fw_old_start", "@@ -\uff11,1 +1,1 @@"),
+        ("r4_2_fw_old_cnt", "@@ -1,\uff11 +1,1 @@"),
+        ("r4_2_fw_new_start", "@@ -1,1 +\uff11,1 @@"),
+        ("r4_2_fw_new_cnt", "@@ -1,1 +1,\uff11 @@"),
+    ):
+        fw_patch = (
+            "diff --git a/net/ipv4/demo.c b/net/ipv4/demo.c\n"
+            "--- a/net/ipv4/demo.c\n"
+            "+++ b/net/ipv4/demo.c\n"
+            f"{hdr}\n"
+            "-int demo(void)\n"
+            "+int demo_fw(void)\n"
+        )
+        run_all_three_modes(tag, f"T1-{tag}", fw_patch, ["net/ipv4/demo.c"])
+
+    # --- 10D. P2-R4-2: Non-canonical paths in manifest files, patch_file, and tier0_sources ---
+    for tag, bad_mf_path in (
+        ("r4_2_mf_files_dbl", "net//ipv4/tcp_bbr.c"),
+        ("r4_2_mf_files_dot", "./net/ipv4/tcp_bbr.c"),
+        ("r4_2_mf_files_dotdot", "net/../include/linux/skbuff.h"),
+    ):
+        run_all_three_modes(tag, f"T1-{tag}", valid_demo_diff, [bad_mf_path])
+
+    run_all_three_modes(
+        "r4_2_mf_patch_file_noncanon",
+        "T1-R440",
+        valid_demo_diff,
+        ["net/ipv4/demo.c"],
+        patch_file_override="patches//r4_2_mf_patch_file_noncanon.patch",
+    )
+
+    for tag, bad_src, bad_dest in (
+        ("r4_2_t0_dest_dbl", "src/tier0_demo.c", "net//ipv4/tier0_demo.c"),
+        ("r4_2_t0_dest_dot", "src/tier0_demo.c", "./net/ipv4/tier0_demo.c"),
+        ("r4_2_t0_dest_dotdot", "src/tier0_demo.c", "net/../include/linux/skbuff.h"),
+        ("r4_2_t0_src_dot", "./src/tier0_demo.c", "net/ipv4/tier0_demo.c"),
+    ):
+        run_all_three_modes(
+            tag,
+            f"T1-{tag}",
+            valid_demo_diff,
+            ["net/ipv4/demo.c"],
+            tier0_override=[
+                {
+                    "id": "S-1",
+                    "source_file": bad_src,
+                    "dest_relpath": bad_dest,
+                    "sha256": src_sha,
+                }
+            ],
+        )
+
+    # --- 10E. P2-R4-2: Symlink escape under kernel_dir (--check-only AND real apply) ---
+    valid_pfile = repo / "patches/r4_symlink_valid.patch"
+    valid_pbytes = valid_demo_diff.encode("utf-8")
+    valid_pfile.write_bytes(valid_pbytes)
+    valid_psha = hashlib.sha256(valid_pbytes).hexdigest()
+    symlink_manifest = write_manifest(
+        "r4_symlink_valid",
+        [
+            {
+                "id": "T1-R450",
+                "group": "tier1-lts",
+                "patch_file": "patches/r4_symlink_valid.patch",
+                "patch_sha256": valid_psha,
+                "files": ["net/ipv4/demo.c"],
+                "enabled": True,
+            }
+        ],
+    )
+
+    outside_dir = work / "r4_outside_victim"
+    outside_dir.mkdir(parents=True)
+    outside_demo = outside_dir / "demo.c"
+    outside_demo.write_text(demo_orig, encoding="utf-8")
+    outside_tier0 = outside_dir / "tier0_victim.c"
+    outside_tier0.write_text("/* untouched victim */\n", encoding="utf-8")
+    outside_dangling = outside_dir / "dangling_should_not_exist.c"
+
+    def run_symlink_case(tag: str, setup_fn):
+        nonlocal symlink_rejected
+        for mode_name, extra in (("check-only", ["--check-only"]), ("apply", [])):
+            kd = make_isolated_kdir(f"sym_{tag}_{mode_name}")
+            setup_fn(kd)
+            r = sp.run(
+                [sys.executable, str(applier_path), "--repo-root", str(repo), "--kernel-dir", str(kd), "--manifest", str(symlink_manifest)] + extra,
+                capture_output=True, text=True,
+            )
+            assert r.returncode != 0, f"[symlink:{tag}:{mode_name}] unexpectedly passed!"
+            assert "symlink" in r.stderr.lower() or "escapes" in r.stderr.lower(), f"[symlink:{tag}:{mode_name}] unexpected stderr: {r.stderr}"
+            assert outside_demo.read_text(encoding="utf-8") == demo_orig
+            assert outside_tier0.read_text(encoding="utf-8") == "/* untouched victim */\n"
+            assert not outside_dangling.exists()
+            assert (kd / "include/linux/skbuff.h").read_text(encoding="utf-8") == skbuff_orig
+        symlink_rejected += 1
+
+    # 10E.1 Intermediate parent dir net/ipv4 is symlink to outside_dir
+    def setup_parent_symlink(kd: Path):
+        shutil.rmtree(kd / "net/ipv4")
+        os.symlink(str(outside_dir), str(kd / "net/ipv4"))
+    run_symlink_case("parent_dir", setup_parent_symlink)
+
+    # 10E.2 Target file net/ipv4/demo.c is symlink to outside file
+    def setup_target_outside_symlink(kd: Path):
+        (kd / "net/ipv4/demo.c").unlink()
+        os.symlink(str(outside_demo), str(kd / "net/ipv4/demo.c"))
+    run_symlink_case("target_file_outside", setup_target_outside_symlink)
+
+    # 10E.3 Target file net/ipv4/demo.c is in-tree symlink to forbidden include/linux/skbuff.h
+    def setup_target_intree_symlink(kd: Path):
+        (kd / "net/ipv4/demo.c").unlink()
+        os.symlink("../../include/linux/skbuff.h", str(kd / "net/ipv4/demo.c"))
+    run_symlink_case("target_file_intree", setup_target_intree_symlink)
+
+    # 10E.4 tier0_sources destination net/ipv4/tier0_demo.c is symlink to outside file
+    def setup_tier0_dest_symlink(kd: Path):
+        os.symlink(str(outside_tier0), str(kd / "net/ipv4/tier0_demo.c"))
+    run_symlink_case("tier0_dest_file", setup_tier0_dest_symlink)
+
+    # 10E.5 tier0_sources destination net/ipv4/tier0_demo.c is dangling symlink outside kernel_dir
+    def setup_tier0_dangling_symlink(kd: Path):
+        os.symlink(str(outside_dangling), str(kd / "net/ipv4/tier0_demo.c"))
+    run_symlink_case("tier0_dest_dangling", setup_tier0_dangling_symlink)
+
+    # --- 10F. Word-boundary CONFIG_TCP_CONG_BBR / config TCP_CONG_BBR protection ---
+    run_all_three_modes(
+        "r4_3_bbr_mk_direct",
+        "T0-0402",
+        "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+        "--- a/net/ipv4/Makefile\n"
+        "+++ b/net/ipv4/Makefile\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+obj-$(CONFIG_TCP_CONG_BBR) += evil.o\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ["net/ipv4/Makefile"],
+    )
+    run_all_three_modes(
+        "r4_3_bbr_mk_braces",
+        "T0-0402",
+        "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+        "--- a/net/ipv4/Makefile\n"
+        "+++ b/net/ipv4/Makefile\n"
+        "@@ -1,2 +1,3 @@\n"
+        " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+obj-${CONFIG_TCP_CONG_BBR} += evil.o\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ["net/ipv4/Makefile"],
+    )
+    run_all_three_modes(
+        "r4_3_bbr_mk_assign",
+        "T0-0402",
+        "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+        "--- a/net/ipv4/Makefile\n"
+        "+++ b/net/ipv4/Makefile\n"
+        "@@ -1,2 +1,3 @@\n"
+        " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+CONFIG_TCP_CONG_BBR := n\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n",
+        ["net/ipv4/Makefile"],
+    )
+    run_all_three_modes(
+        "r4_3_bbr_kc_config",
+        "T0-0402",
+        "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+        "--- a/net/ipv4/Kconfig\n"
+        "+++ b/net/ipv4/Kconfig\n"
+        "@@ -1,3 +1,3 @@\n"
+        "-config TCP_CONG_BBR\n"
+        "+config TCP_CONG_BBR_RENAMED\n"
+        " \ttristate \"BBR TCP\"\n"
+        " \tdefault n\n",
+        ["net/ipv4/Kconfig"],
+    )
+    run_all_three_modes(
+        "r4_3_bbr_kc_if_cond",
+        "T0-0402",
+        "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+        "--- a/net/ipv4/Kconfig\n"
+        "+++ b/net/ipv4/Kconfig\n"
+        "@@ -4,3 +4,3 @@\n"
+        " \n"
+        " \tconfig DEFAULT_BBR\n"
+        "-\t\tbool \"BBR\" if TCP_CONG_BBR=y\n"
+        "+\t\tbool \"BBR\" if TCP_CONG_BBR=m\n",
+        ["net/ipv4/Kconfig"],
+    )
+
+    # --- 10G. Positive regression (all 3 modes PASS): BBR3 kbuild + canonical C patch + tier0_sources ---
+    pos_bbr3_patch = (
+        "diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig\n"
+        "--- a/net/ipv4/Kconfig\n"
+        "+++ b/net/ipv4/Kconfig\n"
+        "@@ -1,3 +1,9 @@\n"
+        "+config TCP_CONG_BBR3\n"
+        "+\ttristate \"BBRv3 TCP\"\n"
+        "+\tdefault n\n"
+        "+\t---help---\n"
+        "+\tBBRv3 module coexisting alongside BBRv1 (TCP_CONG_BBR).\n"
+        "+\n"
+        " config TCP_CONG_BBR\n"
+        " \ttristate \"BBR TCP\"\n"
+        " \tdefault n\n"
+        "diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile\n"
+        "--- a/net/ipv4/Makefile\n"
+        "+++ b/net/ipv4/Makefile\n"
+        "@@ -1,2 +1,3 @@\n"
+        " obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o\n"
+        "+obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o\n"
+        " obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o\n"
+    )
+    kd_pos_bbr3 = run_all_three_modes(
+        "r4_3_pos_bbr3",
+        "T0-0402",
+        pos_bbr3_patch,
+        ["net/ipv4/Kconfig", "net/ipv4/Makefile"],
+        expect_fail=False,
+    )
+    assert "CONFIG_TCP_CONG_BBR3" in (kd_pos_bbr3 / "net/ipv4/Makefile").read_text(encoding="utf-8")
+    assert "config TCP_CONG_BBR3" in (kd_pos_bbr3 / "net/ipv4/Kconfig").read_text(encoding="utf-8")
+    assert (kd_pos_bbr3 / "net/ipv4/tier0_demo.c").read_bytes() == src_file.read_bytes()
+
+    kd_pos_demo = run_all_three_modes(
+        "r4_3_pos_canonical_demo",
+        "T1-R499P",
+        valid_demo_diff,
+        ["net/ipv4/demo.c"],
+        expect_fail=False,
+    )
+    assert "return 1;" in (kd_pos_demo / "net/ipv4/demo.c").read_text(encoding="utf-8")
+    assert (kd_pos_demo / "net/ipv4/tier0_demo.c").read_bytes() == src_file.read_bytes()
+
+    total_neg = three_mode_rejected + symlink_rejected
+    print(
+        f"[PASS] 10. P2-R4-1/2 strict path grammar, pure-ASCII [0-9] hunks, manifest/symlink escape, "
+        f"and BBR word-boundary defenses ({three_mode_rejected}/{three_mode_rejected} 3-mode + "
+        f"{symlink_rejected}/{symlink_rejected} 2-mode symlink = {total_neg}/{total_neg} blocked + 2 3-mode positive PASS)"
+    )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bt10_w2_test_") as td:
         work = Path(td)
@@ -1496,6 +2045,7 @@ def main():
         test_r2_verify_manifest_only(work)
         test_r2_patch_applier_bypass_defenses(work)
         test_r3_patch_applier_lf_and_whitelist(work)
+        test_r4_patch_applier_path_grammar_and_symlinks(work)
     print("ALL BT10 asus-2026.22 WAVE 2 TESTS PASSED")
 
 

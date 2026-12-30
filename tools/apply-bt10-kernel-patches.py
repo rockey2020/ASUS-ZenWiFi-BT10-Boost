@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -22,17 +23,105 @@ from typing import Dict, List, Optional, Set, Tuple
 
 FORBIDDEN_CTRL_RE = re.compile(r"[\x00\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 BARE_CR_RE = re.compile(r"\r(?!\n)")
-DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
+DIFF_GIT_RE = re.compile(r"^diff --git a/([^\s]+) b/([^\s]+)$")
 DIFF_GIT_BYTES_RE = re.compile(rb"(?m)^diff --git ")
 PREAMBLE_FORBID_RE = re.compile(
     r"^(--- |\+\+\+ |@@ -|GIT binary patch$|Binary files |Index: )"
 )
 BINARY_PATCH_RE = re.compile(r"^(?:GIT binary patch\r?$|Binary files )")
 INDEX_HDR_RE = re.compile(r"^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?$")
-HEADER_OLD_RE = re.compile(r"^--- a/(.+?)$")
-HEADER_NEW_RE = re.compile(r"^\+\+\+ b/(.+?)$")
-HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:$| .*)")
+HEADER_OLD_RE = re.compile(r"^--- a/([^\s]+)$")
+HEADER_NEW_RE = re.compile(r"^\+\+\+ b/([^\s]+)$")
+HUNK_HDR_RE = re.compile(
+    r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$",
+    re.ASCII,
+)
+CANONICAL_RELPATH_RE = re.compile(
+    r"^[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*$",
+    re.ASCII,
+)
+MAKEFILE_BBR_RE = re.compile(
+    r"(?<![A-Za-z0-9_])CONFIG_TCP_CONG_BBR(?![A-Za-z0-9_])",
+    re.ASCII,
+)
+KCONFIG_BBR_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:CONFIG_)?TCP_CONG_BBR(?![A-Za-z0-9_])",
+    re.ASCII,
+)
+KCONFIG_BBR_DIRECTIVE_RE = re.compile(
+    r"^[+-][ \t]*(?:config|menuconfig|depends[ \t]+on|select|imply|if|default|"
+    r"def_bool|def_tristate|bool|tristate|int|hex|string|prompt|range|"
+    r"visible[ \t]+if)(?![A-Za-z0-9_]).*"
+    r"(?<![A-Za-z0-9_])(?:CONFIG_)?TCP_CONG_BBR(?![A-Za-z0-9_])",
+    re.ASCII,
+)
+KCONFIG_HELP_START_RE = re.compile(r"^[ \t]+(?:---help---|help)[ \t]*$", re.ASCII)
 NO_NEWLINE_LINE = "\\ No newline at end of file"
+
+
+def validate_canonical_relpath(p: object) -> str:
+    """Validate that p is a strictly canonical printable-ASCII POSIX relative path."""
+    if not isinstance(p, str) or not p:
+        raise ValueError(f"non-canonical path (must be non-empty str): {p!r}")
+    if not all(0x21 <= ord(ch) <= 0x7E for ch in p):
+        raise ValueError(
+            f"non-canonical path (whitespace/control/non-ASCII forbidden): {p!r}"
+        )
+    if any(ch in p for ch in ("\\", '"', "'", ":")):
+        raise ValueError(f"non-canonical path (forbidden punctuation): {p!r}")
+    if p.startswith("/") or p.endswith("/") or "//" in p:
+        raise ValueError(
+            f"non-canonical path (leading/trailing/double slash forbidden): {p!r}"
+        )
+    if not CANONICAL_RELPATH_RE.fullmatch(p):
+        raise ValueError(
+            f"non-canonical path (does not match canonical relpath grammar): {p!r}"
+        )
+    parts = p.split("/")
+    if any(seg in ("", ".", "..") for seg in parts):
+        raise ValueError(f"non-canonical path (empty or '.'/'..' segment): {p!r}")
+    if p != posixpath.normpath(p):
+        raise ValueError(
+            f"non-canonical path (differs from posixpath.normpath): {p!r}"
+        )
+    return p
+
+
+def check_no_symlink_escape(root_dir: Path, relpath: str) -> None:
+    """Ensure no component of relpath under root_dir is a symlink and target stays within root_dir."""
+    validate_canonical_relpath(relpath)
+    real_root = os.path.realpath(str(root_dir))
+    parts = relpath.split("/")
+    for i in range(1, len(parts) + 1):
+        prefix = os.path.join(real_root, *parts[:i])
+        if os.path.islink(prefix):
+            rel_prefix = "/".join(parts[:i])
+            raise ValueError(
+                f"symlink component forbidden under kernel_dir: '{rel_prefix}' -> {os.readlink(prefix)!r}"
+            )
+    real_target = os.path.realpath(os.path.join(real_root, relpath))
+    try:
+        common = os.path.commonpath([real_root, real_target])
+    except ValueError as exc:
+        raise ValueError(
+            f"path escapes kernel_dir: '{relpath}' resolves to {real_target!r}"
+        ) from exc
+    if common != real_root or real_target == real_root:
+        raise ValueError(
+            f"path escapes kernel_dir: '{relpath}' resolves to {real_target!r} outside {real_root!r}"
+        )
+
+
+def _kconfig_indent(s: str) -> int:
+    col = 0
+    for ch in s:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col = (col // 8 + 1) * 8
+        else:
+            break
+    return col
 
 
 def split_lf_lines(s: str) -> List[str]:
@@ -100,10 +189,13 @@ def parse_diff_files_and_check_invariants(
     forbid_m_prefixes: List[str] = invariants.get("forbid_m_module_prefixes", [])
 
     def check_touched_pair(fa: str, fb: str) -> None:
+        for side, path_val in (("a", fa), ("b", fb)):
+            try:
+                validate_canonical_relpath(path_val)
+            except ValueError as exc:
+                errors.append(f"{pid}: unsafe path '{side}/{path_val}': {exc}")
         if fa != fb:
             errors.append(f"{pid}: rename/mismatch forbidden: {fa} -> {fb}")
-        if fa.startswith("/") or ".." in Path(fa).parts:
-            errors.append(f"{pid}: unsafe path: {fa}")
         touched.append(fa)
 
         if fa in forbid_files:
@@ -141,6 +233,9 @@ def parse_diff_files_and_check_invariants(
     rem_old = 0
     rem_new = 0
     allow_no_newline = False
+    in_kconfig_help = False
+    kconfig_help_hdr_indent = -1
+    kconfig_help_body_indent = -1
 
     for line in split_lf_lines(diff_body):
         if rem_old > 0 or rem_new > 0:
@@ -162,6 +257,9 @@ def parse_diff_files_and_check_invariants(
                     rem_old -= 1
                     rem_new -= 1
                     allow_no_newline = True
+                in_kconfig_help = False
+                kconfig_help_hdr_indent = -1
+                kconfig_help_body_indent = -1
                 continue
             if line.startswith("-"):
                 if rem_old <= 0:
@@ -173,6 +271,9 @@ def parse_diff_files_and_check_invariants(
                 else:
                     rem_old -= 1
                     allow_no_newline = True
+                in_kconfig_help = False
+                kconfig_help_hdr_indent = -1
+                kconfig_help_body_indent = -1
             elif line.startswith("+"):
                 if rem_new <= 0:
                     errors.append(
@@ -190,6 +291,9 @@ def parse_diff_files_and_check_invariants(
                 allow_no_newline = False
                 rem_old = 0
                 rem_new = 0
+                in_kconfig_help = False
+                kconfig_help_hdr_indent = -1
+                kconfig_help_body_indent = -1
                 continue
 
             if forbid_export and "EXPORT_SYMBOL" in line:
@@ -200,14 +304,40 @@ def parse_diff_files_and_check_invariants(
                 errors.append(
                     f"{pid}: Makefile SUBLEVEL change forbidden: {line.strip()}"
                 )
-            if cur_fa == "net/ipv4/Makefile" and "CONFIG_TCP_CONG_BBR)" in line:
+            if cur_fa == "net/ipv4/Makefile" and MAKEFILE_BBR_RE.search(line[1:]):
                 errors.append(
-                    f"{pid}: must not modify existing TCP_CONG_BBR line: {line.strip()}"
+                    f"{pid}: must not modify existing CONFIG_TCP_CONG_BBR line: {line.strip()}"
                 )
-            if cur_fa == "net/ipv4/Kconfig" and re.match(r"^[+-]\s*config\s+TCP_CONG_BBR\b", line):
-                errors.append(
-                    f"{pid}: must not modify existing config TCP_CONG_BBR: {line.strip()}"
-                )
+            if cur_fa == "net/ipv4/Kconfig":
+                body = line[1:]
+                if line.startswith("+"):
+                    if in_kconfig_help:
+                        if body.strip():
+                            ind = _kconfig_indent(body)
+                            if kconfig_help_body_indent < 0:
+                                if ind < kconfig_help_hdr_indent or ind == 0:
+                                    in_kconfig_help = False
+                                    kconfig_help_hdr_indent = -1
+                                    kconfig_help_body_indent = -1
+                                else:
+                                    kconfig_help_body_indent = ind
+                            elif ind < kconfig_help_body_indent or ind == 0:
+                                in_kconfig_help = False
+                                kconfig_help_hdr_indent = -1
+                                kconfig_help_body_indent = -1
+                    if not in_kconfig_help and KCONFIG_HELP_START_RE.match(body):
+                        in_kconfig_help = True
+                        kconfig_help_hdr_indent = _kconfig_indent(body)
+                        kconfig_help_body_indent = -1
+                if KCONFIG_BBR_TOKEN_RE.search(body):
+                    if (
+                        line.startswith("-")
+                        or not in_kconfig_help
+                        or KCONFIG_BBR_DIRECTIVE_RE.match(line)
+                    ):
+                        errors.append(
+                            f"{pid}: must not modify existing config TCP_CONG_BBR: {line.strip()}"
+                        )
             continue
 
         # Outside hunk (rem_old == 0 and rem_new == 0): strict whitelist only, zero silent pass.
@@ -235,6 +365,9 @@ def parse_diff_files_and_check_invariants(
             saw_old = False
             saw_new = False
             saw_hunk = False
+            in_kconfig_help = False
+            kconfig_help_hdr_indent = -1
+            kconfig_help_body_indent = -1
             m = DIFF_GIT_RE.match(line)
             if not m:
                 errors.append(f"{pid}: malformed diff --git line: {line!r}")
@@ -262,6 +395,10 @@ def parse_diff_files_and_check_invariants(
         m_old = HEADER_OLD_RE.match(line)
         if m_old:
             old_p = m_old.group(1)
+            try:
+                validate_canonical_relpath(old_p)
+            except ValueError as exc:
+                errors.append(f"{pid} ({cur_fa}): unsafe '---' path: {exc}")
             if not in_section or saw_old or saw_new or saw_hunk:
                 errors.append(
                     f"{pid} ({cur_fa}): unexpected/duplicate '---' header outside allowed position: {line!r}"
@@ -277,6 +414,10 @@ def parse_diff_files_and_check_invariants(
         m_new = HEADER_NEW_RE.match(line)
         if m_new:
             new_p = m_new.group(1)
+            try:
+                validate_canonical_relpath(new_p)
+            except ValueError as exc:
+                errors.append(f"{pid} ({cur_fb}): unsafe '+++' path: {exc}")
             if not in_section or not saw_old or saw_new or saw_hunk:
                 errors.append(
                     f"{pid} ({cur_fb}): unexpected/duplicate '+++' header outside allowed position: {line!r}"
@@ -306,6 +447,9 @@ def parse_diff_files_and_check_invariants(
                     saw_hunk = True
                 rem_old = h_old
                 rem_new = h_new
+                in_kconfig_help = False
+                kconfig_help_hdr_indent = -1
+                kconfig_help_body_indent = -1
             continue
 
         errors.append(
@@ -328,10 +472,19 @@ def parse_diff_files_and_check_invariants(
         )
 
     declared_files = patch_entry.get("files")
-    if declared_files is not None and set(touched) != set(declared_files):
-        errors.append(
-            f"{pid}: diff files {sorted(touched)} != manifest files {sorted(declared_files)}"
-        )
+    if declared_files is not None:
+        if not isinstance(declared_files, list):
+            errors.append(f"{pid}: manifest 'files' must be a list")
+        else:
+            for df in declared_files:
+                try:
+                    validate_canonical_relpath(df)
+                except ValueError as exc:
+                    errors.append(f"{pid}: manifest 'files' entry invalid: {exc}")
+            if set(touched) != set(declared_files):
+                errors.append(
+                    f"{pid}: diff files {sorted(touched)} != manifest files {sorted(declared_files)}"
+                )
 
     return touched, errors
 
@@ -408,7 +561,9 @@ def run_git_apply(target_dir: Path, patch_bytes: bytes, check_only: bool) -> Tup
 
 def copy_touched_subset(kernel_dir: Path, dst_dir: Path, rel_paths: Set[str]) -> List[str]:
     missing: List[str] = []
+    check_no_symlink_escape(kernel_dir, "Makefile")
     for rel in sorted(rel_paths):
+        check_no_symlink_escape(kernel_dir, rel)
         src = kernel_dir / rel
         if not src.is_file():
             missing.append(rel)
@@ -490,6 +645,11 @@ def main() -> int:
             )
             return 2
         kernel_dir = Path(args.kernel_dir).resolve()
+        try:
+            check_no_symlink_escape(kernel_dir, "Makefile")
+        except ValueError as exc:
+            print(f"ERROR: kernel-dir Makefile symlink/escape check failed: {exc}", file=sys.stderr)
+            return 1
         if not (kernel_dir / "Makefile").is_file():
             print(f"ERROR: kernel-dir missing Makefile: {kernel_dir}", file=sys.stderr)
             return 2
@@ -516,25 +676,65 @@ def main() -> int:
     group_counts: Dict[str, int] = {}
     bundle_lines: List[str] = []
 
-    # 1. Verify SHA-256 and static invariants for every patch
+    # 0. Validate manifest invariants path entries
+    for field in ("allow_headers", "forbid_files"):
+        for item in invariants.get(field, []):
+            try:
+                validate_canonical_relpath(item)
+            except ValueError as exc:
+                invariant_errors.append(f"invariants.{field}: {exc}")
+    for map_field in ("header_allowlist_by_patch_id", "kbuild_allowlist_by_patch_id"):
+        for map_pid, path_list in invariants.get(map_field, {}).items():
+            for item in path_list:
+                try:
+                    validate_canonical_relpath(item)
+                except ValueError as exc:
+                    invariant_errors.append(f"invariants.{map_field}[{map_pid}]: {exc}")
+
+    # 1. Verify canonical paths, SHA-256, and static invariants for every patch
     for entry in patches:
-        pfile = repo_root / entry["patch_file"]
+        eid = entry.get("id", "<unknown>")
+        declared_files = entry.get("files")
+        if declared_files is not None:
+            if not isinstance(declared_files, list):
+                invariant_errors.append(f"{eid}: manifest 'files' must be a list")
+            else:
+                for df in declared_files:
+                    try:
+                        validate_canonical_relpath(df)
+                    except ValueError as exc:
+                        invariant_errors.append(f"{eid}: manifest 'files' invalid: {exc}")
+
+        pfile_rel = entry.get("patch_file")
+        try:
+            validate_canonical_relpath(pfile_rel)
+        except ValueError as exc:
+            invariant_errors.append(f"{eid}: manifest 'patch_file' invalid: {exc}")
+            continue
+        if "patch" in entry and entry["patch"] is not None:
+            try:
+                validate_canonical_relpath(entry["patch"])
+            except ValueError as exc:
+                invariant_errors.append(f"{eid}: manifest 'patch' invalid: {exc}")
+                continue
+
+        pfile = repo_root / pfile_rel
         if not pfile.is_file():
-            sha_errors.append(f"{entry['id']}: missing patch file {entry['patch_file']}")
+            sha_errors.append(f"{eid}: missing patch file {pfile_rel}")
             continue
         actual_sha = sha256_file(pfile)
         if actual_sha != entry["patch_sha256"]:
             sha_errors.append(
-                f"{entry['id']}: SHA-256 mismatch (got {actual_sha}, expected {entry['patch_sha256']})"
+                f"{eid}: SHA-256 mismatch (got {actual_sha}, expected {entry['patch_sha256']})"
             )
             continue
-        bundle_lines.append(f"{entry['id']}:{actual_sha}")
+        bundle_lines.append(f"{eid}:{actual_sha}")
         raw_bytes = pfile.read_bytes()
         try:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             invariant_errors.append(
-                f"{entry['id']} ({entry['patch_file']}): invalid UTF-8 encoding: {exc}"
+                f"{eid} ({pfile_rel}): invalid UTF-8 encoding: {exc}"
             )
             continue
         touched, errs = parse_diff_files_and_check_invariants(entry, text, invariants)
@@ -548,22 +748,39 @@ def main() -> int:
         group_counts[grp] = group_counts.get(grp, 0) + 1
         loaded_patches.append((entry, raw_bytes))
 
-    # 2. Verify SHA-256 for Tier 0 standalone C sources
+    # 2. Verify canonical paths and SHA-256 for Tier 0 standalone C sources
     for src_entry in tier0_sources:
+        sid = src_entry.get("id", "<unknown>")
+        src_path_ok = True
+        for req_key in ("source_file", "dest_relpath"):
+            try:
+                validate_canonical_relpath(src_entry.get(req_key))
+            except ValueError as exc:
+                invariant_errors.append(f"{sid}: manifest tier0_sources '{req_key}' invalid: {exc}")
+                if req_key == "source_file":
+                    src_path_ok = False
+        for opt_key in ("module_ko", "src", "dst", "dest", "target"):
+            if opt_key in src_entry and src_entry[opt_key] is not None:
+                try:
+                    validate_canonical_relpath(src_entry[opt_key])
+                except ValueError as exc:
+                    invariant_errors.append(f"{sid}: manifest tier0_sources '{opt_key}' invalid: {exc}")
+        if not src_path_ok:
+            continue
         sfile = repo_root / src_entry["source_file"]
         if not sfile.is_file():
-            sha_errors.append(f"{src_entry['id']}: missing source {src_entry['source_file']}")
+            sha_errors.append(f"{sid}: missing source {src_entry['source_file']}")
             continue
         actual_sha = sha256_file(sfile)
         if actual_sha != src_entry["sha256"]:
             sha_errors.append(
-                f"{src_entry['id']}: SHA-256 mismatch (got {actual_sha}, expected {src_entry['sha256']})"
+                f"{sid}: SHA-256 mismatch (got {actual_sha}, expected {src_entry['sha256']})"
             )
             continue
-        bundle_lines.append(f"{src_entry['id']}:{actual_sha}")
+        bundle_lines.append(f"{sid}:{actual_sha}")
 
     # 2b. Recompute & verify manifest bundle_sha256 (and bundle_sha8) over all verified artifacts
-    if not sha_errors:
+    if not sha_errors and not invariant_errors:
         computed_bundle_sha = hashlib.sha256(
             ("\n".join(bundle_lines) + "\n").encode("utf-8")
         ).hexdigest()
@@ -610,6 +827,22 @@ def main() -> int:
 
     assert kernel_dir is not None
 
+    # 2c. Symlink escape pre-check across all patch targets and tier0_sources destinations
+    symlink_errors: List[str] = []
+    target_paths_to_check: Set[str] = set(all_touched_files)
+    target_paths_to_check.add("Makefile")
+    for src_entry in tier0_sources:
+        target_paths_to_check.add(src_entry["dest_relpath"])
+    for rel in sorted(target_paths_to_check):
+        try:
+            check_no_symlink_escape(kernel_dir, rel)
+        except ValueError as exc:
+            symlink_errors.append(f"kernel_dir target '{rel}': {exc}")
+    if symlink_errors:
+        for e in symlink_errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
     # 3. Verify sequential 0-reject / 0-fuzz apply
     apply_failures: List[str] = []
     applied_count = 0
@@ -652,6 +885,11 @@ def main() -> int:
 
         if not apply_failures:
             for src_entry in tier0_sources:
+                try:
+                    check_no_symlink_escape(kernel_dir, src_entry["dest_relpath"])
+                except ValueError as exc:
+                    apply_failures.append(f"{src_entry['id']}: {exc}")
+                    break
                 sfile = repo_root / src_entry["source_file"]
                 dfile = kernel_dir / src_entry["dest_relpath"]
                 dfile.parent.mkdir(parents=True, exist_ok=True)
