@@ -1,6 +1,27 @@
 {
   "previous": [
     {
+      "revision": 9,
+      "files": {
+        "dw-cn.srs": {
+          "size": 427386,
+          "sha256": "f71eff190932d753df89f23de46206d360eb9d65a85ccc58afa6a161e6ba307b"
+        },
+        "dw-cnip.srs": {
+          "size": 38706,
+          "sha256": "3a689089ae39e679aae0e3048ebc69e67ae347b682325442d32a0eb1e0faefee"
+        },
+        "dw-proxy.srs": {
+          "size": 155494,
+          "sha256": "02215c107546e28179f0fc8f04e6f849c3d7d368ac0f7c9ceb36c4b010fd8ba3"
+        },
+        "ls-cn.srs": {
+          "size": 20088,
+          "sha256": "5ccbfdd14330e96587e042591631b5a9e7f004ab7a972fb310edf02a655c94e3"
+        }
+      }
+    },
+    {
       "revision": 8,
       "files": {
         "dw-cn.srs": {
