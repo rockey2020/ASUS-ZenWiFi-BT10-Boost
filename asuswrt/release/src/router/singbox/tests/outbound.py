@@ -103,6 +103,24 @@ def test(root, binary):
                 if is_native_udp_hop(udp_out):
                     udp_out["routing_mark"] = 65536
                 expected.append(udp_out)
+        out_mux = isinstance(out.get("multiplex"), dict) and out["multiplex"].get("enabled") is True
+        via_mux = bool(via and isinstance(via.get("multiplex"), dict) and via["multiplex"].get("enabled") is True)
+        if out_mux or via_mux:
+            dns_out = {k: v for k, v in json.loads(json.dumps(out)).items() if k != "multiplex"}
+            dns_out["tag"] = "proxy-dns"
+            dns_out["domain_resolver"] = "entry"
+            if via:
+                if via_mux:
+                    dns_out["detour"] = "relay-dns"
+                    dns_via = {k: v for k, v in json.loads(json.dumps(via)).items() if k not in ("multiplex", "routing_mark")}
+                    dns_via["tag"] = "relay-dns"
+                    dns_via["domain_resolver"] = "entry"
+                    expected.extend([dns_out, dns_via])
+                else:
+                    dns_out["detour"] = "relay"
+                    expected.append(dns_out)
+            else:
+                expected.append(dns_out)
         assert config["outbounds"] == expected, (config["outbounds"], expected)
         assert config["dns"]["final"] == "adguard" and len(config["dns"]["servers"]) == 2
         assert request("share", target="outbound")["node"] == out

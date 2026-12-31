@@ -2069,8 +2069,11 @@ static __attribute__((noinline, unused)) void bt10_tier0_tune_lowjitter(void)
 		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_notsent_lowat", "131072\n" },
 		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0\n" },
 		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_thin_linear_timeouts", "1\n" },
-		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/rmem_max", "2097152\n" },
-		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/wmem_max", "2097152\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/rmem_max", "4194304\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/wmem_max", "4194304\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_rmem", "4096 131072 4194304\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_wmem", "4096 65536 4194304\n" },
+		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_mtu_probing", "1\n" },
 	};
 	size_t i;
 

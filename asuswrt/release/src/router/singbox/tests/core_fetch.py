@@ -20,7 +20,8 @@ import threading
 CORE = Path(__file__).resolve().parents[1]/"core"
 HOST = "cdn.jsdelivr.net"
 BASE = "/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/"
-API = BASE + "latest.json"
+API = BASE + "latest-neon.json"
+LEGACY_API = BASE + "latest.json"
 ADDRESSES = {"104.16.179.112:443", "104.16.180.112:443"}
 # The bootstrap test records libcurl's chosen numeric address before routing
 # the socket to our TLS server. The normal test only maps the transport.
@@ -68,15 +69,16 @@ int main(int argc, char **argv) {
     if (argc<=2) {
         if (argc==2) bootstrap=atoi(argv[1]);
         int rc=core_latest(&a,bootstrap);
-        printf("%d %s %s %lu %s",rc,a.version,a.digest,a.size,a.program);
+        printf("%d %s %u %s %lu %s",rc,a.version,a.build,a.digest,a.size,a.program);
     } else {
-        if (argc!=7) return 1;
+        if (argc!=8) return 1;
         bootstrap=atoi(argv[1]);
         strncpy(a.version,argv[2],sizeof(a.version)-1);
-        strncpy(a.digest,argv[3],sizeof(a.digest)-1);
-        a.size=strtoul(argv[4],NULL,10);
-        strncpy(a.program,argv[5],sizeof(a.program)-1);
-        int fd=open(argv[6],O_CREAT|O_WRONLY,0600);
+        a.build=(unsigned int)strtoul(argv[3],NULL,10);
+        strncpy(a.digest,argv[4],sizeof(a.digest)-1);
+        a.size=strtoul(argv[5],NULL,10);
+        strncpy(a.program,argv[6],sizeof(a.program)-1);
+        int fd=open(argv[7],O_CREAT|O_WRONLY,0600);
         if (fd<0) return 2;
         int rc=bootstrap ? core_bootstrap(&a,fd,progress) : core_fetch(&a,fd,progress);
         if (close(fd) || (rc==0)!=(percent==100)) abort();
@@ -158,20 +160,20 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
                         capture_output=True, env=env, timeout=90, text=True)
         assert result.returncode == 0 and result.stdout == expected, (result, seen)
         # No other host or redirect is permitted, even when TLS fails.
-        assert len(names) <= 1 and all(name == HOST for name in names), names
+        assert len(names) <= 2 and all(name == HOST for name in names), names
         assert all(host == HOST for host, path in seen), seen
         return result.stderr.splitlines()
 
     def meta(doc, success=False):
         body = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
         replies[API] = 200, body, None, True
-        run(f"0 {version} {digest} {size} {program}" if success else "-2   0 ")
+        run(f"0 {version} {build} {digest} {size} {program}" if success else "-2  0  0 ")
         assert seen == [(HOST, API)]
 
-    def fetch(rc=0, mode=0, tag=None, sha=None, length=None):
+    def fetch(rc=0, mode=0, tag=None, sha=None, length=None, rev=None):
         dst.unlink(missing_ok=True)
-        return run(str(rc), str(mode), tag or version, sha or digest,
-                   str(size if length is None else length), program, dst)
+        return run(str(rc), str(mode), tag or version, str(build if rev is None else rev),
+                   sha or digest, str(size if length is None else length), program, dst)
 
     def download():
         replies[path] = 200, blob, None, True
@@ -184,24 +186,26 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
             if mode == 3:
                 assert len(ips) == 2 and set(ips) == ADDRESSES, ips
 
-    version = "1.14.10"
+    version = "1.14.13"
+    build = 1
     payload = os.urandom(64000)
     blob = lzma.compress(payload, check=lzma.CHECK_CRC32)
     size = len(blob)
     digest = hashlib.sha256(blob).hexdigest()
     program = hashlib.sha256(payload).hexdigest()
-    path = BASE + f"sing-box-{version}-linux-armv7.xz"
-    doc = dict(version=version, size=size, sha256=digest, program_sha256=program,
+    path = BASE + f"sing-box-{version}-bt10.{build}-linux-armv7.xz"
+    doc = dict(version=version, build=build, size=size, sha256=digest, program_sha256=program,
                arch="linux-armv7", format="xz")
     meta(doc, True)
-    ips = run(f"0 {version} {digest} {size} {program}", "1")
+    ips = run(f"0 {version} {build} {digest} {size} {program}", "1")
     assert len(ips) == 1 and ips[0] in ADDRESSES and seen == [(HOST, API)]
-    assert run("-1   0 ", "2") == [] and not seen and not names
+    assert run("-1  0  0 ", "2") == [] and not seen and not names
     print("PASS DNS-free manifest fetch and blocked resolver fallback during bootstrap")
     meta(json.dumps(doc).encode().ljust(2048), True)
     for field in doc:
         meta({k: v for k, v in doc.items() if k != field})
-    for wrong in [dict(version="1.14.10-rc.1"), dict(version="1.14.10\0"), dict(version="v1.14.10"),
+    for wrong in [dict(version="1.14.12-rc.1"), dict(version="1.14.12\0"), dict(version="v1.14.12"),
+                  dict(build=0), dict(build=-1), dict(build=1000000), dict(build="1"), dict(build=True),
                   dict(arch="linux-arm64"), dict(format="tar.gz"), dict(size=0), dict(size=-1),
                   dict(size=20*1024*1024+1), dict(size=str(size)), dict(size=True), dict(url="https://example.org"),
                   dict(sha256=None), dict(sha256="g"*64), dict(sha256=digest+"\0"),
@@ -209,9 +213,36 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
         meta(dict(doc, **wrong))
     for wrong in (b"{", b"x"*2049, json.dumps(doc).encode()+b"{}", json.dumps(doc).encode()+b"\0"):
         meta(wrong)
-    print("PASS jsDelivr stable ARMv7 XZ metadata, both SHA-256 fields, size and schema validation")
+    print("PASS jsDelivr stable ARMv7 NEON XZ metadata (7 fields + build), both SHA-256 fields, size and schema validation")
+
+    # Clean HTTP 404 on latest-neon.json falls back to 6-field latest.json (build=0);
+    # HTTP 500 or malformed 200 on latest-neon.json MUST NOT fall back!
+    legacy_doc = {k: v for k, v in doc.items() if k != "build"}
+    replies[API] = 404, b"Not Found", None, True
+    replies[LEGACY_API] = 200, json.dumps(legacy_doc).encode(), None, True
+    run(f"0 {version} 0 {digest} {size} {program}")
+    assert seen == [(HOST, API), (HOST, LEGACY_API)]
+    # 7-field JSON served on legacy latest.json must be rejected (-2)
+    replies[LEGACY_API] = 200, json.dumps(doc).encode(), None, True
+    run("-2  0  0 ")
+    assert seen == [(HOST, API), (HOST, LEGACY_API)]
+    # HTTP 500 on latest-neon.json must NOT fall back to latest.json
+    replies[API] = 500, b"Internal Error", None, True
+    replies[LEGACY_API] = 200, json.dumps(legacy_doc).encode(), None, True
+    run("-1  0  0 ")
+    assert seen == [(HOST, API)]
+    # Malformed HTTP 200 on latest-neon.json must NOT fall back to latest.json
+    replies[API] = 200, b"{", None, True
+    run("-2  0  0 ")
+    assert seen == [(HOST, API)]
+    replies[API] = 200, json.dumps(doc).encode(), None, True
+    print("PASS latest-neon.json clean HTTP 404 fallback to 6-field latest.json (build=0); 5xx/malformed never fall back")
 
     download()
+    legacy_path = BASE + f"sing-box-{version}-linux-armv7.xz"
+    replies[legacy_path] = 200, blob, None, True
+    fetch(0, mode=0, rev=0)
+    assert seen == [(HOST, legacy_path)] and dst.read_bytes() == blob
     assert fetch(-1, 2) == [] and not seen and not names  # No lookup on bootstrap cache miss.
     print("PASS only cdn.jsdelivr.net, normal and DNS-free TLS, both bootstrap IPs, resolver miss blocked")
 
@@ -221,13 +252,15 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
     for bad in (0, 20*1024*1024+1):
         fetch(-2, length=bad)
         assert not seen
+    fetch(-2, rev=1000000)
+    assert not seen
     for code, location in [(301, "/other"), (302, "https://github.com/"), (303, "http://"+HOST+"/"),
                            (307, "https://"+HOST+"/other"), (308, "https://example.org/")]:
         replies[path] = replies[API] = code, b"redirect", location, True
         for mode in (0, 1):
             fetch(-1, mode)
             assert seen == [(HOST, path)] and not dst.stat().st_size
-        run("-1   0 ")
+        run("-1  0  0 ")
         assert seen == [(HOST, API)]
     print("PASS invalid versions and redirects blocked for both metadata and executable")
 
@@ -243,13 +276,15 @@ with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(("127.0.0.1", 
 
     if len(sys.argv) == 3:
         raw, blob = (Path(arg).read_bytes() for arg in sys.argv[1:])
-        version = json.loads(raw)["version"]
+        parsed = json.loads(raw)
+        version = parsed["version"]
+        build = parsed["build"]
         size, digest = len(blob), hashlib.sha256(blob).hexdigest()
         program = hashlib.sha256(lzma.decompress(blob)).hexdigest()
         meta(raw, True)
-        path = BASE + f"sing-box-{version}-linux-armv7.xz"
+        path = BASE + f"sing-box-{version}-bt10.{build}-linux-armv7.xz"
         download()
-        print("PASS replayed jsDelivr manifest and XZ", version, size, digest, program)
+        print("PASS replayed jsDelivr NEON manifest and XZ", version, build, size, digest, program)
     replies[path] = 200, blob, None, True
     certificate("wrong.example.org")
     trust.write_bytes(cert.read_bytes())

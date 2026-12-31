@@ -33,8 +33,7 @@ for program in iptables ip6tables; do
         parse_rule "$program" -t mangle -A BT10_SB_TP ! -d 2000::/3 -j RETURN
         parse_rule "$program" -t mangle -A BT10_SB_TP -s fe80::/10 -j RETURN
     else
-        parse_rule "$program" -t mangle -A BT10_SB_TP -m addrtype --dst-type LOCAL -j RETURN
-        parse_rule "$program" -t mangle -A BT10_SB_TP -m addrtype --dst-type BROADCAST,MULTICAST -j RETURN
+        parse_rule "$program" -t mangle -A BT10_SB_TP -m addrtype --dst-type LOCAL,BROADCAST,MULTICAST -j RETURN
         parse_rule "$program" -t mangle -A BT10_SB_TP -d 192.168.0.0/16 -j RETURN
     fi
     parse_rule "$program" -t mangle -A BT10_SB_TP -p tcp -m multiport --dports 53,853 -j RETURN
@@ -80,5 +79,5 @@ for program in iptables ip6tables; do
     parse_rule "$program" -A BT10_SB_IN -p udp --dport 17890 -j DROP
     parse_rule "$program" -I INPUT -j BT10_SB_IN
 
-    echo "PASS $program BT10_SB_TP (zero-CONNMARK TPROXY+BROADCAST,MULTICAST), BT10_SB_QOS (CLASSIFY 0:7), BT10_SB_OUT (POSTROUTING DSCP CS4), BT10_SB_IN syntax"
+    echo "PASS $program BT10_SB_TP (zero-CONNMARK TPROXY+LOCAL,BROADCAST,MULTICAST), BT10_SB_QOS (CLASSIFY 0:7), BT10_SB_OUT (POSTROUTING DSCP CS4), BT10_SB_IN syntax"
 done

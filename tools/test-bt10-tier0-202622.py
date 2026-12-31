@@ -875,13 +875,15 @@ def test_r2_kabi_probe_sha_and_build_script(work: Path):
 
     # Assert P2-R2-2 structural invariants in bt10-fast-build.sh
     idx_verify = script_text.index("--verify-manifest-only")
-    idx_cache_check = script_text.index('[[ "$(cat "$KERNEL_WORK/.kernel-build.key"')
+    idx_cache_check = script_text.index('.kernel-build.key 2>/dev/null')
     assert idx_verify < idx_cache_check, "--verify-manifest-only must run BEFORE kernel cache hit check"
 
+    kabi_sub_m = re.search(r"^KABI_SUBDIR=(.*)$", script_text, re.M)
     kabi_obj_m = re.search(r"^KABI_BASE_OBJ=(.*)$", script_text, re.M)
     kern_key_m = re.search(r"^KERNEL_CACHE_KEY=(.*)$", script_text, re.M)
     assert kabi_obj_m and kern_key_m
-    for label, expr in (("KABI_BASE_OBJ", kabi_obj_m.group(1)), ("KERNEL_CACHE_KEY", kern_key_m.group(1))):
+    kabi_expr = kabi_obj_m.group(1) + (" " + kabi_sub_m.group(1) if kabi_sub_m else "")
+    for label, expr in (("KABI_BASE_OBJ", kabi_expr), ("KERNEL_CACHE_KEY", kern_key_m.group(1))):
         for tok in ("MANIFEST_SHA", "BASELINE_SHA:0:16", "TC_SHA:0:12", "KABI_PROBE_SHA:0:16"):
             assert tok in expr, f"{label} missing {tok}: {expr}"
 

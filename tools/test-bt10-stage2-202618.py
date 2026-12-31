@@ -1299,15 +1299,22 @@ def test_m5(work: Path, modes):
     assert "CPU_SET(1, &mask);" in sb and "CPU_SET(3, &mask);" in sb and "CPU_SET(0, &mask);" not in sb and "CPU_SET(2, &mask);" not in sb
     assert "setpriority(PRIO_PROCESS, 0, 2)" in sb
 
-    # Verify bt10_adguard.c unpinned + nice 0 + GOMAXPROCS=2 + GOMEMLIMIT=192MiB + cache_optimistic + updated AdGuardHome.yaml
+    # Verify bt10_adguard.c CPU 0x5 (0+2) + NOFILE=4096 + nice 0 + GOMAXPROCS=2 + GOMEMLIMIT=192MiB + cache_optimistic + updated AdGuardHome.yaml
     agh = (RC / "bt10_adguard.c").read_text(encoding="utf-8", errors="ignore")
     assert 'setenv("GOMAXPROCS", "2", 1)' in agh
     assert 'setenv("GOMEMLIMIT", "192MiB", 1)' in agh
-    assert "CPU_SET(" not in agh and "sched_setaffinity" not in agh and "setpriority(" not in agh
+    assert "CPU_SET(0, &mask);" in agh and "CPU_SET(2, &mask);" in agh and "sched_setaffinity" in agh
+    assert "CPU_SET(1, &mask);" not in agh and "CPU_SET(3, &mask);" not in agh
+    assert "RLIMIT_NOFILE" in agh and "setpriority(PRIO_PROCESS, 0, 2)" in agh
     assert "cache_optimistic: true" in agh
     static_yaml = (ADGUARD / "AdGuardHome.yaml").read_text(encoding="utf-8")
     assert "upstream_mode: parallel" in static_yaml
     assert "cache_optimistic: true" in static_yaml
+    assert "cache_size: 16777216" in static_yaml
+    assert "cache_ttl_min: 0" in static_yaml
+    assert "cache_ttl_max: 86400" in static_yaml
+    assert "upstream_timeout: 4s" in static_yaml
+    assert "interval: 24h" in static_yaml
     assert "edns_client_subnet:" in static_yaml
 
     # Create synthetic SRS fixtures & fuzz corpus
@@ -1511,12 +1518,15 @@ def test_m5(work: Path, modes):
 
 #define SB_RUNTIME "."
 #define SB_CONFIG "sb_config.json"
+#define SB_IPSET_CONF "./ipset.conf"
 #define SB_TRANSPARENT 2
 #define SB_MIXED 1
 #define SB_TRANSPARENT_PORT 17890
 #define SB_BYPASS_MAX 16
 #define SB_IPSET_BIN "{mock_ipset}"
 struct sb_bypass {{ int count; unsigned char mac[SB_BYPASS_MAX][6]; }};
+static int g_agh_enabled = 1;
+static int bt10_adguard_enabled(void) {{ return g_agh_enabled; }}
 
 static int g_eval_n;
 static char g_eval_log[32][160];
@@ -1899,13 +1909,18 @@ int main(void) {{
         "{{\\"rule_set\\":\\"CN\\",\\"action\\":\\"route\\",\\"outbound\\":\\"direct\\"}}],\\"final\\":\\"proxy\\"}}}}");
     sb_ipset_prepare(&s);
     assert(s.ipset_flags == 0);
-    /* Empty "inbound": [] on domain -> proxy MUST apply to TPROXY and disable bypass */
+    /* Empty "inbound": [] on domain -> proxy applies to TPROXY: with AGH enabled uses pxdom4/6;
+     * with AGH disabled falls back to full TPROXY (ipset_flags == 0). */
     write_text(SB_CONFIG,
         "{{\\"route\\":{{\\"rule_set\\":[{{\\"tag\\":\\"CN\\",\\"type\\":\\"local\\",\\"format\\":\\"binary\\",\\"path\\":\\"{srs_dir}/cn_small.srs\\"}}],"
         "\\"rules\\":[{{\\"inbound\\":[],\\"domain_suffix\\":[\\"force-proxy.cn\\"],\\"action\\":\\"route\\",\\"outbound\\":\\"proxy\\"}},"
         "{{\\"rule_set\\":\\"CN\\",\\"action\\":\\"route\\",\\"outbound\\":\\"direct\\"}}],\\"final\\":\\"proxy\\"}}}}");
+    g_agh_enabled = 0;
     sb_ipset_prepare(&s);
     assert(s.ipset_flags == 0);
+    g_agh_enabled = 1;
+    sb_ipset_prepare(&s);
+    assert(s.ipset_flags == (SB_IPSET_D4 | SB_IPSET_D6 | SB_IPSET_PXDOM4 | SB_IPSET_PXDOM6));
 
     /* PoC ③b (3B #1.3): bt10_singbox_reapply covers /tmp/mangle_rules and /tmp/mangle_rules_ipv6 */
     memset(&g_mock_live, 0, sizeof(g_mock_live));
@@ -1972,8 +1987,25 @@ int main(void) {{
         free(tp6);
     }}
 
-    /* Case C: ANY custom domain rule -> proxy disables direct bypass */
-    const char *dom_keys[] = {{"domain", "domain_suffix", "domain_keyword", "domain_regex", "geosite", NULL}};
+    /* Case C: Custom domain/domain_suffix -> proxy uses AGH pxdom4/6; non-AGH-expressible keys disable bypass */
+    const char *pxdom_keys[] = {{"domain", "domain_suffix", NULL}};
+    for (int i = 0; pxdom_keys[i]; i++) {{
+        char cfg[1024];
+        snprintf(cfg, sizeof(cfg),
+            "{{\\"route\\":{{\\"rule_set\\":[{{\\"tag\\":\\"CN\\",\\"type\\":\\"local\\",\\"format\\":\\"binary\\",\\"path\\":\\"{srs_dir}/cn_small.srs\\"}}],"
+            "\\"rules\\":[{{\\"%s\\":[\\"example.cn\\"],\\"action\\":\\"route\\",\\"outbound\\":\\"proxy\\"}},"
+            "{{\\"rule_set\\":\\"CN\\",\\"action\\":\\"route\\",\\"outbound\\":\\"direct\\"}}],\\"final\\":\\"proxy\\"}}}}",
+            pxdom_keys[i]);
+        write_text(SB_CONFIG, cfg);
+        g_agh_enabled = 1;
+        sb_ipset_prepare(&s);
+        assert(s.ipset_flags == (SB_IPSET_D4 | SB_IPSET_D6 | SB_IPSET_PXDOM4 | SB_IPSET_PXDOM6));
+        g_agh_enabled = 0;
+        sb_ipset_prepare(&s);
+        assert(s.ipset_flags == 0);
+    }}
+    g_agh_enabled = 1;
+    const char *dom_keys[] = {{"domain_keyword", "domain_regex", "geosite", NULL}};
     for (int i = 0; dom_keys[i]; i++) {{
         char cfg[1024];
         snprintf(cfg, sizeof(cfg),
@@ -2032,13 +2064,15 @@ int main(void) {{
     g_popen_text = "60:\\tfrom all iif br0 fwmark 0x8000000/0x8000000 lookup 17890\\n";
     assert(sb_policy(0) == 0);
 
-    /* Case H: sb_ipset_destroy_all destroys all 8 sets cleanly */
+    /* Case H: sb_ipset_destroy_all destroys all 10 sets cleanly (incl. pxdom4/6) */
     g_eval_n = 0;
     sb_ipset_destroy_all();
-    assert(g_eval_n == 8);
+    assert(g_eval_n == 10);
     assert(strstr(g_eval_log[0], "destroy bt10_sb_direct4"));
     assert(strstr(g_eval_log[3], "destroy bt10_sb_proxy6"));
-    assert(strstr(g_eval_log[7], "destroy bt10_sb_p6_tmp"));
+    assert(strstr(g_eval_log[4], "destroy bt10_sb_pxdom4"));
+    assert(strstr(g_eval_log[5], "destroy bt10_sb_pxdom6"));
+    assert(strstr(g_eval_log[9], "destroy bt10_sb_p6_tmp"));
 
     puts("PASS M5 sing-box SRS + PoCs 1..4 (SIGCHLD, /0 & /1+/1, pure-IP whitelist, ferror leak, reapply)");
     return 0;

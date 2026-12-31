@@ -23,6 +23,7 @@ SHELL = """
 function unload_body() {}
 const isSupport = () => false, isSwMode = mode => mode === 'RT', odmpid = '', usb_index = -1;
 const vpn_fusion_support = true, Guest_Network_naming = '', WebDav_support = false;
+var ui_lang = 'EN';
 let based_modelid = 'BT10', re_mode = '0', factory;
 function define(menu) { factory = menu; }
 function show_menu() {

@@ -1,3 +1,217 @@
+--- a/internal/home/dns.go
++++ b/internal/home/dns.go
+@@ -502,8 +502,6 @@
+ 		return fmt.Errorf("unable to start forwarding DNS server: Already running")
+ 	}
+ 
+-	globalContext.filters.EnableFilters(false)
+-
+ 	err = globalContext.clients.Start(ctx)
+ 	if err != nil {
+ 		return fmt.Errorf("starting clients container: %w", err)
+@@ -515,6 +513,7 @@
+ 	}
+ 
+ 	globalContext.filters.Start()
++	globalContext.filters.EnableFilters(true)
+ 	globalContext.stats.Start()
+ 
+ 	err = globalContext.queryLog.Start(ctx)
+--- a/internal/ipset/ipset_linux.go
++++ b/internal/ipset/ipset_linux.go
+@@ -259,20 +259,11 @@
+ // parseIpsetConfig parses the ipset configuration and stores ipsets.  It
+ // returns an error if the configuration can't be used.
+ func (m *manager) parseIpsetConfig(ctx context.Context, ipsetConf []string) (err error) {
+-	// The family doesn't seem to matter when we use a header query, so query
+-	// only the IPv4 one.
+-	//
+-	// TODO(a.garipov): Find out if this is a bug or a feature.
+-	all, err := m.ipv4Conn.listAll()
+-	if err != nil {
+-		// Don't wrap the error since it's informative enough as is.
+-		return err
+-	}
+-
++	// Probe only the ipsets referenced in ipsetConf via lightweight
++	// IPSET_CMD_HEADER queries instead of dumping all kernel ipsets via
++	// IPSET_CMD_LIST|NLM_F_DUMP (which can overflow netlink buffers on large
++	// sets such as bt10_sb_direct4/6).
+ 	currentlyKnown := map[string]props{}
+-	for _, p := range all {
+-		currentlyKnown[p.name] = p
+-	}
+ 
+ 	for i, confStr := range ipsetConf {
+ 		var hosts, ipsetNames []string
+@@ -340,22 +331,12 @@
+ 	for _, n := range names {
+ 		p, ok := currentlyKnown[n]
+ 		if !ok {
+-			return nil, fmt.Errorf("unknown ipset %q", n)
+-		}
+-
+-		if p.family != netfilter.ProtoIPv4 && p.family != netfilter.ProtoIPv6 {
+-			m.logger.DebugContext(
+-				ctx,
+-				"got unexpected ipset family while getting set properties",
+-				"set_name", p.name,
+-				"set_type", p.typeName,
+-				"set_family", p.family,
+-			)
+-
+ 			p, err = m.ipsetProps(n)
+ 			if err != nil {
+-				return nil, fmt.Errorf("%q %q making header query: %w", p.name, p.typeName, err)
++				return nil, fmt.Errorf("unknown ipset %q: %w", n, err)
+ 			}
++
++			currentlyKnown[n] = p
+ 		}
+ 
+ 		m.nameToIpset[n] = p
+--- a/internal/ipset/ipset_linux_internal_test.go
++++ b/internal/ipset/ipset_linux_internal_test.go
+@@ -28,6 +28,8 @@
+ 	ipv6Header  *ipset.HeaderPolicy
+ 	ipv6Entries *[]*ipset.Entry
+ 	sets        []props
++	headerCalls *[]string
++	listAllErr  *int
+ }
+ 
+ // type check
+@@ -54,13 +56,25 @@
+ }
+ 
+ // Header implements the [ipsetConn] interface for *fakeConn.
+-func (c *fakeConn) Header(_ string) (_ *ipset.HeaderPolicy, _ error) {
+-	return nil, nil
++func (c *fakeConn) Header(name string) (p *ipset.HeaderPolicy, err error) {
++	if c.headerCalls != nil {
++		*c.headerCalls = append(*c.headerCalls, name)
++	}
++	if strings.Contains(name, "ipv4") && c.ipv4Header != nil {
++		return c.ipv4Header, nil
++	}
++	if strings.Contains(name, "ipv6") && c.ipv6Header != nil {
++		return c.ipv6Header, nil
++	}
++	return nil, errors.Error("test: ipset not found")
+ }
+ 
+ // listAll implements the [ipsetConn] interface for *fakeConn.
+ func (c *fakeConn) listAll() (sets []props, err error) {
+-	return c.sets, nil
++	if c.listAllErr != nil {
++		*c.listAllErr++
++	}
++	return nil, errors.Error("test: listAll must not be called")
+ }
+ 
+ func TestManager_Add(t *testing.T) {
+@@ -71,6 +85,8 @@
+ 
+ 	var ipv4Entries []*ipset.Entry
+ 	var ipv6Entries []*ipset.Entry
++	var headerCalls []string
++	listAllCalls := 0
+ 
+ 	fakeDial := func(
+ 		pf netfilter.ProtoFamily,
+@@ -92,6 +108,8 @@
+ 				name:   "ipv6set",
+ 				family: netfilter.ProtoIPv6,
+ 			}},
++			headerCalls: &headerCalls,
++			listAllErr:  &listAllCalls,
+ 		}, nil
+ 	}
+ 
+@@ -101,6 +119,8 @@
+ 	}
+ 	m, err := newManagerWithDialer(testutil.ContextWithTimeout(t, testTimeout), conf, fakeDial)
+ 	require.NoError(t, err)
++	assert.Zero(t, listAllCalls)
++	assert.Equal(t, []string{"ipv4set", "ipv6set"}, headerCalls)
+ 
+ 	ip4 := net.IP{1, 2, 3, 4}
+ 	ip6 := net.IP{
+@@ -130,10 +150,74 @@
+ 	gotIP6 := ipv6Entries[0].IP.Value
+ 	assert.Equal(t, ip6, gotIP6)
+ 
++	// isPersistent must be false so timeout-bearing sets (e.g. bt10_sb_pxdom4/6)
++	// refresh entries on every DNS query / cache hit rather than skipping via addedIPs.
++	n, err = m.Add(testutil.ContextWithTimeout(t, testTimeout), "example.net", []net.IP{ip4}, nil)
++	require.NoError(t, err)
++	assert.Equal(t, 1, n)
++	assert.Len(t, ipv4Entries, 2)
++
+ 	err = m.Close()
+ 	assert.NoError(t, err)
+ }
+ 
++func TestManager_HeaderProbeOnlyAndMissingSet(t *testing.T) {
++	var headerCalls []string
++	listAllCalls := 0
++	var ipv4Entries []*ipset.Entry
++	var ipv6Entries []*ipset.Entry
++
++	mkDial := func(v4, v6 *ipset.HeaderPolicy) dialer {
++		return func(pf netfilter.ProtoFamily, conf *netlink.Config) (ipsetConn, error) {
++			return &fakeConn{
++				ipv4Header:  v4,
++				ipv4Entries: &ipv4Entries,
++				ipv6Header:  v6,
++				ipv6Entries: &ipv6Entries,
++				headerCalls: &headerCalls,
++				listAllErr:  &listAllCalls,
++			}, nil
++		}
++	}
++
++	v4Hdr := &ipset.HeaderPolicy{Family: ipset.NewUInt8Box(uint8(netfilter.ProtoIPv4))}
++	v6Hdr := &ipset.HeaderPolicy{Family: ipset.NewUInt8Box(uint8(netfilter.ProtoIPv6))}
++
++	conf := &Config{
++		Logger: slogutil.NewDiscardLogger(),
++		Lines: []string{
++			"a.example/ipv4_pxdom,ipv6_pxdom",
++			"b.example/ipv4_pxdom,ipv6_pxdom",
++		},
++	}
++	m, err := newManagerWithDialer(testutil.ContextWithTimeout(t, testTimeout), conf, mkDial(v4Hdr, v6Hdr))
++	require.NoError(t, err)
++	assert.Zero(t, listAllCalls)
++	assert.Equal(t, []string{"ipv4_pxdom", "ipv6_pxdom"}, headerCalls)
++	require.NoError(t, m.Close())
++
++	headerCalls = nil
++	confMissing := &Config{
++		Logger: slogutil.NewDiscardLogger(),
++		Lines:  []string{"a.example/nonexistent_set"},
++	}
++	_, err = newManagerWithDialer(testutil.ContextWithTimeout(t, testTimeout), confMissing, mkDial(v4Hdr, v6Hdr))
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "unknown ipset")
++	assert.Zero(t, listAllCalls)
++
++	headerCalls = nil
++	badHdr := &ipset.HeaderPolicy{Family: ipset.NewUInt8Box(uint8(netfilter.ProtoUnspec))}
++	confBadFam := &Config{
++		Logger: slogutil.NewDiscardLogger(),
++		Lines:  []string{"a.example/ipv4_bad"},
++	}
++	_, err = newManagerWithDialer(testutil.ContextWithTimeout(t, testTimeout), confBadFam, mkDial(badHdr, v6Hdr))
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "unexpected ipset family")
++	assert.Zero(t, listAllCalls)
++}
++
+ func BenchmarkManager_LookupHost(b *testing.B) {
+ 	propsLong := []props{{
+ 		name:   "example.com",
 --- a/internal/home/config.go
 +++ b/internal/home/config.go
 @@ -409,0 +410,3 @@ func parseConfig(
@@ -53,10 +267,12 @@
 +++ b/internal/dnsforward/http.go
 @@ -11,0 +12 @@
 +	"os"
-@@ -599,0 +601,17 @@ func (s *Server) handleSetConfig(w http.
+@@ -599,0 +601,36 @@ func (s *Server) handleSetConfig(w http.
 +	if os.Getenv("BT10_AGH_PROXY") == "1" {
 +		// Never allow the dashboard to bypass the dedicated sing-box forwards.
 +		s.serverLock.RLock()
++		curMinTTL := s.conf.CacheMinTTL
++		curMaxTTL := s.conf.CacheMaxTTL
 +		unsafe := (req.Upstreams != nil && !slices.Equal(*req.Upstreams, s.conf.UpstreamDNS)) ||
 +			(req.Bootstraps != nil && !slices.Equal(*req.Bootstraps, s.conf.BootstrapDNS)) ||
 +			(req.UpstreamsFile != nil && *req.UpstreamsFile != "") ||
@@ -64,14 +280,31 @@
 +			(req.LocalPTRUpstreams != nil && len(*req.LocalPTRUpstreams) != 0) ||
 +			(req.UsePrivateRDNS != nil && *req.UsePrivateRDNS) ||
 +			(req.EDNSCSEnabled != nil && *req.EDNSCSEnabled) ||
-+			(req.EDNSCSUseCustom != nil && *req.EDNSCSUseCustom)
++			(req.EDNSCSUseCustom != nil && *req.EDNSCSUseCustom) ||
++			(req.UpstreamMode != nil && *req.UpstreamMode != jsonUpstreamModeLoadBalance)
 +		s.serverLock.RUnlock()
 +		if unsafe {
 +			http.Error(w, "BT10: upstreams are managed by sing-box while the proxy is enabled", http.StatusConflict)
 +			return
 +		}
++		// Keep DNS cache TTL strictly below the 90000s pxdom ipset timeout
++		// and enforce effective effMin <= effMax symmetrically before setConfig.
++		if req.CacheMinTTL != nil || req.CacheMaxTTL != nil {
++			effMin := curMinTTL
++			effMax := curMaxTTL
++			if req.CacheMinTTL != nil {
++				effMin = *req.CacheMinTTL
++			}
++			if req.CacheMaxTTL != nil {
++				effMax = *req.CacheMaxTTL
++			}
++			if effMax == 0 || effMax > 86400 || effMin > 86400 || effMin > effMax {
++				http.Error(w, "BT10: cache_ttl_max must be 1..86400 and cache_ttl_min <= cache_ttl_max while the proxy is enabled", http.StatusConflict)
++				return
++			}
++		}
 +	}
-@@ -783,0 +802,12 @@ func (s *Server) handleTestUpstreamDNS(w
+@@ -783,0 +821,12 @@ func (s *Server) handleTestUpstreamDNS(w
 +	}
 +
 +	if os.Getenv("BT10_AGH_PROXY") == "1" {
@@ -178,3 +411,280 @@
 +	return err
 +}
 +
+--- a/internal/dnsforward/ipset.go
++++ b/internal/dnsforward/ipset.go
+@@ -71,6 +71,7 @@ func dctxIsFilled(dctx *dnsContext) (ok
+-	return dctx != nil &&
+-		dctx.responseFromUpstream &&
+-		dctx.proxyCtx != nil &&
+-		dctx.proxyCtx.Res != nil &&
+-		dctx.proxyCtx.Req != nil &&
+-		len(dctx.proxyCtx.Req.Question) > 0
++	return dctx != nil &&
++		(dctx.result == nil || !dctx.result.IsFiltered) &&
++		dctx.proxyCtx != nil &&
++		dctx.proxyCtx.Res != nil &&
++		dctx.proxyCtx.Res.Rcode == dns.RcodeSuccess &&
++		dctx.proxyCtx.Req != nil &&
++		len(dctx.proxyCtx.Req.Question) > 0
+@@ -88 +89,5 @@ func (h *ipsetHandler) skipIpsetProcessi
+-	return qtype != dns.TypeA && qtype != dns.TypeAAAA && qtype != dns.TypeANY
++	return qtype != dns.TypeA &&
++		qtype != dns.TypeAAAA &&
++		qtype != dns.TypeHTTPS &&
++		qtype != dns.TypeSVCB &&
++		qtype != dns.TypeANY
+@@ -91,31 +96,67 @@ func (h *ipsetHandler) skipIpsetProcessi
+-// ipFromRR returns an IP address from a DNS resource record.
+-func ipFromRR(rr dns.RR) (ip net.IP) {
+-	switch a := rr.(type) {
+-	case *dns.A:
+-		return a.A
+-	case *dns.AAAA:
+-		return a.AAAA
+-	default:
+-		return nil
+-	}
+-}
+-
+-// ipsFromAnswer returns IPv4 and IPv6 addresses from a DNS answer.
+-func ipsFromAnswer(ans []dns.RR) (ip4s, ip6s []net.IP) {
+-	for _, rr := range ans {
+-		ip := ipFromRR(rr)
+-		if ip == nil {
+-			continue
+-		}
+-
+-		if ip.To4() == nil {
+-			ip6s = append(ip6s, ip)
+-
+-			continue
+-		}
+-
+-		ip4s = append(ip4s, ip)
+-	}
+-
+-	return ip4s, ip6s
+-}
++// appendValidIP appends non-unspecified IPv4/IPv6 addresses to ip4s/ip6s.
++func appendValidIP(ip4s, ip6s []net.IP, ip net.IP) ([]net.IP, []net.IP) {
++	if ip == nil || ip.To16() == nil || ip.IsUnspecified() {
++		return ip4s, ip6s
++	}
++
++	if ip4 := ip.To4(); ip4 != nil {
++		if ip4.IsUnspecified() {
++			return ip4s, ip6s
++		}
++
++		return append(ip4s, ip4), ip6s
++	}
++
++	return ip4s, append(ip6s, ip.To16())
++}
++
++// appendSVCBHints extracts ipv4hint and ipv6hint records from SVCB/HTTPS values.
++func appendSVCBHints(ip4s, ip6s []net.IP, values []dns.SVCBKeyValue) ([]net.IP, []net.IP) {
++	for _, kv := range values {
++		switch hint := kv.(type) {
++		case *dns.SVCBIPv4Hint:
++			if hint == nil {
++				continue
++			}
++			for _, ip := range hint.Hint {
++				ip4s, ip6s = appendValidIP(ip4s, ip6s, ip)
++			}
++		case *dns.SVCBIPv6Hint:
++			if hint == nil {
++				continue
++			}
++			for _, ip := range hint.Hint {
++				ip4s, ip6s = appendValidIP(ip4s, ip6s, ip)
++			}
++		}
++	}
++
++	return ip4s, ip6s
++}
++
++// ipsFromAnswer returns non-unspecified IPv4 and IPv6 addresses from a DNS
++// answer, including HTTPS(65)/SVCB(64) ipv4hint and ipv6hint parameters.
++func ipsFromAnswer(ans []dns.RR) (ip4s, ip6s []net.IP) {
++	for _, rr := range ans {
++		switch a := rr.(type) {
++		case *dns.A:
++			if a != nil {
++				ip4s, ip6s = appendValidIP(ip4s, ip6s, a.A)
++			}
++		case *dns.AAAA:
++			if a != nil {
++				ip4s, ip6s = appendValidIP(ip4s, ip6s, a.AAAA)
++			}
++		case *dns.HTTPS:
++			if a != nil {
++				ip4s, ip6s = appendSVCBHints(ip4s, ip6s, a.Value)
++			}
++		case *dns.SVCB:
++			if a != nil {
++				ip4s, ip6s = appendSVCBHints(ip4s, ip6s, a.Value)
++			}
++		}
++	}
++
++	return ip4s, ip6s
++}
+@@ -142,0 +183,3 @@ func (h *ipsetHandler) process(
++	if len(ip4s) == 0 && len(ip6s) == 0 {
++		return resultCodeSuccess
++	}
+--- a/internal/dnsforward/ipset_internal_test.go
++++ b/internal/dnsforward/ipset_internal_test.go
+@@ -7,0 +8 @@ import (
++	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
+@@ -121,0 +123,131 @@ func TestIpsetCtx_process(t *testing.T)
++
++	t.Run("https_svcb_hints_and_unspecified_filter", func(t *testing.T) {
++		reqHTTPS := createTestMessageWithType("example.com", dns.TypeHTTPS)
++		respHTTPS := &dns.Msg{
++			Answer: []dns.RR{&dns.HTTPS{
++				SVCB: dns.SVCB{
++					Priority: 1,
++					Target:   ".",
++					Value: []dns.SVCBKeyValue{
++						&dns.SVCBIPv4Hint{Hint: []net.IP{net.IPv4zero, ip4}},
++						&dns.SVCBIPv6Hint{Hint: []net.IP{net.IPv6unspecified, ip6}},
++					},
++				},
++			}},
++		}
++		dctx := &dnsContext{
++			proxyCtx:             &proxy.DNSContext{Req: reqHTTPS, Res: respHTTPS},
++			responseFromUpstream: true,
++		}
++		m := &fakeIpsetMgr{}
++		ictx := &ipsetHandler{ipsetMgr: m, logger: testLogger}
++		rc := ictx.process(testutil.ContextWithTimeout(t, testTimeout), testLogger, dctx)
++		assert.Equal(t, resultCodeSuccess, rc)
++		assert.Equal(t, []net.IP{ip4}, m.ip4s)
++		assert.Equal(t, []net.IP{ip6}, m.ip6s)
++	})
++
++	t.Run("svcb_type64_hints", func(t *testing.T) {
++		reqSVCB := createTestMessageWithType("svc.example.com", dns.TypeSVCB)
++		respSVCB := &dns.Msg{
++			Answer: []dns.RR{&dns.SVCB{
++				Priority: 1,
++				Target:   ".",
++				Value: []dns.SVCBKeyValue{
++					&dns.SVCBIPv4Hint{Hint: []net.IP{ip4}},
++					&dns.SVCBIPv6Hint{Hint: []net.IP{ip6}},
++				},
++			}},
++		}
++		dctx := &dnsContext{
++			proxyCtx:             &proxy.DNSContext{Req: reqSVCB, Res: respSVCB},
++			responseFromUpstream: true,
++		}
++		m := &fakeIpsetMgr{}
++		ictx := &ipsetHandler{ipsetMgr: m, logger: testLogger}
++		rc := ictx.process(testutil.ContextWithTimeout(t, testTimeout), testLogger, dctx)
++		assert.Equal(t, resultCodeSuccess, rc)
++		assert.Equal(t, []net.IP{ip4}, m.ip4s)
++		assert.Equal(t, []net.IP{ip6}, m.ip6s)
++	})
++
++	t.Run("local_dnsrewrite_and_hosts", func(t *testing.T) {
++		dctx := &dnsContext{
++			proxyCtx:             &proxy.DNSContext{Req: req4, Res: resp4},
++			result:               &filtering.Result{Reason: filtering.RewrittenRule, IsFiltered: false},
++			responseFromUpstream: false,
++		}
++		m := &fakeIpsetMgr{}
++		ictx := &ipsetHandler{ipsetMgr: m, logger: testLogger}
++		rc := ictx.process(testutil.ContextWithTimeout(t, testTimeout), testLogger, dctx)
++		assert.Equal(t, resultCodeSuccess, rc)
++		assert.Equal(t, []net.IP{ip4}, m.ip4s)
++		assert.Empty(t, m.ip6s)
++	})
++
++	t.Run("filtered_block_skipped", func(t *testing.T) {
++		dctx := &dnsContext{
++			proxyCtx:             &proxy.DNSContext{Req: req4, Res: resp4},
++			result:               &filtering.Result{Reason: filtering.FilteredBlockList, IsFiltered: true},
++			responseFromUpstream: false,
++		}
++		m := &fakeIpsetMgr{}
++		ictx := &ipsetHandler{ipsetMgr: m, logger: testLogger}
++		rc := ictx.process(testutil.ContextWithTimeout(t, testTimeout), testLogger, dctx)
++		assert.Equal(t, resultCodeSuccess, rc)
++		assert.Empty(t, m.ip4s)
++		assert.Empty(t, m.ip6s)
++	})
++
++	t.Run("unspecified_only_ignored", func(t *testing.T) {
++		respZero := &dns.Msg{
++			Answer: []dns.RR{
++				&dns.A{A: net.IPv4zero},
++				&dns.AAAA{AAAA: net.IPv6unspecified},
++			},
++		}
++		dctx := &dnsContext{
++			proxyCtx:             &proxy.DNSContext{Req: req4, Res: respZero},
++			responseFromUpstream: false,
++		}
++		m := &fakeIpsetMgr{}
++		ictx := &ipsetHandler{ipsetMgr: m, logger: testLogger}
++		rc := ictx.process(testutil.ContextWithTimeout(t, testTimeout), testLogger, dctx)
++		assert.Equal(t, resultCodeSuccess, rc)
++		assert.Empty(t, m.ip4s)
++		assert.Empty(t, m.ip6s)
++	})
++
++	t.Run("typed_nil_and_malformed_ip_ignored", func(t *testing.T) {
++		reqHTTPS := createTestMessageWithType("nil.example.com", dns.TypeHTTPS)
++		respNil := &dns.Msg{
++			Answer: []dns.RR{
++				(*dns.A)(nil),
++				(*dns.AAAA)(nil),
++				(*dns.HTTPS)(nil),
++				(*dns.SVCB)(nil),
++				&dns.HTTPS{
++					SVCB: dns.SVCB{
++						Priority: 1,
++						Target:   ".",
++						Value: []dns.SVCBKeyValue{
++							(*dns.SVCBIPv4Hint)(nil),
++							(*dns.SVCBIPv6Hint)(nil),
++							&dns.SVCBIPv4Hint{Hint: []net.IP{nil, net.IP{1, 2, 3}, ip4}},
++							&dns.SVCBIPv6Hint{Hint: []net.IP{nil, net.IP{1, 2, 3, 4, 5}, ip6}},
++						},
++					},
++				},
++			},
++		}
++		dctx := &dnsContext{
++			proxyCtx:             &proxy.DNSContext{Req: reqHTTPS, Res: respNil},
++			responseFromUpstream: true,
++		}
++		m := &fakeIpsetMgr{}
++		ictx := &ipsetHandler{ipsetMgr: m, logger: testLogger}
++		rc := ictx.process(testutil.ContextWithTimeout(t, testTimeout), testLogger, dctx)
++		assert.Equal(t, resultCodeSuccess, rc)
++		assert.Equal(t, []net.IP{ip4}, m.ip4s)
++		assert.Equal(t, []net.IP{ip6}, m.ip6s)
++	})
+@@ -155 +287 @@ func TestIpsetCtx_SkipIpsetProcessing(t
+-		want: true,
++		want: false,
+@@ -163,0 +296,11 @@ func TestIpsetCtx_SkipIpsetProcessing(t
++	}, {
++		name: "filtered",
++		want: true,
++		dctx: &dnsContext{
++			proxyCtx: &proxy.DNSContext{
++				Req: req4,
++				Res: resp4,
++			},
++			result:               &filtering.Result{IsFiltered: true},
++			responseFromUpstream: false,
++		},

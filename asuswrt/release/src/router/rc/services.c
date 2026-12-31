@@ -1652,8 +1652,10 @@ void start_dnsmasq(void)
 	if (adguard) {
 		bt10_sync_wan_dns_file(0);
 		start_bt10_adguard();
-	} else
+	} else {
 		stop_bt10_adguard();
+		bt10_singbox_fallback_tproxy_if_pxdom();
+	}
 #endif
 #ifdef RTCONFIG_REDIRECT_DNAME
 	if (nvram_invmatch("redirect_dname", "0") && access_point_mode()) {
@@ -19857,9 +19859,14 @@ check_ddr_done:
 #ifdef BT10
 	else if (strcmp(script, "singbox") == 0)
 	{
-		if (action & RC_SERVICE_STOP) stop_bt10_singbox();
-		if (action & RC_SERVICE_START) start_bt10_singbox();
-		else if (action & RC_SERVICE_STOP) start_bt10_adguard();
+		if ((action & RC_SERVICE_STOP) && (action & RC_SERVICE_START))
+			restart_bt10_singbox();
+		else if (action & RC_SERVICE_START)
+			start_bt10_singbox();
+		else if (action & RC_SERVICE_STOP) {
+			stop_bt10_singbox();
+			start_bt10_adguard();
+		}
 	}
 	else if (strcmp(script, "sbcore") == 0)
 	{
@@ -19874,6 +19881,7 @@ check_ddr_done:
 	{
 		if (action & RC_SERVICE_STOP) stop_bt10_adguard();
 		if (action & RC_SERVICE_START) start_bt10_adguard();
+		else if (action & RC_SERVICE_STOP) bt10_singbox_fallback_tproxy_if_pxdom();
 	}
 #endif
 	else if (strcmp(script, "dnsmasq") == 0)

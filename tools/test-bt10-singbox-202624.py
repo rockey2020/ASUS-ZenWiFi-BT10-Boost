@@ -655,22 +655,25 @@ int main(void) {{
     ], check=True)
     sp.run([str(harness_bin)], check=True)
 
-    # Verify bt10_bhd.c has zero setpriority(+5) and lan.c has exact 5 sysctls + sing-box nice +2
+    # Verify bt10_bhd.c has zero setpriority(+5) and lan.c keeps forbidden sysctls out + sing-box nice +2
     assert "setpriority(" not in bhd_src
     lowj_slice = slice_between(lan_src, "bt10_tier0_tune_lowjitter(void)", "bt10_init_tier0_net(void)")
     assert "rmem_default" not in lowj_slice
+    assert "wmem_default" not in lowj_slice
     assert "tcp_autocorking" not in lowj_slice
-    for req_sysctl in ("tcp_notsent_lowat", "tcp_slow_start_after_idle", "tcp_thin_linear_timeouts", "rmem_max", "wmem_max"):
+    assert "tcp_fastopen" not in lowj_slice
+    for req_sysctl in ("tcp_notsent_lowat", "tcp_slow_start_after_idle", "tcp_thin_linear_timeouts",
+                       "rmem_max", "wmem_max", "tcp_rmem", "tcp_wmem", "tcp_mtu_probing"):
         assert req_sysctl in lowj_slice, req_sysctl
     nice_slice = slice_between(lan_src, "static int bt10_rt_target_nice(", "static long bt10_parse_positive_pid(")
     assert 'strcmp(comm, "sing-box") == 0' in nice_slice and "return 2;" in nice_slice
     assert "bt10-bhd" not in nice_slice and "smarthaul" not in nice_slice
-    print("PASS 3. lan.c strictly 5 sysctls + sing-box nice +2 + bt10-bhd/smarthaul nice 0")
+    print("PASS 3. lan.c 9 low-jitter sysctls (0 rmem_default/wmem_default/tcp_autocorking) + sing-box nice +2 + bt10-bhd/smarthaul nice 0")
 
 
 def test_version_kernel_epoch_and_xtables():
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver == "asus-2026.24", ver
+    assert ver in ("asus-2026.24", "asus-2026.25"), ver
     k_epoch = sp.check_output([
         "git", "-C", str(ROOT), "log", "-1", "--format=%ct", "HEAD", "--",
         "asuswrt/release/src-rt-5.04behnd.4916/kernel",

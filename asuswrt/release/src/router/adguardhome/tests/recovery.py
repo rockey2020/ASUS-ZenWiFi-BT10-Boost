@@ -138,7 +138,7 @@ int main(void) {
     typed = changed(b"ratelimit: 0", b"ratelimit: PRIVATE-MARKER")
     broken_url = changed(direct[0].encode(), b"https://")
     wrong_ttl = changed(b"cache_ttl_min: 0", b"cache_ttl_min: 120").replace(
-        b"cache_ttl_max: 0", b"cache_ttl_max: 30")
+        b"cache_ttl_max: 86400", b"cache_ttl_max: 30")
     truncated = original[:original.index(b"whitelist_filters:")]
     empty_dns = original[:original.index(b"\ndns:")] + b"\ndns: {}" + original[original.index(b"\nfiltering:"):]
     for bad in (*cases, typed, b"dns: {}\nclients: null\n", truncated, empty_dns,
@@ -148,7 +148,7 @@ int main(void) {
         with launch(warning="recovered from backup") as control:
             assert control("dns_info")["upstream_dns"] == direct
             assert control("filtering/status")["user_rules"] == rules
-            assert resolve(LOCAL, 53, False, "blocked.example.org") == "0.0.0.0"
+            wait_for(lambda: resolve(LOCAL, 53, False, "blocked.example.org") == "0.0.0.0")
             wait_for(primary.exists)
         assert damaged.read_bytes() == bad
         assert primary.read_bytes() == backup.read_bytes() == original

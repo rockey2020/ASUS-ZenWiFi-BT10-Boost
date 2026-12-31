@@ -17,8 +17,10 @@
 /* Only the small distribution branch is served. Release attachments are
  * not repository files, and the upstream gzip exceeds the CDN file limit. */
 #define RELEASE_BASE "https://cdn.jsdelivr.net/gh/rockey2020/ASUS-ZenWiFi-BT10-Boost@bt10-core/"
-#define RELEASE_API RELEASE_BASE "latest.json"
-#define FILE_NAME "sing-box-%s-linux-armv7.xz"
+#define RELEASE_API RELEASE_BASE "latest-neon.json"
+#define LEGACY_RELEASE_API RELEASE_BASE "latest.json"
+#define FILE_NAME "sing-box-%s-bt10.%u-linux-armv7.xz"
+#define LEGACY_FILE_NAME "sing-box-%s-linux-armv7.xz"
 #define META_LIMIT 2048
 #define ARCHIVE_LIMIT CORE_ARCHIVE_MAX
 
@@ -53,21 +55,30 @@ static const char *string(struct json_object *o, const char *name)
 	return p && strlen(p)==(size_t)json_object_get_string_len(v) ? p : "";
 }
 
-static int describe(struct json_object *release, struct core_asset *out)
+static int describe(struct json_object *release, struct core_asset *out, int legacy)
 {
 	const char *version=string(release,"version");
 	const char *digest=string(release,"sha256");
 	const char *program=string(release,"program_sha256");
 	struct json_object *size=field(release,"size",json_type_int);
+	struct json_object *build=legacy ? NULL : field(release,"build",json_type_int);
 	if (!valid_version(version) || !valid_digest(digest) || !valid_digest(program) ||
 	    !size || json_object_get_int64(size)<=0 || json_object_get_int64(size)>(int64_t)ARCHIVE_LIMIT ||
-	    strcmp(string(release,"arch"),"linux-armv7") || strcmp(string(release,"format"),"xz") ||
-	    json_object_object_length(release)!=6) return -2;
+	    strcmp(string(release,"arch"),"linux-armv7") || strcmp(string(release,"format"),"xz"))
+		return -2;
+	if (legacy) {
+		if (json_object_object_length(release)!=6) return -2;
+	} else {
+		if (!build || json_object_get_int64(build)<1 ||
+		    json_object_get_int64(build)>(int64_t)CORE_BUILD_MAX ||
+		    json_object_object_length(release)!=7) return -2;
+	}
 	struct core_asset a={0};
 	strcpy(a.version,version);
 	strcpy(a.digest,digest);
 	strcpy(a.program,program);
-	a.size=json_object_get_int(size);
+	a.size=(unsigned long)json_object_get_int64(size);
+	a.build=legacy ? 0U : (unsigned int)json_object_get_int64(build);
 	*out=a;
 	return 0;
 }
@@ -75,7 +86,8 @@ static int describe(struct json_object *release, struct core_asset *out)
 struct sink {
 	CURL *curl;
 	char *metadata;
-	int fd, invalid, percent;
+	int fd, invalid, percent, http_err;
+	long http_code;
 	size_t used, limit;
 	EVP_MD_CTX *sha;
 	void (*report)(int);
@@ -164,9 +176,12 @@ static int transfer(const char *url, struct sink *s, int bootstrap)
 
 	long code=0;
 	CURLcode err=curl_easy_perform(c);
+	if (curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code)==CURLE_OK)
+		s->http_code=code;
+	s->http_err=(err==CURLE_HTTP_RETURNED_ERROR);
 	if (err==CURLE_FILESIZE_EXCEEDED || err==CURLE_PARTIAL_FILE || s->invalid)
 		ret=-2;
-	else if (!err && !curl_easy_getinfo(c,CURLINFO_RESPONSE_CODE,&code) && code==200 && s->used)
+	else if (!err && s->http_code==200 && s->used)
 		ret=0;
 done:
 	if (c) curl_easy_cleanup(c);
@@ -180,14 +195,24 @@ int core_latest(struct core_asset *out, int bootstrap)
 	if (!out) return -2;
 	struct sink s={.limit=META_LIMIT,.metadata=malloc(META_LIMIT+1)};
 	if (!s.metadata) return -1;
+	int legacy=0;
 	int ret=transfer(RELEASE_API,&s,bootstrap);
+	/* Fall back to legacy latest.json ONLY on a clean HTTP 404 from latest-neon.json. */
+	if (ret==-1 && s.http_err && !s.invalid && s.http_code==404) {
+		s.used=0;
+		s.invalid=0;
+		s.http_code=0;
+		s.http_err=0;
+		legacy=1;
+		ret=transfer(LEGACY_RELEASE_API,&s,bootstrap);
+	}
 	if (!ret) {
 		s.metadata[s.used]=0;
 		struct json_tokener *tok=json_tokener_new_ex(16);
 		if (tok) {
 			json_tokener_set_flags(tok,JSON_TOKENER_STRICT);
 			struct json_object *o=json_tokener_parse_ex(tok,s.metadata,s.used+1);
-			ret=o && json_tokener_get_error(tok)==json_tokener_success ? describe(o,out) : -2;
+			ret=o && json_tokener_get_error(tok)==json_tokener_success ? describe(o,out,legacy) : -2;
 			if (o) json_object_put(o);
 			json_tokener_free(tok);
 		} else ret=-1;
@@ -199,11 +224,15 @@ int core_latest(struct core_asset *out, int bootstrap)
 static int fetch(const struct core_asset *a, int fd, void (*progress)(int), int bootstrap)
 {
 	if (!a || !memchr(a->version,0,sizeof(a->version)) || !valid_version(a->version) ||
-	    a->digest[64] || !valid_digest(a->digest) || !a->size || a->size>ARCHIVE_LIMIT) return -2;
+	    a->digest[64] || !valid_digest(a->digest) || !a->size || a->size>ARCHIVE_LIMIT ||
+	    a->build>CORE_BUILD_MAX) return -2;
 	struct stat st;
 	if (fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size || lseek(fd,0,SEEK_CUR)!=0) return -1;
-	char url[192];
-	snprintf(url,sizeof(url),RELEASE_BASE FILE_NAME,a->version);
+	char url[224];
+	if (a->build > 0)
+		snprintf(url,sizeof(url),RELEASE_BASE FILE_NAME,a->version,a->build);
+	else
+		snprintf(url,sizeof(url),RELEASE_BASE LEGACY_FILE_NAME,a->version);
 	struct sink s={.fd=fd,.limit=a->size,.sha=EVP_MD_CTX_new(),.report=progress};
 	if (!s.sha) return -1;
 	int ret=EVP_DigestInit_ex(s.sha,EVP_sha256(),NULL)==1 ? transfer(url,&s,bootstrap) : -1;

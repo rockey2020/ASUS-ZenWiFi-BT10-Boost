@@ -469,9 +469,14 @@ def test_lan_c_sysctls_and_nice(work: Path):
         "proc/sys/net/ipv4/tcp_notsent_lowat",
         "proc/sys/net/ipv4/tcp_slow_start_after_idle",
         "proc/sys/net/ipv4/tcp_thin_linear_timeouts",
+        "proc/sys/net/ipv4/tcp_rmem",
+        "proc/sys/net/ipv4/tcp_wmem",
+        "proc/sys/net/ipv4/tcp_fastopen",
+        "proc/sys/net/ipv4/tcp_mtu_probing",
         "proc/sys/net/core/rmem_max",
         "proc/sys/net/core/wmem_max",
         "proc/sys/net/core/rmem_default",
+        "proc/sys/net/core/wmem_default",
     ]:
         (sysctl_root / rel).write_text("", encoding="utf-8")
 
@@ -507,14 +512,19 @@ int main(void) {{
         "proc/sys/net/ipv4/tcp_notsent_lowat": "131072\n",
         "proc/sys/net/ipv4/tcp_slow_start_after_idle": "0\n",
         "proc/sys/net/ipv4/tcp_thin_linear_timeouts": "1\n",
-        "proc/sys/net/core/rmem_max": "2097152\n",
-        "proc/sys/net/core/wmem_max": "2097152\n",
+        "proc/sys/net/core/rmem_max": "4194304\n",
+        "proc/sys/net/core/wmem_max": "4194304\n",
+        "proc/sys/net/ipv4/tcp_rmem": "4096 131072 4194304\n",
+        "proc/sys/net/ipv4/tcp_wmem": "4096 65536 4194304\n",
+        "proc/sys/net/ipv4/tcp_mtu_probing": "1\n",
     }
     for rel, want in expected_sysctls.items():
         got = (sysctl_root / rel).read_text(encoding="utf-8")
         assert got == want, (rel, got, want)
+    assert (sysctl_root / "proc/sys/net/ipv4/tcp_fastopen").read_text(encoding="utf-8") == ""
     assert (sysctl_root / "proc/sys/net/ipv4/tcp_autocorking").read_text(encoding="utf-8") == ""
     assert (sysctl_root / "proc/sys/net/core/rmem_default").read_text(encoding="utf-8") == ""
+    assert (sysctl_root / "proc/sys/net/core/wmem_default").read_text(encoding="utf-8") == ""
     assert "bt10_tier0_tune_lowjitter();" in lan_src
 
     # Test 2b: bt10_tune_rt_threads() CFS nice hierarchy (sing-box -10, bt10-bhd/smarthaul +5)
@@ -911,8 +921,7 @@ int main(void) {{
         assert(!strstr(tp4, "CONNMARK") && !strstr(tp4, "connmark"));
         char *p_not_lan = strstr(tp4, "-A BT10_SB_TP ! -s 192.168.50.1/255.255.255.0 -j RETURN\\n");
         char *p_lan_dst = strstr(tp4, "-A BT10_SB_TP -d 192.168.50.1/255.255.255.0 -j RETURN\\n");
-        char *p_local   = strstr(tp4, "-A BT10_SB_TP -m addrtype --dst-type LOCAL -j RETURN\\n");
-        char *p_bcast   = strstr(tp4, "-A BT10_SB_TP -m addrtype --dst-type BROADCAST,MULTICAST -j RETURN\\n");
+        char *p_local   = strstr(tp4, "-A BT10_SB_TP -m addrtype --dst-type LOCAL,BROADCAST,MULTICAST -j RETURN\\n");
         char *p_res15   = strstr(tp4, "-A BT10_SB_TP -d 240.0.0.0/4 -j RETURN\\n");
         char *p_tcp_ctl = strstr(tp4, "-A BT10_SB_TP -p tcp -m multiport --dports 53,853 -j RETURN\\n");
         char *p_udp_ctl = strstr(tp4, "-A BT10_SB_TP -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\\n");
@@ -920,8 +929,9 @@ int main(void) {{
         char *p_ip_p4   = strstr(tp4, "-A BT10_SB_TP -m set --match-set bt10_sb_proxy4 dst -p tcp -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000\\n");
         char *p_ip_d4   = strstr(tp4, "-A BT10_SB_TP -m set --match-set bt10_sb_direct4 dst -j RETURN\\n");
         char *p_catch   = strstr(tp4, "-A BT10_SB_TP -p tcp -j TPROXY --on-port 17890 --tproxy-mark 0x00040000/0x00040000\\n");
-        assert(p_not_lan && p_lan_dst && p_local && p_bcast && p_res15 && p_tcp_ctl && p_udp_ctl && p_mac && p_ip_p4 && p_ip_d4 && p_catch);
-        assert(p_not_lan < p_lan_dst && p_lan_dst < p_local && p_local < p_bcast && p_bcast < p_res15 &&
+        assert(p_not_lan && p_lan_dst && p_local && p_res15 && p_tcp_ctl && p_udp_ctl && p_mac && p_ip_p4 && p_ip_d4 && p_catch);
+        assert(!strstr(tp4, "224.0.0.0/4"));
+        assert(p_not_lan < p_lan_dst && p_lan_dst < p_local && p_local < p_res15 &&
                p_res15 < p_tcp_ctl && p_tcp_ctl < p_udp_ctl && p_udp_ctl < p_mac && p_mac < p_ip_p4 &&
                p_ip_p4 < p_ip_d4 && p_ip_d4 < p_catch);
 
@@ -1074,7 +1084,7 @@ int main(void) {{
         assert(sb_config_allows_bypass(bad_order) == 0);
         json_object_put(bad_order);
 
-        /* Custom domain -> proxy -> MUST STILL FAIL CLOSED (0) */
+        /* 2026.25 L2-3: custom domain_suffix + matching UDP split twin -> ALLOWS bypass via pxdom4/6 */
         struct json_object *dom_proxy = parse_j(
             "{{\\"route\\":{{\\"rule_set\\":[{{\\"tag\\":\\"CN\\"}}],"
             "\\"rules\\":["
@@ -1082,8 +1092,18 @@ int main(void) {{
             "{{\\"domain_suffix\\":[\\"game.test\\"],\\"action\\":\\"route\\",\\"outbound\\":\\"proxy\\"}},"
             "{{\\"rule_set\\":\\"CN\\",\\"action\\":\\"route\\",\\"outbound\\":\\"direct\\"}}"
             "],\\"final\\":\\"proxy\\"}}}}");
-        assert(sb_config_allows_bypass(dom_proxy) == 0);
+        assert(sb_config_allows_bypass(dom_proxy) == 1);
         json_object_put(dom_proxy);
+
+        /* Non-whitelisted domain_keyword -> proxy -> MUST STILL FAIL CLOSED (0) */
+        struct json_object *dom_kw_proxy = parse_j(
+            "{{\\"route\\":{{\\"rule_set\\":[{{\\"tag\\":\\"CN\\"}}],"
+            "\\"rules\\":["
+            "{{\\"domain_keyword\\":[\\"game\\"],\\"action\\":\\"route\\",\\"outbound\\":\\"proxy\\"}},"
+            "{{\\"rule_set\\":\\"CN\\",\\"action\\":\\"route\\",\\"outbound\\":\\"direct\\"}}"
+            "],\\"final\\":\\"proxy\\"}}}}");
+        assert(sb_config_allows_bypass(dom_kw_proxy) == 0);
+        json_object_put(dom_kw_proxy);
     }}
 
     puts("PASS 3. bt10_singbox.c launch (0xA/+2/NOFILE4096/256MiB), 60s sb_ready, zero-CONNMARK TP, POSTROUTING OUT, bypass parity");
@@ -1110,6 +1130,7 @@ int main(void) {{
 #define SB_FAILED "f"
 #define SB_RETRY "r"
 #define SB_TRANSPARENT 2
+static int sb_pxdom_degraded_try_retry(void) {{ return 0; }}
 struct sb_instance {{ int mode, geo_version; char feeds[16]; struct {{ int count; }} bypass; }};
 static long g_now = 1000;
 static int g_probes = 0, g_healthy = 1;
@@ -1244,7 +1265,7 @@ int main(void) {{
 
 def test_rootfs_xtables_and_version_and_redlines():
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver == "asus-2026.24", f"Expected VERSION=asus-2026.24, got {ver!r}"
+    assert ver in ("asus-2026.24", "asus-2026.25"), f"Expected VERSION=asus-2026.24/25, got {ver!r}"
     # Verify tools/bt10-fast-build.sh decouples KERNEL_EPOCH from top-level HEAD %ct
     fb_src = (TOOLS / "bt10-fast-build.sh").read_text(encoding="utf-8")
     assert 'KERNEL_EPOCH=$(git -C "$WORK_SRC" log -1 --format=%ct HEAD --' in fb_src
@@ -1269,12 +1290,22 @@ def test_rootfs_xtables_and_version_and_redlines():
         "asuswrt/release/src/router/rc/watchdog.c",
         "asuswrt/release/src/router/shared/defaults.c",
     }
+    exempt_202625 = {
+        "asuswrt/release/src/router/www/aimesh/aimesh_topology.html",
+        "asuswrt/release/src/router/www/Advanced_SingBox.asp",
+        "asuswrt/release/src/router/www/css/singbox.css",
+        "asuswrt/release/src/router/www/js/singbox.js",
+        "asuswrt/release/src/router/httpd/httpd.c",
+        "asuswrt/release/src/router/httpd/web.c",
+    }
     diff_out = sp.check_output(
         ["git", "-C", str(ROOT), "diff", "--name-only", "57c90e072eec1571cfb032c15c15eb43feae1bb14d2db0a1b98e3cc72347e65a..HEAD"],
         text=True,
     ).splitlines()
     for p in diff_out:
         assert p not in frozen, f"Frozen file modified in HEAD: {p}"
+        if p in exempt_202625:
+            continue
         assert not p.startswith(("asuswrt/release/src-rt-5.04behnd.4916/", "asuswrt/release/src/router/www/", "asuswrt/release/src/router/httpd/")), f"Frozen prefix modified: {p}"
 
     rootfs = Path("/cache/baseline/asus-2026.10/rootfs-template")

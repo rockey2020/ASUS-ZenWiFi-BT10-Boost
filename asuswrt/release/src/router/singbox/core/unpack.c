@@ -114,11 +114,15 @@ static int extract(struct reader *r, int in, int out, const struct core_asset *a
 int core_unpack(const char *archive, const char *dest, const struct core_asset *asset)
 {
 	if (!archive || !dest || !asset || !asset->size || asset->size>CORE_ARCHIVE_MAX ||
+	    asset->build>CORE_BUILD_MAX ||
 	    strnlen(asset->digest,sizeof(asset->digest))!=64 ||
 	    strnlen(asset->program,sizeof(asset->program))!=64 ||
 	    !asset->version[0] || !memchr(asset->version,0,sizeof(asset->version)) ||
 	    asset->version[strspn(asset->version,"0123456789.")] ||
-	    (!strcmp(asset->version,CORE_BASE_VERSION) && strcmp(asset->program,CORE_BASE_PROGRAM)))
+	    (!strcmp(asset->version,CORE_BASE_VERSION) && asset->build==CORE_BASE_BUILD &&
+	     strcmp(asset->program,CORE_BASE_PROGRAM)) ||
+	    (!strcmp(asset->version,CORE_LEGACY_VERSION) && asset->build==0 &&
+	     strcmp(asset->program,CORE_LEGACY_PROGRAM)))
 		return -2;
 
 	int in=open(archive,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);

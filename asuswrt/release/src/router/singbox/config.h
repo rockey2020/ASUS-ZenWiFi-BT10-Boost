@@ -1,6 +1,7 @@
 #ifndef BT10_SINGBOX_CONFIG_H
 #define BT10_SINGBOX_CONFIG_H
 
+#include <stdio.h>
 #include <sys/types.h>
 
 #define SB_MIXED 1
@@ -26,6 +27,9 @@ struct sb_bypass {
 #define SB_RUNTIME SB_ROOT "/var/run/bt10-singbox"
 #define SB_STATE SB_RUNTIME "/state"
 #define SB_CONFIG SB_RUNTIME "/config.json"
+#define SB_IPSET_CONF SB_RUNTIME "/ipset.conf"
+#define SB_CORE_UPLOAD SB_RUNTIME "/core.upload.xz"
+#define SB_CORE_UPLOAD_MAX (20UL * 1024 * 1024)
 #define SB_DIR SB_ROOT "/jffs/bt10-singbox"
 #define SB_PROFILE SB_DIR "/profile.json"
 #ifndef SB_BINARY
@@ -62,5 +66,6 @@ int sb_dns_mode(void);
  * Callers own the resulting JSON string and must free it. */
 char *sb_request(const char *body, const char *lan_ip, int running,
                  int http_port, int https_port, int *notify);
+char *sb_core_upload(FILE *stream, int len, const char *lan_ip, int running);
 void sb_notify_failed(char **reply);
 #endif

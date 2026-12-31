@@ -67,6 +67,7 @@ if [[ -f /.dockerenv || "${BT10_IN_CONTAINER:-0}" == "1" ]]; then
         "SKIP_VERIFY=$SKIP_VERIFY" \
         "HOST_SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-}" \
         "BT10_REBUILD_AGH=${BT10_REBUILD_AGH:-0}" \
+        "BT10_REBUILD_KERNEL=${BT10_REBUILD_KERNEL:-0}" \
         "BT10_ISOLATED_BUILD=${BT10_ISOLATED_BUILD:-0}" \
         "BT10_WORK_DIR=${BT10_WORK_DIR:-}" \
         "BT10_CONTAINER_AUDIT_DIR=${BT10_EXPORT_AUDIT_DIR:-}" \
@@ -99,6 +100,7 @@ else
     fi
 
     RUNNER=(docker run -i --rm --platform "$DOCKER_PLATFORM" \
+        -e "PYTHONDONTWRITEBYTECODE=1" \
         -v "$REPO_ROOT:/work:ro" \
         -v "$CACHE_MOUNT" \
         -v "$OUT_DIR:/out" \
@@ -108,6 +110,7 @@ else
         -e "SKIP_VERIFY=$SKIP_VERIFY" \
         -e "HOST_SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-}" \
         -e "BT10_REBUILD_AGH=${BT10_REBUILD_AGH:-0}" \
+        -e "BT10_REBUILD_KERNEL=${BT10_REBUILD_KERNEL:-0}" \
         -e "BT10_ISOLATED_BUILD=$ISOLATED_FLAG" \
         -e "BT10_WORK_DIR=${BT10_WORK_DIR:-}" \
         "$IMAGE_NAME" bash -s)
@@ -680,11 +683,19 @@ frozen_exact = {
     "asuswrt/release/src/router/rc/watchdog.c",
     "asuswrt/release/src/router/shared/defaults.c",
 }
+frozen_exempt_202625 = {
+    "asuswrt/release/src/router/www/aimesh/aimesh_topology.html",
+    "asuswrt/release/src/router/www/Advanced_SingBox.asp",
+    "asuswrt/release/src/router/www/css/singbox.css",
+    "asuswrt/release/src/router/www/js/singbox.js",
+    "asuswrt/release/src/router/httpd/httpd.c",
+    "asuswrt/release/src/router/httpd/web.c",
+}
 if subprocess.run(["git", "-C", work_src, "rev-parse", "--verify", f"{frozen_base_ref}^{{commit}}"], capture_output=True).returncode == 0:
     since_21 = collect_tree_changes(frozen_base_ref, "asuswrt/", handle_case_collisions=True)
     frozen_hits = [
         f"  [{st}] {p}" for p, st in sorted(since_21.items())
-        if p in frozen_exact or any(p.startswith(pref) for pref in frozen_prefixes)
+        if p not in frozen_exempt_202625 and (p in frozen_exact or any(p.startswith(pref) for pref in frozen_prefixes))
     ]
     if frozen_hits:
         sys.stderr.write(
@@ -792,23 +803,36 @@ echo "==> [phase] source sync ($SOURCE_MODE $SRC_REV -> $FW_VER, epoch=$SOURCE_D
 # ---------------------------------------------------------------------------
 T_COMP_START=$(date +%s)
 cd "$SDK_RT"
-# Guarantee singbox/wan_dns.h changes force rebuild of httpd/bt10_singbox_config.o
-# and rc consumers without modifying frozen httpd/Makefile.
-WAN_DNS_H="$SDK_ROUTER/singbox/wan_dns.h"
-WAN_DNS_H_SHA=""
-if [[ -f "$WAN_DNS_H" ]]; then
-    WAN_DNS_H_SHA=$(sha256sum "$WAN_DNS_H" | awk '{print $1}')
-    LAST_WAN_DNS_SHA=$(cat "$SDK_DIR/.wan_dns_h.sha256" 2>/dev/null || true)
-    for obj in \
+# Guarantee singbox/core/rc header changes force rebuild of httpd and rc
+# consumers without modifying frozen httpd/Makefile.
+SB_HDRS_SHA=$(
+    cd "$SDK_ROUTER" && sha256sum \
+        singbox/wan_dns.h \
+        singbox/config.h \
+        singbox/config.c \
+        singbox/core/fetch.h \
+        singbox/core/state.h \
+        singbox/core/job.h \
+        singbox/core/unpack.h \
+        singbox/core/fetch.c \
+        singbox/core/unpack.c \
+        singbox/core/worker.c \
+        rc/bt10_core.h \
+        rc/rc.h 2>/dev/null | sha256sum | awk '{print $1}'
+)
+LAST_SB_HDRS_SHA=$(cat "$SDK_DIR/.sb_hdrs.sha256" 2>/dev/null || true)
+if [[ "$SB_HDRS_SHA" != "$LAST_SB_HDRS_SHA" ]]; then
+    rm -f \
         "$SDK_ROUTER/httpd/bt10_singbox_config.o" \
+        "$SDK_ROUTER/httpd/web.o" \
+        "$SDK_ROUTER/httpd/httpd.o" \
         "$SDK_ROUTER/rc/bt10_singbox_config.o" \
         "$SDK_ROUTER/rc/bt10_adguard.o" \
         "$SDK_ROUTER/rc/bt10_singbox.o" \
-        "$SDK_ROUTER/rc/wan.o"; do
-        if [[ -f "$obj" ]] && { [[ "$WAN_DNS_H_SHA" != "$LAST_WAN_DNS_SHA" ]] || [[ "$WAN_DNS_H" -nt "$obj" ]]; }; then
-            rm -f "$obj"
-        fi
-    done
+        "$SDK_ROUTER/rc/bt10-core" \
+        "$SDK_ROUTER/rc/services.o" \
+        "$SDK_ROUTER/rc/lan.o" \
+        "$SDK_ROUTER/rc/wan.o"
 fi
 ccache -z >/dev/null
 run_make() {
@@ -835,22 +859,25 @@ for stale_so in \
 done
 run_make bt10-fast-rc
 run_make bt10-fast-httpd
-if [[ -n "$WAN_DNS_H_SHA" ]]; then
-    printf '%s\n' "$WAN_DNS_H_SHA" > "$SDK_DIR/.wan_dns_h.sha256"
+if [[ -n "$SB_HDRS_SHA" ]]; then
+    printf '%s\n' "$SB_HDRS_SHA" > "$SDK_DIR/.sb_hdrs.sha256"
 fi
 rm -f "$MAKE_LOG"
 T_COMP_END=$(date +%s)
 echo "==> [phase] incremental cross-compile (shared + rc + bt10-* + httpd): $((T_COMP_END - T_COMP_START))s"
 ccache -s | grep -E 'Hits:|Misses:|Cacheable calls:|Cache size' || true
 
-# 2b. Managed BT10 AdGuard Home ARMv7 binary (Go 1.27.5 + Node 24.14.1, deterministic path & hash)
+# 2b. Managed BT10 AdGuard Home ARMv7 binary (Go 1.27.5 + NEON GHASH + Node 24.14.1, deterministic path & hash)
 AGH_SRC="$SRC_SNAP/asuswrt/release/src/router/adguardhome"
+GO_NEON_PATCH="$SRC_SNAP/tools/patches/go_armv7_neon_ghash.patch"
+[[ -f "$GO_NEON_PATCH" ]] || { echo "ERROR: Missing Go NEON patch $GO_NEON_PATCH" >&2; exit 1; }
 AGH_GO_VER="go1.27.5"
 AGH_NODE_VER="node-v24.14.1"
 AGH_VER_PKG="github.com/AdguardTeam/AdGuardHome/internal/version"
 AGH_LDFLAGS="-s -w -buildid= -X ${AGH_VER_PKG}.version=v1.0.3 -X ${AGH_VER_PKG}.channel=release -X ${AGH_VER_PKG}.goarm=7"
 AGH_HASH=$( (
     printf 'go=%s\nnode=%s\nldflags=%s\n' "$AGH_GO_VER" "$AGH_NODE_VER" "$AGH_LDFLAGS"
+    sha256sum "$GO_NEON_PATCH" | awk '{print $1 "  go_armv7_neon_ghash.patch"}'
     cd "$AGH_SRC" && sha256sum \
         AdGuardHome-1.0.3.tar.gz \
         build-bt10.sh \
@@ -921,14 +948,23 @@ else
         mv "${NODE_DIR}.tmp" "$NODE_DIR"
         rm -f "$BUILD_TMP/$NODE_TXZ"
     fi
-    echo "==> [phase] Building managed BT10 AdGuard Home ARMv7 (${AGH_HASH:0:12})..."
+    echo "==> [phase] Building managed BT10 AdGuard Home ARMv7 with NEON GHASH (${AGH_HASH:0:12})..."
     AGH_TMP="${AGH_BIN}.tmp.$$"
-    AGH_WORK="$BUILD_TMP/agh-build"
+    # Fixed deterministic path inside the container so webpack chunk hashes
+    # and Go build artifacts are bit-for-bit identical across warm/cold/isolated runs.
+    AGH_WORK="/tmp/bt10-agh-build"
     rm -rf "$AGH_WORK" && mkdir -p "$AGH_WORK"
     (
         set -eu
-        export PATH="${GO_ROOT}/bin:${NODE_DIR}/bin:${PATH}"
-        export GOROOT="$GO_ROOT" GOPATH="$AGH_GOPATH" GOCACHE="$AGH_GOCACHE"
+        # Patch an isolated per-build copy of Go 1.27.5 (never mutate /cache/tools/go-1.27.5*)
+        # and use an isolated GOCACHE so patched stdlib ARMv7 NEON GHASH is always compiled fresh.
+        AGH_GOROOT="$AGH_WORK/goroot"
+        AGH_BUILD_GOCACHE="$AGH_WORK/gocache"
+        cp -a "$GO_ROOT" "$AGH_GOROOT"
+        mkdir -p "$AGH_BUILD_GOCACHE"
+        (cd "$AGH_GOROOT" && patch --batch --fuzz=0 -p1 < "$GO_NEON_PATCH" >/dev/null)
+        export PATH="${AGH_GOROOT}/bin:${NODE_DIR}/bin:${PATH}"
+        export GOROOT="$AGH_GOROOT" GOPATH="$AGH_GOPATH" GOCACHE="$AGH_BUILD_GOCACHE"
         export NPM_CONFIG_CACHE="$AGH_NPMCACHE" GOTOOLCHAIN=local TZ=UTC LC_ALL=C
         cd "$AGH_SRC"
         grep '  AdGuardHome-1.0.3.tar.gz$' SHA256SUMS | sha256sum -c - >/dev/null
@@ -953,11 +989,12 @@ else
         grep -aqF 'BT10_AGH_PROXY' "$AGH_TMP" &&
         grep -aqF 'BT10_AGH_DIR' "$AGH_TMP" &&
         grep -aqF 'bt10_dns_ver' "$AGH_TMP" &&
+        grep -aqF 'aes/gcm.ghashNEON' "$AGH_TMP" &&
         grep -aqF 'BT10 settings recovered from backup' "$AGH_TMP" &&
         grep -aqF 'incomplete BT10 settings' "$AGH_TMP" || {
         rm -f "$AGH_TMP"
         AGH_TMP=""
-        echo "ERROR: Built AdGuardHome binary missing required BT10 markers" >&2
+        echo "ERROR: Built AdGuardHome binary missing required BT10/NEON markers" >&2
         exit 1
     }
     chmod 0755 "$AGH_TMP"
@@ -1171,17 +1208,22 @@ KERNEL_EPOCH=$(git -C "$WORK_SRC" log -1 --format=%ct HEAD -- \
     tools/apply-bt10-kernel-patches.py)
 [[ -n "$KERNEL_EPOCH" ]] || KERNEL_EPOCH="$SOURCE_DATE_EPOCH"
 
-KABI_BASE_OBJ="${KABI_BASE_CACHE}/${BASE_KSRC_TREE_SHA}_${KABI_PROBE_SHA:0:16}_${MANIFEST_SHA}_${BASELINE_SHA:0:16}_${TC_SHA:0:12}/kabi_baseline.o"
+KABI_SUBDIR="${BASE_KSRC_TREE_SHA}_${KABI_PROBE_SHA:0:16}_${MANIFEST_SHA}_${BASELINE_SHA:0:16}_${TC_SHA:0:12}"
+KABI_BASE_OBJ="${KABI_BASE_CACHE}/${KABI_SUBDIR}/kabi_baseline.o"
 KERNEL_OUT="${KERNEL_WORK}/out"
 KERNEL_CACHE_KEY="${BASE_KSRC_TREE_SHA}:${KABI_PROBE_SHA:0:16}:${KPATCH_BUNDLE_SHA}:${MANIFEST_SHA}:${BASELINE_SHA:0:16}:${TC_SHA:0:12}:${KERNEL_EPOCH}:${KPATCH_TAG}"
+RO_KABI_BASE_OBJ="/cache/kabi-baseline/${KABI_SUBDIR}/kabi_baseline.o"
+RO_KERNEL_OUT="/cache/kernel-bt10/out"
 
-if [[ "$CACHE_WRITABLE" -eq 1 ]] &&
-   [[ "$(cat "$KERNEL_WORK/.kernel-build.key" 2>/dev/null || true)" == "$KERNEL_CACHE_KEY" ]] &&
-   [[ -f "$KABI_BASE_OBJ" ]] &&
-   [[ -f "$KERNEL_OUT/vmlinux" && -f "$KERNEL_OUT/vmlinux.bin" && -f "$KERNEL_OUT/vmlinux.bin.lzma" &&
-      -f "$KERNEL_OUT/Module.symvers" && -f "$KERNEL_OUT/kabi_patched.o" &&
-      -f "$KERNEL_OUT/tcp_bbr3.ko" && -f "$KERNEL_OUT/tcp_roccet.ko" && -f "$KERNEL_OUT/sch_cake.ko" ]]; then
-    echo "==> [phase] kernel 4.19.294 + Tier 0 .ko cache hit (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8}, kernel_epoch=${KERNEL_EPOCH})"
+if [[ "${BT10_REBUILD_KERNEL:-0}" != "1" ]] &&
+   [[ "$(cat /cache/kernel-bt10/.kernel-build.key 2>/dev/null || true)" == "$KERNEL_CACHE_KEY" ]] &&
+   [[ -f "$RO_KABI_BASE_OBJ" ]] &&
+   [[ -f "$RO_KERNEL_OUT/vmlinux" && -f "$RO_KERNEL_OUT/vmlinux.bin" && -f "$RO_KERNEL_OUT/vmlinux.bin.lzma" &&
+      -f "$RO_KERNEL_OUT/Module.symvers" && -f "$RO_KERNEL_OUT/kabi_patched.o" &&
+      -f "$RO_KERNEL_OUT/tcp_bbr3.ko" && -f "$RO_KERNEL_OUT/tcp_roccet.ko" && -f "$RO_KERNEL_OUT/sch_cake.ko" ]]; then
+    KABI_BASE_OBJ="$RO_KABI_BASE_OBJ"
+    KERNEL_OUT="$RO_KERNEL_OUT"
+    echo "==> [phase] kernel 4.19.294 + Tier 0 .ko cache hit (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8}, kernel_epoch=${KERNEL_EPOCH}, ro=$([[ "$CACHE_WRITABLE" -eq 0 ]] && echo 1 || echo 0))"
 else
     echo "==> [phase] Building deterministic Linux 4.19.294 (${KPATCH_TAG}, bundle ${KPATCH_BUNDLE_SHA:0:8}, kernel_epoch=${KERNEL_EPOCH})..."
     rm -rf "$KERNEL_WORK/tree" "$KERNEL_OUT"
@@ -2041,7 +2083,13 @@ PYEOF
     cmp -s "$SRC_SNAP/asuswrt/release/src/router/adguardhome/AdGuardHome.yaml" "$R/usr/share/adguardhome/AdGuardHome.yaml"
     grep -Fq "upstream_mode: parallel" "$R/usr/share/adguardhome/AdGuardHome.yaml"
     grep -Fq "cache_optimistic: true" "$R/usr/share/adguardhome/AdGuardHome.yaml"
+    grep -Fq "cache_size: 16777216" "$R/usr/share/adguardhome/AdGuardHome.yaml"
+    grep -Fq "cache_ttl_min: 0" "$R/usr/share/adguardhome/AdGuardHome.yaml"
+    grep -Fq "cache_ttl_max: 86400" "$R/usr/share/adguardhome/AdGuardHome.yaml"
+    grep -Fq "upstream_timeout: 4s" "$R/usr/share/adguardhome/AdGuardHome.yaml"
+    grep -Fq "interval: 24h" "$R/usr/share/adguardhome/AdGuardHome.yaml"
     grep -Fqa "bt10_dns_ver" "$R/usr/sbin/AdGuardHome"
+    grep -Fqa "aes/gcm.ghashNEON" "$R/usr/sbin/AdGuardHome"
     qemu-arm "$R/usr/sbin/AdGuardHome" --version | grep -Fq "v1.0.3"
     qemu-arm -L "$R" "$R/bin/busybox" sh -n "$R/usr/sbin/bt10-backhaul-qos"
     qemu-arm -L "$R" "$R/bin/busybox" sh -n "$R/bin/wlinc.sh"

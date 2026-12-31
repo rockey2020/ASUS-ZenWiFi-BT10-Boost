@@ -18,8 +18,8 @@ import time
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parent
 CORE = SRC / "core"
-BASE = "1.14.11"
-NEXT = "1.14.12"
+BASE = "1.14.13"
+NEXT = "1.14.14"
 
 STUB = r'''
 #include "state.h"
@@ -49,11 +49,18 @@ int core_latest(struct core_asset *a, int bootstrap)
     fclose(fp);
     if (getenv("METADATA_FAIL")) return -1;
     const char *v=getenv("LATEST");
-    snprintf(a->version,sizeof(a->version),"%s",v ? v : "1.14.12");
+    const char *b=getenv("LATEST_BUILD");
+    snprintf(a->version,sizeof(a->version),"%s",v ? v : "1.14.14");
+    a->build=b ? (unsigned int)strtoul(b,NULL,10) : 1U;
     a->size=CORE_BASE_SIZE;
-    if (!strcmp(a->version,CORE_BASE_VERSION)) strcpy(a->digest,CORE_BASE_SHA);
-    else memset(a->digest,'a',64);
-    strcpy(a->program,CORE_BASE_PROGRAM);
+    if (!strcmp(a->version,CORE_BASE_VERSION) && a->build==CORE_BASE_BUILD) {
+        strcpy(a->digest,CORE_BASE_SHA);
+        strcpy(a->program,CORE_BASE_PROGRAM);
+    } else {
+        memset(a->digest,'a',64);
+        a->digest[64]=0;
+        strcpy(a->program,CORE_BASE_PROGRAM);
+    }
     if (getenv("CHANGED")) a->digest[0]='b';
     if (getenv("CHANGED_PROGRAM")) a->program[0]='b';
     return 0;
@@ -63,7 +70,7 @@ static int fetch(const struct core_asset *a, int fd, void (*progress)(int), int 
 {
     FILE *fp=fopen(SB_ROOT "/events","a");
     if (!fp) return -1;
-    fprintf(fp,"%s %s\n",bootstrap ? "static" : "normal",a->version);
+    fprintf(fp,"%s %s:%u\n",bootstrap ? "static" : "normal",a->version,a->build);
     fclose(fp);
     progress(25);
     while (!access(SB_ROOT "/stall",F_OK)) usleep(10000);
@@ -86,22 +93,27 @@ int core_bootstrap(const struct core_asset *a, int fd, void (*progress)(int))
 
 int core_unpack(const char *archive, const char *dest, const struct core_asset *a)
 {
-    char hash[64];
-    int in=open(archive,O_RDONLY);
-    if (in<0) return -1;
-    int ok=read(in,hash,sizeof(hash))==sizeof(hash) && !memcmp(hash,a->digest,64);
-    close(in);
-    if (!ok || getenv("BAD_ARCHIVE")) return -2;
+    struct stat st;
+    if (stat(archive,&st) || st.st_size!=(off_t)a->size || getenv("BAD_ARCHIVE")) return -2;
+    if (!getenv("RAW_UPLOAD_TEST")) {
+        char hash[64];
+        int in=open(archive,O_RDONLY);
+        if (in<0) return -1;
+        int ok=read(in,hash,sizeof(hash))==sizeof(hash) && !memcmp(hash,a->digest,64);
+        close(in);
+        if (!ok) return -2;
+    }
     FILE *f=fopen(dest,"wx");
     if (!f) return -1;
     fprintf(f,"#!/bin/sh\n"
               "case \"$1\" in\n"
               "version) echo 'sing-box version %s'\n"
-              "echo 'Environment: go1 linux/arm'\n"
-              "echo 'Tags: with_quic with_utls' ;;\n"
+              "echo 'Environment: go1.27.5 linux/arm'\n"
+              "echo 'Tags: with_quic,with_utls,http2legacy,badlinkname,tfogo_checklinkname0'\n"
+              "echo 'Build: %u' ;;\n"
               "check) test \"$2\" = '-c' && test -r \"$3\" && ! grep -qx reject \"$3\" ;;\n"
               "*) exit 2 ;;\n"
-              "esac\n",getenv("WRONG_VERSION") ? "0.0.0" : a->version);
+              "esac\n",getenv("WRONG_VERSION") ? "0.0.0" : a->version, a->build);
     return fclose(f) || chmod(dest,0500) ? -1 : 0;
 }
 '''
@@ -195,15 +207,16 @@ def exercise(root):
     checks = root / "checks"
     assert not events.exists() and not checks.exists()
     for env, reason in [({"METADATA_FAIL": "1"}, "network"),
-                        ({"LATEST": "1.14.9"}, "verify"),
-                        ({"LATEST": "1.14.10", "CHANGED_PROGRAM": "1"}, "verify"),
+                        ({"LATEST": "1.14.12"}, "verify"),
+                        ({"LATEST": "1.14.13", "CHANGED_PROGRAM": "1"}, "verify"),
+                        ({"LATEST": "1.14.13", "LATEST_BUILD": "0"}, "verify"),
                         ({"LATEST": "1.15.0-rc.1"}, "verify")]:
         request("core_install", env=env)
         done("", "failed", reason)
         assert not events.exists() and not binary.exists()
     (core / "status").unlink()
     checks.unlink()
-    print("PASS fresh install rejects unavailable, older, altered or prerelease manifests without downloading")
+    print("PASS fresh install rejects unavailable, older, altered, build=0 or prerelease manifests without downloading")
     for target in (core / "current", binary):
         call("online", CUT=str(target))
         done("", "failed", "interrupted")
@@ -213,7 +226,7 @@ def exercise(root):
     print("PASS interrupted metadata and executable publication allow automatic retry")
     stall.touch()
     try:
-        call("online", LATEST=BASE)
+        call("online", LATEST=BASE, LATEST_BUILD="1")
         limit = time.monotonic()+5
         while request()["core"]["progress"] != 25:
             assert time.monotonic() < limit
@@ -223,10 +236,18 @@ def exercise(root):
     finally:
         stall.unlink()
     installed = done(BASE)
-    assert installed["cached"] and installed["latest"] == BASE
-    assert checks.read_text().splitlines() == ["check"] * 3
+    assert installed["cached"] and installed["latest"] == BASE and installed["build"] == 1 and installed["latest_build"] == 1
+    assert (disk / "core.asset").stat().st_size == struct.calcsize("@32s65sL65s0L")
+    assert (disk / "core.build").stat().st_mode & 0o777 == 0o600
+    assert (disk / "core.build").read_text().endswith(" 1\n")
+    # Simulate latest-neon.json 404 fallback to latest.json (same version, build=0):
+    # MUST return state="ready", error="" (0 returned 1, 0 downgrade)!
+    request("core_check", env={"LATEST": BASE, "LATEST_BUILD": "0"})
+    fb_info = done(BASE)
+    assert fb_info["build"] == 1 and fb_info["latest"] == BASE and fb_info["latest_build"] == 1
+    assert checks.read_text().splitlines() == ["check"] * 4
     checks.unlink()
-    assert events.read_text().splitlines() == ["normal " + BASE]
+    assert events.read_text().splitlines() == [f"normal {BASE}:1"]
     first = binary.read_bytes()
     stamp = archive.stat().st_mtime_ns
     shutil.rmtree(run)
@@ -259,9 +280,24 @@ def exercise(root):
     assert len(checks.read_text().splitlines()) == 2
     call("online", TEST_NOW=str(failed+3601), LATEST=BASE)
     assert done(BASE)["latest"] == BASE and len(checks.read_text().splitlines()) == 3
-    assert events.read_text().splitlines() == ["normal " + BASE]
+    assert events.read_text().splitlines() == [f"normal {BASE}:1"]
     assert binary.read_bytes() == first and archive.stat().st_mtime_ns == stamp
     print("PASS daily metadata only, NTP and worker guards, hourly failure retry, no automatic upgrade")
+
+    # Same-version build bump (1.14.12 build 1 -> build 2) + build downgrade rejection!
+    request("core_check", env={"LATEST": BASE, "LATEST_BUILD": "2"})
+    info_b2 = done(BASE)
+    assert info_b2["latest"] == BASE and info_b2["latest_build"] == 2
+    request("core_upgrade", version=BASE, build=2, env={"LATEST": BASE, "LATEST_BUILD": "2"})
+    done_b2 = done(BASE, trial="accept")
+    assert done_b2["build"] == 2 and done_b2["cached"]
+    # Downgrade from build 2 -> build 1 MUST be rejected with verify!
+    request("core_check", env={"LATEST": BASE, "LATEST_BUILD": "1"})
+    done(BASE, "failed", "verify")
+    # Same (version, build=2) with tampered digest MUST be rejected with verify!
+    request("core_check", env={"LATEST": BASE, "LATEST_BUILD": "2", "CHANGED": "1"})
+    done(BASE, "failed", "verify")
+    print("PASS same-version build bump (1->2), build downgrade rejection, same-(ver,build) tamper C_VERIFY")
 
     request("core_upgrade", ok=False, version=NEXT)
     # A delayed service event from an interrupted worker must not be
@@ -277,18 +313,20 @@ def exercise(root):
     request("core_upgrade", ok=False, version=BASE)
     request("core_upgrade", ok=False, version="1.15.0")
     request("core_upgrade", ok=False, version=NEXT, digest="a"*64)
-    for env in ({"LATEST": "1.14.13"}, {"CHANGED": "1"}, {"CHANGED_PROGRAM": "1"}):
+    for env in ({"LATEST": "1.14.15"}, {"CHANGED": "1"}, {"CHANGED_PROGRAM": "1"}):
         request("core_upgrade", version=NEXT, env=env)
         assert not done(BASE, "failed", "verify")["latest"]
         request("core_upgrade", ok=False, version=NEXT)
         request("core_check")
         done(BASE)
-    assert events.read_text().splitlines() == ["normal " + BASE]
+    assert events.read_text().splitlines() == [f"normal {BASE}:1", f"normal {BASE}:2"]
     print("PASS only approved official asset accepted, downgrade and stale version/digest rejected")
 
     def upgrade(**env):
         request("core_upgrade", version=NEXT, env=env)
 
+    first = binary.read_bytes()
+    stamp = archive.stat().st_mtime_ns
     for mode, reason in [("INTERRUPT", "network"), ("BAD_DOWNLOAD", "verify"),
                          ("BAD_ARCHIVE", "verify"), ("WRONG_VERSION", "check")]:
         upgrade(**{mode: "1"})
@@ -329,7 +367,7 @@ def exercise(root):
     checks.unlink()
     call("online", FREE_MIB="0", METADATA_FAIL="1")
     assert not done(NEXT, "ready", "cache")["cached"]
-    assert events.read_text().splitlines()[-1] == "static " + NEXT
+    assert events.read_text().splitlines()[-1] == f"static {NEXT}:1"
     assert profile.read_bytes() == saved and call("dns_mode").strip() == "1"
     request("core_install")
     assert done(NEXT)["cached"]
@@ -341,15 +379,18 @@ def exercise(root):
     print("PASS corrupted cache rejected, RAM mode with insufficient JFFS, explicit cache retry")
 
     # A legacy record still identifies the installed version even when the
-    # old tarball has disappeared. Repair it using the equivalent XZ file.
+    # old tarball has disappeared. Repair it using the equivalent XZ file (build=0).
     shutil.rmtree(run)
     archive.unlink()
     (disk / "core.asset").write_bytes(struct.pack("@32s65sL", b"1.14.10",
         b"5f33cc0f630952d4440ab578e52155c58db344dfaaae1375c91af99ae8f40f4f", 23966696))
     call("online", METADATA_FAIL="1")
     assert done("1.14.10")["cached"] and not checks.exists()
-    assert events.read_text().splitlines()[-1] == "static 1.14.10"
-    print("PASS missing R16 archive repaired without an unconfirmed upgrade")
+    assert events.read_text().splitlines()[-1] == "static 1.14.10:0"
+    # Legacy build=0 installation can cleanly upgrade to same/newer NEON build=1!
+    request("core_check", env={"LATEST": BASE, "LATEST_BUILD": "1"})
+    assert done("1.14.10")["latest"] == BASE
+    print("PASS missing R16 archive repaired (build=0) without an unconfirmed upgrade")
 
     # With no trusted metadata, the enabled profile requires DNS-free TLS
     # for both the manifest and the archive. Do not reinstall a pinned core.
@@ -360,8 +401,8 @@ def exercise(root):
     assert not binary.exists()
     request("core_install", env={"LATEST": "1.15.3"})
     assert done("1.15.3")["cached"]
-    assert checks.read_text().splitlines() == ["static", "static"]
-    assert events.read_text().splitlines()[-1] == "static 1.15.3"
+    assert checks.read_text().splitlines() == ["check", "static", "static"]
+    assert events.read_text().splitlines()[-1] == "static 1.15.3:1"
     assert profile.read_bytes() == saved
     print("PASS DNS-free first install follows the latest manifest on retry")
 

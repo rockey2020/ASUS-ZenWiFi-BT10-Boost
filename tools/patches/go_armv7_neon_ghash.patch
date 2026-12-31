@@ -1,0 +1,442 @@
+diff --git a/src/internal/cpu/cpu.go b/src/internal/cpu/cpu.go
+--- a/src/internal/cpu/cpu.go
++++ b/src/internal/cpu/cpu.go
+@@ -68,6 +68,7 @@
+ 	HasVFPv4     bool
+ 	HasIDIVA     bool
+ 	HasV7Atomics bool
++	HasNEON      bool
+ 	_            CacheLinePad
+ }
+ 
+diff --git a/src/internal/cpu/cpu_arm.go b/src/internal/cpu/cpu_arm.go
+--- a/src/internal/cpu/cpu_arm.go
++++ b/src/internal/cpu/cpu_arm.go
+@@ -15,6 +15,7 @@
+ 
+ // HWCAP/HWCAP2 bits. These are exposed by Linux and FreeBSD.
+ const (
++	hwcap_NEON  = 1 << 12
+ 	hwcap_VFPv4 = 1 << 16
+ 	hwcap_IDIVA = 1 << 17
+ 	hwcap_LPAE  = 1 << 20
+@@ -25,9 +26,11 @@
+ 		{Name: "vfpv4", Feature: &ARM.HasVFPv4},
+ 		{Name: "idiva", Feature: &ARM.HasIDIVA},
+ 		{Name: "v7atomics", Feature: &ARM.HasV7Atomics},
++		{Name: "neon", Feature: &ARM.HasNEON},
+ 	}
+ 
+ 	// HWCAP feature bits
++	ARM.HasNEON = isSet(HWCap, hwcap_NEON)
+ 	ARM.HasVFPv4 = isSet(HWCap, hwcap_VFPv4)
+ 	ARM.HasIDIVA = isSet(HWCap, hwcap_IDIVA)
+ 	// lpae is required to make the 64-bit instructions LDRD and STRD (and variants) atomic.
+diff --git a/src/crypto/internal/fips140deps/cpu/cpu.go b/src/crypto/internal/fips140deps/cpu/cpu.go
+--- a/src/crypto/internal/fips140deps/cpu/cpu.go
++++ b/src/crypto/internal/fips140deps/cpu/cpu.go
+@@ -12,12 +12,15 @@
+ const (
+ 	BigEndian = goarch.BigEndian
+ 	AMD64     = goarch.IsAmd64 == 1
++	ARM       = goarch.IsArm == 1
+ 	ARM64     = goarch.IsArm64 == 1
+ 	PPC64     = goarch.IsPpc64 == 1
+ 	PPC64le   = goarch.IsPpc64le == 1
+ )
+ 
+ var (
++	ARMHasNEON = cpu.ARM.HasNEON
++
+ 	ARM64HasAES    = cpu.ARM64.HasAES
+ 	ARM64HasPMULL  = cpu.ARM64.HasPMULL
+ 	ARM64HasSHA2   = cpu.ARM64.HasSHA2
+diff --git a/src/crypto/internal/fips140/aes/gcm/gcm_noasm.go b/src/crypto/internal/fips140/aes/gcm/gcm_noasm.go
+--- a/src/crypto/internal/fips140/aes/gcm/gcm_noasm.go
++++ b/src/crypto/internal/fips140/aes/gcm/gcm_noasm.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build (!amd64 && !s390x && !ppc64 && !ppc64le && !arm64) || purego
++//go:build (!amd64 && !s390x && !ppc64 && !ppc64le && !arm64 && !arm) || purego
+ 
+ package gcm
+ 
+diff --git a/src/crypto/internal/fips140/aes/gcm/gcm_arm.go b/src/crypto/internal/fips140/aes/gcm/gcm_arm.go
+new file mode 100644
+--- /dev/null
++++ b/src/crypto/internal/fips140/aes/gcm/gcm_arm.go
+@@ -0,0 +1,148 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build arm && !purego
++
++package gcm
++
++import (
++	"crypto/internal/fips140/aes"
++	"crypto/internal/fips140/subtle"
++	"crypto/internal/fips140deps/byteorder"
++	"crypto/internal/fips140deps/cpu"
++	"crypto/internal/impl"
++)
++
++// useNEON controls whether ARMv7 NEON vmull.p8 GHASH is used.
++// Cortex-A7 lacks ARMv8 AES hardware instructions, so crypto/tls
++// continues to keep hasAESGCMHardwareSupport = false on GOARCH=arm.
++var useNEON = cpu.ARMHasNEON
++
++func init() {
++	impl.Register("gcm", "NEON", &useNEON)
++}
++
++func checkGenericIsExpected() {
++	if useNEON {
++		panic("gcm: internal error: using generic implementation despite hardware support")
++	}
++}
++
++// gcmHashKey stores the precomputed bit-reflected GHASH key H' = (H << 1) mod P
++// in native little-endian uint64 limbs for ARMv7 NEON Karatsuba multiplication.
++type gcmHashKey struct {
++	hLo  uint64 // bits [63:0] of H'
++	hHi  uint64 // bits [127:64] of H'
++	hMid uint64 // hLo ^ hHi
++	_    uint64 // pad to 32 bytes
++}
++
++type gcmPlatformData struct {
++	hashKey gcmHashKey
++}
++
++func initGCM(g *GCM) {
++	if !useNEON {
++		return
++	}
++	var h [gcmBlockSize]byte
++	aes.EncryptBlockInternal(&g.cipher, h[:], h[:])
++
++	hi := byteorder.BEUint64(h[0:8])
++	lo := byteorder.BEUint64(h[8:16])
++
++	// H' = (H << 1) ^ (-(H >> 127) & 0xc200000000000000_0000000000000001)
++	// Constant-time arithmetic right shift propagates bit 63 of hi.
++	mask := uint64(int64(hi) >> 63)
++	hHi := ((hi << 1) | (lo >> 63)) ^ (mask & 0xc200000000000000)
++	hLo := (lo << 1) ^ (mask & 0x0000000000000001)
++
++	g.hashKey.hLo = hLo
++	g.hashKey.hHi = hHi
++	g.hashKey.hMid = hLo ^ hHi
++}
++
++// ghashNEON updates hash in-place with GHASH(key, data) using ARMv7 NEON vmull.p8.
++// len(data) must be a multiple of 16 bytes; if len(data) < 16, it is a no-op.
++//
++//go:noescape
++func ghashNEON(key *gcmHashKey, hash *[gcmBlockSize]byte, data []byte)
++
++func paddedGHASHNEON(key *gcmHashKey, hash *[gcmBlockSize]byte, data []byte) {
++	full := len(data) &^ (gcmBlockSize - 1)
++	if full > 0 {
++		ghashNEON(key, hash, data[:full])
++		data = data[full:]
++	}
++	if len(data) > 0 {
++		var block [gcmBlockSize]byte
++		copy(block[:], data)
++		ghashNEON(key, hash, block[:])
++	}
++}
++
++func deriveCounterNEON(key *gcmHashKey, counter *[gcmBlockSize]byte, nonce []byte) {
++	if len(nonce) == gcmStandardNonceSize {
++		copy(counter[:], nonce)
++		counter[gcmBlockSize-1] = 1
++		return
++	}
++	var hash [gcmBlockSize]byte
++	paddedGHASHNEON(key, &hash, nonce)
++	var lenBlock [gcmBlockSize]byte
++	byteorder.BEPutUint64(lenBlock[8:], uint64(len(nonce))*8)
++	ghashNEON(key, &hash, lenBlock[:])
++	copy(counter[:], hash[:])
++}
++
++func gcmAuthNEON(out []byte, key *gcmHashKey, tagMask *[gcmBlockSize]byte, ciphertext, additionalData []byte) {
++	var hash [gcmBlockSize]byte
++	paddedGHASHNEON(key, &hash, additionalData)
++	paddedGHASHNEON(key, &hash, ciphertext)
++	var lenBlock [gcmBlockSize]byte
++	byteorder.BEPutUint64(lenBlock[:8], uint64(len(additionalData))*8)
++	byteorder.BEPutUint64(lenBlock[8:], uint64(len(ciphertext))*8)
++	ghashNEON(key, &hash, lenBlock[:])
++	subtle.XORBytes(out, hash[:], tagMask[:])
++}
++
++func seal(out []byte, g *GCM, nonce, plaintext, data []byte) {
++	if !useNEON {
++		sealGeneric(out, g, nonce, plaintext, data)
++		return
++	}
++	var counter, tagMask [gcmBlockSize]byte
++	deriveCounterNEON(&g.hashKey, &counter, nonce)
++	aes.EncryptBlockInternal(&g.cipher, tagMask[:], counter[:])
++	gcmInc32(&counter)
++
++	gcmCounterCryptGeneric(&g.cipher, out, plaintext, &counter)
++
++	var tag [gcmTagSize]byte
++	gcmAuthNEON(tag[:], &g.hashKey, &tagMask, out[:len(plaintext)], data)
++	copy(out[len(plaintext):], tag[:])
++}
++
++func open(out []byte, g *GCM, nonce, ciphertext, data []byte) error {
++	if !useNEON {
++		return openGeneric(out, g, nonce, ciphertext, data)
++	}
++	var counter, tagMask [gcmBlockSize]byte
++	deriveCounterNEON(&g.hashKey, &counter, nonce)
++	aes.EncryptBlockInternal(&g.cipher, tagMask[:], counter[:])
++	gcmInc32(&counter)
++
++	tag := ciphertext[len(ciphertext)-g.tagSize:]
++	ciphertext = ciphertext[:len(ciphertext)-g.tagSize]
++
++	var expectedTag [gcmTagSize]byte
++	gcmAuthNEON(expectedTag[:], &g.hashKey, &tagMask, ciphertext, data)
++	if subtle.ConstantTimeCompare(expectedTag[:g.tagSize], tag) != 1 {
++		return errOpen
++	}
++
++	gcmCounterCryptGeneric(&g.cipher, out, ciphertext, &counter)
++
++	return nil
++}
+diff --git a/src/crypto/internal/fips140/aes/gcm/ghash_arm.s b/src/crypto/internal/fips140/aes/gcm/ghash_arm.s
+new file mode 100644
+--- /dev/null
++++ b/src/crypto/internal/fips140/aes/gcm/ghash_arm.s
+@@ -0,0 +1,219 @@
++// Copyright 2026 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build arm && !purego
++
++#include "textflag.h"
++
++// ARMv7 Advanced SIMD (NEON) constant-time GHASH using vmull.p8.
++//
++// Algorithm:
++//   - Bit-reflected GF(2^128) multiplication modulo x^128 + x^7 + x^2 + x + 1,
++//     with precomputed H' = (H << 1) mod P passed in native little-endian
++//     uint64 limbs (hLo, hHi, hMid = hLo^hHi) from gcm_arm.go.
++//   - 128x128 carry-less product via 3-way Karatsuba into three 64x64 products.
++//   - Each 64x64 carry-less product uses 8 vmull.p8 instructions (byte-diagonal
++//     convolution with VEXT.8 rotations + k48/k32/k16 high-half folding + Horner
++//     1-byte left shifts) -- zero secret-dependent memory lookups or branches.
++//   - 256->128-bit reduction uses two 64-bit steps vectorized in Q/D registers.
++//   - All memory loads/stores use unaligned-safe VLD1.8 / VST1.8 (1B alignment,
++//     SCTLR.A-independent on ARMv7 little-endian).
++//   - Go ARM32 cmd/asm lacks native mnemonics for ARMv7 NEON instructions, so
++//     each NEON opcode is emitted via WORD and verified against GNU binutils
++//     arm-buildroot-linux-gnueabi-as / objdump.
++//
++// Register map:
++//   R0 = key (*gcmHashKey: hLo, hHi, hMid)
++//   R1 = hash (*[16]byte)
++//   R2 = data.ptr (*byte)
++//   R3 = data.len (rounded down to multiple of 16)
++//   Q0 (D1:D0)   = GHASH state (Y_hi : Y_lo)
++//   Q1 (D3:D2)   = block load / Lo = clmul64(Y_lo, H_lo) / (Z1 : Z0)
++//   Q2 (D5:D4)   = Hi = clmul64(Y_hi, H_hi) / (Z3 : Z2)
++//   Q3 (D7:D6)   = Mid = clmul64(Y_mid, H_mid)
++//   Q4..Q7       = clmul64 & reduction temporaries
++//   Q10 (D21:D20)= (H_hi : H_lo)
++//   Q11 (D23:D22)= (Y_mid : H_mid)
++//   Q12 (D25:D24)= zero
++//   Q13 (D27:D26)= (M2=0xFFFFFFFF00000000 : M1=0xFFFF000000000000)
++//   Q14 (D29:D28)= (scratch D29 : M3=0xFFFFFFFFFFFF0000)
++
++// func ghashNEON(key *gcmHashKey, hash *[16]byte, data []byte)
++TEXT ·ghashNEON(SB), NOSPLIT, $0-20
++	MOVW	key+0(FP), R0
++	MOVW	hash+4(FP), R1
++	MOVW	data_base+8(FP), R2
++	MOVW	data_len+12(FP), R3
++	BIC	$15, R3
++	CMP	$0, R3
++	B.EQ	done
++
++	// Prologue: load H', load & byte-reverse Y, build zero & k16/k32/k48 masks
++	WORD	$0xf460460f	// vld1.8 {d20, d21, d22}, [r0]     (vld1.8 {d20-d22}, [r0])
++	WORD	$0xf4210a0f	// vld1.8 {d0, d1}, [r1]            (vld1.8 {d0-d1}, [r1])
++	WORD	$0xf3b00040	// vrev64.8 q0, q0                  (vrev64.8 q0, q0)
++	WORD	$0xf3b20001	// vswp d0, d1                      (vswp d0, d1)
++	WORD	$0xf34881f8	// veor q12, q12, q12               (veor q12, q12, q12)
++	WORD	$0xf3c7ae1f	// vmvn.i8 d26, #0                  (vmov.i8 d26, #255 ; 0xff)
++	WORD	$0xf2d0c5ba	// vshl.i64 d28, d26, #16           (vshl.s64 d28, d26, #16)
++	WORD	$0xf2e0b5ba	// vshl.i64 d27, d26, #32           (vshl.s64 d27, d26, #32)
++	WORD	$0xf2f0a5ba	// vshl.i64 d26, d26, #48           (vshl.s64 d26, d26, #48 ; 0x30)
++
++loop:
++	// Load 16B big-endian block (unaligned-safe), XOR into Y, compute Y_mid
++	WORD	$0xf4222a0d	// vld1.8 {d2, d3}, [r2]!           (vld1.8 {d2-d3}, [r2]!)
++	WORD	$0xf3b02042	// vrev64.8 q1, q1                  (vrev64.8 q1, q1)
++	WORD	$0xf3011112	// veor d1, d1, d2                  (veor d1, d1, d2)
++	WORD	$0xf3000113	// veor d0, d0, d3                  (veor d0, d0, d3)
++	WORD	$0xf3407111	// veor d23, d0, d1                 (veor d23, d0, d1)
++	// Lo (Q1 = D3:D2) = clmul64(Y_lo=D0, H_lo=D20)
++	WORD	$0xf2b4c4a4	// vext.8 d12, d20, d20, #4         (vext.8 d12, d20, d20, #4)
++	WORD	$0xf2b4e3a4	// vext.8 d14, d20, d20, #3         (vext.8 d14, d20, d20, #3)
++	WORD	$0xf2b0f300	// vext.8 d15, d0, d0, #3           (vext.8 d15, d0, d0, #3)
++	WORD	$0xf2802e0c	// vmull.p8 q1, d0, d12             (vmull.p8 q1, d0, d12)
++	WORD	$0xf2808e0e	// vmull.p8 q4, d0, d14             (vmull.p8 q4, d0, d14)
++	WORD	$0xf28fae24	// vmull.p8 q5, d15, d20            (vmull.p8 q5, d15, d20)
++	WORD	$0xf3022113	// veor d2, d2, d3                  (veor d2, d2, d3)
++	WORD	$0xf22831b8	// vmov d3, d24                     (vorr d3, d24, d24)
++	WORD	$0xf2b82fc2	// vext.8 q1, q12, q1, #15          (vext.8 q1, q12, q1, #15)
++	WORD	$0xf2b4c2a4	// vext.8 d12, d20, d20, #2         (vext.8 d12, d20, d20, #2)
++	WORD	$0xf2b0d200	// vext.8 d13, d0, d0, #2           (vext.8 d13, d0, d0, #2)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13c	// vand d29, d9, d28                (vand d29, d9, d28)
++	WORD	$0xf219913c	// vbic d9, d9, d28                 (vbic d9, d9, d28)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3022158	// veor q1, q1, q4                  (veor q1, q1, q4)
++	WORD	$0xf2b82fc2	// vext.8 q1, q12, q1, #15          (vext.8 q1, q12, q1, #15)
++	WORD	$0xf2808e0c	// vmull.p8 q4, d0, d12             (vmull.p8 q4, d0, d12)
++	WORD	$0xf28dae24	// vmull.p8 q5, d13, d20            (vmull.p8 q5, d13, d20)
++	WORD	$0xf2b4e1a4	// vext.8 d14, d20, d20, #1         (vext.8 d14, d20, d20, #1)
++	WORD	$0xf2b0f100	// vext.8 d15, d0, d0, #1           (vext.8 d15, d0, d0, #1)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13b	// vand d29, d9, d27                (vand d29, d9, d27)
++	WORD	$0xf219913b	// vbic d9, d9, d27                 (vbic d9, d9, d27)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3022158	// veor q1, q1, q4                  (veor q1, q1, q4)
++	WORD	$0xf2b82fc2	// vext.8 q1, q12, q1, #15          (vext.8 q1, q12, q1, #15)
++	WORD	$0xf2808e0e	// vmull.p8 q4, d0, d14             (vmull.p8 q4, d0, d14)
++	WORD	$0xf28fae24	// vmull.p8 q5, d15, d20            (vmull.p8 q5, d15, d20)
++	WORD	$0xf280ce24	// vmull.p8 q6, d0, d20             (vmull.p8 q6, d0, d20)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13a	// vand d29, d9, d26                (vand d29, d9, d26)
++	WORD	$0xf219913a	// vbic d9, d9, d26                 (vbic d9, d9, d26)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3022158	// veor q1, q1, q4                  (veor q1, q1, q4)
++	WORD	$0xf2b82fc2	// vext.8 q1, q12, q1, #15          (vext.8 q1, q12, q1, #15)
++	WORD	$0xf302215c	// veor q1, q1, q6                  (veor q1, q1, q6)
++	// Hi (Q2 = D5:D4) = clmul64(Y_hi=D1, H_hi=D21)
++	WORD	$0xf2b5c4a5	// vext.8 d12, d21, d21, #4         (vext.8 d12, d21, d21, #4)
++	WORD	$0xf2b5e3a5	// vext.8 d14, d21, d21, #3         (vext.8 d14, d21, d21, #3)
++	WORD	$0xf2b1f301	// vext.8 d15, d1, d1, #3           (vext.8 d15, d1, d1, #3)
++	WORD	$0xf2814e0c	// vmull.p8 q2, d1, d12             (vmull.p8 q2, d1, d12)
++	WORD	$0xf2818e0e	// vmull.p8 q4, d1, d14             (vmull.p8 q4, d1, d14)
++	WORD	$0xf28fae25	// vmull.p8 q5, d15, d21            (vmull.p8 q5, d15, d21)
++	WORD	$0xf3044115	// veor d4, d4, d5                  (veor d4, d4, d5)
++	WORD	$0xf22851b8	// vmov d5, d24                     (vorr d5, d24, d24)
++	WORD	$0xf2b84fc4	// vext.8 q2, q12, q2, #15          (vext.8 q2, q12, q2, #15)
++	WORD	$0xf2b5c2a5	// vext.8 d12, d21, d21, #2         (vext.8 d12, d21, d21, #2)
++	WORD	$0xf2b1d201	// vext.8 d13, d1, d1, #2           (vext.8 d13, d1, d1, #2)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13c	// vand d29, d9, d28                (vand d29, d9, d28)
++	WORD	$0xf219913c	// vbic d9, d9, d28                 (vbic d9, d9, d28)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3044158	// veor q2, q2, q4                  (veor q2, q2, q4)
++	WORD	$0xf2b84fc4	// vext.8 q2, q12, q2, #15          (vext.8 q2, q12, q2, #15)
++	WORD	$0xf2818e0c	// vmull.p8 q4, d1, d12             (vmull.p8 q4, d1, d12)
++	WORD	$0xf28dae25	// vmull.p8 q5, d13, d21            (vmull.p8 q5, d13, d21)
++	WORD	$0xf2b5e1a5	// vext.8 d14, d21, d21, #1         (vext.8 d14, d21, d21, #1)
++	WORD	$0xf2b1f101	// vext.8 d15, d1, d1, #1           (vext.8 d15, d1, d1, #1)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13b	// vand d29, d9, d27                (vand d29, d9, d27)
++	WORD	$0xf219913b	// vbic d9, d9, d27                 (vbic d9, d9, d27)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3044158	// veor q2, q2, q4                  (veor q2, q2, q4)
++	WORD	$0xf2b84fc4	// vext.8 q2, q12, q2, #15          (vext.8 q2, q12, q2, #15)
++	WORD	$0xf2818e0e	// vmull.p8 q4, d1, d14             (vmull.p8 q4, d1, d14)
++	WORD	$0xf28fae25	// vmull.p8 q5, d15, d21            (vmull.p8 q5, d15, d21)
++	WORD	$0xf281ce25	// vmull.p8 q6, d1, d21             (vmull.p8 q6, d1, d21)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13a	// vand d29, d9, d26                (vand d29, d9, d26)
++	WORD	$0xf219913a	// vbic d9, d9, d26                 (vbic d9, d9, d26)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3044158	// veor q2, q2, q4                  (veor q2, q2, q4)
++	WORD	$0xf2b84fc4	// vext.8 q2, q12, q2, #15          (vext.8 q2, q12, q2, #15)
++	WORD	$0xf304415c	// veor q2, q2, q6                  (veor q2, q2, q6)
++	// Mid (Q3 = D7:D6) = clmul64(Y_mid=D23, H_mid=D22)
++	WORD	$0xf2b6c4a6	// vext.8 d12, d22, d22, #4         (vext.8 d12, d22, d22, #4)
++	WORD	$0xf2b6e3a6	// vext.8 d14, d22, d22, #3         (vext.8 d14, d22, d22, #3)
++	WORD	$0xf2b7f3a7	// vext.8 d15, d23, d23, #3         (vext.8 d15, d23, d23, #3)
++	WORD	$0xf2876e8c	// vmull.p8 q3, d23, d12            (vmull.p8 q3, d23, d12)
++	WORD	$0xf2878e8e	// vmull.p8 q4, d23, d14            (vmull.p8 q4, d23, d14)
++	WORD	$0xf28fae26	// vmull.p8 q5, d15, d22            (vmull.p8 q5, d15, d22)
++	WORD	$0xf3066117	// veor d6, d6, d7                  (veor d6, d6, d7)
++	WORD	$0xf22871b8	// vmov d7, d24                     (vorr d7, d24, d24)
++	WORD	$0xf2b86fc6	// vext.8 q3, q12, q3, #15          (vext.8 q3, q12, q3, #15)
++	WORD	$0xf2b6c2a6	// vext.8 d12, d22, d22, #2         (vext.8 d12, d22, d22, #2)
++	WORD	$0xf2b7d2a7	// vext.8 d13, d23, d23, #2         (vext.8 d13, d23, d23, #2)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13c	// vand d29, d9, d28                (vand d29, d9, d28)
++	WORD	$0xf219913c	// vbic d9, d9, d28                 (vbic d9, d9, d28)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3066158	// veor q3, q3, q4                  (veor q3, q3, q4)
++	WORD	$0xf2b86fc6	// vext.8 q3, q12, q3, #15          (vext.8 q3, q12, q3, #15)
++	WORD	$0xf2878e8c	// vmull.p8 q4, d23, d12            (vmull.p8 q4, d23, d12)
++	WORD	$0xf28dae26	// vmull.p8 q5, d13, d22            (vmull.p8 q5, d13, d22)
++	WORD	$0xf2b6e1a6	// vext.8 d14, d22, d22, #1         (vext.8 d14, d22, d22, #1)
++	WORD	$0xf2b7f1a7	// vext.8 d15, d23, d23, #1         (vext.8 d15, d23, d23, #1)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13b	// vand d29, d9, d27                (vand d29, d9, d27)
++	WORD	$0xf219913b	// vbic d9, d9, d27                 (vbic d9, d9, d27)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3066158	// veor q3, q3, q4                  (veor q3, q3, q4)
++	WORD	$0xf2b86fc6	// vext.8 q3, q12, q3, #15          (vext.8 q3, q12, q3, #15)
++	WORD	$0xf2878e8e	// vmull.p8 q4, d23, d14            (vmull.p8 q4, d23, d14)
++	WORD	$0xf28fae26	// vmull.p8 q5, d15, d22            (vmull.p8 q5, d15, d22)
++	WORD	$0xf287cea6	// vmull.p8 q6, d23, d22            (vmull.p8 q6, d23, d22)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf249d13a	// vand d29, d9, d26                (vand d29, d9, d26)
++	WORD	$0xf219913a	// vbic d9, d9, d26                 (vbic d9, d9, d26)
++	WORD	$0xf308813d	// veor d8, d8, d29                 (veor d8, d8, d29)
++	WORD	$0xf3066158	// veor q3, q3, q4                  (veor q3, q3, q4)
++	WORD	$0xf2b86fc6	// vext.8 q3, q12, q3, #15          (vext.8 q3, q12, q3, #15)
++	WORD	$0xf306615c	// veor q3, q3, q6                  (veor q3, q3, q6)
++	// Karatsuba recombination: Q1=(Z1:Z0), Q2=(Z3:Z2)
++	WORD	$0xf3066152	// veor q3, q3, q1                  (veor q3, q3, q1)
++	WORD	$0xf3066154	// veor q3, q3, q2                  (veor q3, q3, q2)
++	WORD	$0xf3033116	// veor d3, d3, d6                  (veor d3, d3, d6)
++	WORD	$0xf3044117	// veor d4, d4, d7                  (veor d4, d4, d7)
++	// GF(2^128) reduction modulo x^128+x^7+x^2+x+1 -> Q0=(Y_hi:Y_lo)
++	WORD	$0xf2bf8592	// vshl.i64 d8, d2, #63             (vshl.s64 d8, d2, #63 ; 0x3f)
++	WORD	$0xf2be9592	// vshl.i64 d9, d2, #62             (vshl.s64 d9, d2, #62 ; 0x3e)
++	WORD	$0xf2b9a592	// vshl.i64 d10, d2, #57            (vshl.s64 d10, d2, #57 ; 0x39)
++	WORD	$0xf3088119	// veor d8, d8, d9                  (veor d8, d8, d9)
++	WORD	$0xf303311a	// veor d3, d3, d10                 (veor d3, d3, d10)
++	WORD	$0xf3033118	// veor d3, d3, d8                  (veor d3, d3, d8)
++	WORD	$0xf3bf80d2	// vshr.u64 q4, q1, #1              (vshr.u64 q4, q1, #1)
++	WORD	$0xf3bea0d2	// vshr.u64 q5, q1, #2              (vshr.u64 q5, q1, #2)
++	WORD	$0xf3b9c0d2	// vshr.u64 q6, q1, #7              (vshr.u64 q6, q1, #7)
++	WORD	$0xf3040152	// veor q0, q2, q1                  (veor q0, q2, q1)
++	WORD	$0xf308815a	// veor q4, q4, q5                  (veor q4, q4, q5)
++	WORD	$0xf300015c	// veor q0, q0, q6                  (veor q0, q0, q6)
++	WORD	$0xf3000158	// veor q0, q0, q4                  (veor q0, q0, q4)
++	WORD	$0xf2bf8593	// vshl.i64 d8, d3, #63             (vshl.s64 d8, d3, #63 ; 0x3f)
++	WORD	$0xf2be9593	// vshl.i64 d9, d3, #62             (vshl.s64 d9, d3, #62 ; 0x3e)
++	WORD	$0xf2b9a593	// vshl.i64 d10, d3, #57            (vshl.s64 d10, d3, #57 ; 0x39)
++	WORD	$0xf3088119	// veor d8, d8, d9                  (veor d8, d8, d9)
++	WORD	$0xf300011a	// veor d0, d0, d10                 (veor d0, d0, d10)
++	WORD	$0xf3000118	// veor d0, d0, d8                  (veor d0, d0, d8)
++
++	SUB.S	$16, R3
++	B.NE	loop
++
++	// Epilogue: byte-reverse Y and store to hash[0..15] (unaligned-safe)
++	WORD	$0xf3b20001	// vswp d0, d1                      (vswp d0, d1)
++	WORD	$0xf3b00040	// vrev64.8 q0, q0                  (vrev64.8 q0, q0)
++	WORD	$0xf4010a0f	// vst1.8 {d0, d1}, [r1]            (vst1.8 {d0-d1}, [r1])
++
++done:
++	RET

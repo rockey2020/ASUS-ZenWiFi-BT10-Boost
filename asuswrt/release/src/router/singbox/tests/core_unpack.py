@@ -28,12 +28,13 @@ CLI = '''
 #include <stdio.h>
 #include "unpack.h"
 int main(int argc, char **argv) {
-    if (argc!=7) return 10;
+    if (argc!=7 && argc!=8) return 10;
     struct core_asset a={0};
     snprintf(a.version,sizeof(a.version),"%s",argv[3]);
     snprintf(a.digest,sizeof(a.digest),"%s",argv[4]);
     a.size=strtoul(argv[5],NULL,10);
     snprintf(a.program,sizeof(a.program),"%s",argv[6]);
+    a.build=argc==8 ? (unsigned int)strtoul(argv[7],NULL,10) : 0U;
     return -core_unpack(argv[1],argv[2],&a);
 }
 '''
@@ -78,9 +79,9 @@ with tempfile.TemporaryDirectory() as td:
     dest = tmp / "program"
     sample = tmp / "input.xz"
 
-    def run(path, expected, program, digest=None, size=None, version="1.14.11"):
+    def run(path, expected, program, digest=None, size=None, version="1.14.11", build=0):
         status = sp.run([cli, path, dest, version, digest or sha(path),
-                         str(size if size is not None else path.stat().st_size), program],
+                         str(size if size is not None else path.stat().st_size), program, str(build)],
                         timeout=30).returncode
         assert status == expected, (path, status, expected)
         if expected == 2:
@@ -123,7 +124,8 @@ with tempfile.TemporaryDirectory() as td:
     run(sample, 2, program, size=len(compressed)+1)
     run(sample, 2, program, digest="0"*64)
     run(sample, 2, "0"*64)
-    run(sample, 2, program, version="1.14.10")
+    run(sample, 2, program, version="1.14.10", build=0)
+    run(sample, 2, program, version="1.14.13", build=1)
     run(sample, 2, program, version="invalid")
     print("PASS size, both digests, pinned minimum version, existing files and symlink guards")
 
