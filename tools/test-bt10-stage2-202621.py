@@ -1144,7 +1144,7 @@ int main(void) {{
     int mcpd_tids[] = {{ 27, 2701, 2702 }};
     mk_proc(27, "mcpd", mcpd_tids, 3);
 
-    /* Tier -10 data-plane proxy & Tier +5 polling daemons (asus-2026.23) */
+    /* Tier +2 user-space sing-box; bt10-bhd and smarthaul stay untouched at nice 0 (asus-2026.24) */
     mk_proc(28, "sing-box", NULL, 0);
     mk_proc(29, "bt10-bhd", NULL, 0);
     mk_proc(30, "smarthaul", NULL, 0);
@@ -1165,7 +1165,7 @@ int main(void) {{
     mk_proc(112, "xbow_wlan__fwq", NULL, 0);
 
     bt10_tune_rt_threads();
-    assert(g_n == 23); /* 17 single-thread + 3 mcpd TIDs + sing-box + bt10-bhd + smarthaul */
+    assert(g_n == 21); /* 17 single-thread + 3 mcpd TIDs + sing-box (+2); bt10-bhd/smarthaul untouched */
     assert_tuned(10, -15); assert_tuned(11, -15); assert_tuned(12, -15);
     assert_tuned(13, -14);
     assert_tuned(14, -12); assert_tuned(15, -12); assert_tuned(16, -12);
@@ -1174,9 +1174,9 @@ int main(void) {{
     assert_tuned(23, -10); assert_tuned(24, -10); assert_tuned(25, -10);
     assert_tuned(26, -5);
     assert_tuned(27, -5); assert_tuned(2701, -5); assert_tuned(2702, -5);
-    assert_tuned(28, -10);
-    assert_tuned(29, 5);
-    assert_tuned(30, 5);
+    assert_tuned(28, 2);
+    assert_untouched(29);
+    assert_untouched(30);
 
     assert_untouched(1);
     for (int p = 100; p <= 112; p++) if (p != 104) assert_untouched(p);

@@ -1293,11 +1293,11 @@ def test_m5(work: Path, modes):
     assert "0x08000000" not in sb, "Legacy 0x08000000 mark still present in bt10_singbox.c!"
     assert '#define SB_MARK "0x00040000/0x00040000"' in sb
     assert '#define SB_MARK_VAL 0x00040000U' in sb
-    assert 'setenv("GOMAXPROCS", "3", 1)' in sb
-    assert 'setenv("GOGC", "200", 1)' in sb
-    assert 'setenv("GOMEMLIMIT", "192MiB", 1)' in sb
-    assert "CPU_SET(0, &mask);" in sb and "CPU_SET(1, &mask);" in sb and "CPU_SET(3, &mask);" in sb and "CPU_SET(2, &mask);" not in sb
-    assert "setpriority(PRIO_PROCESS, 0, -10)" in sb
+    assert 'setenv("GOMAXPROCS", "2", 1)' in sb
+    assert 'setenv("GOGC", "100", 1)' in sb
+    assert 'setenv("GOMEMLIMIT", "256MiB", 1)' in sb
+    assert "CPU_SET(1, &mask);" in sb and "CPU_SET(3, &mask);" in sb and "CPU_SET(0, &mask);" not in sb and "CPU_SET(2, &mask);" not in sb
+    assert "setpriority(PRIO_PROCESS, 0, 2)" in sb
 
     # Verify bt10_adguard.c unpinned + nice 0 + GOMAXPROCS=2 + GOMEMLIMIT=192MiB + cache_optimistic + updated AdGuardHome.yaml
     agh = (RC / "bt10_adguard.c").read_text(encoding="utf-8", errors="ignore")
@@ -1563,6 +1563,8 @@ static int mock_fprintf(FILE *fp, const char *fmt, ...) {{
     return r;
 }}
 #define fprintf mock_fprintf
+
+static const char *nvram_safe_get(const char *k) {{ (void)k; return ""; }}
 
 {sb_defs}
 {sb_intercept_slice}

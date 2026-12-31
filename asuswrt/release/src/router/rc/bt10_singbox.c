@@ -39,9 +39,6 @@
 #ifndef SB_IPSET_BIN
 #define SB_IPSET_BIN "/usr/sbin/ipset"
 #endif
-#ifndef SB_CONNTRACK_BIN
-#define SB_CONNTRACK_BIN "/usr/sbin/conntrack"
-#endif
 #define SB_READY_CACHE_SEC 60
 #define SB_SET_D4 "bt10_sb_direct4"
 #define SB_SET_D6 "bt10_sb_direct6"
@@ -194,9 +191,9 @@ static void sb_devices(FILE *fp, const struct sb_instance *s, const char *chain,
 
 /* Source must arrive on the primary bridge. Skip local addresses (including
  * global IPv6 prefixes), specials, DNS/DoT/DoQ, DHCP(v6) and IPsec control.
- * After local/control exemptions and MAC exclusions, established proxied
- * flows hit the CONNMARK bit 18 fast-path directly into TPROXY :17890
- * (never -m socket --transparent for UDP!). */
+ * Never read or write ct->mark (disjoint from tdts_udb.ko); use per-packet
+ * skb->mark bit 18 exclusively via TPROXY --tproxy-mark (and never -m socket
+ * --transparent for UDP). */
 static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const char *ip, const char *mask)
 {
 	static const char *const bypass[] = {
@@ -219,23 +216,18 @@ static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const ch
 		fprintf(fp, "-A " SB_TP " ! -s %s/%s -j RETURN\n", ip, mask);
 		fprintf(fp, "-A " SB_TP " -d %s/%s -j RETURN\n", ip, mask);
 		fprintf(fp, "-A " SB_TP " -m addrtype --dst-type LOCAL -j RETURN\n");
+		fprintf(fp, "-A " SB_TP " -m addrtype --dst-type BROADCAST,MULTICAST -j RETURN\n");
 		for (i = 0; bypass[i]; ++i)
 			fprintf(fp, "-A " SB_TP " -d %s -j RETURN\n", bypass[i]);
 	}
 	fprintf(fp, "-A " SB_TP " -p tcp -m multiport --dports 53,853 -j RETURN\n");
 	fprintf(fp, "-A " SB_TP " -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\n");
 	sb_devices(fp, s, SB_TP, "RETURN");
-	fprintf(fp, "-A " SB_TP " -p udp -m connmark --mark " SB_MARK
-	        " -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
-	fprintf(fp, "-A " SB_TP " -p tcp -m connmark --mark " SB_MARK
-	        " -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
 	/* Proxy ipset rules MUST precede direct ipset RETURN for strict precedence. */
 	if (v6 ? (s->ipset_flags & SB_IPSET_P6) : (s->ipset_flags & SB_IPSET_P4)) {
 		const char *pset = v6 ? SB_SET_P6 : SB_SET_P4;
-		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p tcp -j CONNMARK --set-mark " SB_MARK "\n", pset);
 		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
 		        pset, SB_TRANSPARENT_PORT);
-		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p udp -j CONNMARK --set-mark " SB_MARK "\n", pset);
 		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
 		        pset, SB_TRANSPARENT_PORT);
 	}
@@ -243,16 +235,88 @@ static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const ch
 		const char *dset = v6 ? SB_SET_D6 : SB_SET_D4;
 		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -j RETURN\n", dset);
 	}
-	fprintf(fp, "-A " SB_TP " -p tcp -j CONNMARK --set-mark " SB_MARK "\n");
 	fprintf(fp, "-A " SB_TP " -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
-	fprintf(fp, "-A " SB_TP " -p udp -j CONNMARK --set-mark " SB_MARK "\n");
 	fprintf(fp, "-A " SB_TP " -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
 }
 
-/* WAN egress (sch_fq q->internal 0:7, bounded <=600B @ 400pps burst 64) and
- * LAN/Wi-Fi downlink (DSCP CS4 -> AC_VI, immune to tdts mark wipe, bounded
- * <=512B @ 250pps burst 64, excluding DNS/QUIC-443/mDNS/SSDP) priority chains. */
-static void sb_qos_rules(FILE *fp, int v6)
+static void sb_emit_out_v4_lan_guard(FILE *fp, const struct sb_instance *s)
+{
+	uint32_t ip_h = ntohl(s->ip.s_addr);
+	uint32_t mask_h = ntohl(s->mask.s_addr);
+	char net_str[INET_ADDRSTRLEN];
+
+	if (mask_h && !(~mask_h & (~mask_h + 1U))) {
+		struct in_addr net_a = { .s_addr = htonl(ip_h & mask_h) };
+		int pfx = __builtin_popcount(mask_h);
+		if (pfx >= 1 && pfx <= 32 && inet_ntop(AF_INET, &net_a, net_str, sizeof(net_str))) {
+			fprintf(fp, "-A " SB_OUT " -s %s/%d -j RETURN\n", net_str, pfx);
+			return;
+		}
+	}
+	if (ip_h && inet_ntop(AF_INET, &s->ip, net_str, sizeof(net_str))) {
+		fprintf(fp, "-A " SB_OUT " -s %s/32 -j RETURN\n", net_str);
+		return;
+	}
+	{
+		struct in_addr nv_ip, nv_mask;
+		if (inet_pton(AF_INET, nvram_safe_get("lan_ipaddr"), &nv_ip) == 1) {
+			if (inet_pton(AF_INET, nvram_safe_get("lan_netmask"), &nv_mask) == 1) {
+				uint32_t nm = ntohl(nv_mask.s_addr);
+				if (nm && !(~nm & (~nm + 1U))) {
+					struct in_addr na = { .s_addr = htonl(ntohl(nv_ip.s_addr) & nm) };
+					int pfx = __builtin_popcount(nm);
+					if (pfx >= 1 && pfx <= 32 && inet_ntop(AF_INET, &na, net_str, sizeof(net_str))) {
+						fprintf(fp, "-A " SB_OUT " -s %s/%d -j RETURN\n", net_str, pfx);
+						return;
+					}
+				}
+			}
+			if (inet_ntop(AF_INET, &nv_ip, net_str, sizeof(net_str)))
+				fprintf(fp, "-A " SB_OUT " -s %s/32 -j RETURN\n", net_str);
+		}
+	}
+}
+
+static void sb_emit_out_v6_pfx_fallback(FILE *fp, const char *raw)
+{
+	char addr_buf[INET6_ADDRSTRLEN], norm[INET6_ADDRSTRLEN];
+	struct in6_addr a6;
+	const char *slash;
+	const char *plen_s;
+	char *end = NULL;
+	long plen;
+
+	if (!raw || !*raw)
+		return;
+	slash = strchr(raw, '/');
+	if (slash) {
+		size_t alen = (size_t)(slash - raw);
+		if (alen == 0 || alen >= sizeof(addr_buf))
+			return;
+		memcpy(addr_buf, raw, alen);
+		addr_buf[alen] = '\0';
+		plen_s = slash + 1;
+	} else {
+		if (strlen(raw) >= sizeof(addr_buf))
+			return;
+		strcpy(addr_buf, raw);
+		plen_s = nvram_safe_get("ipv6_prefix_length");
+	}
+	if (!plen_s || !*plen_s || inet_pton(AF_INET6, addr_buf, &a6) != 1)
+		return;
+	plen = strtol(plen_s, &end, 10);
+	if (!end || *end != '\0' || plen < 1 || plen > 128)
+		return;
+	if (inet_ntop(AF_INET6, &a6, norm, sizeof(norm)))
+		fprintf(fp, "-A " SB_OUT " -s %s/%ld -j RETURN\n", norm, plen);
+}
+
+/* WAN egress (sch_fq q->internal 0:7 for native-UDP first hops only, bounded
+ * <=600B @ 400pps burst 64) and LAN/Wi-Fi downlink (mangle POSTROUTING -o br0,
+ * zero ip_route_me_harder() OUTPUT re-routing, DSCP CS4 -> AC_VI, excluding
+ * local/LAN/private sources and DNS/QUIC-443/mDNS/SSDP, bounded <=512B @
+ * 250pps burst 64 per dstip) priority chains. */
+static void sb_qos_rules(FILE *fp, const struct sb_instance *s, int v6)
 {
 	const char *suf = v6 ? "6" : "4";
 	fprintf(fp, "-A " SB_QOS " -o lo -j RETURN\n");
@@ -261,6 +325,33 @@ static void sb_qos_rules(FILE *fp, int v6)
 	        " -m length --length 0:600 -m hashlimit --hashlimit 400/sec"
 	        " --hashlimit-burst 64 --hashlimit-mode srcip --hashlimit-name sb_rt%s"
 	        " -j CLASSIFY --set-class 0:7\n", suf);
+	fprintf(fp, "-A " SB_OUT " ! -p udp -j RETURN\n");
+	if (v6) {
+		int i, emitted = 0;
+		fprintf(fp, "-A " SB_OUT " -s ::1/128 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s fe80::/10 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s fc00::/7 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s ff00::/8 -j RETURN\n");
+		for (i = 0; i < s->count && i < SB_MAX_PREFIX; i++) {
+			if (s->prefix[i][0]) {
+				fprintf(fp, "-A " SB_OUT " -s %s -j RETURN\n", s->prefix[i]);
+				emitted = 1;
+			}
+		}
+		if (!emitted) {
+			const char *p = nvram_safe_get("lan6_prefix");
+			if (!p || !*p)
+				p = nvram_safe_get("ipv6_prefix");
+			sb_emit_out_v6_pfx_fallback(fp, p);
+		}
+	} else {
+		sb_emit_out_v4_lan_guard(fp, s);
+		fprintf(fp, "-A " SB_OUT " -s 127.0.0.0/8 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s 169.254.0.0/16 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s 10.0.0.0/8 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s 172.16.0.0/12 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s 192.168.0.0/16 -j RETURN\n");
+	}
 	fprintf(fp, "-A " SB_OUT " -p udp -m multiport --sports 53,443,5353,1900 -j RETURN\n");
 	fprintf(fp, "-A " SB_OUT " -p udp -m length --length 0:512 -m hashlimit --hashlimit 250/sec"
 	        " --hashlimit-burst 64 --hashlimit-mode dstip --hashlimit-name sb_lan_rt%s"
@@ -276,6 +367,10 @@ static void sb_clear_qos(int v6)
 	eval(cmd, "-t", "mangle", "-F", SB_QOS);
 	eval(cmd, "-t", "mangle", "-X", SB_QOS);
 	n = 0;
+	while (n++ < 4 && eval(cmd, "-t", "mangle", "-D", "POSTROUTING", "-o", "br0", "-j", SB_OUT) == 0)
+		;
+	/* Defensively remove any legacy mangle OUTPUT jump from earlier firmware. */
+	n = 0;
 	while (n++ < 4 && eval(cmd, "-t", "mangle", "-D", "OUTPUT", "-o", "br0", "-j", SB_OUT) == 0)
 		;
 	eval(cmd, "-t", "mangle", "-F", SB_OUT);
@@ -286,20 +381,23 @@ static int sb_apply_qos(const struct sb_instance *s, int v6)
 {
 	char *cmd = v6 ? "ip6tables" : "iptables";
 	FILE *fp;
-	int ret;
+	int ret, n = 0;
 
 	if (!(s->mode & SB_TRANSPARENT))
 		return 0;
 	if (v6 && !s->v6)
 		return 0;
+	/* Defensively strip any residual legacy OUTPUT jump before mounting POSTROUTING. */
+	while (n++ < 4 && eval(cmd, "-t", "mangle", "-D", "OUTPUT", "-o", "br0", "-j", SB_OUT) == 0)
+		;
 	if (!(fp = fopen(SB_RULES, "w")))
 		return -1;
 	fprintf(fp, "*mangle\n:" SB_QOS " - [0:0]\n:" SB_OUT " - [0:0]\n");
-	sb_qos_rules(fp, v6);
+	sb_qos_rules(fp, s, v6);
 	if (eval(cmd, "-t", "mangle", "-C", "POSTROUTING", "-j", SB_QOS))
 		fprintf(fp, "-A POSTROUTING -j " SB_QOS "\n");
-	if (eval(cmd, "-t", "mangle", "-C", "OUTPUT", "-o", "br0", "-j", SB_OUT))
-		fprintf(fp, "-A OUTPUT -o br0 -j " SB_OUT "\n");
+	if (eval(cmd, "-t", "mangle", "-C", "POSTROUTING", "-o", "br0", "-j", SB_OUT))
+		fprintf(fp, "-A POSTROUTING -o br0 -j " SB_OUT "\n");
 	fprintf(fp, "COMMIT\n");
 	ret = ferror(fp);
 	if (fclose(fp) || ret)
@@ -310,19 +408,6 @@ static int sb_apply_qos(const struct sb_instance *s, int v6)
 	if (ret)
 		sb_clear_qos(v6);
 	return ret;
-}
-
-/* Atomically clear ONLY bit 18 (0x00040000) from existing conntrack entries on
- * proxy start/reload/stop so active UDP flows re-evaluate updated MAC/CIDR rules
- * without touching QoS, Bandwidth Limiter, or Multi-WAN bits. */
-static void sb_clear_connmark(int v6)
-{
-	if (access(SB_CONNTRACK_BIN, X_OK) != 0)
-		return;
-	if (v6)
-		eval(SB_CONNTRACK_BIN, "-f", "ipv6", "-U", "--mark", "0/0x00040000");
-	else
-		eval(SB_CONNTRACK_BIN, "-U", "--mark", "0/0x00040000");
 }
 
 /* TPROXY retains the original destination. Never accept direct connections
@@ -1565,25 +1650,25 @@ static int sb_launch(char *const argv[], pid_t *out_pid)
 		for (fd = 3; fd < 1024; fd++)
 			close(fd);
 	}
-	(void)setpriority(PRIO_PROCESS, 0, -10);
+	(void)setpriority(PRIO_PROCESS, 0, 2);
 #ifdef __linux__
 	{
-		/* Pin to CPU0 + CPU1 + CPU3 (0xB), isolating from 5GHz heavy core CPU2. */
+		/* Pin to CPU1 + CPU3 (0xA), isolating from CPU0 (system/control)
+		 * and CPU2 (5GHz heavy core). */
 		cpu_set_t mask;
 		CPU_ZERO(&mask);
-		CPU_SET(0, &mask);
 		CPU_SET(1, &mask);
 		CPU_SET(3, &mask);
 		(void)sched_setaffinity(0, sizeof(mask), &mask);
 	}
 #endif
 	{
-		struct rlimit rl = { 16384, 16384 };
+		struct rlimit rl = { 4096, 4096 };
 		(void)setrlimit(RLIMIT_NOFILE, &rl);
 	}
-	setenv("GOMAXPROCS", "3", 1);
-	setenv("GOGC", "200", 1);
-	setenv("GOMEMLIMIT", "192MiB", 1);
+	setenv("GOMAXPROCS", "2", 1);
+	setenv("GOGC", "100", 1);
+	setenv("GOMEMLIMIT", "256MiB", 1);
 	execv(argv[0], argv);
 	_exit(127);
 }
@@ -1615,7 +1700,6 @@ static int sb_enable(struct sb_instance *s)
 	modprobe("xt_hashlimit");
 	s->qos_applied = 0;
 	for (v6 = 0; v6 <= s->v6; v6++) {
-		sb_clear_connmark(v6);
 		if (sb_route(v6, "add"))
 			return -1;
 		if (sb_rule(v6, "add")) {
@@ -1641,7 +1725,6 @@ static void sb_clear(const struct sb_instance *s)
 			eval(cmd, "-t", "mangle", "-F", SB_TP);
 			eval(cmd, "-t", "mangle", "-X", SB_TP);
 			sb_clear_qos(v6);
-			sb_clear_connmark(v6);
 			sb_rule(v6, "del");
 			sb_route(v6, "del");
 		}
@@ -1713,7 +1796,7 @@ static int sb_healthy(const struct sb_instance *s)
 		if ((s->qos_applied & (1 << v6)) &&
 		    (eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", "POSTROUTING",
 		          "-j", SB_QOS) ||
-		     eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", "OUTPUT",
+		     eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", "POSTROUTING",
 		          "-o", "br0", "-j", SB_OUT)))
 			return 0;
 		fp = popen(v6 ? "/usr/sbin/ip -6 route show table " SB_TABLE :
@@ -1757,11 +1840,6 @@ void bt10_singbox_reapply(const char *path)
 	if (!sb_read(&s) || !sb_process(s.pid, SB_CONFIG))
 		goto done;
 	if (routes) {
-		if (s.mode & SB_TRANSPARENT) {
-			sb_clear_connmark(0);
-			if (s.v6)
-				sb_clear_connmark(1);
-		}
 		if ((s.routes & 1) && !sb_policy(0) && sb_rule(0, "add"))
 			f_write_string(SB_RETRY, "1", 0, 0600);
 		goto done;
@@ -1779,12 +1857,10 @@ void bt10_singbox_reapply(const char *path)
 			modprobe("xt_length");
 			modprobe("xt_hashlimit");
 			if (all || m4) {
-				sb_clear_connmark(0);
 				if (sb_apply_qos(&s, 0))
 					qos_err = 1;
 			}
 			if ((all || m6) && s.v6) {
-				sb_clear_connmark(1);
 				if (sb_apply_qos(&s, 1))
 					qos_err = 1;
 			}

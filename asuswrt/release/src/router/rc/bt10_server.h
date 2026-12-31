@@ -226,18 +226,23 @@ static int srv_launch(char *const argv[], pid_t *out_pid)
 		for (fd = 3; fd < 1024; fd++)
 			close(fd);
 	}
+	(void)setpriority(PRIO_PROCESS, 0, 2);
 #ifdef __linux__
 	{
-		/* Pin to CPU0 + CPU1 + CPU3 (0xB), isolating from 5GHz heavy core CPU2. */
+		/* Pin to CPU3 only (0x8), isolating from CPU0 (system/control),
+		 * CPU1 (2.4GHz + client sing-box) and CPU2 (5GHz heavy core). */
 		cpu_set_t mask;
 		CPU_ZERO(&mask);
-		CPU_SET(0, &mask);
-		CPU_SET(1, &mask);
 		CPU_SET(3, &mask);
 		(void)sched_setaffinity(0, sizeof(mask), &mask);
 	}
 #endif
-	setenv("GOMAXPROCS", "2", 1);
+	{
+		struct rlimit rl = { 4096, 4096 };
+		(void)setrlimit(RLIMIT_NOFILE, &rl);
+	}
+	setenv("GOMAXPROCS", "1", 1);
+	setenv("GOGC", "100", 1);
 	setenv("GOMEMLIMIT", "128MiB", 1);
 	execv(argv[0], argv);
 	_exit(127);

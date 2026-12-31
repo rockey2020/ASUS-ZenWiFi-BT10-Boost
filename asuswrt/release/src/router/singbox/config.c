@@ -530,8 +530,10 @@ static void listener(Json *root, const char *type, const char *ip, int port)
 	json_object_object_add(in,"listen",json_object_new_string(ip));
 	json_object_object_add(in,"listen_port",json_object_new_int(port));
 	json_object_object_add(in,"bind_interface",json_object_new_string("br0"));
-	if (!strcmp(type,"tproxy"))
-		json_object_object_add(in,"udp_timeout",json_object_new_string("3m"));
+	if (!strcmp(type,"tproxy")) {
+		json_object_object_add(in,"udp_timeout",json_object_new_string("60s"));
+		json_object_object_add(in,"udp_nat_max",json_object_new_int(1024));
+	}
 	json_object_array_add(get(root,"inbounds"),in);
 }
 
@@ -609,12 +611,99 @@ static int udp_outbound_tag(Json *root, const char *tag, char *out, size_t size)
 	return has_outbound(root,out);
 }
 
+static int mux_enabled(Json *o)
+{
+	Json *mux = get(o,"multiplex");
+	Json *en = get(mux,"enabled");
+	return en && json_object_is_type(en,json_type_boolean) &&
+	       json_object_get_boolean(en);
+}
+
+static int positive_int(Json *o, const char *key)
+{
+	Json *v = get(o,key);
+	return v && json_object_is_type(v,json_type_int) &&
+	       json_object_get_int64(v) > 0;
+}
+
+/* Guard against sing-mux@v0.3.10 opening unbounded TCP+TLS sessions when
+ * multiplex.enabled=true is saved with neither max_connections nor max_streams. */
+static void harden_client_multiplex(Json *o)
+{
+	Json *mux;
+	if (!mux_enabled(o))
+		return;
+	mux = get(o,"multiplex");
+	if (!positive_int(mux,"max_connections") && !positive_int(mux,"max_streams")) {
+		json_object_object_del(mux,"max_streams");
+		json_object_object_add(mux,"max_connections",json_object_new_int(4));
+		if (!positive_int(mux,"min_streams"))
+			json_object_object_add(mux,"min_streams",json_object_new_int(4));
+	}
+}
+
+/* Give <tag>-udp an independent, bounded multiplex pool when the primary exit
+ * enables multiplex (strictly excluding max_streams and brutal), or keep it
+ * multiplex-free when the primary exit has multiplex disabled or absent. */
+static int configure_udp_multiplex(Json *udp_out, Json *src_out)
+{
+	json_object_object_del(udp_out,"multiplex");
+	if (!mux_enabled(src_out))
+		return 1;
+	Json *src_mux = get(src_out,"multiplex");
+	const char *proto = str(src_mux,"protocol");
+	if (!proto || !*proto)
+		proto = "h2mux";
+	Json *pad = get(src_mux,"padding");
+	int padding = pad && json_object_is_type(pad,json_type_boolean) &&
+	              json_object_get_boolean(pad);
+	Json *udp_mux = json_object_new_object();
+	if (!udp_mux)
+		return 0;
+	json_object_object_add(udp_mux,"enabled",json_object_new_boolean(1));
+	json_object_object_add(udp_mux,"protocol",json_object_new_string(proto));
+	json_object_object_add(udp_mux,"max_connections",json_object_new_int(4));
+	json_object_object_add(udp_mux,"min_streams",json_object_new_int(1));
+	json_object_object_add(udp_mux,"padding",json_object_new_boolean(padding));
+	json_object_object_add(udp_out,"multiplex",udp_mux);
+	return 1;
+}
+
+/* Only tag <tag>-udp first hop with BT10_SB_RT_MARK (65536 -> sch_fq 0:7) when
+ * its wire carrier is native UDP. Never mark TCP-carried first hops (VLESS,
+ * VMess, Trojan, SOCKS, AnyTLS, HTTP, plugin/mux Shadowsocks, WS/HTTPUpgrade/
+ * gRPC/HTTP) so BT10_SB_QOS never splits a TCP stream across sch_fq bands. */
+static int first_hop_is_native_udp(Json *hop)
+{
+	const char *type;
+	Json *plugin;
+	if (!hop || !json_object_is_type(hop,json_type_object))
+		return 0;
+	type = str(hop,"type");
+	if (word(type,"hysteria2 hysteria tuic wireguard"))
+		return 1;
+	if (!strcmp(type,"shadowsocks")) {
+		if (!supports_network(hop,"udp") || mux_enabled(hop) || get(hop,"transport"))
+			return 0;
+		plugin = get(hop,"plugin");
+		if (plugin && (!json_object_is_type(plugin,json_type_string) ||
+		               *json_object_get_string(plugin)))
+			return 0;
+		return 1;
+	}
+	if (word(type,"vless vmess trojan") &&
+	    !strcmp(str(get(hop,"transport"),"type"),"quic"))
+		return 1;
+	return 0;
+}
+
 static int add_pair(Json *root, Json *pair, int id, int active)
 {
 	char tag[32], via_tag[32], udp_tag[40], udp_via_tag[40];
 	Json *src_out = get(pair,"outbound"), *src_via = get(pair,"relay");
 	Json *out = runtime_node(src_out);
 	if (!out) return 0;
+	harden_client_multiplex(out);
 	node_tag(tag,sizeof(tag),id,active,0);
 	json_object_object_add(out,"tag",json_object_new_string(tag));
 	json_object_array_add(get(root,"outbounds"),out);
@@ -624,6 +713,7 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 	if (src_via) {
 		Json *via = runtime_node(src_via);
 		if (!via) return 0;
+		harden_client_multiplex(via);
 		node_tag(via_tag,sizeof(via_tag),id,active,1);
 		json_object_object_add(via,"tag",json_object_new_string(via_tag));
 		json_object_array_add(get(root,"outbounds"),via);
@@ -633,15 +723,20 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 		if (!pinned && !literal_ip(str(out,"server")))
 			json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
 	}
-	/* Clone an isolated, multiplex-free real-time UDP proxy channel on the
-	 * same proxy node(s) with orthogonal routing_mark=65536 (bit 16) on the
-	 * first hop (direct exit or relay-udp when detour is configured). */
+	/* Clone an isolated real-time UDP proxy channel on the same proxy node(s):
+	 * - Keep a dedicated bounded multiplex pool on <tag>-udp when the exit
+	 *   enables multiplex, while stripping multiplex from outer <via>-udp.
+	 * - Only apply orthogonal routing_mark=65536 (bit 16) on native-UDP first
+	 *   hops to avoid intra-TCP-stream reordering in BT10_SB_QOS. */
 	if (outbound_supports_udp(src_out) &&
 	    snprintf(udp_tag,sizeof(udp_tag),"%s-udp",tag) < (int)sizeof(udp_tag) &&
 	    !has_outbound(root,udp_tag)) {
 		Json *udp_out = runtime_node(src_out);
 		if (!udp_out) return 0;
-		json_object_object_del(udp_out,"multiplex");
+		if (!configure_udp_multiplex(udp_out,src_out)) {
+			json_object_put(udp_out);
+			return 0;
+		}
 		json_object_object_add(udp_out,"tag",json_object_new_string(udp_tag));
 		if (pinned && !literal_ip(str(udp_out,"server")))
 			json_object_object_add(udp_out,"domain_resolver",json_object_new_string("entry"));
@@ -657,7 +752,8 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 			}
 			json_object_object_del(udp_via,"multiplex");
 			json_object_object_add(udp_via,"tag",json_object_new_string(udp_via_tag));
-			json_object_object_add(udp_via,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
+			if (first_hop_is_native_udp(udp_via))
+				json_object_object_add(udp_via,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
 			json_object_object_add(udp_out,"detour",json_object_new_string(udp_via_tag));
 			if (pinned && !literal_ip(str(udp_via,"server")))
 				json_object_object_add(udp_via,"domain_resolver",json_object_new_string("entry"));
@@ -666,7 +762,8 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 			json_object_array_add(get(root,"outbounds"),udp_out);
 			json_object_array_add(get(root,"outbounds"),udp_via);
 		} else {
-			json_object_object_add(udp_out,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
+			if (first_hop_is_native_udp(udp_out))
+				json_object_object_add(udp_out,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
 			json_object_array_add(get(root,"outbounds"),udp_out);
 		}
 	}

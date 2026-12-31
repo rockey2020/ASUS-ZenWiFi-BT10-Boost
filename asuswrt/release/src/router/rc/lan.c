@@ -700,10 +700,10 @@ static int bt10_match_prefix_digits_suffix(const char *comm, const char *prefix,
 }
 
 /* Return target CFS nice value for allowlisted Broadcom/wireless RT-prone
- * threads and BT10 data-plane/polling daemons (sing-box -> -10, strictly below
- * ksoftirqd -15 / bcmsw_rx -14 / wl*-kthrd -12; bt10-bhd and smarthaul -> +5),
- * or +100 when untouched (never touch migration/N, irq/N, button,
- * bcmsw_recycle, AdGuardHome, or dhdN_dpc). */
+ * threads and user-space sing-box (sing-box -> +2, strictly below kernel/Wi-Fi
+ * and standard nice 0 system control daemons), or +100 when untouched (never
+ * touch migration/N, irq/N, button, bcmsw_recycle, AdGuardHome, dhdN_dpc,
+ * bt10-bhd, or smarthaul). */
 static int bt10_rt_target_nice(const char *comm)
 {
 	if (!comm || !*comm)
@@ -722,23 +722,21 @@ static int bt10_rt_target_nice(const char *comm)
 	    strcmp(comm, "bcm_tcp_task") == 0 ||
 	    (strncmp(comm, "sw_gso_", 7) == 0 && bt10_is_digits_only(comm + 7)))
 		return -12;
-	/* Tier -10: WLAN scheduler, Crossbow STQ, BPM monitor, DHD RXF, sing-box (CFS only, never RT) */
+	/* Tier -10: WLAN scheduler, Crossbow STQ, BPM monitor, DHD RXF */
 	if (bt10_match_prefix_digits_suffix(comm, "wl", "-scheduler") ||
 	    bt10_match_prefix_digits_suffix(comm, "xbow_wlan_", "_stq") ||
 	    strcmp(comm, "xbow_gdx_stq") == 0 ||
 	    strcmp(comm, "bpm_monitor") == 0 ||
 	    strcmp(comm, "dhd_rxf") == 0 ||
-	    bt10_match_prefix_digits_suffix(comm, "dhd", "_rxf") ||
-	    strcmp(comm, "sing-box") == 0)
+	    bt10_match_prefix_digits_suffix(comm, "dhd", "_rxf"))
 		return -10;
 	/* Tier -5: WLAN AVS & multicast proxy */
 	if (bt10_match_prefix_digits_suffix(comm, "wl", "-avs") ||
 	    strcmp(comm, "mcpd") == 0)
 		return -5;
-	/* Tier +5: periodic polling/statistics daemons */
-	if (strcmp(comm, "bt10-bhd") == 0 ||
-	    strcmp(comm, "smarthaul") == 0)
-		return 5;
+	/* Tier +2: user-space sing-box proxy (never starve kernel/Wi-Fi/control) */
+	if (strcmp(comm, "sing-box") == 0)
+		return 2;
 	return 100;
 }
 
@@ -2068,13 +2066,11 @@ static __attribute__((noinline, unused)) void bt10_tier0_tune_lowjitter(void)
 		const char *path;
 		const char *val;
 	} lowjitter_sysctls[] = {
-		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_autocorking", "0\n" },
 		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_notsent_lowat", "131072\n" },
 		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0\n" },
 		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/ipv4/tcp_thin_linear_timeouts", "1\n" },
 		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/rmem_max", "2097152\n" },
 		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/wmem_max", "2097152\n" },
-		{ BT10_TIER0_SYSCTL_PREFIX "/proc/sys/net/core/rmem_default", "1048576\n" },
 	};
 	size_t i;
 
