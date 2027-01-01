@@ -1,7 +1,7 @@
 IP Geolocation by DB-IP (https://db-ip.com/)
-IP to Country Lite database, December 2026, by DB-IP
+IP to Country Lite database, January 2027, by DB-IP
 https://db-ip.com/db/download/ip-to-country-lite
-https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz
+https://download.db-ip.com/free/dbip-country-lite-2027-01.csv.gz
 
 The source data and these derived geographic rule sets are available under
 Creative Commons Attribution 4.0 International (CC BY 4.0).
