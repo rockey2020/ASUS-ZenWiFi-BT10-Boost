@@ -1284,8 +1284,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	const number = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
 	const flag = value => value === 0 || value === 1;
 	const state = value => flag(value) ? (value ? text("\u5f00", "On") : text("\u5173", "Off")) : unknown;
-	const fmt = (v, suffix = "") => number(v) ? String(v) + suffix : "\u2014";
-	const percent = v => number(v) && v <= 100 ? fmt(v, "%") : "\u2014";
+	const percent = v => number(v) && v <= 100 ? String(v) + "%" : "\u2014";
 	const mask = v => Number.isInteger(v) && v >= 0 && v <= 255 ? "0x" + v.toString(16).padStart(2,"0") : "\u2014";
 	const mac = value => typeof value === "string" && value !== "00:00:00:00:00:00" && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(value) ? value.toUpperCase() : "";
 	let active = null;
@@ -1302,7 +1301,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		'@keyframes bt10FadeIn{from{opacity:0;}to{opacity:1;}}',
 		'@keyframes bt10SlideUp{from{opacity:0;transform:translateY(8px) scale(0.99);}to{opacity:1;transform:translateY(0) scale(1);}}',
 		'@keyframes bt10Pulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:0.45;transform:scale(0.86);}}',
-		'[data-bt10-modal="1"]{--scrim:rgba(7,12,17,0.78);--surface-modal-top:#1a242c;--surface-modal-bot:#131b21;--surface-card-top:#202d36;--surface-card-bot:#19232b;--surface-well:rgba(10,16,21,0.46);--border-modal:rgba(130,172,198,0.20);--border-subtle:rgba(130,168,192,0.13);--border-hairline:rgba(130,168,192,0.10);--border-strong:rgba(130,172,198,0.26);--text-primary:#f3f8fc;--text-secondary:#c2d4e2;--text-muted:#93aab9;--text-faint:#7d96a8;--band-6g:#22d3ee;--band-6g-end:#38bdf8;--band-5g:#60a5fa;--band-5g-end:#818cf8;--band-24g:#34d399;--band-24g-end:#2dd4bf;--ok-text:#4ade80;--ok-bright:#6ee7b7;--ok-bg:rgba(34,197,94,0.13);--ok-border:rgba(52,211,153,0.30);--info-text:#38bdf8;--info-bg:rgba(14,165,233,0.14);--info-border:rgba(56,189,248,0.32);--warn-text:#fbbf24;--warn-bg:rgba(245,158,11,0.14);--warn-border:rgba(251,191,36,0.34);--danger-text:#f87171;--danger-bg:rgba(239,68,68,0.14);--danger-border:rgba(248,113,113,0.34);--muted-text:#9eb3c2;--muted-bg:rgba(148,163,184,0.12);--muted-border:rgba(148,163,184,0.24);--radius-modal:14px;--radius-card:11px;--radius-well:8px;--radius-pill:999px;--font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Roboto","Microsoft JhengHei","Segoe UI",sans-serif;--font-mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;position:fixed;inset:0;z-index:9999;background:var(--scrim);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;overscroll-behavior:contain;animation:bt10FadeIn .18s ease-out;}',
+		'[data-bt10-modal="1"]{--scrim:rgba(7,12,17,0.78);--surface-modal-top:#1a242c;--surface-modal-bot:#131b21;--surface-card-top:#202d36;--surface-card-bot:#19232b;--surface-well:rgba(10,16,21,0.46);--border-modal:rgba(130,172,198,0.20);--border-subtle:rgba(130,168,192,0.13);--border-hairline:rgba(130,168,192,0.10);--border-strong:rgba(130,172,198,0.26);--text-primary:#f3f8fc;--text-secondary:#c2d4e2;--text-muted:#93aab9;--text-faint:#7d96a8;--band-6g:#22d3ee;--band-6g-end:#38bdf8;--band-5g:#60a5fa;--band-5g-end:#818cf8;--band-24g:#34d399;--band-24g-end:#2dd4bf;--ok-text:#4ade80;--ok-bright:#6ee7b7;--ok-bg:rgba(34,197,94,0.13);--ok-border:rgba(52,211,153,0.30);--info-text:#38bdf8;--info-bg:rgba(14,165,233,0.14);--info-border:rgba(56,189,248,0.32);--warn-text:#fbbf24;--warn-bg:rgba(245,158,11,0.14);--warn-border:rgba(251,191,36,0.34);--danger-bg:rgba(239,68,68,0.14);--danger-border:rgba(248,113,113,0.34);--muted-text:#9eb3c2;--muted-bg:rgba(148,163,184,0.12);--muted-border:rgba(148,163,184,0.24);--radius-modal:14px;--radius-card:11px;--radius-well:8px;--radius-pill:999px;--font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Roboto","Microsoft JhengHei","Segoe UI",sans-serif;--font-mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;position:fixed;inset:0;z-index:9999;background:var(--scrim);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;overscroll-behavior:contain;animation:bt10FadeIn .18s ease-out;}',
 		'[data-bt10-modal="1"],[data-bt10-modal="1"] *,[data-bt10-modal="1"] *::before,[data-bt10-modal="1"] *::after{box-sizing:border-box;}',
 		'[data-bt10-modal="1"] .bt10-dialog{width:min(980px,94vw);max-height:min(860px,92vh);background:linear-gradient(180deg,var(--surface-modal-top) 0%,var(--surface-modal-bot) 100%);color:var(--text-primary);border:1px solid var(--border-modal);border-radius:var(--radius-modal);box-shadow:0 26px 68px rgba(0,0,0,0.64),0 4px 16px rgba(0,0,0,0.35),inset 0 1px 0 rgba(255,255,255,0.05);display:flex;flex-direction:column;overflow:hidden;font-family:var(--font-sans);font-size:13px;line-height:1.45;text-align:left;-webkit-font-smoothing:antialiased;animation:bt10SlideUp .2s cubic-bezier(0.16,1,0.3,1);}',
 		'[data-bt10-modal="1"] .bt10-header{flex:0 0 auto;min-height:52px;padding:10px 18px;background:linear-gradient(180deg,rgba(35,49,59,0.94) 0%,rgba(26,37,45,0.94) 100%);border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:12px;}',
@@ -1324,7 +1323,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		'[data-bt10-modal="1"] a.bt10-ghost-link:hover{background:rgba(56,189,248,0.12);border-color:rgba(56,189,248,0.34);color:#e6f6ff !important;}',
 		'[data-bt10-modal="1"] .bt10-close-btn{width:30px;height:30px;border-radius:8px;border:1px solid transparent;background:rgba(148,176,196,0.08);color:var(--text-secondary);font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0;margin:0;transition:all .15s ease;}',
 		'[data-bt10-modal="1"] .bt10-close-btn:hover{background:rgba(148,176,196,0.18);border-color:rgba(148,176,196,0.28);color:#ffffff;}',
-		'[data-bt10-modal="1"] .bt10-body{flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;padding:12px 18px 14px;display:flex;flex-direction:column;gap:10px;scrollbar-width:thin;scrollbar-color:rgba(56,189,248,0.38) transparent;}',
+		'[data-bt10-modal="1"] .bt10-body{flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;padding:14px 18px 16px;display:flex;flex-direction:column;gap:12px;scrollbar-width:thin;scrollbar-color:rgba(56,189,248,0.38) transparent;}',
 		'[data-bt10-modal="1"] .bt10-body > *{flex:0 0 auto;}',
 		'[data-bt10-modal="1"] .bt10-body::-webkit-scrollbar{width:6px;}',
 		'[data-bt10-modal="1"] .bt10-body::-webkit-scrollbar-track{background:transparent;}',
@@ -1421,29 +1420,9 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		'[data-bt10-modal="1"] .bt10-foot-val{font-size:12.5px;font-weight:600;color:var(--text-primary);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
 		'[data-bt10-modal="1"] .bt10-foot-sub{font-size:10.5px;color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
 		'[data-bt10-modal="1"] .bt10-empty-links{border-radius:var(--radius-card);border:1px dashed var(--border-strong);background:rgba(15,23,29,0.42);padding:34px 20px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:8px;color:var(--text-muted);}',
-		'[data-bt10-modal="1"] .bt10-layer3{display:flex;flex-direction:column;gap:8px;}',
-		'[data-bt10-modal="1"] .bt10-probe-card{border-radius:10px;background:linear-gradient(180deg,rgba(28,39,48,0.85),rgba(22,31,38,0.88));border:1px solid var(--border-subtle);overflow:hidden;}',
-		'[data-bt10-modal="1"] .bt10-probe-bar{min-height:42px;padding:6px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}',
-		'[data-bt10-modal="1"] .bt10-probe-left{display:flex;align-items:center;gap:9px;min-width:0;flex-wrap:wrap;}',
-		'[data-bt10-modal="1"] .bt10-probe-title{font-size:12.5px;font-weight:600;color:var(--text-primary);display:inline-flex;align-items:center;gap:7px;white-space:nowrap;}',
-		'[data-bt10-modal="1"] .bt10-probe-summary{font-size:11.5px;color:var(--text-muted);font-variant-numeric:tabular-nums;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;}',
-		'[data-bt10-modal="1"] .bt10-probe-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto;}',
-		'[data-bt10-modal="1"] .bt10-btn-primary{border:1px solid #38bdf8;background:linear-gradient(180deg,#0293d1 0%,#007aad 100%);color:#ffffff;border-radius:7px;padding:5px 12px;font-family:inherit;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;margin:0;line-height:1.35;box-shadow:0 2px 8px rgba(0,130,180,0.32);transition:all .15s ease;white-space:nowrap;}',
-		'[data-bt10-modal="1"] .bt10-btn-primary:hover:not(:disabled){background:linear-gradient(180deg,#0ea5e9 0%,#0284c7 100%);border-color:#7dd3fc;}',
-		'[data-bt10-modal="1"] .bt10-btn-subtle{border:1px solid var(--border-subtle);background:rgba(148,176,196,0.08);color:var(--text-secondary);border-radius:7px;padding:5px 10px;font-family:inherit;font-size:11.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;margin:0;line-height:1.35;transition:all .15s ease;white-space:nowrap;}',
-		'[data-bt10-modal="1"] .bt10-btn-subtle:hover:not(:disabled){background:rgba(148,176,196,0.16);color:#ffffff;}',
 		'[data-bt10-modal="1"] button:disabled{opacity:0.45 !important;cursor:not-allowed !important;box-shadow:none !important;}',
-		'[data-bt10-modal="1"] .bt10-probe-body{padding:10px 14px 13px;border-top:1px solid var(--border-hairline);background:rgba(10,16,21,0.30);display:flex;flex-direction:column;gap:10px;}',
-		'[data-bt10-modal="1"] .bt10-probe-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;}',
-		'[data-bt10-modal="1"] .bt10-mini-stat{background:rgba(20,30,38,0.72);border:1px solid var(--border-hairline);border-radius:7px;padding:7px 10px;min-width:0;}',
-		'[data-bt10-modal="1"] .bt10-mini-stat-l{font-size:10.5px;color:var(--text-muted);}',
-		'[data-bt10-modal="1"] .bt10-mini-stat-v{font-size:13.5px;font-weight:700;color:var(--text-primary);font-variant-numeric:tabular-nums;margin-top:2px;overflow-wrap:anywhere;}',
-		'[data-bt10-modal="1"] .bt10-sparkline-box{background:rgba(11,17,22,0.56);border:1px solid var(--border-hairline);border-radius:8px;padding:9px 11px 7px;}',
-		'[data-bt10-modal="1"] .bt10-sparkline-bars{height:46px;display:flex;align-items:flex-end;gap:2px;}',
-		'[data-bt10-modal="1"] .bt10-spark-bar{flex:1;border-radius:2px 2px 0 0;min-height:2px;}',
-		'[data-bt10-modal="1"] .bt10-sparkline-cap{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 10px;font-size:10.5px;color:var(--text-muted);margin-top:5px;}',
-		'[data-bt10-modal="1"] .bt10-drawer{border-radius:10px;background:rgba(21,30,37,0.72);border:1px solid var(--border-subtle);overflow:hidden;}',
-		'[data-bt10-modal="1"] .bt10-drawer > summary{list-style:none;cursor:pointer;min-height:38px;padding:7px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;user-select:none;transition:background .15s ease;}',
+		'[data-bt10-modal="1"] .bt10-drawer{border-radius:var(--radius-card);background:rgba(21,30,37,0.76);border:1px solid var(--border-subtle);overflow:hidden;}',
+		'[data-bt10-modal="1"] .bt10-drawer > summary{list-style:none;cursor:pointer;min-height:40px;padding:8px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;user-select:none;transition:background .15s ease;}',
 		'[data-bt10-modal="1"] .bt10-drawer > summary::-webkit-details-marker{display:none;}',
 		'[data-bt10-modal="1"] .bt10-drawer > summary:hover{background:rgba(148,176,196,0.06);}',
 		'[data-bt10-modal="1"] .bt10-drawer-sum-left{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;color:var(--text-secondary);white-space:nowrap;}',
@@ -1464,8 +1443,8 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		'[data-bt10-modal="1"] .bt10-kv-v{margin-left:auto;color:#e4eef5;font-family:var(--font-mono);font-size:11.5px;font-weight:500;text-align:right;overflow-wrap:anywhere;word-break:break-word;max-width:100%;font-variant-numeric:tabular-nums;}',
 		'[data-bt10-modal="1"] .bt10-notes{font-size:11.5px;color:var(--text-muted);line-height:1.6;display:flex;flex-direction:column;gap:5px;}',
 		'[data-bt10-modal="1"] .bt10-dialog button:focus-visible,[data-bt10-modal="1"] .bt10-dialog a:focus-visible,[data-bt10-modal="1"] .bt10-dialog summary:focus-visible{outline:2px solid #7dd3fc !important;outline-offset:2px !important;}',
-		'@media (max-width:860px){[data-bt10-modal="1"] .bt10-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));}[data-bt10-modal="1"] .bt10-kpi-cell:nth-child(3)::before{display:none;}[data-bt10-modal="1"] .bt10-kpi-cell:nth-child(n+3){border-top:1px solid var(--border-hairline);}[data-bt10-modal="1"] .bt10-links-grid,[data-bt10-modal="1"] .bt10-links-grid.cols-3{grid-template-columns:1fr;}[data-bt10-modal="1"] .bt10-eng-grid{grid-template-columns:1fr;}[data-bt10-modal="1"] .bt10-probe-kpis{grid-template-columns:repeat(2,minmax(0,1fr));}}',
-		'@media (max-width:560px){[data-bt10-card="1"] .bt10-btn{min-height:40px !important;}[data-bt10-modal="1"]{padding:8px;align-items:flex-end;}[data-bt10-modal="1"] .bt10-dialog{width:100%;max-height:92vh;border-radius:14px 14px 10px 10px;}[data-bt10-modal="1"] .bt10-header{padding:10px 14px;align-items:flex-start;}[data-bt10-modal="1"] .bt10-header-left{gap:6px 8px;}[data-bt10-modal="1"] .bt10-title-icon{width:24px;height:24px;}[data-bt10-modal="1"] .bt10-title{font-size:14.5px;}[data-bt10-modal="1"] .bt10-hero-title{font-size:13.5px;}[data-bt10-modal="1"] .bt10-mac-chip{font-size:11px;padding:2px 7px;}[data-bt10-modal="1"] .bt10-body{padding:10px 12px 14px;}[data-bt10-modal="1"] a.bt10-ghost-link{padding:6px 9px;min-height:36px;}[data-bt10-modal="1"] a.bt10-ghost-link span{display:none;}[data-bt10-modal="1"] .bt10-close-btn{width:40px;height:40px;min-width:40px;min-height:40px;}[data-bt10-modal="1"] .bt10-capsule-btn{padding:6px 10px;min-height:36px;}[data-bt10-modal="1"] .bt10-btn-primary,[data-bt10-modal="1"] .bt10-btn-subtle{min-height:40px;}[data-bt10-modal="1"] .bt10-kpi-cell{padding:8px 11px 10px;}[data-bt10-modal="1"] .bt10-kpi-val{font-size:16.5px;flex-wrap:wrap;}[data-bt10-modal="1"] .bt10-kpi-sub{white-space:normal;}[data-bt10-modal="1"] .bt10-phy-num{font-size:21px;}[data-bt10-modal="1"] .bt10-lc-foot{grid-template-columns:repeat(2,minmax(0,1fr));}[data-bt10-modal="1"] .bt10-drawer-sum-tags{display:none;}}',
+		'@media (max-width:860px){[data-bt10-modal="1"] .bt10-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));}[data-bt10-modal="1"] .bt10-kpi-cell:nth-child(3)::before{display:none;}[data-bt10-modal="1"] .bt10-kpi-cell:nth-child(n+3){border-top:1px solid var(--border-hairline);}[data-bt10-modal="1"] .bt10-links-grid,[data-bt10-modal="1"] .bt10-links-grid.cols-3{grid-template-columns:1fr;}[data-bt10-modal="1"] .bt10-eng-grid{grid-template-columns:1fr;}}',
+		'@media (max-width:560px){[data-bt10-card="1"] .bt10-btn{min-height:40px !important;}[data-bt10-modal="1"]{padding:8px;align-items:flex-end;}[data-bt10-modal="1"] .bt10-dialog{width:100%;max-height:92vh;border-radius:14px 14px 10px 10px;}[data-bt10-modal="1"] .bt10-header{padding:10px 14px;align-items:flex-start;}[data-bt10-modal="1"] .bt10-header-left{gap:6px 8px;}[data-bt10-modal="1"] .bt10-title-icon{width:24px;height:24px;}[data-bt10-modal="1"] .bt10-title{font-size:14.5px;}[data-bt10-modal="1"] .bt10-hero-title{font-size:13.5px;}[data-bt10-modal="1"] .bt10-mac-chip{font-size:11px;padding:2px 7px;}[data-bt10-modal="1"] .bt10-body{padding:10px 12px 14px;}[data-bt10-modal="1"] a.bt10-ghost-link{padding:6px 9px;min-height:36px;}[data-bt10-modal="1"] a.bt10-ghost-link span{display:none;}[data-bt10-modal="1"] .bt10-close-btn{width:40px;height:40px;min-width:40px;min-height:40px;}[data-bt10-modal="1"] .bt10-capsule-btn{padding:6px 10px;min-height:36px;}[data-bt10-modal="1"] .bt10-kpi-cell{padding:8px 11px 10px;}[data-bt10-modal="1"] .bt10-kpi-val{font-size:16.5px;flex-wrap:wrap;}[data-bt10-modal="1"] .bt10-kpi-sub{white-space:normal;}[data-bt10-modal="1"] .bt10-phy-num{font-size:21px;}[data-bt10-modal="1"] .bt10-lc-foot{grid-template-columns:repeat(2,minmax(0,1fr));}[data-bt10-modal="1"] .bt10-drawer-sum-tags{display:none;}}',
 		'@media (prefers-reduced-motion:reduce){[data-bt10-modal="1"],[data-bt10-modal="1"] *,[data-bt10-modal="1"] *::before,[data-bt10-modal="1"] *::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important;}}'
 	].join("\n");
 
@@ -1550,11 +1529,6 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			["path", {d:"M5 12.859a10 10 0 0 1 14 0"}],
 			["line", {x1:"2", y1:"2", x2:"22", y2:"22"}]
 		], {sw:"1.6", style:"opacity:0.55"});
-	}
-	function iconPulse(){
-		return svgIcon(14, 14, [
-			["polyline", {points:"22 12 18 12 15 21 9 3 6 12 2 12"}]
-		], {stroke:"#38bdf8"});
 	}
 	function iconChevron(){
 		return svgIcon(14, 14, [
@@ -2536,280 +2510,6 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			success:show,error:(_,status) => { if(status !== "abort") show(null); }});
 	}
 
-	// The two pings run independently. Only compare complete, equal-length
-	// histories. Number from zero to match the BusyBox sequence numbers.
-	function seqRuns(indices){
-		const runs = [];
-		let longest = 0;
-		for(let k=0;k<indices.length;k++){
-			const start = indices[k];
-			let end = start;
-			while(k+1 < indices.length && indices[k+1] === end + 1){ k++; end = indices[k]; }
-			runs.push(start === end ? String(start) : start + "\u2013" + end);
-			longest = Math.max(longest, end - start + 1);
-		}
-		return {runs, longest};
-	}
-	function losses(p, skippedSet){
-		if(!integer(p.sent,120) || !p.sent || !integer(p.received,p.sent) ||
-			!Array.isArray(p.history) || p.history.length !== p.sent ||
-			p.history.some(v => v !== null && !number(v)) ||
-			p.history.filter(number).length !== p.received) return null;
-		const list = [];
-		for(let i=0;i<p.sent;i++){
-			if(p.history[i] !== null || (skippedSet && skippedSet.has(i))) continue;
-			list.push(i);
-		}
-		const {runs, longest} = seqRuns(list);
-		return {list, longest, runs};
-	}
-	function gaps(box,lost){
-		if(!lost || !lost.list.length) return;
-		kvRow(box,text("\u7f3a\u5931\u5e8f\u53f7\uff08\u4ece 0 \u8d77\uff09","Missing seq (zero-based)"),lost.runs.join(", "));
-		kvRow(box,text("\u7f3a\u5931\u6bb5\u6570 / \u6700\u957f\u8fde\u7eed\u7f3a\u5931","Loss runs / longest"),pair(lost.runs.length,lost.longest));
-	}
-	// Keep the pair denominator separate from loss and power-save counts.
-	function accessTail(box,p,a,skippedSet,skipCount){
-		const sorted = a.history.filter(number).sort((x,y)=>x-y);
-		const p99 = sorted[Math.ceil(sorted.length*0.99)-1];
-		kvRow(box,text("\u63a5\u5165 P99 / \u5cf0\u503c","Access P99 / peak"),pair(fmt(p99," ms"),fmt(sorted[sorted.length-1]," ms")));
-		const spikes = [0,0,0], slow = [];
-		for(let i=0;i<a.sent;i++){
-			const c = a.history[i], n = p.history[i];
-			if(c === null || n === null) continue;
-			if(c > 50){ spikes[n > 50 ? 2 : 0]++; slow.push(i); }
-			else if(n > 50) spikes[1]++;
-		}
-		kvRow(box,text("\u8d85\u8fc7 50 ms \u00b7 \u4ec5\u7ec8\u7aef / \u4ec5\u8282\u70b9 / \u53cc\u65b9","Over 50 ms \u00b7 client only / node only / both"),spikes.join(" / "));
-		if(slow.length) kvRow(box,text("\u7ec8\u7aef\u6162\u5305\u5e8f\u53f7\uff08\u4e24\u8def\u5747\u5e94\u7b54\uff0c\u4ece 0 \u8d77\uff09","Slow client seq (paired, zero-based)"),slow.join(", "));
-		if(!Array.isArray(a.ps_history) || a.ps_history.length !== a.sent || a.ps_history.some(v=>v!==null && !flag(v))) return;
-		// Check aggregate counts against the per-sequence flags before displaying them.
-		const rows = [a.ps_off,a.ps_on];
-		if(!rows.every((g,i)=>{
-			const subset = a.history.filter((v,j)=>a.ps_history[j]===i);
-			return g && g.sent === subset.length && g.received === subset.filter(number).length &&
-				g.over50 === subset.filter(v=>v!==null && v>50).length;
-		})) return;
-		if(integer(a.ps_max_us,30000000) && a.ps_max_us > 0) kvRow(box,text("\u72b6\u6001\u53d6\u6837\u81f3\u53d1\u9001\u6700\u957f\u95f4\u9694","Max sample-to-send gap"),a.ps_max_us/1000 + " ms");
-		rows.forEach((g,i)=>{
-			kvRow(box,(i ? text("\u7701\u7535\u5f00","PS on") : text("\u7701\u7535\u5173","PS off")) + text(" \u00b7 \u5e94\u7b54 / \u53d1\u9001 / \u8d85\u8fc7 50 ms"," \u00b7 replies / sent / over 50 ms"),
-				[g.received,g.sent,g.over50].join(" / "));
-		});
-		kvRow(box,text("\u7701\u7535\u5f00 / \u5173 P95","PS on / off P95"),pair(...[a.ps_on,a.ps_off].map(g=>g.received>=20 ? millis(g.p95_us) : "\u2014")));
-		const skipN = integer(skipCount,a.sent) ? skipCount : 0;
-		const unknownPs = Math.max(0, a.ps_history.filter((v,j)=>v===null && !(skippedSet && skippedSet.has(j))).length -
-			Math.max(0, skipN - (skippedSet ? skippedSet.size : 0)));
-		kvRow(box,text("\u53d1\u5305\u524d\u72b6\u6001\u672a\u77e5\u7684\u6b21\u6570","Unknown pre-send status"),count(unknownPs));
-		add(box,text("\u6309\u53d1\u5305\u524d\u7684\u7701\u7535\u6807\u5fd7\u5206\u7ec4\uff0c\u81f3\u5c11 20 \u4e2a\u5e94\u7b54\u624d\u663e\u793a\u5404\u7ec4 P95\u3002\u5206\u7ec4\u5dee\u5f02\u4e0d\u80fd\u8bc1\u660e\u6162\u5305\u6210\u56e0\u3002","Grouped by pre-send PS flag. P95 needs 20 replies per group. Association does not establish cause."),hint + ";margin-top:4px");
-	}
-	function renderAccessCard(panel, p, lost){
-		const a = p.access;
-		if(!a) return;
-		const box = mk(panel, "bt10-eng-card");
-		mk(box, "bt10-eng-card-title", text("\u540c\u671f\u76f4\u8fde\u7ec8\u7aef\u63a5\u5165\u5bf9\u7167\uff08\u4e3b\u8def\u7531 \u2192 \u53d1\u8d77\u77ed\u6d4b\u7ec8\u7aef\uff09", "Concurrent Direct Wi-Fi Client Access Comparison"));
-		const why = {unavailable:text("\u65e0\u53ef\u7528\u7ec8\u7aef","No eligible client"),unverified:text("\u672a\u6838\u5b9e\u76f4\u8fde\u8eab\u4efd","Direct client unverified"),
-			running:text("\u91c7\u6837\u4e2d","Sampling"),done:text("\u5b8c\u6210","Complete"),error:text("\u6d4b\u8bd5\u672a\u5b8c\u6210","Test error"),
-			changed:text("\u5173\u8054\u53d8\u5316\uff0c\u505c\u6b62\u6bd4\u8f83","Association changed, comparison unavailable")};
-		kvRow(box,text("\u63a5\u5165\u72b6\u6001","Access status"),Object.prototype.hasOwnProperty.call(why,a.reason) ? why[a.reason] : unknown);
-		if(a.reason === "error" && integer(a.sent,120) && a.sent > 0 && a.tx_sent === 0 && a.skipped === a.sent){
-			const errSkipped = new Set();
-			if(Array.isArray(a.skipped_seq)){
-				a.skipped_seq.forEach(idx => {
-					if(Number.isInteger(idx) && idx >= 0 && idx < a.sent && (!Array.isArray(a.history) || a.history[idx] === null))
-						errSkipped.add(idx);
-				});
-			}
-			const errRuns = errSkipped.size === a.skipped ? seqRuns(Array.from(errSkipped).sort((x,y)=>x-y)).runs : [];
-			kvRow(box,text("\u672c\u673a\u6297\u5c16\u5cf0\u8df3\u62cd","Local spike-guard skips"),
-				errRuns.length ? a.skipped + " (" + errRuns.join(", ") + ")" : String(a.skipped));
-			add(box,text("\u672c\u673a\u672a\u53d1\u51fa\u63a5\u5165\u63a2\u6d4b\u5305\uff0c\u65e0\u6cd5\u6bd4\u8f83\u3002","No client probes transmitted; cannot compare."),hint + ";margin-top:4px");
-			return;
-		}
-		if(!["running","done"].includes(a.reason)) return;
-		const dbm = signal(a.rssi_dbm);
-		kvRow(box,text("\u9891\u6bb5 / \u4fe1\u53f7","Band / RSSI"),pair(integer(a.unit,2) ? ["6","5","2.4"][a.unit] + " GHz" : "\u2014",
-			dbm === null ? "\u2014" : dbm + " dBm"));
-		if(integer(a.bss,15) && integer(a.unit,2)){
-			kvRow(box,text("\u63a5\u5165\u63a5\u53e3 / AP \u7aef WMM / APSD","Access BSS / AP WMM / APSD"),
-				["wl"+a.unit+(a.bss ? "."+a.bss : ""),state(a.ap_wmm),state(a.ap_apsd)].join(" / "));
-			kvRow(box,text("\u4fe1\u6807\u95f4\u9694 / DTIM","Beacon interval / DTIM"),pair(
-				integer(a.bi_tu,65535) && a.bi_tu ? a.bi_tu + " TU" : "\u2014",integer(a.dtim,255) && a.dtim ? a.dtim : "\u2014"));
-		}
-		kvRow(box,text("\u672b\u6b21\u7701\u7535 / \u51fa\u73b0\u6b21\u6570 / \u91c7\u6837\u6570","Last PS / flagged / samples"),[state(a.ps),count(a.ps_samples),count(a.samples)].join(" / "));
-		kvRow(box,text("\u7ec8\u7aef APSD","Client APSD") + " \u00b7 BE / BK / VI / VO",integer(a.apsd,15) ? [0,1,2,3].map(i=>state((a.apsd>>i)&1)).join(" / ") : "\u2014");
-		if(integer(a.roam_count,120) && a.roam_count > 0)
-			kvRow(box,text("\u671f\u95f4\u6f2b\u6e38\u6b21\u6570","Roams during test"),count(a.roam_count));
-		if(a.reason !== "done") return;
-		if(!integer(a.sent,120) || !a.sent || !Array.isArray(a.history) || a.history.length !== a.sent) return;
-		const hasSkipSplit = integer(a.tx_sent,a.sent) && integer(a.skipped,a.sent) && a.tx_sent + a.skipped === a.sent;
-		const effSent = hasSkipSplit ? a.tx_sent : a.sent;
-		const skipCount = hasSkipSplit ? a.skipped : 0;
-		if(!integer(a.received,effSent)) return;
-		const skippedSet = new Set();
-		if(skipCount > 0 && Array.isArray(a.skipped_seq)){
-			a.skipped_seq.forEach(idx => {
-				if(Number.isInteger(idx) && idx >= 0 && idx < a.history.length && a.history[idx] === null)
-					skippedSet.add(idx);
-			});
-			if(skippedSet.size > skipCount) skippedSet.clear();
-		}
-		const zeroRealLoss = skipCount > 0 && a.received === effSent;
-		const exactLossSlots = !skipCount || skippedSet.size === skipCount || zeroRealLoss;
-		const other = losses(a, skippedSet);
-		if(!other) return;
-		const realLoss = zeroRealLoss ? {list:[], longest:0, runs:[]} : (exactLossSlots ? other : null);
-		kvRow(box,text("\u63a5\u5165\u5e94\u7b54 / \u53d1\u9001 / P95","Access received / sent / P95"),[a.received,effSent,a.received && integer(a.p95_us) ? a.p95_us/1000 + " ms" : "\u2014"].join(" / "));
-		if(skipCount > 0){
-			const skipRuns = skippedSet.size === skipCount ? seqRuns(Array.from(skippedSet).sort((x,y)=>x-y)).runs : [];
-			kvRow(box,text("\u672c\u673a\u6297\u5c16\u5cf0\u8df3\u62cd","Local spike-guard skips"),
-				skipRuns.length ? skipCount + " (" + skipRuns.join(", ") + ")" : String(skipCount));
-		}
-		gaps(box,realLoss);
-		if(!effSent){
-			add(box,text("\u672c\u673a\u672a\u53d1\u51fa\u63a5\u5165\u63a2\u6d4b\u5305\uff0c\u65e0\u6cd5\u6bd4\u8f83\u3002","No client probes transmitted; cannot compare."),hint + ";margin-top:4px");
-			return;
-		}
-		if(!a.received){
-			add(box,text("\u7ec8\u7aef\u53ef\u80fd\u4e0d\u54cd\u5e94 ICMP\uff0c\u65e0\u6cd5\u6bd4\u8f83\u3002","The client may ignore ICMP. Comparison unavailable."),hint + ";margin-top:4px");
-			return;
-		}
-		if(p.error || !lost || !p.received || p.sent !== 120 || p.sent !== a.sent || !integer(p.start_uptime) || p.start_uptime > p.uptime) return;
-		accessTail(box,p,a,skippedSet,skipCount);
-		if(!realLoss) return;
-		const shared = lost.list.filter(i => realLoss.list.includes(i));
-		if(!shared.length && !lost.list.length && !realLoss.list.length) return;
-		kvRow(box,text("\u4e24\u8def\u5747\u7f3a\u5931 / \u4ec5\u8282\u70b9 / \u4ec5\u7ec8\u7aef","Missing on both / node only / client only"),
-			[shared.length,lost.list.length-shared.length,realLoss.list.length-shared.length].join(" / "));
-		add(box,text("\u6309\u76f8\u540c\u5e8f\u53f7\u8fd1\u4f3c\u5bf9\u9f50\uff0c\u65e0\u6cd5\u636e\u6b64\u786e\u5b9a\u4e22\u5305\u539f\u56e0\u3002","Sequence numbers align approximately. Overlap cannot identify a cause."),hint + ";margin-top:4px");
-	}
-	function renderSparkline(parent, history, lost){
-		if(!Array.isArray(history) || !history.length) return;
-		const points = history.slice(-120);
-		const peak = Math.max(0, ...points.filter(number));
-		const box = mk(parent, "bt10-sparkline-box");
-		const bars = mk(box, "bt10-sparkline-bars");
-		bars.setAttribute("aria-hidden", "true");
-		points.forEach(val => {
-			const okPt = number(val);
-			const h = okPt ? Math.max(4, Math.round(44 * (val / (peak || 1)))) : 44;
-			const bar = mk(bars, "bt10-spark-bar");
-			bar.style.height = h + "px";
-			bar.style.background = okPt
-				? (val > 15 ? "#fbbf24" : "linear-gradient(180deg,#38bdf8,#0284c7)")
-				: "rgba(248,113,113,0.85)";
-		});
-		const cap = mk(box, "bt10-sparkline-cap");
-		mk(cap, "", text("120 \u79d2\u5f80\u8fd4\u65f6\u5ef6\u5e8f\u5217\uff08\u5de6\u65e7\u53f3\u65b0 \u00b7 \u7ea2\u8272\u4e3a\u4e22\u5305\u7f3a\u6d4b\uff09", "120 s RTT series (oldest left \u00b7 red = lost)"), "span");
-		const rightParts = [text("\u5cf0\u503c: ", "Peak: ") + (points.some(number) ? fmt(peak, " ms") : "\u2014")];
-		if(lost && lost.runs.length) rightParts.push(text("\u7f3a\u5931\u5e8f\u53f7: ", "Missing seq: ") + lost.runs.join(", "));
-		mk(cap, "", rightParts.join(" \u00b7 "), "span");
-	}
-	function diagnostics(view, data, ok){
-		const pane = view.measure;
-		pane.textContent = "";
-		const p = data.probe;
-		const elapsed = age(data.uptime, p);
-		const isSelf = !!(p && mac(p.mac) === view.mac);
-		const busy = isSelf && p.running === 1 && elapsed !== null && elapsed <= 10;
-		if(view.waitUntil && Date.now() >= view.waitUntil){
-			view.testMsgText = text("\u77ed\u6d4b\u672a\u786e\u8ba4\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5", "Test unconfirmed. Try again later.");
-			view.waitUntil = 0;
-		}
-		if(busy){
-			view.waitUntil = 0;
-			view.testMsgText = "";
-		}
-		view.run.disabled = !ok || !view.online || !!busy || Date.now() < view.waitUntil;
-		view.run.textContent = busy ? text("\u77ed\u6d4b\u8fdb\u884c\u4e2d", "Test running") : text("\u5f00\u59cb 120 \u79d2\u77ed\u6d4b", "Run 120 s Test");
-
-		const validRange = isSelf && flag(p.running) && elapsed !== null && elapsed <= (p.running ? 10 : 900);
-		const hasDoneResult = !view.waitUntil && validRange && !p.running && p.error !== 1;
-		const counts = isSelf && number(p.sent) && number(p.received) && p.sent > 0 && p.received <= p.sent;
-		const lossPct = counts ? (100 * (p.sent - p.received) / p.sent).toFixed(1) : null;
-
-		view.probeSummary.textContent = "";
-		if(view.testMsgText){
-			modalPill(view.probeSummary, view.testMsgText, view.waitUntil ? "info" : "warn");
-		} else if(busy){
-			modalPill(view.probeSummary, text("\u91c7\u6837\u4e2d", "Sampling"), "info");
-			mk(view.probeSummary, "", text("\u5df2\u63a5\u6536 " + fmt(p.received) + " \u5e27 \u00b7 " + elapsed + " \u79d2\u524d", "Replies: " + fmt(p.received) + " \u00b7 " + elapsed + "s ago"), "span");
-		} else if(hasDoneResult){
-			modalPill(view.probeSummary, text("\u4e0a\u6b21 " + elapsed + " \u79d2\u524d", "Last " + elapsed + "s ago"), "ok");
-			mk(view.probeSummary, "", "P95 " + fmt(p.p95, " ms") + " \u00b7 " + text("\u4e22\u5305 ", "Loss ") + (lossPct !== null ? lossPct + "%" : "\u2014"), "span");
-		} else if(!view.waitUntil && validRange && p.error === 1){
-			modalPill(view.probeSummary, text("\u77ed\u6d4b\u672a\u5b8c\u6574\u7ed3\u675f\uff0c\u7ed3\u679c\u4e0d\u53ef\u7528", "Incomplete test. Results unavailable."), "warn");
-		} else if(!view.waitUntil && isSelf && !validRange){
-			modalPill(view.probeSummary, text("\u77ed\u6d4b\u6570\u636e\u5df2\u8fc7\u671f", "Test data stale"), "muted");
-		} else {
-			mk(view.probeSummary, "", text("\u540c\u6b65\u63a2\u6d4b\u4e3b\u8def\u7531\u81f3\u8282\u70b9\u4e0e\u76f4\u8fde\u65e0\u7ebf\u7ec8\u7aef\u65f6\u5ef6\uff0c\u5b9a\u4f4d\u5361\u987f\u5f52\u56e0", "Compare backhaul vs direct Wi-Fi client RTT to isolate latency"), "span");
-		}
-
-		const canExpand = busy || hasDoneResult;
-		if(canExpand){
-			view.toggleProbe.style.display = "inline-flex";
-			const openNow = busy || view.expanded.has("probe_result");
-			view.toggleProbe.textContent = openNow ? text("\u6536\u8d77\u7ed3\u679c", "Hide Results") : text("\u5c55\u5f00\u7ed3\u679c", "View Results");
-			view.toggleProbe.disabled = !!busy;
-		} else {
-			view.toggleProbe.style.display = "none";
-		}
-
-		const showBody = canExpand && (busy || view.expanded.has("probe_result"));
-		if(!showBody){
-			pane.style.display = "none";
-			return;
-		}
-		pane.style.display = "flex";
-
-		const kpis = mk(pane, "bt10-probe-kpis");
-		const s1 = mk(kpis, "bt10-mini-stat");
-		if(busy){
-			mk(s1, "bt10-mini-stat-l", text("\u6b63\u5728\u91c7\u6837 \u00b7 \u5df2\u63a5\u6536", "Sampling \u00b7 Replies"));
-			mk(s1, "bt10-mini-stat-v", fmt(p.received) + " \u00b7 " + elapsed + text(" \u79d2\u524d", "s ago"));
-		} else {
-			mk(s1, "bt10-mini-stat-l", text("\u63a5\u6536 / \u53d1\u9001 \u00b7 \u4e22\u5305\u7387", "Recv / Sent \u00b7 Loss"));
-			const v1 = mk(s1, "bt10-mini-stat-v");
-			mk(v1, "", fmt(p.received) + " / " + fmt(p.sent) + " \u00b7 ", "span");
-			const lSpan = mk(v1, "", lossPct !== null ? lossPct + "%" : "\u2014", "span");
-			if(lossPct !== null) lSpan.style.color = Number(lossPct) > 0 ? "#fbbf24" : "#4ade80";
-		}
-		const s2 = mk(kpis, "bt10-mini-stat");
-		mk(s2, "bt10-mini-stat-l", text("\u8282\u70b9 P95 / P99 / \u6296\u52a8", "Node P95 / P99 / Jitter"));
-		const s2Vals = [p.p95, p.p99, p.jitter].map(x => fmt(x));
-		mk(s2, "bt10-mini-stat-v", s2Vals.join(" / ") + (s2Vals.some(v => v !== "\u2014") ? " ms" : ""));
-
-		const s3 = mk(kpis, "bt10-mini-stat");
-		mk(s3, "bt10-mini-stat-l", "CPU / Softnet Drops / Squeeze");
-		mk(s3, "bt10-mini-stat-v", [percent(p.cpu), fmt(p.softdrops), fmt(p.squeeze)].join(" \u00b7 "));
-
-		const s4 = mk(kpis, "bt10-mini-stat");
-		mk(s4, "bt10-mini-stat-l", text("\u52a0\u901f\u6a21\u5757\uff08\u975e\u547d\u4e2d\u7387\uff09/ \u7ec8\u7aef P95", "Accel Module / Client P95"));
-		const accTxt = flag(p.accel) ? (p.accel ? text("\u5b58\u5728", "Present") : text("\u672a\u68c0\u6d4b\u5230", "Absent")) : unknown;
-		const cliP95 = p.access && p.access.reason === "done" && p.access.received && integer(p.access.p95_us)
-			? (p.access.p95_us / 1000).toFixed(1) + " ms" : "\u2014";
-		mk(s4, "bt10-mini-stat-v", accTxt + " \u00b7 " + cliP95);
-
-		const lost = p.running ? null : losses(p);
-		renderSparkline(pane, p.history, lost);
-
-		const hasExtra = (lost && lost.list.length > 0) || (Array.isArray(p.squeeze_cpu) && p.squeeze_cpu.length > 0);
-		if(hasExtra){
-			const detailCard = mk(pane, "bt10-eng-card");
-			mk(detailCard, "bt10-eng-card-title", text("\u8282\u70b9\u77ed\u6d4b\u660e\u7ec6\u4e0e\u7cfb\u7edf\u8f6f\u4e2d\u65ad", "Node Probe Details & Softnet"));
-			gaps(detailCard, lost);
-			if(Array.isArray(p.squeeze_cpu) && p.squeeze_cpu.length){
-				kvRow(detailCard, text("\u5404\u6838 squeeze \u0394","Per-CPU squeeze \u0394"),
-					p.squeeze_cpu.slice(0,4).map((n,i) => "CPU" + i + " " + count(n)).join(" / "));
-				add(detailCard, text("\u5168\u7cfb\u7edf\u8f6f\u4e2d\u65ad\u7edf\u8ba1\uff0c\u4e0d\u80fd\u76f4\u63a5\u5f52\u56e0\u4e8e\u65e0\u7ebf\u3002","System-wide processing counters cannot isolate Wi-Fi effects."), hint + ";margin-top:4px");
-			}
-			add(detailCard, text("\u77ed\u6d4b\u4ece\u4e3b\u8def\u7531\u5230\u8282\u70b9\u3002\u5206\u4f4d\u6570\u4ec5\u7edf\u8ba1\u5e94\u7b54\uff0c\u65f6\u5ef6\u5dee\u4ec5\u6bd4\u8f83\u8fde\u7eed\u5e94\u7b54\u3002","Router to node. Percentiles exclude losses. RTT variation uses consecutive replies only."), hint + ";margin-top:4px");
-		} else {
-			add(pane, text("\u77ed\u6d4b\u4ece\u4e3b\u8def\u7531\u5230\u8282\u70b9\u3002\u5206\u4f4d\u6570\u4ec5\u7edf\u8ba1\u5e94\u7b54\uff0c\u65f6\u5ef6\u5dee\u4ec5\u6bd4\u8f83\u8fde\u7eed\u5e94\u7b54\u3002","Router to node. Percentiles exclude losses. RTT variation uses consecutive replies only."), hint);
-		}
-
-		renderAccessCard(pane, p, lost);
-	}
-
 	function renderSummary(v, ctx){
 		v.body.textContent = "";
 		v.freshBadge.textContent = !v.online ? text("\u79bb\u7ebf","Offline") :
@@ -2913,7 +2613,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			v.modalAlert.style.display = "block";
 			const b = mk(v.modalAlert, "bt10-alert bt10-alert-muted");
 			b.appendChild(iconAlert());
-			mk(b, "", text("\u8be5 AiMesh \u8282\u70b9\u5f53\u524d\u5904\u4e8e\u79bb\u7ebf\u72b6\u6001\uff0c\u5b9e\u65f6\u56de\u7a0b\u94fe\u8def\u4e0e\u77ed\u6d4b\u529f\u80fd\u6682\u4e0d\u53ef\u7528\u3002\u91cd\u65b0\u4e0a\u7ebf\u540e\u9875\u9762\u5c06\u6bcf 4 \u79d2\u81ea\u52a8\u6062\u590d\u540c\u6b65\u3002", "This AiMesh node is currently offline. Live backhaul telemetry and probe tests will resume automatically once back online."), "span");
+			mk(b, "", text("\u8be5 AiMesh \u8282\u70b9\u5f53\u524d\u5904\u4e8e\u79bb\u7ebf\u72b6\u6001\uff0c\u5b9e\u65f6\u56de\u7a0b\u94fe\u8def\u6682\u4e0d\u53ef\u7528\u3002\u91cd\u65b0\u4e0a\u7ebf\u540e\u9875\u9762\u5c06\u6bcf 4 \u79d2\u81ea\u52a8\u6062\u590d\u540c\u6b65\u3002", "This AiMesh node is currently offline. Live backhaul telemetry will resume automatically once back online."), "span");
 		} else if(!ctx.ok){
 			v.modalAlert.style.display = "block";
 			const b = mk(v.modalAlert, "bt10-alert bt10-alert-warn");
@@ -2928,8 +2628,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		v.modalBands.textContent = "";
 		renderLinkCards(v.modalBands, ctx, v);
 
-		diagnostics(v, ctx.data, ctx.ok);
-		v.engDrawer.open = v.expanded.has("driver_verification");
+		v.engDrawer.open = v.drawerOpen;
 		renderEngPanel(v, ctx);
 
 		v.modalBody.scrollTop = savedScroll;
@@ -3100,8 +2799,8 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		card.style.cssText = "box-sizing:border-box;padding:10px 11px;margin-bottom:8px;line-height:1.5;font-size:13px;overflow-wrap:anywhere;text-align:left;border-radius:6px";
 		host.insertBefore(card,host.querySelector(".backhaul_content"));
 		const v = active = {
-			mac:selected, card, mlo, expanded:new Set(), engTab:"identity", online:isOnline,
-			waitUntil:0, testMsgText:"", copiedUntil:0, copyTimer:0, noticeUntil:0,
+			mac:selected, card, mlo, drawerOpen:false, engTab:"identity", online:isOnline,
+			copiedUntil:0, copyTimer:0, noticeUntil:0,
 			modalOpen:false, modalKeyHandler:null
 		};
 		const btnBase = "border-radius:6px;border:1px solid #4e879c;padding:6px 12px;cursor:pointer;font:inherit;font-size:12px;font-weight:600;background:rgba(41,154,183,.14);color:#e6f3f8;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;line-height:1.3;white-space:nowrap;box-sizing:border-box";
@@ -3236,54 +2935,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		v.modalBands = mk(v.modalBody, "", "", "section");
 		v.modalBands.setAttribute("data-bt10-links-slot", "1");
 
-		v.modalLayer3 = mk(v.modalBody, "bt10-layer3", "", "section");
-		const probeCard = mk(v.modalLayer3, "bt10-probe-card");
-		probeCard.setAttribute("data-bt10-probe-card", "1");
-		const probeBar = mk(probeCard, "bt10-probe-bar");
-		const probeLeft = mk(probeBar, "bt10-probe-left");
-		const probeTitle = mk(probeLeft, "bt10-probe-title", "", "span");
-		probeTitle.appendChild(iconPulse());
-		mk(probeTitle, "", text("120 \u79d2\u56de\u7a0b\u4e0e\u63a5\u5165\u77ed\u6d4b", "120 s Backhaul & Access Test"), "span");
-		v.probeSummary = mk(probeLeft, "bt10-probe-summary", "", "span");
-
-		v.modalProbeActions = mk(probeBar, "bt10-probe-actions");
-		v.toggleProbe = mk(v.modalProbeActions, "bt10-btn-subtle", text("\u5c55\u5f00\u7ed3\u679c", "View Results"), "button");
-		v.toggleProbe.type = "button";
-		v.toggleProbe.setAttribute("data-bt10-probe-toggle", "1");
-		v.toggleProbe.style.display = "none";
-		v.toggleProbe.onclick = () => {
-			if(!current(v)) return;
-			if(v.expanded.has("probe_result")) v.expanded.delete("probe_result");
-			else v.expanded.add("probe_result");
-			if(v.lastCtx) diagnostics(v, v.lastCtx.data, v.lastCtx.ok);
-		};
-
-		v.run = mk(v.modalProbeActions, "bt10-btn-primary", text("\u5f00\u59cb 120 \u79d2\u77ed\u6d4b", "Run 120 s Test"), "button");
-		v.run.type = "button";
-		v.run.disabled = true;
-		v.run.setAttribute("data-bt10-probe-run", "1");
-		v.run.onclick = function(){
-			if(!current(v) || !v.online || this.disabled) return;
-			v.waitUntil = Date.now() + 12000;
-			this.disabled = true;
-			v.testMsgText = text("\u6b63\u5728\u8bf7\u6c42\u77ed\u6d4b\u2026", "Requesting test\u2026");
-			if(v.lastCtx) diagnostics(v, v.lastCtx.data, v.lastCtx.ok);
-			function done(result){
-				if(!current(v)) return;
-				const ok = result && result.ok === true;
-				v.testMsgText = ok ? text("\u5df2\u63d0\u4ea4\uff0c\u7b49\u5f85\u91c7\u6837", "Submitted, awaiting samples") : text("\u77ed\u6d4b\u672a\u786e\u8ba4\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5", "Test unconfirmed. Try again later.");
-				if(!ok) v.waitUntil = 0;
-				if(v.lastCtx) diagnostics(v, v.lastCtx.data, v.lastCtx.ok);
-				poll(v);
-			}
-			$.ajax({url:"/bt10_probe.cgi",type:"POST",dataType:"json",data:{node:v.mac},timeout:5000,
-				success:done,error:() => done(null)});
-		};
-
-		v.measure = mk(probeCard, "bt10-probe-body");
-		v.measure.style.display = "none";
-
-		v.engDrawer = mk(v.modalLayer3, "bt10-drawer", "", "details");
+		v.engDrawer = mk(v.modalBody, "bt10-drawer", "", "details");
 		v.engDrawer.setAttribute("data-bt10-section", "driver");
 		const drawerSum = mk(v.engDrawer, "", "", "summary");
 		const sumLeft = mk(drawerSum, "bt10-drawer-sum-left", "", "span");
@@ -3293,7 +2945,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		mk(sumLeft, "", text("\u5e95\u5c42\u534f\u8bae\u4e0e\u5de5\u7a0b\u8bca\u65ad\u53c2\u6570", "Protocol & Engineering Diagnostics"), "span");
 		mk(drawerSum, "bt10-drawer-sum-tags", text("\u8282\u70b9\u8eab\u4efd \u00b7 \u4f4d\u56fe\u6838\u9a8c \u00b7 \u961f\u5217\u7ec6\u8282 \u00b7 BSSID / STA / TID / \u539f\u59cb\u8ba1\u6570", "MLD \u00b7 Bitmaps \u00b7 Queues \u00b7 BSSID / STA / TID / Counters"), "span");
 		v.engDrawer.ontoggle = () => {
-			if(v.engDrawer.isConnected) v.engDrawer.open ? v.expanded.add("driver_verification") : v.expanded.delete("driver_verification");
+			if(v.engDrawer.isConnected) v.drawerOpen = !!v.engDrawer.open;
 		};
 
 		const drawerContent = mk(v.engDrawer, "bt10-drawer-content");

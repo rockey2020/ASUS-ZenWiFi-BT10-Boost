@@ -1,24 +1,27 @@
-"""Offline Chromium verification of the redesigned BT10 AiMesh backhaul summary card and 3-layer detail modal.
+"""Offline Chromium verification of the redesigned BT10 AiMesh backhaul summary card and detail modal.
 
 Optional argument: path to staged/extracted www directory (defaults to repo www).
 Loads real ASUSWRT stylesheets (index_style.css, form_style.css, aimesh/aimesh_topology.css)
 and verifies:
 - Static security checks (0 innerHTML/insertAdjacentHTML/.html(/eval/inline onclick=).
 - Pure ASCII inside BT10_BACKHAUL_BEGIN..END + www/Makefile:315 \\u%04x pre-escaping (0 non-ASCII).
-- Multi-viewport layout matrix: 1440x900, 1280x768, 390x844 in CN and EN.
-- Default collapsed desktop zero-scrollbar hard gate: scrollHeight <= clientHeight on 1280x768 & 1440x900
-  (both 2-link idle healthy and 3-link tri-band MLO), reporting exact pixel measurements.
+- Complete removal of duplicate 120 s probe bar inside the modal (0 #bt10-bh-probe / probe DOM / copy)
+  and strictly 0 requests to /bt10_probe.cgi across every interaction and 4 s poll cycle.
+- Multi-viewport layout matrix: 1440x900, 1366x768, 1280x720, 1280x768, and 390x844 in CN and EN.
+- Default collapsed desktop zero-scrollbar hard gate: scrollHeight <= clientHeight across all
+  desktop viewports (1440x900, 1366x768, 1280x720, 1280x768) for both 2-link idle healthy and
+  3-link tri-band MLO, plus positive non-overlapping vertical gap between link cards and bottom drawer.
 - Zero horizontal overflow on all viewports including 390x844 mobile.
 - Flex anti-collapse guard (.bt10-body > * { flex: 0 0 auto }): Hero & Link cards never shrink
   when expanding the engineering drawer or scrolling on mobile.
 - All 5 redesigned states: idle healthy (0 false-alarm copy), active shaping, degraded single-link,
   read-only global mode, tri-band MLO, plus offline & missing link.verified neutral muted pills.
 - 4-Tab engineering drawer switching + 4 s live polling preserving drawer open, active tab,
-  expanded 120 s probe panel, and exact scrollTop without flicker.
-- Smart Haul segmented capsule toggle, 120 s probe POST & View/Hide Results toggle, MAC copy
-  feedback, ESC / backdrop / X / close() scroll lock restoration, Diagnostics jump, and R1-FE
-  access telemetry cases.
-- consoleErrors == 0 and pageErrors == 0 across all browser contexts.
+  and exact scrollTop without flicker.
+- Smart Haul segmented capsule toggle (including disabled opacity/cursor check), MAC copy
+  feedback, ESC / backdrop / X / close() scroll lock restoration, and Diagnostics jump from both
+  modal top-right header button and AiMesh sidebar dual buttons.
+- consoleErrors == 0, pageErrors == 0, and probeRequests == 0 across all browser contexts.
 """
 import json
 import re
@@ -27,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -41,6 +44,14 @@ OTHER = "02:11:22:33:44:CC"
 NODE_KEY = NODE.lower().replace(":", "")
 MLD_KEY = MLD.lower().replace(":", "")
 BAD_STRINGS = ("undefined", "NaN", "[object Object]", "\\u", "&#", "\ufffd")
+FORBIDDEN_PROBE_TEXT = (
+    "120 秒回程与接入短测",
+    "开始 120 秒短测",
+    "120 s Backhaul & Access Test",
+    "Run 120 s Test",
+    "probe tests",
+    "短测功能",
+)
 
 
 def extract_block(html: str) -> str:
@@ -67,6 +78,8 @@ def verify_static_and_preescape(src_html: Path, tmp_dir: Path) -> Path:
         (r"document\.write", "document.write"),
         (r"\beval\s*\(", "eval("),
         (r"<[^>]*\bonclick\s*=", "inline onclick="),
+        (r"bt10_probe\.cgi", "bt10_probe.cgi"),
+        (r"bt10-bh-probe|data-bt10-probe-|bt10-probe-card|bt10-sparkline|probe_result", "legacy probe UI"),
     ]
     for pattern, name in forbidden:
         assert not re.search(pattern, block, re.IGNORECASE), f"forbidden pattern in BT10_BACKHAUL block: {name}"
@@ -96,10 +109,10 @@ def verify_static_and_preescape(src_html: Path, tmp_dir: Path) -> Path:
     return escaped_copy
 
 
-def make_idle_payload(tick: int = 0, rssi6: int = -53, rtt_us: int = 9911, configured: bool = True, with_probe: bool = False) -> dict:
+def make_idle_payload(tick: int = 0, rssi6: int = -53, rtt_us: int = 9911, configured: bool | None = True, with_legacy_probe: bool = False) -> dict:
     uptime = 48204 + tick * 4
     probe = None
-    if with_probe:
+    if with_legacy_probe:
         probe = {
             "mac": NODE, "uptime": uptime - 20, "start_uptime": uptime - 140, "running": 0,
             "sent": 120, "received": 119, "accel": 1, "p95": 11.42, "p99": 18.65, "jitter": 1.48,
@@ -228,8 +241,8 @@ def make_degraded_payload() -> dict:
     return p
 
 
-def make_triband_payload(tick: int = 0, rssi6: int = -51, rtt_us: int = 8340, with_probe: bool = False) -> dict:
-    p = make_idle_payload(tick, rssi6=rssi6, rtt_us=rtt_us, with_probe=with_probe)
+def make_triband_payload(tick: int = 0, rssi6: int = -51, rtt_us: int = 8340, with_legacy_probe: bool = False) -> dict:
+    p = make_idle_payload(tick, rssi6=rssi6, rtt_us=rtt_us, with_legacy_probe=with_legacy_probe)
     p["channels"] = ["6g37/320", "48/160", "6/40"]
     n = p["smart"]["nodes"][0]
     n.update({
@@ -273,50 +286,6 @@ def make_missing_verified_payload() -> dict:
         },
         "queues": [], "probe": None,
     }
-
-
-def _build_ps_bundle(hist: list, extra_unknown: set | None = None) -> dict:
-    extra_unknown = extra_unknown or set()
-    ps_hist = [None if (v is None or i in extra_unknown) else (i % 2) for i, v in enumerate(hist)]
-    def agg(flag: int) -> dict:
-        sub = [v for j, v in enumerate(hist) if ps_hist[j] == flag]
-        rec = [v for v in sub if isinstance(v, (int, float))]
-        return {"sent": len(sub), "received": len(rec), "over50": sum(1 for v in rec if v > 50), "p95_us": 1500 if len(rec) >= 20 else None}
-    return {"ps_history": ps_hist, "ps_off": agg(0), "ps_on": agg(1)}
-
-
-def make_r1_fe_payload(case: str) -> dict:
-    payload = make_idle_payload(0, with_probe=True)
-    probe = payload["probe"]
-    base_access = {
-        "unit": 0, "bss": 1, "rssi_dbm": -47, "ap_wmm": 1, "ap_apsd": 1,
-        "bi_tu": 100, "dtim": 1, "ps": 0, "ps_samples": 5, "samples": 120,
-        "apsd": 3, "sent": 120, "p95_us": 8320,
-    }
-    if case == "pure_skip":
-        skipped = [15, 20, 21]
-        hist = [None if i in skipped else 2.5 for i in range(120)]
-        probe["received"] = 120
-        probe["history"] = [2.2] * 120
-        probe["access"] = {**base_access, "reason": "done", "tx_sent": 117, "skipped": 3, "skipped_seq": skipped,
-                           "received": 117, "ps_max_us": 650000, "roam_count": 2, "history": hist, **_build_ps_bundle(hist)}
-    elif case == "mixed_skip_loss":
-        skipped = [15, 20, 21]
-        hist = [None if i in (15, 20, 21, 40, 41) else 2.5 for i in range(120)]
-        probe["received"] = 118
-        probe["history"] = [None if i in (15, 40) else 2.2 for i in range(120)]
-        probe["access"] = {**base_access, "reason": "done", "tx_sent": 117, "skipped": 3, "skipped_seq": skipped,
-                           "received": 115, "ps_max_us": 650000, "roam_count": 2, "history": hist,
-                           **_build_ps_bundle(hist, extra_unknown={71})}
-    elif case == "all_skip_done":
-        probe["received"] = 120
-        probe["history"] = [2.2] * 120
-        probe["access"] = {**base_access, "reason": "done", "tx_sent": 0, "skipped": 120, "skipped_seq": list(range(120)),
-                           "received": 0, "p95_us": None, "ps_max_us": None, "roam_count": 0,
-                           "history": [None] * 120, "ps_history": [None] * 120}
-    else:
-        raise ValueError(case)
-    return payload
 
 
 def build_shell(lang: str, block: str, sidebar_width: int | None = None, online: str = "1") -> str:
@@ -382,7 +351,7 @@ if (navigator.clipboard) {{
 </body></html>"""
 
 
-def make_context(browser, lang: str, viewport: dict, html_source: Path, payload_fn,
+def make_context(browser, lang: str, viewport: dict, html_source: Path, payload_fn, counters: dict,
                  sidebar_width: int | None = None, online: str = "1", escaped_diag: bool = False):
     raw_html = html_source.read_text("utf-8")
     block = extract_block(raw_html)
@@ -392,7 +361,6 @@ def make_context(browser, lang: str, viewport: dict, html_source: Path, payload_
     page = context.new_page()
     errors = []
     polls = {"n": 0}
-    probe_posts = []
     page.on("pageerror", lambda err: errors.append(f"pageerror:{err}"))
     page.on(
         "console",
@@ -440,9 +408,10 @@ def make_context(browser, lang: str, viewport: dict, html_source: Path, payload_
         if path == "/bt10_backhaul.cgi":
             polls["n"] += 1
             return req.fulfill(content_type="application/json", body=json.dumps(payload_fn(polls["n"])))
-        if path == "/bt10_probe.cgi":
-            probe_posts.append(r.post_data or "")
-            return req.fulfill(content_type="application/json", body=json.dumps({"ok": True}))
+        if "bt10_probe" in path:
+            counters["probeRequests"] += 1
+            errors.append(f"forbidden_probe_request:{r.method}:{path}")
+            return req.abort()
         if path == "/bt10_diag.cgi":
             return req.fulfill(content_type="application/json", body=json.dumps({"ok": True, "state": "idle"}))
         errors.append("unexpected:" + r.url)
@@ -450,7 +419,7 @@ def make_context(browser, lang: str, viewport: dict, html_source: Path, payload_
 
     page.route("**/*", route)
     page.goto(ORIGIN + "/aimesh_shell.html")
-    return context, page, errors, probe_posts
+    return context, page, errors
 
 
 def measure_sidebar(page) -> dict:
@@ -512,8 +481,15 @@ def measure_modal_layout(page) -> dict:
         const dlg = overlay.querySelector('[role="dialog"]');
         const body = dlg.querySelector('[data-bt10-modal-body="1"]');
         const hero = dlg.querySelector('[data-bt10-hero="1"]');
+        const linksSlot = dlg.querySelector('[data-bt10-links-slot="1"]');
+        const drawer = dlg.querySelector('details[data-bt10-section="driver"]');
         const links = Array.from(dlg.querySelectorAll('[data-bt10-link-card="1"]'));
         const dr = dlg.getBoundingClientRect();
+        const hr = hero.getBoundingClientRect();
+        const lr = linksSlot.getBoundingClientRect();
+        const dwr = drawer.getBoundingClientRect();
+        const probeNodes = dlg.querySelectorAll('#bt10-bh-probe,[data-bt10-probe-card],[data-bt10-probe-run],[data-bt10-probe-toggle],.bt10-probe-card,.bt10-probe-bar,.bt10-sparkline-box,.bt10-layer3').length;
+        const diagLink = dlg.querySelector('[data-bt10-diag-link="1"]');
         return {
             bodyOverflow: document.body.style.overflow,
             overscroll: getComputedStyle(body).overscrollBehaviorY || getComputedStyle(body).overscrollBehavior,
@@ -525,11 +501,30 @@ def measure_modal_layout(page) -> dict:
             bodyClientW: body.clientWidth,
             docScrollW: document.documentElement.scrollWidth,
             innerW: window.innerWidth,
-            heroH: Math.round(hero.getBoundingClientRect().height),
+            heroH: Math.round(hr.height),
             linksH: links.map(x => Math.round(x.getBoundingClientRect().height)),
+            heroToLinksGap: Math.round(lr.top - hr.bottom),
+            linksToDrawerGap: Math.round(dwr.top - lr.bottom),
+            drawerDirectChild: drawer.parentElement === body,
+            probeNodes,
+            hasDiagLink: !!diagLink,
+            diagHref: diagLink ? diagLink.getAttribute('href') : '',
             text: dlg.innerText,
         };
     }""")
+
+
+def assert_no_probe_and_clean_gaps(m: dict, label: str, expect_diag_link: bool = True):
+    assert_no_bad_strings(m["text"], label)
+    assert m["probeNodes"] == 0, f"{label}: found leftover probe/layer3 DOM nodes: {m['probeNodes']}"
+    for bad in FORBIDDEN_PROBE_TEXT:
+        assert bad not in m["text"], f"{label}: found forbidden probe copy {bad!r}"
+    assert m["drawerDirectChild"], f"{label}: engineering drawer must sit directly inside modal body"
+    assert 8 <= m["heroToLinksGap"] <= 24, f"{label}: unexpected hero->links gap {m['heroToLinksGap']}px"
+    assert 8 <= m["linksToDrawerGap"] <= 24, f"{label}: unexpected links->drawer gap {m['linksToDrawerGap']}px"
+    if expect_diag_link:
+        assert m["hasDiagLink"], f"{label}: missing top-right Diagnostics link"
+        assert "/Main_WirelessDiag_Content.asp?noWrapper#node=" in m["diagHref"], m["diagHref"]
 
 
 def record_errors(errors: list, counters: dict):
@@ -542,18 +537,26 @@ def record_errors(errors: list, counters: dict):
 
 
 def run_viewport_zero_scroll_and_anticollapse(browser, html_source: Path, metrics: dict, counters: dict):
-    """Hard gate: 1440x900 & 1280x768 zero vertical scrollbar (2-link + 3-link), 390x844 zero horizontal overflow, anti-collapse."""
-    matrix = [
-        ("idle_2link", make_idle_payload, False),
-        ("triband_3link", make_triband_payload, True),
+    """Hard gate: 1440x900, 1366x768, 1280x720, 1280x768 zero vertical scrollbar (2-link + 3-link), 390x844 zero horizontal overflow, clean spacing, anti-collapse."""
+    desktop_vps = [
+        ("1440x900", {"width": 1440, "height": 900}),
+        ("1366x768", {"width": 1366, "height": 768}),
+        ("1280x720", {"width": 1280, "height": 720}),
+        ("1280x768", {"width": 1280, "height": 768}),
     ]
-    for scene_name, factory, is_tri in matrix:
-        for vp_name, vp in [("1440x900", {"width": 1440, "height": 900}), ("1280x768", {"width": 1280, "height": 768}), ("390x844", {"width": 390, "height": 844})]:
+    all_vps = desktop_vps + [("390x844", {"width": 390, "height": 844})]
+    matrix = [
+        ("idle_2link", lambda tick: make_idle_payload(tick, with_legacy_probe=True), False),
+        ("triband_3link", lambda tick: make_triband_payload(tick, with_legacy_probe=True), True),
+    ]
+    for scene_name, factory, _is_tri in matrix:
+        for vp_name, vp in all_vps:
             for lang in ("CN", "EN"):
                 cn = lang == "CN"
-                context, page, errors, _ = make_context(
+                context, page, errors = make_context(
                     browser, lang, vp, html_source,
                     payload_fn=lambda n, f=factory: f(0),
+                    counters=counters,
                     sidebar_width=None, online="1", escaped_diag=True,
                 )
                 sidebar = page.locator('[data-bt10-card="1"]')
@@ -564,14 +567,13 @@ def run_viewport_zero_scroll_and_anticollapse(browser, html_source: Path, metric
                 page.wait_for_timeout(240)
 
                 m0 = measure_modal_layout(page)
-                assert_no_bad_strings(m0["text"], f"{scene_name}_{vp_name}_{lang}")
+                assert_no_probe_and_clean_gaps(m0, f"{scene_name}_{vp_name}_{lang}")
                 assert m0["bodyOverflow"] == "hidden"
                 assert "contain" in m0["overscroll"]
                 assert m0["bodyScrollW"] <= m0["bodyClientW"], f"{scene_name}_{vp_name}_{lang} body h-overflow: {m0}"
                 assert m0["docScrollW"] <= m0["innerW"], f"{scene_name}_{vp_name}_{lang} doc h-overflow: {m0}"
 
                 if scene_name == "idle_2link":
-                    # Hard check: ZERO false-alarm wording
                     for bad in ("无法证实", "业务样本不足", "Unproven", "Too little traffic"):
                         assert bad not in m0["text"], f"{scene_name}_{vp_name}_{lang} false alarm text: {bad}"
                     expect(dialog).to_contain_text("9.9")
@@ -583,22 +585,26 @@ def run_viewport_zero_scroll_and_anticollapse(browser, html_source: Path, metric
                     expect(dialog).to_contain_text("三链并行" if cn else "Tri-Link")
                     assert len(m0["linksH"]) == 3
 
-                if vp_name in ("1440x900", "1280x768"):
+                if vp_name != "390x844":
                     assert m0["scrollHeight"] <= m0["clientHeight"], (
                         f"{scene_name}_{vp_name}_{lang}: desktop default modal must have ZERO vertical scrollbar! "
                         f"scrollHeight={m0['scrollHeight']} > clientHeight={m0['clientHeight']}"
                     )
                     metrics[f"{scene_name}_{vp_name}_{lang}_scrollH_clientH"] = f"{m0['scrollHeight']}/{m0['clientHeight']}"
+                    metrics[f"{scene_name}_{vp_name}_{lang}_linksDrawerGapPx"] = m0["linksToDrawerGap"]
                 else:
                     metrics[f"{scene_name}_{vp_name}_{lang}_hOverflow"] = False
-                    # Mobile touch targets check
                     mob = page.evaluate("""() => {
                         const dlg = document.querySelector('[role="dialog"]');
                         const closeBtn = dlg.querySelector('.bt10-close-btn').getBoundingClientRect();
-                        const runBtn = dlg.querySelector('[data-bt10-probe-run="1"]').getBoundingClientRect();
-                        return {closeW: Math.round(closeBtn.width), closeH: Math.round(closeBtn.height), runH: Math.round(runBtn.height)};
+                        const autoBtn = dlg.querySelector('[data-bt10-sh-mode="auto"]').getBoundingClientRect();
+                        const diagLink = dlg.querySelector('[data-bt10-diag-link="1"]').getBoundingClientRect();
+                        return {
+                            closeW: Math.round(closeBtn.width), closeH: Math.round(closeBtn.height),
+                            autoH: Math.round(autoBtn.height), diagH: Math.round(diagLink.height)
+                        };
                     }""")
-                    assert mob["closeW"] >= 36 and mob["closeH"] >= 36 and mob["runH"] >= 36, mob
+                    assert mob["closeW"] >= 36 and mob["closeH"] >= 36 and mob["autoH"] >= 36 and mob["diagH"] >= 36, mob
 
                 # Anti-collapse check: expand engineering drawer & verify Hero and Link cards keep exact heights!
                 drv = dialog.locator('details[data-bt10-section="driver"]')
@@ -616,38 +622,40 @@ def run_viewport_zero_scroll_and_anticollapse(browser, html_source: Path, metric
 
 
 def run_commercial_states_and_interactions(browser, html_source: Path, metrics: dict, counters: dict):
-    """Verify active shaping, degraded single-link, read-only mode, 4-tab switch + 4s poll preservation, Smart Haul switch, probe POST, MAC copy, Esc/backdrop/X/close, and Diagnostics jump."""
-    # 1. Active Shaping, Degraded Single-Link, Read-Only in CN & EN
-    for lang in ("CN", "EN"):
-        cn = lang == "CN"
-        for st_name, pl_fn, must_have in [
-            ("active_shaping", make_active_shaping_payload,
-             ["1,380", "主动整形中" if cn else "Shaping active", "98%", "高负载" if cn else "High Load", "7,206"]),
-            ("degraded_single", make_degraded_payload,
-             ["单链降级" if cn else "Single-Link Degraded", "冷却 3 周期" if cn else "Cooldown 3", "420", "暂停调度" if cn else "Paused", "-83 dBm", "等待链路恢复" if cn else "Awaiting recovery"]),
-            ("readonly", lambda: make_idle_payload(0, configured=False),
-             ["只读监测" if cn else "Read-only", "6,125"]),
-        ]:
-            ctx, page, errors, _ = make_context(
-                browser, lang, {"width": 1440, "height": 900}, html_source,
-                payload_fn=lambda n, f=pl_fn: f(), sidebar_width=None, online="1", escaped_diag=True,
-            )
-            page.locator('[data-bt10-card="1"] button').first.click()
-            dlg = page.get_by_role("dialog")
-            expect(dlg).to_be_visible()
-            page.wait_for_timeout(240)
-            m = measure_modal_layout(page)
-            assert m["scrollHeight"] <= m["clientHeight"], f"{st_name}_{lang}: v-scroll {m['scrollHeight']}/{m['clientHeight']}"
-            assert m["bodyScrollW"] <= m["bodyClientW"] and m["docScrollW"] <= m["innerW"]
-            for s in must_have:
-                assert s in m["text"], f"{st_name}_{lang} missing {s!r}"
-            if st_name == "readonly":
-                assert dlg.locator('[data-bt10-sh-mode="readonly"]').get_attribute("aria-pressed") == "true"
-                assert dlg.locator('[data-bt10-sh-mode="auto"]').get_attribute("aria-pressed") == "false"
-            record_errors(errors, counters)
-            ctx.close()
+    """Verify active shaping, degraded single-link, read-only mode, 4-tab switch + 4s poll preservation, Smart Haul switch, MAC copy, Esc/backdrop/X/close, and Diagnostics jumps."""
+    # 1. Active Shaping, Degraded Single-Link, Read-Only in CN & EN on 1440x900 and 1280x720
+    for vp_name, vp in [("1440x900", {"width": 1440, "height": 900}), ("1280x720", {"width": 1280, "height": 720})]:
+        for lang in ("CN", "EN"):
+            cn = lang == "CN"
+            for st_name, pl_fn, must_have in [
+                ("active_shaping", make_active_shaping_payload,
+                 ["1,380", "主动整形中" if cn else "Shaping active", "98%", "高负载" if cn else "High Load", "7,206"]),
+                ("degraded_single", make_degraded_payload,
+                 ["单链降级" if cn else "Single-Link Degraded", "冷却 3 周期" if cn else "Cooldown 3", "420", "暂停调度" if cn else "Paused", "-83 dBm", "等待链路恢复" if cn else "Awaiting recovery"]),
+                ("readonly", lambda: make_idle_payload(0, configured=False),
+                 ["只读监测" if cn else "Read-only", "6,125"]),
+            ]:
+                ctx, page, errors = make_context(
+                    browser, lang, vp, html_source,
+                    payload_fn=lambda n, f=pl_fn: f(), counters=counters, sidebar_width=None, online="1", escaped_diag=True,
+                )
+                page.locator('[data-bt10-card="1"] button').first.click()
+                dlg = page.get_by_role("dialog")
+                expect(dlg).to_be_visible()
+                page.wait_for_timeout(240)
+                m = measure_modal_layout(page)
+                assert_no_probe_and_clean_gaps(m, f"{st_name}_{vp_name}_{lang}")
+                assert m["scrollHeight"] <= m["clientHeight"], f"{st_name}_{vp_name}_{lang}: v-scroll {m['scrollHeight']}/{m['clientHeight']}"
+                assert m["bodyScrollW"] <= m["bodyClientW"] and m["docScrollW"] <= m["innerW"]
+                for s in must_have:
+                    assert s in m["text"], f"{st_name}_{vp_name}_{lang} missing {s!r}"
+                if st_name == "readonly":
+                    assert dlg.locator('[data-bt10-sh-mode="readonly"]').get_attribute("aria-pressed") == "true"
+                    assert dlg.locator('[data-bt10-sh-mode="auto"]').get_attribute("aria-pressed") == "false"
+                record_errors(errors, counters)
+                ctx.close()
 
-    # 2. Full interactive flow in CN & EN: 4 Tabs + 4s Poll preservation + Smart Haul capsule + Probe POST + MAC copy + Close paths + Diag jump
+    # 2. Full interactive flow in CN & EN: 4 Tabs + 4s Poll preservation + Smart Haul capsule + MAC copy + Close paths + Modal & Sidebar Diag jumps
     for lang in ("CN", "EN"):
         cn = lang == "CN"
         mode_state = {"configured": True}
@@ -656,7 +664,7 @@ def run_commercial_states_and_interactions(browser, html_source: Path, metrics: 
                 tick=n,
                 rssi6=-53 if n == 1 else -51,
                 rtt_us=8340 if n == 1 else 7120,
-                with_probe=True,
+                with_legacy_probe=True,
             )
             pl["configured"] = mode_state["configured"]
             pl["smart"]["enabled"] = 1 if mode_state["configured"] else 0
@@ -664,9 +672,9 @@ def run_commercial_states_and_interactions(browser, html_source: Path, metrics: 
                 pl["smart"]["nodes"][0]["reason"] = "disabled"
             return pl
 
-        ctx, page, errors, probe_posts = make_context(
+        ctx, page, errors = make_context(
             browser, lang, {"width": 1440, "height": 900}, html_source,
-            payload_fn=dynamic_payload, sidebar_width=None, online="1", escaped_diag=True,
+            payload_fn=dynamic_payload, counters=counters, sidebar_width=None, online="1", escaped_diag=True,
         )
         sidebar = page.locator('[data-bt10-card="1"]')
         expect(sidebar).to_contain_text("-53 dBm")
@@ -685,7 +693,7 @@ def run_commercial_states_and_interactions(browser, html_source: Path, metrics: 
         expect(mac_btn).to_contain_text("已复制" if cn else "Copied")
         assert page.evaluate("window.__copiedText") == NODE
 
-        # Expand drawer, verify all 4 tabs, leave on 'links', expand probe results, set scrollTop, wait for 4s poll!
+        # Expand drawer, verify all 4 tabs, leave on 'links', set scrollTop, wait for 4s poll!
         drv = dlg.locator('details[data-bt10-section="driver"]')
         drv.locator("summary").click()
         assert drv.evaluate("el => el.open")
@@ -704,12 +712,6 @@ def run_commercial_states_and_interactions(browser, html_source: Path, metrics: 
             assert drv.locator(f'[data-bt10-tab="{tab_k}"]').get_attribute("aria-selected") == "true"
             expect(drv).to_contain_text(expect_sub)
 
-        # Expand 120s probe results
-        toggle_probe = dlg.locator('[data-bt10-probe-toggle="1"]')
-        toggle_probe.click()
-        expect(toggle_probe).to_contain_text("收起结果" if cn else "Hide Results")
-        expect(dlg).to_contain_text("11.42 / 18.65 / 1.48 ms")
-
         page.evaluate("""() => {
             window.__overlayRef = document.querySelector('[data-bt10-modal="1"]');
             const body = window.__overlayRef.querySelector('[data-bt10-modal-body="1"]');
@@ -723,17 +725,15 @@ def run_commercial_states_and_interactions(browser, html_source: Path, metrics: 
             const body = cur && cur.querySelector('[data-bt10-modal-body="1"]');
             const drv = cur && cur.querySelector('details[data-bt10-section="driver"]');
             const tab = cur && cur.querySelector('[data-bt10-tab="links"]');
-            const pBtn = cur && cur.querySelector('[data-bt10-probe-toggle="1"]');
             return {
                 sameOverlay: cur === window.__overlayRef,
                 scrollTop: body ? body.scrollTop : -1,
                 targetScroll: window.__targetScroll,
                 drawerOpen: !!(drv && drv.open),
                 tabSelected: tab ? tab.getAttribute('aria-selected') : '',
-                probeOpen: pBtn ? /Hide Results|收起结果/.test(pBtn.textContent) : false,
             };
         }""")
-        assert preserved["sameOverlay"] and preserved["drawerOpen"] and preserved["tabSelected"] == "true" and preserved["probeOpen"], preserved
+        assert preserved["sameOverlay"] and preserved["drawerOpen"] and preserved["tabSelected"] == "true", preserved
         assert preserved["scrollTop"] == preserved["targetScroll"] and preserved["scrollTop"] > 0, preserved
         metrics[f"poll_preserved_{lang}"] = True
         expect(mac_btn).to_have_text(NODE)
@@ -745,11 +745,10 @@ def run_commercial_states_and_interactions(browser, html_source: Path, metrics: 
         nvram_writes = page.evaluate("window.__nvramWrites")
         assert nvram_writes and nvram_writes[-1] == {"action_mode": "apply", "smarthaul_enable": "0"}, nvram_writes
 
-        expect(dlg.locator('[data-bt10-diag-link="1"]')).to_have_attribute("href", re.compile(r"/Main_WirelessDiag_Content\.asp\?noWrapper#node="))
-        # 120s Probe Run POST
-        dlg.locator('[data-bt10-probe-run="1"]').click()
-        expect(dlg).to_contain_text("已提交，等待采样" if cn else "Submitted, awaiting samples", timeout=4000)
-        assert probe_posts and f'node={NODE}' in unquote(probe_posts[-1]), probe_posts
+        # Verify modal top-right Diagnostics link attribute
+        modal_diag = dlg.locator('[data-bt10-diag-link="1"]')
+        expect(modal_diag).to_have_attribute("href", re.compile(r"/Main_WirelessDiag_Content\.asp\?noWrapper#node="))
+        expect(modal_diag).to_contain_text("无线诊断导出" if cn else "Diagnostics")
 
         # ESC / Backdrop / X / bt10Backhaul.close() all restore body overflow
         dlg.click(position={"x": 20, "y": 20})
@@ -776,8 +775,17 @@ def run_commercial_states_and_interactions(browser, html_source: Path, metrics: 
         expect(dlg).to_have_count(0)
         assert page.evaluate("document.body.style.overflow") == "auto"
 
-        # Re-select and jump via Diagnostics link
+        # Re-select and jump via modal top-right Diagnostics button
         page.evaluate('window.bt10Backhaul.select("network")')
+        expect(sidebar).to_contain_text("-51 dBm")
+        open_btn.click()
+        expect(dlg).to_be_visible()
+        dlg.locator('[data-bt10-diag-link="1"]').click()
+        page.wait_for_url(re.compile(r"/Main_WirelessDiag_Content\.asp"))
+        expect(page.locator("#wd-node")).to_have_value(NODE)
+
+        # Navigate back and jump via AiMesh sidebar Diagnostics link
+        page.goto(ORIGIN + "/aimesh_shell.html")
         expect(sidebar).to_contain_text("-51 dBm")
         sidebar.get_by_role("link", name="无线诊断导出" if cn else "Diagnostics").click()
         page.wait_for_url(re.compile(r"/Main_WirelessDiag_Content\.asp"))
@@ -790,9 +798,9 @@ def run_commercial_states_and_interactions(browser, html_source: Path, metrics: 
 def run_edge_sidebar_offline_and_missing(browser, html_source: Path, metrics: dict, counters: dict):
     # Narrow 300px sidebar CN/EN
     for lang in ("CN", "EN"):
-        ctx, page, errors, _ = make_context(
+        ctx, page, errors = make_context(
             browser, lang, {"width": 1280, "height": 800}, html_source,
-            payload_fn=lambda n: make_triband_payload(0), sidebar_width=300, online="1",
+            payload_fn=lambda n: make_triband_payload(0), counters=counters, sidebar_width=300, online="1",
         )
         expect(page.locator('[data-bt10-card="1"]')).to_contain_text("6 GHz")
         sm = measure_sidebar(page)
@@ -800,10 +808,10 @@ def run_edge_sidebar_offline_and_missing(browser, html_source: Path, metrics: di
         record_errors(errors, counters)
         ctx.close()
 
-    # Offline node: single full-width sidebar button + disabled Run button styles (opacity < 0.6, cursor not-allowed)
-    ctx, page, errors, _ = make_context(
+    # Offline node + disabled Smart Haul button styles when configured is null (opacity < 0.6, cursor not-allowed)
+    ctx, page, errors = make_context(
         browser, "EN", {"width": 1440, "height": 900}, html_source,
-        payload_fn=lambda n: make_idle_payload(0), sidebar_width=None, online="0",
+        payload_fn=lambda n: make_idle_payload(0, configured=None), counters=counters, sidebar_width=None, online="0",
     )
     sidebar = page.locator('[data-bt10-card="1"]')
     expect(sidebar).to_contain_text("Node offline")
@@ -811,8 +819,10 @@ def run_edge_sidebar_offline_and_missing(browser, html_source: Path, metrics: di
     dlg = page.get_by_role("dialog")
     expect(dlg).to_be_visible()
     expect(dlg).to_contain_text("This AiMesh node is currently offline")
+    m_off = measure_modal_layout(page)
+    assert_no_probe_and_clean_gaps(m_off, "offline_EN", expect_diag_link=False)
     dis = page.evaluate("""() => {
-        const btn = document.querySelector('[data-bt10-probe-run="1"]');
+        const btn = document.querySelector('[data-bt10-sh-mode="auto"]');
         const cs = getComputedStyle(btn);
         return {disabled: btn.disabled, opacity: parseFloat(cs.opacity), cursor: cs.cursor};
     }""")
@@ -823,9 +833,9 @@ def run_edge_sidebar_offline_and_missing(browser, html_source: Path, metrics: di
     ctx.close()
 
     # Missing link.verified -> neutral muted pill (never warn orange)
-    ctx, page, errors, _ = make_context(
+    ctx, page, errors = make_context(
         browser, "EN", {"width": 1440, "height": 900}, html_source,
-        payload_fn=lambda n: make_missing_verified_payload(), sidebar_width=None, online="1",
+        payload_fn=lambda n: make_missing_verified_payload(), counters=counters, sidebar_width=None, online="1",
     )
     page.locator('[data-bt10-card="1"] button').first.click()
     expect(page.get_by_role("dialog")).to_be_visible()
@@ -836,89 +846,10 @@ def run_edge_sidebar_offline_and_missing(browser, html_source: Path, metrics: di
     ctx.close()
 
 
-def run_r1_fe_access_cases(browser, escaped_html: Path, metrics: dict, counters: dict):
-    cases_passed = 0
-    for vp_name, viewport in [("desktop_1440x900", {"width": 1440, "height": 900}), ("mobile_390x844", {"width": 390, "height": 844})]:
-        for lang in ("CN", "EN"):
-            cn = lang == "CN"
-            labels = {
-                "recv_sent": "接入应答 / 发送 / P95" if cn else "Access received / sent / P95",
-                "skips": "本机抗尖峰跳拍" if cn else "Local spike-guard skips",
-                "miss_seq": "缺失序号（从 0 起）" if cn else "Missing seq (zero-based)",
-                "loss_runs": "缺失段数 / 最长连续缺失" if cn else "Loss runs / longest",
-                "compare": "两路均缺失 / 仅节点 / 仅终端" if cn else "Missing on both / node only / client only",
-                "ps_gap": "状态取样至发送最长间隔" if cn else "Max sample-to-send gap",
-                "unknown_ps": "发包前状态未知的次数" if cn else "Unknown pre-send status",
-                "roams": "期间漫游次数" if cn else "Roams during test",
-                "no_tx": "本机未发出接入探测包，无法比较" if cn else "No client probes transmitted; cannot compare",
-                "ignore_icmp": "不响应 ICMP" if cn else "ignore ICMP",
-            }
-            for case in ("pure_skip", "mixed_skip_loss", "all_skip_done"):
-                tag = f"r1fe_{case}_{vp_name}_{lang}"
-                ctx, page, errors, _ = make_context(
-                    browser, lang, viewport, escaped_html,
-                    payload_fn=lambda n, c=case: make_r1_fe_payload(c),
-                    sidebar_width=None, online="1", escaped_diag=True,
-                )
-                sidebar = page.locator('[data-bt10-card="1"]')
-                expect(sidebar).to_contain_text("无线回程监控" if cn else "Wireless backhaul")
-                sidebar.get_by_role("button", name="查看回程详情" if cn else "Backhaul Details").click()
-                dlg = page.get_by_role("dialog")
-                expect(dlg).to_be_visible()
-                dlg.locator('[data-bt10-probe-toggle="1"]').click()
-
-                snap = page.evaluate("""() => {
-                    const dlg = document.querySelector('[role="dialog"]');
-                    const body = dlg.querySelector('[data-bt10-modal-body="1"]');
-                    const kv = Array.from(dlg.querySelectorAll('.bt10-kv')).map(el => ({
-                        k: el.children[0] ? el.children[0].textContent : '',
-                        v: el.children[1] ? el.children[1].textContent : '',
-                        rowOverflow: el.scrollWidth > el.clientWidth + 1,
-                    }));
-                    return {
-                        kv, text: dlg.innerText,
-                        bodyOverflow: body.scrollWidth > body.clientWidth,
-                        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
-                        rowOverflowCount: kv.filter(r => r.rowOverflow).length,
-                    };
-                }""")
-                assert_no_bad_strings(snap["text"], tag)
-                assert not snap["bodyOverflow"] and not snap["docOverflow"] and snap["rowOverflowCount"] == 0, (tag, snap)
-                kv_map: dict[str, list[str]] = {}
-                for item in snap["kv"]:
-                    kv_map.setdefault(item["k"], []).append(item["v"])
-
-                if case == "pure_skip":
-                    assert kv_map.get(labels["recv_sent"]) == ["117 / 117 / 8.32 ms"], (tag, kv_map)
-                    assert kv_map.get(labels["skips"]) == ["3 (15, 20\u201321)"], (tag, kv_map)
-                    assert kv_map.get(labels["ps_gap"]) == ["650 ms"], (tag, kv_map)
-                    assert kv_map.get(labels["unknown_ps"]) == ["0"], (tag, kv_map)
-                    assert kv_map.get(labels["roams"]) == ["2"], (tag, kv_map)
-                    assert labels["miss_seq"] not in kv_map
-                    assert labels["compare"] not in kv_map
-                elif case == "mixed_skip_loss":
-                    assert kv_map.get(labels["recv_sent"]) == ["115 / 117 / 8.32 ms"], (tag, kv_map)
-                    assert kv_map.get(labels["skips"]) == ["3 (15, 20\u201321)"], (tag, kv_map)
-                    assert kv_map.get(labels["unknown_ps"]) == ["3"], (tag, kv_map)
-                    assert kv_map.get(labels["miss_seq"]) == ["15, 40", "40\u201341"], (tag, kv_map)
-                    assert kv_map.get(labels["compare"]) == ["1 / 1 / 1"], (tag, kv_map)
-                elif case == "all_skip_done":
-                    assert kv_map.get(labels["recv_sent"]) == ["0 / 0 / \u2014"], (tag, kv_map)
-                    assert kv_map.get(labels["skips"]) == ["120 (0\u2013119)"], (tag, kv_map)
-                    assert labels["no_tx"] in snap["text"]
-                    assert labels["ignore_icmp"] not in snap["text"]
-                    assert labels["miss_seq"] not in kv_map
-
-                record_errors(errors, counters)
-                cases_passed += 1
-                ctx.close()
-    metrics["r1_fe_cases_passed"] = cases_passed
-
-
 if __name__ == "__main__":
     src_html = WWW / "aimesh/aimesh_topology.html"
     metrics = {}
-    counters = {"consoleErrors": 0, "pageErrors": 0}
+    counters = {"consoleErrors": 0, "pageErrors": 0, "probeRequests": 0}
     with tempfile.TemporaryDirectory(prefix="bt10-bh-browser-") as td:
         escaped_html = verify_static_and_preescape(src_html, Path(td))
         metrics["escaped_non_ascii_remaining"] = 0
@@ -927,10 +858,10 @@ if __name__ == "__main__":
             run_viewport_zero_scroll_and_anticollapse(browser, escaped_html, metrics, counters)
             run_commercial_states_and_interactions(browser, escaped_html, metrics, counters)
             run_edge_sidebar_offline_and_missing(browser, escaped_html, metrics, counters)
-            run_r1_fe_access_cases(browser, escaped_html, metrics, counters)
             browser.close()
     metrics["consoleErrors"] = counters["consoleErrors"]
     metrics["pageErrors"] = counters["pageErrors"]
-    assert metrics["consoleErrors"] == 0 and metrics["pageErrors"] == 0, metrics
-    print("METRICS:", metrics)
-    print("PASS Chromium redesigned AiMesh backhaul modal + sidebar (1440x900/1280x768 zero-scroll, 390x844 zero-overflow, anti-collapse, 5 commercial states, 4-tab L3 + 4s poll preservation, Smart Haul capsule, 120s R1-FE probe, MAC copy, CN/EN, consoleErrors=0, pageErrors=0):", WWW)
+    metrics["probeRequests"] = counters["probeRequests"]
+    assert metrics["consoleErrors"] == 0 and metrics["pageErrors"] == 0 and metrics["probeRequests"] == 0, metrics
+    print("METRICS:", json.dumps(metrics, indent=2, sort_keys=True))
+    print("PASS Chromium redesigned AiMesh backhaul modal + sidebar (1440x900/1366x768/1280x720/1280x768 zero-scroll, 390x844 zero-overflow, 0 duplicate 120s probe UI, 0 /bt10_probe.cgi requests, anti-collapse, 5 commercial states, 4-tab L3 + 4s poll preservation, Smart Haul capsule, MAC copy, Diagnostics jumps, CN/EN, consoleErrors=0, pageErrors=0):", WWW)

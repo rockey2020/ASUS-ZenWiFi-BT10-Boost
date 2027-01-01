@@ -22,10 +22,12 @@ const quality = part('function get_connect_quality(', 'function gen_real_port_ty
 const select = part('function control_category_block(', 'function gen_custom_select(');
 assert.match(select, /window\.bt10Backhaul\.select\(_category\)/);
 assert.match(src, /_signal_quality\.quality == -1\) quality_css = "unknown"/);
-// Static DOM security & pure-ASCII guard on BT10_BACKHAUL block.
+// Static DOM security, pure-ASCII, and zero duplicate 120 s probe guard on BT10_BACKHAUL block.
 assert.doesNotMatch(panel, /innerHTML|\.html\(|\.insertAdjacentHTML|document\.write|\beval\s*\(|<[^>]*\bonclick\s*=/i);
 assert.equal([...Buffer.from(panel, 'utf8')].filter(b => b >= 0x80).length, 0, 'BT10_BACKHAUL block must be 100% pure ASCII');
 assert.doesNotMatch(panel, /<#[^#]+#>/, 'BT10_BACKHAUL block must have 0 dict tags');
+assert.doesNotMatch(panel, /bt10_probe\.cgi|bt10-bh-probe|data-bt10-probe-|bt10-probe-card|bt10-sparkline|probe_result|\bpaired\b/i,
+    'BT10_BACKHAUL block must not retain duplicate 120 s probe code or /bt10_probe.cgi calls');
 
 class Element {
     constructor(tag) {
@@ -87,7 +89,7 @@ const body = new Element('body'); body.root = true;
 const docListeners = new Map();
 const requests = [], writes = [], copied = [];
 const timers = new Map();
-let clock = 1000, nextTimerId = 0, throwOnNvram = false;
+let clock = 1000, nextTimerId = 0, throwOnNvram = false, probeRequestCount = 0;
 const group = {removeClass(){return this;}, addClass(){}, find(){return this;}, parent(){return this;}, hide(){}, show(){}};
 
 const ctx = vm.createContext({
@@ -117,6 +119,7 @@ const ctx = vm.createContext({
     setTimeout:(fn, ms) => { const id = ++nextTimerId; timers.set(id, {fn, ms: ms || 0}); return id; },
     clearTimeout:id => timers.delete(id),
     $:Object.assign(() => group, {ajax:options => {
+        if (String(options?.url || '').includes('bt10_probe')) probeRequestCount++;
         requests.push(options);
         return {abort(){ options.aborted = true; options.error(); }};
     }}),
@@ -130,49 +133,60 @@ ctx.window = ctx;
 function load() { vm.runInContext([panel,quality,select].join('\n'), ctx); }
 function node(mac) { ctx.current_click_mac = mac; ctx.control_category_block('network'); }
 function modal() { return body.children.find(c => c['data-bt10-modal'] === '1') || null; }
+function assertNoProbeUi(m) {
+    assert(m, 'modal must exist');
+    const forbiddenDom = findAll(m, el =>
+        el.id === 'bt10-bh-probe' ||
+        el['data-bt10-probe-card'] === '1' ||
+        el['data-bt10-probe-run'] === '1' ||
+        el['data-bt10-probe-toggle'] === '1' ||
+        /\bbt10-(probe|spark|mini-stat|layer3)/.test(el.className || '')
+    );
+    assert.equal(forbiddenDom.length, 0, 'modal must not contain duplicate 120 s probe DOM or empty layer3 wrapper');
+    assert.doesNotMatch(
+        m.textContent,
+        /120\s*s\s*Backhaul|Run\s*120\s*s\s*Test|120\s*\u79d2\u56de\u7a0b\u4e0e\u63a5\u5165\u77ed\u6d4b|\u5f00\u59cb\s*120\s*\u79d2\u77ed\u6d4b|probe tests|\u77ed\u6d4b\u529f\u80fd/i,
+        'modal must not render 120 s probe copy'
+    );
+}
 function openDetails() {
-    const btn = host.buttons().find(b => /Backhaul Details|查看回程详情/.test(b.textContent));
+    const btn = host.buttons().find(b => /Backhaul Details|\u67e5\u770b\u56de\u7a0b\u8be6\u60c5/.test(b.textContent));
     assert(btn, 'missing Backhaul Details button in sidebar');
     btn.onclick();
     assert(modal(), 'modal should mount into document.body on click');
+    assertNoProbeUi(modal());
     return modal();
 }
 function modalControls() {
     const m = modal();
     assert(m, 'modal must be open');
+    assertNoProbeUi(m);
     const closeBtn = findOne(m, el => el.tag === 'button' && el.textContent === '\u00d7', 'close button');
     const autoBtn = findOne(m, el => el['data-bt10-sh-mode'] === 'auto', 'auto button');
     const roBtn = findOne(m, el => el['data-bt10-sh-mode'] === 'readonly', 'readonly button');
-    const run = findOne(m, el => el['data-bt10-probe-run'] === '1', 'run probe button');
-    const toggleProbe = findOne(m, el => el['data-bt10-probe-toggle'] === '1', 'toggle probe button');
     const macCopy = findOne(m, el => el['data-bt10-mac-copy'] === '1', 'mac copy button');
     const drawer = findOne(m, el => el.tag === 'details' && el['data-bt10-section'] === 'driver', 'engineering drawer');
     const modalBody = findOne(m, el => el['data-bt10-modal-body'] === '1', 'modal body');
+    assert.equal(drawer.parent, modalBody, 'engineering drawer must sit directly inside modal body');
     const tabs = {};
     for (const k of ['identity', 'links', 'queues', 'notes']) {
         tabs[k] = findOne(m, el => el['data-bt10-tab'] === k, 'tab ' + k);
     }
-    return {closeBtn, autoBtn, roBtn, run, toggleProbe, macCopy, drawer, modalBody, tabs};
+    return {closeBtn, autoBtn, roBtn, macCopy, drawer, modalBody, tabs};
 }
 function selectTab(name) {
     const {tabs} = modalControls();
     tabs[name].onclick();
     assert.equal(tabs[name].getAttribute('aria-selected'), 'true');
 }
-function ensureProbeExpanded() {
-    const {toggleProbe} = modalControls();
-    if (toggleProbe.style.display !== 'none' && /View Results|展开结果/.test(toggleProbe.textContent)) {
-        toggleProbe.onclick();
-    }
-}
 function fireKey(key) {
     for (const fn of [...(docListeners.get('keydown') || [])]) fn({key});
 }
-function take(method='GET') {
+function take() {
     const req = requests.shift();
     assert(req, 'expected pending ajax request');
-    assert.equal(req.type, method);
-    assert.equal(req.url, method === 'GET' ? '/bt10_backhaul.cgi' : '/bt10_probe.cgi');
+    assert.equal(req.type, 'GET');
+    assert.equal(req.url, '/bt10_backhaul.cgi');
     assert(req.timeout > 0 && req.dataType === 'json');
     return req;
 }
@@ -204,6 +218,7 @@ assert.match(styleNode.textContent, /not-allowed/);
 assert.match(styleNode.textContent, /max-width:560px/);
 assert.match(styleNode.textContent, /min-height:40px/);
 assert.match(styleNode.textContent, /\.bt10-body > \*\{flex:0 0 auto;\}/);
+assert.doesNotMatch(styleNode.textContent, /\.bt10-(probe|sparkline|mini-stat|layer3|btn-subtle)/);
 load();
 assert.equal(head.children.filter(c => c['data-bt10-style'] === '1').length, 1, 'reloading must not duplicate style tag');
 
@@ -217,12 +232,13 @@ const qLinks = mlo({rssi2g:'',rssi5g:'-63',rssi6g:'<img>',rssi_bad:'<script>'}).
 assert.equal(qLinks.length, 3);
 assert.doesNotMatch(JSON.stringify(qLinks), /<|NaN/);
 
-// 2. CAP skipped; sidebar compact; modal open/close/lock/restore + MAC copy + capsule switch + probe start
+// 2. CAP skipped; sidebar compact dual buttons; modal open/close/lock/restore + MAC copy + capsule switch + zero probe UI
 node(cap);
 assert.equal(requests.length, 0);
 node(first); node(first);
 assert.equal(requests.length, 1);
 
+// Even when backend payload includes a legacy `probe` object, modal must ignore it and render 0 probe UI.
 const baseData = {
     uptime:1000, configured:false, channels:['0','48/160','11'],
     smart:{uptime:990, enabled:0, nodes:[
@@ -245,6 +261,8 @@ for (const value of ['Wireless backhaul','-54 dBm','-65 dBm','Read-only','Backha
 assert.doesNotMatch(host.textContent, /-33 dBm|-1%|NaN|SCB reads|Protocol & Engineering/);
 assert.equal(modal(), null);
 assert.equal(writes.length, 0);
+assert.equal(host.buttons().length, 1);
+assert.equal(host.links().length, 1);
 assert.equal(host.links()[0].href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
 
 body.style.overflow = 'auto';
@@ -258,7 +276,9 @@ assert.equal(ctrls.roBtn.getAttribute('aria-pressed'), 'true');
 assert.equal(ctrls.autoBtn.getAttribute('aria-pressed'), 'false');
 assert(!ctrls.autoBtn.disabled && !ctrls.roBtn.disabled);
 assert(!ctrls.drawer.open, 'engineering drawer collapsed by default');
-assert.equal(modal().links()[0].href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+const modalDiag = findOne(modal(), el => el['data-bt10-diag-link'] === '1', 'modal top-right Diagnostics link');
+assert.equal(modalDiag.href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+assert(modalDiag.textContent.includes('Diagnostics'));
 
 // Clicking already-active Read-Only capsule is a no-op
 ctrls.roBtn.onclick();
@@ -319,46 +339,20 @@ modalControls().closeBtn.onclick();
 assert.equal(modal(), null);
 assert.equal(body.style.overflow, 'auto');
 
-// 3. Re-open modal and verify 4-second polling preserves drawer open, active Tab, expanded probe results, and scrollTop
+// 3. Re-open modal and verify 4-second polling preserves drawer open, active Tab, and scrollTop (with 0 /bt10_probe.cgi requests)
 openDetails();
 const c2 = modalControls();
 c2.drawer.open = true; c2.drawer.ontoggle();
 selectTab('links');
-ensureProbeExpanded();
 c2.modalBody.scrollTop = 240;
 tick();
 take().success({...baseData, uptime:1020, configured:true, smart:{...baseData.smart, uptime:1018, enabled:1}});
 assert(c2.drawer.open, 'drawer must remain open across 4s poll');
 assert.equal(c2.tabs.links.getAttribute('aria-selected'), 'true', 'selected tab must remain across 4s poll');
 assert.equal(c2.modalBody.scrollTop, 240, 'scrollTop must be preserved across 4s poll');
-assert(/Hide Results/.test(c2.toggleProbe.textContent), 'probe expanded state must remain across 4s poll');
+assertNoProbeUi(modal());
 
-// 4. Probe POST start, fail, running auto-expand, error, stale
-c2.run.onclick();
-assert(c2.run.disabled);
-assert(modal().textContent.includes('Requesting test'));
-take('POST').success({ok:false});
-assert(modal().textContent.includes('Test unconfirmed'));
-take().success({...baseData, uptime:1024, probe:null});
-assert(!c2.run.disabled);
-
-c2.run.onclick();
-const postReq = take('POST');
-assert.equal(postReq.data.node, first);
-postReq.success({ok:true});
-assert(modal().textContent.includes('Submitted, awaiting samples'));
-take().success({...baseData, uptime:1028, probe:{mac:first,uptime:1027,running:1,received:12,history:[4,5,6]}});
-assert(c2.run.disabled);
-assert(modal().textContent.includes('Test running'));
-assert(modal().textContent.includes('Sampling'));
-assert(modal().textContent.includes('12'));
-
-tick(); take().success({...baseData, uptime:1032, probe:{mac:first,uptime:1030,running:0,error:1}});
-assert(modal().textContent.includes('Incomplete test'));
-tick(); take().success({...baseData, uptime:2000, probe:{mac:first,uptime:1000,running:0,sent:120,received:120}});
-assert(modal().textContent.includes('Test data stale'));
-
-// 5. All 5 Redesigned Commercial States (Idle Healthy, Active Shaping, Degraded Single-Link, Read-Only, Tri-Band MLO)
+// 4. All 5 Redesigned Commercial States (Idle Healthy, Active Shaping, Degraded Single-Link, Read-Only, Tri-Band MLO)
 const info = ctx.aimesh_data.cfg_clientlist.find(n => n.mac === first);
 info.re_path = '512';
 node(first);
@@ -475,7 +469,7 @@ for (const expected of ['Wi-Fi 7 Tri-Band MLO (6 GHz + 5 GHz + 2.4 GHz)', 'Tri-L
     assert(modal().textContent.includes(expected), 'triband modal missing: ' + expected);
 }
 
-// 6. Exhaustive Dictionary Coverage: ALL 34 reasons + ALL 29 queueReasons + unknown/XSS fallback (EN & CN)
+// 5. Exhaustive Dictionary Coverage: ALL 34 reasons + ALL 29 queueReasons + unknown/XSS fallback (EN & CN)
 const ALL_REASONS = [
     'ready','disabled','no_info','topology','identity','duplicate','msi_missing','msi_conflict',
     'bss_mismatch','sta_conflict','sta_unverified','readback','latency','no_scb','scb_version',
@@ -540,82 +534,7 @@ selectTab('identity');
 assert(modal().textContent.includes('SCB address absent (STA-verified)'), 'EN L3 must display STA-verified scb_zero');
 verifyDictionaries('EN');
 
-// 7. Queue coverage verification & R1-FE probe access telemetry (EN & CN)
-const history = lost => Array.from({length:120}, (_, i) => lost.includes(i) ? null : 1);
-function buildPsFields(hist, extraUnknown = []) {
-    const ps_history = hist.map((v, i) => (v === null || extraUnknown.includes(i)) ? null : (i % 2));
-    const agg = flag => {
-        const sub = hist.filter((_, j) => ps_history[j] === flag);
-        const rec = sub.filter(v => typeof v === 'number');
-        return {sent: sub.length, received: rec.length, over50: rec.filter(v => v > 50).length, p95_us: rec.length >= 20 ? 1500 : null};
-    };
-    return {ps_history, ps_off: agg(0), ps_on: agg(1)};
-}
-function refreshProbe(probeObj, queuesOverride) {
-    tick();
-    take().success({...activeShapingPayload, uptime: 80000, smart: {...activeShapingPayload.smart, uptime: 79998}, queues: queuesOverride || activeShapingPayload.queues, probe: probeObj});
-    ensureProbeExpanded();
-}
-function assertR1FeAccessCases(langCode) {
-    const cn = langCode === 'CN';
-    const L = {
-        recvSent: cn ? '\u63a5\u5165\u5e94\u7b54 / \u53d1\u9001 / P95' : 'Access received / sent / P95',
-        skips: cn ? '\u672c\u673a\u6297\u5c16\u5cf0\u8df3\u62cd' : 'Local spike-guard skips',
-        missSeq: cn ? '\u7f3a\u5931\u5e8f\u53f7\uff08\u4ece 0 \u8d77\uff09' : 'Missing seq (zero-based)',
-        lossRuns: cn ? '\u7f3a\u5931\u6bb5\u6570 / \u6700\u957f\u8fde\u7eed\u7f3a\u5931' : 'Loss runs / longest',
-        compare: cn ? '\u4e24\u8def\u5747\u7f3a\u5931 / \u4ec5\u8282\u70b9 / \u4ec5\u7ec8\u7aef' : 'Missing on both / node only / client only',
-        psGap: cn ? '\u72b6\u6001\u53d6\u6837\u81f3\u53d1\u9001\u6700\u957f\u95f4\u9694' : 'Max sample-to-send gap',
-        unknownPs: cn ? '\u53d1\u5305\u524d\u72b6\u6001\u672a\u77e5\u7684\u6b21\u6570' : 'Unknown pre-send status',
-        roams: cn ? '\u671f\u95f4\u6f2b\u6e38\u6b21\u6570' : 'Roams during test',
-        noTx: cn ? '\u672c\u673a\u672a\u53d1\u51fa\u63a5\u5165\u63a2\u6d4b\u5305\uff0c\u65e0\u6cd5\u6bd4\u8f83' : 'No client probes transmitted; cannot compare',
-        ignoreIcmp: cn ? '\u4e0d\u54cd\u5e94 ICMP' : 'ignore ICMP',
-    };
-    const kvRows = label => findAll(modal(), el => el.className === 'bt10-kv' && el.children[0]?.textContent === label);
-    const kvOne = label => {
-        const rows = kvRows(label);
-        assert.equal(rows.length, 1, `${langCode}: expected 1 row for ${label}, got ${rows.length}`);
-        return rows[0].children[1].textContent;
-    };
-    const baseProbe = {mac:first, uptime:79990, start_uptime:79870, running:0, sent:120, received:120, p95:5, p99:9, jitter:1, history:history([]), cpu:15, softdrops:0, squeeze:1, squeeze_cpu:[0,1,0,0], accel:1};
-    const baseAccess = {reason:'done', unit:0, bss:1, rssi_dbm:-47, ap_wmm:1, ap_apsd:1, bi_tu:100, dtim:1, ps:0, ps_samples:5, samples:120, apsd:3, sent:120, p95_us:8320};
-
-    const pureSkip = [15, 20, 21];
-    const hPure = history(pureSkip);
-    refreshProbe({...baseProbe, access:{...baseAccess, tx_sent:117, skipped:3, skipped_seq:pureSkip, received:117, ps_max_us:650000, roam_count:2, history:hPure, ...buildPsFields(hPure)}});
-    assert.equal(kvOne(L.recvSent), '117 / 117 / 8.32 ms');
-    assert.equal(kvOne(L.skips), '3 (15, 20\u201321)');
-    assert.equal(kvOne(L.psGap), '650 ms');
-    assert.equal(kvOne(L.unknownPs), '0');
-    assert.equal(kvOne(L.roams), '2');
-    assert.equal(kvRows(L.missSeq).length, 0);
-    assert.equal(kvRows(L.compare).length, 0);
-
-    for (const badUs of [0, -1, 30000001]) {
-        refreshProbe({...baseProbe, access:{...baseAccess, tx_sent:117, skipped:3, skipped_seq:pureSkip, received:117, ps_max_us:badUs, history:hPure, ...buildPsFields(hPure)}});
-        assert.equal(kvRows(L.psGap).length, 0, `${langCode}: bad ps_max_us=${badUs} must not render`);
-    }
-
-    const hMix = history([15, 20, 21, 40, 41]);
-    refreshProbe({...baseProbe, received:118, history:history([15, 40]), access:{...baseAccess, tx_sent:117, skipped:3, skipped_seq:[15, 20, 21], received:115, ps_max_us:650000, roam_count:2, history:hMix, ...buildPsFields(hMix, [71])}});
-    assert.equal(kvOne(L.recvSent), '115 / 117 / 8.32 ms');
-    assert.equal(kvOne(L.skips), '3 (15, 20\u201321)');
-    assert.equal(kvOne(L.unknownPs), '3');
-    assert.deepEqual(kvRows(L.missSeq).map(r => r.children[1].textContent), ['15, 40', '40\u201341']);
-    assert.equal(kvOne(L.compare), '1 / 1 / 1');
-
-    refreshProbe({...baseProbe, access:{...baseAccess, tx_sent:0, skipped:120, skipped_seq:Array.from({length:120}, (_, i) => i), received:0, p95_us:null, history:Array(120).fill(null), ps_history:Array(120).fill(null)}});
-    assert.equal(kvOne(L.recvSent), '0 / 0 / \u2014');
-    assert.equal(kvOne(L.skips), '120 (0\u2013119)');
-    assert(modal().textContent.includes(L.noTx));
-    assert(!modal().textContent.includes(L.ignoreIcmp));
-
-    refreshProbe({...baseProbe, access:{...baseAccess, reason:'error', tx_sent:0, skipped:120, skipped_seq:Array.from({length:120}, (_, i) => i), received:0, history:Array(120).fill(null)}});
-    assert.equal(kvOne(L.skips), '120 (0\u2013119)');
-    assert(modal().textContent.includes(L.noTx));
-}
-assertR1FeAccessCases('EN');
-
-// Queue invalid coverage -> Coverage unverified & coexist=4 -> Withdrawn / Coverage failed
+// 6. Queue invalid coverage -> Coverage unverified & coexist=4 -> Withdrawn / Coverage failed
 selectTab('queues');
 for (const invalid of [{q_bytes:0},{tx_bytes:0},{q_bytes:420000000},{direct:1},{dt_ms:0},{state:'observing'}]) {
     tick();
@@ -629,7 +548,7 @@ assert.match(modal().textContent, /Withdrawn/);
 assert.match(modal().textContent, /Coverage failed/);
 assert.match(modal().textContent, /HTB direct packets \u0394 509/);
 
-// 8. maskLabel & station() MLO diagnostic card + offline transition
+// 7. maskLabel & station() MLO diagnostic card + offline transition
 const mlEn = ctx.bt10Backhaul.maskLabel;
 const links2 = [{id:0,band:6},{id:1,band:5}];
 const links3 = [{id:0,band:6},{id:1,band:5},{id:2,band:2}];
@@ -664,9 +583,10 @@ assert.equal(host.buttons()[0].parent.style.gridTemplateColumns, 'minmax(0,1fr)'
 assert(modal(), 'open modal stays mounted on offline transition');
 assert.match(modal().textContent, /Node offline/);
 assert.equal(modal().links().length, 0);
+assertNoProbeUi(modal());
 assert.equal(station(msta), undefined);
 
-// 9. Full CN Bilingual Verification (Idle Healthy zero false alarm + Dictionaries + R1-FE + maskLabel CN)
+// 8. Full CN Bilingual Verification (Idle Healthy zero false alarm + Diagnostics links + Dictionaries + maskLabel CN)
 info.online = 1;
 ctx.ui_lang = 'CN'; load();
 assert.equal(modal(), null, 'reload cleanly closes old modal');
@@ -674,12 +594,16 @@ node(first); take().success(idleRealPayload);
 for (const expected of ['\u65e0\u7ebf\u56de\u7a0b\u76d1\u63a7', '\u67e5\u770b\u56de\u7a0b\u8be6\u60c5', '\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa'])
     assert(host.textContent.includes(expected), 'CN sidebar missing: ' + expected);
 assert.doesNotMatch(host.textContent, /\u65e0\u6cd5\u8bc1\u5b9e|\u4e1a\u52a1\u6837\u672c\u4e0d\u8db3/);
+assert.equal(host.links()[0].href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
 
 openDetails();
-for (const expected of ['\u65e0\u7ebf\u56de\u7a0b\u8be6\u60c5', 'Wi-Fi 7 \u53cc\u9891 MLO \u805a\u5408\uff086 GHz + 5 GHz\uff09', '\u8fd0\u884c\u5065\u5eb7', '\u53cc\u94fe\u5e76\u884c', '\u7a7a\u95f2\u65c1\u8def', '\u5c31\u7eea\u5f85\u547d', '6,125', '3,403', '\u5f85\u673a\u65e0\u5e27', '\u8f7b\u8f7d\u6309\u9700\u63a2\u6d4b', '\u5e95\u5c42\u534f\u8bae\u4e0e\u5de5\u7a0b\u8bca\u65ad\u53c2\u6570', '\u81ea\u52a8\u8c03\u5ea6', '\u53ea\u8bfb\u89c2\u5bdf']) {
+for (const expected of ['\u65e0\u7ebf\u56de\u7a0b\u8be6\u60c5', '\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa', 'Wi-Fi 7 \u53cc\u9891 MLO \u805a\u5408\uff086 GHz + 5 GHz\uff09', '\u8fd0\u884c\u5065\u5eb7', '\u53cc\u94fe\u5e76\u884c', '\u7a7a\u95f2\u65c1\u8def', '\u5c31\u7eea\u5f85\u547d', '6,125', '3,403', '\u5f85\u673a\u65e0\u5e27', '\u8f7b\u8f7d\u6309\u9700\u63a2\u6d4b', '\u5e95\u5c42\u534f\u8bae\u4e0e\u5de5\u7a0b\u8bca\u65ad\u53c2\u6570', '\u81ea\u52a8\u8c03\u5ea6', '\u53ea\u8bfb\u89c2\u5bdf']) {
     assert(modal().textContent.includes(expected), 'CN idle modal missing: ' + expected);
 }
 assert.doesNotMatch(modal().textContent, /\u65e0\u6cd5\u8bc1\u5b9e|\u4e1a\u52a1\u6837\u672c\u4e0d\u8db3|NaN|undefined/);
+const modalDiagCn = findOne(modal(), el => el['data-bt10-diag-link'] === '1', 'CN modal top-right Diagnostics link');
+assert.equal(modalDiagCn.href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+assert(modalDiagCn.textContent.includes('\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa'));
 
 const mlCn = ctx.bt10Backhaul.maskLabel;
 assert.equal(mlCn(0, {links:links2}), '0x00 (0\u94fe)');
@@ -691,9 +615,8 @@ take().success({...idleRealPayload, uptime: 65004, smart: {uptime: 65002, enable
 selectTab('identity');
 assert(modal().textContent.includes('SCB \u5730\u5740\u672a\u56de\u586b\uff08\u5df2\u7531\u9010\u7ad9\u6838\u9a8c\uff09'), 'CN L3 must display STA-verified scb_zero');
 verifyDictionaries('CN');
-assertR1FeAccessCases('CN');
 
-// 10. Teardown & non-BT10 model isolation
+// 9. Teardown, non-BT10 model isolation & hard 0 /bt10_probe.cgi assertion
 assert.equal(mlo({rssi5g:'-81'}).quality_text, '\u5f31');
 host.root = false; tick();
 assert(!timers.size && !host.children.length && !modal());
@@ -703,5 +626,6 @@ ctx.based_modelid = 'OTHER'; load();
 assert(pending.aborted && !host.children.length && !timers.size && !modal());
 node(first);
 assert(!ctx.bt10Backhaul && !requests.length);
+assert.equal(probeRequestCount, 0, 'modal must make 0 requests to /bt10_probe.cgi across entire lifecycle');
 
-console.log('PASS BT10 redesigned backhaul UI (3-layer modal + sidebar, idle/shaping/degraded/readonly/triband, 34 reasons + 29 queueReasons, 4-tab L3, 4s poll preservation, Smart Haul capsule, 120s R1-FE probe, MAC copy, CN/EN, pure ASCII, safe DOM):', root);
+console.log('PASS BT10 redesigned backhaul UI (modal + sidebar, 0 duplicate 120s probe UI, 0 /bt10_probe.cgi requests, idle/shaping/degraded/readonly/triband, 34 reasons + 29 queueReasons, 4-tab L3, 4s poll preservation, Smart Haul capsule, MAC copy, Diagnostics links, CN/EN, pure ASCII, safe DOM):', root);
