@@ -66,13 +66,17 @@ function key(model, extension) {
 assert.equal(key('OEM', '39437'), 'menuList.CN');
 assert.notEqual(key('BT10', '39437-sb11410-asus-2026.1'), 'menuList.CN');
 assert.notEqual(key('BT10', '39437-sb11410-asus-2026.1'), key('BT10', '39437-sb11410-asus-2026.2'));
+assert.notEqual(key('BT10', '39437-sb11413-asus-2027.1'), 'menuList.CN');
+assert.notEqual(key('BT10', '39437-sb11410-asus-2026.25'), key('BT10', '39437-sb11413-asus-2027.1'));
 
 const [formatter] = state.match(/function formatAiMeshFirmwareVersion\(version\)\s*\{[^]*?\n\}/);
 const format = vm.runInNewContext('(' + formatter + ')');
 const base = '3.0.0.6.102_39437';
-for (const id of ['asus-2026.1', 'asus-2026.10', 'asus-2027.1']) {
-    const full = base + '-sb11410-' + id;
-    assert.equal(format(full), full);
+for (const tag of ['-sb11410-', '-sb11413-']) {
+    for (const id of ['asus-2026.1', 'asus-2026.10', 'asus-2027.1']) {
+        const full = base + tag + id;
+        assert.equal(format(full), full);
+    }
 }
 assert.equal(format(base + '-g38863cf'), base);
 assert.match(read('device-map/amesh.asp'), /\.text\(formatAiMeshFirmwareVersion\(node_info\.fwver\)\)/);

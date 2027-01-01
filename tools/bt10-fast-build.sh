@@ -562,6 +562,12 @@ COVERED_EXACT = {
     "singbox/feeds/NOTICE.txt",
     "singbox/feeds/SHA256SUMS",
     "singbox/feeds/feeds.json",
+    "singbox/geo/install.sh",
+    "singbox/geo/stage.py",
+    "singbox/geo/NOTICE.txt",
+    "singbox/geo/SHA256SUMS",
+    "singbox/geo/snapshot.json",
+    "singbox/geo/CC-BY-4.0.txt",
     "singbox/qr/sbqr.js",
     "singbox/qr/SHA256SUMS",
     "singbox/squash-order.py",
@@ -593,6 +599,7 @@ COVERED_GLOBS = (
     "singbox/*.h",
     "singbox/geo/*.c",
     "singbox/geo/*.h",
+    "singbox/geo/rules/*.srs",
     "singbox/core/*.c",
     "singbox/core/*.h",
     "singbox/core/xz/*.h",
@@ -609,6 +616,11 @@ NON_RUNTIME_EXACT = {
     "singbox/feeds/.gitattributes",
     "singbox/feeds/CC-BY-SA-4.0.txt",
     "singbox/feeds/GPL-3.0.txt",
+    "singbox/geo/rebuild.py",
+    "singbox/geo/sync.py",
+    "singbox/geo/verify.py",
+    "singbox/geo/SOURCES.md",
+    "singbox/geo/.gitattributes",
 }
 
 NON_RUNTIME_GLOBS = (
@@ -817,19 +829,34 @@ SB_HDRS_SHA=$(
         singbox/core/fetch.c \
         singbox/core/unpack.c \
         singbox/core/worker.c \
+        singbox/geo/store.h \
+        singbox/geo/job.h \
+        singbox/geo/regions.h \
+        singbox/geo/cdn.h \
+        singbox/geo/feeds.h \
+        singbox/geo/fetch.h \
+        singbox/geo/convert.h \
+        singbox/geo/update.c \
+        singbox/geo/feeds.c \
+        singbox/geo/fetch.c \
+        singbox/geo/convert.c \
         rc/bt10_core.h \
         rc/rc.h 2>/dev/null | sha256sum | awk '{print $1}'
 )
 LAST_SB_HDRS_SHA=$(cat "$SDK_DIR/.sb_hdrs.sha256" 2>/dev/null || true)
 if [[ "$SB_HDRS_SHA" != "$LAST_SB_HDRS_SHA" ]]; then
+    echo "==> [compile] singbox/geo/core headers or sources changed; invalidating httpd, rc, bt10_singbox_config.o, bt10-core, bt10-geo-update..."
     rm -f \
         "$SDK_ROUTER/httpd/bt10_singbox_config.o" \
         "$SDK_ROUTER/httpd/web.o" \
         "$SDK_ROUTER/httpd/httpd.o" \
+        "$SDK_ROUTER/httpd/httpd" \
         "$SDK_ROUTER/rc/bt10_singbox_config.o" \
         "$SDK_ROUTER/rc/bt10_adguard.o" \
         "$SDK_ROUTER/rc/bt10_singbox.o" \
         "$SDK_ROUTER/rc/bt10-core" \
+        "$SDK_ROUTER/rc/bt10-geo-update" \
+        "$SDK_ROUTER/rc/rc" \
         "$SDK_ROUTER/rc/services.o" \
         "$SDK_ROUTER/rc/lan.o" \
         "$SDK_ROUTER/rc/wan.o"
@@ -1478,7 +1505,12 @@ install -m 0644 "$SRC_SNAP/asuswrt/release/src/router/adguardhome/AdGuardHome.ya
     "$STAGE_ROOTFS/usr/share/adguardhome/AdGuardHome.yaml"
 
 # Sync bundled sing-box feeds (matches FEEDS_BUILTIN in singbox/geo/store.h)
+rm -rf "$STAGE_ROOTFS/usr/share/sing-box/feeds"
 sh "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/install.sh" "$STAGE_ROOTFS" >/dev/null
+
+# Sync bundled sing-box GeoIP rule sets (matches GEO_BUILTIN in singbox/geo/store.h)
+rm -rf "$STAGE_ROOTFS/usr/share/sing-box/geo"
+sh "$SRC_SNAP/asuswrt/release/src/router/singbox/geo/install.sh" "$STAGE_ROOTFS" >/dev/null
 
 # Verify & sync pinned QR bundle (matches www/Makefile)
 (cd "$SRC_SNAP/asuswrt/release/src/router/singbox/qr" && sha256sum -c SHA256SUMS >/dev/null)
@@ -23159,6 +23191,75 @@ PYEOF
     FEEDS_BUILTIN=$(sed -n 's/^#define FEEDS_BUILTIN \([0-9][0-9]*\)$/\1/p' "$SRC_SNAP/asuswrt/release/src/router/singbox/geo/store.h")
     EXPECTED_FEEDS_REV=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["revision"])' "$SRC_SNAP/asuswrt/release/src/router/singbox/feeds/feeds.json")
     [[ -n "$FEEDS_BUILTIN" && "$FEEDS_BUILTIN" == "$EXPECTED_FEEDS_REV" ]]
+    GEO_BUILTIN=$(sed -n 's/^#define GEO_BUILTIN \([0-9][0-9]*\)$/\1/p' "$SRC_SNAP/asuswrt/release/src/router/singbox/geo/store.h")
+    EXPECTED_GEO_MONTH=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["month"].replace("-", ""))' "$SRC_SNAP/asuswrt/release/src/router/singbox/geo/snapshot.json")
+    [[ -n "$GEO_BUILTIN" && "$GEO_BUILTIN" == "$EXPECTED_GEO_MONTH" ]]
+    python3 - "$SRC_SNAP/asuswrt/release/src/router/singbox/geo" "$R/usr/share/sing-box/geo" "$GEO_BUILTIN" "$FEEDS_BUILTIN" <<'PYEOF'
+import hashlib
+import importlib.util
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+src_geo = Path(sys.argv[1])
+dst_geo = Path(sys.argv[2])
+geo_builtin, feeds_builtin = sys.argv[3], sys.argv[4]
+
+subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=src_geo, stdout=subprocess.DEVNULL, check=True)
+sums = {}
+for line in (src_geo / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+    digest, rel = line.split("  ", 1)
+    sums[rel] = digest
+
+codes = sorted(m.group(1) for rel in sums for m in [re.fullmatch(r"rules/([A-Z]{2})\.srs", rel)] if m)
+expected_regions = f'#define SB_REGIONS "{" ".join(codes)}"\n'
+if (src_geo / "regions.h").read_text(encoding="utf-8") != expected_regions:
+    raise SystemExit("ERROR: geo/regions.h does not match geo/SHA256SUMS")
+
+expected_names = {"NOTICE.txt", "CC-BY-4.0.txt"} | {f"{c}.srs" for c in codes}
+actual_entries = list(dst_geo.iterdir())
+if any(p.is_symlink() or not p.is_file() for p in actual_entries):
+    raise SystemExit("ERROR: Unexpected non-regular file or symlink in unpacked /usr/share/sing-box/geo")
+actual_names = {p.name for p in actual_entries}
+if actual_names != expected_names:
+    missing = sorted(expected_names - actual_names)
+    extra = sorted(actual_names - expected_names)
+    raise SystemExit(
+        f"ERROR: Unpacked /usr/share/sing-box/geo file set mismatch (missing={missing[:5]}, extra={extra[:5]})"
+    )
+
+for txt in ("NOTICE.txt", "CC-BY-4.0.txt"):
+    got = hashlib.sha256((dst_geo / txt).read_bytes()).hexdigest()
+    if got != sums[txt]:
+        raise SystemExit(f"ERROR: Unpacked /usr/share/sing-box/geo/{txt} SHA-256 mismatch ({got} != {sums[txt]})")
+
+spec = importlib.util.spec_from_file_location("bt10_geo_stage", src_geo / "stage.py")
+stage_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(stage_mod)
+with tempfile.TemporaryDirectory() as tmp:
+    staged = Path(tmp)
+    stage_mod.stage(staged, codes)
+    for c in codes:
+        name = f"{c}.srs"
+        exp_bytes = (staged / name).read_bytes()
+        got_bytes = (dst_geo / name).read_bytes()
+        exp_sha = hashlib.sha256(exp_bytes).hexdigest()
+        got_sha = hashlib.sha256(got_bytes).hexdigest()
+        if got_sha != exp_sha:
+            raise SystemExit(
+                f"ERROR: Unpacked /usr/share/sing-box/geo/{name} staged SHA-256 mismatch ({got_sha} != {exp_sha})"
+            )
+        src_bytes = (src_geo / "rules" / name).read_bytes()
+        if hashlib.sha256(src_bytes).hexdigest() != sums[f"rules/{name}"]:
+            raise SystemExit(f"ERROR: Source geo/rules/{name} SHA-256 mismatch")
+        if stage_mod.payload(got_bytes) != stage_mod.payload(src_bytes):
+            raise SystemExit(f"ERROR: Unpacked /usr/share/sing-box/geo/{name} SRS payload mismatch")
+print(
+    f"==> [gate] GeoIP GEO_BUILTIN={geo_builtin} ({len(codes)} .srs + NOTICE.txt + CC-BY-4.0.txt, 0 missing, 0 extra, 100% SHA-256 match) & feeds FEEDS_BUILTIN={feeds_builtin} verified"
+)
+PYEOF
 
     for bin in sbin/rc usr/sbin/httpd usr/sbin/bt10-bhd usr/sbin/bt10-diag usr/sbin/bt10-probe usr/sbin/bt10-core usr/sbin/bt10-geo-update; do
         LD_OUT=$(qemu-arm -L "$R" "$R/lib/ld-linux.so.3" --list "$R/$bin")

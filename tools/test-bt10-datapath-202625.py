@@ -2688,7 +2688,7 @@ int main(void) {
 
 def main():
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver == "asus-2026.25", ver
+    assert ver in ("asus-2026.25", "asus-2027.1"), ver
     with tempfile.TemporaryDirectory(prefix="bt10_202625_") as td:
         work = Path(td)
         test_l1_1_proxy_dns(work)

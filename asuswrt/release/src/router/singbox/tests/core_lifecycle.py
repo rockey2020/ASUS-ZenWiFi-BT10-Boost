@@ -284,7 +284,7 @@ def exercise(root):
     assert binary.read_bytes() == first and archive.stat().st_mtime_ns == stamp
     print("PASS daily metadata only, NTP and worker guards, hourly failure retry, no automatic upgrade")
 
-    # Same-version build bump (1.14.12 build 1 -> build 2) + build downgrade rejection!
+    # Same-version build bump (1.14.13 build 1 -> build 2) + build downgrade rejection!
     request("core_check", env={"LATEST": BASE, "LATEST_BUILD": "2"})
     info_b2 = done(BASE)
     assert info_b2["latest"] == BASE and info_b2["latest_build"] == 2

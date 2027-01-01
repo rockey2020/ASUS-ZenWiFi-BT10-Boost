@@ -59,7 +59,14 @@ class VersionTests(unittest.TestCase):
                     patch("sys.argv", ["bt10-version.py", "extendno"]), patch("builtins.print") as output:
                 version.main()
                 api.assert_not_called()
-                output.assert_called_once_with("39437-sb11410-asus-2026.1")
+                output.assert_called_once_with("39437-sb11413-asus-2026.1")
+
+    def test_current_version_extendno(self):
+        tag = version.VERSION.read_text().strip()
+        self.assertEqual(tag, "asus-2027.1")
+        with patch("sys.argv", ["bt10-version.py", "extendno"]), patch("builtins.print") as output:
+            version.main()
+            output.assert_called_once_with("39437-sb11413-asus-2027.1")
 
 
 if __name__ == "__main__":

@@ -100,7 +100,7 @@ def test_track1_static():
     ext = sp.check_output(
         [sys.executable, str(ROOT / "tools/bt10-version.py"), "extendno"], text=True
     ).strip()
-    assert ext == f"39437-sb11410-{ver}", f"Unexpected extendno: {ext!r}"
+    assert ext == f"39437-sb11413-{ver}", f"Unexpected extendno: {ext!r}"
 
     shared_h = (SHARED / "shared.h").read_text(encoding="utf-8", errors="ignore")
     assert "extern void bt10_converge_bh_sta_policy(void);" in shared_h

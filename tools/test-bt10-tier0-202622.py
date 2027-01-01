@@ -776,7 +776,7 @@ def test_static_security_and_version_audit():
     m = re.fullmatch(r"asus-(\d{4})\.(\d+)", ver)
     assert m and (int(m.group(1)), int(m.group(2))) >= (2026, 22), f"Expected VERSION >= asus-2026.22, got {ver!r}"
     ext = sp.check_output([sys.executable, str(TOOLS / "bt10-version.py"), "extendno"], text=True).strip()
-    assert ext == f"39437-sb11410-{ver}", ext
+    assert ext == f"39437-sb11413-{ver}", ext
 
     # lan.c Tier 0 static security audit
     lan = (RC / "lan.c").read_text(encoding="utf-8", errors="replace")

@@ -1265,7 +1265,7 @@ int main(void) {{
 
 def test_rootfs_xtables_and_version_and_redlines():
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver in ("asus-2026.24", "asus-2026.25"), f"Expected VERSION=asus-2026.24/25, got {ver!r}"
+    assert ver in ("asus-2026.24", "asus-2026.25", "asus-2027.1"), f"Expected VERSION=asus-2026.24/25 or asus-2027.1, got {ver!r}"
     # Verify tools/bt10-fast-build.sh decouples KERNEL_EPOCH from top-level HEAD %ct
     fb_src = (TOOLS / "bt10-fast-build.sh").read_text(encoding="utf-8")
     assert 'KERNEL_EPOCH=$(git -C "$WORK_SRC" log -1 --format=%ct HEAD --' in fb_src

@@ -673,7 +673,7 @@ int main(void) {{
 
 def test_version_kernel_epoch_and_xtables():
     ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    assert ver in ("asus-2026.24", "asus-2026.25"), ver
+    assert ver in ("asus-2026.24", "asus-2026.25", "asus-2027.1"), ver
     k_epoch = sp.check_output([
         "git", "-C", str(ROOT), "log", "-1", "--format=%ct", "HEAD", "--",
         "asuswrt/release/src-rt-5.04behnd.4916/kernel",
