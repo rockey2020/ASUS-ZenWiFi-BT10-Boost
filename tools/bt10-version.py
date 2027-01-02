@@ -53,7 +53,7 @@ def main():
             raise SystemExit(f"Release history would roll VERSION back to {tag}")
         if action == "prepare":
             VERSION.write_text(tag + "\n")
-    print("39437-sb11410-" + tag if action == "extendno" else tag)
+    print("39437-sb11413-" + tag if action == "extendno" else tag)
 
 
 if __name__ == "__main__":

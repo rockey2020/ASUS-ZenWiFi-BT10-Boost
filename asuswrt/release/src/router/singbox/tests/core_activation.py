@@ -13,7 +13,7 @@ HARNESS = r'''
 #include "singbox/core/state.h"
 #include <assert.h>
 
-enum { CLIENT=1, SERVER=2 };
+enum { CLIENT=1, SERVER=2, AGH=4 };
 struct sb_instance { pid_t pid; };
 struct srv_instance { struct sb_server_live live; };
 static ino_t last_inode;
@@ -33,6 +33,7 @@ static int f_exists(const char *p)
     return !strcmp(p,"/tmp/reboot") ? reboot : !access(p,F_OK);
 }
 static int bt10_adguard_enabled(void) { return enabled; }
+static int bt10_adguard_dns_listening(void) { return !(candidate() && (failed&AGH)); }
 static int sb_read(struct sb_instance *s)
 {
     s->pid=process[0];
@@ -104,6 +105,7 @@ int main(int argc, char **argv)
     if (CASE("nonexec")) assert(!chmod(CORE_NEXT,0600));
     if (CASE("client")) failed=CLIENT;
     if (CASE("server")) failed=SERVER;
+    if (CASE("agh")) failed=AGH;
     if (CASE("ack")) assert(!mkdir(CORE_SUCCESS,0700));
     if (CASE("current")) assert(!mkdir(CORE_CURRENT,0700));
     if (CASE("stuck")) stuck=CLIENT;
@@ -165,9 +167,11 @@ with tempfile.TemporaryDirectory() as folder:
     for mode in range(4):
         check("ok", mode)
     print("PASS client, server, both and inactive core swaps, exact service restarts")
-    for scenario in ("client", "server", "ack", "current", "stuck"):
+    for scenario in ("client", "server", "agh", "ack", "current", "stuck"):
         check(scenario)
-    print("PASS DNS failure, server failure, acknowledgement failure and old process refusal")
+    check("agh", 1)
+    check("agh", 0)
+    print("PASS DNS failure, server failure, AGH :53 failure rollback, acknowledgement failure and old process refusal")
     for scenario in ("ap", "reboot", "missing", "nonexec", "cancel", "busy", "orphan", "malformed"):
         check(scenario)
     print("PASS mode/reboot guards, candidate errors, cancellation, contention and stale requests")

@@ -8,7 +8,7 @@
     let editing = 0, routeEdits = false;
     let view = "client", editorOpen = false, accessEdits = false, importingNew = false;
     let baseline = "", probe = null, noticeTimer, serverNoticeTimer;
-    const modes = {both:"同时启用", mixed:"手动代理", transparent:"透明代理"};
+    const modes = {both:"\u540c\u65f6\u542f\u7528", mixed:"\u624b\u52a8\u4ee3\u7406", transparent:"\u900f\u660e\u4ee3\u7406"};
     const nodeDraft = () => edits || (editorOpen && !editing);
     const dirtyClient = () => nodeDraft() || routeEdits || accessEdits;
     const tests = new Map();
@@ -72,23 +72,23 @@
         const owner = nodeDraft() ? "client" : routeEdits ? "route" : accessEdits ? "access" : "";
         el("draft").hidden = !dirty || view === owner;
         el("draft").querySelector("span").textContent =
-            (nodeDraft() ? "节点" : routeEdits ? "流量策略" : "接入设置") + "有未保存的修改。请先保存或返回取消。";
+            (nodeDraft() ? "\u8282\u70b9" : routeEdits ? "\u6d41\u91cf\u7b56\u7565" : "\u63a5\u5165\u8bbe\u7f6e") + "\u6709\u672a\u4fdd\u5b58\u7684\u4fee\u6539\u3002\u8bf7\u5148\u4fdd\u5b58\u6216\u8fd4\u56de\u53d6\u6d88\u3002";
         el("resume").onclick = () => panel(owner);
         for (const key of ["client","route","access"]) el(key+"-tab").classList.toggle("sb-dirty", key === owner);
         const stop = saved && (saved.enabled || active);
         el("toggle").disabled = busy || (!stop && (!saved.outbound || dirty));
         el("restart").disabled = busy || !saved.outbound || !stop || dirty;
-        el("toggle").textContent = stop ? "停用代理" : "启用代理";
+        el("toggle").textContent = stop ? "\u505c\u7528\u4ee3\u7406" : "\u542f\u7528\u4ee3\u7406";
         el("retry").disabled = pending;
         for (const button of el("core-actions").children) button.disabled = pending || coreBusy();
         const prompt = el("core-prompt");
         prompt.disabled = prompt.dataset.alert === "update" && (pending || coreBusy());
         el("update-all").disabled = busy || updating.size > 0;
-        el("update-all").querySelector("span").textContent = updating.size ? "检查中…" : "检查更新";
+        el("update-all").querySelector("span").textContent = updating.size ? "\u68c0\u67e5\u4e2d\u2026" : "\u68c0\u67e5\u66f4\u65b0";
         el("reset").hidden = !edits;
         const secondary = !!saved && !!saved.active && editing !== saved.active;
         el("enable").parentElement.hidden = secondary;
-        el("save").textContent = !secondary && el("enable").checked ? "保存并应用" : "保存节点";
+        el("save").textContent = !secondary && el("enable").checked ? "\u4fdd\u5b58\u5e76\u5e94\u7528" : "\u4fdd\u5b58\u8282\u70b9";
         el("test").disabled = !!probe;
         el("search").disabled = !!queue;
         for (const bar of batchBars) bar.sync();
@@ -105,7 +105,7 @@
         const revision = saved && saved.revision, servers = serverData && serverData.revision;
         el("decision-title").textContent = label;
         el("decision-text").textContent = message;
-        el("decision-accept").textContent = "确认" + label;
+        el("decision-accept").textContent = "\u786e\u8ba4" + label;
         decision.returnValue = "";
         const answer = new Promise(resolve => {
             decision.addEventListener("close", () => resolve(decision.returnValue), {once:true});
@@ -114,7 +114,7 @@
         if (await answer !== "accept") return false;
         if (revision !== (saved && saved.revision) || servers !== (serverData && serverData.revision)) {
             const warn = view === "srv" ? serverNotice : notice;
-            warn("配置已变化，请核对后重试。", true);
+            warn("\u914d\u7f6e\u5df2\u53d8\u5316\uff0c\u8bf7\u6838\u5bf9\u540e\u91cd\u8bd5\u3002", true);
             return false;
         }
         return true;
@@ -126,14 +126,19 @@
     const coreBusy = () => core && ["checking", "downloading", "applying"].includes(core.state);
     const corePanel = el("core");
     let approval = null;
+    function formatCoreVersion(version, build) {
+        if (!version) return "";
+        const rev = Number(build) || 0;
+        return rev > 0 ? "v" + version + "-bt10." + rev : "v" + version;
+    }
     function coreView(target) {
         approval = target;
-        el("core-title").textContent = target ? "确认升级主程序？" : "主程序版本";
+        el("core-title").textContent = target ? "\u786e\u8ba4\u5347\u7ea7\u4e3b\u7a0b\u5e8f\uff1f" : "\u4e3b\u7a0b\u5e8f\u7248\u672c";
         el("core-details").hidden = !!target;
         el("core-approval").hidden = !target;
         if (target) {
-            el("core-from").textContent = "v" + target.from;
-            el("core-to").textContent = "v" + target.to;
+            el("core-from").textContent = formatCoreVersion(target.from, target.fromBuild);
+            el("core-to").textContent = formatCoreVersion(target.to, target.toBuild);
             corePanel.setAttribute("aria-describedby", "sb-core-question");
         } else {
             corePanel.removeAttribute("aria-describedby");
@@ -147,10 +152,17 @@
         corePanel.showModal();
     }
     function askUpgrade() {
-        if (!core || !saved || pending || coreBusy() || !newerCore(core.version, core.latest)) return;
+        if (!core || !saved || pending || coreBusy() ||
+            !newerCore(core.version, core.latest, core.build, core.latest_build)) return;
         const fromDetails = corePanel.open;
         if (!fromDetails) openCore();
-        coreView({from:core.version, to:core.latest, fromDetails});
+        coreView({
+            from:core.version,
+            fromBuild:Number(core.build) || 0,
+            to:core.latest,
+            toBuild:Number(core.latest_build) || 0,
+            fromDetails
+        });
         el("core-cancel").focus({preventScroll:true});
     }
     el("core-cancel").onclick = () => {
@@ -163,8 +175,10 @@
         const target = approval;
         coreView(null);
         el("core-close").focus({preventScroll:true});
-        if (core && target.from === core.version && target.to === core.latest)
-            coreAction("core_upgrade", target.to);
+        if (core && target.from === core.version && target.to === core.latest &&
+            target.fromBuild === (Number(core.build) || 0) &&
+            target.toBuild === (Number(core.latest_build) || 0))
+            coreAction("core_upgrade", target.to, target.toBuild);
     };
     corePanel.onclose = () => { if (!corePanel.open) coreView(null); };
     el("core-open").onclick = openCore;
@@ -176,11 +190,12 @@
             event.clientY < box.top || event.clientY > box.bottom) corePanel.close();
     };
 
-    function newerCore(installed, latest) {
+    function newerCore(installed, latest, installedBuild = 0, latestBuild = 0) {
         if (![installed, latest].every(v => typeof v === "string" && /^\d+\.\d+\.\d+$/.test(v))) return false;
         const current = installed.split(".").map(Number), next = latest.split(".").map(Number);
         const i = next.findIndex((n,j) => n !== current[j]);
-        return i >= 0 && next[i] > current[i];
+        if (i >= 0) return next[i] > current[i];
+        return (Number(latestBuild) || 0) > (Number(installedBuild) || 0);
     }
 
     function coreError(message) {
@@ -207,74 +222,81 @@
         const previous = core;
         core = info;
         const {version, latest, state, error, cached} = core;
+        const curBuild = Number(core.build) || 0, nextBuild = Number(core.latest_build) || 0;
         const busy = coreBusy(), missing = !version, failed = state === "failed" || !!error;
-        const upgrade = newerCore(version, latest);
+        const upgrade = newerCore(version, latest, curBuild, nextBuild);
+        const curLabel = formatCoreVersion(version, curBuild);
+        const nextLabel = formatCoreVersion(latest, nextBuild);
         const percent = Math.round(Math.max(0, Math.min(100, Number(core.progress) || 0)));
         const errors = {
-            network:"无法连接 jsDelivr，请检查网络后重试。",
-            verify:"文件校验失败，请重新下载。",
-            storage:"无法写入缓存，请检查 JFFS 剩余空间及写入权限。",
-            memory:"可用内存不足，请释放内存后重试。",
-            check:"主程序未通过兼容性检查，请查看系统日志。",
-            busy:"主程序正在处理其他任务，请稍后重试。",
-            dns:"通过预设 IP 下载失败，请检查网络后重试。",
-            interrupted:"上次操作已中断，请重试。",
-            rollback:"新版本未能启动，已尝试恢复原版本。请核对版本和运行状态。",
-            cache:"主程序可用，但未保存离线缓存。重启前请重试缓存。",
-            clock:"路由器尚未完成校时，请稍后重试。"
+            network:"\u65e0\u6cd5\u8fde\u63a5 jsDelivr\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc\u540e\u91cd\u8bd5\u3002",
+            verify:"\u6587\u4ef6\u6821\u9a8c\u5931\u8d25\uff0c\u8bf7\u91cd\u65b0\u4e0b\u8f7d\u3002",
+            storage:"\u65e0\u6cd5\u5199\u5165\u7f13\u5b58\uff0c\u8bf7\u68c0\u67e5 JFFS \u5269\u4f59\u7a7a\u95f4\u53ca\u5199\u5165\u6743\u9650\u3002",
+            memory:"\u53ef\u7528\u5185\u5b58\u4e0d\u8db3\uff0c\u8bf7\u91ca\u653e\u5185\u5b58\u540e\u91cd\u8bd5\u3002",
+            check:"\u4e3b\u7a0b\u5e8f\u672a\u901a\u8fc7\u517c\u5bb9\u6027\u68c0\u67e5\uff0c\u8bf7\u67e5\u770b\u7cfb\u7edf\u65e5\u5fd7\u3002",
+            busy:"\u4e3b\u7a0b\u5e8f\u6b63\u5728\u5904\u7406\u5176\u4ed6\u4efb\u52a1\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002",
+            dns:"\u901a\u8fc7\u9884\u8bbe IP \u4e0b\u8f7d\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc\u540e\u91cd\u8bd5\u3002",
+            interrupted:"\u4e0a\u6b21\u64cd\u4f5c\u5df2\u4e2d\u65ad\uff0c\u8bf7\u91cd\u8bd5\u3002",
+            rollback:"\u65b0\u7248\u672c\u672a\u80fd\u542f\u52a8\uff0c\u5df2\u5c1d\u8bd5\u6062\u590d\u539f\u7248\u672c\u3002\u8bf7\u6838\u5bf9\u7248\u672c\u548c\u8fd0\u884c\u72b6\u6001\u3002",
+            cache:"\u4e3b\u7a0b\u5e8f\u53ef\u7528\uff0c\u4f46\u672a\u4fdd\u5b58\u79bb\u7ebf\u7f13\u5b58\u3002\u91cd\u542f\u524d\u8bf7\u91cd\u8bd5\u7f13\u5b58\u3002",
+            clock:"\u8def\u7531\u5668\u5c1a\u672a\u5b8c\u6210\u6821\u65f6\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002"
         };
-        el("version").textContent = version ? "v" + version : "未安装";
+        el("version").textContent = version ? curLabel : "\u672a\u5b89\u88c5";
         const installing = state === "downloading" || state === "applying" || (state === "checking" && percent === 100);
         const offer = upgrade && !busy;
         versionButton.toggleAttribute("data-new", offer);
         el("latest").hidden = !offer;
-        const announcement = offer ? "新版本 v" + latest : "";
+        const announcement = offer ? "\u65b0\u7248\u672c " + nextLabel : "";
         if (el("latest").textContent !== announcement) el("latest").textContent = announcement;
-        const hint = failed ? "检查或安装失败，点击查看详情" : missing ? "查看安装状态" :
-            (offer ? announcement + "，" : "每天自动检查新版本，") + "点击查看版本详情";
+        const hint = failed ? "\u68c0\u67e5\u6216\u5b89\u88c5\u5931\u8d25\uff0c\u70b9\u51fb\u67e5\u770b\u8be6\u60c5" : missing ? "\u67e5\u770b\u5b89\u88c5\u72b6\u6001" :
+            (offer ? announcement + "\uff0c" : "\u6bcf\u5929\u81ea\u52a8\u68c0\u67e5\u65b0\u7248\u672c\uff0c") + "\u70b9\u51fb\u67e5\u770b\u7248\u672c\u8be6\u60c5";
         versionButton.dataset.alert = failed ? "error" : "";
         versionButton.title = hint;
-        versionButton.setAttribute("aria-label", el("version").textContent + "，" + hint);
+        versionButton.setAttribute("aria-label", el("version").textContent + "\uff0c" + hint);
         // A routine background check is silent. Offer an explicit action only
         // for a newer release, recovery or an installation already in progress.
         prompt.hidden = !(upgrade || installing || missing || failed);
         prompt.dataset.alert = busy ? "progress" : upgrade ? "update" : "detail";
-        const label = busy ? "进度" : upgrade ? "升级" : missing ? "安装" : "详情";
+        const label = busy ? "\u8fdb\u5ea6" : upgrade ? "\u5347\u7ea7" : missing ? "\u5b89\u88c5" : "\u8be6\u60c5";
         prompt.textContent = label;
-        prompt.title = busy ? "查看主程序进度" : offer ? "升级至 v" + latest : hint;
+        prompt.title = busy ? "\u67e5\u770b\u4e3b\u7a0b\u5e8f\u8fdb\u5ea6" : offer ? "\u5347\u7ea7\u81f3 " + nextLabel : hint;
         prompt.setAttribute("aria-label", prompt.title);
         const activity = {
-            checking:missing || percent === 100 ? "正在校验主程序…" : "正在检查更新…",
-            downloading:"正在下载主程序 · " + percent + "%",
-            applying:"正在校验并应用主程序…", waiting:"等待路由器联网和校时"
+            checking:missing || percent === 100 ? "\u6b63\u5728\u6821\u9a8c\u4e3b\u7a0b\u5e8f\u2026" : "\u6b63\u5728\u68c0\u67e5\u66f4\u65b0\u2026",
+            downloading:"\u6b63\u5728\u4e0b\u8f7d\u4e3b\u7a0b\u5e8f \u00b7 " + percent + "%",
+            applying:"\u6b63\u5728\u6821\u9a8c\u5e76\u5e94\u7528\u4e3b\u7a0b\u5e8f\u2026", waiting:"\u7b49\u5f85\u8def\u7531\u5668\u8054\u7f51\u548c\u6821\u65f6"
         };
-        const installed = missing ? "尚未安装" : "当前版本 v" + version;
-        const available = upgrade ? " · 可升级至 v" + latest :
-            version && version === latest && !failed ? " · 已是最新版本" : "";
+        const installed = missing ? "\u5c1a\u672a\u5b89\u88c5" : "\u5f53\u524d\u7248\u672c " + curLabel;
+        const sameLatest = version && version === latest && curBuild === nextBuild;
+        const available = upgrade ? " \u00b7 \u53ef\u5347\u7ea7\u81f3 " + nextLabel :
+            sameLatest && !failed ? " \u00b7 \u5df2\u662f\u6700\u65b0\u7248\u672c" : "";
         const summary = activity[state] || installed + available;
         if (el("core-status").textContent !== summary) el("core-status").textContent = summary;
         el("core-progress").hidden = state !== "downloading";
         el("core-progress").value = percent;
         el("core-note").textContent = missing && enabled ?
             failed && (error === "dns" || error === "network") ?
-                "可先重新下载。若仍失败，可停用代理让 DNS 临时直连，重新下载后再启用代理。" :
-                "DNS 正在等待主程序。路由器会自动尝试通过预设 IP 下载，无需停用代理。" :
-            missing ? "首次联网后通过 jsDelivr 自动下载主程序。地区库和补强规则已内置。" :
-            !cached ? "当前版本仅保存在内存中，重启后可能恢复旧版本或需要重新下载。" :
-            "每天自动检查新版本，确认后才会升级。已保存离线缓存，升级保留节点、服务端和分流设置。";
-        if (!previous || previous.state !== state || previous.error !== error || previous.version !== version)
-            coreError(failed ? errors[error] || "操作失败，请查看系统日志后重试。" : "");
+                "\u53ef\u5148\u91cd\u65b0\u4e0b\u8f7d\u3002\u82e5\u4ecd\u5931\u8d25\uff0c\u53ef\u505c\u7528\u4ee3\u7406\u8ba9 DNS \u4e34\u65f6\u76f4\u8fde\uff0c\u91cd\u65b0\u4e0b\u8f7d\u540e\u518d\u542f\u7528\u4ee3\u7406\u3002" :
+                "DNS \u6b63\u5728\u7b49\u5f85\u4e3b\u7a0b\u5e8f\u3002\u8def\u7531\u5668\u4f1a\u81ea\u52a8\u5c1d\u8bd5\u901a\u8fc7\u9884\u8bbe IP \u4e0b\u8f7d\uff0c\u65e0\u9700\u505c\u7528\u4ee3\u7406\u3002" :
+            missing ? "\u9996\u6b21\u8054\u7f51\u540e\u901a\u8fc7 jsDelivr \u81ea\u52a8\u4e0b\u8f7d\u4e3b\u7a0b\u5e8f\u3002\u5730\u533a\u5e93\u548c\u8865\u5f3a\u89c4\u5219\u5df2\u5185\u7f6e\u3002" :
+            !cached ? "\u5f53\u524d\u7248\u672c\u4ec5\u4fdd\u5b58\u5728\u5185\u5b58\u4e2d\uff0c\u91cd\u542f\u540e\u53ef\u80fd\u6062\u590d\u65e7\u7248\u672c\u6216\u9700\u8981\u91cd\u65b0\u4e0b\u8f7d\u3002" :
+            "\u6bcf\u5929\u81ea\u52a8\u68c0\u67e5\u65b0\u7248\u672c\uff0c\u786e\u8ba4\u540e\u624d\u4f1a\u5347\u7ea7\u3002\u5df2\u4fdd\u5b58\u79bb\u7ebf\u7f13\u5b58\uff0c\u5347\u7ea7\u4fdd\u7559\u8282\u70b9\u3001\u670d\u52a1\u7aef\u548c\u5206\u6d41\u8bbe\u7f6e\u3002";
+        if (!previous || previous.state !== state || previous.error !== error ||
+            previous.version !== version || (Number(previous.build) || 0) !== curBuild)
+            coreError(failed ? errors[error] || "\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u67e5\u770b\u7cfb\u7edf\u65e5\u5fd7\u540e\u91cd\u8bd5\u3002" : "");
         el("core-install").hidden = busy || !!(version && cached);
-        el("core-check").textContent = state === "checking" ? "检查中…" : "检查版本";
-        el("core-install").textContent = !missing ? "重试缓存" : failed ? "重新下载" : "立即下载";
+        el("core-check").textContent = state === "checking" ? "\u68c0\u67e5\u4e2d\u2026" : "\u68c0\u67e5\u7248\u672c";
+        el("core-install").textContent = !missing ? "\u91cd\u8bd5\u7f13\u5b58" : failed ? "\u91cd\u65b0\u4e0b\u8f7d" : "\u7acb\u5373\u4e0b\u8f7d";
         el("core-install").classList.toggle("sb-primary", missing);
         el("core-check").hidden = missing;
+        if (el("core-upload")) el("core-upload").hidden = busy;
         el("core-upgrade").hidden = !upgrade || busy;
         // Never substitute a different release while the user is deciding.
-        if (approval && (approval.from !== version || approval.to !== latest || busy)) {
+        if (approval && (approval.from !== version || approval.fromBuild !== curBuild ||
+            approval.to !== latest || approval.toBuild !== nextBuild || busy)) {
             coreView(null);
             if (corePanel.open) el("core-close").focus({preventScroll:true});
-            if (!busy && !failed) coreError("版本信息已变化，请核对后再操作。");
+            if (!busy && !failed) coreError("\u7248\u672c\u4fe1\u606f\u5df2\u53d8\u5316\uff0c\u8bf7\u6838\u5bf9\u540e\u518d\u64cd\u4f5c\u3002");
         }
     }
 
@@ -283,13 +305,16 @@
         else openCore();
     };
 
-    async function coreAction(action, target) {
+    async function coreAction(action, target, targetBuild = 0) {
         if (!core || !saved || pending || coreBusy()) return;
         const payload = {action};
         if (action === "core_upgrade") {
-            if (!newerCore(core.version, target) || target !== core.latest) return;
+            const wantBuild = Number(targetBuild) || 0;
+            if (!newerCore(core.version, target, core.build, wantBuild) ||
+                target !== core.latest || wantBuild !== (Number(core.latest_build) || 0)) return;
             payload.version = target;
-            el("core-status").textContent = "正在提交升级请求…";
+            if (wantBuild > 0) payload.build = wantBuild;
+            el("core-status").textContent = "\u6b63\u5728\u63d0\u4ea4\u5347\u7ea7\u8bf7\u6c42\u2026";
             el("core-upgrade").hidden = true;
         }
         ++generation;
@@ -297,7 +322,7 @@
         pending = true;
         controls();
         coreError("");
-        if (action === "core_check") el("core-check").textContent = "检查中…";
+        if (action === "core_check") el("core-check").textContent = "\u68c0\u67e5\u4e2d\u2026";
         try {
             const result = await request(payload);
             if (result.core) showCore(result.core, saved.enabled);
@@ -311,7 +336,57 @@
         }
     }
 
+    async function uploadCoreFile(file) {
+        if (!file || !core || !saved || pending || coreBusy()) return;
+        if (!file.size || file.size > 20 * 1024 * 1024) {
+            coreError("\u6838\u5fc3\u6587\u4ef6\u5927\u5c0f\u65e0\u6548\uff08\u9700\u5c0f\u4e8e\u7b49\u4e8e 20 MiB\uff09\u3002");
+            return;
+        }
+        ++generation;
+        clearTimeout(timer);
+        pending = true;
+        controls();
+        coreError("");
+        el("core-status").textContent = "\u6b63\u5728\u4e0a\u4f20\u5e76\u6821\u9a8c\u79bb\u7ebf\u4e3b\u7a0b\u5e8f\u2026";
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 120000);
+        try {
+            const res = await fetch("/singbox.cgi?action=core_upload", {
+                method:"POST",
+                headers:{"X-BT10-SingBox":"1", "Content-Type":"application/octet-stream"},
+                body:file,
+                cache:"no-store",
+                credentials:"same-origin",
+                redirect:"error",
+                signal:controller.signal
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data || !data.ok)
+                throw new Error(data && data.error || "\u79bb\u7ebf\u5b89\u88c5\u4e0a\u4f20\u5931\u8d25\u3002");
+            if (data.core) showCore(data.core, saved.enabled);
+        } catch (error) {
+            if (core) showCore(core, saved.enabled);
+            coreError(error.message);
+        } finally {
+            clearTimeout(timeout);
+            pending = false;
+            controls();
+            schedule(500);
+        }
+    }
+
     el("core-upgrade").onclick = askUpgrade;
+    if (el("core-upload") && el("core-file")) {
+        el("core-upload").onclick = () => {
+            if (pending || coreBusy()) return;
+            el("core-file").value = "";
+            el("core-file").click();
+        };
+        el("core-file").onchange = () => {
+            const f = el("core-file").files && el("core-file").files[0];
+            if (f) uploadCoreFile(f);
+        };
+    }
     for (const key of ["install", "check"])
         el("core-" + key).onclick = () => coreAction("core_" + key);
 
@@ -326,21 +401,21 @@
 
     function showDatabase(db, info) {
         const states = {
-            idle:"", updating:"正在检查更新…", waiting:"等待路由器校时",
-            current:"已是最新版本", updated:"已更新"
+            idle:"", updating:"\u6b63\u5728\u68c0\u67e5\u66f4\u65b0\u2026", waiting:"\u7b49\u5f85\u8def\u7531\u5668\u6821\u65f6",
+            current:"\u5df2\u662f\u6700\u65b0\u7248\u672c", updated:"\u5df2\u66f4\u65b0"
         };
         const errors = {
-            clock:"路由器尚未校时", download:"下载失败，请检查网络", verify:"数据校验失败",
-            convert:"地区规则转换失败", storage:"请检查 JFFS 空间和写入权限",
-            install:"安装失败", check:"规则检查失败", interrupted:"更新中断"
+            clock:"\u8def\u7531\u5668\u5c1a\u672a\u6821\u65f6", download:"\u4e0b\u8f7d\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc", verify:"\u6570\u636e\u6821\u9a8c\u5931\u8d25",
+            convert:"\u5730\u533a\u89c4\u5219\u8f6c\u6362\u5931\u8d25", storage:"\u8bf7\u68c0\u67e5 JFFS \u7a7a\u95f4\u548c\u5199\u5165\u6743\u9650",
+            install:"\u5b89\u88c5\u5931\u8d25", check:"\u89c4\u5219\u68c0\u67e5\u5931\u8d25", interrupted:"\u66f4\u65b0\u4e2d\u65ad"
         };
         if (info.state === "updating") updating.add(db);
         else updating.delete(db);
-        el(db + "-version").textContent = info.version + (info.source === "jffs" ? " · 本地更新" : " · 固件内置");
+        el(db + "-version").textContent = info.version + (info.source === "jffs" ? " \u00b7 \u672c\u5730\u66f4\u65b0" : " \u00b7 \u56fa\u4ef6\u5185\u7f6e");
         el(db + "-time").hidden = !info.checked;
-        el(db + "-time").textContent = info.checked > 0 ? "上次检查 " +
+        el(db + "-time").textContent = info.checked > 0 ? "\u4e0a\u6b21\u68c0\u67e5 " +
             new Date(info.checked * 1000).toLocaleString("zh-CN", {hour12:false}) : "";
-        if (info.state === "failed") databaseStatus(db, (errors[info.error] || "更新失败") + "，继续使用原库。", "error");
+        if (info.state === "failed") databaseStatus(db, (errors[info.error] || "\u66f4\u65b0\u5931\u8d25") + "\uff0c\u7ee7\u7eed\u4f7f\u7528\u539f\u5e93\u3002", "error");
         else databaseStatus(db, states[info.state] || "", info.state === "current" || info.state === "updated" ? "success" : "info");
     }
 
@@ -349,11 +424,11 @@
         const address = ip && ip !== "0.0.0.0" ? ip : "";
         if (address !== lanAddress && draft && draft.server && draft.server.scope === "lan") {
             closeShare();
-            serverNotice("局域网地址已变化，请重新分享。");
+            serverNotice("\u5c40\u57df\u7f51\u5730\u5740\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u5206\u4eab\u3002");
         }
         lanAddress = address;
         for (const output of [el("lan"), srv("lan")]) {
-            const text = address || "等待局域网连接";
+            const text = address || "\u7b49\u5f85\u5c40\u57df\u7f51\u8fde\u63a5";
             if (output.textContent !== text) output.textContent = text;
         }
     }
@@ -370,17 +445,17 @@
         showCore(data.core, data.enabled, data.version);
         el("failed").hidden = !data.failed || !!(core && !core.version);
         state.dataset.state = data.failed ? "error" : active ? "running" : "stopped";
-        state.textContent = data.failed ? "启动失败" : active ? "运行中" : data.enabled ? "等待启动" : "已停用";
+        state.textContent = data.failed ? "\u542f\u52a8\u5931\u8d25" : active ? "\u8fd0\u884c\u4e2d" : data.enabled ? "\u7b49\u5f85\u542f\u52a8" : "\u5df2\u505c\u7528";
         const node = data.outbound;
-        const strategy = data.routing && data.routing.enabled ? "地区分流" : "全局代理";
+        const strategy = data.routing && data.routing.enabled ? "\u5730\u533a\u5206\u6d41" : "\u5168\u5c40\u4ee3\u7406";
         el("active").textContent = node ?
-            strategy + " · 主节点 " + label(node) : active ? "没有可读取的节点配置" : "请先配置节点";
+            strategy + " \u00b7 \u4e3b\u8282\u70b9 " + label(node) : active ? "\u6ca1\u6709\u53ef\u8bfb\u53d6\u7684\u8282\u70b9\u914d\u7f6e" : "\u8bf7\u5148\u914d\u7f6e\u8282\u70b9";
         el("active").title = el("active").textContent;
         syncLan(data.lan_ip);
         el("mode-value").textContent = modes[data.mode] || modes.both;
         el("route-value").textContent = strategy;
-        el("dns-value").textContent = data.unreadable && data.enabled ? "暂停解析" :
-            data.enabled ? (active ? "经主节点" : "等待代理") : active ? "切换中" : "直连 DoH";
+        el("dns-value").textContent = data.unreadable && data.enabled ? "\u6682\u505c\u89e3\u6790" :
+            data.enabled ? (active ? "\u7ecf\u4e3b\u8282\u70b9" : "\u7b49\u5f85\u4ee3\u7406") : active ? "\u5207\u6362\u4e2d" : "\u76f4\u8fde DoH";
         el("access-empty").hidden = !!node;
     }
 
@@ -408,7 +483,7 @@
             .every(key => sameValue(a[key], b[key]));
     }
 
-    const listFields = s => s.split(/[,，]/).map(v => v.trim());
+    const listFields = s => s.split(/[,\uff0c]/).map(v => v.trim());
     const joinFields = list => Array.isArray(list) ? list.join(", ") : list || "";
     const headerValues = o => o.transport && o.transport.headers || {};
     const hasMaskedSecret = o => o.password === mask || o.uuid === mask ||
@@ -442,7 +517,7 @@
             el("hy-transport").hidden = !hy;
             row("path", path);
             row("host", path);
-            el("host").placeholder = http ? "多个主机用逗号分隔" : "默认使用服务器地址";
+            el("host").placeholder = http ? "\u591a\u4e2a\u4e3b\u673a\u7528\u9017\u53f7\u5206\u9694" : "\u9ed8\u8ba4\u4f7f\u7528\u670d\u52a1\u5668\u5730\u5740";
             row("headers", path);
             row("max-early-data", tr === "ws");
             row("early-data-header-name", tr === "ws");
@@ -453,7 +528,7 @@
             row("permit-without-stream", grpc);
             row("server-ports", hy);
             el("server-port").required = !hops;
-            el("server-port").placeholder = hops ? "默认取首个跳跃端口" : "1 – 65535";
+            el("server-port").placeholder = hops ? "\u9ed8\u8ba4\u53d6\u9996\u4e2a\u8df3\u8dc3\u7aef\u53e3" : "1 \u2013 65535";
             row("hop-interval", hops);
             row("hop-interval-max", hops);
             row("obfs", hy);
@@ -472,9 +547,9 @@
             row("alpn-preset", tls);
             row("alpn", tls && val("alpn-preset") === "custom", true);
             const auto = quic ? "h3" : grpc || http ? "h2" : path ? "http/1.1" : "";
-            el("alpn-preset").options[0].textContent = auto ? "自动 · " + auto : "自动协商";
+            el("alpn-preset").options[0].textContent = auto ? "\u81ea\u52a8 \u00b7 " + auto : "\u81ea\u52a8\u534f\u5546";
             el("alpn-note").hidden = !tls || !auto || !val("alpn-preset");
-            el("alpn-note").textContent = "此传输通常使用 " + auto + "。自定义协商顺序需与服务端一致。";
+            el("alpn-note").textContent = "\u6b64\u4f20\u8f93\u901a\u5e38\u4f7f\u7528 " + auto + "\u3002\u81ea\u5b9a\u4e49\u534f\u5546\u987a\u5e8f\u9700\u4e0e\u670d\u52a1\u7aef\u4e00\u81f4\u3002";
             el("tls-extra").hidden = !tls;
             for (const name of tlsOptions) row(name, tls && !(name === "disable-sni" && reality));
             for (const opt of el("max-version").options) opt.disabled = quic && !!opt.value && opt.value !== "1.3";
@@ -490,16 +565,16 @@
             row("tcp-fast-open", !quic);
             for (const name of muxOptions) row(name, !hy && !vision && !!val("mux"));
             row("packet-encoding", !hy);
-            el("network-label").textContent = hy ? "QUIC 与拥塞控制" : vision ? "UDP 封装" : "UDP 封装与多路复用";
+            el("network-label").textContent = hy ? "QUIC \u4e0e\u62e5\u585e\u63a7\u5236" : vision ? "UDP \u5c01\u88c5" : "UDP \u5c01\u88c5\u4e0e\u591a\u8def\u590d\u7528";
             el("network-note").hidden = val("network") !== "udp";
-            el("secret-title").textContent = hy ? "密码" : "UUID";
-            el("secret-hint").textContent = hy ? "也支持 用户名:密码" : "";
+            el("secret-title").textContent = hy ? "\u5bc6\u7801" : "UUID";
+            el("secret-hint").textContent = hy ? "\u4e5f\u652f\u6301 \u7528\u6237\u540d:\u5bc6\u7801" : "";
             const same = mayReuse();
             el("secret").required = !same;
-            el("secret").placeholder = same ? "留空沿用已保存的凭据" : "";
+            el("secret").placeholder = same ? "\u7559\u7a7a\u6cbf\u7528\u5df2\u4fdd\u5b58\u7684\u51ed\u636e" : "";
             const reusableObfs = same && keepObfs;
             el("obfs-password").required = !el("obfs-password").disabled && !reusableObfs;
-            el("obfs-password").placeholder = reusableObfs ? "留空沿用混淆密码" : "";
+            el("obfs-password").placeholder = reusableObfs ? "\u7559\u7a7a\u6cbf\u7528\u6df7\u6dc6\u5bc6\u7801" : "";
             el("reenter").hidden = !keepSecret || same || !!el("secret").value;
         }
 
@@ -583,8 +658,8 @@
                 const split = line.indexOf(":"), name = line.slice(0, split).trim();
                 const value = line.slice(split + 1).replace(/^ /, "");
                 if (strict) {
-                    requireValue(split > 0 && name && !/^(?:__proto__|prototype|constructor)$/i.test(name), "每行请求头请填写“名称: 值”。");
-                    requireValue(!host || name.toLowerCase() !== "host", "请勿重复填写 Host 和同名请求头。");
+                    requireValue(split > 0 && name && !/^(?:__proto__|prototype|constructor)$/i.test(name), "\u6bcf\u884c\u8bf7\u6c42\u5934\u8bf7\u586b\u5199\u201c\u540d\u79f0: \u503c\u201d\u3002");
+                    requireValue(!host || name.toLowerCase() !== "host", "\u8bf7\u52ff\u91cd\u590d\u586b\u5199 Host \u548c\u540c\u540d\u8bf7\u6c42\u5934\u3002");
                 }
                 if (headers[name] !== undefined) headers[name] = [].concat(headers[name], value);
                 else headers[name] = Array.isArray(headerValues(loaded)[name]) ? [value] : value;
@@ -646,11 +721,11 @@
 
         function node() {
             const o = outbound(true), secret = el("secret").value;
-            requireValue(!val("pin") || (o.tls && !o.tls.reality), "此节点已固定证书公钥，请保留 TLS 或重新导入节点。");
-            requireValue(o.server && editableType(o.type), "请填写服务器地址并检查协议。");
-            requireValue(secret !== mask && (!o.obfs || el("obfs-password").value !== mask), "请填写真实凭据。沿用已保存的密码时请留空。");
+            requireValue(!val("pin") || (o.tls && !o.tls.reality), "\u6b64\u8282\u70b9\u5df2\u56fa\u5b9a\u8bc1\u4e66\u516c\u94a5\uff0c\u8bf7\u4fdd\u7559 TLS \u6216\u91cd\u65b0\u5bfc\u5165\u8282\u70b9\u3002");
+            requireValue(o.server && editableType(o.type), "\u8bf7\u586b\u5199\u670d\u52a1\u5668\u5730\u5740\u5e76\u68c0\u67e5\u534f\u8bae\u3002");
+            requireValue(secret !== mask && (!o.obfs || el("obfs-password").value !== mask), "\u8bf7\u586b\u5199\u771f\u5b9e\u51ed\u636e\u3002\u6cbf\u7528\u5df2\u4fdd\u5b58\u7684\u5bc6\u7801\u65f6\u8bf7\u7559\u7a7a\u3002");
             o[o.type === "vless" ? "uuid" : "password"] = secret || mask;
-            requireValue(!hasMaskedSecret(o) || mayReuse(), "连接信息已更改，请重新输入节点凭据、混淆密码及已隐藏的请求头。");
+            requireValue(!hasMaskedSecret(o) || mayReuse(), "\u8fde\u63a5\u4fe1\u606f\u5df2\u66f4\u6539\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165\u8282\u70b9\u51ed\u636e\u3001\u6df7\u6dc6\u5bc6\u7801\u53ca\u5df2\u9690\u85cf\u7684\u8bf7\u6c42\u5934\u3002");
             return validateNode(o, true);
         }
 
@@ -680,11 +755,11 @@
         if (relaySource.disabled) return;
         for (const {id, outbound, relay} of saved.nodes) {
             const option = new Option("", String(id));
-            option.dataset.name = "#" + id + " · " + (outbound.tag ? outbound.tag + " · " : "") +
+            option.dataset.name = "#" + id + " \u00b7 " + (outbound.tag ? outbound.tag + " \u00b7 " : "") +
                 outbound.server + ":" + outbound.server_port;
-            if (id === editing) option.dataset.block = "当前出口";
-            else if (relay) option.dataset.block = "已使用中转";
-            else if (!editableType(outbound.type)) option.dataset.block = "不支持此协议";
+            if (id === editing) option.dataset.block = "\u5f53\u524d\u51fa\u53e3";
+            else if (relay) option.dataset.block = "\u5df2\u4f7f\u7528\u4e2d\u8f6c";
+            else if (!editableType(outbound.type)) option.dataset.block = "\u4e0d\u652f\u6301\u6b64\u534f\u8bae";
             choices.append(option);
         }
     }
@@ -698,19 +773,19 @@
             let reason = option.dataset.block;
             if (!reason) {
                 try { checkHops(outbound, item.outbound); }
-                catch (e) { reason = e instanceof TypeError ? "请检查出口地址" : e.message; }
+                catch (e) { reason = e instanceof TypeError ? "\u8bf7\u68c0\u67e5\u51fa\u53e3\u5730\u5740" : e.message; }
             }
             option.disabled = !!reason;
-            const text = option.dataset.name + (reason ? "（" + reason + "）" : "");
+            const text = option.dataset.name + (reason ? "\uff08" + reason + "\uff09" : "");
             if (option.text !== text) option.text = text;
             if (option.selected && reason) error = reason;
         }
         relaySource.setCustomValidity(error);
         const note = el("relay-note");
         note.dataset.alert = error ? "error" : "";
-        const text = error || (!chained() ? "可选择已有节点，或单独填写中转配置。" :
-            selected ? "保存时复制该节点的配置。之后修改或删除原节点，不会影响这条中转。" :
-            "路由器先连接中转节点，再连接出口节点。使用 UDP 时请确认两端均支持。");
+        const text = error || (!chained() ? "\u53ef\u9009\u62e9\u5df2\u6709\u8282\u70b9\uff0c\u6216\u5355\u72ec\u586b\u5199\u4e2d\u8f6c\u914d\u7f6e\u3002" :
+            selected ? "\u4fdd\u5b58\u65f6\u590d\u5236\u8be5\u8282\u70b9\u7684\u914d\u7f6e\u3002\u4e4b\u540e\u4fee\u6539\u6216\u5220\u9664\u539f\u8282\u70b9\uff0c\u4e0d\u4f1a\u5f71\u54cd\u8fd9\u6761\u4e2d\u8f6c\u3002" :
+            "\u8def\u7531\u5668\u5148\u8fde\u63a5\u4e2d\u8f6c\u8282\u70b9\uff0c\u518d\u8fde\u63a5\u51fa\u53e3\u8282\u70b9\u3002\u4f7f\u7528 UDP \u65f6\u8bf7\u786e\u8ba4\u4e24\u7aef\u5747\u652f\u6301\u3002");
         if (note.textContent !== text) note.textContent = text;
         return selected ? selected.outbound : relay.outbound();
     }
@@ -720,13 +795,13 @@
         relay.adjust();
         const outbound = exit.outbound(), via = adjustRelay(outbound);
         el("via").hidden = !chained();
-        el("via").textContent = label(via, "中转节点");
-        el("exit").textContent = label(outbound, "出口节点");
+        el("via").textContent = label(via, "\u4e2d\u8f6c\u8282\u70b9");
+        el("exit").textContent = label(outbound, "\u51fa\u53e3\u8282\u70b9");
         const changedRelay = chained() && (relaySource.value || !sameEndpoint(via, selectedNode() && selectedNode().relay));
         const prompt = changedRelay && exit.mayReuse() && !el("secret").value;
         el("reenter").textContent = prompt ?
-            "添加或更换中转后，请重新输入出口凭据或重新导入完整的出口节点。" :
-            "连接信息已更改，请重新输入凭据。";
+            "\u6dfb\u52a0\u6216\u66f4\u6362\u4e2d\u8f6c\u540e\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165\u51fa\u53e3\u51ed\u636e\u6216\u91cd\u65b0\u5bfc\u5165\u5b8c\u6574\u7684\u51fa\u53e3\u8282\u70b9\u3002" :
+            "\u8fde\u63a5\u4fe1\u606f\u5df2\u66f4\u6539\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165\u51ed\u636e\u3002";
         if (prompt) el("reenter").hidden = false;
         controls();
     }
@@ -742,7 +817,7 @@
             else payload.relay = via;
             checkHops(o, via);
             requireValue((!source && sameEndpoint(via, selectedNode() && selectedNode().relay)) || !hasMaskedSecret(o),
-                "请重新输入出口凭据，或重新导入完整的出口节点。");
+                "\u8bf7\u91cd\u65b0\u8f93\u5165\u51fa\u53e3\u51ed\u636e\uff0c\u6216\u91cd\u65b0\u5bfc\u5165\u5b8c\u6574\u7684\u51fa\u53e3\u8282\u70b9\u3002");
         }
         return payload;
     }
@@ -761,7 +836,7 @@
             opts.method = "POST";
             opts.headers["Content-Type"] = "application/json";
             opts.body = JSON.stringify(body);
-            requireValue(new TextEncoder().encode(opts.body).length <= 32768, "配置超过 32 KiB，请精简节点参数或规则。");
+            requireValue(new TextEncoder().encode(opts.body).length <= 32768, "\u914d\u7f6e\u8d85\u8fc7 32 KiB\uff0c\u8bf7\u7cbe\u7b80\u8282\u70b9\u53c2\u6570\u6216\u89c4\u5219\u3002");
         }
         let result;
         try {
@@ -769,64 +844,64 @@
             result = await response.json();
             if (!response.ok && !result.error) throw new Error();
         } catch (_) {
-            throw new Error("无法连接路由器，请检查网络或重新登录管理页面。");
+            throw new Error("\u65e0\u6cd5\u8fde\u63a5\u8def\u7531\u5668\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc\u6216\u91cd\u65b0\u767b\u5f55\u7ba1\u7406\u9875\u9762\u3002");
         } finally {
             clearTimeout(timeout);
         }
         const messages = {
-            "Core update busy":"主程序正在更新，请稍后重试。",
-            "Invalid core update":"主程序更新请求无效，请重新检查更新。",
-            "Core update unavailable":"暂时无法更新主程序，请稍后重试。",
-            "Check for a new version first":"版本信息已变化，请重新检查更新。",
-            "Install sing-box first":"请先在页面顶部安装 sing-box 主程序。",
-            "Invalid public certificate":"无法解析公开证书，请选择单个 PEM 证书。",
-            "Cannot bootstrap proxy endpoint":"无法通过本机 AdGuard 解析节点或中转地址，未更改原设置。请检查域名或填写可用的 IP。",
-            "First hop uses a reserved DNS port":"首跳不能使用路由器保留的 DNS 端口 53 或 853，请更换节点或中转端口。",
-            "Active outbound must support TCP for AdGuard Home":"主节点必须支持 TCP，才能连接 AdGuard Home 上游 DoH。",
-            "Only VLESS and Hysteria 2 are supported for new or edited nodes":"请检查 VLESS 或 Hysteria 2 的协议参数。",
-            "Only SOCKS5 is supported":"SOCKS 节点和中转仅支持 SOCKS5，以免上游域名解析循环。",
-            "LAN address unavailable":"路由器尚未获取局域网地址，请稍后重试。",
-            "Invalid server settings":"请检查名称、地址、端口、握手域名或 WebSocket 路径。",
-            "Invalid server request":"服务端请求无效，请重新读取。",
-            "Server limit reached":"最多可保存 8 个服务端。",
-            "Server not found":"找不到该服务端，请重新读取。",
-            "Server port already in use":"监听端口已被使用，请换一个端口。",
-            "Confirm WAN access":"请重新确认是否开放公网入口。",
-            "Server key generation failed":"凭据生成失败，请检查路由器时间和存储空间。",
-            "Server configuration check failed":"配置检查失败，请检查协议、端口和地址。",
-            "Server profile unreadable":"无法读取服务端配置，请检查 JFFS。",
-            "Could not save server settings":"无法保存服务端配置，请检查 JFFS 剩余空间。",
-            "Server changed, reload first":"服务端已在其他页面修改，请取消编辑后重试。",
-            "Server command failed":"操作失败，请检查服务端状态和系统日志。",
-            "Service notification failed":"服务通知失败，请检查运行状态后重试。",
-            "Configuration changed, reload first":"配置已在其他页面更新。请保留需要的修改，刷新页面后重试。",
-            "Node not found":"找不到该节点，请刷新页面。",
-            "Node limit reached":"最多可保存 32 个节点。",
-            "Node is used by routing":"已保存的流量策略仍引用该节点，请先修改策略。",
-            "Switch to another node first":"请先切换主节点。",
-            "Stop the proxy first":"请先停用代理。",
-            "Invalid region or target":"地区或出口无效，请检查分流规则。",
-            "Invalid device list":"请检查设备 MAC 地址，最多可关闭 64 台设备。",
-            "Invalid custom rule":"请检查自定义域名和 IP 段，最多可设置 64 条规则。",
-            "Invalid node or action":"节点或操作无效，请检查配置。",
-            "Profile is unreadable":"无法读取已保存的配置，请检查 JFFS。",
-            "No saved node to share":"没有可分享的已保存节点，请重新读取。",
-            "Test result expired":"测试结果已过期，请重新测试。",
-            "Test already running":"正在测试连接，请稍后重试。",
-            "Connection test failed":"连接失败，请检查出口、中转、DNS 和网络状态。",
-            "Connection test timed out":"连接超时，请检查节点和网络状态。",
-            "Re-enter outbound credentials after changing the relay":"中转节点已更改，请重新输入出口节点的凭据。",
-            "Invalid relay selection":"请选择其他未使用中转的独立节点。",
-            "Relay and outbound must differ":"中转节点和出口节点不能相同。",
-            "QUIC requires a UDP-capable relay":"Hysteria 2 和 VLESS QUIC 需要支持 UDP 的中转。",
-            "Relay must support TCP":"请使用支持 TCP 的中转节点。",
-            "Invalid node, mode, port or unsupported option":"请检查节点、代理模式和端口，或移除不支持的选项。",
-            "Re-enter credentials after changing the node or TLS settings":"节点或 TLS 设置已更改，请重新输入凭据。",
-            "Service busy or runtime directory unavailable":"服务正忙或运行目录不可用，请稍后重试。",
-            "Save a node first":"请先保存节点。",
-            "Port is used by router management":"此端口已用于路由器管理，请换一个端口。",
-            "sing-box check failed. Verify node and TLS settings":"配置检查失败，请核对节点信息和 TLS 设置。",
-            "Could not save profile to JFFS":"配置无法写入 JFFS，请检查剩余空间。"
+            "Core update busy":"\u4e3b\u7a0b\u5e8f\u6b63\u5728\u66f4\u65b0\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002",
+            "Invalid core update":"\u4e3b\u7a0b\u5e8f\u66f4\u65b0\u8bf7\u6c42\u65e0\u6548\uff0c\u8bf7\u91cd\u65b0\u68c0\u67e5\u66f4\u65b0\u3002",
+            "Core update unavailable":"\u6682\u65f6\u65e0\u6cd5\u66f4\u65b0\u4e3b\u7a0b\u5e8f\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002",
+            "Check for a new version first":"\u7248\u672c\u4fe1\u606f\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u68c0\u67e5\u66f4\u65b0\u3002",
+            "Install sing-box first":"\u8bf7\u5148\u5728\u9875\u9762\u9876\u90e8\u5b89\u88c5 sing-box \u4e3b\u7a0b\u5e8f\u3002",
+            "Invalid public certificate":"\u65e0\u6cd5\u89e3\u6790\u516c\u5f00\u8bc1\u4e66\uff0c\u8bf7\u9009\u62e9\u5355\u4e2a PEM \u8bc1\u4e66\u3002",
+            "Cannot bootstrap proxy endpoint":"\u65e0\u6cd5\u901a\u8fc7\u672c\u673a AdGuard \u89e3\u6790\u8282\u70b9\u6216\u4e2d\u8f6c\u5730\u5740\uff0c\u672a\u66f4\u6539\u539f\u8bbe\u7f6e\u3002\u8bf7\u68c0\u67e5\u57df\u540d\u6216\u586b\u5199\u53ef\u7528\u7684 IP\u3002",
+            "First hop uses a reserved DNS port":"\u9996\u8df3\u4e0d\u80fd\u4f7f\u7528\u8def\u7531\u5668\u4fdd\u7559\u7684 DNS \u7aef\u53e3 53 \u6216 853\uff0c\u8bf7\u66f4\u6362\u8282\u70b9\u6216\u4e2d\u8f6c\u7aef\u53e3\u3002",
+            "Active outbound must support TCP for AdGuard Home":"\u4e3b\u8282\u70b9\u5fc5\u987b\u652f\u6301 TCP\uff0c\u624d\u80fd\u8fde\u63a5 AdGuard Home \u4e0a\u6e38 DoH\u3002",
+            "Only VLESS and Hysteria 2 are supported for new or edited nodes":"\u8bf7\u68c0\u67e5 VLESS \u6216 Hysteria 2 \u7684\u534f\u8bae\u53c2\u6570\u3002",
+            "Only SOCKS5 is supported":"SOCKS \u8282\u70b9\u548c\u4e2d\u8f6c\u4ec5\u652f\u6301 SOCKS5\uff0c\u4ee5\u514d\u4e0a\u6e38\u57df\u540d\u89e3\u6790\u5faa\u73af\u3002",
+            "LAN address unavailable":"\u8def\u7531\u5668\u5c1a\u672a\u83b7\u53d6\u5c40\u57df\u7f51\u5730\u5740\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002",
+            "Invalid server settings":"\u8bf7\u68c0\u67e5\u540d\u79f0\u3001\u5730\u5740\u3001\u7aef\u53e3\u3001\u63e1\u624b\u57df\u540d\u6216 WebSocket \u8def\u5f84\u3002",
+            "Invalid server request":"\u670d\u52a1\u7aef\u8bf7\u6c42\u65e0\u6548\uff0c\u8bf7\u91cd\u65b0\u8bfb\u53d6\u3002",
+            "Server limit reached":"\u6700\u591a\u53ef\u4fdd\u5b58 8 \u4e2a\u670d\u52a1\u7aef\u3002",
+            "Server not found":"\u627e\u4e0d\u5230\u8be5\u670d\u52a1\u7aef\uff0c\u8bf7\u91cd\u65b0\u8bfb\u53d6\u3002",
+            "Server port already in use":"\u76d1\u542c\u7aef\u53e3\u5df2\u88ab\u4f7f\u7528\uff0c\u8bf7\u6362\u4e00\u4e2a\u7aef\u53e3\u3002",
+            "Confirm WAN access":"\u8bf7\u91cd\u65b0\u786e\u8ba4\u662f\u5426\u5f00\u653e\u516c\u7f51\u5165\u53e3\u3002",
+            "Server key generation failed":"\u51ed\u636e\u751f\u6210\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u8def\u7531\u5668\u65f6\u95f4\u548c\u5b58\u50a8\u7a7a\u95f4\u3002",
+            "Server configuration check failed":"\u914d\u7f6e\u68c0\u67e5\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u534f\u8bae\u3001\u7aef\u53e3\u548c\u5730\u5740\u3002",
+            "Server profile unreadable":"\u65e0\u6cd5\u8bfb\u53d6\u670d\u52a1\u7aef\u914d\u7f6e\uff0c\u8bf7\u68c0\u67e5 JFFS\u3002",
+            "Could not save server settings":"\u65e0\u6cd5\u4fdd\u5b58\u670d\u52a1\u7aef\u914d\u7f6e\uff0c\u8bf7\u68c0\u67e5 JFFS \u5269\u4f59\u7a7a\u95f4\u3002",
+            "Server changed, reload first":"\u670d\u52a1\u7aef\u5df2\u5728\u5176\u4ed6\u9875\u9762\u4fee\u6539\uff0c\u8bf7\u53d6\u6d88\u7f16\u8f91\u540e\u91cd\u8bd5\u3002",
+            "Server command failed":"\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u670d\u52a1\u7aef\u72b6\u6001\u548c\u7cfb\u7edf\u65e5\u5fd7\u3002",
+            "Service notification failed":"\u670d\u52a1\u901a\u77e5\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u8fd0\u884c\u72b6\u6001\u540e\u91cd\u8bd5\u3002",
+            "Configuration changed, reload first":"\u914d\u7f6e\u5df2\u5728\u5176\u4ed6\u9875\u9762\u66f4\u65b0\u3002\u8bf7\u4fdd\u7559\u9700\u8981\u7684\u4fee\u6539\uff0c\u5237\u65b0\u9875\u9762\u540e\u91cd\u8bd5\u3002",
+            "Node not found":"\u627e\u4e0d\u5230\u8be5\u8282\u70b9\uff0c\u8bf7\u5237\u65b0\u9875\u9762\u3002",
+            "Node limit reached":"\u6700\u591a\u53ef\u4fdd\u5b58 32 \u4e2a\u8282\u70b9\u3002",
+            "Node is used by routing":"\u5df2\u4fdd\u5b58\u7684\u6d41\u91cf\u7b56\u7565\u4ecd\u5f15\u7528\u8be5\u8282\u70b9\uff0c\u8bf7\u5148\u4fee\u6539\u7b56\u7565\u3002",
+            "Switch to another node first":"\u8bf7\u5148\u5207\u6362\u4e3b\u8282\u70b9\u3002",
+            "Stop the proxy first":"\u8bf7\u5148\u505c\u7528\u4ee3\u7406\u3002",
+            "Invalid region or target":"\u5730\u533a\u6216\u51fa\u53e3\u65e0\u6548\uff0c\u8bf7\u68c0\u67e5\u5206\u6d41\u89c4\u5219\u3002",
+            "Invalid device list":"\u8bf7\u68c0\u67e5\u8bbe\u5907 MAC \u5730\u5740\uff0c\u6700\u591a\u53ef\u5173\u95ed 64 \u53f0\u8bbe\u5907\u3002",
+            "Invalid custom rule":"\u8bf7\u68c0\u67e5\u81ea\u5b9a\u4e49\u57df\u540d\u548c IP \u6bb5\uff0c\u6700\u591a\u53ef\u8bbe\u7f6e 64 \u6761\u89c4\u5219\u3002",
+            "Invalid node or action":"\u8282\u70b9\u6216\u64cd\u4f5c\u65e0\u6548\uff0c\u8bf7\u68c0\u67e5\u914d\u7f6e\u3002",
+            "Profile is unreadable":"\u65e0\u6cd5\u8bfb\u53d6\u5df2\u4fdd\u5b58\u7684\u914d\u7f6e\uff0c\u8bf7\u68c0\u67e5 JFFS\u3002",
+            "No saved node to share":"\u6ca1\u6709\u53ef\u5206\u4eab\u7684\u5df2\u4fdd\u5b58\u8282\u70b9\uff0c\u8bf7\u91cd\u65b0\u8bfb\u53d6\u3002",
+            "Test result expired":"\u6d4b\u8bd5\u7ed3\u679c\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u65b0\u6d4b\u8bd5\u3002",
+            "Test already running":"\u6b63\u5728\u6d4b\u8bd5\u8fde\u63a5\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002",
+            "Connection test failed":"\u8fde\u63a5\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u51fa\u53e3\u3001\u4e2d\u8f6c\u3001DNS \u548c\u7f51\u7edc\u72b6\u6001\u3002",
+            "Connection test timed out":"\u8fde\u63a5\u8d85\u65f6\uff0c\u8bf7\u68c0\u67e5\u8282\u70b9\u548c\u7f51\u7edc\u72b6\u6001\u3002",
+            "Re-enter outbound credentials after changing the relay":"\u4e2d\u8f6c\u8282\u70b9\u5df2\u66f4\u6539\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165\u51fa\u53e3\u8282\u70b9\u7684\u51ed\u636e\u3002",
+            "Invalid relay selection":"\u8bf7\u9009\u62e9\u5176\u4ed6\u672a\u4f7f\u7528\u4e2d\u8f6c\u7684\u72ec\u7acb\u8282\u70b9\u3002",
+            "Relay and outbound must differ":"\u4e2d\u8f6c\u8282\u70b9\u548c\u51fa\u53e3\u8282\u70b9\u4e0d\u80fd\u76f8\u540c\u3002",
+            "QUIC requires a UDP-capable relay":"Hysteria 2 \u548c VLESS QUIC \u9700\u8981\u652f\u6301 UDP \u7684\u4e2d\u8f6c\u3002",
+            "Relay must support TCP":"\u8bf7\u4f7f\u7528\u652f\u6301 TCP \u7684\u4e2d\u8f6c\u8282\u70b9\u3002",
+            "Invalid node, mode, port or unsupported option":"\u8bf7\u68c0\u67e5\u8282\u70b9\u3001\u4ee3\u7406\u6a21\u5f0f\u548c\u7aef\u53e3\uff0c\u6216\u79fb\u9664\u4e0d\u652f\u6301\u7684\u9009\u9879\u3002",
+            "Re-enter credentials after changing the node or TLS settings":"\u8282\u70b9\u6216 TLS \u8bbe\u7f6e\u5df2\u66f4\u6539\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165\u51ed\u636e\u3002",
+            "Service busy or runtime directory unavailable":"\u670d\u52a1\u6b63\u5fd9\u6216\u8fd0\u884c\u76ee\u5f55\u4e0d\u53ef\u7528\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002",
+            "Save a node first":"\u8bf7\u5148\u4fdd\u5b58\u8282\u70b9\u3002",
+            "Port is used by router management":"\u6b64\u7aef\u53e3\u5df2\u7528\u4e8e\u8def\u7531\u5668\u7ba1\u7406\uff0c\u8bf7\u6362\u4e00\u4e2a\u7aef\u53e3\u3002",
+            "sing-box check failed. Verify node and TLS settings":"\u914d\u7f6e\u68c0\u67e5\u5931\u8d25\uff0c\u8bf7\u6838\u5bf9\u8282\u70b9\u4fe1\u606f\u548c TLS \u8bbe\u7f6e\u3002",
+            "Could not save profile to JFFS":"\u914d\u7f6e\u65e0\u6cd5\u5199\u5165 JFFS\uff0c\u8bf7\u68c0\u67e5\u5269\u4f59\u7a7a\u95f4\u3002"
         };
         // Older firmware only returned the error string. The write succeeded
         // in either case, so finish the edit and read back the committed state.
@@ -834,23 +909,23 @@
             return {...result, notifyFailed:true};
         // Another administrator or the daily timer may have started the same job.
         if (body && (body.action === "geo_update" || body.action === "feeds_update") && result && result.error === "Update in progress") return;
-        requireValue(result && result.ok, result && (messages[result.error] || result.error) || "请求失败，请检查配置。");
+        requireValue(result && result.ok, result && (messages[result.error] || result.error) || "\u8bf7\u6c42\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u914d\u7f6e\u3002");
         return result;
     }
 
     function notificationWarning(result, server) {
-        const text = "配置已保存，但服务通知失败，新配置可能尚未生效。";
+        const text = "\u914d\u7f6e\u5df2\u4fdd\u5b58\uff0c\u4f46\u670d\u52a1\u901a\u77e5\u5931\u8d25\uff0c\u65b0\u914d\u7f6e\u53ef\u80fd\u5c1a\u672a\u751f\u6548\u3002";
         if (server) serverNotice(text, true);
         else notice(text, true, !saved);
         // Pin the notification to this commit, even if a later poll sees a
         // different revision. Never re-send the node, credentials or edit.
         const revision = server ? result.srv_revision : result.revision;
         if (!Number.isInteger(revision)) return;
-        const retry = element("button", "", "重试应用");
+        const retry = element("button", "", "\u91cd\u8bd5\u5e94\u7528");
         retry.type = "button";
         retry.id = server ? "sb-srv-notify" : "sb-notify";
         retry.onclick = () => server ?
-            serverSend("notify", {srv_revision:revision}, "已重新发送服务请求。") :
+            serverSend("notify", {srv_revision:revision}, "\u5df2\u91cd\u65b0\u53d1\u9001\u670d\u52a1\u8bf7\u6c42\u3002") :
             send("notify", {revision});
         (server ? srv("message") : el("message")).append(retry);
     }
@@ -874,9 +949,9 @@
         const bar = el(id), rows = el(list), selected = new Set();
         const label = element("label", ""), count = element("output", "");
         bar.className = "sb-batch";
-        const all = checkbox("全选当前列表");
+        const all = checkbox("\u5168\u9009\u5f53\u524d\u5217\u8868");
         all.id = "sb-" + id + "-all";
-        label.append(all, "全选");
+        label.append(all, "\u5168\u9009");
         bar.append(label, count);
         const tools = element("div", "sb-batch-tools");
         if (extra) tools.append(extra);
@@ -907,7 +982,7 @@
         }
 
         function check(key, name) {
-            const box = checkbox("选择 · " + name);
+            const box = checkbox("\u9009\u62e9 \u00b7 " + name);
             box.value = String(key);
             box.checked = selected.has(box.value);
             box.onchange = () => {
@@ -935,14 +1010,14 @@
             all.checked = !!boxes.length && selected.size === boxes.length;
             all.indeterminate = !!selected.size && !all.checked;
             all.disabled = !boxes.length || locked;
-            const summary = running ? running.progress : "已选 " + selected.size;
+            const summary = running ? running.progress : "\u5df2\u9009 " + selected.size;
             if (summary !== count.textContent) count.textContent = summary;
             if (extra) extra.disabled = locked || !selected.size;
             for (const [key, text] of actions) {
                 const button = buttons.get(key);
                 const cancel = running && running.key === key;
                 button.disabled = cancel ? running.stopping : locked || !selected.size;
-                button.textContent = cancel ? running.stopping ? "停止中…" : "停止测试" : text;
+                button.textContent = cancel ? running.stopping ? "\u505c\u6b62\u4e2d\u2026" : "\u505c\u6b62\u6d4b\u8bd5" : text;
             }
         }
         all.onchange = () => {
@@ -960,7 +1035,7 @@
     }
 
     const nodeBatch = batchBar("node-batch", {
-        list:"nodes", actions:[["test","批量测试"],["delete","批量删除"]],
+        list:"nodes", actions:[["test","\u6279\u91cf\u6d4b\u8bd5"],["delete","\u6279\u91cf\u5220\u9664"]],
         disabled:() => !!probe || pending || !saved || dirtyClient(),
         run(key, ids) {
             const targets = ids.map(Number);
@@ -972,7 +1047,7 @@
     // The saved row, not the form, is authoritative for quick actions.
     function storedPayload(id, action) {
         const item = saved.nodes.find(row => row.id === id);
-        requireValue(item, "节点已变化，请重新读取。");
+        requireValue(item, "\u8282\u70b9\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u8bfb\u53d6\u3002");
         return {action, id, mode:saved.mode, port:saved.port, enabled:saved.enabled,
             outbound:item.outbound, relay:item.relay || undefined};
     }
@@ -987,7 +1062,7 @@
         }
         nodeBatch.sync();
         el("no-match").hidden = hits > 0 || !saved || !saved.nodes.length;
-        el("count").textContent = query ? hits + " 个匹配" : (saved ? saved.nodes.length : 0) + " / 32";
+        el("count").textContent = query ? hits + " \u4e2a\u5339\u914d" : (saved ? saved.nodes.length : 0) + " / 32";
     }
     el("search").oninput = filterNodes;
     el("clear-search").onclick = () => {
@@ -1009,7 +1084,7 @@
         const b = element("button", "");
         b.type = "button";
         b.dataset.action = action;
-        b.setAttribute("aria-label", caption + " · " + name);
+        b.setAttribute("aria-label", caption + " \u00b7 " + name);
         if (symbols[action]) {
             const icon = document.createElementNS("http://www.w3.org/2000/svg","svg");
             icon.setAttribute("viewBox","0 0 24 24");
@@ -1029,7 +1104,7 @@
         const {enabled, rules, fallback} = saved.routing;
         if (!enabled) return [];
         const places = rules.filter(rule => rule.target === id).map(rule => regionName(rule.country));
-        if (fallback === id) places.push("其他地区及未知地址");
+        if (fallback === id) places.push("\u5176\u4ed6\u5730\u533a\u53ca\u672a\u77e5\u5730\u5740");
         return places;
     }
 
@@ -1051,15 +1126,15 @@
             title.append(element("strong", "", name), element("span", "sb-node-id", "#" + id));
 
             const server = outbound.server.includes(":") ? "[" + outbound.server + "]" : outbound.server;
-            const detail = outbound.type.toUpperCase() + " · " + server + ":" + outbound.server_port +
-                (relay ? " · 经 " + label(relay) + " 中转" : "");
+            const detail = outbound.type.toUpperCase() + " \u00b7 " + server + ":" + outbound.server_port +
+                (relay ? " \u00b7 \u7ecf " + label(relay) + " \u4e2d\u8f6c" : "");
             const info = element("div", "sb-node-info");
             info.title = name + "\n" + detail;
             const places = fixedDestinations(id);
             if (places.length) {
-                const summary = places.length === 1 ? places[0] : places[0] + "等 " + places.length + " 项";
-                const badge = element("span", "sb-fixed", "固定 · " + summary);
-                badge.title = "固定出口 · " + places.join("、");
+                const summary = places.length === 1 ? places[0] : places[0] + "\u7b49 " + places.length + " \u9879";
+                const badge = element("span", "sb-fixed", "\u56fa\u5b9a \u00b7 " + summary);
+                badge.title = "\u56fa\u5b9a\u51fa\u53e3 \u00b7 " + places.join("\u3001");
                 badge.setAttribute("aria-label", badge.title);
                 title.append(badge);
                 info.title += "\n" + badge.title;
@@ -1071,18 +1146,18 @@
             title.append(latency);
             info.append(title, element("p", "sb-server", detail));
             const actions = element("div", "sb-line sb-node-actions");
-            for (const [action, caption] of [["select", "设为主节点"], ["test", "测试"], ["edit", "编辑"],
-                ["share", "分享"], ["delete", "删除"]]) {
+            for (const [action, caption] of [["select", "\u8bbe\u4e3a\u4e3b\u8282\u70b9"], ["test", "\u6d4b\u8bd5"], ["edit", "\u7f16\u8f91"],
+                ["share", "\u5206\u4eab"], ["delete", "\u5220\u9664"]]) {
                 const button = rowAction(action, caption, name);
                 if (current && action === "select") {
-                    const mark = element("span", "sb-selected", "主节点");
+                    const mark = element("span", "sb-selected", "\u4e3b\u8282\u70b9");
                     mark.tabIndex = -1;
                     actions.append(mark);
                     continue;
                 }
                 if (action === "edit" && !editablePair({outbound,relay})) {
                     button.disabled = true;
-                    button.title = "旧协议仅保留使用和分享。请新建 VLESS 或 Hysteria 2 节点。";
+                    button.title = "\u65e7\u534f\u8bae\u4ec5\u4fdd\u7559\u4f7f\u7528\u548c\u5206\u4eab\u3002\u8bf7\u65b0\u5efa VLESS \u6216 Hysteria 2 \u8282\u70b9\u3002";
                 }
                 button.onclick = () => nodeAction(action, id, name);
                 actions.append(button);
@@ -1102,11 +1177,11 @@
     function canDeleteNodes(ids) {
         const {rules, fallback} = saved.routing;
         if (rules.some(rule => ids.includes(rule.target)) || ids.includes(fallback)) {
-            showNotice("流量策略已指定该节点为固定出口。请先修改对应的地区规则或默认出口并保存。", "warning");
+            showNotice("\u6d41\u91cf\u7b56\u7565\u5df2\u6307\u5b9a\u8be5\u8282\u70b9\u4e3a\u56fa\u5b9a\u51fa\u53e3\u3002\u8bf7\u5148\u4fee\u6539\u5bf9\u5e94\u7684\u5730\u533a\u89c4\u5219\u6216\u9ed8\u8ba4\u51fa\u53e3\u5e76\u4fdd\u5b58\u3002", "warning");
         } else if (ids.includes(saved.active) && ids.length !== saved.nodes.length) {
-            showNotice("请先切换主节点，再删除原主节点。", "warning");
+            showNotice("\u8bf7\u5148\u5207\u6362\u4e3b\u8282\u70b9\uff0c\u518d\u5220\u9664\u539f\u4e3b\u8282\u70b9\u3002", "warning");
         } else if (ids.includes(saved.active) && (saved.enabled || active)) {
-            showNotice("请先停用代理，再删除最后一个节点。", "warning");
+            showNotice("\u8bf7\u5148\u505c\u7528\u4ee3\u7406\uff0c\u518d\u5220\u9664\u6700\u540e\u4e00\u4e2a\u8282\u70b9\u3002", "warning");
         } else {
             return true;
         }
@@ -1115,7 +1190,7 @@
 
     async function deleteNodes(ids) {
         if (!canDeleteNodes(ids)) return;
-        if (await confirmAction("删除节点", "确定删除所选的 " + ids.length + " 个节点及其保存的中转配置？此操作无法撤销。"))
+        if (await confirmAction("\u5220\u9664\u8282\u70b9", "\u786e\u5b9a\u5220\u9664\u6240\u9009\u7684 " + ids.length + " \u4e2a\u8282\u70b9\u53ca\u5176\u4fdd\u5b58\u7684\u4e2d\u8f6c\u914d\u7f6e\uff1f\u6b64\u64cd\u4f5c\u65e0\u6cd5\u64a4\u9500\u3002"))
             send("delete_many", {ids});
     }
 
@@ -1150,13 +1225,13 @@
         result.title = text;
         result.dataset.alert = error ? "error" : "info";
         if (error) {
-            const detail = element("button", "", text.includes("超时") ? "超时" : "失败");
+            const detail = element("button", "", text.includes("\u8d85\u65f6") ? "\u8d85\u65f6" : "\u5931\u8d25");
             detail.type = "button";
-            detail.setAttribute("aria-label", "查看测试详情 · " + text);
+            detail.setAttribute("aria-label", "\u67e5\u770b\u6d4b\u8bd5\u8be6\u60c5 \u00b7 " + text);
             detail.onclick = () => window.alert(text);
             result.append(detail);
         } else {
-            result.textContent = text.replace(/^连接成功 · /, "").replace("正在测试连接…", "测试中…");
+            result.textContent = text.replace(/^\u8fde\u63a5\u6210\u529f \u00b7 /, "").replace("\u6b63\u5728\u6d4b\u8bd5\u8fde\u63a5\u2026", "\u6d4b\u8bd5\u4e2d\u2026");
         }
     }
 
@@ -1164,7 +1239,7 @@
         if (!saved || pending || dirtyClient()) return;
         if (action === "delete") {
             if (!canDeleteNodes([id])) return;
-            if (await confirmAction("删除节点", "确定删除节点“" + name + "”及其保存的中转配置？")) {
+            if (await confirmAction("\u5220\u9664\u8282\u70b9", "\u786e\u5b9a\u5220\u9664\u8282\u70b9\u201c" + name + "\u201d\u53ca\u5176\u4fdd\u5b58\u7684\u4e2d\u8f6c\u914d\u7f6e\uff1f")) {
                 send(action, {id});
             }
             return;
@@ -1194,7 +1269,7 @@
     };
 
     async function leaveEditor() {
-        if (edits && !await confirmAction("放弃修改", "放弃尚未保存的节点修改，返回列表？")) return;
+        if (edits && !await confirmAction("\u653e\u5f03\u4fee\u6539", "\u653e\u5f03\u5c1a\u672a\u4fdd\u5b58\u7684\u8282\u70b9\u4fee\u6539\uff0c\u8fd4\u56de\u5217\u8868\uff1f")) return;
         const id = editing;
         editorOpen = false;
         editing = saved.active;
@@ -1210,9 +1285,9 @@
         if (top < 0 || top > window.innerHeight / 2) form.scrollIntoView({block:"start"});
     }
 
-    const common = {CN:"中国大陆", HK:"中国香港", TW:"中国台湾", MO:"中国澳门", JP:"日本", SG:"新加坡",
-        US:"美国", KR:"韩国", GB:"英国", DE:"德国", FR:"法国", CA:"加拿大", AU:"澳大利亚", IN:"印度",
-        NL:"荷兰", RU:"俄罗斯", BR:"巴西", VN:"越南", MY:"马来西亚", TH:"泰国"};
+    const common = {CN:"\u4e2d\u56fd\u5927\u9646", HK:"\u4e2d\u56fd\u9999\u6e2f", TW:"\u4e2d\u56fd\u53f0\u6e7e", MO:"\u4e2d\u56fd\u6fb3\u95e8", JP:"\u65e5\u672c", SG:"\u65b0\u52a0\u5761",
+        US:"\u7f8e\u56fd", KR:"\u97e9\u56fd", GB:"\u82f1\u56fd", DE:"\u5fb7\u56fd", FR:"\u6cd5\u56fd", CA:"\u52a0\u62ff\u5927", AU:"\u6fb3\u5927\u5229\u4e9a", IN:"\u5370\u5ea6",
+        NL:"\u8377\u5170", RU:"\u4fc4\u7f57\u65af", BR:"\u5df4\u897f", VN:"\u8d8a\u5357", MY:"\u9a6c\u6765\u897f\u4e9a", TH:"\u6cf0\u56fd"};
     let names;
     if (window.Intl && Intl.DisplayNames) names = new Intl.DisplayNames(["zh-CN"], {type:"region"});
 
@@ -1223,10 +1298,10 @@
     function targets(select, target) {
         select.options.length = 0;
         const main = saved.nodes.find(item => item.id === saved.active);
-        select.add(new Option(main ? "跟随主节点 · " + label(main.outbound) : "跟随主节点", "-1"));
-        select.add(new Option("直连", "0"));
+        select.add(new Option(main ? "\u8ddf\u968f\u4e3b\u8282\u70b9 \u00b7 " + label(main.outbound) : "\u8ddf\u968f\u4e3b\u8282\u70b9", "-1"));
+        select.add(new Option("\u76f4\u8fde", "0"));
         for (const item of saved.nodes) {
-            select.add(new Option("固定 · #" + item.id + " " + label(item.outbound), item.id));
+            select.add(new Option("\u56fa\u5b9a \u00b7 #" + item.id + " " + label(item.outbound), item.id));
         }
         select.value = String(target);
     }
@@ -1234,7 +1309,7 @@
     // Only MAC exceptions are persistent. Names and DHCP leases come from ASUS.
     let bypass = new Set(), clients = new Map(), clientStatus = "";
     const deviceBatch = batchBar("device-batch", {
-        list:"devices", actions:[["enable","启用代理"], ["disable","关闭代理"]],
+        list:"devices", actions:[["enable","\u542f\u7528\u4ee3\u7406"], ["disable","\u5173\u95ed\u4ee3\u7406"]],
         run(action, ids) {
             if (setDevices(ids, action === "enable")) deviceBatch.clear();
         }
@@ -1248,14 +1323,14 @@
             else next.add(mac);
         }
         if (next.size > 64) {
-            notice("最多可关闭 64 台设备，请减少所选设备或先启用部分设备。", true);
+            notice("\u6700\u591a\u53ef\u5173\u95ed 64 \u53f0\u8bbe\u5907\uff0c\u8bf7\u51cf\u5c11\u6240\u9009\u8bbe\u5907\u6216\u5148\u542f\u7528\u90e8\u5206\u8bbe\u5907\u3002", true);
             return false;
         }
         bypass = next;
         for (const row of el("devices").children) {
             const toggle = row.querySelector('[role="switch"]');
             toggle.checked = !bypass.has(row.dataset.mac);
-            toggle.previousElementSibling.textContent = toggle.checked ? "启用" : "关闭";
+            toggle.previousElementSibling.textContent = toggle.checked ? "\u542f\u7528" : "\u5173\u95ed";
         }
         updateStrategy();
         return true;
@@ -1278,10 +1353,10 @@
         const add = el("device-add");
         add.hidden = !!hits || !mac;
         add.disabled = bypass.size >= 64;
-        let status = clientStatus || (!hits ? "暂无在线设备。" : "");
+        let status = clientStatus || (!hits ? "\u6682\u65e0\u5728\u7ebf\u8bbe\u5907\u3002" : "");
         if (!hits && query) {
-            status = "未找到设备，请检查名称、IP 或 MAC 地址。";
-            if (mac) status = add.disabled ? "已关闭 64 台设备，请先启用一台。" : "可按此 MAC 地址添加离线设备。";
+            status = "\u672a\u627e\u5230\u8bbe\u5907\uff0c\u8bf7\u68c0\u67e5\u540d\u79f0\u3001IP \u6216 MAC \u5730\u5740\u3002";
+            if (mac) status = add.disabled ? "\u5df2\u5173\u95ed 64 \u53f0\u8bbe\u5907\uff0c\u8bf7\u5148\u542f\u7528\u4e00\u53f0\u3002" : "\u53ef\u6309\u6b64 MAC \u5730\u5740\u6dfb\u52a0\u79bb\u7ebf\u8bbe\u5907\u3002";
         }
         el("device-status").textContent = status;
     }
@@ -1289,7 +1364,7 @@
     function showDevices() {
         const list = el("devices"), rows = new Map(clients);
         for (const mac of [...(saved.routing.bypass || []), ...bypass]) {
-            if (!rows.has(mac)) rows.set(mac, {name:"未检测到的设备"});
+            if (!rows.has(mac)) rows.set(mac, {name:"\u672a\u68c0\u6d4b\u5230\u7684\u8bbe\u5907"});
         }
         deviceBatch.clear();
         list.textContent = "";
@@ -1298,18 +1373,18 @@
             const label = element("label", "sb-device"), info = element("span","sb-device-info");
             const toggle = element("input"), state = element("span");
             row.dataset.mac = mac;
-            info.append(element("b", "", name), element("small", "", (ip ? ip + " · " : "") + mac));
+            info.append(element("b", "", name), element("small", "", (ip ? ip + " \u00b7 " : "") + mac));
             toggle.type = "checkbox";
             toggle.setAttribute("role", "switch");
-            toggle.setAttribute("aria-label", "代理 · " + name + " · " + mac);
+            toggle.setAttribute("aria-label", "\u4ee3\u7406 \u00b7 " + name + " \u00b7 " + mac);
             toggle.checked = !bypass.has(mac);
-            state.textContent = toggle.checked ? "启用" : "关闭";
+            state.textContent = toggle.checked ? "\u542f\u7528" : "\u5173\u95ed";
             toggle.onchange = event => {
                 event.stopPropagation();
                 if (!setDevices([mac], toggle.checked)) toggle.checked = true;
             };
             label.append(info, state, toggle);
-            row.append(deviceBatch.check(mac, name + " · " + mac), label);
+            row.append(deviceBatch.check(mac, name + " \u00b7 " + mac), label);
             list.append(row);
         }
         filterDevices();
@@ -1319,7 +1394,7 @@
         const refresh = el("device-refresh");
         if (refresh.disabled || !saved) return;
         refresh.disabled = true;
-        clientStatus = "正在读取设备…";
+        clientStatus = "\u6b63\u5728\u8bfb\u53d6\u8bbe\u5907\u2026";
         filterDevices();
         let timer = setTimeout(() => finish(), 9000);
         function finish(data) {
@@ -1328,7 +1403,7 @@
             timer = null;
             refresh.disabled = false;
             const records = data && Array.isArray(data.maclist) && data.maclist;
-            clientStatus = records ? "" : "无法刷新列表。可手动输入 MAC 地址，已保存的设置会保留。";
+            clientStatus = records ? "" : "\u65e0\u6cd5\u5237\u65b0\u5217\u8868\u3002\u53ef\u624b\u52a8\u8f93\u5165 MAC \u5730\u5740\uff0c\u5df2\u4fdd\u5b58\u7684\u8bbe\u7f6e\u4f1a\u4fdd\u7559\u3002";
             if (records) {
                 clients.clear();
                 for (const key of records) {
@@ -1337,7 +1412,7 @@
                         (item.sdn_type !== "MAINFH" && (Number(item.isGN) > 0 || Number(item.sdn_idx) > 0))) continue;
                     const mac = deviceMAC(item.mac || key);
                     if (!mac) continue;
-                    const name = String(item.nickName || "").trim() || String(item.name || "").trim() || "未知设备";
+                    const name = String(item.nickName || "").trim() || String(item.name || "").trim() || "\u672a\u77e5\u8bbe\u5907";
                     clients.set(mac, {name, ip:item.ip});
                 }
             }
@@ -1367,22 +1442,22 @@
     // into a broader rule by silently clearing its host bits.
     function destination(text) {
         const [host, prefix, ...extra] = text.trim().split("/");
-        const bad = "请输入域名、IPv4、IPv6 或 CIDR 网段，无需协议和端口。";
+        const bad = "\u8bf7\u8f93\u5165\u57df\u540d\u3001IPv4\u3001IPv6 \u6216 CIDR \u7f51\u6bb5\uff0c\u65e0\u9700\u534f\u8bae\u548c\u7aef\u53e3\u3002";
         requireValue(host && !extra.length, bad);
         let address = host, units, size;
         if (host.includes(":")) {
             requireValue(/^[a-f\d.:]+$/i.test(host), bad);
             try { address = canonicalHost(host).slice(1,-1); }
-            catch (_) { throw new Error("请检查 IPv6 地址。"); }
+            catch (_) { throw new Error("\u8bf7\u68c0\u67e5 IPv6 \u5730\u5740\u3002"); }
             const [left,right] = address.split("::");
             const a = left ? left.split(":") : [], b = right ? right.split(":") : [];
             units = [...a, ...Array(8-a.length-b.length).fill("0"), ...b].map(part => parseInt(part,16));
-            requireValue(!units.slice(0,5).every(n => !n) || units[5] !== 65535, "请使用原始 IPv4 地址。");
+            requireValue(!units.slice(0,5).every(n => !n) || units[5] !== 65535, "\u8bf7\u4f7f\u7528\u539f\u59cb IPv4 \u5730\u5740\u3002");
             size = 16;
         } else if (/^[\d.]+$/.test(host)) {
             const parts = host.split(".");
             requireValue(parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part)<256),
-                "请检查 IPv4 地址。");
+                "\u8bf7\u68c0\u67e5 IPv4 \u5730\u5740\u3002");
             units = parts.map(Number);
             size = 8;
         } else {
@@ -1397,22 +1472,22 @@
         }
         if (prefix === undefined) return address;
         const width = units.length * size, bits = Number(prefix);
-        requireValue(/^[1-9]\d{0,2}$/.test(prefix) && bits <= width, "网段前缀长度应为 1 至 " + width + "。");
+        requireValue(/^[1-9]\d{0,2}$/.test(prefix) && bits <= width, "\u7f51\u6bb5\u524d\u7f00\u957f\u5ea6\u5e94\u4e3a 1 \u81f3 " + width + "\u3002");
         requireValue(units.every((part,i) => !(part % (2 ** Math.min(size,Math.max(0,(i+1)*size-bits))))),
-            "请填写网段的起始地址，例如 192.0.2.0/24。");
+            "\u8bf7\u586b\u5199\u7f51\u6bb5\u7684\u8d77\u59cb\u5730\u5740\uff0c\u4f8b\u5982 192.0.2.0/24\u3002");
         return bits === width ? address : address + "/" + bits;
     }
 
     // A draft's values and order can change. A stable key keeps selection attached to its row.
     let draftKey = 0;
     const batchTarget = element("select");
-    batchTarget.setAttribute("aria-label", "所选地区的出口");
+    batchTarget.setAttribute("aria-label", "\u6240\u9009\u5730\u533a\u7684\u51fa\u53e3");
     const regionBatch = batchBar("rule-batch", {
-        list:"rules", extra:batchTarget, actions:[["apply","应用出口"], ["delete","移除"]],
+        list:"rules", extra:batchTarget, actions:[["apply","\u5e94\u7528\u51fa\u53e3"], ["delete","\u79fb\u9664"]],
         run:(action, ids) => editRules(true, action, ids)
     });
     const customBatch = batchBar("custom-batch", {
-        list:"custom", actions:[["direct","直连"], ["proxy","跟随主节点"], ["delete","移除"]],
+        list:"custom", actions:[["direct","\u76f4\u8fde"], ["proxy","\u8ddf\u968f\u4e3b\u8282\u70b9"], ["delete","\u79fb\u9664"]],
         run:(action, ids) => editRules(false, action, ids)
     });
 
@@ -1420,7 +1495,7 @@
         const selected = new Set(ids);
         const list = el(regional ? "rules" : "custom");
         const target = regional ? batchTarget.value : action === "proxy" ? "-1" : "0";
-        if (action === "delete" && !await confirmAction("移除规则", "确定移除所选的 " + ids.length + " 条规则？保存策略后生效。")) return;
+        if (action === "delete" && !await confirmAction("\u79fb\u9664\u89c4\u5219", "\u786e\u5b9a\u79fb\u9664\u6240\u9009\u7684 " + ids.length + " \u6761\u89c4\u5219\uff1f\u4fdd\u5b58\u7b56\u7565\u540e\u751f\u6548\u3002")) return;
         for (const row of Array.from(list.children)) {
             if (!selected.has(row.dataset.key)) continue;
             if (action === "delete") row.remove();
@@ -1445,8 +1520,8 @@
         const field = event.target, list = el("custom");
         const error = row.lastElementChild;
         try {
-            requireValue(!field.value.trim(), "请先添加一条空白规则，再粘贴多个目标。");
-            requireValue(list.children.length + lines.length - 1 <= 64, "最多可保存 64 条自定义规则，本次未添加。");
+            requireValue(!field.value.trim(), "\u8bf7\u5148\u6dfb\u52a0\u4e00\u6761\u7a7a\u767d\u89c4\u5219\uff0c\u518d\u7c98\u8d34\u591a\u4e2a\u76ee\u6807\u3002");
+            requireValue(list.children.length + lines.length - 1 <= 64, "\u6700\u591a\u53ef\u4fdd\u5b58 64 \u6761\u81ea\u5b9a\u4e49\u89c4\u5219\uff0c\u672c\u6b21\u672a\u6dfb\u52a0\u3002");
             const seen = new Set();
             for (const rule of list.querySelectorAll(".sb-field")) {
                 if (rule.value.trim()) {
@@ -1456,10 +1531,10 @@
             const values = lines.map((line, i) => {
                 try {
                     const value = destination(line);
-                    requireValue(!seen.has(value), "此目标已存在，请合并重复规则。");
+                    requireValue(!seen.has(value), "\u6b64\u76ee\u6807\u5df2\u5b58\u5728\uff0c\u8bf7\u5408\u5e76\u91cd\u590d\u89c4\u5219\u3002");
                     seen.add(value);
                     return value;
-                } catch (e) { throw new Error("第 " + (i + 1) + " 个目标无效。" + e.message); }
+                } catch (e) { throw new Error("\u7b2c " + (i + 1) + " \u4e2a\u76ee\u6807\u65e0\u6548\u3002" + e.message); }
             });
             const target = row.querySelector("select").value, next = row.nextElementSibling;
             field.value = values.shift();
@@ -1478,26 +1553,26 @@
         const field = element("input","sb-field"), select = element("select");
         field.value = value;
         field.spellcheck = false;
-        field.placeholder = "example.com 或 192.0.2.0/24";
-        field.setAttribute("aria-label","域名、IP 或 CIDR 网段");
-        select.setAttribute("aria-label","自定义出口");
-        select.add(new Option("直连","0"));
-        select.add(new Option("跟随主节点","-1"));
+        field.placeholder = "example.com \u6216 192.0.2.0/24";
+        field.setAttribute("aria-label","\u57df\u540d\u3001IP \u6216 CIDR \u7f51\u6bb5");
+        select.setAttribute("aria-label","\u81ea\u5b9a\u4e49\u51fa\u53e3");
+        select.add(new Option("\u76f4\u8fde","0"));
+        select.add(new Option("\u8ddf\u968f\u4e3b\u8282\u70b9","-1"));
         select.value = String(target);
         const actions = element("div","sb-order"), error = element("p");
         error.setAttribute("role","alert");
         error.hidden = true;
-        const check = customBatch.check(row.dataset.key, value || "自定义规则");
+        const check = customBatch.check(row.dataset.key, value || "\u81ea\u5b9a\u4e49\u89c4\u5219");
         field.onpaste = event => pasteCustom(event, row);
         field.oninput = () => {
             error.textContent = "";
             error.hidden = true;
             field.removeAttribute("aria-invalid");
-            check.setAttribute("aria-label", "选择规则 " + (field.value.trim() || "（空白）"));
+            check.setAttribute("aria-label", "\u9009\u62e9\u89c4\u5219 " + (field.value.trim() || "\uff08\u7a7a\u767d\uff09"));
             updateStrategy();
         };
-        for (const [action,title] of [["up","上移"],["down","下移"],["delete","移除"]]) {
-            const button = rowAction(action, title, "自定义规则");
+        for (const [action,title] of [["up","\u4e0a\u79fb"],["down","\u4e0b\u79fb"],["delete","\u79fb\u9664"]]) {
+            const button = rowAction(action, title, "\u81ea\u5b9a\u4e49\u89c4\u5219");
             button.onclick = () => {
                 const next = row.nextElementSibling, prev = row.previousElementSibling;
                 if (action === "delete") row.remove();
@@ -1569,13 +1644,13 @@
     }
 
     function updateStrategy(draft = routing()) {
-        el("device-count").textContent = bypass.size ? "已关闭 " + bypass.size + " 台" : "全部设备已启用";
+        el("device-count").textContent = bypass.size ? "\u5df2\u5173\u95ed " + bypass.size + " \u53f0" : "\u5168\u90e8\u8bbe\u5907\u5df2\u542f\u7528";
         const previous = saved.routing;
         const excluded = previous.bypass || [];
         routeEdits = draft.enabled !== previous.enabled || draft.fallback !== previous.fallback ||
             !sameValue(draft.rules, previous.rules) || !sameValue(draft.custom || [], previous.custom || []) ||
             bypass.size !== excluded.length || excluded.some(mac => !bypass.has(mac));
-        el("strategy-state").textContent = routeEdits ? "尚未保存" : "";
+        el("strategy-state").textContent = routeEdits ? "\u5c1a\u672a\u4fdd\u5b58" : "";
         el("route-actions").hidden = !routeEdits;
         if (routeEdits) keepFocusVisible();
         controls();
@@ -1585,22 +1660,22 @@
         const row = element("div", "sb-rule");
         row.dataset.key = String(++draftKey);
         const location = element("select", "sb-country"), destination = element("select", "sb-target");
-        location.setAttribute("aria-label", "目标 IP 地区");
-        destination.setAttribute("aria-label", "地区出口");
+        location.setAttribute("aria-label", "\u76ee\u6807 IP \u5730\u533a");
+        destination.setAttribute("aria-label", "\u5730\u533a\u51fa\u53e3");
         for (const code of saved.regions) {
             const name = regionName(code);
-            location.add(new Option(name !== code ? name + " · " + code : code, code));
+            location.add(new Option(name !== code ? name + " \u00b7 " + code : code, code));
         }
         location.value = country;
         targets(destination, target);
-        const remove = element("button", "", "移除");
+        const remove = element("button", "", "\u79fb\u9664");
         remove.type = "button";
         remove.onclick = () => {
             row.remove();
             updateRouting();
         };
         const check = regionBatch.check(row.dataset.key, location.selectedIndex < 0 ? country : location.selectedOptions[0].text);
-        location.onchange = () => check.setAttribute("aria-label", "选择地区 " + location.selectedOptions[0].text);
+        location.onchange = () => check.setAttribute("aria-label", "\u9009\u62e9\u5730\u533a " + location.selectedOptions[0].text);
         row.append(check, location, destination, remove);
         el("rules").append(row);
         return location;
@@ -1629,7 +1704,7 @@
     async function preset(target) {
         const {rules} = routing();
         if (rules.length && (rules.length !== 1 || rules[0].country !== "CN") &&
-            !await confirmAction("替换地区规则", "应用此预设会替换全部地区规则。确定继续？")) return;
+            !await confirmAction("\u66ff\u6362\u5730\u533a\u89c4\u5219", "\u5e94\u7528\u6b64\u9884\u8bbe\u4f1a\u66ff\u6362\u5168\u90e8\u5730\u533a\u89c4\u5219\u3002\u786e\u5b9a\u7ee7\u7eed\uff1f")) return;
         showRegions(true, [{country:"CN", target}], target === 0 ? -1 : 0);
     }
 
@@ -1661,7 +1736,7 @@
             const row = el("custom").children[i], field = row.querySelector(".sb-field"), error = row.lastElementChild;
             try {
                 rule.value = destination(rule.value);
-                requireValue(!seen.has(rule.value), "此目标已存在，请合并重复规则。");
+                requireValue(!seen.has(rule.value), "\u6b64\u76ee\u6807\u5df2\u5b58\u5728\uff0c\u8bf7\u5408\u5e76\u91cd\u590d\u89c4\u5219\u3002");
                 seen.add(rule.value);
                 field.removeAttribute("aria-invalid");
                 error.hidden = true;
@@ -1714,12 +1789,12 @@
         setRelay(!!item.relay);
         relay.fill(item.relay || {}, true);
         exit.fill(item.outbound || {}, true);
-        el("editing").textContent = item.id ? "编辑 · " + label(item.outbound) : "新增节点";
-        const access = saved.mode === "both" ? "同时启用手动代理和透明代理" : "使用" + modes[saved.mode];
-        el("edit-note").textContent = !saved.active ? "首个节点将成为主节点。开启服务后将" + access + "，可在接入设置中更改。" :
-            saved.active === editing ? "正在编辑主节点。代理运行时，保存会重新连接。" :
-            editing && fixedDestinations(editing).length ? "此节点已设为地区固定出口。保存后绑定保持不变。" :
-            "保存后可在节点列表设为主节点，或在流量策略中指定为地区固定出口。";
+        el("editing").textContent = item.id ? "\u7f16\u8f91 \u00b7 " + label(item.outbound) : "\u65b0\u589e\u8282\u70b9";
+        const access = saved.mode === "both" ? "\u540c\u65f6\u542f\u7528\u624b\u52a8\u4ee3\u7406\u548c\u900f\u660e\u4ee3\u7406" : "\u4f7f\u7528" + modes[saved.mode];
+        el("edit-note").textContent = !saved.active ? "\u9996\u4e2a\u8282\u70b9\u5c06\u6210\u4e3a\u4e3b\u8282\u70b9\u3002\u5f00\u542f\u670d\u52a1\u540e\u5c06" + access + "\uff0c\u53ef\u5728\u63a5\u5165\u8bbe\u7f6e\u4e2d\u66f4\u6539\u3002" :
+            saved.active === editing ? "\u6b63\u5728\u7f16\u8f91\u4e3b\u8282\u70b9\u3002\u4ee3\u7406\u8fd0\u884c\u65f6\uff0c\u4fdd\u5b58\u4f1a\u91cd\u65b0\u8fde\u63a5\u3002" :
+            editing && fixedDestinations(editing).length ? "\u6b64\u8282\u70b9\u5df2\u8bbe\u4e3a\u5730\u533a\u56fa\u5b9a\u51fa\u53e3\u3002\u4fdd\u5b58\u540e\u7ed1\u5b9a\u4fdd\u6301\u4e0d\u53d8\u3002" :
+            "\u4fdd\u5b58\u540e\u53ef\u5728\u8282\u70b9\u5217\u8868\u8bbe\u4e3a\u4e3b\u8282\u70b9\uff0c\u6216\u5728\u6d41\u91cf\u7b56\u7565\u4e2d\u6307\u5b9a\u4e3a\u5730\u533a\u56fa\u5b9a\u51fa\u53e3\u3002";
         testStatus("");
         adjust();
         baseline = snapshot();
@@ -1772,8 +1847,8 @@
             if (srvEpoch === serverEpoch && !serverBusy) showServers(data.servers);
             refresh(data);
             if (data.unreadable) notice(data.enabled ?
-                "无法读取节点配置，DNS 已暂停。可点“停用代理”暂时恢复直连，请检查 JFFS。" :
-                "无法读取节点配置，已暂时恢复 DNS 直连。请在重启前检查 JFFS。", true);
+                "\u65e0\u6cd5\u8bfb\u53d6\u8282\u70b9\u914d\u7f6e\uff0cDNS \u5df2\u6682\u505c\u3002\u53ef\u70b9\u201c\u505c\u7528\u4ee3\u7406\u201d\u6682\u65f6\u6062\u590d\u76f4\u8fde\uff0c\u8bf7\u68c0\u67e5 JFFS\u3002" :
+                "\u65e0\u6cd5\u8bfb\u53d6\u8282\u70b9\u914d\u7f6e\uff0c\u5df2\u6682\u65f6\u6062\u590d DNS \u76f4\u8fde\u3002\u8bf7\u5728\u91cd\u542f\u524d\u68c0\u67e5 JFFS\u3002", true);
             else if (data.error) notice(data.error, true);
             else if (!el("retry").hidden) {
                 // Reading status again does not retry an unacknowledged service request.
@@ -1782,7 +1857,7 @@
             }
         } catch (e) {
             if (id !== generation) return;
-            el("state").textContent = "读取失败";
+            el("state").textContent = "\u8bfb\u53d6\u5931\u8d25";
             el("state").dataset.state = "error";
             if (srvEpoch === serverEpoch && !serverBusy) serverAlert(e.message);
             if (el("notify")) el("retry").hidden = false;
@@ -1819,7 +1894,7 @@
         testStatus("",false,probe.id);
         if (probe.fromEditor && probe.id) testStatus("");
         probe = null;
-        el("test-label").textContent = "测试连接";
+        el("test-label").textContent = "\u6d4b\u8bd5\u8fde\u63a5";
         controls();
     }
 
@@ -1828,28 +1903,28 @@
         const current = probe = {id:rowId || (!edits && editing) || 0, fromEditor:!rowId};
         controls();
         const deadline = Date.now() + 16000;
-        testStatus("正在测试连接…", false, rowId);
-        el("test-label").textContent = "测试中…";
+        testStatus("\u6b63\u5728\u6d4b\u8bd5\u8fde\u63a5\u2026", false, rowId);
+        el("test-label").textContent = "\u6d4b\u8bd5\u4e2d\u2026";
         try {
             let result = await request(payload, 16000);
             const id = result.id;
             while (result.pending) {
                 if (probe !== current) return;
-                requireValue(Number.isInteger(id) && id > 0 && result.id === id, "测试编号无效，请重新测试。");
+                requireValue(Number.isInteger(id) && id > 0 && result.id === id, "\u6d4b\u8bd5\u7f16\u53f7\u65e0\u6548\uff0c\u8bf7\u91cd\u65b0\u6d4b\u8bd5\u3002");
                 await new Promise(resolve => setTimeout(resolve, 500));
                 if (probe !== current) return;
                 const remaining = deadline - Date.now();
-                requireValue(remaining > 0, "连接测试超时。");
+                requireValue(remaining > 0, "\u8fde\u63a5\u6d4b\u8bd5\u8d85\u65f6\u3002");
                 result = await request({action:"result", id}, remaining);
             }
-            requireValue(Number.isFinite(result.latency_ms) && result.latency_ms >= 0, "未能取得测试耗时。");
-            if (probe === current) testStatus("连接成功 · " + result.latency_ms + " ms", false, rowId);
+            requireValue(Number.isFinite(result.latency_ms) && result.latency_ms >= 0, "\u672a\u80fd\u53d6\u5f97\u6d4b\u8bd5\u8017\u65f6\u3002");
+            if (probe === current) testStatus("\u8fde\u63a5\u6210\u529f \u00b7 " + result.latency_ms + " ms", false, rowId);
         } catch (e) {
-            if (probe === current) testStatus(Date.now() >= deadline ? "连接测试超时。" : e.message, true, rowId);
+            if (probe === current) testStatus(Date.now() >= deadline ? "\u8fde\u63a5\u6d4b\u8bd5\u8d85\u65f6\u3002" : e.message, true, rowId);
         } finally {
             if (probe === current) {
                 probe = null;
-                el("test-label").textContent = "测试连接";
+                el("test-label").textContent = "\u6d4b\u8bd5\u8fde\u63a5";
                 controls();
             }
         }
@@ -1874,7 +1949,7 @@
             const payload = settings ? profile(action) : {action, ...options};
             if (action === "access") {
                 const port = mode() === "transparent" ? saved.port : Number(val("port"));
-                requireValue(port !== 17300 && port !== 17890, "此端口已被路由器保留，请换一个端口。");
+                requireValue(port !== 17300 && port !== 17890, "\u6b64\u7aef\u53e3\u5df2\u88ab\u8def\u7531\u5668\u4fdd\u7559\uff0c\u8bf7\u6362\u4e00\u4e2a\u7aef\u53e3\u3002");
                 Object.assign(payload, storedPayload(saved.active,"save"), {mode:mode(), port});
             }
             pending = true;
@@ -1885,23 +1960,23 @@
                 const errors = [];
                 for (const db of databases) {
                     if (el(db).hidden) continue;
-                    databaseStatus(db, "正在检查更新…");
+                    databaseStatus(db, "\u6b63\u5728\u68c0\u67e5\u66f4\u65b0\u2026");
                     try {
                         await request({action:db + "_update"});
                         updating.add(db);
                     } catch (error) {
-                        errors.push((db === "geo" ? "DB-IP · " : "DustinWin / Loyalsoldier · ") + error.message);
+                        errors.push((db === "geo" ? "DB-IP \u00b7 " : "DustinWin / Loyalsoldier \u00b7 ") + error.message);
                         databaseStatus(db, error.message, "error");
                     }
                 }
-                notice(errors.join("　"), errors.length > 0);
+                notice(errors.join("\u3000"), errors.length > 0);
                 delay = 1000;
                 return;
             }
-            notice("正在处理…");
+            notice("\u6b63\u5728\u5904\u7406\u2026");
             const result = await request(payload);
             if (action === "check") {
-                notice("配置检查通过。尚未测试节点连接。");
+                notice("\u914d\u7f6e\u68c0\u67e5\u901a\u8fc7\u3002\u5c1a\u672a\u6d4b\u8bd5\u8282\u70b9\u8fde\u63a5\u3002");
             } else {
                 pending = false;
                 if (action === "stop" && dirtyClient()) {
@@ -1927,8 +2002,8 @@
                     el("secret").value = el("relay-secret").value = "";
                     testStatus("");
                 }
-                const messages = {save:"节点已保存。", access:"接入设置已保存。", select:"已切换主节点。", delete:"节点已删除。", delete_many:"已删除所选节点。", routing:"流量策略已保存。"};
-                if (!result.notifyFailed) notice(messages[action] || "已发送服务请求。");
+                const messages = {save:"\u8282\u70b9\u5df2\u4fdd\u5b58\u3002", access:"\u63a5\u5165\u8bbe\u7f6e\u5df2\u4fdd\u5b58\u3002", select:"\u5df2\u5207\u6362\u4e3b\u8282\u70b9\u3002", delete:"\u8282\u70b9\u5df2\u5220\u9664\u3002", delete_many:"\u5df2\u5220\u9664\u6240\u9009\u8282\u70b9\u3002", routing:"\u6d41\u91cf\u7b56\u7565\u5df2\u4fdd\u5b58\u3002"};
+                if (!result.notifyFailed) notice(messages[action] || "\u5df2\u53d1\u9001\u670d\u52a1\u8bf7\u6c42\u3002");
                 await read();
                 if (result.notifyFailed) notificationWarning(result, false);
                 if (restoreSelection && saved && view === "client" && saved.active === options.id &&
@@ -2018,29 +2093,29 @@
     });
 
     const serverBatch = batchBar("srv-batch", {
-        list:"srv-list", actions:[["enable","启用"], ["disable","停用"], ["delete","删除"]],
+        list:"srv-list", actions:[["enable","\u542f\u7528"], ["disable","\u505c\u7528"], ["delete","\u5220\u9664"]],
         async run(key, keys) {
             if (!serverData || serverBusy || serverDraft || serverData.unreadable) return;
             const items = serverData.items.filter(item => keys.includes(String(item.id)));
-            if (items.length !== keys.length) return serverNotice("服务端列表已变化，请重新选择。", true);
+            if (items.length !== keys.length) return serverNotice("\u670d\u52a1\u7aef\u5217\u8868\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u9009\u62e9\u3002", true);
             const ids = items.map(item => item.id);
             if (key === "delete") {
-                if (await confirmAction("删除服务端", "确定删除所选的 " + ids.length + " 个服务端及其凭据？原有连接将中断，此操作无法撤销。"))
-                    serverSend("delete_many", {ids}, "已删除所选服务端。");
+                if (await confirmAction("\u5220\u9664\u670d\u52a1\u7aef", "\u786e\u5b9a\u5220\u9664\u6240\u9009\u7684 " + ids.length + " \u4e2a\u670d\u52a1\u7aef\u53ca\u5176\u51ed\u636e\uff1f\u539f\u6709\u8fde\u63a5\u5c06\u4e2d\u65ad\uff0c\u6b64\u64cd\u4f5c\u65e0\u6cd5\u64a4\u9500\u3002"))
+                    serverSend("delete_many", {ids}, "\u5df2\u5220\u9664\u6240\u9009\u670d\u52a1\u7aef\u3002");
                 return;
             }
             const enabled = key === "enable";
             const changed = items.filter(item => item.enabled !== enabled);
-            if (!changed.length) return serverNotice(enabled ? "所选服务端均已启用。" : "所选服务端均已停用。");
+            if (!changed.length) return serverNotice(enabled ? "\u6240\u9009\u670d\u52a1\u7aef\u5747\u5df2\u542f\u7528\u3002" : "\u6240\u9009\u670d\u52a1\u7aef\u5747\u5df2\u505c\u7528\u3002");
             const payload = {ids:changed.map(item => item.id), enabled};
             const wan = changed.filter(item => item.scope === "wan");
             if (enabled && wan.length) {
-                const ports = wan.map(item => item.name + " · " + network(item) + " " + item.port).join("\n");
-                if (!await confirmAction("开放公网入口", "确认在主 WAN IPv4 开放以下公网入口？\n" + ports +
-                    "\n持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。")) return;
+                const ports = wan.map(item => item.name + " \u00b7 " + network(item) + " " + item.port).join("\n");
+                if (!await confirmAction("\u5f00\u653e\u516c\u7f51\u5165\u53e3", "\u786e\u8ba4\u5728\u4e3b WAN IPv4 \u5f00\u653e\u4ee5\u4e0b\u516c\u7f51\u5165\u53e3\uff1f\n" + ports +
+                    "\n\u6301\u6709\u51ed\u636e\u7684\u8bbe\u5907\u53ef\u8bbf\u95ee\u6574\u4e2a\u5bb6\u5ead\u5c40\u57df\u7f51\u3001NAS\u3001\u8def\u7531\u5668\u7ba1\u7406\u5730\u5740\u548c\u516c\u7f51\u3002")) return;
                 payload.confirm_wan = true;
-            } else if (!enabled && !await confirmAction("停用服务端", "停用所选服务端将中断现有连接。确定继续？")) return;
-            serverSend("toggle_many", payload, enabled ? "已提交启用请求。" : "已提交停用请求。");
+            } else if (!enabled && !await confirmAction("\u505c\u7528\u670d\u52a1\u7aef", "\u505c\u7528\u6240\u9009\u670d\u52a1\u7aef\u5c06\u4e2d\u65ad\u73b0\u6709\u8fde\u63a5\u3002\u786e\u5b9a\u7ee7\u7eed\uff1f")) return;
+            serverSend("toggle_many", payload, enabled ? "\u5df2\u63d0\u4ea4\u542f\u7528\u8bf7\u6c42\u3002" : "\u5df2\u63d0\u4ea4\u505c\u7528\u8bf7\u6c42\u3002");
         }
     });
 
@@ -2072,7 +2147,7 @@
 
     function showServers(data) {
         if (!data) {
-            serverAlert("无法读取服务端状态，请检查固件版本。");
+            serverAlert("\u65e0\u6cd5\u8bfb\u53d6\u670d\u52a1\u7aef\u72b6\u6001\uff0c\u8bf7\u68c0\u67e5\u56fa\u4ef6\u7248\u672c\u3002");
             return;
         }
         const changed = !serverData || ["revision", "running", "failed", "applied", "wan_ready", "unreadable"]
@@ -2081,19 +2156,19 @@
         if (!serverData || data.revision !== serverData.revision) serverBatch.clear();
         serverData = data;
         serverControls();
-        serverAlert(data.unreadable ? "无法读取服务端配置，请检查 JFFS。" :
-            data.failed ? "服务端启动失败，请检查端口、接口和系统日志。" : "");
+        serverAlert(data.unreadable ? "\u65e0\u6cd5\u8bfb\u53d6\u670d\u52a1\u7aef\u914d\u7f6e\uff0c\u8bf7\u68c0\u67e5 JFFS\u3002" :
+            data.failed ? "\u670d\u52a1\u7aef\u542f\u52a8\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u7aef\u53e3\u3001\u63a5\u53e3\u548c\u7cfb\u7edf\u65e5\u5fd7\u3002" : "");
         if (!changed) return;
         const items = data.items, enabled = items.filter(item => item.enabled);
         const wan = enabled.filter(item => item.scope === "wan").length;
         const failed = data.failed || data.unreadable, running = data.running && data.applied;
         const state = srv("state");
         state.dataset.state = failed ? "error" : running ? "running" : "stopped";
-        state.textContent = data.unreadable ? "读取失败" : data.failed ? "启动失败" :
-            wan && !data.wan_ready ? (running ? "部分运行" : "等待 WAN") : running ? "运行中" : enabled.length ? "等待启动" :
-                data.running ? "正在停用" : "已停用";
-        srv("active").textContent = data.wan_ready ? "公网入口已开放" : data.unreadable ? "请检查服务端状态" :
-            wan ? "公网入口待连接" : "公网入口已关闭";
+        state.textContent = data.unreadable ? "\u8bfb\u53d6\u5931\u8d25" : data.failed ? "\u542f\u52a8\u5931\u8d25" :
+            wan && !data.wan_ready ? (running ? "\u90e8\u5206\u8fd0\u884c" : "\u7b49\u5f85 WAN") : running ? "\u8fd0\u884c\u4e2d" : enabled.length ? "\u7b49\u5f85\u542f\u52a8" :
+                data.running ? "\u6b63\u5728\u505c\u7528" : "\u5df2\u505c\u7528";
+        srv("active").textContent = data.wan_ready ? "\u516c\u7f51\u5165\u53e3\u5df2\u5f00\u653e" : data.unreadable ? "\u8bf7\u68c0\u67e5\u670d\u52a1\u7aef\u72b6\u6001" :
+            wan ? "\u516c\u7f51\u5165\u53e3\u5f85\u8fde\u63a5" : "\u516c\u7f51\u5165\u53e3\u5df2\u5173\u95ed";
         srv("count").textContent = items.length + " / 8";
         srv("empty").hidden = !!items.length || data.unreadable;
         const list = srv("list"), scroll = list.scrollTop;
@@ -2105,16 +2180,16 @@
             const info = element("div", "sb-node-info"), title = element("div", "sb-line");
             const isWAN = item.scope === "wan";
             const ready = item.enabled && running && (!isWAN || data.wan_ready);
-            const status = !item.enabled ? "已停用" : failed ? "异常" : ready ? "运行中" :
-                isWAN && !data.wan_ready ? "等待 WAN" : "等待启动";
+            const status = !item.enabled ? "\u5df2\u505c\u7528" : failed ? "\u5f02\u5e38" : ready ? "\u8fd0\u884c\u4e2d" :
+                isWAN && !data.wan_ready ? "\u7b49\u5f85 WAN" : "\u7b49\u5f85\u542f\u52a8";
             title.append(element("strong", "", item.name), element("span", isWAN ? "sb-node-id sb-wan" : "sb-node-id",
-                isWAN ? "公网" : "主局域网"), element("span", ready ? "sb-current" : "sb-node-id", status));
-            const detail = (item.host ? item.host + ":" + item.port : "等待局域网连接") + " · " + network(item);
+                isWAN ? "\u516c\u7f51" : "\u4e3b\u5c40\u57df\u7f51"), element("span", ready ? "sb-current" : "sb-node-id", status));
+            const detail = (item.host ? item.host + ":" + item.port : "\u7b49\u5f85\u5c40\u57df\u7f51\u8fde\u63a5") + " \u00b7 " + network(item);
             info.append(title, element("p", "sb-server", serverTypes[item.type]), element("p", "sb-server", detail));
             info.title = item.name + "\n" + detail;
             const actions = element("div", "sb-line sb-node-actions");
-            for (const [action, text] of [["toggle", item.enabled ? "停用" : "启用"], ["edit","编辑"],
-                ["share","分享"], ["reset","重置密钥"], ["delete","删除"]]) {
+            for (const [action, text] of [["toggle", item.enabled ? "\u505c\u7528" : "\u542f\u7528"], ["edit","\u7f16\u8f91"],
+                ["share","\u5206\u4eab"], ["reset","\u91cd\u7f6e\u5bc6\u94a5"], ["delete","\u5220\u9664"]]) {
                 const button = rowAction(action, text, item.name);
                 button.onclick = () => serverAction(action, item);
                 actions.append(button);
@@ -2133,19 +2208,19 @@
         srv("path-row").hidden = srv("path").disabled = type !== "ws";
         srv("sni").required = reality;
         srv("path").required = type === "ws";
-        srv("auth").textContent = reality ? "自动生成 UUID 和 Reality 密钥，使用 xtls-rprx-vision。握手域名应支持 TCP 443 上的 TLS 1.3。" :
-            "自动生成" + (type === "ws" ? " UUID " : "强密码") + "和自签证书。分享的客户端配置会固定证书公钥。";
+        srv("auth").textContent = reality ? "\u81ea\u52a8\u751f\u6210 UUID \u548c Reality \u5bc6\u94a5\uff0c\u4f7f\u7528 xtls-rprx-vision\u3002\u63e1\u624b\u57df\u540d\u5e94\u652f\u6301 TCP 443 \u4e0a\u7684 TLS 1.3\u3002" :
+            "\u81ea\u52a8\u751f\u6210" + (type === "ws" ? " UUID " : "\u5f3a\u5bc6\u7801") + "\u548c\u81ea\u7b7e\u8bc1\u4e66\u3002\u5206\u4eab\u7684\u5ba2\u6237\u7aef\u914d\u7f6e\u4f1a\u56fa\u5b9a\u8bc1\u4e66\u516c\u94a5\u3002";
         const lan = srv("scope").value === "lan";
         srv("warning").hidden = srv("host-row").hidden = srv("host").disabled = lan;
         srv("lan-row").hidden = !lan;
-        srv("save").textContent = srv("enable").checked ? "保存并启用" : "保存";
+        srv("save").textContent = srv("enable").checked ? "\u4fdd\u5b58\u5e76\u542f\u7528" : "\u4fdd\u5b58";
     }
 
     function editServer(item) {
         serverNotice("");
         serverDraft = {item, revision:serverData.revision};
         srv("host").value = item.scope === "wan" ? item.host : "";
-        srv("title").textContent = item.id ? "编辑服务端" : "创建服务端";
+        srv("title").textContent = item.id ? "\u7f16\u8f91\u670d\u52a1\u7aef" : "\u521b\u5efa\u670d\u52a1\u7aef";
         for (const key of ["name","type","port","scope","sni","path"]) srv(key).value = item[key] || "";
         if (!item.path) srv("path").value = "/connect";
         srv("enable").checked = !!item.enabled;
@@ -2204,8 +2279,8 @@
 
     async function confirmWAN(item, payload) {
         if (item.scope !== "wan") return true;
-        if (!await confirmAction("开放公网入口", "确认在主 WAN IPv4 开放 " + network(item) + " " + item.port + " 端口？\n" +
-            "持有凭据的设备可访问整个家庭局域网、NAS、路由器管理地址和公网。")) return false;
+        if (!await confirmAction("\u5f00\u653e\u516c\u7f51\u5165\u53e3", "\u786e\u8ba4\u5728\u4e3b WAN IPv4 \u5f00\u653e " + network(item) + " " + item.port + " \u7aef\u53e3\uff1f\n" +
+            "\u6301\u6709\u51ed\u636e\u7684\u8bbe\u5907\u53ef\u8bbf\u95ee\u6574\u4e2a\u5bb6\u5ead\u5c40\u57df\u7f51\u3001NAS\u3001\u8def\u7531\u5668\u7ba1\u7406\u5730\u5740\u548c\u516c\u7f51\u3002")) return false;
         payload.confirm_wan = true;
         return true;
     }
@@ -2216,17 +2291,17 @@
         if (action === "edit") editServer(item);
         if (action === "toggle") {
             payload.enabled = !item.enabled;
-            if (!payload.enabled || await confirmWAN(item, payload)) serverSend(action, payload, "已提交入口状态变更。");
+            if (!payload.enabled || await confirmWAN(item, payload)) serverSend(action, payload, "\u5df2\u63d0\u4ea4\u5165\u53e3\u72b6\u6001\u53d8\u66f4\u3002");
         }
-        if (action === "delete" && await confirmAction("删除服务端", "确定删除服务端“" + item.name + "”及其凭据？原有连接将中断。"))
-            serverSend(action, payload, "服务端已删除。");
-        if (action === "reset" && await confirmAction("重置凭据", "确定重置“" + item.name + "”的全部凭据？所有设备都需要重新导入配置。"))
-            serverSend(action, payload, "凭据已重置，请重新分享配置。");
+        if (action === "delete" && await confirmAction("\u5220\u9664\u670d\u52a1\u7aef", "\u786e\u5b9a\u5220\u9664\u670d\u52a1\u7aef\u201c" + item.name + "\u201d\u53ca\u5176\u51ed\u636e\uff1f\u539f\u6709\u8fde\u63a5\u5c06\u4e2d\u65ad\u3002"))
+            serverSend(action, payload, "\u670d\u52a1\u7aef\u5df2\u5220\u9664\u3002");
+        if (action === "reset" && await confirmAction("\u91cd\u7f6e\u51ed\u636e", "\u786e\u5b9a\u91cd\u7f6e\u201c" + item.name + "\u201d\u7684\u5168\u90e8\u51ed\u636e\uff1f\u6240\u6709\u8bbe\u5907\u90fd\u9700\u8981\u91cd\u65b0\u5bfc\u5165\u914d\u7f6e\u3002"))
+            serverSend(action, payload, "\u51ed\u636e\u5df2\u91cd\u7f6e\uff0c\u8bf7\u91cd\u65b0\u5206\u4eab\u914d\u7f6e\u3002");
         if (action === "share") {
             clearShare();
             draft = {server:item, id:item.id, revision:serverData.revision};
-            el("share-title").textContent = "分享服务端";
-            el("share-name").textContent = item.name + " · " + serverTypes[item.type] + (item.enabled ? "" : " · 已停用");
+            el("share-title").textContent = "\u5206\u4eab\u670d\u52a1\u7aef";
+            el("share-name").textContent = item.name + " \u00b7 " + serverTypes[item.type] + (item.enabled ? "" : " \u00b7 \u5df2\u505c\u7528");
             srv("permission").hidden = false;
             share.showModal();
         }
@@ -2239,10 +2314,10 @@
     };
     srv("cancel").onclick = endServerEdit;
     srv("stop").onclick = async () => {
-        if (!await confirmAction("停用全部入口", "确定停用全部服务端入口？所有服务端连接将中断。" +
-            (serverDraft ? "当前服务端草稿会被丢弃。" : ""))) return;
+        if (!await confirmAction("\u505c\u7528\u5168\u90e8\u5165\u53e3", "\u786e\u5b9a\u505c\u7528\u5168\u90e8\u670d\u52a1\u7aef\u5165\u53e3\uff1f\u6240\u6709\u670d\u52a1\u7aef\u8fde\u63a5\u5c06\u4e2d\u65ad\u3002" +
+            (serverDraft ? "\u5f53\u524d\u670d\u52a1\u7aef\u8349\u7a3f\u4f1a\u88ab\u4e22\u5f03\u3002" : ""))) return;
         endServerEdit();
-        serverSend("stop", {}, "已请求停用全部入口。");
+        serverSend("stop", {}, "\u5df2\u8bf7\u6c42\u505c\u7528\u5168\u90e8\u5165\u53e3\u3002");
     };
     srv("form").onchange = serverFields;
     srv("form").onsubmit = async event => {
@@ -2251,23 +2326,23 @@
         const server = {enabled:srv("enable").checked, port:Number(srv("port").value)};
         for (const key of ["name","type","scope"]) server[key] = srv(key).value.trim();
         if (server.scope === "wan") server.host = srv("host").value.trim();
-        else if (!lanAddress) return serverNotice("等待路由器获取局域网地址后再保存。", true);
+        else if (!lanAddress) return serverNotice("\u7b49\u5f85\u8def\u7531\u5668\u83b7\u53d6\u5c40\u57df\u7f51\u5730\u5740\u540e\u518d\u4fdd\u5b58\u3002", true);
         if (server.type === "ws") server.path = srv("path").value.trim();
         if (server.type === "reality") server.sni = srv("sni").value.trim();
         if (!server.name || new TextEncoder().encode(server.name).length > 64)
-            return serverNotice("请输入名称，最多 64 个 UTF-8 字节。", true);
+            return serverNotice("\u8bf7\u8f93\u5165\u540d\u79f0\uff0c\u6700\u591a 64 \u4e2a UTF-8 \u5b57\u8282\u3002", true);
         if (server.scope === "wan" && (!server.host || !/^[a-zA-Z0-9.-]+$/.test(server.host)))
-            return serverNotice("请填写分享域名或 IPv4 地址，无需协议或端口。", true);
+            return serverNotice("\u8bf7\u586b\u5199\u5206\u4eab\u57df\u540d\u6216 IPv4 \u5730\u5740\uff0c\u65e0\u9700\u534f\u8bae\u6216\u7aef\u53e3\u3002", true);
         if (server.type === "ws" && !/^\/[A-Za-z0-9/_.~-]*$/.test(server.path))
-            return serverNotice("路径必须以 / 开头，仅支持英文字母、数字和 / _ . ~ -。", true);
+            return serverNotice("\u8def\u5f84\u5fc5\u987b\u4ee5 / \u5f00\u5934\uff0c\u4ec5\u652f\u6301\u82f1\u6587\u5b57\u6bcd\u3001\u6570\u5b57\u548c / _ . ~ -\u3002", true);
         if (server.type === "reality" && !/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(server.sni))
-            return serverNotice("请填写支持 TLS 1.3 的公网握手域名。", true);
+            return serverNotice("\u8bf7\u586b\u5199\u652f\u6301 TLS 1.3 \u7684\u516c\u7f51\u63e1\u624b\u57df\u540d\u3002", true);
         if (server.sni && server.host && server.sni.toLowerCase() === server.host.toLowerCase())
-            return serverNotice("握手域名必须与分享地址不同。", true);
+            return serverNotice("\u63e1\u624b\u57df\u540d\u5fc5\u987b\u4e0e\u5206\u4eab\u5730\u5740\u4e0d\u540c\u3002", true);
         const payload = {id:item.id, server};
         if (item.id && (server.type !== item.type || server.scope !== item.scope || (server.scope === "wan" && server.host !== item.host)) &&
-            !await confirmAction("重置凭据", "更换协议、监听范围或公网分享地址会重置凭据，所有设备都需重新导入配置。确定继续？")) return;
-        if (!server.enabled || await confirmWAN(server, payload)) serverSend("save", payload, "服务端已保存。请通过“分享”获取客户端配置。");
+            !await confirmAction("\u91cd\u7f6e\u51ed\u636e", "\u66f4\u6362\u534f\u8bae\u3001\u76d1\u542c\u8303\u56f4\u6216\u516c\u7f51\u5206\u4eab\u5730\u5740\u4f1a\u91cd\u7f6e\u51ed\u636e\uff0c\u6240\u6709\u8bbe\u5907\u90fd\u9700\u91cd\u65b0\u5bfc\u5165\u914d\u7f6e\u3002\u786e\u5b9a\u7ee7\u7eed\uff1f")) return;
+        if (!server.enabled || await confirmWAN(server, payload)) serverSend("save", payload, "\u670d\u52a1\u7aef\u5df2\u4fdd\u5b58\u3002\u8bf7\u901a\u8fc7\u201c\u5206\u4eab\u201d\u83b7\u53d6\u5ba2\u6237\u7aef\u914d\u7f6e\u3002");
     };
 
     // Parse locally. Never send a subscription URL, full config, or raw link to the router.
@@ -2277,12 +2352,12 @@
     }
 
     function fields(obj, keys) {
-        requireValue(obj && typeof obj === "object" && !Array.isArray(obj), "节点格式错误。");
+        requireValue(obj && typeof obj === "object" && !Array.isArray(obj), "\u8282\u70b9\u683c\u5f0f\u9519\u8bef\u3002");
         const allowed = keys.split(" ");
         for (const k of Object.keys(obj)) {
-            requireValue(k && allowed.includes(k) && obj[k] != null, "包含不支持的选项，请检查配置。");
+            requireValue(k && allowed.includes(k) && obj[k] != null, "\u5305\u542b\u4e0d\u652f\u6301\u7684\u9009\u9879\uff0c\u8bf7\u68c0\u67e5\u914d\u7f6e\u3002");
             if (typeof obj[k] === "string") {
-                requireValue(!/[\x00-\x1f\x7f]/.test(obj[k]), "节点字段中包含控制字符。");
+                requireValue(!/[\x00-\x1f\x7f]/.test(obj[k]), "\u8282\u70b9\u5b57\u6bb5\u4e2d\u5305\u542b\u63a7\u5236\u5b57\u7b26\u3002");
             }
         }
     }
@@ -2299,7 +2374,7 @@
             else if (match[1]) {
                 const key = JSON.parse(match[0].slice(0, -match[1].length));
                 const names = stack[stack.length - 1];
-                requireValue(!names.has(key), "节点 JSON 中有重复字段。");
+                requireValue(!names.has(key), "\u8282\u70b9 JSON \u4e2d\u6709\u91cd\u590d\u5b57\u6bb5\u3002");
                 names.add(key);
             }
         }
@@ -2334,16 +2409,16 @@
     }
 
     function applyLinkExtras(o, encoded) {
-        requireValue(/^[a-z0-9_-]+$/i.test(encoded), "分享链接中的扩展参数格式有误。");
+        requireValue(/^[a-z0-9_-]+$/i.test(encoded), "\u5206\u4eab\u94fe\u63a5\u4e2d\u7684\u6269\u5c55\u53c2\u6570\u683c\u5f0f\u6709\u8bef\u3002");
         const extra = nodeJSON(base64(encoded));
         fields(extra, "tls network " + (o.type === "vless" ? "transport multiplex" : "obfs " + hyExtras));
         for (const [key, names] of [["tls", tlsExtras], ["transport", transportExtras], ["obfs", obfsExtras]]) {
             if (!(key in extra)) continue;
             fields(extra[key], names);
-            requireValue(o[key] && Object.keys(extra[key]).length, "扩展参数与链接中的协议或传输方式不符。");
+            requireValue(o[key] && Object.keys(extra[key]).length, "\u6269\u5c55\u53c2\u6570\u4e0e\u94fe\u63a5\u4e2d\u7684\u534f\u8bae\u6216\u4f20\u8f93\u65b9\u5f0f\u4e0d\u7b26\u3002");
             if (key === "transport" && extra[key].headers && o[key].headers) {
                 requireValue(typeof extra[key].headers === "object" && !Array.isArray(extra[key].headers) &&
-                    !Object.keys(extra[key].headers).some(k => k.toLowerCase() === "host"), "分享链接中有重复的 Host。");
+                    !Object.keys(extra[key].headers).some(k => k.toLowerCase() === "host"), "\u5206\u4eab\u94fe\u63a5\u4e2d\u6709\u91cd\u590d\u7684 Host\u3002");
                 extra[key].headers = {...extra[key].headers, ...o[key].headers};
             }
             Object.assign(o[key], extra[key]);
@@ -2358,9 +2433,9 @@
             tcp:"", ws:"path host ed eh", http:"path host method", httpupgrade:"path host",
             grpc:"serviceName mode", quic:"quicSecurity key"
         };
-        requireValue(Object.prototype.hasOwnProperty.call(options, type), "不支持此传输方式。");
+        requireValue(Object.prototype.hasOwnProperty.call(options, type), "\u4e0d\u652f\u6301\u6b64\u4f20\u8f93\u65b9\u5f0f\u3002");
         for (const key of "path host ed eh method serviceName mode quicSecurity key".split(" ")) {
-            requireValue(!(key in q) || options[type].split(" ").includes(key), "传输参数与传输方式不符。");
+            requireValue(!(key in q) || options[type].split(" ").includes(key), "\u4f20\u8f93\u53c2\u6570\u4e0e\u4f20\u8f93\u65b9\u5f0f\u4e0d\u7b26\u3002");
         }
         if (type === "tcp") return;
         const tr = o.transport = {type};
@@ -2373,12 +2448,12 @@
         if ("serviceName" in q) tr.service_name = q.serviceName;
         if ("ed" in q) tr.max_early_data = linkNumber(q.ed);
         if ("eh" in q) tr.early_data_header_name = q.eh;
-        requireValue(!q.mode || q.mode === "gun", "不支持此 gRPC 模式。");
-        requireValue((!q.quicSecurity || q.quicSecurity === "none") && !q.key, "QUIC 不支持额外加密。");
+        requireValue(!q.mode || q.mode === "gun", "\u4e0d\u652f\u6301\u6b64 gRPC \u6a21\u5f0f\u3002");
+        requireValue((!q.quicSecurity || q.quicSecurity === "none") && !q.key, "QUIC \u4e0d\u652f\u6301\u989d\u5916\u52a0\u5bc6\u3002");
     }
 
     function linkNumber(value) {
-        requireValue(/^\d+$/.test(value) && Number.isSafeInteger(Number(value)), "请检查链接中的数值。");
+        requireValue(/^\d+$/.test(value) && Number.isSafeInteger(Number(value)), "\u8bf7\u68c0\u67e5\u94fe\u63a5\u4e2d\u7684\u6570\u503c\u3002");
         return Number(value);
     }
 
@@ -2387,7 +2462,7 @@
         if ("mport" in q) {
             o.server_ports = q.mport.split(",").map(part => {
                 const match = /^(\d{1,5})(?:[:-](\d{1,5}))?$/.exec(part);
-                requireValue(match, "请检查 Hysteria 2 跳跃端口。");
+                requireValue(match, "\u8bf7\u68c0\u67e5 Hysteria 2 \u8df3\u8dc3\u7aef\u53e3\u3002");
                 return match[1] + ":" + (match[2] || match[1]);
             });
         }
@@ -2399,7 +2474,7 @@
     function vmessLink(text) {
         const v = JSON.parse(base64(text.slice(8)));
         fields(v, "v ps add port id aid scy net type host path tls sni alpn fp");
-        requireValue(!v.type || v.type === "none", "不支持此 VMess 伪装方式。");
+        requireValue(!v.type || v.type === "none", "\u4e0d\u652f\u6301\u6b64 VMess \u4f2a\u88c5\u65b9\u5f0f\u3002");
         return linkedNode({
             type:"vmess", tag:v.ps || "", server:v.add, server_port:Number(v.port),
             uuid:v.id, alter_id:Number(v.aid || 0), security:v.scy || "auto"
@@ -2408,33 +2483,33 @@
 
     class NeedCertificate extends Error {
         constructor(pem) {
-            super("请提供链接对应的公开证书，或改用通用链接。");
+            super("\u8bf7\u63d0\u4f9b\u94fe\u63a5\u5bf9\u5e94\u7684\u516c\u5f00\u8bc1\u4e66\uff0c\u6216\u6539\u7528\u901a\u7528\u94fe\u63a5\u3002");
             this.pem = pem;
         }
     }
 
     function linkedNode(o, q, proof, pem) {
         const security = q.security || (tlsOnly(o.type) ? "tls" : "none");
-        requireValue(["tls", "none", "reality"].includes(security) && (!tlsOnly(o.type) || security === "tls"), "不支持此连接安全选项。");
-        requireValue(security === "reality" || !(q.pbk || q.sid), "Reality 参数与安全设置不符。");
-        requireValue(security !== "none" || !(q.sni || q.alpn || q.fp), "请明确指定 TLS 或 Reality。");
+        requireValue(["tls", "none", "reality"].includes(security) && (!tlsOnly(o.type) || security === "tls"), "\u4e0d\u652f\u6301\u6b64\u8fde\u63a5\u5b89\u5168\u9009\u9879\u3002");
+        requireValue(security === "reality" || !(q.pbk || q.sid), "Reality \u53c2\u6570\u4e0e\u5b89\u5168\u8bbe\u7f6e\u4e0d\u7b26\u3002");
+        requireValue(security !== "none" || !(q.sni || q.alpn || q.fp), "\u8bf7\u660e\u786e\u6307\u5b9a TLS \u6216 Reality\u3002");
         if ("pinSHA256" in q || "pcs" in q || "bt10spki" in q || pem !== undefined) {
             requireValue(security === "tls" && ["vless","hysteria2"].includes(o.type) &&
-                (!("bt10spki" in q) || q.bt10spki), "请检查证书校验参数。");
+                (!("bt10spki" in q) || q.bt10spki), "\u8bf7\u68c0\u67e5\u8bc1\u4e66\u6821\u9a8c\u53c2\u6570\u3002");
             for (const key of ["pinSHA256", "pcs"]) {
                 if (!(key in q)) continue;
                 const value = q[key];
-                requireValue(validFingerprint(value) || /^[0-9a-f]{64}$/i.test(value), "请检查证书 SHA-256 指纹。");
+                requireValue(validFingerprint(value) || /^[0-9a-f]{64}$/i.test(value), "\u8bf7\u68c0\u67e5\u8bc1\u4e66 SHA-256 \u6307\u7eb9\u3002");
                 const hash = value.toUpperCase().replace(/:/g, "").match(/../g).join(":");
-                requireValue(!o.bt10_cert_sha256 || o.bt10_cert_sha256 === hash, "链接中的证书指纹不一致。");
+                requireValue(!o.bt10_cert_sha256 || o.bt10_cert_sha256 === hash, "\u94fe\u63a5\u4e2d\u7684\u8bc1\u4e66\u6307\u7eb9\u4e0d\u4e00\u81f4\u3002");
                 o.bt10_cert_sha256 = hash;
             }
             if (!q.bt10spki || pem !== undefined) {
                 requireValue(o.bt10_cert_sha256 && (pem === undefined || pem),
-                    "缺少完整的证书或证书 SHA-256 指纹。");
+                    "\u7f3a\u5c11\u5b8c\u6574\u7684\u8bc1\u4e66\u6216\u8bc1\u4e66 SHA-256 \u6307\u7eb9\u3002");
                 if (!proof) throw new NeedCertificate(pem);
                 requireValue(proof.fingerprint === o.bt10_cert_sha256 && (!q.bt10spki || proof.pin === q.bt10spki),
-                    "公开证书与链接中的指纹或公钥不匹配。");
+                    "\u516c\u5f00\u8bc1\u4e66\u4e0e\u94fe\u63a5\u4e2d\u7684\u6307\u7eb9\u6216\u516c\u94a5\u4e0d\u5339\u914d\u3002");
                 q.bt10spki = proof.pin;
             }
         }
@@ -2443,7 +2518,7 @@
             if (q.sni) tls.server_name = q.sni;
             if (q.bt10spki) tls.certificate_public_key_sha256 = [q.bt10spki];
             if (q.alpn) {
-                requireValue(!/[^\x20-\x7e]/.test(q.alpn), "ALPN 仅支持可见 ASCII 字符。");
+                requireValue(!/[^\x20-\x7e]/.test(q.alpn), "ALPN \u4ec5\u652f\u6301\u53ef\u89c1 ASCII \u5b57\u7b26\u3002");
                 tls.alpn = q.alpn.split(",").map(a => a.trim());
             }
             if (q.fp || security === "reality") tls.utls = {enabled:true, fingerprint:q.fp || "chrome"};
@@ -2569,7 +2644,7 @@
 
     function shadowAddress(encoded) {
         const data = decodeURIComponent(encoded);
-        const invalid = "小火箭链接中的 UUID、地址或端口无效。";
+        const invalid = "\u5c0f\u706b\u7bad\u94fe\u63a5\u4e2d\u7684 UUID\u3001\u5730\u5740\u6216\u7aef\u53e3\u65e0\u6548\u3002";
         requireValue(data.length <= 512 && /^[a-z0-9+/_-]+={0,2}$/i.test(data), invalid);
         const address = base64(data);
         requireValue(encode64(address, true) === data.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), invalid);
@@ -2582,10 +2657,10 @@
 
     function shadowOptions(o, q) {
         const notes = [];
-        const duplicate = "小火箭链接中有重复或冲突的参数。";
+        const duplicate = "\u5c0f\u706b\u7bad\u94fe\u63a5\u4e2d\u6709\u91cd\u590d\u6216\u51b2\u7a81\u7684\u53c2\u6570\u3002";
         requireValue(!("bt10" in q), duplicate);
         for (const flag of ["tls", "udp", "mux", "h2"])
-            requireValue(!(flag in q) || /^[01]$/.test(q[flag]), "请检查小火箭链接的开关参数。");
+            requireValue(!(flag in q) || /^[01]$/.test(q[flag]), "\u8bf7\u68c0\u67e5\u5c0f\u706b\u7bad\u94fe\u63a5\u7684\u5f00\u5173\u53c2\u6570\u3002");
         if ("remarks" in q) {
             requireValue(!o.tag || q.remarks === o.tag, duplicate);
             o.tag = q.remarks;
@@ -2601,26 +2676,26 @@
         }
         if (q.fp) {
             if (/^chrome\d{1,3}$/i.test(q.fp)) {
-                notes.push(q.fp + " 使用内核自带的 Chrome 指纹，版本可能不同。");
+                notes.push(q.fp + " \u4f7f\u7528\u5185\u6838\u81ea\u5e26\u7684 Chrome \u6307\u7eb9\uff0c\u7248\u672c\u53ef\u80fd\u4e0d\u540c\u3002");
                 q.fp = "chrome";
             } else q.fp = q.fp.toLowerCase();
         }
         if (q.h2 === "1" && !("alpn" in q)) {
-            requireValue(q.type !== "quic", "QUIC 不支持 HTTP/2，请检查链接中的 h2 开关。");
+            requireValue(q.type !== "quic", "QUIC \u4e0d\u652f\u6301 HTTP/2\uff0c\u8bf7\u68c0\u67e5\u94fe\u63a5\u4e2d\u7684 h2 \u5f00\u5173\u3002");
             // HTTP Upgrade and WebSocket start with an HTTP/1.1 handshake.
             // Advertising h2 here can make a working node fail to connect.
             const upgrade = q.type === "httpupgrade" || q.type === "ws";
-            if (upgrade) notes.push("升级握手使用 HTTP/1.1，已忽略 h2 开关。");
+            if (upgrade) notes.push("\u5347\u7ea7\u63e1\u624b\u4f7f\u7528 HTTP/1.1\uff0c\u5df2\u5ffd\u7565 h2 \u5f00\u5173\u3002");
             if (q.security === "tls" || q.security === "reality")
                 q.alpn = upgrade ? "http/1.1" : q.type === "grpc" ? "h2" : "h2,http/1.1";
         }
         if (q.udp === "0") o.network = "tcp"; // Default includes TCP and UDP.
         if (q.mux === "1") {
             o.multiplex = {enabled:true, protocol:"h2mux"};
-            notes.push("多路复用采用 h2mux，请确认服务端支持。");
+            notes.push("\u591a\u8def\u590d\u7528\u91c7\u7528 h2mux\uff0c\u8bf7\u786e\u8ba4\u670d\u52a1\u7aef\u652f\u6301\u3002");
         }
         for (const key of ["remarks", "obfs", "tls", "udp", "mux", "h2"]) delete q[key];
-        if (notes.length) importNotes.set(o, "小火箭导入提示 · " + notes.join(""));
+        if (notes.length) importNotes.set(o, "\u5c0f\u706b\u7bad\u5bfc\u5165\u63d0\u793a \u00b7 " + notes.join(""));
     }
 
     function shareLink(text, proof) {
@@ -2635,13 +2710,13 @@
                 return prefix + first;
             });
         // URL strips tabs and line breaks, potentially turning a second credential into a display name.
-        requireValue(!/[\x00-\x1f\x7f]| -> |:\/\/.*:\/\//.test(text), "请一次导入一个节点。");
+        requireValue(!/[\x00-\x1f\x7f]| -> |:\/\/.*:\/\//.test(text), "\u8bf7\u4e00\u6b21\u5bfc\u5165\u4e00\u4e2a\u8282\u70b9\u3002");
         if (text.startsWith("vmess://")) return vmessLink(text);
         if (text.startsWith("ss://") && !text.split("#")[0].includes("@")) {
             const [encoded, tag] = text.slice(5).split("#");
             const data = base64(encoded);
             const split = data.lastIndexOf("@");
-            requireValue(split > 0, "无法解析 Shadowsocks 链接。");
+            requireValue(split > 0, "\u65e0\u6cd5\u89e3\u6790 Shadowsocks \u94fe\u63a5\u3002");
             text = "ss://" + encodeURIComponent(data.slice(0, split)) + data.slice(split) + "#" + (tag || "");
         }
         const shadow = /^vless:\/\/([^?#@]+)([?#].*)?$/i.exec(text);
@@ -2654,7 +2729,7 @@
             proto === "socks5" ? "socks" : proto === "https" ? "http" : proto;
         requireValue(["vless", "trojan", "hysteria2", "shadowsocks", "socks", "http"].includes(type) &&
             (!url.pathname || url.pathname === "/") && (url.port || type === "hysteria2"),
-            "请提供带端口的单个节点链接，不支持订阅网址。");
+            "\u8bf7\u63d0\u4f9b\u5e26\u7aef\u53e3\u7684\u5355\u4e2a\u8282\u70b9\u94fe\u63a5\uff0c\u4e0d\u652f\u6301\u8ba2\u9605\u7f51\u5740\u3002");
         const o = {type:type, server:url.hostname.replace(/^\[|\]$/g, ""),
             server_port:Number(url.port || 443), tag:decodeURIComponent(url.hash.slice(1))};
         let user = decodeURIComponent(url.username);
@@ -2663,17 +2738,17 @@
             // v2rayN and v2rayNG use base64url(user:password) under socks://.
             const auth = base64(user);
             const split = auth.indexOf(":");
-            requireValue(split > 0 || auth === ":", "无法解析 SOCKS5 凭据。");
+            requireValue(split > 0 || auth === ":", "\u65e0\u6cd5\u89e3\u6790 SOCKS5 \u51ed\u636e\u3002");
             user = auth.slice(0, split);
             password = auth.slice(split + 1);
         }
         const q = Object.create(null);
         for (const [k, v] of url.searchParams) {
-            requireValue(q[k] === undefined, "分享链接中有重复参数。");
+            requireValue(q[k] === undefined, "\u5206\u4eab\u94fe\u63a5\u4e2d\u6709\u91cd\u590d\u53c2\u6570\u3002");
             q[k] = v;
         }
         if (ranges) {
-            requireValue(!("mport" in q), "分享链接中有重复的跳跃端口。");
+            requireValue(!("mport" in q), "\u5206\u4eab\u94fe\u63a5\u4e2d\u6709\u91cd\u590d\u7684\u8df3\u8dc3\u7aef\u53e3\u3002");
             q.mport = ranges;
         }
         // Normalize equivalent names, never let an alias override an explicit value.
@@ -2685,7 +2760,7 @@
                 ["hop_interval","hop-interval"], ["hopInterval","hop-interval"],
                 ["up_mbps","upmbps"], ["down_mbps","downmbps"], ["allowInsecure","insecure"]]) {
             if (!(alias in q)) continue;
-            requireValue(!(key in q), "分享链接中有重复参数。");
+            requireValue(!(key in q), "\u5206\u4eab\u94fe\u63a5\u4e2d\u6709\u91cd\u590d\u53c2\u6570\u3002");
             q[key] = q[alias];
             delete q[alias];
         }
@@ -2700,7 +2775,7 @@
             fields(q, common + " type encryption flow fp pbk sid host path headerType method ed eh serviceName mode " +
                 "packetEncoding quicSecurity key tfo");
             if ("tfo" in q) {
-                requireValue(/^[01]$/.test(q.tfo), "请检查 TCP 快速打开参数。");
+                requireValue(/^[01]$/.test(q.tfo), "\u8bf7\u68c0\u67e5 TCP \u5feb\u901f\u6253\u5f00\u53c2\u6570\u3002");
                 o.tcp_fast_open = q.tfo === "1";
             }
         } else if (type === "hysteria2") {
@@ -2711,12 +2786,12 @@
         }
         requireValue((!q.encryption || q.encryption === "none") && (!q.headerType || q.headerType === "none")
             && (!("insecure" in q) || q.insecure === "0" || q.insecure === "false"),
-            "不支持此加密选项或跳过证书验证。");
+            "\u4e0d\u652f\u6301\u6b64\u52a0\u5bc6\u9009\u9879\u6216\u8df3\u8fc7\u8bc1\u4e66\u9a8c\u8bc1\u3002");
         if (type === "shadowsocks") {
             const credentials = url.password ? user + ":" + decodeURIComponent(url.password) :
                 user.includes(":") ? user : base64(user);
             const i = credentials.indexOf(":");
-            requireValue(i > 0, "无法解析 Shadowsocks 凭据。");
+            requireValue(i > 0, "\u65e0\u6cd5\u89e3\u6790 Shadowsocks \u51ed\u636e\u3002");
             o.method = credentials.slice(0, i);
             o.password = credentials.slice(i + 1);
         } else if (optionalAuth(type)) {
@@ -2724,17 +2799,17 @@
             if (user) o.username = user;
             if (password) o.password = password;
             if (proto === "https") {
-                requireValue(!q.security || q.security === "tls", "HTTPS 代理必须启用 TLS。");
+                requireValue(!q.security || q.security === "tls", "HTTPS \u4ee3\u7406\u5fc5\u987b\u542f\u7528 TLS\u3002");
                 q.security = "tls";
             }
         } else if (type === "hysteria2") {
             // Preserve the separator even for a userpass with an empty password.
             const auth = text.slice(text.indexOf("://") + 3).split(/[/?#]/)[0];
-            requireValue(auth.includes("@"), "缺少 Hysteria 2 密码。");
+            requireValue(auth.includes("@"), "\u7f3a\u5c11 Hysteria 2 \u5bc6\u7801\u3002");
             o.password = decodeURIComponent(auth.slice(0, auth.lastIndexOf("@")));
         } else {
             requireValue(!url.password && !(type === "vless" && /^vless:\/\/[^@]*:/i.test(text.split("@")[0])),
-                "凭据中的特殊字符需要 URL 编码。");
+                "\u51ed\u636e\u4e2d\u7684\u7279\u6b8a\u5b57\u7b26\u9700\u8981 URL \u7f16\u7801\u3002");
             o[type === "vless" ? "uuid" : "password"] = user;
         }
         return linkedNode(o, q, proof, pem);
@@ -2759,21 +2834,21 @@
                 [[n.server_port, n.server_port]];
             const peer = ranges(via);
             requireValue(!ranges(outbound).some(([lo, hi]) => peer.some(([left, right]) => lo <= right && left <= hi)),
-                "出口和中转地址相同，端口或跳跃范围重叠。");
+                "\u51fa\u53e3\u548c\u4e2d\u8f6c\u5730\u5740\u76f8\u540c\uff0c\u7aef\u53e3\u6216\u8df3\u8dc3\u8303\u56f4\u91cd\u53e0\u3002");
         }
         const quic = outbound.type === "hysteria2" || (outbound.transport && outbound.transport.type === "quic");
         const network = quic ? "udp" : "tcp";
         requireValue(!(quic && via.type === "http") && (!via.network || [].concat(via.network).includes(network)),
-            "此出口需要支持 " + network.toUpperCase() + " 的中转节点。");
+            "\u6b64\u51fa\u53e3\u9700\u8981\u652f\u6301 " + network.toUpperCase() + " \u7684\u4e2d\u8f6c\u8282\u70b9\u3002");
     }
 
     function importNode(text, proof) {
-        requireValue(text.length > 0 && text.length <= (text.startsWith("{") ? 24576 : 131072), "请检查节点长度。");
+        requireValue(text.length > 0 && text.length <= (text.startsWith("{") ? 24576 : 131072), "\u8bf7\u68c0\u67e5\u8282\u70b9\u957f\u5ea6\u3002");
         if (text.startsWith("{")) return importedNode(nodeJSON(text));
-        requireValue(!/[\x00-\x1f\x7f]/.test(text), "请逐条导入节点，双跳请使用完整双跳链接。");
+        requireValue(!/[\x00-\x1f\x7f]/.test(text), "\u8bf7\u9010\u6761\u5bfc\u5165\u8282\u70b9\uff0c\u53cc\u8df3\u8bf7\u4f7f\u7528\u5b8c\u6574\u53cc\u8df3\u94fe\u63a5\u3002");
         if (text.includes(" -> ")) {
             const parts = text.split(" -> ");
-            requireValue(parts.length === 2 && parts.every(s => /^\S+:\/\/\S+$/.test(s)), "请检查双跳链接。");
+            requireValue(parts.length === 2 && parts.every(s => /^\S+:\/\/\S+$/.test(s)), "\u8bf7\u68c0\u67e5\u53cc\u8df3\u94fe\u63a5\u3002");
             text = "bt10://chain?" + new URLSearchParams({v:"1", outbound:parts[0], relay:parts[1]});
         }
         if (text.startsWith("bt10://")) {
@@ -2782,13 +2857,13 @@
             const params = url.searchParams;
             requireValue(importer === exit && text.startsWith("bt10://chain?") && !url.hash &&
                 Array.from(params).length === 3 && params.get("v") === "1" &&
-                params.get("outbound") && params.get("relay"), "请从出口节点导入完整的双跳链接。");
+                params.get("outbound") && params.get("relay"), "\u8bf7\u4ece\u51fa\u53e3\u8282\u70b9\u5bfc\u5165\u5b8c\u6574\u7684\u53cc\u8df3\u94fe\u63a5\u3002");
             // Only two ordinary proxy URIs. No nested profiles, rules, or server-side fetches.
             function hop(name) {
                 try {
                     return importedLink(params.get(name));
                 } catch (e) {
-                    if (e instanceof NeedCertificate) throw new Error("请分别导入带证书的节点，或使用完整双跳链接。");
+                    if (e instanceof NeedCertificate) throw new Error("\u8bf7\u5206\u522b\u5bfc\u5165\u5e26\u8bc1\u4e66\u7684\u8282\u70b9\uff0c\u6216\u4f7f\u7528\u5b8c\u6574\u53cc\u8df3\u94fe\u63a5\u3002");
                     throw e;
                 }
             }
@@ -2801,12 +2876,12 @@
     }
 
     function importedLink(text, proof) {
-        requireValue(/^(?:vless|hy2|hysteria2):\/\//i.test(text), "仅支持导入 VLESS 或 Hysteria 2 节点。");
+        requireValue(/^(?:vless|hy2|hysteria2):\/\//i.test(text), "\u4ec5\u652f\u6301\u5bfc\u5165 VLESS \u6216 Hysteria 2 \u8282\u70b9\u3002");
         return importedNode(shareLink(text, proof));
     }
 
     function importedNode(o) {
-        requireValue(o && ["vless", "hysteria2"].includes(o.type), "仅支持导入 VLESS 或 Hysteria 2 节点。");
+        requireValue(o && ["vless", "hysteria2"].includes(o.type), "\u4ec5\u652f\u6301\u5bfc\u5165 VLESS \u6216 Hysteria 2 \u8282\u70b9\u3002");
         // sing-box accepts a scalar for Listable values. Normalize the editor's
         // representation only on import, never modify an existing saved node.
         function asList(obj, names) {
@@ -2843,18 +2918,18 @@
     function nodeNumbers(o, names, min, max) {
         for (const k of names.split(" ")) {
             requireValue(!(k in o) || (Number.isInteger(o[k]) && o[k] >= min && o[k] <= max),
-                "请检查 " + k + "，范围为 " + min + " 至 " + max + "。");
+                "\u8bf7\u68c0\u67e5 " + k + "\uff0c\u8303\u56f4\u4e3a " + min + " \u81f3 " + max + "\u3002");
         }
     }
 
     function nodeFlags(o, names) {
-        for (const k of names.split(" ")) requireValue(!(k in o) || typeof o[k] === "boolean", k + " 必须为布尔值。");
+        for (const k of names.split(" ")) requireValue(!(k in o) || typeof o[k] === "boolean", k + " \u5fc5\u987b\u4e3a\u5e03\u5c14\u503c\u3002");
     }
 
     function durationMS(value) {
         const parts = typeof value === "string" && /^([1-9][0-9]*)(ms|s|m|h)$/.exec(value);
         const ms = parts && Number(parts[1]) * ({ms:1, s:1000, m:60000, h:3600000})[parts[2]];
-        requireValue(Number.isSafeInteger(ms) && Number(parts[1]) <= 2147483647 && ms <= 9223372036854, "时长须为正整数和单位 ms、s、m 或 h。");
+        requireValue(Number.isSafeInteger(ms) && Number(parts[1]) <= 2147483647 && ms <= 9223372036854, "\u65f6\u957f\u987b\u4e3a\u6b63\u6574\u6570\u548c\u5355\u4f4d ms\u3001s\u3001m \u6216 h\u3002");
         return ms;
     }
 
@@ -2872,17 +2947,17 @@
             httpupgrade:"host path headers", grpc:"service_name idle_timeout ping_timeout permit_without_stream", quic:""
         };
         const token = s => nodeString(s, 128) && /^[!#$%&'*+.^_`|~a-z0-9-]+$/i.test(s);
-        requireValue(typeof tr.type === "string" && Object.prototype.hasOwnProperty.call(names, tr.type), "不支持此传输方式。");
+        requireValue(typeof tr.type === "string" && Object.prototype.hasOwnProperty.call(names, tr.type), "\u4e0d\u652f\u6301\u6b64\u4f20\u8f93\u65b9\u5f0f\u3002");
         fields(tr, "type " + names[tr.type]);
         for (const key of ["path", "service_name"]) {
-            if (key in tr) requireValue(nodeString(tr[key], 1024, true), "请检查传输路径或服务名。");
+            if (key in tr) requireValue(nodeString(tr[key], 1024, true), "\u8bf7\u68c0\u67e5\u4f20\u8f93\u8def\u5f84\u6216\u670d\u52a1\u540d\u3002");
         }
         for (const key of ["method", "early_data_header_name"]) {
-            if (key in tr) requireValue(token(tr[key]), "请检查 HTTP 方法或早期数据头名称。");
+            if (key in tr) requireValue(token(tr[key]), "\u8bf7\u68c0\u67e5 HTTP \u65b9\u6cd5\u6216\u65e9\u671f\u6570\u636e\u5934\u540d\u79f0\u3002");
         }
         if ("host" in tr) {
             const hosts = tr.type === "http" ? tr.host : [tr.host];
-            requireValue(validNodeList(hosts, s => nodeString(s, 256) && !/[\s,]/.test(s)), "请检查传输 Host。");
+            requireValue(validNodeList(hosts, s => nodeString(s, 256) && !/[\s,]/.test(s)), "\u8bf7\u68c0\u67e5\u4f20\u8f93 Host\u3002");
         }
         nodeNumbers(tr, "max_early_data", 0, 65535);
         nodeFlags(tr, "permit_without_stream");
@@ -2890,13 +2965,13 @@
         if ("headers" in tr) {
             const headers = tr.headers, seen = new Set();
             requireValue(typeof headers === "object" && !Array.isArray(headers) && Object.keys(headers).length <= 32,
-                "传输请求头必须为对象，最多 32 组。");
+                "\u4f20\u8f93\u8bf7\u6c42\u5934\u5fc5\u987b\u4e3a\u5bf9\u8c61\uff0c\u6700\u591a 32 \u7ec4\u3002");
             for (const [key, value] of Object.entries(headers)) {
                 const name = key.toLowerCase(), list = Array.isArray(value) ? value : [value];
-                requireValue(name !== "host" || tr.type === "ws", "请在专用 Host 栏填写主机名。");
+                requireValue(name !== "host" || tr.type === "ws", "\u8bf7\u5728\u4e13\u7528 Host \u680f\u586b\u5199\u4e3b\u673a\u540d\u3002");
                 requireValue(token(key) && !seen.has(name) && !["__proto__", "constructor", "prototype"].includes(name) &&
                     validNodeList(list, s => nodeString(s, 2048, true) && (allowMask || s !== mask)),
-                    "请求头名称重复、格式错误或值已隐藏。");
+                    "\u8bf7\u6c42\u5934\u540d\u79f0\u91cd\u590d\u3001\u683c\u5f0f\u9519\u8bef\u6216\u503c\u5df2\u9690\u85cf\u3002");
                 seen.add(name);
             }
         }
@@ -2905,38 +2980,38 @@
     function validateTLS(tls, type, quic) {
         fields(tls, "enabled server_name utls reality alpn certificate_public_key_sha256 " + tlsExtras);
         requireValue((type === "http" || supportsWS(type) || type === "hysteria2") && tls.enabled === true &&
-            (!("server_name" in tls) || nodeHost(tls.server_name)), "请检查 TLS 和服务器名称。");
+            (!("server_name" in tls) || nodeHost(tls.server_name)), "\u8bf7\u68c0\u67e5 TLS \u548c\u670d\u52a1\u5668\u540d\u79f0\u3002");
         nodeFlags(tls, "disable_sni");
         if ("handshake_timeout" in tls) durationMS(tls.handshake_timeout);
         for (const key of ["min_version", "max_version"]) {
-            requireValue(!(key in tls) || ["1.0","1.1","1.2","1.3"].includes(tls[key]), "请检查 TLS 版本。");
+            requireValue(!(key in tls) || ["1.0","1.1","1.2","1.3"].includes(tls[key]), "\u8bf7\u68c0\u67e5 TLS \u7248\u672c\u3002");
         }
-        requireValue(!(tls.min_version > tls.max_version), "TLS 最低版本不能超过最高版本。");
+        requireValue(!(tls.min_version > tls.max_version), "TLS \u6700\u4f4e\u7248\u672c\u4e0d\u80fd\u8d85\u8fc7\u6700\u9ad8\u7248\u672c\u3002");
         requireValue(!quic || (!tls.utls && !tls.reality && (!tls.max_version || tls.max_version === "1.3")),
-            "QUIC 需要 TLS 1.3，不支持 uTLS 或 Reality。");
+            "QUIC \u9700\u8981 TLS 1.3\uff0c\u4e0d\u652f\u6301 uTLS \u6216 Reality\u3002");
         for (const key of ["alpn", "curve_preferences", "cipher_suites"]) {
             if (!(key in tls)) continue;
             const list = tls[key];
             requireValue(validNodeList(list, s => typeof s === "string" && /^[\x21-\x2b\x2d-\x7e]{1,255}$/.test(s)) &&
-                new Set(list).size === list.length, "请检查 " + key + "，最多 32 项，不能重复或包含空格和逗号。");
+                new Set(list).size === list.length, "\u8bf7\u68c0\u67e5 " + key + "\uff0c\u6700\u591a 32 \u9879\uff0c\u4e0d\u80fd\u91cd\u590d\u6216\u5305\u542b\u7a7a\u683c\u548c\u9017\u53f7\u3002");
             if (key === "curve_preferences") {
                 const curves = list.map(s => s.toUpperCase());
                 requireValue(curves.every(s => ["P256","P384","P521","X25519","X25519MLKEM768"].includes(s)) &&
-                    new Set(curves).size === curves.length, "请检查 TLS 曲线。");
+                    new Set(curves).size === curves.length, "\u8bf7\u68c0\u67e5 TLS \u66f2\u7ebf\u3002");
             }
-            if (key === "cipher_suites") requireValue(list.every(s => s.length <= 128), "请检查 TLS 密码套件。");
+            if (key === "cipher_suites") requireValue(list.every(s => s.length <= 128), "\u8bf7\u68c0\u67e5 TLS \u5bc6\u7801\u5957\u4ef6\u3002");
         }
         if ("certificate_public_key_sha256" in tls) {
             const pins = tls.certificate_public_key_sha256;
             requireValue((type === "vless" || type === "hysteria2") && !tls.reality &&
                 Array.isArray(pins) && pins.length === 1 && typeof pins[0] === "string" &&
                 /^[A-Za-z0-9+/]{43}=$/.test(pins[0]) && btoa(atob(pins[0])) === pins[0],
-                "请提供单个 Base64 格式的证书公钥 SHA-256。");
+                "\u8bf7\u63d0\u4f9b\u5355\u4e2a Base64 \u683c\u5f0f\u7684\u8bc1\u4e66\u516c\u94a5 SHA-256\u3002");
         }
         if ("utls" in tls) {
             fields(tls.utls, "enabled fingerprint");
             requireValue(tls.utls.enabled === true && tls.utls.fingerprint && validOption("fp", tls.utls.fingerprint),
-                "不支持此 uTLS 指纹。");
+                "\u4e0d\u652f\u6301\u6b64 uTLS \u6307\u7eb9\u3002");
         }
         if ("reality" in tls) {
             const r = tls.reality;
@@ -2944,7 +3019,7 @@
             requireValue(type === "vless" && r.enabled === true && tls.utls && tls.server_name && !tls.disable_sni &&
                 typeof r.public_key === "string" && /^[a-z0-9_-]{43}$/i.test(r.public_key) &&
                 (!("short_id" in r) || (typeof r.short_id === "string" && /^(?:[a-f0-9]{2}){0,8}$/i.test(r.short_id))),
-                "请检查 Reality 的服务器名称、指纹、公钥和 Short ID。");
+                "\u8bf7\u68c0\u67e5 Reality \u7684\u670d\u52a1\u5668\u540d\u79f0\u3001\u6307\u7eb9\u3001\u516c\u94a5\u548c Short ID\u3002");
         }
     }
 
@@ -2959,23 +3034,23 @@
                 previous.push([a, b]);
                 return a > 0 && a <= b && b <= 65535 &&
                     ![53, 853, 17891, 17892, 17893, 17894].some(p => p >= a && p <= b);
-            }), "请检查跳跃端口，最多 32 段，不能重叠或包含 DNS 和内部服务端口。");
+            }), "\u8bf7\u68c0\u67e5\u8df3\u8dc3\u7aef\u53e3\uff0c\u6700\u591a 32 \u6bb5\uff0c\u4e0d\u80fd\u91cd\u53e0\u6216\u5305\u542b DNS \u548c\u5185\u90e8\u670d\u52a1\u7aef\u53e3\u3002");
         }
         if ("hop_interval" in o || "hop_interval_max" in o) {
             const low = "hop_interval" in o ? durationMS(o.hop_interval) : 30000;
             requireValue(o.server_ports && low >= 1000 && (!("hop_interval_max" in o) || durationMS(o.hop_interval_max) >= low),
-                "请设置跳跃端口并检查跳跃间隔，最小间隔为 1 秒。");
+                "\u8bf7\u8bbe\u7f6e\u8df3\u8dc3\u7aef\u53e3\u5e76\u68c0\u67e5\u8df3\u8dc3\u95f4\u9694\uff0c\u6700\u5c0f\u95f4\u9694\u4e3a 1 \u79d2\u3002");
         }
         if ("obfs" in o) {
             const obfs = o.obfs;
             fields(obfs, "type password" + (obfs.type === "gecko" ? " " + obfsExtras : ""));
             requireValue(["salamander", "gecko"].includes(obfs.type) && nodeString(obfs.password, 1024) &&
-                (allowMask || obfs.password !== mask), "请检查混淆方式和混淆密码。");
+                (allowMask || obfs.password !== mask), "\u8bf7\u68c0\u67e5\u6df7\u6dc6\u65b9\u5f0f\u548c\u6df7\u6dc6\u5bc6\u7801\u3002");
             nodeNumbers(obfs, obfsExtras, 1, 65535);
-            requireValue((obfs.min_packet_size || 512) <= (obfs.max_packet_size || 1200), "Gecko 包大小范围有误。");
+            requireValue((obfs.min_packet_size || 512) <= (obfs.max_packet_size || 1200), "Gecko \u5305\u5927\u5c0f\u8303\u56f4\u6709\u8bef\u3002");
         }
         requireValue(!("bbr_profile" in o) || ["standard", "conservative", "aggressive"].includes(o.bbr_profile),
-            "请检查 BBR 配置。");
+            "\u8bf7\u68c0\u67e5 BBR \u914d\u7f6e\u3002");
         nodeNumbers(o, "up_mbps down_mbps", 0, 10000);
         nodeNumbers(o, "initial_packet_size", 1200, 65535);
         nodeNumbers(o, "max_concurrent_streams", 0, 65535);
@@ -2985,7 +3060,7 @@
             const v = o[key];
             const size = typeof v === "string" && /^([1-9]\d*) ?([KMG]?B)$/.exec(v);
             const bytes = size ? Number(size[1]) * (1024 ** ["B","KB","MB","GB"].indexOf(size[2])) : v;
-            requireValue(!(key in o) || (Number.isInteger(bytes) && bytes > 0 && bytes <= 2147483647), "请检查 QUIC 接收窗口。");
+            requireValue(!(key in o) || (Number.isInteger(bytes) && bytes > 0 && bytes <= 2147483647), "\u8bf7\u68c0\u67e5 QUIC \u63a5\u6536\u7a97\u53e3\u3002");
         }
     }
 
@@ -2995,48 +3070,48 @@
             socks:"username password version", http:"username password", shadowsocks:"method password",
             hysteria2:"password", trojan:"password", vless:"uuid flow packet_encoding", vmess:"uuid security"
         };
-        requireValue(typeof t === "string" && Object.prototype.hasOwnProperty.call(strings, t), "请提供单个支持的出站节点。");
+        requireValue(typeof t === "string" && Object.prototype.hasOwnProperty.call(strings, t), "\u8bf7\u63d0\u4f9b\u5355\u4e2a\u652f\u6301\u7684\u51fa\u7ad9\u8282\u70b9\u3002");
         const extras = t === "vless" ? " network multiplex tcp_fast_open" : t === "vmess" ? " alter_id" :
             t === "hysteria2" ? " network server_ports hop_interval up_mbps down_mbps obfs " + hyExtras : "";
         fields(o, "type tag server server_port tls transport bt10_cert_sha256 " + strings[t] + extras);
         if ("bt10_cert_sha256" in o) {
             requireValue(tls && tls.certificate_public_key_sha256 && validFingerprint(o.bt10_cert_sha256),
-                "证书指纹必须与证书公钥校验值一起导入。");
+                "\u8bc1\u4e66\u6307\u7eb9\u5fc5\u987b\u4e0e\u8bc1\u4e66\u516c\u94a5\u6821\u9a8c\u503c\u4e00\u8d77\u5bfc\u5165\u3002");
         }
         for (const key of ("tag server " + strings[t]).split(" ")) {
-            requireValue(!(key in o) || nodeString(o[key], 1024, true), "节点字段应为长度不超过 1024 字节的文本。");
+            requireValue(!(key in o) || nodeString(o[key], 1024, true), "\u8282\u70b9\u5b57\u6bb5\u5e94\u4e3a\u957f\u5ea6\u4e0d\u8d85\u8fc7 1024 \u5b57\u8282\u7684\u6587\u672c\u3002");
         }
         requireValue(nodeHost(o.server) && Number.isInteger(o.server_port) && o.server_port >= 1 && o.server_port <= 65535,
-            "请检查服务器地址和端口。");
+            "\u8bf7\u68c0\u67e5\u670d\u52a1\u5668\u5730\u5740\u548c\u7aef\u53e3\u3002");
         requireValue((optionalAuth(t) || o.uuid || o.password) && (allowMask || (o.uuid !== mask && o.password !== mask)),
-            "无法导入缺失或已隐藏的凭据。");
-        requireValue(!o.version || o.version === "5", "仅支持 SOCKS5。");
-        if (t === "shadowsocks") requireValue(o.method, "缺少加密方式。");
+            "\u65e0\u6cd5\u5bfc\u5165\u7f3a\u5931\u6216\u5df2\u9690\u85cf\u7684\u51ed\u636e\u3002");
+        requireValue(!o.version || o.version === "5", "\u4ec5\u652f\u6301 SOCKS5\u3002");
+        if (t === "shadowsocks") requireValue(o.method, "\u7f3a\u5c11\u52a0\u5bc6\u65b9\u5f0f\u3002");
         if ("alter_id" in o) nodeNumbers(o, "alter_id", 0, 65535);
         if ("network" in o) {
             const net = Array.isArray(o.network) ? o.network : [o.network];
             requireValue(net.length && net.every(v => v === "tcp" || v === "udp") && new Set(net).size === net.length,
-                "网络类型应为 TCP、UDP 或两者。");
+                "\u7f51\u7edc\u7c7b\u578b\u5e94\u4e3a TCP\u3001UDP \u6216\u4e24\u8005\u3002");
         }
-        if ("packet_encoding" in o) requireValue(["", "xudp", "packetaddr"].includes(o.packet_encoding), "不支持此 UDP 编码。");
+        if ("packet_encoding" in o) requireValue(["", "xudp", "packetaddr"].includes(o.packet_encoding), "\u4e0d\u652f\u6301\u6b64 UDP \u7f16\u7801\u3002");
         nodeFlags(o, "tcp_fast_open");
-        requireValue(!("tcp_fast_open" in o) || !tr || tr.type !== "quic", "QUIC 不支持 TCP 快速打开。");
+        requireValue(!("tcp_fast_open" in o) || !tr || tr.type !== "quic", "QUIC \u4e0d\u652f\u6301 TCP \u5feb\u901f\u6253\u5f00\u3002");
         if ("multiplex" in o) {
             const mux = o.multiplex;
             fields(mux, "enabled protocol max_connections min_streams max_streams padding");
             requireValue(mux.enabled === true && ["h2mux", "smux", "yamux"].includes(mux.protocol) &&
-                !(mux.max_streams && (mux.max_connections || mux.min_streams)), "请检查多路复用协议和并发上限。");
+                !(mux.max_streams && (mux.max_connections || mux.min_streams)), "\u8bf7\u68c0\u67e5\u591a\u8def\u590d\u7528\u534f\u8bae\u548c\u5e76\u53d1\u4e0a\u9650\u3002");
             nodeNumbers(mux, "max_connections min_streams max_streams", 0, 65535);
             nodeFlags(mux, "padding");
         }
         if (o.flow) requireValue(o.flow === "xtls-rprx-vision" && !tr && tls && tls.enabled && !o.multiplex,
-            "Vision 仅支持 TCP 与 TLS 或 Reality，不能启用多路复用。");
+            "Vision \u4ec5\u652f\u6301 TCP \u4e0e TLS \u6216 Reality\uff0c\u4e0d\u80fd\u542f\u7528\u591a\u8def\u590d\u7528\u3002");
         if ("transport" in o) {
-            requireValue(t === "vless" || (supportsWS(t) && tr.type === "ws"), "此协议不支持该传输方式。");
+            requireValue(t === "vless" || (supportsWS(t) && tr.type === "ws"), "\u6b64\u534f\u8bae\u4e0d\u652f\u6301\u8be5\u4f20\u8f93\u65b9\u5f0f\u3002");
             validateTransport(tr, allowMask);
         }
         const quic = t === "hysteria2" || (tr && tr.type === "quic");
-        if (tlsOnly(t) || quic) requireValue(tls && tls.enabled, "此协议必须启用 TLS。");
+        if (tlsOnly(t) || quic) requireValue(tls && tls.enabled, "\u6b64\u534f\u8bae\u5fc5\u987b\u542f\u7528 TLS\u3002");
         if ("tls" in o) validateTLS(tls, t, quic);
         if (t === "hysteria2") validateHysteria(o, allowMask);
         return o;
@@ -3048,7 +3123,7 @@
     function importDialog(editor) {
         clearImport();
         importer = editor;
-        el("import-title").textContent = editor === exit ? "导入出口节点" : "导入中转节点";
+        el("import-title").textContent = editor === exit ? "\u5bfc\u5165\u51fa\u53e3\u8282\u70b9" : "\u5bfc\u5165\u4e2d\u8f6c\u8282\u70b9";
         dialog.showModal();
     }
 
@@ -3082,15 +3157,15 @@
         try {
             const decoded = importNode(text.trim());
             el("source").value = text.trim();
-            scanStatus(decoded.relay ? "已识别双跳链接。将同时填入出口和中转。" : "已识别节点。请核对内容后填入表单。");
+            scanStatus(decoded.relay ? "\u5df2\u8bc6\u522b\u53cc\u8df3\u94fe\u63a5\u3002\u5c06\u540c\u65f6\u586b\u5165\u51fa\u53e3\u548c\u4e2d\u8f6c\u3002" : "\u5df2\u8bc6\u522b\u8282\u70b9\u3002\u8bf7\u6838\u5bf9\u5185\u5bb9\u540e\u586b\u5165\u8868\u5355\u3002");
         } catch (e) {
             if (e instanceof NeedCertificate) {
                 el("source").value = text.trim();
                 el("import-cert-row").hidden = !!e.pem;
-                scanStatus(e.pem ? "已识别内嵌公开证书，填入时会核对指纹。" : e.message);
+                scanStatus(e.pem ? "\u5df2\u8bc6\u522b\u5185\u5d4c\u516c\u5f00\u8bc1\u4e66\uff0c\u586b\u5165\u65f6\u4f1a\u6838\u5bf9\u6307\u7eb9\u3002" : e.message);
                 return;
             }
-            importFailure(e.constructor === Error ? e.message : "二维码中没有可用的节点或双跳链接。");
+            importFailure(e.constructor === Error ? e.message : "\u4e8c\u7ef4\u7801\u4e2d\u6ca1\u6709\u53ef\u7528\u7684\u8282\u70b9\u6216\u53cc\u8df3\u94fe\u63a5\u3002");
         }
     }
 
@@ -3107,13 +3182,13 @@
         if (!file || !dialog.open) return;
         clearImport();
         const id = scanId;
-        scanStatus("正在识别图片…");
+        scanStatus("\u6b63\u5728\u8bc6\u522b\u56fe\u7247\u2026");
         try {
             const text = await window.SBQR.file(file);
             if (scanId === id && dialog.open) scanned(text);
         } catch (e) {
             if (scanId === id && dialog.open) {
-                importFailure(e.constructor === Error ? e.message : "图片识别失败，请选择清晰的二维码图片。");
+                importFailure(e.constructor === Error ? e.message : "\u56fe\u7247\u8bc6\u522b\u5931\u8d25\uff0c\u8bf7\u9009\u62e9\u6e05\u6670\u7684\u4e8c\u7ef4\u7801\u56fe\u7247\u3002");
             }
         }
     };
@@ -3153,10 +3228,10 @@
                 if (!(e instanceof NeedCertificate)) throw e;
                 el("import-cert-row").hidden = !!e.pem;
                 requireValue(e.pem || file, e.message);
-                requireValue(e.pem || file.size <= 2048, "公开证书最大 2 KiB。");
+                requireValue(e.pem || file.size <= 2048, "\u516c\u5f00\u8bc1\u4e66\u6700\u5927 2 KiB\u3002");
                 const certificate = (e.pem || await file.text()).replace(/\r\n/g, "\n").trim() + "\n";
                 if (stale()) return;
-                requireValue(certificate.length <= 2048 && publicPEM(certificate), "请只提供一个 PEM 公开证书，不能包含私钥。");
+                requireValue(certificate.length <= 2048 && publicPEM(certificate), "\u8bf7\u53ea\u63d0\u4f9b\u4e00\u4e2a PEM \u516c\u5f00\u8bc1\u4e66\uff0c\u4e0d\u80fd\u5305\u542b\u79c1\u94a5\u3002");
                 const proof = await request({action:"cert_pin", certificate});
                 if (stale()) return;
                 node = importNode(text, proof);
@@ -3172,9 +3247,9 @@
             importingNew = false;
             dialog.close();
             change();
-            notice(node.relay ? "已填入出口和中转节点。请核对两跳配置。" : "已填入节点。请核对服务器和端口，再检查或保存配置。");
+            notice(node.relay ? "\u5df2\u586b\u5165\u51fa\u53e3\u548c\u4e2d\u8f6c\u8282\u70b9\u3002\u8bf7\u6838\u5bf9\u4e24\u8df3\u914d\u7f6e\u3002" : "\u5df2\u586b\u5165\u8282\u70b9\u3002\u8bf7\u6838\u5bf9\u670d\u52a1\u5668\u548c\u7aef\u53e3\uff0c\u518d\u68c0\u67e5\u6216\u4fdd\u5b58\u914d\u7f6e\u3002");
         } catch (e) {
-            if (!stale()) importFailure(e.constructor === Error ? e.message : "无法解析，请检查分享链接或出站 JSON。");
+            if (!stale()) importFailure(e.constructor === Error ? e.message : "\u65e0\u6cd5\u89e3\u6790\uff0c\u8bf7\u68c0\u67e5\u5206\u4eab\u94fe\u63a5\u6216\u51fa\u7ad9 JSON\u3002");
         }
     };
 
@@ -3214,8 +3289,8 @@
 
     function describeChain() {
         el("chain-note").textContent = el("include-relay").checked ?
-            "双跳链接和二维码包含出口与中转的两套凭据。请仅在可信设备上导入。" :
-            "只分享出口节点。接收方不会获得中转地址和凭据。";
+            "\u53cc\u8df3\u94fe\u63a5\u548c\u4e8c\u7ef4\u7801\u5305\u542b\u51fa\u53e3\u4e0e\u4e2d\u8f6c\u7684\u4e24\u5957\u51ed\u636e\u3002\u8bf7\u4ec5\u5728\u53ef\u4fe1\u8bbe\u5907\u4e0a\u5bfc\u5165\u3002" :
+            "\u53ea\u5206\u4eab\u51fa\u53e3\u8282\u70b9\u3002\u63a5\u6536\u65b9\u4e0d\u4f1a\u83b7\u5f97\u4e2d\u8f6c\u5730\u5740\u548c\u51ed\u636e\u3002";
     }
     el("include-relay").onchange = describeChain;
 
@@ -3235,8 +3310,8 @@
                 el("include-relay").checked = true;
                 describeChain();
             }
-            el("share-title").textContent = editor === exit ? "分享出口节点" : "分享中转节点";
-            el("share-name").textContent = name + " · " + node.type.toUpperCase();
+            el("share-title").textContent = editor === exit ? "\u5206\u4eab\u51fa\u53e3\u8282\u70b9" : "\u5206\u4eab\u4e2d\u8f6c\u8282\u70b9";
+            el("share-name").textContent = name + " \u00b7 " + node.type.toUpperCase();
             share.showModal();
         } catch (e) {
             notice(e.message, true);
@@ -3252,14 +3327,14 @@
         const response = await request({action:"share", target, id:current.id, revision:current.revision});
         const clear = response.node;
         requireValue(current.id === response.id && clear && !hasMaskedSecret(clear),
-            "节点信息已变化，请关闭后重新读取。");
+            "\u8282\u70b9\u4fe1\u606f\u5df2\u53d8\u5316\uff0c\u8bf7\u5173\u95ed\u540e\u91cd\u65b0\u8bfb\u53d6\u3002");
         // Compare with the masked form before using any of the returned secrets.
         const masked = JSON.parse(JSON.stringify(clear));
         if (masked.obfs) masked.obfs.password = mask;
         for (const name of Object.keys(headerValues(masked))) {
             if (name.toLowerCase() !== "host") masked.transport.headers[name] = mask;
         }
-        requireValue(sameEndpoint(original, masked), "节点信息已变化，请关闭后重新读取。");
+        requireValue(sameEndpoint(original, masked), "\u8282\u70b9\u4fe1\u606f\u5df2\u53d8\u5316\uff0c\u8bf7\u5173\u95ed\u540e\u91cd\u65b0\u8bfb\u53d6\u3002");
         const node = {...original};
         for (const key of ["uuid", "password"]) if (node[key] === mask) node[key] = clear[key];
         if (node.obfs) node.obfs = clear.obfs;
@@ -3276,7 +3351,7 @@
         // URL normalizes IPv6 literals, including embedded dotted IPv4 tails.
         if (node.server.includes(":") && canonicalHost(node.server) === canonicalHost(parsed.server))
             parsed.server = node.server;
-        requireValue(sameValue(node, parsed), "分享链接无法完整保留连接信息，请检查节点配置。");
+        requireValue(sameValue(node, parsed), "\u5206\u4eab\u94fe\u63a5\u65e0\u6cd5\u5b8c\u6574\u4fdd\u7559\u8fde\u63a5\u4fe1\u606f\uff0c\u8bf7\u68c0\u67e5\u8282\u70b9\u914d\u7f6e\u3002");
         return text;
     }
 
@@ -3292,7 +3367,7 @@
                 (node.tag ? "#" + encodeURIComponent(node.tag) : "");
             const parsed = shareLink(text);
             requireValue(parsed.username === node.username && parsed.password === node.password,
-                "此账号不适合 Base64 SOCKS 格式。");
+                "\u6b64\u8d26\u53f7\u4e0d\u9002\u5408 Base64 SOCKS \u683c\u5f0f\u3002");
             return text;
         }
         const uri = new URL(full);
@@ -3300,7 +3375,7 @@
         // Never omit the only pin. Client-specific variants require the
         // full leaf fingerprint before dropping the custom SPKI field.
         if (q.has("bt10spki")) {
-            requireValue(q.has("pcs") && q.has("pinSHA256"), "缺少证书指纹，请使用完整链接。");
+            requireValue(q.has("pcs") && q.has("pinSHA256"), "\u7f3a\u5c11\u8bc1\u4e66\u6307\u7eb9\uff0c\u8bf7\u4f7f\u7528\u5b8c\u6574\u94fe\u63a5\u3002");
             q.delete("bt10spki");
         }
         if (node.type === "vless") {
@@ -3325,20 +3400,20 @@
     }
 
     function formatOptions(node, certificate) {
-        const choices = [["full", "通用链接 · 完整参数"]];
+        const choices = [["full", "\u901a\u7528\u94fe\u63a5 \u00b7 \u5b8c\u6574\u53c2\u6570"]];
         if (supportsStandard(node)) {
             if (node.type === "vless" && (node.bt10_cert_sha256 || node.tls && node.tls.reality)) {
-                choices.push(["standard", "VLESS · v2rayN / Mihomo"]);
-                if (certificate && node.transport) choices.push(["nekobox", "NekoBox · 内嵌公开证书"]);
+                choices.push(["standard", "VLESS \u00b7 v2rayN / Mihomo"]);
+                if (certificate && node.transport) choices.push(["nekobox", "NekoBox \u00b7 \u5185\u5d4c\u516c\u5f00\u8bc1\u4e66"]);
             }
             if (node.type === "hysteria2") {
-                if (node.bt10_cert_sha256) choices.push(["standard", "Hysteria 2 · v2rayN / Mihomo"]);
-                choices.push(["hy2", "Hysteria 2 · hy2:// 短前缀"]);
+                if (node.bt10_cert_sha256) choices.push(["standard", "Hysteria 2 \u00b7 v2rayN / Mihomo"]);
+                choices.push(["hy2", "Hysteria 2 \u00b7 hy2:// \u77ed\u524d\u7f00"]);
             }
         }
         if (node.type === "socks" && (!node.username && !node.password ||
                 node.username && !node.username.includes(":") && node.password))
-            choices.push(["socks", "SOCKS · v2rayN / v2rayNG"]);
+            choices.push(["socks", "SOCKS \u00b7 v2rayN / v2rayNG"]);
         return choices;
     }
 
@@ -3361,28 +3436,28 @@
                 const exitURI = completeLink(draft.outbound), relayURI = completeLink(draft.relay);
                 if (format === "full") {
                     text = "bt10://chain?" + new URLSearchParams({v:"1", outbound:exitURI, relay:relayURI});
-                    message = "包含两套凭据。其他客户端可切换到单独的出口或中转。";
+                    message = "\u5305\u542b\u4e24\u5957\u51ed\u636e\u3002\u5176\u4ed6\u5ba2\u6237\u7aef\u53ef\u5207\u6362\u5230\u5355\u72ec\u7684\u51fa\u53e3\u6216\u4e2d\u8f6c\u3002";
                 } else if (format === "hiddify") {
                     text = exitURI + " -> " + relayURI;
-                    message = "请粘贴整行到 Hiddify，核对两跳均已识别，连接顺序为中转 → 出口。";
+                    message = "\u8bf7\u7c98\u8d34\u6574\u884c\u5230 Hiddify\uff0c\u6838\u5bf9\u4e24\u8df3\u5747\u5df2\u8bc6\u522b\uff0c\u8fde\u63a5\u987a\u5e8f\u4e3a\u4e2d\u8f6c \u2192 \u51fa\u53e3\u3002";
                 } else {
                     text = exitURI + "\n" + relayURI;
-                    message = "可批量粘贴为两个独立节点。请在客户端指定第二个节点为中转。";
+                    message = "\u53ef\u6279\u91cf\u7c98\u8d34\u4e3a\u4e24\u4e2a\u72ec\u7acb\u8282\u70b9\u3002\u8bf7\u5728\u5ba2\u6237\u7aef\u6307\u5b9a\u7b2c\u4e8c\u4e2a\u8282\u70b9\u4e3a\u4e2d\u8f6c\u3002";
                 }
             } else {
                 text = clientLink(node, format, draft.certificate);
                 message = {
-                    full: usesExtension(node) ? "包含扩展参数。建议在此页面导入，其他客户端可能忽略高级设置。" :
-                        node.bt10_cert_sha256 ? "包含证书指纹和公钥校验值，可在此页面重新导入。" :
-                        "链接与二维码包含同一份完整连接信息。",
-                    standard: "使用客户端原生参数。要在此页面重新导入，请选通用链接。",
-                    nekobox: "链接包含公开证书。仅适用于支持 cert 参数的客户端。",
-                    hy2: "短前缀链接，适合要求 hy2:// 的客户端。",
-                    socks: "账号和密码按 SOCKS 分享格式编码，请妥善保管。"
+                    full: usesExtension(node) ? "\u5305\u542b\u6269\u5c55\u53c2\u6570\u3002\u5efa\u8bae\u5728\u6b64\u9875\u9762\u5bfc\u5165\uff0c\u5176\u4ed6\u5ba2\u6237\u7aef\u53ef\u80fd\u5ffd\u7565\u9ad8\u7ea7\u8bbe\u7f6e\u3002" :
+                        node.bt10_cert_sha256 ? "\u5305\u542b\u8bc1\u4e66\u6307\u7eb9\u548c\u516c\u94a5\u6821\u9a8c\u503c\uff0c\u53ef\u5728\u6b64\u9875\u9762\u91cd\u65b0\u5bfc\u5165\u3002" :
+                        "\u94fe\u63a5\u4e0e\u4e8c\u7ef4\u7801\u5305\u542b\u540c\u4e00\u4efd\u5b8c\u6574\u8fde\u63a5\u4fe1\u606f\u3002",
+                    standard: "\u4f7f\u7528\u5ba2\u6237\u7aef\u539f\u751f\u53c2\u6570\u3002\u8981\u5728\u6b64\u9875\u9762\u91cd\u65b0\u5bfc\u5165\uff0c\u8bf7\u9009\u901a\u7528\u94fe\u63a5\u3002",
+                    nekobox: "\u94fe\u63a5\u5305\u542b\u516c\u5f00\u8bc1\u4e66\u3002\u4ec5\u9002\u7528\u4e8e\u652f\u6301 cert \u53c2\u6570\u7684\u5ba2\u6237\u7aef\u3002",
+                    hy2: "\u77ed\u524d\u7f00\u94fe\u63a5\uff0c\u9002\u5408\u8981\u6c42 hy2:// \u7684\u5ba2\u6237\u7aef\u3002",
+                    socks: "\u8d26\u53f7\u548c\u5bc6\u7801\u6309 SOCKS \u5206\u4eab\u683c\u5f0f\u7f16\u7801\uff0c\u8bf7\u59a5\u5584\u4fdd\u7ba1\u3002"
                 }[format];
-                if (draft.relay) message = (hop === "relay" ? "仅含中转。" : "仅含出口。") + message;
+                if (draft.relay) message = (hop === "relay" ? "\u4ec5\u542b\u4e2d\u8f6c\u3002" : "\u4ec5\u542b\u51fa\u53e3\u3002") + message;
             }
-            requireValue(text && text.length <= 131072, "链接过长，请分开分享节点。");
+            requireValue(text && text.length <= 131072, "\u94fe\u63a5\u8fc7\u957f\uff0c\u8bf7\u5206\u5f00\u5206\u4eab\u8282\u70b9\u3002");
             el("share-detail").textContent = message;
             link.value = text;
             el("copy").hidden = false;
@@ -3390,11 +3465,11 @@
                 window.SBQR.draw(code, text);
                 code.hidden = el("download").hidden = false;
             } catch (_) {
-                shareStatus("二维码生成失败或内容过长，请复制完整链接。", true);
+                shareStatus("\u4e8c\u7ef4\u7801\u751f\u6210\u5931\u8d25\u6216\u5185\u5bb9\u8fc7\u957f\uff0c\u8bf7\u590d\u5236\u5b8c\u6574\u94fe\u63a5\u3002", true);
             }
         } catch (e) {
             el("share-detail").textContent = "";
-            shareStatus(e.constructor === Error ? e.message : "无法转换此链接格式。", true);
+            shareStatus(e.constructor === Error ? e.message : "\u65e0\u6cd5\u8f6c\u6362\u6b64\u94fe\u63a5\u683c\u5f0f\u3002", true);
         }
     }
 
@@ -3403,11 +3478,11 @@
         const hop = val("share-hop");
         let choices;
         if (hop === "pair") {
-            choices = [["full", "完整双跳"], ["lines", "批量导入 · 每行一个节点"]];
+            choices = [["full", "\u5b8c\u6574\u53cc\u8df3"], ["lines", "\u6279\u91cf\u5bfc\u5165 \u00b7 \u6bcf\u884c\u4e00\u4e2a\u8282\u70b9"]];
             if ([draft.outbound, draft.relay].some(usesExtension)) choices.pop();
             else if ([draft.outbound, draft.relay].every(n => !n.tls || (!n.tls.certificate_public_key_sha256 &&
                 !(n.type === "http" && (n.tls.alpn || n.tls.utls)))))
-                choices.push(["hiddify", "Hiddify · 双跳文本"]);
+                choices.push(["hiddify", "Hiddify \u00b7 \u53cc\u8df3\u6587\u672c"]);
         } else choices = formatOptions(draft[hop], draft.certificate);
         setChoices(el("share-format"), choices);
         el("share-format-row").hidden = choices.length === 1;
@@ -3447,7 +3522,7 @@
                         validFingerprint(fingerprint) && sameValue(node.tls.alpn, [item.type === "ws" ? "http/1.1" : "h3"]) &&
                         (item.type !== "ws" || node.transport && node.transport.path === item.path &&
                             node.transport.headers && node.transport.headers.Host === item.host)),
-                    "服务端配置或证书信息已变化，请关闭后重新读取。");
+                    "\u670d\u52a1\u7aef\u914d\u7f6e\u6216\u8bc1\u4e66\u4fe1\u606f\u5df2\u53d8\u5316\uff0c\u8bf7\u5173\u95ed\u540e\u91cd\u65b0\u8bfb\u53d6\u3002");
             } else {
                 const source = pair && current.source;
                 const relayDraft = pair && (current.stored ? current.stored.relay : source ? source.outbound : relay.node());
@@ -3455,7 +3530,7 @@
                     checkHops(current.node, relayDraft);
                     requireValue(current.stored || (!source && sameEndpoint(relayDraft, selectedNode() && selectedNode().relay)) ||
                         !hasMaskedSecret(current.node),
-                        "中转已变化，请重新输入出口凭据后再分享双跳。");
+                        "\u4e2d\u8f6c\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165\u51fa\u53e3\u51ed\u636e\u540e\u518d\u5206\u4eab\u53cc\u8df3\u3002");
                 }
                 node = await revealedNode(current, current.target, current.node);
                 if (draft !== current || !share.open) return;
@@ -3482,7 +3557,7 @@
             el("chain-choice").hidden = el("reveal").hidden = true;
             el("share-hop-row").hidden = !pair;
             setChoices(el("share-hop"), pair ?
-                [["pair", "出口和中转"], ["outbound", "仅出口"], ["relay", "仅中转"]] : [["outbound", "此节点"]]);
+                [["pair", "\u51fa\u53e3\u548c\u4e2d\u8f6c"], ["outbound", "\u4ec5\u51fa\u53e3"], ["relay", "\u4ec5\u4e2d\u8f6c"]] : [["outbound", "\u6b64\u8282\u70b9"]]);
             el("share-content").hidden = false;
             updateShareHop();
             shareTimer = setTimeout(closeShare, 60000);
@@ -3490,7 +3565,7 @@
             if (draft !== current) return;
             el("include-relay").disabled = false;
             el("reveal").disabled = false;
-            shareStatus(e.constructor === Error ? e.message : "无法生成分享链接，请检查节点信息。", true);
+            shareStatus(e.constructor === Error ? e.message : "\u65e0\u6cd5\u751f\u6210\u5206\u4eab\u94fe\u63a5\uff0c\u8bf7\u68c0\u67e5\u8282\u70b9\u4fe1\u606f\u3002", true);
         }
     };
     el("download").onclick = () => {
@@ -3527,7 +3602,7 @@
         const current = draft;
         try {
             await navigator.clipboard.writeText(input.value);
-            if (current === draft) shareStatus(label + "已复制。");
+            if (current === draft) shareStatus(label + "\u5df2\u590d\u5236\u3002");
         } catch (_) {
             if (current !== draft) return;
             input.hidden = false;
@@ -3536,12 +3611,12 @@
             let copied = false;
             try { copied = document.execCommand("copy"); } catch (_) {}
             if (copied && input === srv("json")) input.hidden = true;
-            shareStatus(copied ? label + "已复制。" : label + "已选中，请手动复制。", !copied);
+            shareStatus(copied ? label + "\u5df2\u590d\u5236\u3002" : label + "\u5df2\u9009\u4e2d\uff0c\u8bf7\u624b\u52a8\u590d\u5236\u3002", !copied);
         }
     }
-    el("copy").onclick = () => copyField(link, "分享链接");
-    srv("copy-json").onclick = () => copyField(srv("json"), "出站 JSON ");
-    srv("copy-pin").onclick = () => copyField(srv("fingerprint"), "证书指纹");
+    el("copy").onclick = () => copyField(link, "\u5206\u4eab\u94fe\u63a5");
+    srv("copy-json").onclick = () => copyField(srv("json"), "\u51fa\u7ad9 JSON ");
+    srv("copy-pin").onclick = () => copyField(srv("fingerprint"), "\u8bc1\u4e66\u6307\u7eb9");
     window.addEventListener("pagehide", () => {
         cancelScan();
         closeShare();

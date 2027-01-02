@@ -100,7 +100,7 @@ def test_track1_static():
     ext = sp.check_output(
         [sys.executable, str(ROOT / "tools/bt10-version.py"), "extendno"], text=True
     ).strip()
-    assert ext == f"39437-sb11410-{ver}", f"Unexpected extendno: {ext!r}"
+    assert ext == f"39437-sb11413-{ver}", f"Unexpected extendno: {ext!r}"
 
     shared_h = (SHARED / "shared.h").read_text(encoding="utf-8", errors="ignore")
     assert "extern void bt10_converge_bh_sta_policy(void);" in shared_h
@@ -1144,7 +1144,7 @@ int main(void) {{
     int mcpd_tids[] = {{ 27, 2701, 2702 }};
     mk_proc(27, "mcpd", mcpd_tids, 3);
 
-    /* Tier -10 data-plane proxy & Tier +5 polling daemons (asus-2026.23) */
+    /* Tier +2 user-space sing-box; bt10-bhd and smarthaul stay untouched at nice 0 (asus-2026.24) */
     mk_proc(28, "sing-box", NULL, 0);
     mk_proc(29, "bt10-bhd", NULL, 0);
     mk_proc(30, "smarthaul", NULL, 0);
@@ -1165,7 +1165,7 @@ int main(void) {{
     mk_proc(112, "xbow_wlan__fwq", NULL, 0);
 
     bt10_tune_rt_threads();
-    assert(g_n == 23); /* 17 single-thread + 3 mcpd TIDs + sing-box + bt10-bhd + smarthaul */
+    assert(g_n == 21); /* 17 single-thread + 3 mcpd TIDs + sing-box (+2); bt10-bhd/smarthaul untouched */
     assert_tuned(10, -15); assert_tuned(11, -15); assert_tuned(12, -15);
     assert_tuned(13, -14);
     assert_tuned(14, -12); assert_tuned(15, -12); assert_tuned(16, -12);
@@ -1174,9 +1174,9 @@ int main(void) {{
     assert_tuned(23, -10); assert_tuned(24, -10); assert_tuned(25, -10);
     assert_tuned(26, -5);
     assert_tuned(27, -5); assert_tuned(2701, -5); assert_tuned(2702, -5);
-    assert_tuned(28, -10);
-    assert_tuned(29, 5);
-    assert_tuned(30, 5);
+    assert_tuned(28, 2);
+    assert_untouched(29);
+    assert_untouched(30);
 
     assert_untouched(1);
     for (int p = 100; p <= 112; p++) if (p != 104) assert_untouched(p);
@@ -1464,6 +1464,7 @@ static int mock_nanosleep(const struct timespec *req, struct timespec *rem) {{
 #define kill mock_kill
 #define clock_gettime mock_clock_gettime
 #define nanosleep mock_nanosleep
+#define bt10_adguard_dns_listening() (g_agh_pid != 0)
 
 {agh_slice}
 
@@ -1514,14 +1515,14 @@ int main(void) {{
     g_die_on_term_ms = 50; g_eintr_left = 20;
     t0 = g_now_ms;
     start_bt10_adguard();
-    assert(g_terms == 1 && g_kills == 0 && g_eintr_left == 0 && g_now_ms - t0 == 2050);
+    assert(g_terms == 1 && g_kills == 0 && g_eintr_left == 0 && g_now_ms - t0 == 12050);
     assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
 
     /* 4. Timeout with hung child: SIGTERM -> 100ms -> SIGKILL + WNOHANG, cleans stamps */
     reset_state();
     t0 = g_now_ms;
     start_bt10_adguard();
-    assert(g_terms == 1 && g_kills == 1 && g_now_ms - t0 == 2100);
+    assert(g_terms == 1 && g_kills == 1 && g_now_ms - t0 == 12100);
     assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
 
     /* 4b. D-state child after SIGKILL: bounded 5x WNOHANG (no blocking hang!) */
@@ -1529,7 +1530,7 @@ int main(void) {{
     g_d_state = 1;
     t0 = g_now_ms;
     start_bt10_adguard();
-    assert(g_terms == 1 && g_kills == 1 && g_now_ms - t0 == 2150);
+    assert(g_terms == 1 && g_kills == 1 && g_now_ms - t0 == 12150);
     assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
 
     /* 4c. pid <= 1 guard: pid in {{0, 1, -1}} never calls waitpid() or kill() */
@@ -1680,6 +1681,7 @@ static int _eval(char **argv, char *path, int timeout, pid_t *pid) {{
     return 0;
 }}
 #define lstat owned_lstat
+#define bt10_adguard_dns_listening() (access(ALIVE_FLAG, F_OK) == 0)
 
 {agh_slice}
 
@@ -1689,7 +1691,7 @@ static pid_t start_sigchld_storm(void) {{
     assert(storm >= 0);
     if (storm == 0) {{
         signal(SIGCHLD, SIG_DFL);
-        for (int i = 0; i < 600; i++) {{
+        for (int i = 0; i < 3000; i++) {{
             if (kill(parent, SIGCHLD) < 0) _exit(0);
             child_sleep_ms(5);
         }}
@@ -1747,7 +1749,7 @@ int main(void) {{
     dt = real_now_ms() - t0;
     stop_sigchld_storm(storm);
     assert(g_reap_hits >= 50);
-    assert(dt >= 1950 && dt < 2600);
+    assert(dt >= 11950 && dt < 13200);
     assert(access(TERM_FLAG, F_OK) == 0);
     assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
 
@@ -1757,7 +1759,7 @@ int main(void) {{
     t0 = real_now_ms();
     start_bt10_adguard();
     dt = real_now_ms() - t0;
-    assert(dt >= 2050 && dt < 2800);
+    assert(dt >= 12050 && dt < 13400);
     assert(access(BINDINGS, F_OK) != 0 && access(WAN_DNS_STAMP, F_OK) != 0);
     for (int i = 0; i < 20 && kill(g_last_forked, 0) == 0; i++) bt10_sleep_ms(10);
     assert(kill(g_last_forked, 0) < 0 && errno == ESRCH);
@@ -1769,8 +1771,8 @@ int main(void) {{
     for mode in modes:
         compile_and_run(work, "t3_adguard_real", agh_real_code, extra_cflags=[f"-I{RC}"], sanitizer_mode=mode)
 
-    # 2. bt10_singbox.c: bt10_sb_rc_busy (excludes adguardhome!), CORE_REQUEST guard,
-    #    SB_RETRY write ok -> start_singbox, write fail -> restart_singbox, L1765 -> start_singbox
+    # 2. bt10_singbox.c: bt10_sb_rc_busy (aligned with bt10_dns_rc_busy: singbox/sbcore/adguardhome/dnsmasq),
+    #    CORE_REQUEST guard, SB_RETRY write ok -> start_singbox, write fail -> restart_singbox, L1765 -> start_singbox
     sb_slice = sb[sb.index("static int bt10_sb_rc_busy("):]
     sb_code = f"""
 #define _GNU_SOURCE
@@ -1787,6 +1789,7 @@ int main(void) {{
 #define SB_FAILED "sb_failed"
 #define SB_RETRY "sb_retry"
 #define SB_TRANSPARENT 1
+static int sb_pxdom_degraded_try_retry(void) {{ return 0; }}
 
 struct sb_instance {{
     int mode;
@@ -1844,19 +1847,23 @@ static void notify_rc(const char *s) {{
 static void clear_rc(void) {{ g_last_rc[0] = 0; g_rc_count = 0; }}
 
 int main(void) {{
-    /* 1. CORE_REQUEST suppressed when rc_service has singbox/sbcore, allowed on adguardhome or idle */
+    /* 1. CORE_REQUEST suppressed when rc_service has singbox/sbcore/adguardhome/dnsmasq, allowed on unrelated or idle */
     g_core_req = 1; g_core_busy = 1;
     g_rc_service = "start_sbcore"; clear_rc(); check_bt10_singbox(); assert(g_rc_count == 0);
     g_rc_service = "restart_singbox"; clear_rc(); check_bt10_singbox(); assert(g_rc_count == 0);
-    g_rc_service = "start_adguardhome"; clear_rc(); check_bt10_singbox();
+    g_rc_service = "start_adguardhome"; clear_rc(); check_bt10_singbox(); assert(g_rc_count == 0);
+    g_rc_service = "restart_dnsmasq"; clear_rc(); check_bt10_singbox(); assert(g_rc_count == 0);
+    g_rc_service = "restart_httpd"; clear_rc(); check_bt10_singbox();
     assert(g_rc_count == 1 && !strcmp(g_last_rc, "start_sbcore"));
     g_core_req = 0; g_core_busy = 0;
 
-    /* 2. Down instance: suppressed on singbox/sbcore, fires idempotent start_singbox on adguardhome & idle */
+    /* 2. Down instance: suppressed on singbox/sbcore/adguardhome/dnsmasq, fires idempotent start_singbox on unrelated & idle */
     g_running = 0; g_wanted = 1; g_now = 200;
     g_rc_service = "restart_singbox"; clear_rc(); check_bt10_singbox(); assert(g_rc_count == 0);
     g_rc_service = "start_sbcore"; clear_rc(); check_bt10_singbox(); assert(g_rc_count == 0);
-    g_rc_service = "start_adguardhome"; clear_rc(); check_bt10_singbox();
+    g_rc_service = "start_adguardhome"; clear_rc(); check_bt10_singbox(); assert(g_rc_count == 0);
+    g_rc_service = "restart_dnsmasq"; clear_rc(); check_bt10_singbox(); assert(g_rc_count == 0);
+    g_rc_service = "restart_httpd"; clear_rc(); check_bt10_singbox();
     assert(g_rc_count == 1 && !strcmp(g_last_rc, "start_singbox"));
 
     /* 3. Unhealthy live instance: SB_RETRY write succeeds -> start_singbox */

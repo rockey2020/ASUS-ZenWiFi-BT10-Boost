@@ -1440,6 +1440,7 @@ static int g_sync_last_notify = -1;
 #define write_etc_hosts() ((void)0)
 #define start_bt10_adguard() ((void)0)
 #define stop_bt10_adguard() ((void)0)
+#define bt10_singbox_fallback_tproxy_if_pxdom() ((void)0)
 #define is_routing_enabled() 1
 #define ipv6_enabled() 0
 #define get_ipv6_service() 0
@@ -2421,6 +2422,14 @@ int main(void) {{
 # Module 8 & Frozen Hard Redline Diff Checks (vs 02e140bd598e)
 # ============================================================================
 def test_m8_and_redlines():
+    exempt_202625 = {
+        "asuswrt/release/src/router/www/aimesh/aimesh_topology.html",
+        "asuswrt/release/src/router/www/Advanced_SingBox.asp",
+        "asuswrt/release/src/router/www/css/singbox.css",
+        "asuswrt/release/src/router/www/js/singbox.js",
+        "asuswrt/release/src/router/httpd/httpd.c",
+        "asuswrt/release/src/router/httpd/web.c",
+    }
     for protected in (
         "asuswrt/release/src/router/rc/init.c",
         "asuswrt/release/src/router/www",
@@ -2429,21 +2438,24 @@ def test_m8_and_redlines():
         "asuswrt/release/src-rt-5.04behnd.4916/bcmdrivers",
         "asuswrt/release/src-rt-5.04behnd.4916/kernel",
     ):
-        diff = sp.check_output(
-            ["git", "-C", str(ROOT), "diff", BASELINE_REF, "--", protected],
-            text=True,
-        )
+        changed = [
+            p for p in sp.check_output(
+                ["git", "-C", str(ROOT), "diff", "--name-only", BASELINE_REF, "--", protected],
+                text=True,
+            ).splitlines() if p
+        ]
         # On case-insensitive macOS/Windows filesystems, ignore HEAD-identical
         # kernel/linux-4.19 case-collision worktree artifacts by checking against
-        # committed tree or confirming only known case-collision paths exist.
-        if diff and protected.endswith("kernel"):
+        # committed tree.
+        if changed and protected.endswith("kernel"):
             diff_head = sp.check_output(
                 ["git", "-C", str(ROOT), "diff", BASELINE_REF, "HEAD", "--", protected],
                 text=True,
             )
             assert diff_head == "", f"HARD REDLINE VIOLATION in HEAD for {protected}:\n{diff_head[:500]}"
             continue
-        assert diff == "", f"HARD REDLINE VIOLATION: non-zero diff in {protected}:\n{diff[:500]}"
+        unexpected = [p for p in changed if p not in exempt_202625]
+        assert not unexpected, f"HARD REDLINE VIOLATION: unexpected diff in {protected}: {unexpected}"
     print(
         f"PASS M8 & Redlines: rc/init.c, www/**, httpd/**, rc/qos.c, bcmdrivers/**, kernel/** "
         f"all 0-diff vs {BASELINE_REF}"

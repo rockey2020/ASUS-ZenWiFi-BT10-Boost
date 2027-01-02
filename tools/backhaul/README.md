@@ -1,7 +1,7 @@
 # 现场实验手册
 
 > [!TIP]
-> 日常排查无线回程、中断/调度与队列状态时，请优先在主路由管理页使用 **网络工具 → 无线诊断**（[一键采集并导出诊断](../../docs/backhaul.md#一键采集并导出诊断)），报告已内置 `KERNEL_TIER0`、`WLPID_RT`、`RT_THREAD`、`IFACE_RT`、`PKTFWD`、`RADIO_RT`、`ACS_RT`、`BHD`/`RE_BHD` 与 120 秒同步短测；回程守护进程 `bt10-bhd` 与 `smarthaul` 均以 CFS `nice +5` 运行且稳态 `bh_accel_heal()` 节流 `>= 30s`。本手册仅用于电脑端长窗口离线压测或估算 `rate_advice.py` 上行试验速率。
+> 日常排查无线回程、中断/调度与队列状态时，请优先在主路由管理页使用 **网络工具 → 无线诊断**（[一键采集并导出诊断](../../docs/backhaul.md#一键采集并导出诊断)），报告已内置 `KERNEL_TIER0`、`WLPID_RT`、`RT_THREAD`、`IFACE_RT`、`PKTFWD`、`RADIO_RT`、`ACS_RT`、`BHD`/`RE_BHD` 与 120 秒同步短测；回程守护进程 `bt10-bhd` 与 `smarthaul` 均以标准 `nice 0` 运行且稳态 `bh_accel_heal()` 节流 `>= 30s`。本手册仅用于电脑端长窗口离线压测或估算 `rate_advice.py` 上行试验速率。
 
 实验不需要刷机。主路由、节点、两台电脑的时钟应先校准。不要在公网开放管理服务或测试端口。压测会占用带宽，避开重要业务。工具不调整路由器配置。
 
@@ -17,7 +17,7 @@ BT10_ROUTER=192.168.50.1 sh mac-link.sh
 
 - `pair` 同时启动两组 1 Hz、120 次采样，输出 `paired.csv` 与 `summary.csv`。同序号只表示近似同期，`NA` 表示未收到应答。电脑连主路由时，到节点的路径通常额外经过回程。连接节点时路径相反，请先确认关联位置和是否漫游。
 - 第二条按 1 Hz、4 Hz、1 Hz 分别测 100、400、100 次。若只有中段尖峰减少，可对照管理页短测的 PS 样本和 APSD 标记复查省电唤醒。不能据此判定由省电造成。系统限制快速采样时只比较两段 1 Hz。
-- 用同一电脑、位置、频段、供电及业务负载多次复测，记录丢包、P95、P99 与超过 50 ms 的次数。客户端禁回 ICMP 时，可从电脑发起这组对照。要单独测回程，可同时在 AiMesh 节点页启动短测。请勿将两条路径各自的百分位相减。
+- 用同一电脑、位置、频段、供电及业务负载多次复测，记录丢包、P95、P99 与超过 50 ms 的次数。客户端禁回 ICMP 时，可从电脑发起这组对照。要单独测回程，可同时在无线诊断页启动 120 秒短测。请勿将两条路径各自的百分位相减。
 - `python3 check_mac_link.py` 使用模拟输出回放两种 ping 格式，无需网络。
 
 ## 1. 在局域网定位哪一跳有问题
@@ -55,7 +55,7 @@ for k in re_mode wl_mlo_config mlo_map mld0_ifnames mld0_numlinks wl_ifnames wl0
 done
 ```
 
-`asus-2026.23` 默认锁定 `6G + 5G` 纯净双链回程（`wl_mlo_config="0 1 -1 -1"`、`mld0_numlinks=2`）。`MAIN_IF` 表示 MLO 主接口，`LINK_IF` 表示实际无线链路的发送接口。可先用 `wl -i "$MAIN_IF" mlo info` 在本地核对活动链路、关联位图、TID 和对端 MLD，通过 `wl -i "$LINK_IF" assoclist` 结合拓扑核对链路对端。命令涉及设备地址，原始输出留在本机。设置好四个变量后，在一次对应的 60 秒窗口内启动以下采样。修改文件名区分方向、接口和各轮实验。
+`asus-2027.1` 默认锁定 `6G + 5G` 纯净双链回程（`wl_mlo_config="0 1 -1 -1"`、`mld0_numlinks=2`）。`MAIN_IF` 表示 MLO 主接口，`LINK_IF` 表示实际无线链路的发送接口。可先用 `wl -i "$MAIN_IF" mlo info` 在本地核对活动链路、关联位图、TID 和对端 MLD，通过 `wl -i "$LINK_IF" assoclist` 结合拓扑核对链路对端。命令涉及设备地址，原始输出留在本机。设置好四个变量后，在一次对应的 60 秒窗口内启动以下采样。修改文件名区分方向、接口和各轮实验。
 
 ```sh
 sh /tmp/bt10-observe.sh "$MAIN_IF" 13 "$PEER_MLD" > /tmp/main.log &

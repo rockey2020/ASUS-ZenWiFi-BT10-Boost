@@ -33,10 +33,12 @@ def fixture():
 #define sb_dns_mode() mode
 #define bt10_singbox_dns_ready() ready
 #define pids(name) agh_running
+#define bt10_adguard_dns_listening() (agh_running && agh_listening)
 #define killall_tk(name) (agh_running = 0)
 #define f_exists(path) rebooting
-#define syslog(...) ((void)0)
-static int mode, ready, agh_running, pending, starts, rebooting, flip, bad_template, launch_error;
+#define syslog(pri, fmt, ...) snprintf(last_syslog, sizeof(last_syslog), fmt, ##__VA_ARGS__)
+static int mode, ready, agh_running, agh_listening = 1, pending, starts, rebooting, flip, bad_template, launch_error;
+static char last_syslog[256];
 static int ntp_ready, sync_writes;
 static int launch_mode; /* 0: immediate alive, 1: early exit (pid), 2: hang->SIGKILL, 3: ECHILD early exit, 4: ECHILD+late alive, 5: SIGTERM graceful 50ms, 6: D-state after SIGKILL, 7: pid<=1 guard */
 static int waitpid_calls, kill_terms, kill_kills, nanosleep_calls, eintr_inject;
@@ -289,12 +291,13 @@ int main(void) {
     puts("PASS already synchronized clock signaled before launch");
 
     /* Bounded launcher wait: early child exit cleans BINDINGS & WAN_DNS_STAMP without SIGTERM */
-    agh_running = 0;
+    agh_running = 0; last_syslog[0] = 0;
     launch_mode = 1; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
     start_bt10_adguard();
     expect_stopped();
     assert(access(WAN_DNS_STAMP, F_OK) != 0);
     assert(waitpid_calls == 1 && kill_terms == 0 && kill_kills == 0 && nanosleep_calls == 0);
+    assert(strstr(last_syslog, "child exited before listening on 127.0.0.1:53") != NULL);
     puts("PASS early launcher exit cleans bindings without signaling reaped PID");
 
     /* Early child exit already reaped by SIGCHLD handle_reap (ECHILD) -> instant exit */
@@ -315,16 +318,17 @@ int main(void) {
     assert(waitpid_calls == 1 && kill_terms == 0 && kill_kills == 0);
     puts("PASS ECHILD final pids() recheck preserves live daemon");
 
-    /* SIGTERM graceful exit at 50ms under EINTR storm skips SIGKILL */
-    agh_running = 0;
+    /* SIGTERM graceful exit at 50ms under EINTR storm skips SIGKILL (12s wait window) */
+    agh_running = 0; last_syslog[0] = 0;
     launch_mode = 5; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
     eintr_inject = 15;
     t0 = mock_now_ms;
     start_bt10_adguard();
     expect_stopped();
     assert(kill_terms == 1 && kill_kills == 0 && eintr_inject == 0);
-    assert(mock_now_ms - t0 == 2050);
-    puts("PASS SIGTERM graceful exit at 50ms under EINTR skips SIGKILL");
+    assert(mock_now_ms - t0 == 12050);
+    assert(strstr(last_syslog, "timeout waiting for 127.0.0.1:53") != NULL);
+    puts("PASS SIGTERM graceful exit at 50ms under EINTR skips SIGKILL (12s wait)");
 
     /* Bounded launcher wait: hung child receives SIGTERM -> SIGKILL + WNOHANG and cleans bindings */
     launch_mode = 2; waitpid_calls = kill_terms = kill_kills = nanosleep_calls = 0;
@@ -332,7 +336,7 @@ int main(void) {
     start_bt10_adguard();
     expect_stopped();
     assert(access(WAN_DNS_STAMP, F_OK) != 0);
-    assert(kill_terms == 1 && kill_kills == 1 && mock_now_ms - t0 == 2100);
+    assert(kill_terms == 1 && kill_kills == 1 && mock_now_ms - t0 == 12100);
     puts("PASS hung launcher terminates via SIGTERM->SIGKILL (WNOHANG) and cleans bindings");
 
     /* D-state child after SIGKILL: bounded 5x WNOHANG (no blocking waitpid) */
@@ -340,8 +344,35 @@ int main(void) {
     t0 = mock_now_ms;
     start_bt10_adguard();
     expect_stopped();
-    assert(kill_terms == 1 && kill_kills == 1 && mock_now_ms - t0 == 2150);
+    assert(kill_terms == 1 && kill_kills == 1 && mock_now_ms - t0 == 12150);
     puts("PASS D-state child after SIGKILL exits cleanly via bounded 5x WNOHANG");
+
+    /* Watchdog 3-cycle (15s) grace for live process not yet listening on :53 */
+    launch_mode = 0;
+    agh_running = 0; agh_listening = 1;
+    start_bt10_adguard();
+    assert(agh_running == 1);
+    agh_listening = 0;
+    pending = 0;
+    check_bt10_adguard(); assert(pending == 0 && access(WAIT_COUNT, F_OK) == 0); /* cycle 1 */
+    check_bt10_adguard(); assert(pending == 0 && access(WAIT_COUNT, F_OK) == 0); /* cycle 2 */
+    /* Recovering mid-grace clears wait-count immediately */
+    agh_listening = 1;
+    check_bt10_adguard(); assert(pending == 0 && access(WAIT_COUNT, F_OK) != 0);
+    /* Full 3-cycle grace then 4th cycle triggers restart & clears wait-count */
+    agh_listening = 0;
+    check_bt10_adguard(); assert(pending == 0); /* 1 */
+    check_bt10_adguard(); assert(pending == 0); /* 2 */
+    check_bt10_adguard(); assert(pending == 0); /* 3 */
+    check_bt10_adguard(); assert(pending == 1 && access(WAIT_COUNT, F_OK) != 0); /* 4 -> notify */
+    pending = 0;
+    /* Dead process (!live) bypasses grace and restarts immediately */
+    check_bt10_adguard(); assert(pending == 0 && access(WAIT_COUNT, F_OK) == 0); /* 1 */
+    agh_running = 0;
+    check_bt10_adguard(); assert(pending == 1 && access(WAIT_COUNT, F_OK) != 0);
+    pending = 0;
+    agh_listening = 1;
+    puts("PASS watchdog 3-cycle grace preserves live startup and resets on listen/exit");
 
     /* pid <= 1 guard: pid in {0, 1, -1} must NEVER call waitpid() or kill() */
     pid_t bad_pids[] = { 0, 1, -1 };

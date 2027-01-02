@@ -530,8 +530,10 @@ static void listener(Json *root, const char *type, const char *ip, int port)
 	json_object_object_add(in,"listen",json_object_new_string(ip));
 	json_object_object_add(in,"listen_port",json_object_new_int(port));
 	json_object_object_add(in,"bind_interface",json_object_new_string("br0"));
-	if (!strcmp(type,"tproxy"))
-		json_object_object_add(in,"udp_timeout",json_object_new_string("3m"));
+	if (!strcmp(type,"tproxy")) {
+		json_object_object_add(in,"udp_timeout",json_object_new_string("60s"));
+		json_object_object_add(in,"udp_nat_max",json_object_new_int(1024));
+	}
 	json_object_array_add(get(root,"inbounds"),in);
 }
 
@@ -609,12 +611,99 @@ static int udp_outbound_tag(Json *root, const char *tag, char *out, size_t size)
 	return has_outbound(root,out);
 }
 
+static int mux_enabled(Json *o)
+{
+	Json *mux = get(o,"multiplex");
+	Json *en = get(mux,"enabled");
+	return en && json_object_is_type(en,json_type_boolean) &&
+	       json_object_get_boolean(en);
+}
+
+static int positive_int(Json *o, const char *key)
+{
+	Json *v = get(o,key);
+	return v && json_object_is_type(v,json_type_int) &&
+	       json_object_get_int64(v) > 0;
+}
+
+/* Guard against sing-mux@v0.3.10 opening unbounded TCP+TLS sessions when
+ * multiplex.enabled=true is saved with neither max_connections nor max_streams. */
+static void harden_client_multiplex(Json *o)
+{
+	Json *mux;
+	if (!mux_enabled(o))
+		return;
+	mux = get(o,"multiplex");
+	if (!positive_int(mux,"max_connections") && !positive_int(mux,"max_streams")) {
+		json_object_object_del(mux,"max_streams");
+		json_object_object_add(mux,"max_connections",json_object_new_int(4));
+		if (!positive_int(mux,"min_streams"))
+			json_object_object_add(mux,"min_streams",json_object_new_int(4));
+	}
+}
+
+/* Give <tag>-udp an independent, bounded multiplex pool when the primary exit
+ * enables multiplex (strictly excluding max_streams and brutal), or keep it
+ * multiplex-free when the primary exit has multiplex disabled or absent. */
+static int configure_udp_multiplex(Json *udp_out, Json *src_out)
+{
+	json_object_object_del(udp_out,"multiplex");
+	if (!mux_enabled(src_out))
+		return 1;
+	Json *src_mux = get(src_out,"multiplex");
+	const char *proto = str(src_mux,"protocol");
+	if (!proto || !*proto)
+		proto = "h2mux";
+	Json *pad = get(src_mux,"padding");
+	int padding = pad && json_object_is_type(pad,json_type_boolean) &&
+	              json_object_get_boolean(pad);
+	Json *udp_mux = json_object_new_object();
+	if (!udp_mux)
+		return 0;
+	json_object_object_add(udp_mux,"enabled",json_object_new_boolean(1));
+	json_object_object_add(udp_mux,"protocol",json_object_new_string(proto));
+	json_object_object_add(udp_mux,"max_connections",json_object_new_int(4));
+	json_object_object_add(udp_mux,"min_streams",json_object_new_int(1));
+	json_object_object_add(udp_mux,"padding",json_object_new_boolean(padding));
+	json_object_object_add(udp_out,"multiplex",udp_mux);
+	return 1;
+}
+
+/* Only tag <tag>-udp first hop with BT10_SB_RT_MARK (65536 -> sch_fq 0:7) when
+ * its wire carrier is native UDP. Never mark TCP-carried first hops (VLESS,
+ * VMess, Trojan, SOCKS, AnyTLS, HTTP, plugin/mux Shadowsocks, WS/HTTPUpgrade/
+ * gRPC/HTTP) so BT10_SB_QOS never splits a TCP stream across sch_fq bands. */
+static int first_hop_is_native_udp(Json *hop)
+{
+	const char *type;
+	Json *plugin;
+	if (!hop || !json_object_is_type(hop,json_type_object))
+		return 0;
+	type = str(hop,"type");
+	if (word(type,"hysteria2 hysteria tuic wireguard"))
+		return 1;
+	if (!strcmp(type,"shadowsocks")) {
+		if (!supports_network(hop,"udp") || mux_enabled(hop) || get(hop,"transport"))
+			return 0;
+		plugin = get(hop,"plugin");
+		if (plugin && (!json_object_is_type(plugin,json_type_string) ||
+		               *json_object_get_string(plugin)))
+			return 0;
+		return 1;
+	}
+	if (word(type,"vless vmess trojan") &&
+	    !strcmp(str(get(hop,"transport"),"type"),"quic"))
+		return 1;
+	return 0;
+}
+
 static int add_pair(Json *root, Json *pair, int id, int active)
 {
 	char tag[32], via_tag[32], udp_tag[40], udp_via_tag[40];
 	Json *src_out = get(pair,"outbound"), *src_via = get(pair,"relay");
 	Json *out = runtime_node(src_out);
 	if (!out) return 0;
+	harden_client_multiplex(out);
 	node_tag(tag,sizeof(tag),id,active,0);
 	json_object_object_add(out,"tag",json_object_new_string(tag));
 	json_object_array_add(get(root,"outbounds"),out);
@@ -624,6 +713,7 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 	if (src_via) {
 		Json *via = runtime_node(src_via);
 		if (!via) return 0;
+		harden_client_multiplex(via);
 		node_tag(via_tag,sizeof(via_tag),id,active,1);
 		json_object_object_add(via,"tag",json_object_new_string(via_tag));
 		json_object_array_add(get(root,"outbounds"),via);
@@ -633,15 +723,20 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 		if (!pinned && !literal_ip(str(out,"server")))
 			json_object_object_add(out,"domain_resolver",json_object_new_string("adguard"));
 	}
-	/* Clone an isolated, multiplex-free real-time UDP proxy channel on the
-	 * same proxy node(s) with orthogonal routing_mark=65536 (bit 16) on the
-	 * first hop (direct exit or relay-udp when detour is configured). */
+	/* Clone an isolated real-time UDP proxy channel on the same proxy node(s):
+	 * - Keep a dedicated bounded multiplex pool on <tag>-udp when the exit
+	 *   enables multiplex, while stripping multiplex from outer <via>-udp.
+	 * - Only apply orthogonal routing_mark=65536 (bit 16) on native-UDP first
+	 *   hops to avoid intra-TCP-stream reordering in BT10_SB_QOS. */
 	if (outbound_supports_udp(src_out) &&
 	    snprintf(udp_tag,sizeof(udp_tag),"%s-udp",tag) < (int)sizeof(udp_tag) &&
 	    !has_outbound(root,udp_tag)) {
 		Json *udp_out = runtime_node(src_out);
 		if (!udp_out) return 0;
-		json_object_object_del(udp_out,"multiplex");
+		if (!configure_udp_multiplex(udp_out,src_out)) {
+			json_object_put(udp_out);
+			return 0;
+		}
 		json_object_object_add(udp_out,"tag",json_object_new_string(udp_tag));
 		if (pinned && !literal_ip(str(udp_out,"server")))
 			json_object_object_add(udp_out,"domain_resolver",json_object_new_string("entry"));
@@ -657,7 +752,8 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 			}
 			json_object_object_del(udp_via,"multiplex");
 			json_object_object_add(udp_via,"tag",json_object_new_string(udp_via_tag));
-			json_object_object_add(udp_via,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
+			if (first_hop_is_native_udp(udp_via))
+				json_object_object_add(udp_via,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
 			json_object_object_add(udp_out,"detour",json_object_new_string(udp_via_tag));
 			if (pinned && !literal_ip(str(udp_via,"server")))
 				json_object_object_add(udp_via,"domain_resolver",json_object_new_string("entry"));
@@ -666,8 +762,62 @@ static int add_pair(Json *root, Json *pair, int id, int active)
 			json_object_array_add(get(root,"outbounds"),udp_out);
 			json_object_array_add(get(root,"outbounds"),udp_via);
 		} else {
-			json_object_object_add(udp_out,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
+			if (first_hop_is_native_udp(udp_out))
+				json_object_object_add(udp_out,"routing_mark",json_object_new_int(BT10_SB_RT_MARK));
 			json_object_array_add(get(root,"outbounds"),udp_out);
+		}
+	}
+	return 1;
+}
+
+/* L1-1: Isolate local DoH forwards (doh-0..3) from client multiplex head-of-line
+ * blocking whenever the active exit or its chained relay enables multiplex. */
+static int add_proxy_dns(Json *root, Json *pair)
+{
+	Json *src_out = get(pair,"outbound"), *src_via = get(pair,"relay");
+	if (!mux_enabled(src_out) && (!src_via || !mux_enabled(src_via)))
+		return 1;
+	int pinned = count(get(get(root,"dns"),"servers")) > 1;
+	Json *dns_out = runtime_node(src_out);
+	if (!dns_out) return 0;
+	json_object_object_del(dns_out,"multiplex");
+	json_object_object_add(dns_out,"tag",json_object_new_string("proxy-dns"));
+	if (pinned && !literal_ip(str(dns_out,"server")))
+		json_object_object_add(dns_out,"domain_resolver",json_object_new_string("entry"));
+	if (src_via) {
+		if (mux_enabled(src_via)) {
+			Json *dns_via = runtime_node(src_via);
+			if (!dns_via) {
+				json_object_put(dns_out);
+				return 0;
+			}
+			json_object_object_del(dns_via,"multiplex");
+			json_object_object_del(dns_via,"routing_mark");
+			json_object_object_add(dns_via,"tag",json_object_new_string("relay-dns"));
+			if (pinned && !literal_ip(str(dns_via,"server")))
+				json_object_object_add(dns_via,"domain_resolver",json_object_new_string("entry"));
+			json_object_object_add(dns_out,"detour",json_object_new_string("relay-dns"));
+			if (!pinned && !literal_ip(str(dns_out,"server")))
+				json_object_object_add(dns_out,"domain_resolver",json_object_new_string("adguard"));
+			json_object_array_add(get(root,"outbounds"),dns_out);
+			json_object_array_add(get(root,"outbounds"),dns_via);
+		} else {
+			json_object_object_add(dns_out,"detour",json_object_new_string("relay"));
+			if (!pinned && !literal_ip(str(dns_out,"server")))
+				json_object_object_add(dns_out,"domain_resolver",json_object_new_string("adguard"));
+			json_object_array_add(get(root,"outbounds"),dns_out);
+		}
+	} else {
+		json_object_array_add(get(root,"outbounds"),dns_out);
+	}
+	Json *rules = get(get(root,"route"),"rules");
+	for (int i=0; i<count(rules); ++i) {
+		Json *r = json_object_array_get_idx(rules,i);
+		Json *in = get(r,"inbound");
+		if (in && json_object_is_type(in,json_type_array) && count(in) > 0 &&
+		    !strcmp(json_object_get_string(json_object_array_get_idx(in,0)),"doh-0")) {
+			json_object_object_add(r,"outbound",json_object_new_string("proxy-dns"));
+			break;
 		}
 	}
 	return 1;
@@ -1091,14 +1241,16 @@ static Json *runtime(Json *profile, const char *ip)
 	if (mode & SB_MIXED) listener(root,"mixed",ip,number(profile,"port"));
 	if (mode & SB_TRANSPARENT) listener(root,"tproxy","::",SB_TRANSPARENT_PORT);
 	/* Draft validation, probes and the home server must not own these ports. */
+	int has_doh = 0;
 	if (get(profile,"nodes") && json_object_get_boolean(get(profile,"enabled"))) {
 		if (!entry_addresses(profile,0,0)) {
 			json_object_put(root);
 			return NULL;
 		}
 		doh_listeners(root,profile);
+		has_doh = 1;
 	}
-	if (!add_pair(root,pair,-1,active) || !add_routes(root,profile,ip)) {
+	if (!add_pair(root,pair,-1,active) || (has_doh && !add_proxy_dns(root,pair)) || !add_routes(root,profile,ip)) {
 		json_object_put(root);
 		return NULL;
 	}
@@ -1636,4 +1788,141 @@ void sb_notify_failed(char **reply)
 		}
 	}
 	if (result) json_object_put(result);
+}
+
+#ifdef SB_MANAGED_CORE
+static void sb_drain_stream(FILE *stream, int len)
+{
+	unsigned char *trash;
+	unsigned long left = len > 0 ? (unsigned long)len : 0UL;
+	if (!stream || !left || left > (unsigned long)SB_REQUEST_MAX)
+		return;
+	trash = malloc(4096);
+	if (!trash)
+		return;
+	while (left > 0) {
+		size_t want = left < 4096UL ? (size_t)left : 4096UL;
+		size_t got = fread(trash, 1, want, stream);
+		if (got == 0 || feof(stream) || ferror(stream))
+			break;
+		left -= (unsigned long)got;
+	}
+	free(trash);
+}
+#endif
+
+char *sb_core_upload(FILE *stream, int len, const char *lan_ip, int running)
+{
+#ifndef SB_MANAGED_CORE
+	(void)stream;
+	(void)len;
+	(void)lan_ip;
+	(void)running;
+	return strdup("{\"ok\":false,\"error\":\"Core upload unavailable\"}");
+#else
+	const char *err = NULL;
+	const char *tmp = SB_CORE_UPLOAD ".tmp";
+	int gate = -1, fd = -1, out = -1;
+	Json *catalog = NULL, *result = NULL;
+	char *response;
+
+	if (!stream || len <= 0 || (unsigned long)len > SB_CORE_UPLOAD_MAX) {
+		err = "Invalid core archive size";
+		goto done;
+	}
+	if (!private_dir(SB_RUNTIME) || !private_dir(CORE_RUN)) {
+		sb_drain_stream(stream, len);
+		err = "Core update unavailable";
+		goto done;
+	}
+	gate = core_enter(CORE_GATE);
+	if (gate < 0) {
+		sb_drain_stream(stream, len);
+		err = "Core update busy";
+		goto done;
+	}
+	fd = core_enter(CORE_LOCK);
+	if (fd >= 0)
+		unlink(CORE_REQUEST);
+	close(gate);
+	gate = -1;
+	if (fd < 0) {
+		sb_drain_stream(stream, len);
+		err = "Core update busy";
+		goto done;
+	}
+	unlink(tmp);
+	unlink(SB_CORE_UPLOAD);
+	out = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (out < 0) {
+		sb_drain_stream(stream, len);
+		err = "Core upload storage unavailable";
+		goto done;
+	}
+	{
+		unsigned char *buf = malloc(32768);
+		unsigned long left = (unsigned long)len;
+		int io_ok = (buf != NULL);
+		while (io_ok && left > 0) {
+			size_t want = left < 32768UL ? (size_t)left : 32768UL;
+			size_t got = fread(buf, 1, want, stream);
+			if (got == 0) {
+				io_ok = 0;
+				break;
+			}
+			left -= (unsigned long)got;
+			size_t pos = 0;
+			while (io_ok && pos < got) {
+				ssize_t w = write(out, buf + pos, got - pos);
+				if (w < 0 && errno == EINTR)
+					continue;
+				if (w <= 0) {
+					io_ok = 0;
+					break;
+				}
+				pos += (size_t)w;
+			}
+			if (left > 0 && (feof(stream) || ferror(stream))) {
+				io_ok = 0;
+				break;
+			}
+		}
+		free(buf);
+		if (!io_ok || ferror(stream) || fsync(out) != 0 || fchmod(out, 0600) != 0)
+			io_ok = 0;
+		if (close(out) != 0)
+			io_ok = 0;
+		out = -1;
+		if (!io_ok || rename(tmp, SB_CORE_UPLOAD) != 0) {
+			unlink(tmp);
+			unlink(SB_CORE_UPLOAD);
+			err = "Core upload transfer failed";
+			goto done;
+		}
+	}
+	if (!core_spawn_locked(fd, "--install-file", SB_CORE_UPLOAD, NULL)) {
+		unlink(SB_CORE_UPLOAD);
+		err = "Core update unavailable";
+		goto done;
+	}
+	result = status_response(catalog = read_profile(), lan_ip, running);
+done:
+	if (out >= 0) {
+		close(out);
+		unlink(tmp);
+	}
+	if (gate >= 0)
+		close(gate);
+	if (fd >= 0)
+		close(fd);
+	if (!result)
+		result = json_object_new_object();
+	json_object_object_add(result, "ok", json_object_new_boolean(!err));
+	json_object_object_add(result, "error", json_object_new_string(err ? err : ""));
+	response = strdup(encode(result));
+	json_object_put(result);
+	if (catalog)
+		json_object_put(catalog);
+	return response;
+#endif
 }

@@ -16,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1592,7 +1591,6 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (strcmp(argv[1], "run")) return 1;
-	(void)setpriority(PRIO_PROCESS, 0, 5);
 	/* A stalled worker may die after the shutdown deadline. Retain a
 	 * cleanup-only request even if auto was paused during shutdown. */
 	int marker = open(RECOVERY, O_CREAT|O_WRONLY|O_NOFOLLOW|O_CLOEXEC, 0600);

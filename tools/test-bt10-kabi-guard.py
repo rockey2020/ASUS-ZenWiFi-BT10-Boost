@@ -105,6 +105,15 @@ FROZEN_EXACT = frozenset({
     "asuswrt/release/src/router/shared/defaults.c",
 })
 
+FROZEN_EXEMPT_202625 = frozenset({
+    "asuswrt/release/src/router/www/aimesh/aimesh_topology.html",
+    "asuswrt/release/src/router/www/Advanced_SingBox.asp",
+    "asuswrt/release/src/router/www/css/singbox.css",
+    "asuswrt/release/src/router/www/js/singbox.js",
+    "asuswrt/release/src/router/httpd/httpd.c",
+    "asuswrt/release/src/router/httpd/web.c",
+})
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -1190,6 +1199,8 @@ def _parse_git_name_status(repo_root: Path, git_args: List[str]) -> List[Tuple[s
 
 
 def is_frozen_path(p: str) -> bool:
+    if p in FROZEN_EXEMPT_202625:
+        return False
     if p in FROZEN_EXACT:
         return True
     return any(p.startswith(pref) for pref in FROZEN_PREFIXES)

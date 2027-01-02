@@ -13,6 +13,7 @@ static int core_healthy(int client, int server)
 {
 	struct srv_instance live;
 	return (!client || bt10_singbox_dns_ready()) &&
+	       (!bt10_adguard_enabled() || bt10_adguard_dns_listening()) &&
 	       (!server || (srv_read(&live) && srv_ready(&live)));
 }
 

@@ -4,8 +4,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+
 const root = process.argv[2] || path.join(__dirname, '../asuswrt/release/src/router/www');
-const src = fs.readFileSync(path.join(root, 'aimesh/aimesh_topology.html'), 'utf8');
+const htmlPath = path.join(root, 'aimesh/aimesh_topology.html');
+const rawBytes = fs.readFileSync(htmlPath);
+assert(!rawBytes.slice(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), 'aimesh_topology.html must not have UTF-8 BOM');
+assert(!rawBytes.includes(Buffer.from('\r\n')), 'aimesh_topology.html must use pure LF');
+const src = rawBytes.toString('utf8');
+
 function part(first, last) {
     const start = src.indexOf(first), end = src.indexOf(last, start);
     assert(start >= 0 && end > start, first);
@@ -16,7 +22,12 @@ const quality = part('function get_connect_quality(', 'function gen_real_port_ty
 const select = part('function control_category_block(', 'function gen_custom_select(');
 assert.match(select, /window\.bt10Backhaul\.select\(_category\)/);
 assert.match(src, /_signal_quality\.quality == -1\) quality_css = "unknown"/);
-assert.doesNotMatch(panel, /innerHTML|\.html\(|\.insertAdjacentHTML|document\.write|<[^>]*\bonclick\s*=/i);
+// Static DOM security, pure-ASCII, and zero duplicate 120 s probe guard on BT10_BACKHAUL block.
+assert.doesNotMatch(panel, /innerHTML|\.html\(|\.insertAdjacentHTML|document\.write|\beval\s*\(|<[^>]*\bonclick\s*=/i);
+assert.equal([...Buffer.from(panel, 'utf8')].filter(b => b >= 0x80).length, 0, 'BT10_BACKHAUL block must be 100% pure ASCII');
+assert.doesNotMatch(panel, /<#[^#]+#>/, 'BT10_BACKHAUL block must have 0 dict tags');
+assert.doesNotMatch(panel, /bt10_probe\.cgi|bt10-bh-probe|data-bt10-probe-|bt10-probe-card|bt10-sparkline|probe_result|\bpaired\b/i,
+    'BT10_BACKHAUL block must not retain duplicate 120 s probe code or /bt10_probe.cgi calls');
 
 class Element {
     constructor(tag) {
@@ -26,19 +37,32 @@ class Element {
         this.label = '';
         this.parent = null;
         this.scrollTop = 0;
+        this.disabled = false;
+        this.open = false;
+        this.className = '';
+        this.attrs = {};
     }
     get parentNode() { return this.parent; }
     get isConnected() { return this.root || !!this.parent?.isConnected; }
     get textContent() { return this.label + this.children.map(c => c.textContent).join(' '); }
-    set textContent(value) { this.label = value; this.children = []; }
+    set textContent(value) { this.label = String(value); this.children = []; }
     appendChild(el) {
         if (el.parent) el.remove();
         this.children.push(el);
         el.parent = this;
+        return el;
     }
-    insertBefore(el) { this.appendChild(el); }
+    insertBefore(el, ref) {
+        if (el.parent) el.remove();
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, el);
+        else this.children.push(el);
+        el.parent = this;
+        return el;
+    }
     querySelector() { return null; }
-    setAttribute(name, val) { this[name] = val; }
+    setAttribute(name, val) { this[name] = String(val); this.attrs[name] = String(val); }
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
     remove() {
         if (!this.parent) return;
         this.parent.children = this.parent.children.filter(c => c !== this);
@@ -48,25 +72,36 @@ class Element {
     buttons() { return this.children.flatMap(c => c.tag === 'button' ? [c] : c.buttons()); }
 }
 
+function findAll(el, pred) {
+    if (!el) return [];
+    return (pred(el) ? [el] : []).concat(el.children.flatMap(c => findAll(c, pred)));
+}
+function findOne(el, pred, msg) {
+    const list = findAll(el, pred);
+    assert(list.length >= 1, msg || 'expected matching element');
+    return list[0];
+}
+
 const cap = '00:01:02:03:04:05', first = '02:11:22:33:44:AA', second = '02:11:22:33:44:BB';
-const host = new Element('host');
-host.root = true;
-const head = new Element('head');
-head.root = true;
-const body = new Element('body');
-body.root = true;
+const host = new Element('host'); host.root = true;
+const head = new Element('head'); head.root = true;
+const body = new Element('body'); body.root = true;
 const docListeners = new Map();
-const requests = [], writes = [], timers = new Map();
-let clock = 1000, next = 0;
+const requests = [], writes = [], copied = [];
+const timers = new Map();
+let clock = 1000, nextTimerId = 0, throwOnNvram = false, probeRequestCount = 0;
 const group = {removeClass(){return this;}, addClass(){}, find(){return this;}, parent(){return this;}, hide(){}, show(){}};
+
 const ctx = vm.createContext({
     based_modelid:'BT10', ui_lang:'EN', cap_mac:cap, current_click_mac:cap, current_click_tab:'client',
     aimesh_data:{cfg_clientlist:[cap,first,second].map(mac => ({mac,online:1}))},
+    navigator:{clipboard:{writeText(s){ copied.push(s); return Promise.resolve(); }}},
     document:{
         head,
         body,
         getElementById:id => head.children.find(c => c.id === id) || null,
         createElement:tag => new Element(tag),
+        createElementNS:(_ns, tag) => new Element(tag),
         querySelector:key => {
             assert.equal(key, '#network_block .backhaul_info');
             return host;
@@ -81,698 +116,508 @@ const ctx = vm.createContext({
     },
     display_network_block(){}, display_client_block(){},
     handle_re_path:v => v, Date:{now:() => clock},
-    setTimeout:fn => { timers.set(++next,fn); return next; },
+    setTimeout:(fn, ms) => { const id = ++nextTimerId; timers.set(id, {fn, ms: ms || 0}); return id; },
     clearTimeout:id => timers.delete(id),
     $:Object.assign(() => group, {ajax:options => {
+        if (String(options?.url || '').includes('bt10_probe')) probeRequestCount++;
         requests.push(options);
         return {abort(){ options.aborted = true; options.error(); }};
     }}),
-    httpApi:{nvramSet(data, callback){ writes.push({data:JSON.parse(JSON.stringify(data)), callback}); }}
+    httpApi:{nvramSet(data, callback){
+        if (throwOnNvram) throw new Error('nvram write failed');
+        writes.push({data:JSON.parse(JSON.stringify(data)), callback});
+    }}
 });
 ctx.window = ctx;
+
 function load() { vm.runInContext([panel,quality,select].join('\n'), ctx); }
 function node(mac) { ctx.current_click_mac = mac; ctx.control_category_block('network'); }
 function modal() { return body.children.find(c => c['data-bt10-modal'] === '1') || null; }
+function assertNoProbeUi(m) {
+    assert(m, 'modal must exist');
+    const forbiddenDom = findAll(m, el =>
+        el.id === 'bt10-bh-probe' ||
+        el['data-bt10-probe-card'] === '1' ||
+        el['data-bt10-probe-run'] === '1' ||
+        el['data-bt10-probe-toggle'] === '1' ||
+        /\bbt10-(probe|spark|mini-stat|layer3)/.test(el.className || '')
+    );
+    assert.equal(forbiddenDom.length, 0, 'modal must not contain duplicate 120 s probe DOM or empty layer3 wrapper');
+    assert.doesNotMatch(
+        m.textContent,
+        /120\s*s\s*Backhaul|Run\s*120\s*s\s*Test|120\s*\u79d2\u56de\u7a0b\u4e0e\u63a5\u5165\u77ed\u6d4b|\u5f00\u59cb\s*120\s*\u79d2\u77ed\u6d4b|probe tests|\u77ed\u6d4b\u529f\u80fd/i,
+        'modal must not render 120 s probe copy'
+    );
+}
 function openDetails() {
-    const btn = host.buttons().find(b => /Backhaul Details|查看回程详情/.test(b.textContent));
+    const btn = host.buttons().find(b => /Backhaul Details|\u67e5\u770b\u56de\u7a0b\u8be6\u60c5/.test(b.textContent));
     assert(btn, 'missing Backhaul Details button in sidebar');
     btn.onclick();
     assert(modal(), 'modal should mount into document.body on click');
+    assertNoProbeUi(modal());
     return modal();
 }
-function modalButtons() {
+function modalControls() {
     const m = modal();
     assert(m, 'modal must be open');
-    const btns = m.buttons();
-    const closeBtn = btns.find(b => b.textContent === '×');
-    const toggle = btns.find(b => /read-only|Enable steering|Reading setting|只读|启用调度|读取设置/.test(b.textContent));
-    const run = btns.find(b => /120 s|Test running|120 秒|短测进行中/.test(b.textContent));
-    assert(closeBtn && toggle && run, 'expected close, toggle, and run buttons in modal');
-    return {closeBtn, toggle, run};
+    assertNoProbeUi(m);
+    const closeBtn = findOne(m, el => el.tag === 'button' && el.textContent === '\u00d7', 'close button');
+    const autoBtn = findOne(m, el => el['data-bt10-sh-mode'] === 'auto', 'auto button');
+    const roBtn = findOne(m, el => el['data-bt10-sh-mode'] === 'readonly', 'readonly button');
+    const macCopy = findOne(m, el => el['data-bt10-mac-copy'] === '1', 'mac copy button');
+    const drawer = findOne(m, el => el.tag === 'details' && el['data-bt10-section'] === 'driver', 'engineering drawer');
+    const modalBody = findOne(m, el => el['data-bt10-modal-body'] === '1', 'modal body');
+    assert.equal(drawer.parent, modalBody, 'engineering drawer must sit directly inside modal body');
+    const tabs = {};
+    for (const k of ['identity', 'links', 'queues', 'notes']) {
+        tabs[k] = findOne(m, el => el['data-bt10-tab'] === k, 'tab ' + k);
+    }
+    return {closeBtn, autoBtn, roBtn, macCopy, drawer, modalBody, tabs};
+}
+function selectTab(name) {
+    const {tabs} = modalControls();
+    tabs[name].onclick();
+    assert.equal(tabs[name].getAttribute('aria-selected'), 'true');
 }
 function fireKey(key) {
     for (const fn of [...(docListeners.get('keydown') || [])]) fn({key});
 }
-function take(method='GET') {
+function take() {
     const req = requests.shift();
-    assert.equal(req.type,method);
-    assert.equal(req.url, method === 'GET' ? '/bt10_backhaul.cgi' : '/bt10_probe.cgi');
+    assert(req, 'expected pending ajax request');
+    assert.equal(req.type, 'GET');
+    assert.equal(req.url, '/bt10_backhaul.cgi');
     assert(req.timeout > 0 && req.dataType === 'json');
     return req;
 }
 function tick() {
-    assert.equal(timers.size,1);
-    const [id,fn] = timers.entries().next().value;
+    const pollEntry = [...timers.entries()].find(([, t]) => t.ms === 4000);
+    assert(pollEntry, 'expected active 4000ms poll timer');
+    const [id, t] = pollEntry;
     timers.delete(id);
     clock += 4000;
-    fn();
+    t.fn();
+}
+function fireShortTimer(ms) {
+    const entry = [...timers.entries()].find(([, t]) => t.ms === ms);
+    assert(entry, 'expected timer with ms=' + ms);
+    const [id, t] = entry;
+    timers.delete(id);
+    clock += ms;
+    t.fn();
 }
 function mlo(data, online=1) {
     return ctx.get_connect_quality({product_id:'BT10',re_path:'512',online,mlo_status:data});
 }
+
+// 1. Style injection & MLO quality scoring
 load();
-// Idempotent scoped style injection into document.head.
 assert.equal(head.children.filter(c => c['data-bt10-style'] === '1').length, 1);
 const styleNode = head.children.find(c => c['data-bt10-style'] === '1');
 assert.match(styleNode.textContent, /not-allowed/);
 assert.match(styleNode.textContent, /max-width:560px/);
 assert.match(styleNode.textContent, /min-height:40px/);
+assert.match(styleNode.textContent, /\.bt10-body > \*\{flex:0 0 auto;\}/);
+assert.doesNotMatch(styleNode.textContent, /\.bt10-(probe|sparkline|mini-stat|layer3|btn-subtle)/);
 load();
 assert.equal(head.children.filter(c => c['data-bt10-style'] === '1').length, 1, 'reloading must not duplicate style tag');
-for (const [value,expected] of [[-69,3],[-70,2],[-80,2],[-81,1],[0,-1],[-127,-1],['',-1],['-12px',-1],['<img>',-1]])
-    assert.equal(mlo({rssi6g:value}).quality,expected);
-assert.equal(mlo().quality,-1);
-assert.equal(mlo(null,0).quality,0);
-assert.equal(mlo({rssi5g:'-64',rssi6g:'-88'}).rssi,-88);
-assert.equal(mlo({rssi5g:'-64',rssi6g:'-88'}).quality_text,'Weak');
-const links = mlo({rssi2g:'',rssi5g:'-63',rssi6g:'<img>',rssi_bad:'<script>'}).rssi_info;
-assert.equal(links.length,3);
-assert.doesNotMatch(JSON.stringify(links), /<|NaN/);
 
+for (const [value,expected] of [[-69,3],[-70,2],[-80,2],[-81,1],[0,-1],[-127,-1],['',-1],['-12px',-1],['<img>',-1]])
+    assert.equal(mlo({rssi6g:value}).quality, expected);
+assert.equal(mlo().quality, -1);
+assert.equal(mlo(null, 0).quality, 0);
+assert.equal(mlo({rssi5g:'-64',rssi6g:'-88'}).rssi, -88);
+assert.equal(mlo({rssi5g:'-64',rssi6g:'-88'}).quality_text, 'Weak');
+const qLinks = mlo({rssi2g:'',rssi5g:'-63',rssi6g:'<img>',rssi_bad:'<script>'}).rssi_info;
+assert.equal(qLinks.length, 3);
+assert.doesNotMatch(JSON.stringify(qLinks), /<|NaN/);
+
+// 2. CAP skipped; sidebar compact dual buttons; modal open/close/lock/restore + MAC copy + capsule switch + zero probe UI
 node(cap);
-assert.equal(requests.length,0);
+assert.equal(requests.length, 0);
 node(first); node(first);
-assert.equal(requests.length,1);
-const data = {
-    uptime:1000,configured:false,channels:['0','48/160','11'],
-    smart:{uptime:990,enabled:0,nodes:[{mac:second, links:[{id:0,rssi:-33}]},
-        {mac:first.toLowerCase(),control:1,pending:0,links:[
-            {id:0,unit:1,band:5,rssi:-65,txop:50,retry:2,obss:39,exhausted:5,tid:255,requested:240},
-            {id:1,unit:0,band:6,rssi:-81,retry:-1}]}]},
+assert.equal(requests.length, 1);
+
+// Even when backend payload includes a legacy `probe` object, modal must ignore it and render 0 probe UI.
+const baseData = {
+    uptime:1000, configured:false, channels:['0','48/160','11'],
+    smart:{uptime:990, enabled:0, nodes:[
+        {mac:second, links:[{id:0,rssi:-33}]},
+        {mac:first.toLowerCase(), control:1, pending:0, reason:'disabled',
+            expected:3, reported_assoc:3, effective_assoc:3, effective_active:3, maps:'full', scb:'ok', assoc:3, active:3,
+            links:[
+                {id:0,unit:0,band:6,bss:0,rssi:-54,txop:94,obss:0,retry:1,exhausted:0,verified:1,assoc:3,active:3,tid_dl:255,tid_ul:255,requested:240,tx_phy:6125000,rx_phy:3266660,tx_mcs:10,tx_nss:3,tx_gi:1600,rx_mcs:8,rx_nss:4,rx_gi:1600,ms:4000,tx_bytes:1840000,rx_bytes:420000,stability:98,windows:3,msi:'primary'},
+                {id:1,unit:1,band:5,bss:0,rssi:-65,txop:58,obss:8,retry:-1,verified:1,assoc:3,active:3,tx_phy:3402770,ms:4000,rx_bytes:0,msi:'secondary'}
+            ]}
+    ]},
+    queues:[{group:`d${first.toLowerCase().replace(/:/g,'')}-000000000000-3`,dev:'wds0.0.1',state:'observing',reason:'idle',rtt_us:9420,rtt_p95_us:10180,rtt_n:12,qos:0,coexist:1,rate_kbit:0,tx_kbit:4800,q_kbit:0,active_mask:3,dt_ms:2000,tx_bytes:1200000,q_bytes:0,backlog:0,drops:0,air_us:420,local_busy:0,air_busy:0,share_pct:100}],
     probe:{mac:first,uptime:999,running:0,sent:10,received:9,p95:6,p99:8,jitter:2,
         history:[1,2,4,null,8],cpu:31,softdrops:3,squeeze:1,accel:0}
 };
-take().success(data);
-// Sidebar stays compact: shows summary badges, band RSSI, and buttons, without the verbose modal dump.
-for (const value of ['Wireless backhaul','-65 dBm','-81 dBm','Read-only','Backhaul Details','Diagnostics'])
-    assert(host.textContent.includes(value), 'sidebar missing: ' + value);
-assert.doesNotMatch(host.textContent, /-33 dBm|-1%|NaN|SCB reads|Driver verification/);
-assert.equal(modal(), null);
-assert.equal(writes.length,0);
-const shortcut = host.links()[0];
-assert.equal(shortcut.textContent, 'Diagnostics');
-assert.equal(shortcut.href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+take().success(baseData);
 
-// Open modal and verify complete telemetry, controls, body overflow lock/restore, Esc/backdrop/X close, and in-place refresh.
+for (const value of ['Wireless backhaul','-54 dBm','-65 dBm','Read-only','Backhaul Details','Diagnostics'])
+    assert(host.textContent.includes(value), 'sidebar missing: ' + value);
+assert.doesNotMatch(host.textContent, /-33 dBm|-1%|NaN|SCB reads|Protocol & Engineering/);
+assert.equal(modal(), null);
+assert.equal(writes.length, 0);
+assert.equal(host.buttons().length, 1);
+assert.equal(host.links().length, 1);
+assert.equal(host.links()[0].href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+
 body.style.overflow = 'auto';
 openDetails();
 assert.equal(body.style.overflow, 'hidden');
-// Calling openDetails click again while already open must not clobber saved overflow.
 host.buttons().find(b => /Backhaul Details/.test(b.textContent)).onclick();
-assert.equal(body.style.overflow, 'hidden');
-// Missing verified (undefined) pill uses neutral muted tone, not orange warn.
-const findAll = (el, pred) => [...(pred(el) ? [el] : []), ...el.children.flatMap(c => findAll(c, pred))];
-const vPills = findAll(modal(), el => el['data-bt10-verified-pill'] === '1');
-assert.equal(vPills.length, 2);
-assert(vPills.every(p => p['data-bt10-tone'] === 'muted'), 'undefined verified must use muted pill tone');
-for (const value of ['-65 dBm','-81 dBm','50% / 39%','2% / 5%','0xff / 0xf0','Auto','48/160','10.0%','8 ms','31%','Absent','Read-only'])
-    assert(modal().textContent.includes(value), 'modal missing: ' + value);
-assert.doesNotMatch(modal().textContent, /-33 dBm|-1%|NaN/);
-// Verify Esc closes modal and cleans up keydown listener & body overflow.
-assert.equal(docListeners.get('keydown').size, 1);
+assert.equal(body.children.filter(c => c['data-bt10-modal'] === '1').length, 1);
+
+const ctrls = modalControls();
+assert.equal(ctrls.roBtn.getAttribute('aria-pressed'), 'true');
+assert.equal(ctrls.autoBtn.getAttribute('aria-pressed'), 'false');
+assert(!ctrls.autoBtn.disabled && !ctrls.roBtn.disabled);
+assert(!ctrls.drawer.open, 'engineering drawer collapsed by default');
+const modalDiag = findOne(modal(), el => el['data-bt10-diag-link'] === '1', 'modal top-right Diagnostics link');
+assert.equal(modalDiag.href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+assert(modalDiag.textContent.includes('Diagnostics'));
+
+// Clicking already-active Read-Only capsule is a no-op
+ctrls.roBtn.onclick();
+assert.equal(writes.length, 0);
+
+// MAC copy feedback + 1200ms restore
+ctrls.macCopy.onclick();
+assert.equal(copied[copied.length - 1], first);
+assert(ctrls.macCopy.textContent.includes('Copied ' + first));
+fireShortTimer(1200);
+assert(!ctrls.macCopy.textContent.includes('Copied'));
+assert(ctrls.macCopy.textContent.includes(first));
+
+// Smart Haul capsule switch: Read-Only -> Auto Steer (loading -> confirmed -> auto clear)
+ctrls.autoBtn.onclick();
+assert.equal(writes.length, 1);
+assert.deepEqual(writes[0].data, {action_mode:'apply', smarthaul_enable:'1'});
+assert(ctrls.autoBtn.disabled && ctrls.roBtn.disabled);
+assert(modal().textContent.includes('Verifying global setting'));
+writes.shift().callback();
+take().success({...baseData, uptime:1004, configured:true, smart:{...baseData.smart, uptime:1002, enabled:1}});
+assert(!ctrls.autoBtn.disabled && !ctrls.roBtn.disabled);
+assert.equal(ctrls.autoBtn.getAttribute('aria-pressed'), 'true');
+assert.equal(ctrls.roBtn.getAttribute('aria-pressed'), 'false');
+assert(modal().textContent.includes('Setting confirmed'));
+tick(); take().success({...baseData, uptime:1008, configured:true, smart:{...baseData.smart, uptime:1006, enabled:1}});
+assert(!modal().textContent.includes('Setting confirmed'));
+
+// Smart Haul timeout & error recovery
+ctrls.roBtn.onclick();
+assert.equal(writes.length, 1);
+assert.deepEqual(writes[0].data, {action_mode:'apply', smarthaul_enable:'0'});
+writes.shift().callback();
+clock += 11000;
+take().success({...baseData, uptime:1012, configured:true});
+assert(!ctrls.roBtn.disabled);
+assert(modal().textContent.includes('Change unconfirmed'));
+
+throwOnNvram = true;
+ctrls.roBtn.onclick();
+assert(!ctrls.roBtn.disabled && !ctrls.autoBtn.disabled);
+assert(modal().textContent.includes('Apply failed'));
+throwOnNvram = false;
+
+// ESC / backdrop / X close & body overflow restore
 fireKey('Escape');
 assert.equal(modal(), null);
-assert.equal(docListeners.get('keydown').size, 0);
 assert.equal(body.style.overflow, 'auto');
-// Re-open, click backdrop to close, re-open, click X to close, then keep open for full suite.
-openDetails().onclick({target: modal()});
-assert.equal(modal(), null);
-assert.equal(body.style.overflow, 'auto');
+
 openDetails();
 assert.equal(body.style.overflow, 'hidden');
-modalButtons().closeBtn.onclick();
+modal().onclick({target:modal()});
 assert.equal(modal(), null);
 assert.equal(body.style.overflow, 'auto');
-const persistentOverlay = openDetails();
-assert.equal(body.style.overflow, 'hidden');
-const persistentBody = persistentOverlay.children[0].children[1];
-persistentBody.scrollTop = 185;
 
-let {run, toggle} = modalButtons();
-run.onclick(); run.onclick();
-const req = take('POST');
-assert.equal(req.data.node,first);
-assert.equal(requests.length,0);
-req.success({ok:true});
-take().success({...data,probe:{...data.probe,running:1}});
-assert.equal(modal(), persistentOverlay, 'modal overlay must persist without flicker across polls');
-assert.equal(persistentBody.scrollTop, 185, 'modal scrollTop must be preserved across polls');
-assert(run.disabled);
-assert.match(modal().textContent,/Replies so far/);
-assert.doesNotMatch(modal().textContent,/10\.0%|sent · loss/);
-toggle.onclick(); toggle.onclick();
-assert.equal(writes.length,1);
-assert.deepEqual(writes[0].data,{action_mode:'apply',smarthaul_enable:'1'});
-writes[0].callback();
-take().success({...data,configured:true});
-assert.match(modal().textContent,/Setting confirmed/);
-toggle.onclick();
-assert.equal(writes[1].data.smarthaul_enable,'0');
-clock += 11000; tick();
-take().success({...data,configured:1,uptime:1020,probe:{...data.probe,running:1}});
-assert.match(modal().textContent,/unconfirmed/);
-assert.match(host.textContent,/Stale/);
-assert.match(modal().textContent,/Test data stale/);
-assert.doesNotMatch(modal().textContent,/dBm|8 ms/);
-tick(); take().success({...data, uptime:2000});
-assert.doesNotMatch(modal().textContent,/8 ms/);
-tick(); take().success({...data,probe:{...data.probe,error:1}});
-assert.match(modal().textContent,/Incomplete test/);
-assert.doesNotMatch(modal().textContent,/8 ms/);
-run.onclick();
-take('POST').success({ok:true});
-take().success(data);
-assert.doesNotMatch(modal().textContent,/8 ms/);
-clock += 13000; tick(); take().success(data);
-assert.match(modal().textContent,/Test unconfirmed/);
-assert(!run.disabled);
-ctx.document.hidden = true;
-tick(); assert.equal(requests.length,0);
-ctx.document.hidden = false;
-tick(); take().error();
-assert.match(host.textContent,/retrying/);
-assert.match(modal().textContent,/retrying/);
-assert(run.disabled && toggle.disabled);
+openDetails();
+modalControls().closeBtn.onclick();
+assert.equal(modal(), null);
+assert.equal(body.style.overflow, 'auto');
+
+// 3. Re-open modal and verify 4-second polling preserves drawer open, active Tab, and scrollTop (with 0 /bt10_probe.cgi requests)
+openDetails();
+const c2 = modalControls();
+c2.drawer.open = true; c2.drawer.ontoggle();
+selectTab('links');
+c2.modalBody.scrollTop = 240;
 tick();
-const slow = take();
-// Switching nodes cleanly closes the previous node's modal, keydown listener, and restores body overflow.
-node(second);
-assert(slow.aborted);
-assert.equal(modal(), null);
-assert.equal(docListeners.get('keydown').size, 0);
-assert.equal(body.style.overflow, 'auto');
-take().success(data);
-slow.success(data);
-assert.doesNotMatch(host.textContent,/-65 dBm|8 ms/);
-assert.match(host.textContent,/-33 dBm/);
-openDetails();
-modalButtons().run.onclick();
-take('POST').error();
-take().success({uptime:2,smart:null,probe:null,channels:['<img>']});
-assert.match(modal().textContent,/Test unconfirmed/);
-assert.doesNotMatch(modal().textContent,/dBm|8 ms/);
-ctx.control_category_block('client');
-assert(!timers.size && !host.children.length && !modal() && !docListeners.get('keydown')?.size);
-assert.equal(body.style.overflow, 'auto');
+take().success({...baseData, uptime:1020, configured:true, smart:{...baseData.smart, uptime:1018, enabled:1}});
+assert(c2.drawer.open, 'drawer must remain open across 4s poll');
+assert.equal(c2.tabs.links.getAttribute('aria-selected'), 'true', 'selected tab must remain across 4s poll');
+assert.equal(c2.modalBody.scrollTop, 240, 'scrollTop must be preserved across 4s poll');
+assertNoProbeUi(modal());
 
-// Distinguish link activity from MLD membership. Include a genuine zero
-// and a missing field in the same window, and an asymmetric TID map.
-const ap = '00:11:22:33:44:DD', msta = '02:12:13:14:15:16';
-const full = {id:1,unit:0,band:6,bss:0,channel:37,bw:320,bssid:ap,sta:msta,active:1,assoc:3,
-    tid_dl:255,tid_ul:15,requested:240,reason:'tid',rssi:-57,rssi_src:'scb',windows:3,stability:91,
-    tx_phy:6485300,rx_phy:3629600,tx_mcs:10,tx_nss:3,tx_gi:800,rx_mcs:9,rx_nss:2,rx_gi:1600,
-    ms:3000,tx_kbps:12064200,rx_kbps:0,tx_bytes:4524075000,rx_bytes:0,stats_src:'scb',
-    tx_pkts:75000,rx_pkts:0,successes:74992,retries:123,drops:8};
-const bad = {id:0,unit:1,band:5,tx_phy:0,rx_phy:null,tx_kbps:'33',rx_kbps:-9,tx_mcs:-1,rx_nss:9,
-    tx_gi:99,windows:1,stability:100,reason:'<img>',rssi_src:'constructor',stats_src:'<img>',
-    sta:'<script>',bssid:'00:00:00:00:00:00',assoc:3,active:1,tid_dl:0,tid_ul:256};
-const snapshot = {mac:first,mld:second,control:0,pending:0,reason:'no_scb',
-    active:1,assoc:3,hits:2,wait:5,rtt_us:1234,links:[full,bad]};
-const expanded = {...data, smart:{uptime:1000,enabled:1,nodes:[snapshot]}};
-const info = ctx.aimesh_data.cfg_clientlist[1];
-info.re_path = 512;
-node(first); take().success(expanded);
-openDetails();
-for(const value of ['No SCB stats', 'TID map mismatch', '2 / 5',second,'0x03 / 0x01','1.234 ms',
-    '37 / 320 MHz', 'On / Off','6485.3 / 3629.6','12064.2 / 0','10 / 3 / 0.8 μs','9 / 2 / 1.6 μs',
-    '0xff / 0x0f / 0xf0','91 / 3',ap,msta,'3000 ms','4524075000 / 0','75000 / 0',
-    '74992 / 8 / 123','0x00 / — / —','— / 1','one station record','does not sum links'])
-    assert(modal().textContent.includes(value), 'modal missing: ' + value);
-assert.doesNotMatch(modal().textContent, /<img>|<script>|constructor|NaN|undefined|100 \/ 1|00:00:00:00:00:00/);
-const details = el => el.tag === 'details' ? [el] : el.children.flatMap(details);
-let dList = details(modal());
-// Per-link details + driver verification details: collapsed by default, preserved across polls.
-assert(dList.length === 3 && dList.every(d => !d.open));
-dList[0].open = true; dList[0].ontoggle();
-dList[2].open = true; dList[2].ontoggle(); // driver verification <details>
-tick(); take().success(expanded);
-dList = details(modal());
-assert(dList[0].open && !dList[1].open && dList[2].open);
-tick(); take().success({...expanded,smart:{...expanded.smart,nodes:[snapshot,snapshot]}});
-assert.doesNotMatch(modal().textContent,/6485.3/);
-assert.match(modal().textContent,/No reliable/);
+// 4. All 5 Redesigned Commercial States (Idle Healthy, Active Shaping, Degraded Single-Link, Read-Only, Tri-Band MLO)
+const info = ctx.aimesh_data.cfg_clientlist.find(n => n.mac === first);
+info.re_path = '512';
+node(first);
+const mld = '02:11:22:33:55:09';
+const mldKey = mld.toLowerCase().replace(/:/g, '');
+const firstKey = first.toLowerCase().replace(/:/g, '');
 
-// Complete and partial maps are distinct from actual unicast deltas.
-const smart7 = {...snapshot,expected:3,effective_active:3,effective_assoc:3,scb:'no_scb',maps:'local',
-    links:[{...full,verified:1,msi:'primary',tx_bytes:120},
-           {...full,id:0,unit:1,band:5,verified:1,msi:'secondary',tx_bytes:375}]};
-const port = {dev:'wds0.1',group:'d0211223344aa-0211223344bb-3',state:'regulating',reason:'hold',
-    dt_ms:2000,tx_bytes:200000,q_bytes:199000,coverage_pct:99,tx_kbit:800,q_kbit:796,
-    rate_kbit:84000,active_mask:3,rtt_us:2345,rtt_p95_us:6543,rtt_n:8,air_us:5678,
-    local_busy:1,air_busy:0,backlog:5432,drops:7};
-const history = lost => Array.from({length:120},(_,i) => lost.includes(i) ? null : 1);
-const access7 = {reason:'done',unit:1,ps:1,samples:12,ps_samples:5,apsd:3,rssi_dbm:-47,
-    sent:120,received:118,p95_us:2934,history:history([2,3])};
-const probe7 = {...data.probe,sent:120,received:117,history:history([1,2,55]),start_uptime:880,
-    squeeze_cpu:[0,17,2,51],squeeze:70,access:access7};
-function refresh7(n,queues,probe=probe7){
-    tick(); take().success({...expanded,smart:{...expanded.smart,nodes:[n]},queues,probe});
-}
-refresh7(smart7,[port,{...port,group:'d0211223344bc-0211223344bb-3',dev:'other'}]);
-// Sidebar compactly reflects verified MLO, shaping rate, and peer RTT / P95.
-for (const value of ['Two links MLO','84 Mbps','2.345 ms / 6.543 ms','6 GHz','5 GHz','CH 37 · 320M','-57 dBm'])
-    assert(host.textContent.includes(value), 'sidebar missing: ' + value);
-for(const value of ['Two links','Verified per link','0.00032 / 0','Wireless backhaul links',
-    'Local link map','Verified assoc.','Verified active','0x03 (2 links: 5G+6G)',
-    '2.5%','1–2, 55','1 / 2 / 1','CPU3 51','-47 dBm','2.934 ms','On / 5 / 12',
-    'Group peer probe','wds0.1','2.345 ms / 6.543 ms / 8','199000 / 200000','99%',
-    '5432 / 7','5678 μs','84 Mbps']) assert(modal().textContent.includes(value), 'modal missing: ' + value);
-assert.doesNotMatch(modal().textContent,/other|NaN|undefined/);
-
-// Verified full-group impl103 with scb_zero shows clear STA-verified label instead of error.
-refresh7({...smart7,maps:'full',scb:'scb_zero',reason:'ready',links:[
-    {...full,verified:1,msi:'primary',reason:'ready',tx_bytes:120},
-    {...full,id:0,unit:1,band:5,verified:1,msi:'secondary',reason:'ready',tx_bytes:375}]}, [port]);
-assert.match(modal().textContent, /SCB address absent \(STA-verified\)/);
-assert.doesNotMatch(host.textContent, /SCB address absent/);
-
-refresh7({...smart7,maps:'partial',effective_active:1},
-    [{...port,q_bytes:250001,coverage_pct:125}],{...probe7,access:{...access7,reason:'changed'}});
-assert.match(modal().textContent,/Single link/);
-assert.match(modal().textContent,/outside 80–125%/);
-assert.doesNotMatch(modal().textContent,/Two links|Missing on both|2.934 ms/);
-refresh7({...smart7,maps:'unknown',reason:'msi_conflict'},[{...port,q_bytes:undefined}],
-    {...probe7,access:{...access7,received:119}});
-assert.match(modal().textContent,/Unproven/);
-assert.doesNotMatch(modal().textContent,/Missing on both|5432|99%/);
-refresh7(smart7,[{...port,group:'d0211223344aa-0211223344cc-3'}]);
-assert.doesNotMatch(modal().textContent,/wds0.1|6.543 ms/);
-refresh7(smart7,[{mac:'0211223344aa',reason:'fdb',rtt_us:2654,rtt_n:1,rtt_p95_us:9753}],
-    {...probe7,access:{...access7,received:0,history:Array(120).fill(null)}});
-assert.match(modal().textContent,/Node only/);
-assert.match(modal().textContent,/2.654 ms/);
-assert.match(modal().textContent,/ignore ICMP/);
-assert.doesNotMatch(modal().textContent,/Missing on both|9.753 ms/);
-
-// .8: reproduce a single independently verified link, then a verified group.
-const primary8 = {...full,unit:0,id:0,msi:'primary',verified:1,tx_bytes:13327,rx_bytes:4406,
-    sample_ms:3004,sample_frames:17,sample_retries:5,sample_ready:0};
-const sparse8 = {...snapshot,expected:7,scb:'scb_peer',maps:'unknown',reason:'scb_peer',
-    scb_tries:5,scb_local:0,scb_zero:2,scb_alias:1,scb_foreign:1,scb_exact:0,scb_io:1,scb_bad:0,
-    links:[primary8,{id:1,unit:1,msi:'missing',verified:0},{id:2,unit:2,msi:'missing',verified:0}]};
-const observer8 = {mac:'0211223344aa',reason:'mlo',detail:'cfg_missing',qos:1};
-const a8 = {...access7,unit:0,bss:1,ap_apsd:1,ap_wmm:1,bi_tu:100,dtim:1,ps_max_us:1700,
-    history:history([2,3]).map((x,i)=>i===55||i===71||i===81 ? 116.912:x),
-    ps_history:Array.from({length:120},(_,i)=>i===71 ? null : i%2),
-    ps_on:{sent:59,received:58,over50:2,p95_us:1000},
-    ps_off:{sent:60,received:59,over50:0,p95_us:1000}};
-const p8 = {...probe7,history:probe7.history.map((x,i)=>i===81 ? 65:x),access:a8};
-refresh7(sparse8,[observer8],p8);
-for(const value of ['SCB peer mismatch','1 / 3','5 / 0 / 1','2 / 1 / 0','17 / 3004 ms','Missing band address',
-    'Adaptive QoS','wl0.1','100 TU / 1','1.7 ms','58 / 59 / 2','59 / 60 / 0','1 / 0 / 1',
-    'P99 / peak','116.912 ms','71, 81']) assert(modal().textContent.includes(value), 'modal missing: ' + value);
-assert.doesNotMatch(modal().textContent,/Verified queue coverage|Three links|NaN|undefined/);
-const filled8={...smart7,links:[{...primary8,sample_frames:38,sample_ready:1,sample_ms:6100},
-    {...full,id:1,unit:1,band:5,verified:1,msi:'sta',tid_src:'peer',tx_bytes:375}]};
-// A local third radio does not invalidate a verified two-link peer.
-const peerPair={...filled8,expected:7,reported_assoc:3,maps:'full',links:[
-    filled8.links[0],{...filled8.links[1],lookup:'auth'}]};
-refresh7(peerPair,[observer8]);
-assert.match(modal().textContent,/Two links/);
-assert(modal().textContent.includes('0x07 (3 links: 6G+5G+2.4G)'));
-assert(modal().textContent.includes('0x03 (2 links: 6G+5G)'));
-assert.match(modal().textContent,/Authenticated list/);
-assert.doesNotMatch(modal().textContent,/Three links|Verified queue coverage/);
-const missingPair = {...peerPair,reason:'msi_missing',maps:'unknown',effective_assoc:undefined,
-    effective_active:undefined,scb:'scb_zero',links:[primary8,{id:1,unit:1,verified:0,msi:'missing',lookup:'no_match'}]};
-refresh7(missingPair,[observer8]);
-for(const v of ['Primary MSI association','0x03','1 / 2','No matching station','Unproven'])
-    assert(modal().textContent.includes(v), v);
-assert.doesNotMatch(modal().textContent,/Two links|Three links|Verified queue coverage/);
-for(const invalid of [{effective_active:5},{effective_assoc:2},{effective_assoc:4},
-    {reported_assoc:7},{reported_assoc:8},{reported_assoc:undefined},
-    {links:[peerPair.links[0],peerPair.links[0]]},{links:[primary8]},
-    {links:peerPair.links.map(l=>({...l,verified:0})),scb:'ok',active:3}]) {
-    refresh7({...peerPair,...invalid},[observer8]);
-    assert.doesNotMatch(modal().textContent,/Two links|Three links/);
-}
-refresh7({...smart7,expected:7,reported_assoc:7,effective_assoc:7,effective_active:3,
-    maps:'partial',scb:'ok',active:3,reason:'partial_active',links:[...smart7.links,
-    {...full,id:2,unit:2,verified:1}]},[observer8]);
-assert.match(modal().textContent,/Partial activity, steering paused/);
-assert.match(modal().textContent,/Two links/);
-assert.doesNotMatch(modal().textContent,/Link map mismatch|Three links/);
-const active8={...port,qos:1,coexist:2,cov30:97,cov_n:4,filled:2,share_pct:83};
-refresh7(filled8,[active8],p8);
-for(const value of ['Verified queue coverage','Regulating','97% / 4','83%','STA only','Peer map','38 / 6100 ms','Two links'])
-    assert(modal().textContent.includes(value),value);
-for (const invalid of [{q_bytes:0},{tx_bytes:0},{q_bytes:250001},{direct:1},{dt_ms:0},{state:'observing'}]) {
-    refresh7(filled8,[{...active8,...invalid}],p8);
-    assert.doesNotMatch(modal().textContent,/Verified queue coverage/);
-    assert.match(modal().textContent,/Coverage unverified/);
-}
-refresh7(filled8,[{...active8,coexist:2,rate_kbit:0,cov_n:0,share_pct:101}],
-    {...p8,access:{...a8,reason:'changed'}});
-assert.doesNotMatch(modal().textContent,/58 \/ 59 \/ 2|Verified queue coverage|101%|116.912|97%|wl0\.1/);
-refresh7(sparse8,[{...observer8,detail:'<img>'}],
-    {...p8,access:{...a8,ps_history:[1],ps_on:{...a8.ps_on,over50:125},ap_wmm:'<script>'}});
-assert.doesNotMatch(modal().textContent,/58 \/ 59 \/ 2|<script>|<img>|NaN|undefined/);
-refresh7(filled8,[{...active8,coexist:4,rate_kbit:0,cov30:56,direct:509}],{...p8,access:{...a8,history:history([]),received:120}});
-assert.match(modal().textContent,/Coverage failed/);
-assert.match(modal().textContent,/HTB direct packets Δ 509/);
-assert.doesNotMatch(modal().textContent,/58 \/ 59 \/ 2|Verified queue coverage/);
-
-// RT-202614-UI-01 + Stage R1-FE DEFECT-02: probe.access.ps_max_us valid domain [1, 30000000] us (EN & CN).
-function assertPsMaxGap(lang) {
-    const label = lang === 'CN' ? '状态取样至发送最长间隔' : 'Max sample-to-send gap';
-    const gapRows = () => findAll(modal(), el => el.className === 'bt10-kv' && el.children[0]?.textContent === label);
-    for (const [us, expected] of [[26000, '26 ms'], [100000, '100 ms'], [180000, '180 ms'], [650000, '650 ms'], [30000000, '30000 ms']]) {
-        refresh7(filled8, [active8], {...p8, access:{...a8, ps_max_us:us}});
-        assert(modal().textContent.includes('58 / 59 / 2'), `${lang} accessTail must render for ps_max_us=${us}`);
-        const rows = gapRows();
-        assert.equal(rows.length, 1, `${lang} ps_max_us=${us} should render gap row`);
-        assert.equal(rows[0].children[1].textContent, expected, `${lang} ps_max_us=${us} should format as ${expected}`);
-    }
-    for (const badUs of [30000001, 0, -1]) {
-        refresh7(filled8, [active8], {...p8, access:{...a8, ps_max_us:badUs}});
-        assert(modal().textContent.includes('58 / 59 / 2'), `${lang} accessTail must render for rejected ps_max_us=${badUs}`);
-        assert.equal(gapRows().length, 0, `${lang} ps_max_us=${badUs} must not render gap row`);
-        assert(!modal().textContent.includes(label), `${lang} ps_max_us=${badUs} must omit gap label`);
-    }
-}
-assertPsMaxGap('EN');
-
-// Stage R1-FE (DEFECT-01..04 + 3A P2-4): skipped_seq separation, ps_max_us, unknown PS deduction, roam_count, tx_sent==0 (EN & CN).
-function buildPsFields(hist, extraUnknown = []) {
-    const ps_history = hist.map((v, i) => (v === null || extraUnknown.includes(i)) ? null : (i % 2));
-    const agg = flag => {
-        const sub = hist.filter((_, j) => ps_history[j] === flag);
-        const rec = sub.filter(v => typeof v === 'number');
-        return {sent: sub.length, received: rec.length, over50: rec.filter(v => v > 50).length, p95_us: rec.length >= 20 ? 1500 : null};
-    };
-    return {ps_history, ps_off: agg(0), ps_on: agg(1)};
-}
-function assertR1FeAccessCases(lang) {
-    const cn = lang === 'CN';
-    const L = {
-        recvSent: cn ? '接入应答 / 发送 / P95' : 'Access received / sent / P95',
-        skips: cn ? '本机抗尖峰跳拍' : 'Local spike-guard skips',
-        missSeq: cn ? '缺失序号（从 0 起）' : 'Missing seq (zero-based)',
-        lossRuns: cn ? '缺失段数 / 最长连续缺失' : 'Loss runs / longest',
-        compare: cn ? '两路均缺失 / 仅节点 / 仅终端' : 'Missing on both / node only / client only',
-        psGap: cn ? '状态取样至发送最长间隔' : 'Max sample-to-send gap',
-        unknownPs: cn ? '发包前状态未知的次数' : 'Unknown pre-send status',
-        roams: cn ? '期间漫游次数' : 'Roams during test',
-        noTx: cn ? '本机未发出接入探测包，无法比较' : 'No client probes transmitted; cannot compare',
-        ignoreIcmp: cn ? '不响应 ICMP' : 'ignore ICMP',
-    };
-    const kvRows = label => findAll(modal(), el => el.className === 'bt10-kv' && el.children[0]?.textContent === label);
-    const kvOne = label => {
-        const rows = kvRows(label);
-        assert.equal(rows.length, 1, `${lang}: expected 1 row for ${label}, got ${rows.length}`);
-        return rows[0].children[1].textContent;
-    };
-
-    // 1a. Pure skip (zero real air loss, zero node loss) with skipped_seq:[15,20,21].
-    const pureSkipHist = history([15, 20, 21]);
-    const pureSkipAccess = {
-        ...a8, sent:120, tx_sent:117, skipped:3, skipped_seq:[15, 20, 21], received:117,
-        p95_us:8320, ps_max_us:650000, roam_count:0, history:pureSkipHist, ...buildPsFields(pureSkipHist)
-    };
-    const cleanNodeProbe = {...p8, sent:120, received:120, history:history([]), access:pureSkipAccess};
-    refresh7(filled8, [active8], cleanNodeProbe);
-    assert.equal(kvOne(L.recvSent), '117 / 117 / 8.32 ms');
-    assert.equal(kvOne(L.skips), '3 (15, 20–21)');
-    assert.equal(kvOne(L.psGap), '650 ms');
-    assert.equal(kvOne(L.unknownPs), '0');
-    assert.equal(kvRows(L.missSeq).length, 0, `${lang}: pure skip must not render Missing seq`);
-    assert.equal(kvRows(L.lossRuns).length, 0, `${lang}: pure skip must not render Loss runs`);
-    assert.equal(kvRows(L.compare).length, 0, `${lang}: zero real loss on both sides must omit comparison row`);
-    assert.equal(kvRows(L.roams).length, 0, `${lang}: roam_count=0 must omit roam row`);
-    assert.doesNotMatch(modal().textContent, /NaN|undefined/);
-
-    // 1b. Pure skip + 1 genuine unknown pre-send PS at slot 71 + node loss at skipped slot 15.
-    const pureSkipWithUnk = {...pureSkipAccess, ...buildPsFields(pureSkipHist, [71])};
-    refresh7(filled8, [active8], {...p8, sent:120, received:119, history:history([15]), access:pureSkipWithUnk});
-    assert.equal(kvOne(L.recvSent), '117 / 117 / 8.32 ms');
-    assert.equal(kvOne(L.skips), '3 (15, 20–21)');
-    assert.equal(kvOne(L.unknownPs), '1');
-    assert.equal(kvOne(L.compare), '0 / 1 / 0');
-    assert.equal(kvRows(L.missSeq).length, 1, `${lang}: only node Missing seq should render`);
-    assert.equal(kvRows(L.lossRuns).length, 1, `${lang}: only node Loss runs should render`);
-
-    // 1c. Degraded pure skip payload without skipped_seq.
-    const degradedPureSkip = {...pureSkipWithUnk};
-    delete degradedPureSkip.skipped_seq;
-    refresh7(filled8, [active8], {...p8, sent:120, received:119, history:history([15]), access:degradedPureSkip});
-    assert.equal(kvOne(L.recvSent), '117 / 117 / 8.32 ms');
-    assert.equal(kvOne(L.skips), '3');
-    assert.equal(kvOne(L.unknownPs), '1');
-    assert.equal(kvOne(L.compare), '0 / 1 / 0');
-    assert.equal(kvRows(L.missSeq).length, 1);
-
-    // 2a. Mixed skip [15,20,21] + real air losses [40,41], node lost [15,40], roam_count:2.
-    const mixedHist = history([15, 20, 21, 40, 41]);
-    const mixedAccess = {
-        ...a8, sent:120, tx_sent:117, skipped:3, skipped_seq:[15, 20, 21], received:115,
-        p95_us:8320, ps_max_us:650000, roam_count:2, history:mixedHist, ...buildPsFields(mixedHist, [71])
-    };
-    refresh7(filled8, [active8], {...p8, sent:120, received:118, history:history([15, 40]), access:mixedAccess});
-    assert.equal(kvOne(L.recvSent), '115 / 117 / 8.32 ms');
-    assert.equal(kvOne(L.skips), '3 (15, 20–21)');
-    assert.equal(kvOne(L.roams), '2');
-    assert.equal(kvOne(L.unknownPs), '3'); // non-skipped nulls: 40, 41, 71
-    assert.equal(kvOne(L.compare), '1 / 1 / 1'); // both:40, node-only:15, client-only:41
-    const missRows = kvRows(L.missSeq);
-    assert.equal(missRows.length, 2);
-    assert.equal(missRows[0].children[1].textContent, '15, 40');
-    assert.equal(missRows[1].children[1].textContent, '40–41');
-    const runRows = kvRows(L.lossRuns);
-    assert.equal(runRows.length, 2);
-    assert.equal(runRows[1].children[1].textContent, '1 / 2');
-
-    // 2b. Degraded mixed payload without skipped_seq must not falsely attribute skips to client losses.
-    const degradedMixed = {...mixedAccess};
-    delete degradedMixed.skipped_seq;
-    refresh7(filled8, [active8], {...p8, sent:120, received:118, history:history([15, 40]), access:degradedMixed});
-    assert.equal(kvOne(L.recvSent), '115 / 117 / 8.32 ms');
-    assert.equal(kvOne(L.skips), '3');
-    assert.equal(kvRows(L.missSeq).length, 1, `${lang}: degraded mixed must omit ambiguous client Missing seq`);
-    assert.equal(kvRows(L.compare).length, 0, `${lang}: degraded mixed must omit ambiguous two-way comparison`);
-
-    // 4. roam_count domain check: 120 accepted; 0, 121, -1, '2' omitted.
-    refresh7(filled8, [active8], {...cleanNodeProbe, access:{...pureSkipAccess, roam_count:120}});
-    assert.equal(kvOne(L.roams), '120');
-    for (const badRoam of [0, 121, -1, '2', null]) {
-        refresh7(filled8, [active8], {...cleanNodeProbe, access:{...pureSkipAccess, roam_count:badRoam}});
-        assert.equal(kvRows(L.roams).length, 0, `${lang}: roam_count=${badRoam} must omit roam row`);
-    }
-
-    // 5a. tx_sent:0, skipped:120 with reason:'done' defensive fallback (with and without skipped_seq).
-    const allSkipSeq = Array.from({length:120}, (_, i) => i);
-    const allSkipDone = {
-        ...a8, reason:'done', sent:120, tx_sent:0, skipped:120, skipped_seq:allSkipSeq,
-        received:0, p95_us:null, history:Array(120).fill(null), ps_history:Array(120).fill(null)
-    };
-    refresh7(filled8, [active8], {...cleanNodeProbe, access:allSkipDone});
-    assert.equal(kvOne(L.recvSent), '0 / 0 / —');
-    assert.equal(kvOne(L.skips), '120 (0–119)');
-    assert(modal().textContent.includes(L.noTx), `${lang}: all-skip done must show no-tx message`);
-    assert(!modal().textContent.includes(L.ignoreIcmp), `${lang}: all-skip done must never claim ignore ICMP`);
-    assert.equal(kvRows(L.missSeq).length, 0);
-    assert.equal(kvRows(L.lossRuns).length, 0);
-    assert.equal(kvRows(L.compare).length, 0);
-    assert.doesNotMatch(modal().textContent, /NaN|undefined/);
-
-    const allSkipDoneDegraded = {...allSkipDone};
-    delete allSkipDoneDegraded.skipped_seq;
-    refresh7(filled8, [active8], {...cleanNodeProbe, access:allSkipDoneDegraded});
-    assert.equal(kvOne(L.recvSent), '0 / 0 / —');
-    assert.equal(kvOne(L.skips), '120');
-    assert(modal().textContent.includes(L.noTx));
-    assert(!modal().textContent.includes(L.ignoreIcmp));
-
-    // 5b. tx_sent:0, skipped:120 with reason:'error' (Stage R1-BE contract).
-    refresh7(filled8, [active8], {...cleanNodeProbe, access:{...allSkipDone, reason:'error'}});
-    assert.equal(kvOne(L.skips), '120 (0–119)');
-    assert(modal().textContent.includes(L.noTx), `${lang}: all-skip error must show no-tx message`);
-    assert(!modal().textContent.includes(L.ignoreIcmp));
-    assert.doesNotMatch(modal().textContent, /NaN|undefined/);
-
-    // 6. Fail-closed when received > tx_sent.
-    refresh7(filled8, [active8], {...cleanNodeProbe, access:{...pureSkipAccess, received:118, history:history([15, 20])}});
-    assert.equal(kvRows(L.recvSent).length, 0, `${lang}: received > tx_sent must fail closed`);
-}
-assertR1FeAccessCases('EN');
-
-// Stage 2A: maskLabel formatting, 2-link / 3-link / 0x00 / legacy JSON compatibility (EN).
-const bt10Links2 = [{...primary8, id:0, unit:0, band:6, verified:1, msi:'primary'},
-    {...full, id:1, unit:1, band:5, verified:1, msi:'secondary', tx_bytes:375}];
-const bt10Links3 = [...bt10Links2, {...full, id:2, unit:2, band:2, verified:1, msi:'secondary', tx_bytes:120}];
-const mlEn = ctx.bt10Backhaul.maskLabel;
-assert.equal(mlEn(0, {links:bt10Links2}), '0x00 (0 links)');
-assert.equal(mlEn('0x00', {links:bt10Links2}), '0x00 (0 links)');
-assert.equal(mlEn('0', null), '0x00 (0 links)');
-assert.equal(mlEn(1, {links:bt10Links2}), '0x01 (1 link: 6G)');
-assert.equal(mlEn('0x1', {links:bt10Links2}), '0x01 (1 link: 6G)');
-assert.equal(mlEn(3, {links:bt10Links2}), '0x03 (2 links: 6G+5G)');
-assert.equal(mlEn('0x03', {links:bt10Links2}, 2), '0x03 (2 links: 6G+5G)');
-assert.equal(mlEn(3, {links:bt10Links2}, 9), '0x03 (2 links: 6G+5G)');
-assert.equal(mlEn(7, {links:bt10Links2}), '0x07 (3 links: 6G+5G+2.4G)');
-assert.equal(mlEn('0X07', null), '0x07 (3 links: 6G+5G+2.4G)');
-assert.equal(mlEn(5, {links:bt10Links3}), '0x05 (2 links: 6G+2.4G)');
-assert.equal(mlEn(8, {links:bt10Links3}), '0x08 (1 link: L3)');
-assert.equal(mlEn(3, {links:[{id:0, band:'5 GHz'}, {id:1, band:'6G'}]}), '0x03 (2 links: 5G+6G)');
-for (const badMask of [null, undefined, NaN, -1, 1.5, '', '0x', '0xgg', '<img>', {}, true])
-    assert.equal(mlEn(badMask, {links:bt10Links2}), '—', 'invalid mask must fallback safely: ' + String(badMask));
-
-const maskRowVal = key => {
-    const r = findAll(modal(), el => el['data-bt10-mask-row'] === key)[0];
-    assert(r, 'missing mask row: ' + key);
-    return findAll(r, el => el['data-bt10-kv-val'] === '1')[0].textContent;
+const idleRealPayload = {
+    uptime: 48204, configured: true, channels: ['6g37/320', '48/160', '0'],
+    smart: {
+        uptime: 48200, enabled: 1,
+        nodes: [{
+            mac: first, mld, control: 1, pending: 0, scb: 'ok',
+            scb_tries: 2, scb_exact: 2, scb_zero: 0, scb_alias: 0, scb_foreign: 0, scb_local: 0, scb_io: 0, scb_bad: 0,
+            expected: 3, expected_count: 2, maps: 'full',
+            reported_assoc: 3, reported_assoc_count: 2, effective_assoc: 3, effective_assoc_count: 2,
+            effective_active: 3, effective_active_count: 2, assoc: 3, active: 3,
+            rtt_us: 9911, rtt_tail_us: 8756, rtt_n: 12, reason: 'low_traffic', hits: 0, wait: 0,
+            links: [
+                {id:0, unit:0, band:6, bss:0, bssid:'02:11:22:33:44:10', sta:'02:11:22:33:55:10', channel:37, bw:320, rssi:-53, rssi_src:'sta', txop:95, obss:0, assoc:3, active:3, msi:'primary', verified:1, reason:'low_traffic', tx_phy:6125000, tx_mcs:10, tx_nss:3, tx_gi:1600, rx_phy:3266660, rx_mcs:8, rx_nss:4, rx_gi:1600, ms:4000, stats_src:'sta', tx_bytes:302, rx_bytes:229, tx_pkts:4, rx_pkts:3, successes:4, retries:0, drops:0, sample_ms:24023, sample_frames:9, sample_successes:9, sample_drops:0, sample_retries:0, windows:1, tid_dl:255, tid_ul:255},
+                {id:1, unit:1, band:5, bss:0, bssid:'02:11:22:33:44:14', sta:'02:11:22:33:55:14', channel:48, bw:160, rssi:-38, rssi_src:'sta', txop:53, obss:10, assoc:3, active:3, msi:'secondary', verified:1, lookup:'assoc', reason:'low_traffic', tx_phy:3402770, tx_mcs:11, tx_nss:3, tx_gi:1600, ms:4000, stats_src:'sta', rx_bytes:0, tx_pkts:0, rx_pkts:0, successes:0, retries:0, drops:0, sample_ms:24023, sample_frames:8, sample_successes:8, sample_drops:0, sample_retries:0, windows:0, tid_dl:255, tid_ul:255}
+            ]
+        }]
+    },
+    queues: [{group:`d${firstKey}-${mldKey}-3`, dev:'wds0.0.1', state:'observing', reason:'idle', rtt_us:9911, rtt_p95_us:8756, rtt_n:12, qos:0, coexist:1, rate_kbit:0, tx_kbit:1, q_kbit:0, active_mask:3, dt_ms:2000, tx_bytes:302, q_bytes:0, backlog:0, drops:0, air_us:140, local_busy:0, air_busy:0, share_pct:100}],
+    probe: null
 };
-// Real-device 2-link MLO (with new *_count fields).
-const twoLinkNode = {...snapshot, expected:7, expected_count:3, reported_assoc:3, reported_assoc_count:2,
-    effective_assoc:3, effective_assoc_count:2, effective_active:3, effective_active_count:2,
-    maps:'full', scb:'scb_zero', reason:'ready', links:bt10Links2};
-refresh7(twoLinkNode, [observer8]);
-assert(modal().textContent.includes('Wireless backhaul links'));
-assert.equal(maskRowVal('expected'), '0x07 (3 links: 6G+5G+2.4G)');
-assert.equal(maskRowVal('reported_assoc'), '0x03 (2 links: 6G+5G)');
-assert.equal(maskRowVal('effective_assoc'), '0x03 (2 links: 6G+5G)');
-assert.equal(maskRowVal('effective_active'), '0x03 (2 links: 6G+5G)');
-assert.doesNotMatch(modal().textContent, /NaN|undefined/);
-
-// 3-link MLO (0x07).
-const threeLinkNode = {...twoLinkNode, reported_assoc:7, reported_assoc_count:3,
-    effective_assoc:7, effective_assoc_count:3, effective_active:7, effective_active_count:3, links:bt10Links3};
-refresh7(threeLinkNode, [observer8]);
-assert(modal().textContent.includes('Wireless backhaul links'));
-assert(modal().textContent.includes('Three links'));
-for (const k of ['expected', 'reported_assoc', 'effective_assoc', 'effective_active'])
-    assert.equal(maskRowVal(k), '0x07 (3 links: 6G+5G+2.4G)');
-
-// 0x00 boundary.
-refresh7({...twoLinkNode, reported_assoc:0, reported_assoc_count:0, effective_assoc:0, effective_assoc_count:0,
-    effective_active:0, effective_active_count:0, maps:'unknown'}, [observer8]);
-assert.equal(maskRowVal('expected'), '0x07 (3 links: 6G+5G+2.4G)');
-assert.equal(maskRowVal('reported_assoc'), '0x00 (0 links)');
-assert.equal(maskRowVal('effective_assoc'), '0x00 (0 links)');
-assert.equal(maskRowVal('effective_active'), '0x00 (0 links)');
-
-// Legacy JSON missing effective_active and *_count fields.
-refresh7({...snapshot, expected:7, reported_assoc:3, effective_assoc:3, maps:'unknown', links:bt10Links2}, [observer8]);
-assert.equal(maskRowVal('expected'), '0x07 (3 links: 6G+5G+2.4G)');
-assert.equal(maskRowVal('reported_assoc'), '0x03 (2 links: 6G+5G)');
-assert.equal(maskRowVal('effective_assoc'), '0x03 (2 links: 6G+5G)');
-assert.equal(maskRowVal('effective_active'), '—');
-assert.doesNotMatch(modal().textContent, /NaN|undefined/);
-
-// Replay the MLO diagnostic card. Its Tx/Rx are from the node's perspective.
-const legacy = part('function network_set_backhaul_info(', 'function network_set_fronthaul_info(');
-assert.match(legacy,/bt10Backhaul\.station\(_obj, _node_info, backhaul_parm\)/);
-assert.match(legacy,/\(_node_info.mlo_status \|\| \{\}\).msta/);
-const fields = {};
-const obj = {find(id){return {show(){},text(v){fields[id]=v;},next(){return thisObj(id);}};}};
-function thisObj(id){return {text(v){fields[id + '_unit']=v;}};}
-ctx.diagnosticApi = {transform_unit:n => ({rate:n,unit:'Kbps'})};
-function station(addr){
-    ctx.bt10Backhaul.station(obj,info,{mac:ap,sta_mac:addr});
-    return requests.shift();
+take().success(idleRealPayload);
+selectTab('identity');
+for (const expected of ['Wi-Fi 7 Dual-Band MLO (6 GHz + 5 GHz)', 'Healthy', 'Dual-Link', '9.9', '30s P95 8.8 ms', 'Fastpath', 'Ready \u00b7 Idle', '6,125', '3,267', '3,403', 'Idle \u00b7 Standby', 'Probed on demand', 'Low standby', 'Idle \u00b7 Quiet', 'Clean', 'Light (9 frames)', 'Sampling']) {
+    assert(modal().textContent.includes(expected), 'idle EN modal missing: ' + expected);
 }
-const old = station(msta);
-assert.equal(old.url,'/get_diag_sta_traffic.cgi');
-assert.equal(old.data.node_mac,ap);
-assert.equal(old.data.sta_mac,msta);
-const current = station(msta);
-assert(old.aborted);
-const values = {error_status:'200',phy:{tx:'6485.3',rx:'3629.6'},
-    data:{tx:'4.07',rx:'1.84',avg_tx:0,avg_rx:'<img>'}};
-current.success(values);
-assert.equal(fields['#backhaul_mac_title'],'Upstream MAC');
-assert.equal(fields['#phy_rate_tx'],3629.6);
-assert.equal(fields['#phy_rate_rx'],6485.3);
-assert.equal(fields['#data_rate_cur_rx'],4.07);
-assert.equal(fields['#data_rate_cur_tx'],1.84);
-assert.equal(fields['#data_rate_avg_tx'],'—');
-assert.equal(fields['#data_rate_avg_rx'],0);
-station(msta).success({...values,rows:2,data:{tx:0.0002,rx:2.625,avg_tx:0.01,avg_rx:0.01}});
-assert.equal(fields['#data_rate_cur_rx'],'<0.001');
-assert.equal(fields['#data_rate_cur_tx'],2.625);
-assert.equal(fields['#data_rate_avg_tx'],'—');
-assert.equal(fields['#data_rate_avg_rx'],'—');
-station(msta).success({...values,rows:1});
-assert.equal(fields['#data_rate_cur_rx'],'—');
-old.success({...values,phy:{tx:1,rx:2}});
-assert.equal(fields['#phy_rate_tx'],3629.6);
-station(msta).success({...values,phy:{tx:'0',rx:'<img>'}});
-assert.equal(fields['#phy_rate_rx'],'—');
-assert.equal(fields['#phy_rate_tx'],'—');
-assert.equal(station('00:00:00:00:00:00'),undefined);
-assert.equal(fields['#data_rate_cur_tx'],'—');
+assert.doesNotMatch(modal().textContent, /Unproven|Too little traffic|NaN|undefined/);
+assert.doesNotMatch(host.textContent, /Unproven|Too little traffic|NaN|undefined/);
 
-// Same-node offline transition updates sidebar and open modal in-place, removing diag links and collapsing sidebar grid to 1 col.
-info.online=0;
-node(first); take().success(expanded);
-assert.match(host.textContent,/Node offline/);
-assert.equal(host.links().length,0);
+// Active shaping state
+const activeShapingPayload = {
+    ...idleRealPayload,
+    uptime: 51902,
+    smart: {
+        uptime: 51900, enabled: 1,
+        nodes: [{
+            ...idleRealPayload.smart.nodes[0],
+            rtt_us: 12420, rtt_tail_us: 16840, rtt_n: 15, reason: 'ready',
+            links: [
+                {...idleRealPayload.smart.nodes[0].links[0], tx_phy:7205880, rx_phy:4323520, tx_bytes:545000000, rx_bytes:62000000, retry:2, exhausted:0, stability:96, windows:3, ext_busy:14},
+                {...idleRealPayload.smart.nodes[0].links[1], tx_phy:3602940, rx_phy:2401960, tx_bytes:194000000, rx_bytes:28500000, retry:4, exhausted:0, stability:91, windows:3}
+            ]
+        }]
+    },
+    queues: [{group:`d${firstKey}-${mldKey}-3`, dev:'wds0.0.1', state:'regulating', reason:'hold', rtt_us:12420, rtt_p95_us:16840, rtt_n:15, qos:1, coexist:2, rate_kbit:1380000, tx_kbit:1324000, q_kbit:1309000, coverage_pct:99, cov30:98, cov_n:14, direct:0, active_mask:3, dt_ms:2000, tx_bytes:331000000, q_bytes:327250000, backlog:42800, drops:3, air_us:11840, local_busy:1, air_busy:0, share_pct:100, filled:2}]
+};
+tick(); take().success(activeShapingPayload);
+for (const expected of ['High Load \u00b7 Shaping Active', '1,380', 'Shaping active \u00b7 Cov 98%', 'Active ready', '7,206', '4,324', '1.09 / \u2191 0.12 Gbps', '96 / 100', 'Stable consistency']) {
+    assert(modal().textContent.includes(expected), 'active shaping missing: ' + expected);
+}
+selectTab('links');
+for (const expected of ['02:11:22:33:44:10 / 02:11:22:33:55:10', '0x03 / 0x03', '0xff / 0xff / \u2014', '545000000 / 62000000', '14%']) {
+    assert(modal().textContent.includes(expected), 'L3 links tab missing: ' + expected);
+}
+selectTab('queues');
+for (const expected of ['Adaptive QoS', 'Group peer probe', '12.42 ms / 16.84 ms / 15', 'wds0.0.1', 'Holding', 'Regulating', 'Verified queue coverage', '98% / 14', '100%', '0x02', '327250000 / 331000000', '42800 / 3', '11840 \u03bcs']) {
+    assert(modal().textContent.includes(expected), 'L3 queues tab missing: ' + expected);
+}
+selectTab('notes');
+for (const expected of ['Fastpath bypass', 'normal standby behavior', 'does not sum links', 'Coverage compares queue and port bytes']) {
+    assert(modal().textContent.includes(expected), 'L3 notes tab missing: ' + expected);
+}
+
+// Degraded single-link state
+const degradedPayload = {
+    ...idleRealPayload, uptime: 54128,
+    smart: {
+        uptime: 54125, enabled: 1,
+        nodes: [{
+            ...idleRealPayload.smart.nodes[0],
+            maps:'partial', effective_active:2, effective_active_count:1, active:2,
+            rtt_us:28640, rtt_tail_us:46200, rtt_n:14, reason:'partial_active', hits:2, wait:3,
+            links:[
+                {...idleRealPayload.smart.nodes[0].links[0], rssi:-83, rssi_src:'last', active:2, verified:0, reason:'unstable', tx_phy:0, rx_phy:0, tx_mcs:null, tx_nss:null, rx_mcs:null, rx_nss:null, tx_bytes:0, rx_bytes:0, retry:26, exhausted:4, stability:48, windows:2},
+                {...idleRealPayload.smart.nodes[0].links[1], rssi:-73, rssi_src:'scb', txop:34, obss:36, active:2, verified:1, reason:'ready', tx_phy:1441170, tx_mcs:7, tx_nss:2, tx_gi:1600, rx_phy:1080880, rx_mcs:6, rx_nss:2, rx_gi:1600, tx_bytes:92000000, rx_bytes:14800000, retry:11, exhausted:1, stability:74, windows:3}
+            ]
+        }]
+    },
+    queues: [{group:`d${firstKey}-${mldKey}-2`, dev:'wds1.0.1', state:'probing', reason:'trial', rtt_us:28640, rtt_p95_us:46200, rtt_n:14, qos:0, coexist:3, rate_kbit:420000, tx_kbit:398000, q_kbit:392000, coverage_pct:98, cov30:96, cov_n:3, direct:0, active_mask:2, dt_ms:2000, tx_bytes:99500000, q_bytes:98000000, backlog:118400, drops:12, air_us:34200, local_busy:1, air_busy:1, share_pct:100}]
+};
+tick(); take().success(degradedPayload);
+for (const expected of ['Single-Link Backhaul (5 GHz)', 'Single-Link Degraded', 'Cooldown 3', 'Single-Link', '28.6', '30s P95 46.2 ms', '420', 'Trial shaping \u00b7 Cov 96%', 'Paused', 'No active PHY', 'Awaiting recovery', '-83 dBm', 'Weak', '26% / 4%', 'High retry', '48 / 100', 'Severe variance']) {
+    assert(modal().textContent.includes(expected), 'degraded modal missing: ' + expected);
+}
+
+// Tri-band 3-link MLO state
+const tribandPayload = {
+    ...idleRealPayload, uptime: 60120, channels:['6g37/320','48/160','6/40'],
+    smart: {
+        uptime: 60118, enabled: 1,
+        nodes: [{
+            ...idleRealPayload.smart.nodes[0],
+            expected:7, expected_count:3, reported_assoc:7, reported_assoc_count:3,
+            effective_assoc:7, effective_assoc_count:3, effective_active:7, effective_active_count:3,
+            assoc:7, active:7, rtt_us:8340, rtt_tail_us:9120, rtt_n:15, reason:'ready',
+            links:[
+                {...idleRealPayload.smart.nodes[0].links[0], assoc:7, active:7, reason:'ready'},
+                {...idleRealPayload.smart.nodes[0].links[1], assoc:7, active:7, reason:'ready', rx_phy:2161760},
+                {id:2, unit:2, band:2, bss:0, channel:6, bw:40, rssi:-34, rssi_src:'sta', txop:48, obss:24, assoc:7, active:7, msi:'secondary', verified:1, reason:'ready', tx_phy:573500, tx_mcs:11, tx_nss:2, tx_gi:800, rx_phy:458800, rx_mcs:9, rx_nss:2, rx_gi:800, ms:4000, tx_bytes:2800000, rx_bytes:940000, retry:5, exhausted:0, stability:88, windows:3, tid_dl:255, tid_ul:255}
+            ]
+        }]
+    },
+    queues: [{...idleRealPayload.queues[0], group:`d${firstKey}-${mldKey}-7`, active_mask:7, rtt_us:8340, rtt_p95_us:9120}]
+};
+tick(); take().success(tribandPayload);
+assert.equal(findAll(modal(), el => el['data-bt10-link-card'] === '1').length, 3);
+for (const expected of ['Wi-Fi 7 Tri-Band MLO (6 GHz + 5 GHz + 2.4 GHz)', 'Tri-Link', '2.4 GHz', '574', '459']) {
+    assert(modal().textContent.includes(expected), 'triband modal missing: ' + expected);
+}
+
+// 5. Exhaustive Dictionary Coverage: ALL 34 reasons + ALL 29 queueReasons + unknown/XSS fallback (EN & CN)
+const ALL_REASONS = [
+    'ready','disabled','no_info','topology','identity','duplicate','msi_missing','msi_conflict',
+    'bss_mismatch','sta_conflict','sta_unverified','readback','latency','no_scb','scb_version',
+    'scb_length','scb_peer','scb_zero','tid_missing','sta_ambiguous','sta_unauthorized',
+    'cfg_missing','cfg_conflict','partial_active','bitmap','no_rssi','no_sta','stale',
+    'warming','low_traffic','tid','cooldown','pending','unstable'
+];
+const ALL_QUEUE_REASONS = [
+    'mlo','fdb','wds','shared','ambiguous','warming','idle','reverse','learning','unstable',
+    'evidence','latency','missing-rtt','queue','interface','invalid','coverage','excess',
+    'shift','guard','sibling','trial','no-gain','slack','cooldown','hold','increase',
+    'rollback','decrease'
+];
+
+function verifyDictionaries(langCode) {
+    const cn = langCode === 'CN';
+    selectTab('identity');
+    for (const r of ALL_REASONS) {
+        tick();
+        const pl = {
+            ...idleRealPayload,
+            uptime: 70000,
+            smart: {
+                uptime: 69998,
+                enabled: r === 'disabled' ? 0 : 1,
+                nodes: [{...idleRealPayload.smart.nodes[0], reason: r}]
+            }
+        };
+        take().success(pl);
+        const heroEl = findOne(modal(), el => el['data-bt10-hero'] === '1');
+        assert(!heroEl.textContent.includes(cn ? '\u672a\u77e5' : 'Unknown'), `${langCode} reason ${r} fell back to Unknown`);
+        assert.doesNotMatch(modal().textContent, /NaN|undefined|\[object Object\]/);
+    }
+    for (const badR of ['__future_reason__', '<img><script>']) {
+        tick();
+        take().success({...idleRealPayload, uptime: 70004, smart: {uptime: 70002, enabled: 1, nodes: [{...idleRealPayload.smart.nodes[0], reason: badR}]}});
+        const heroEl = findOne(modal(), el => el['data-bt10-hero'] === '1');
+        assert(heroEl.textContent.includes(cn ? '\u6838\u9a8c\u53d7\u9650' : 'Limited'));
+        assert(heroEl.textContent.includes(cn ? '\u672a\u77e5' : 'Unknown'));
+        assert.doesNotMatch(modal().textContent, /<img|<script/);
+    }
+
+    selectTab('queues');
+    const freshSmart70 = {...activeShapingPayload.smart, uptime: 70008};
+    for (const qr of ALL_QUEUE_REASONS) {
+        tick();
+        take().success({...activeShapingPayload, uptime: 70010, smart: freshSmart70, queues: [{...activeShapingPayload.queues[0], reason: qr}]});
+        const panelEl = findOne(modal(), el => el['data-bt10-eng-panel'] === '1');
+        assert(panelEl.textContent.includes('wds0.0.1'), `${langCode} queueReason ${qr} did not render matched queue card`);
+        assert(!panelEl.textContent.includes(cn ? '\u672a\u77e5' : 'Unknown'), `${langCode} queueReason ${qr} fell back to Unknown`);
+        assert.doesNotMatch(panelEl.textContent, /NaN|undefined/);
+    }
+    tick();
+    take().success({...activeShapingPayload, uptime: 70014, smart: freshSmart70, queues: [{...activeShapingPayload.queues[0], reason: '<img>', detail: '<script>'}]});
+    const qPanel = findOne(modal(), el => el['data-bt10-eng-panel'] === '1');
+    assert(qPanel.textContent.includes(cn ? '\u672a\u77e5' : 'Unknown'));
+    assert.doesNotMatch(qPanel.textContent, /<img|<script/);
+}
+tick();
+take().success({...idleRealPayload, uptime: 65000, smart: {uptime: 64998, enabled: 1, nodes: [{...idleRealPayload.smart.nodes[0], scb: 'scb_zero', reason: 'ready'}]}});
+selectTab('identity');
+assert(modal().textContent.includes('SCB address absent (STA-verified)'), 'EN L3 must display STA-verified scb_zero');
+verifyDictionaries('EN');
+
+// 6. Queue invalid coverage -> Coverage unverified & coexist=4 -> Withdrawn / Coverage failed
+selectTab('queues');
+for (const invalid of [{q_bytes:0},{tx_bytes:0},{q_bytes:420000000},{direct:1},{dt_ms:0},{state:'observing'}]) {
+    tick();
+    take().success({...activeShapingPayload, uptime: 81000, smart: {...activeShapingPayload.smart, uptime: 80998}, queues: [{...activeShapingPayload.queues[0], ...invalid}]});
+    assert.doesNotMatch(modal().textContent, /Verified queue coverage/);
+    assert.match(modal().textContent, /Coverage unverified/);
+}
+tick();
+take().success({...activeShapingPayload, uptime: 81004, smart: {...activeShapingPayload.smart, uptime: 81002}, queues: [{...activeShapingPayload.queues[0], coexist:4, rate_kbit:0, cov30:56, direct:509}]});
+assert.match(modal().textContent, /Withdrawn/);
+assert.match(modal().textContent, /Coverage failed/);
+assert.match(modal().textContent, /HTB direct packets \u0394 509/);
+
+// 7. maskLabel & station() MLO diagnostic card + offline transition
+const mlEn = ctx.bt10Backhaul.maskLabel;
+const links2 = [{id:0,band:6},{id:1,band:5}];
+const links3 = [{id:0,band:6},{id:1,band:5},{id:2,band:2}];
+assert.equal(mlEn(0, {links:links2}), '0x00 (0 links)');
+assert.equal(mlEn(1, {links:links2}), '0x01 (1 link: 6G)');
+assert.equal(mlEn(3, {links:links2}), '0x03 (2 links: 6G+5G)');
+assert.equal(mlEn(7, {links:links3}, 3), '0x07 (3 links: 6G+5G+2.4G)');
+assert.equal(mlEn(8, {links:links3}), '0x08 (1 link: L3)');
+assert.equal(mlEn(undefined, {links:links2}), '\u2014');
+
+const legacy = part('function network_set_backhaul_info(', 'function network_set_fronthaul_info(');
+assert.match(legacy, /bt10Backhaul\.station\(_obj, _node_info, backhaul_parm\)/);
+const fields = {};
+const obj = {find(id){return {show(){},text(v){fields[id]=v;},next(){return {text(v){fields[id+'_unit']=v;}};}};}};
+const ap = '00:11:22:33:44:55', msta = '02:11:22:33:44:55';
+function station(addr){ ctx.bt10Backhaul.station(obj, info, {mac:ap, sta_mac:addr}); return requests.shift(); }
+const oldS = station(msta);
+const curS = station(msta);
+assert(oldS.aborted);
+curS.success({error_status:'200', phy:{tx:'6485.3',rx:'3629.6'}, data:{tx:'4.07',rx:'1.84',avg_tx:0,avg_rx:'<img>'}});
+assert.equal(fields['#backhaul_mac_title'], 'Upstream MAC');
+assert.equal(fields['#phy_rate_tx'], 3629.6);
+assert.equal(fields['#phy_rate_rx'], 6485.3);
+assert.equal(fields['#data_rate_avg_tx'], '\u2014');
+
+// Offline transition preserves open modal, removes diag links, collapses sidebar grid to 1 col
+info.online = 0;
+node(first); take().success(activeShapingPayload);
+assert.match(host.textContent, /Node offline/);
+assert.equal(host.links().length, 0);
 assert.equal(host.buttons()[0].parent.style.gridTemplateColumns, 'minmax(0,1fr)');
-assert(modal(), 'open modal stays mounted and updates to offline banner');
-assert.match(modal().textContent,/Node offline/);
-assert.equal(modal().links().length,0);
-assert.doesNotMatch(host.textContent,/6485.3|dBm/);
-assert.doesNotMatch(modal().textContent,/6485.3|dBm/);
-assert.equal(station(msta),undefined);
+assert(modal(), 'open modal stays mounted on offline transition');
+assert.match(modal().textContent, /Node offline/);
+assert.equal(modal().links().length, 0);
+assertNoProbeUi(modal());
+assert.equal(station(msta), undefined);
 
-info.online=1;
+// 8. Full CN Bilingual Verification (Idle Healthy zero false alarm + Diagnostics links + Dictionaries + maskLabel CN)
+info.online = 1;
 ctx.ui_lang = 'CN'; load();
 assert.equal(modal(), null, 'reload cleanly closes old modal');
-node(first); take().success(expanded);
-assert.match(host.textContent,/无线回程监控/);
-assert.match(host.textContent,/查看回程详情/);
-assert.equal(host.links()[0].textContent,'无线诊断导出');
+node(first); take().success(idleRealPayload);
+for (const expected of ['\u65e0\u7ebf\u56de\u7a0b\u76d1\u63a7', '\u67e5\u770b\u56de\u7a0b\u8be6\u60c5', '\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa'])
+    assert(host.textContent.includes(expected), 'CN sidebar missing: ' + expected);
+assert.doesNotMatch(host.textContent, /\u65e0\u6cd5\u8bc1\u5b9e|\u4e1a\u52a1\u6837\u672c\u4e0d\u8db3/);
+assert.equal(host.links()[0].href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+
 openDetails();
-assert.match(modal().textContent,/无线回程详情/);
-assert.match(modal().textContent,/无线回程链路详情/);
-assert.doesNotMatch(modal().textContent,/三频无线链路详情/);
-assert.match(modal().textContent,/底层驱动核验与说明/);
-assert.match(modal().textContent,/未取得 SCB 统计/);
-assert.match(modal().textContent,/页面不累加多链/);
-assert.match(modal().textContent,/TID 下行/);
-assert.match(modal().textContent,/全局启用调度/);
+for (const expected of ['\u65e0\u7ebf\u56de\u7a0b\u8be6\u60c5', '\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa', 'Wi-Fi 7 \u53cc\u9891 MLO \u805a\u5408\uff086 GHz + 5 GHz\uff09', '\u8fd0\u884c\u5065\u5eb7', '\u53cc\u94fe\u5e76\u884c', '\u7a7a\u95f2\u65c1\u8def', '\u5c31\u7eea\u5f85\u547d', '6,125', '3,403', '\u5f85\u673a\u65e0\u5e27', '\u8f7b\u8f7d\u6309\u9700\u63a2\u6d4b', '\u5e95\u5c42\u534f\u8bae\u4e0e\u5de5\u7a0b\u8bca\u65ad\u53c2\u6570', '\u81ea\u52a8\u8c03\u5ea6', '\u53ea\u8bfb\u89c2\u5bdf']) {
+    assert(modal().textContent.includes(expected), 'CN idle modal missing: ' + expected);
+}
+assert.doesNotMatch(modal().textContent, /\u65e0\u6cd5\u8bc1\u5b9e|\u4e1a\u52a1\u6837\u672c\u4e0d\u8db3|NaN|undefined/);
+const modalDiagCn = findOne(modal(), el => el['data-bt10-diag-link'] === '1', 'CN modal top-right Diagnostics link');
+assert.equal(modalDiagCn.href, '/Main_WirelessDiag_Content.asp?noWrapper#node=' + encodeURIComponent(first));
+assert(modalDiagCn.textContent.includes('\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa'));
 
-// Stage 2A: CN maskLabel unit + 2-link / 3-link / 0x00 / legacy JSON modal checks.
 const mlCn = ctx.bt10Backhaul.maskLabel;
-assert.equal(mlCn(0, {links:bt10Links2}), '0x00 (0链)');
-assert.equal(mlCn('0x00', null), '0x00 (0链)');
-assert.equal(mlCn(1, {links:bt10Links2}), '0x01 (1链: 6G)');
-assert.equal(mlCn(3, {links:bt10Links2}), '0x03 (2链: 6G+5G)');
-assert.equal(mlCn('0x03', {links:bt10Links2}, 2), '0x03 (2链: 6G+5G)');
-assert.equal(mlCn(7, {links:bt10Links2}), '0x07 (3链: 6G+5G+2.4G)');
-assert.equal(mlCn(7, {links:bt10Links3}, 3), '0x07 (3链: 6G+5G+2.4G)');
-assert.equal(mlCn(8, {links:bt10Links3}), '0x08 (1链: L3)');
-assert.equal(mlCn(undefined, {links:bt10Links2}), '—');
+assert.equal(mlCn(0, {links:links2}), '0x00 (0\u94fe)');
+assert.equal(mlCn(3, {links:links2}), '0x03 (2\u94fe: 6G+5G)');
+assert.equal(mlCn(7, {links:links3}, 3), '0x07 (3\u94fe: 6G+5G+2.4G)');
 
-refresh7(twoLinkNode, [observer8]);
-assert(modal().textContent.includes('无线回程链路详情'));
-assert.doesNotMatch(modal().textContent, /三频无线链路详情|NaN|undefined/);
-assert.equal(maskRowVal('expected'), '0x07 (3链: 6G+5G+2.4G)');
-assert.equal(maskRowVal('reported_assoc'), '0x03 (2链: 6G+5G)');
-assert.equal(maskRowVal('effective_assoc'), '0x03 (2链: 6G+5G)');
-assert.equal(maskRowVal('effective_active'), '0x03 (2链: 6G+5G)');
+tick();
+take().success({...idleRealPayload, uptime: 65004, smart: {uptime: 65002, enabled: 1, nodes: [{...idleRealPayload.smart.nodes[0], scb: 'scb_zero', reason: 'ready'}]}});
+selectTab('identity');
+assert(modal().textContent.includes('SCB \u5730\u5740\u672a\u56de\u586b\uff08\u5df2\u7531\u9010\u7ad9\u6838\u9a8c\uff09'), 'CN L3 must display STA-verified scb_zero');
+verifyDictionaries('CN');
 
-refresh7(threeLinkNode, [observer8]);
-assert(modal().textContent.includes('无线回程链路详情'));
-for (const k of ['expected', 'reported_assoc', 'effective_assoc', 'effective_active'])
-    assert.equal(maskRowVal(k), '0x07 (3链: 6G+5G+2.4G)');
-
-refresh7({...twoLinkNode, reported_assoc:0, reported_assoc_count:0, effective_assoc:0, effective_assoc_count:0,
-    effective_active:0, effective_active_count:0, maps:'unknown'}, [observer8]);
-assert.equal(maskRowVal('reported_assoc'), '0x00 (0链)');
-assert.equal(maskRowVal('effective_assoc'), '0x00 (0链)');
-assert.equal(maskRowVal('effective_active'), '0x00 (0链)');
-
-refresh7({...snapshot, expected:7, reported_assoc:3, effective_assoc:3, maps:'unknown', links:bt10Links2}, [observer8]);
-assert.equal(maskRowVal('expected'), '0x07 (3链: 6G+5G+2.4G)');
-assert.equal(maskRowVal('reported_assoc'), '0x03 (2链: 6G+5G)');
-assert.equal(maskRowVal('effective_assoc'), '0x03 (2链: 6G+5G)');
-assert.equal(maskRowVal('effective_active'), '—');
-assert.doesNotMatch(modal().textContent, /NaN|undefined/);
-
-assertPsMaxGap('CN');
-assertR1FeAccessCases('CN');
-
-assert.equal(mlo({rssi5g:'-81'}).quality_text,'弱');
+// 9. Teardown, non-BT10 model isolation & hard 0 /bt10_probe.cgi assertion
+assert.equal(mlo({rssi5g:'-81'}).quality_text, '\u5f31');
 host.root = false; tick();
 assert(!timers.size && !host.children.length && !modal());
 host.root = true; node(first);
@@ -781,4 +626,6 @@ ctx.based_modelid = 'OTHER'; load();
 assert(pending.aborted && !host.children.length && !timers.size && !modal());
 node(first);
 assert(!ctx.bt10Backhaul && !requests.length);
-console.log('PASS BT10 backhaul UI (summary + modal), MLO quality, per-link telemetry, diagnostic direction, isolation, freshness, probe, global switch and teardown:',root);
+assert.equal(probeRequestCount, 0, 'modal must make 0 requests to /bt10_probe.cgi across entire lifecycle');
+
+console.log('PASS BT10 redesigned backhaul UI (modal + sidebar, 0 duplicate 120s probe UI, 0 /bt10_probe.cgi requests, idle/shaping/degraded/readonly/triband, 34 reasons + 29 queueReasons, 4-tab L3, 4s poll preservation, Smart Haul capsule, MAC copy, Diagnostics links, CN/EN, pure ASCII, safe DOM):', root);

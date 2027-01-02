@@ -1653,9 +1653,13 @@ handle_request(void)
 			/* This local administration API does not accept app exemptions,
 			 * simple cross-origin forms, or state-changing GET requests. */
 			if (!strcmp(handler->pattern,"singbox.cgi")) {
+				int core_upload = !strcmp(file, "singbox.cgi?action=core_upload");
 				if (fromapp || !singbox_header || !referer ||
-				    !((!strcasecmp(method,"GET") && !cl) ||
-				      (!strcasecmp(method,"POST") && cl > 0 && cl <= SB_REQUEST_MAX))) {
+				    !(core_upload
+				      ? (!strcasecmp(method,"POST") && cl > 0)
+				      : (!strcmp(file,"singbox.cgi") &&
+				         ((!strcasecmp(method,"GET") && !cl) ||
+				          (!strcasecmp(method,"POST") && cl > 0 && cl <= SB_REQUEST_MAX))))) {
 					send_error(403,"Forbidden",NULL,"Invalid sing-box request.");
 					return;
 				}
@@ -1688,8 +1692,8 @@ handle_request(void)
 			if(login_state==3 && !fromapp) { // few pages can be shown even someone else login
 				 if(handler->auth || (!strncmp(file, "Main_Login.asp", 14) && login_error_status != 9) || mime_exception&MIME_EXCEPTION_NOPASS)
 				{
-					if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
-						while (cl--) (void)fgetc(conn_fp);
+					if (strcasecmp(method, "post") == 0 && handler->input && cl > 0 && cl <= SB_REQUEST_MAX)	//response post request
+						while (cl-- > 0 && fgetc(conn_fp) != EOF) ;
 
 					send_login_page(fromapp, NOLOGIN, NULL, NULL, 0, NOLOGINTRY);
 					return;
@@ -1727,8 +1731,8 @@ handle_request(void)
 					if(do_referer&CHECK_REFERER){
 						referer_result = referer_check(referer, fromapp);
 						if(referer_result != 0){
-							if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
-								while (cl--) (void)fgetc(conn_fp);
+							if (strcasecmp(method, "post") == 0 && handler->input && cl > 0 && cl <= SB_REQUEST_MAX)	//response post request
+								while (cl-- > 0 && fgetc(conn_fp) != EOF) ;
 
 							send_login_page(fromapp, referer_result, NULL, NULL, 0, NOLOGINTRY);
 							//if(!fromapp) http_logout(&login_uip_tmp, cookies);
@@ -1739,8 +1743,8 @@ handle_request(void)
 					auth_result = auth_check(url, file, cookies, fromapp, &add_try);
 					if (auth_result != 0)
 					{
-						if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
-							while (cl--) (void)fgetc(conn_fp);
+						if (strcasecmp(method, "post") == 0 && handler->input && cl > 0 && cl <= SB_REQUEST_MAX)	//response post request
+							while (cl-- > 0 && fgetc(conn_fp) != EOF) ;
 
 						send_login_page(fromapp, auth_result, url, file, auth_check_dt, add_try);
 						return;
@@ -1774,8 +1778,8 @@ handle_request(void)
 				if(do_referer&CHECK_REFERER){
 					referer_result = check_noauth_referrer(referer, fromapp);
 					if(referer_result != 0){
-						if(strcasecmp(method, "post") == 0 && handler->input)	//response post request
-							while (cl--) (void)fgetc(conn_fp);
+						if (strcasecmp(method, "post") == 0 && handler->input && cl > 0 && cl <= SB_REQUEST_MAX)	//response post request
+							while (cl-- > 0 && fgetc(conn_fp) != EOF) ;
 
 						send_login_page(fromapp, referer_result, NULL, NULL, 0, NOLOGINTRY);
 						//if(!fromapp) http_logout(&login_uip_tmp, cookies);
@@ -1793,6 +1797,14 @@ handle_request(void)
 				send_error(501, "Not Implemented", NULL, "That method is not implemented.");
 				return;
 			}
+#ifdef BT10
+			if (!strcmp(handler->pattern, "singbox.cgi") &&
+			    !strcmp(file, "singbox.cgi?action=core_upload") &&
+			    !strcasecmp(method, "POST") && cl > (long)SB_CORE_UPLOAD_MAX) {
+				send_error(413, "Payload Too Large", NULL, "Core archive exceeds 20 MiB limit.");
+				return;
+			}
+#endif
 // 2007.11 James. for QISxxx.htm pages }
 			if (handler->input) {
 				handler->input(file, conn_fp, cl, boundary);

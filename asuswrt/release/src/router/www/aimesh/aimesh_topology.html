@@ -1280,28 +1280,174 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	"use strict";
 	const lang = typeof ui_lang !== "undefined" ? ui_lang : httpApi.nvramGet(["preferred_lang"]).preferred_lang;
 	const text = (cn, en) => /^(CN|TW|ZH)/i.test(lang) ? cn : en;
-	const unknown = text("未知", "Unknown");
+	const unknown = text("\u672a\u77e5", "Unknown");
 	const number = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
 	const flag = value => value === 0 || value === 1;
-	const state = value => flag(value) ? (value ? text("开", "On") : text("关", "Off")) : unknown;
-	const fmt = (v, suffix = "") => number(v) ? String(v) + suffix : "—";
-	const percent = v => number(v) && v <= 100 ? fmt(v, "%") : "—";
-	const mask = v => Number.isInteger(v) && v >= 0 && v <= 255 ? "0x" + v.toString(16).padStart(2,"0") : "—";
+	const state = value => flag(value) ? (value ? text("\u5f00", "On") : text("\u5173", "Off")) : unknown;
+	const percent = v => number(v) && v <= 100 ? String(v) + "%" : "\u2014";
+	const mask = v => Number.isInteger(v) && v >= 0 && v <= 255 ? "0x" + v.toString(16).padStart(2,"0") : "\u2014";
 	const mac = value => typeof value === "string" && value !== "00:00:00:00:00:00" && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(value) ? value.toUpperCase() : "";
 	let active = null;
 	let bodyOverflowSaved = false;
 	let bodyOverflowPrev = "";
+
 	const styleCss = [
-		'[data-bt10-card="1"] .bt10-btn,[data-bt10-modal="1"] .bt10-btn{box-sizing:border-box;transition:background-color .15s ease,border-color .15s ease,filter .15s ease,box-shadow .15s ease;}',
-		'[data-bt10-card="1"] .bt10-btn-primary:not(:disabled):hover,[data-bt10-modal="1"] .bt10-btn-primary:not(:disabled):hover{background:#0a96cc !important;border-color:#54c6f0 !important;filter:brightness(1.06);}',
-		'[data-bt10-card="1"] .bt10-btn-secondary:not(:disabled):hover,[data-bt10-modal="1"] .bt10-btn-secondary:not(:disabled):hover{background:rgba(41,154,183,.28) !important;border-color:#6bc2dd !important;color:#ffffff !important;}',
-		'[data-bt10-card="1"] a.bt10-btn-secondary:link,[data-bt10-card="1"] a.bt10-btn-secondary:visited,[data-bt10-modal="1"] a.bt10-btn-secondary:link,[data-bt10-modal="1"] a.bt10-btn-secondary:visited{color:#e6f3f8 !important;text-decoration:none !important;}',
-		'[data-bt10-modal="1"] .bt10-close-btn:hover{background:rgba(148,163,184,.2) !important;border-color:rgba(186,204,218,.65) !important;color:#ffffff !important;}',
-		'[data-bt10-card="1"] .bt10-btn:focus-visible,[data-bt10-modal="1"] .bt10-btn:focus-visible,[data-bt10-modal="1"] .bt10-close-btn:focus-visible,[data-bt10-modal="1"] summary:focus-visible{outline:2px solid #7cdbff !important;outline-offset:2px !important;}',
-		'[data-bt10-card="1"] .bt10-btn:disabled,[data-bt10-modal="1"] .bt10-btn:disabled,[data-bt10-card="1"] button:disabled,[data-bt10-modal="1"] button:disabled{opacity:0.45 !important;cursor:not-allowed !important;filter:saturate(0.35) !important;box-shadow:none !important;}',
-		'[data-bt10-modal="1"] .bt10-kv:last-child{border-bottom:none !important;}',
-		'@media (max-width:560px){[data-bt10-card="1"] .bt10-btn,[data-bt10-modal="1"] .bt10-btn{min-height:40px !important;}[data-bt10-modal="1"] .bt10-close-btn{min-width:40px !important;min-height:40px !important;width:40px !important;height:40px !important;}}'
+		'[data-bt10-card="1"] .bt10-btn{box-sizing:border-box;transition:background-color .15s ease,border-color .15s ease,filter .15s ease,box-shadow .15s ease;}',
+		'[data-bt10-card="1"] .bt10-btn-primary:not(:disabled):hover{background:#0a96cc !important;border-color:#54c6f0 !important;filter:brightness(1.06);}',
+		'[data-bt10-card="1"] .bt10-btn-secondary:not(:disabled):hover{background:rgba(41,154,183,.28) !important;border-color:#6bc2dd !important;color:#ffffff !important;}',
+		'[data-bt10-card="1"] a.bt10-btn-secondary:link,[data-bt10-card="1"] a.bt10-btn-secondary:visited{color:#e6f3f8 !important;text-decoration:none !important;}',
+		'[data-bt10-card="1"] .bt10-btn:focus-visible{outline:2px solid #7cdbff !important;outline-offset:2px !important;}',
+		'[data-bt10-card="1"] .bt10-btn:disabled,[data-bt10-card="1"] button:disabled{opacity:0.45 !important;cursor:not-allowed !important;filter:saturate(0.35) !important;box-shadow:none !important;}',
+		'@keyframes bt10FadeIn{from{opacity:0;}to{opacity:1;}}',
+		'@keyframes bt10SlideUp{from{opacity:0;transform:translateY(8px) scale(0.99);}to{opacity:1;transform:translateY(0) scale(1);}}',
+		'@keyframes bt10Pulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:0.45;transform:scale(0.86);}}',
+		'[data-bt10-modal="1"]{--scrim:rgba(7,12,17,0.78);--surface-modal-top:#1a242c;--surface-modal-bot:#131b21;--surface-card-top:#202d36;--surface-card-bot:#19232b;--surface-well:rgba(10,16,21,0.46);--border-modal:rgba(130,172,198,0.20);--border-subtle:rgba(130,168,192,0.13);--border-hairline:rgba(130,168,192,0.10);--border-strong:rgba(130,172,198,0.26);--text-primary:#f3f8fc;--text-secondary:#c2d4e2;--text-muted:#93aab9;--text-faint:#7d96a8;--band-6g:#22d3ee;--band-6g-end:#38bdf8;--band-5g:#60a5fa;--band-5g-end:#818cf8;--band-24g:#34d399;--band-24g-end:#2dd4bf;--ok-text:#4ade80;--ok-bright:#6ee7b7;--ok-bg:rgba(34,197,94,0.13);--ok-border:rgba(52,211,153,0.30);--info-text:#38bdf8;--info-bg:rgba(14,165,233,0.14);--info-border:rgba(56,189,248,0.32);--warn-text:#fbbf24;--warn-bg:rgba(245,158,11,0.14);--warn-border:rgba(251,191,36,0.34);--danger-bg:rgba(239,68,68,0.14);--danger-border:rgba(248,113,113,0.34);--muted-text:#9eb3c2;--muted-bg:rgba(148,163,184,0.12);--muted-border:rgba(148,163,184,0.24);--radius-modal:14px;--radius-card:11px;--radius-well:8px;--radius-pill:999px;--font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Roboto","Microsoft JhengHei","Segoe UI",sans-serif;--font-mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;position:fixed;inset:0;z-index:9999;background:var(--scrim);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;overscroll-behavior:contain;animation:bt10FadeIn .18s ease-out;}',
+		'[data-bt10-modal="1"],[data-bt10-modal="1"] *,[data-bt10-modal="1"] *::before,[data-bt10-modal="1"] *::after{box-sizing:border-box;}',
+		'[data-bt10-modal="1"] .bt10-dialog{width:min(980px,94vw);max-height:min(860px,92vh);background:linear-gradient(180deg,var(--surface-modal-top) 0%,var(--surface-modal-bot) 100%);color:var(--text-primary);border:1px solid var(--border-modal);border-radius:var(--radius-modal);box-shadow:0 26px 68px rgba(0,0,0,0.64),0 4px 16px rgba(0,0,0,0.35),inset 0 1px 0 rgba(255,255,255,0.05);display:flex;flex-direction:column;overflow:hidden;font-family:var(--font-sans);font-size:13px;line-height:1.45;text-align:left;-webkit-font-smoothing:antialiased;animation:bt10SlideUp .2s cubic-bezier(0.16,1,0.3,1);}',
+		'[data-bt10-modal="1"] .bt10-header{flex:0 0 auto;min-height:52px;padding:10px 18px;background:linear-gradient(180deg,rgba(35,49,59,0.94) 0%,rgba(26,37,45,0.94) 100%);border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;gap:12px;}',
+		'[data-bt10-modal="1"] .bt10-header-left{display:flex;align-items:center;flex-wrap:wrap;gap:10px;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-title-icon{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,rgba(34,211,238,0.22),rgba(30,162,255,0.14));border:1px solid rgba(56,189,248,0.30);display:inline-flex;align-items:center;justify-content:center;color:#38bdf8;flex:0 0 auto;}',
+		'[data-bt10-modal="1"] .bt10-title-row{display:inline-flex;align-items:center;gap:8px;min-width:0;max-width:100%;}',
+		'[data-bt10-modal="1"] .bt10-title{font-size:15.5px;font-weight:700;letter-spacing:0.01em;color:var(--text-primary);white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-hero-main{display:inline-flex;align-items:center;gap:8px;min-width:0;max-width:100%;}',
+		'[data-bt10-modal="1"] .bt10-mac-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:var(--radius-pill);background:rgba(56,189,248,0.10);border:1px solid rgba(56,189,248,0.24);color:#7dd3fc;font-family:var(--font-mono);font-size:11.5px;font-weight:500;cursor:pointer;margin:0;line-height:1.4;transition:background .15s ease,border-color .15s ease;}',
+		'[data-bt10-modal="1"] .bt10-mac-chip:hover{background:rgba(56,189,248,0.18);border-color:rgba(56,189,248,0.44);}',
+		'[data-bt10-modal="1"] .bt10-fresh-chip{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:500;color:var(--text-muted);font-variant-numeric:tabular-nums;padding:2px 4px;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto;display:inline-block;}',
+		'[data-bt10-modal="1"] .bt10-dot-ok{background:var(--ok-text);box-shadow:0 0 8px rgba(74,222,128,0.55);animation:bt10Pulse 2.4s ease-in-out infinite;}',
+		'[data-bt10-modal="1"] .bt10-dot-warn{background:var(--warn-text);box-shadow:0 0 8px rgba(251,191,36,0.45);}',
+		'[data-bt10-modal="1"] .bt10-dot-info{background:var(--info-text);box-shadow:0 0 8px rgba(56,189,248,0.55);animation:bt10Pulse 1.8s ease-in-out infinite;}',
+		'[data-bt10-modal="1"] .bt10-dot-muted{background:#64748b;}',
+		'[data-bt10-modal="1"] .bt10-header-right{display:flex;align-items:center;gap:8px;flex:0 0 auto;}',
+		'[data-bt10-modal="1"] a.bt10-ghost-link,[data-bt10-modal="1"] a.bt10-ghost-link:link,[data-bt10-modal="1"] a.bt10-ghost-link:visited{display:inline-flex;align-items:center;gap:5px;padding:5px 11px;border-radius:7px;border:1px solid var(--border-subtle);background:rgba(148,176,196,0.06);color:var(--text-secondary) !important;font-size:12px;font-weight:500;text-decoration:none !important;cursor:pointer;line-height:1.35;transition:all .15s ease;white-space:nowrap;}',
+		'[data-bt10-modal="1"] a.bt10-ghost-link:hover{background:rgba(56,189,248,0.12);border-color:rgba(56,189,248,0.34);color:#e6f6ff !important;}',
+		'[data-bt10-modal="1"] .bt10-close-btn{width:30px;height:30px;border-radius:8px;border:1px solid transparent;background:rgba(148,176,196,0.08);color:var(--text-secondary);font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0;margin:0;transition:all .15s ease;}',
+		'[data-bt10-modal="1"] .bt10-close-btn:hover{background:rgba(148,176,196,0.18);border-color:rgba(148,176,196,0.28);color:#ffffff;}',
+		'[data-bt10-modal="1"] .bt10-body{flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;padding:14px 18px 16px;display:flex;flex-direction:column;gap:12px;scrollbar-width:thin;scrollbar-color:rgba(56,189,248,0.38) transparent;}',
+		'[data-bt10-modal="1"] .bt10-body > *{flex:0 0 auto;}',
+		'[data-bt10-modal="1"] .bt10-body::-webkit-scrollbar{width:6px;}',
+		'[data-bt10-modal="1"] .bt10-body::-webkit-scrollbar-track{background:transparent;}',
+		'[data-bt10-modal="1"] .bt10-body::-webkit-scrollbar-thumb{background:rgba(100,145,172,0.38);border-radius:99px;}',
+		'[data-bt10-modal="1"] .bt10-body::-webkit-scrollbar-thumb:hover{background:rgba(56,189,248,0.58);}',
+		'[data-bt10-modal="1"] .bt10-alert{display:flex;align-items:center;gap:9px;padding:9px 13px;border-radius:9px;font-size:12.5px;font-weight:500;line-height:1.45;}',
+		'[data-bt10-modal="1"] .bt10-alert-warn{background:var(--warn-bg);border:1px solid var(--warn-border);color:#fde68a;}',
+		'[data-bt10-modal="1"] .bt10-alert-muted{background:rgba(100,116,139,0.16);border:1px solid rgba(148,163,184,0.28);color:#cbd5e1;}',
+		'[data-bt10-modal="1"] .bt10-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:var(--radius-pill);font-size:11px;font-weight:600;line-height:1.5;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-pill-ok{background:var(--ok-bg);color:var(--ok-bright);border:1px solid var(--ok-border);}',
+		'[data-bt10-modal="1"] .bt10-pill-info{background:var(--info-bg);color:#7dd3fc;border:1px solid var(--info-border);}',
+		'[data-bt10-modal="1"] .bt10-pill-warn{background:var(--warn-bg);color:#fcd34d;border:1px solid var(--warn-border);}',
+		'[data-bt10-modal="1"] .bt10-pill-danger{background:var(--danger-bg);color:#fca5a5;border:1px solid var(--danger-border);}',
+		'[data-bt10-modal="1"] .bt10-pill-muted{background:var(--muted-bg);color:var(--muted-text);border:1px solid var(--muted-border);}',
+		'[data-bt10-modal="1"] .bt10-hero{border-radius:var(--radius-card);border:1px solid var(--border-subtle);overflow:hidden;background:linear-gradient(135deg,rgba(24,38,47,0.96) 0%,rgba(20,29,36,0.98) 100%);box-shadow:inset 0 1px 0 rgba(255,255,255,0.04);}',
+		'[data-bt10-modal="1"] .bt10-hero.tone-ok{background:linear-gradient(125deg,rgba(16,185,129,0.11) 0%,rgba(14,165,233,0.07) 44%,rgba(22,32,40,0.96) 100%);border-color:rgba(52,211,153,0.22);}',
+		'[data-bt10-modal="1"] .bt10-hero.tone-info{background:linear-gradient(125deg,rgba(14,165,233,0.14) 0%,rgba(99,102,241,0.07) 48%,rgba(22,32,40,0.96) 100%);border-color:rgba(56,189,248,0.26);}',
+		'[data-bt10-modal="1"] .bt10-hero.tone-warn{background:linear-gradient(125deg,rgba(245,158,11,0.12) 0%,rgba(22,32,40,0.96) 56%);border-color:rgba(251,191,36,0.28);}',
+		'[data-bt10-modal="1"] .bt10-hero.tone-muted{background:linear-gradient(125deg,rgba(100,116,139,0.12) 0%,rgba(22,32,40,0.96) 56%);border-color:rgba(148,163,184,0.20);}',
+		'[data-bt10-modal="1"] .bt10-hero-top{padding:10px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--border-hairline);}',
+		'[data-bt10-modal="1"] .bt10-hero-headline{display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-hero-title{font-size:14.5px;font-weight:700;color:var(--text-primary);letter-spacing:0.01em;}',
+		'[data-bt10-modal="1"] .bt10-sh-wrap{display:flex;align-items:center;gap:9px;flex:0 0 auto;}',
+		'[data-bt10-modal="1"] .bt10-sh-meta{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:2px;line-height:1.2;}',
+		'[data-bt10-modal="1"] .bt10-sh-label{font-size:11.5px;font-weight:600;color:var(--text-muted);letter-spacing:0.01em;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-sh-notice{font-size:10.5px;color:var(--info-text);white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-capsule{display:inline-flex;align-items:center;padding:3px;border-radius:var(--radius-pill);background:rgba(9,15,20,0.65);border:1px solid var(--border-subtle);gap:2px;}',
+		'[data-bt10-modal="1"] .bt10-capsule-btn{border:none;background:transparent;color:var(--text-muted);font-family:inherit;font-size:11.5px;font-weight:600;padding:4px 11px;border-radius:var(--radius-pill);cursor:pointer;display:inline-flex;align-items:center;gap:5px;margin:0;line-height:1.35;transition:all .16s ease;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-capsule-btn:hover:not(:disabled):not(.active){color:var(--text-primary);background:rgba(148,176,196,0.10);}',
+		'[data-bt10-modal="1"] .bt10-capsule-btn.active.mode-auto{background:linear-gradient(135deg,#0284c7,#0ea5e9);color:#ffffff;box-shadow:0 2px 10px rgba(14,165,233,0.35);}',
+		'[data-bt10-modal="1"] .bt10-capsule-btn.active.mode-readonly{background:rgba(100,116,139,0.38);color:#e2e8f0;box-shadow:inset 0 0 0 1px rgba(148,163,184,0.35);}',
+		'[data-bt10-modal="1"] .bt10-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));}',
+		'[data-bt10-modal="1"] .bt10-kpi-cell{padding:9px 16px 11px;position:relative;display:flex;flex-direction:column;gap:3px;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-kpi-cell + .bt10-kpi-cell::before{content:"";position:absolute;left:0;top:14px;bottom:14px;width:1px;background:var(--border-hairline);}',
+		'[data-bt10-modal="1"] .bt10-kpi-label{font-size:11px;font-weight:500;color:var(--text-muted);display:flex;align-items:center;gap:5px;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-kpi-val{font-size:19px;font-weight:700;color:var(--text-primary);font-variant-numeric:tabular-nums;letter-spacing:-0.015em;line-height:1.25;display:flex;align-items:baseline;gap:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+		'[data-bt10-modal="1"] .bt10-kpi-unit{font-size:12px;font-weight:500;color:var(--text-muted);}',
+		'[data-bt10-modal="1"] .bt10-kpi-sub{font-size:11.5px;color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:5px;}',
+		'[data-bt10-modal="1"] .bt10-band-dots{display:inline-flex;align-items:center;gap:4px;margin-left:3px;}',
+		'[data-bt10-modal="1"] .bt10-band-tag{font-size:10px;font-weight:700;padding:1px 5px;border-radius:4px;letter-spacing:0.02em;line-height:1.35;}',
+		'[data-bt10-modal="1"] .bt10-tag-6g{background:rgba(34,211,238,0.16);color:#67e8f9;}',
+		'[data-bt10-modal="1"] .bt10-tag-5g{background:rgba(96,165,250,0.16);color:#93c5fd;}',
+		'[data-bt10-modal="1"] .bt10-tag-24g{background:rgba(52,211,153,0.16);color:#6ee7b7;}',
+		'[data-bt10-modal="1"] .bt10-links-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3{grid-template-columns:repeat(3,minmax(0,1fr));}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-1{grid-template-columns:minmax(0,560px);justify-content:center;}',
+		'[data-bt10-modal="1"] .bt10-link-card{position:relative;border-radius:var(--radius-card);background:linear-gradient(180deg,var(--surface-card-top) 0%,var(--surface-card-bot) 100%);border:1px solid var(--border-subtle);padding:12px 14px;display:flex;flex-direction:column;gap:9px;overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,0.035);min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-link-card::before{content:"";position:absolute;top:0;left:0;right:0;height:2px;}',
+		'[data-bt10-modal="1"] .bt10-link-card.band-6g::before{background:linear-gradient(90deg,var(--band-6g),var(--band-6g-end),transparent 85%);}',
+		'[data-bt10-modal="1"] .bt10-link-card.band-5g::before{background:linear-gradient(90deg,var(--band-5g),var(--band-5g-end),transparent 85%);}',
+		'[data-bt10-modal="1"] .bt10-link-card.band-24g::before{background:linear-gradient(90deg,var(--band-24g),var(--band-24g-end),transparent 85%);}',
+		'[data-bt10-modal="1"] .bt10-link-card.is-degraded{border-color:rgba(251,191,36,0.30);}',
+		'[data-bt10-modal="1"] .bt10-lc-head{display:flex;align-items:center;justify-content:space-between;gap:6px 8px;flex-wrap:wrap;}',
+		'[data-bt10-modal="1"] .bt10-lc-identity{display:flex;align-items:baseline;gap:6px;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-lc-band{font-size:16px;font-weight:800;letter-spacing:-0.01em;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .band-6g .bt10-lc-band{color:#38bdf8;}',
+		'[data-bt10-modal="1"] .band-5g .bt10-lc-band{color:#818cf8;}',
+		'[data-bt10-modal="1"] .band-24g .bt10-lc-band{color:#34d399;}',
+		'[data-bt10-modal="1"] .bt10-lc-role{font-size:12px;font-weight:600;color:var(--text-secondary);white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-lc-role{display:none;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-lc-band{font-size:15px;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-ch-badge{padding:2px 6px;font-size:10.5px;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-pill{padding:1px 7px;font-size:10.5px;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-lc-foot{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:7px;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-lc-foot .bt10-foot-item:first-child{grid-column:1 / -1;flex-direction:row;align-items:baseline;justify-content:space-between;padding-bottom:6px;border-bottom:1px solid rgba(130,168,192,0.08);}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-lc-foot .bt10-foot-item:first-child .bt10-foot-sub{display:none;}',
+		'[data-bt10-modal="1"] .bt10-lc-badges{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;flex:0 0 auto;}',
+		'[data-bt10-modal="1"] .bt10-ch-badge{font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;padding:2px 8px;border-radius:6px;background:rgba(148,176,196,0.10);border:1px solid rgba(148,176,196,0.18);color:#d4e3ee;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-phy-panel{background:var(--surface-well);border:1px solid rgba(130,168,192,0.08);border-radius:var(--radius-well);padding:11px 13px 10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;position:relative;}',
+		'[data-bt10-modal="1"] .bt10-phy-panel::after{content:"";position:absolute;left:50%;top:12px;bottom:12px;width:1px;background:var(--border-hairline);}',
+		'[data-bt10-modal="1"] .bt10-phy-col{display:flex;flex-direction:column;gap:2px;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-phy-dir{font-size:11px;font-weight:500;color:var(--text-muted);display:flex;align-items:center;gap:4px;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-dir-down{color:#38bdf8;font-weight:700;}',
+		'[data-bt10-modal="1"] .bt10-dir-up{color:#818cf8;font-weight:700;}',
+		'[data-bt10-modal="1"] .bt10-phy-num{font-size:25px;font-weight:700;letter-spacing:-0.025em;line-height:1.15;min-height:30px;color:var(--text-primary);font-variant-numeric:tabular-nums;display:flex;align-items:baseline;gap:4px;margin-top:1px;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-phy-num.is-idle-val{font-size:15.5px;font-weight:600;color:var(--text-muted);letter-spacing:0;align-items:center;}',
+		'[data-bt10-modal="1"] .bt10-phy-unit{font-size:11.5px;font-weight:600;color:var(--text-muted);}',
+		'[data-bt10-modal="1"] .bt10-phy-mod{font-size:11px;font-weight:500;color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-phy-num{font-size:20px;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-phy-num.is-idle-val{font-size:14px;}',
+		'[data-bt10-modal="1"] .bt10-links-grid.cols-3 .bt10-phy-panel{gap:10px;padding:10px;}',
+		'[data-bt10-modal="1"] .bt10-rf-block{display:flex;flex-direction:column;gap:9px;padding:2px 1px;}',
+		'[data-bt10-modal="1"] .bt10-meter-row{display:flex;flex-direction:column;gap:5px;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-meter-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px;}',
+		'[data-bt10-modal="1"] .bt10-meter-label{font-size:11.5px;font-weight:500;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+		'[data-bt10-modal="1"] .bt10-meter-val{font-size:13px;font-weight:700;font-variant-numeric:tabular-nums;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex:0 0 auto;}',
+		'[data-bt10-modal="1"] .bt10-meter-qual{font-size:10.5px;font-weight:600;padding:0 6px;border-radius:4px;line-height:1.55;}',
+		'[data-bt10-modal="1"] .bt10-bar-track{width:100%;height:6px;border-radius:99px;background:rgba(11,18,24,0.72);overflow:hidden;box-shadow:inset 0 1px 2px rgba(0,0,0,0.45);}',
+		'[data-bt10-modal="1"] .bt10-bar-fill{height:100%;border-radius:99px;transition:width .35s cubic-bezier(0.22,1,0.36,1);}',
+		'[data-bt10-modal="1"] .bt10-air-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;}',
+		'[data-bt10-modal="1"] .bt10-lc-foot{display:grid;grid-template-columns:1.35fr 0.95fr 0.9fr;gap:8px;padding:9px 11px;border-radius:var(--radius-well);background:rgba(10,16,21,0.34);border:1px solid rgba(130,168,192,0.08);}',
+		'[data-bt10-modal="1"] .bt10-foot-item{display:flex;flex-direction:column;gap:2px;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-foot-label{font-size:10.5px;color:var(--text-faint);font-weight:500;white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-foot-val{font-size:12.5px;font-weight:600;color:var(--text-primary);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+		'[data-bt10-modal="1"] .bt10-foot-sub{font-size:10.5px;color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+		'[data-bt10-modal="1"] .bt10-empty-links{border-radius:var(--radius-card);border:1px dashed var(--border-strong);background:rgba(15,23,29,0.42);padding:34px 20px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:8px;color:var(--text-muted);}',
+		'[data-bt10-modal="1"] button:disabled{opacity:0.45 !important;cursor:not-allowed !important;box-shadow:none !important;}',
+		'[data-bt10-modal="1"] .bt10-drawer{border-radius:var(--radius-card);background:rgba(21,30,37,0.76);border:1px solid var(--border-subtle);overflow:hidden;}',
+		'[data-bt10-modal="1"] .bt10-drawer > summary{list-style:none;cursor:pointer;min-height:40px;padding:8px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;user-select:none;transition:background .15s ease;}',
+		'[data-bt10-modal="1"] .bt10-drawer > summary::-webkit-details-marker{display:none;}',
+		'[data-bt10-modal="1"] .bt10-drawer > summary:hover{background:rgba(148,176,196,0.06);}',
+		'[data-bt10-modal="1"] .bt10-drawer-sum-left{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600;color:var(--text-secondary);white-space:nowrap;}',
+		'[data-bt10-modal="1"] .bt10-chevron{display:inline-flex;transition:transform .2s ease;color:var(--text-muted);}',
+		'[data-bt10-modal="1"] .bt10-drawer[open] .bt10-chevron{transform:rotate(90deg);color:var(--info-text);}',
+		'[data-bt10-modal="1"] .bt10-drawer-sum-tags{font-size:11px;color:var(--text-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+		'[data-bt10-modal="1"] .bt10-drawer-content{border-top:1px solid var(--border-hairline);padding:12px 14px 14px;background:rgba(10,16,21,0.34);display:flex;flex-direction:column;gap:12px;}',
+		'[data-bt10-modal="1"] .bt10-eng-tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+		'[data-bt10-modal="1"] .bt10-eng-tab{border:1px solid var(--border-subtle);background:rgba(25,36,45,0.65);color:var(--text-muted);font-family:inherit;font-size:11.5px;font-weight:600;padding:4px 11px;border-radius:6px;cursor:pointer;margin:0;line-height:1.4;transition:all .15s ease;}',
+		'[data-bt10-modal="1"] .bt10-eng-tab:hover{color:var(--text-primary);}',
+		'[data-bt10-modal="1"] .bt10-eng-tab.active{background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.40);color:#7dd3fc;}',
+		'[data-bt10-modal="1"] .bt10-eng-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}',
+		'[data-bt10-modal="1"] .bt10-eng-card{background:rgba(22,32,40,0.72);border:1px solid var(--border-hairline);border-radius:8px;padding:10px 12px;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-eng-card-title{font-size:11.5px;font-weight:700;color:#7dd3fc;margin-bottom:7px;letter-spacing:0.02em;}',
+		'[data-bt10-modal="1"] .bt10-kv{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:2px 10px;padding:3.5px 0;font-size:11.5px;}',
+		'[data-bt10-modal="1"] .bt10-kv + .bt10-kv{border-top:1px solid rgba(130,168,192,0.07);}',
+		'[data-bt10-modal="1"] .bt10-kv-k{color:var(--text-muted);flex:0 1 auto;min-width:0;}',
+		'[data-bt10-modal="1"] .bt10-kv-v{margin-left:auto;color:#e4eef5;font-family:var(--font-mono);font-size:11.5px;font-weight:500;text-align:right;overflow-wrap:anywhere;word-break:break-word;max-width:100%;font-variant-numeric:tabular-nums;}',
+		'[data-bt10-modal="1"] .bt10-notes{font-size:11.5px;color:var(--text-muted);line-height:1.6;display:flex;flex-direction:column;gap:5px;}',
+		'[data-bt10-modal="1"] .bt10-dialog button:focus-visible,[data-bt10-modal="1"] .bt10-dialog a:focus-visible,[data-bt10-modal="1"] .bt10-dialog summary:focus-visible{outline:2px solid #7dd3fc !important;outline-offset:2px !important;}',
+		'@media (max-width:860px){[data-bt10-modal="1"] .bt10-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));}[data-bt10-modal="1"] .bt10-kpi-cell:nth-child(3)::before{display:none;}[data-bt10-modal="1"] .bt10-kpi-cell:nth-child(n+3){border-top:1px solid var(--border-hairline);}[data-bt10-modal="1"] .bt10-links-grid,[data-bt10-modal="1"] .bt10-links-grid.cols-3{grid-template-columns:1fr;}[data-bt10-modal="1"] .bt10-eng-grid{grid-template-columns:1fr;}}',
+		'@media (max-width:560px){[data-bt10-card="1"] .bt10-btn{min-height:40px !important;}[data-bt10-modal="1"]{padding:8px;align-items:flex-end;}[data-bt10-modal="1"] .bt10-dialog{width:100%;max-height:92vh;border-radius:14px 14px 10px 10px;}[data-bt10-modal="1"] .bt10-header{padding:10px 14px;align-items:flex-start;}[data-bt10-modal="1"] .bt10-header-left{gap:6px 8px;}[data-bt10-modal="1"] .bt10-title-icon{width:24px;height:24px;}[data-bt10-modal="1"] .bt10-title{font-size:14.5px;}[data-bt10-modal="1"] .bt10-hero-title{font-size:13.5px;}[data-bt10-modal="1"] .bt10-mac-chip{font-size:11px;padding:2px 7px;}[data-bt10-modal="1"] .bt10-body{padding:10px 12px 14px;}[data-bt10-modal="1"] a.bt10-ghost-link{padding:6px 9px;min-height:36px;}[data-bt10-modal="1"] a.bt10-ghost-link span{display:none;}[data-bt10-modal="1"] .bt10-close-btn{width:40px;height:40px;min-width:40px;min-height:40px;}[data-bt10-modal="1"] .bt10-capsule-btn{padding:6px 10px;min-height:36px;}[data-bt10-modal="1"] .bt10-kpi-cell{padding:8px 11px 10px;}[data-bt10-modal="1"] .bt10-kpi-val{font-size:16.5px;flex-wrap:wrap;}[data-bt10-modal="1"] .bt10-kpi-sub{white-space:normal;}[data-bt10-modal="1"] .bt10-phy-num{font-size:21px;}[data-bt10-modal="1"] .bt10-lc-foot{grid-template-columns:repeat(2,minmax(0,1fr));}[data-bt10-modal="1"] .bt10-drawer-sum-tags{display:none;}}',
+		'@media (prefers-reduced-motion:reduce){[data-bt10-modal="1"],[data-bt10-modal="1"] *,[data-bt10-modal="1"] *::before,[data-bt10-modal="1"] *::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important;}}'
 	].join("\n");
+
 	function ensureStyle(){
 		const head = document.head || document.documentElement;
 		if(!head || !document.createElement) return;
@@ -1328,6 +1474,68 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	}
 	ensureStyle();
 
+	function svgEl(tag, attrs){
+		const ns = "http://www.w3.org/2000/svg";
+		const el = document.createElementNS ? document.createElementNS(ns, tag) : document.createElement(tag);
+		if(attrs){
+			Object.keys(attrs).forEach(k => {
+				if(el.setAttribute) el.setAttribute(k, String(attrs[k]));
+			});
+		}
+		return el;
+	}
+	function svgIcon(w, h, shapes, opts){
+		const o = opts || {};
+		const svg = svgEl("svg", {
+			width: w, height: h, viewBox: "0 0 24 24", fill: "none",
+			stroke: o.stroke || "currentColor", "stroke-width": o.sw || "2",
+			"stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true"
+		});
+		if(o.style && svg.style) svg.style.cssText = o.style;
+		shapes.forEach(s => svg.appendChild(svgEl(s[0], s[1])));
+		return svg;
+	}
+	function iconWifi(){
+		return svgIcon(16, 16, [
+			["path", {d:"M5 12.55a11 11 0 0 1 14.08 0"}],
+			["path", {d:"M1.42 9a16 16 0 0 1 21.16 0"}],
+			["path", {d:"M8.53 16.11a6 6 0 0 1 6.95 0"}],
+			["circle", {cx:"12", cy:"20", r:"1.2", fill:"currentColor", stroke:"none"}]
+		], {sw:"2.1"});
+	}
+	function iconCopy(){
+		return svgIcon(12, 12, [
+			["rect", {x:"9", y:"9", width:"13", height:"13", rx:"2"}],
+			["path", {d:"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"}]
+		]);
+	}
+	function iconDownload(){
+		return svgIcon(13, 13, [
+			["path", {d:"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"}],
+			["polyline", {points:"7 10 12 15 17 10"}],
+			["line", {x1:"12", y1:"15", x2:"12", y2:"3"}]
+		]);
+	}
+	function iconAlert(){
+		return svgIcon(15, 15, [
+			["circle", {cx:"12", cy:"12", r:"10"}],
+			["line", {x1:"12", y1:"8", x2:"12", y2:"12"}],
+			["line", {x1:"12", y1:"16", x2:"12.01", y2:"16"}]
+		]);
+	}
+	function iconWifiOff(){
+		return svgIcon(26, 26, [
+			["path", {d:"M2 8.82a15 15 0 0 1 20 0"}],
+			["path", {d:"M5 12.859a10 10 0 0 1 14 0"}],
+			["line", {x1:"2", y1:"2", x2:"22", y2:"22"}]
+		], {sw:"1.6", style:"opacity:0.55"});
+	}
+	function iconChevron(){
+		return svgIcon(14, 14, [
+			["polyline", {points:"9 18 15 12 9 6"}]
+		], {sw:"2.4"});
+	}
+
 	function signal(value){
 		if(typeof value === "string" && /^-[0-9]{1,3}$/.test(value)) value = Number(value);
 		return Number.isFinite(value) && value > -127 && value < 0 ? value : null;
@@ -1343,14 +1551,14 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		Object.keys(bands).forEach(key => {
 			if(!Object.prototype.hasOwnProperty.call(levels, key)) return;
 			const value = signal(levels[key]);
-			result.rssi_info.push({title:bands[key] + " GHz", rssi:value === null ? "—" : value});
+			result.rssi_info.push({title:bands[key] + " GHz", rssi:value === null ? "\u2014" : value});
 			if(value !== null && (weakest === null || value < weakest)) weakest = value;
 		});
 		// Report the weakest measured link. No valid reading is distinct from offline.
 		result.rssi = weakest;
 		result.quality = weakest === null ? -1 : weakest < -80 ? 1 : weakest <= -70 ? 2 : 3;
 		result.css = "mlo " + ({1:"weak", 2:"ok", 3:"great"}[result.quality] || "unknown");
-		result.quality_text = ({1:text("弱", "Weak"), 2:text("良好", "OK"), 3:text("优秀", "Great")})[result.quality] || unknown;
+		result.quality_text = ({1:text("\u5f31", "Weak"), 2:text("\u826f\u597d", "OK"), 3:text("\u4f18\u79c0", "Great")})[result.quality] || unknown;
 		return result;
 	}
 	function add(parent, label, style, tag = "div"){
@@ -1360,75 +1568,207 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		parent.appendChild(el);
 		return el;
 	}
+	function mk(parent, cls, label, tag = "div"){
+		const el = document.createElement(tag);
+		if(cls) el.className = cls;
+		if(label !== undefined && label !== "") el.textContent = label;
+		if(parent) parent.appendChild(el);
+		return el;
+	}
 	const hint = "font-size:12px;color:#9fb2be;line-height:1.5";
 	const title = "font-weight:600;font-size:14px;color:#edf4f8";
-	const subhead = "font-weight:600;font-size:12px;color:#7ecae6;letter-spacing:.02em;margin-bottom:4px";
-	const divider = "margin-top:8px;padding-top:8px;border-top:1px solid rgba(128,144,153,.28)";
-	const cardBox = "background:#25323b;border:1px solid #394d58;border-radius:8px;padding:12px;box-sizing:border-box";
 	const pillStyles = {
 		ok:"background:rgba(46,204,113,.16);color:#6ee7a8;border:1px solid rgba(46,204,113,.38)",
 		info:"background:rgba(41,154,183,.18);color:#6bd2ee;border:1px solid rgba(41,154,183,.42)",
 		warn:"background:rgba(227,147,57,.18);color:#f6bd6b;border:1px solid rgba(227,147,57,.42)",
 		muted:"background:rgba(148,163,184,.14);color:#b8c7d1;border:1px solid rgba(148,163,184,.3)"
 	};
-	function pill(parent, label, tone = "muted"){
+	function sidePill(parent, label, tone = "muted"){
 		const el = add(parent, label, "display:inline-flex;align-items:center;flex:0 0 auto;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.4;white-space:nowrap;" + (pillStyles[tone] || pillStyles.muted), "span");
 		el.setAttribute("data-bt10-tone", tone);
 		return el;
 	}
-	function row(parent, label, value){
-		const line = add(parent, "", "display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:2px 10px;padding:3px 0;border-bottom:1px solid rgba(128,144,153,.1)");
-		line.className = "bt10-kv";
-		add(line, label, hint + ";flex:0 1 auto;min-width:0");
-		const val = add(line, value, "margin-left:auto;text-align:right;overflow-wrap:anywhere;word-break:break-word;max-width:100%;font-variant-numeric:tabular-nums;font-weight:500;color:#e8f0f4");
+	function modalPill(parent, label, tone = "muted"){
+		const cls = "bt10-pill bt10-pill-" + (["ok","info","warn","danger","muted"].includes(tone) ? tone : "muted");
+		const el = mk(parent, cls, label, "span");
+		el.setAttribute("data-bt10-tone", tone);
+		return el;
+	}
+	function kvRow(parent, label, value){
+		const line = mk(parent, "bt10-kv");
+		mk(line, "bt10-kv-k", label, "span");
+		const val = mk(line, "bt10-kv-v", value, "span");
 		val.setAttribute("data-bt10-kv-val", "1");
 		return line;
-	}
-	function trend(parent, history){
-		if(!Array.isArray(history) || !history.length) return;
-		const points = history.slice(-120);
-		const peak = Math.max(0, ...points.filter(number));
-		const bars = add(parent, "", "height:44px;display:flex;align-items:flex-end;gap:1px;margin:6px 0 3px");
-		bars.setAttribute("aria-hidden", "true");
-		points.forEach(v => {
-			const height = number(v) ? Math.max(2, 44 * (v / (peak || 1))) : 2;
-			add(bars, "", "flex:1;height:" + height + "px;background:" + (number(v) ? "#299ab7" : "#e39339"));
-		});
-		add(parent, text("往返时延，左旧右新 · 橙色为缺测 · 峰值 ", "RTT, oldest first · orange = missing · peak ") +
-			(points.some(number) ? fmt(peak," ms") : "—"), hint);
 	}
 	function age(now, sample){
 		return sample && number(now) && number(sample.uptime) && now >= sample.uptime ? now - sample.uptime : null;
 	}
+
 	const reasons = {
-		ready:text("条件满足", "Ready"), disabled:text("调度已关闭", "Steering disabled"),
-		no_info:text("缺少 MLO 信息", "No MLO info"), topology:text("回程拓扑不适用", "Unsupported topology"),
-		identity:text("对端身份不一致", "Peer mismatch"), duplicate:text("链路身份重复", "Duplicate link"),
-		msi_missing:text("缺少同组链路记录","Missing group link record"),msi_conflict:text("对端链路记录冲突","Peer records conflict"),
-		bss_mismatch:text("辅助接口 BSS 或 MLD 不符","Secondary BSS or MLD mismatch"),sta_conflict:text("独立站点身份冲突","STA identity mismatch"),
-		sta_unverified:text("无法独立核实站点身份","No independent STA proof"),readback:text("等待驱动读回映射","Awaiting driver readback"),
-		latency:text("时延恶化保护","Latency protection"),
-		no_scb:text("未取得 SCB 统计，参看逐站核验", "No SCB stats, check STA evidence"), scb_version:text("SCB 版本不支持", "Unsupported SCB version"),
-		scb_length:text("SCB 数据长度错误", "Invalid SCB length"), scb_peer:text("SCB 对端不符", "SCB peer mismatch"),
-		scb_zero:text("SCB 未填对端地址","SCB address absent"),tid_missing:text("缺少可核实的 TID 读回","TID readback missing"),
-		sta_ambiguous:text("站点无法唯一确认","Ambiguous station"),sta_unauthorized:text("站点未授权","Station not authorized"),
-		cfg_missing:text("节点未上报完整频段地址","Missing band address"),cfg_conflict:text("节点地址冲突","Conflicting band addresses"),
-		partial_active:text("仅部分关联链路活动，暂停新调度","Partial activity, steering paused"),
-		bitmap:text("关联或活动位图异常", "Link map mismatch"), no_rssi:text("无有效信号读数", "No valid RSSI"),
-		no_sta:text("无站点统计", "No STA stats"), stale:text("样本已过期", "Stale sample"),
-		warming:text("正在积累样本", "Warming up"), low_traffic:text("业务样本不足", "Too little traffic"),
-		tid:text("TID 映射不符", "TID map mismatch"), cooldown:text("冷却中", "Cooling down"),
-		pending:text("等待确认", "Pending confirmation"), unstable:text("链路不稳定", "Unstable link")
+		ready:text("\u6761\u4ef6\u6ee1\u8db3", "Ready"), disabled:text("\u8c03\u5ea6\u5df2\u5173\u95ed", "Steering disabled"),
+		no_info:text("\u7f3a\u5c11 MLO \u4fe1\u606f", "No MLO info"), topology:text("\u56de\u7a0b\u62d3\u6251\u4e0d\u9002\u7528", "Unsupported topology"),
+		identity:text("\u5bf9\u7aef\u8eab\u4efd\u4e0d\u4e00\u81f4", "Peer mismatch"), duplicate:text("\u94fe\u8def\u8eab\u4efd\u91cd\u590d", "Duplicate link"),
+		msi_missing:text("\u7f3a\u5c11\u540c\u7ec4\u94fe\u8def\u8bb0\u5f55","Missing group link record"),msi_conflict:text("\u5bf9\u7aef\u94fe\u8def\u8bb0\u5f55\u51b2\u7a81","Peer records conflict"),
+		bss_mismatch:text("\u8f85\u52a9\u63a5\u53e3 BSS \u6216 MLD \u4e0d\u7b26","Secondary BSS or MLD mismatch"),sta_conflict:text("\u72ec\u7acb\u7ad9\u70b9\u8eab\u4efd\u51b2\u7a81","STA identity mismatch"),
+		sta_unverified:text("\u65e0\u6cd5\u72ec\u7acb\u6838\u5b9e\u7ad9\u70b9\u8eab\u4efd","No independent STA proof"),readback:text("\u7b49\u5f85\u9a71\u52a8\u8bfb\u56de\u6620\u5c04","Awaiting driver readback"),
+		latency:text("\u65f6\u5ef6\u6076\u5316\u4fdd\u62a4","Latency protection"),
+		no_scb:text("\u672a\u53d6\u5f97 SCB \u7edf\u8ba1\uff0c\u53c2\u770b\u9010\u7ad9\u6838\u9a8c", "No SCB stats, check STA evidence"), scb_version:text("SCB \u7248\u672c\u4e0d\u652f\u6301", "Unsupported SCB version"),
+		scb_length:text("SCB \u6570\u636e\u957f\u5ea6\u9519\u8bef", "Invalid SCB length"), scb_peer:text("SCB \u5bf9\u7aef\u4e0d\u7b26", "SCB peer mismatch"),
+		scb_zero:text("SCB \u672a\u586b\u5bf9\u7aef\u5730\u5740","SCB address absent"),tid_missing:text("\u7f3a\u5c11\u53ef\u6838\u5b9e\u7684 TID \u8bfb\u56de","TID readback missing"),
+		sta_ambiguous:text("\u7ad9\u70b9\u65e0\u6cd5\u552f\u4e00\u786e\u8ba4","Ambiguous station"),sta_unauthorized:text("\u7ad9\u70b9\u672a\u6388\u6743","Station not authorized"),
+		cfg_missing:text("\u8282\u70b9\u672a\u4e0a\u62a5\u5b8c\u6574\u9891\u6bb5\u5730\u5740","Missing band address"),cfg_conflict:text("\u8282\u70b9\u5730\u5740\u51b2\u7a81","Conflicting band addresses"),
+		partial_active:text("\u4ec5\u90e8\u5206\u5173\u8054\u94fe\u8def\u6d3b\u52a8\uff0c\u6682\u505c\u65b0\u8c03\u5ea6","Partial activity, steering paused"),
+		bitmap:text("\u5173\u8054\u6216\u6d3b\u52a8\u4f4d\u56fe\u5f02\u5e38", "Link map mismatch"), no_rssi:text("\u65e0\u6709\u6548\u4fe1\u53f7\u8bfb\u6570", "No valid RSSI"),
+		no_sta:text("\u65e0\u7ad9\u70b9\u7edf\u8ba1", "No STA stats"), stale:text("\u6837\u672c\u5df2\u8fc7\u671f", "Stale sample"),
+		warming:text("\u6b63\u5728\u79ef\u7d2f\u6837\u672c", "Warming up"), low_traffic:text("\u8f7b\u8f7d\u5f85\u547d", "Light load standby"),
+		tid:text("TID \u6620\u5c04\u4e0d\u7b26", "TID map mismatch"), cooldown:text("\u51b7\u5374\u4e2d", "Cooling down"),
+		pending:text("\u7b49\u5f85\u786e\u8ba4", "Pending confirmation"), unstable:text("\u94fe\u8def\u4e0d\u7a33\u5b9a", "Unstable link")
 	};
 	const reason = key => typeof key === "string" && Object.prototype.hasOwnProperty.call(reasons, key) ? reasons[key] : unknown;
 	const integer = (n, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(n) && n >= 0 && n <= max;
-	const count = n => integer(n) ? String(n) : "—";
-	const mbps = n => integer(n) ? String(n / 1000) : "—";
+	const count = n => integer(n) ? String(n) : "\u2014";
+	const mbps = n => integer(n) ? String(n / 1000) : "\u2014";
 	const pair = (a,b) => a + " / " + b;
 	const rates = (a,b,phy) => pair(mbps(phy && !a ? null : a), mbps(phy && !b ? null : b));
-	const linkState = (bits, id) => integer(bits,255) && integer(id,7) ? state((bits >> id) & 1) : "—";
-	const millis = v => integer(v,2000000) && v > 0 ? v/1000 + " ms" : "—";
-	const bandName = b => b === 2 ? "2.4" : [5,6].includes(b) ? String(b) : "—";
+	const millis = v => integer(v,2000000) && v > 0 ? v/1000 + " ms" : "\u2014";
+	const bandName = b => b === 2 ? "2.4" : [5,6].includes(b) ? String(b) : "\u2014";
+	const bandClass = b => b === 6 ? "band-6g" : b === 5 ? "band-5g" : "band-24g";
+	const bandTagClass = b => b === 6 ? "bt10-tag-6g" : b === 5 ? "bt10-tag-5g" : "bt10-tag-24g";
+	const bandShort = b => b === 6 ? "6G" : b === 5 ? "5G" : "2.4G";
+
+	function fmtPhy(kbps){
+		if(!integer(kbps) || kbps <= 0) return null;
+		const m = kbps / 1000;
+		if(m >= 100) return {num:Math.round(m).toLocaleString("en-US"), unit:"Mbps", raw:m};
+		return {num:m.toFixed(1), unit:"Mbps", raw:m};
+	}
+	function fmtMsShort(us){
+		if(!integer(us, 2000000) || us <= 0) return null;
+		const ms = us / 1000;
+		return ms < 100 ? ms.toFixed(1) : String(Math.round(ms));
+	}
+	function fmtThroughputPair(txBytes, rxBytes, ms){
+		if(!integer(ms, 30000) || ms < 250)
+			return {main:text("\u8f7b\u8f7d\u5f85\u547d", "Idle standby"), sub:text("\u7b49\u5f85\u91c7\u6837\u7a97\u53e3", "Awaiting window"), idle:true};
+		const txKbps = integer(txBytes) ? (txBytes * 8) / ms : null;
+		const rxKbps = integer(rxBytes) ? (rxBytes * 8) / ms : null;
+		const maxK = Math.max(txKbps || 0, rxKbps || 0);
+		const fmtOne = k => {
+			if(k === null) return "\u2014";
+			if(k === 0) return "0";
+			if(k < 1) return k.toFixed(1);
+			if(k < 1000) return String(Math.round(k));
+			if(k < 10000) return (k / 1000).toFixed(1);
+			if(k < 1000000) return String(Math.round(k / 1000));
+			return (k / 1000000).toFixed(2);
+		};
+		if(maxK < 25){
+			const subParts = [];
+			if(txKbps !== null && txKbps > 0) subParts.push("\u2193 " + fmtOne(txKbps) + " kbps");
+			if(rxKbps !== null && rxKbps > 0) subParts.push("\u2191 " + fmtOne(rxKbps) + " kbps");
+			return {
+				main:subParts.length ? text("\u5fae\u6d41\u91cf\u5f85\u547d", "Low standby") : text("\u7a7a\u95f2\u65e0\u8d1f\u8f7d", "Idle \u00b7 Quiet"),
+				sub:subParts.length ? subParts.join(" \u00b7 ") : text("\u5f53\u524d\u65e0\u5927\u6d41\u91cf\u4f20\u8f93", "No active bulk flow"),
+				idle:true
+			};
+		}
+		if(maxK < 1000){
+			return {
+				main:"\u2193 " + fmtOne(txKbps) + " / \u2191 " + fmtOne(rxKbps) + " kbps",
+				sub:text("\u4f4e\u901f\u7387\u5355\u64ad", "Low-rate unicast"),
+				idle:false
+			};
+		}
+		if(maxK < 1000000){
+			const fM = k => k === null ? "\u2014" : (k < 1000 ? (k / 1000).toFixed(1) : (k < 10000 ? (k / 1000).toFixed(1) : String(Math.round(k / 1000))));
+			return {
+				main:"\u2193 " + fM(txKbps) + " / \u2191 " + fM(rxKbps) + " Mbps",
+				sub:text("\u5b9e\u65f6\u7a97\u53e3\u5355\u64ad", "Live window unicast"),
+				idle:false
+			};
+		}
+		const fG = k => k === null ? "\u2014" : (k / 1000000).toFixed(2);
+		return {
+			main:"\u2193 " + fG(txKbps) + " / \u2191 " + fG(rxKbps) + " Gbps",
+			sub:text("\u9ad8\u901f\u805a\u5408\u4f20\u8f93", "High-rate aggregate"),
+			idle:false
+		};
+	}
+	function rssiMeta(dbm){
+		if(dbm === null){
+			return {text:"\u2014", qual:text("\u65e0\u8bfb\u6570", "N/A"), pct:0, color:"#7f97a8", bg:"rgba(148,163,184,0.14)", bar:"#475569"};
+		}
+		const pct = Math.max(6, Math.min(100, Math.round(((dbm + 95) / 60) * 100)));
+		if(dbm >= -60) return {text:dbm + " dBm", qual:text("\u6781\u4f73", "Excellent"), pct, color:"#4ade80", bg:"rgba(34,197,94,0.15)", bar:"linear-gradient(90deg,#10b981,#4ade80)"};
+		if(dbm >= -70) return {text:dbm + " dBm", qual:text("\u826f\u597d", "Good"), pct, color:"#38bdf8", bg:"rgba(14,165,233,0.15)", bar:"linear-gradient(90deg,#0284c7,#38bdf8)"};
+		if(dbm >= -80) return {text:dbm + " dBm", qual:text("\u4e00\u822c", "Fair"), pct, color:"#fbbf24", bg:"rgba(245,158,11,0.16)", bar:"linear-gradient(90deg,#d97706,#fbbf24)"};
+		return {text:dbm + " dBm", qual:text("\u504f\u5f31", "Weak"), pct, color:"#f87171", bg:"rgba(239,68,68,0.16)", bar:"linear-gradient(90deg,#dc2626,#f87171)"};
+	}
+	function txopMeta(v){
+		if(!integer(v, 100)) return {text:"\u2014", pct:0, color:"#7f97a8", bar:"#475569"};
+		if(v >= 70) return {text:v + "%", pct:v, color:"#4ade80", bar:"linear-gradient(90deg,#059669,#34d399)"};
+		if(v >= 40) return {text:v + "%", pct:v, color:"#38bdf8", bar:"linear-gradient(90deg,#0284c7,#38bdf8)"};
+		return {text:v + "%", pct:v, color:"#fbbf24", bar:"linear-gradient(90deg,#d97706,#fbbf24)"};
+	}
+	function obssMeta(v){
+		if(!integer(v, 100)) return {text:"\u2014", pct:0, color:"#93aab9", bar:"#475569"};
+		if(v === 0) return {text:"0%", pct:0, color:"#6ee7b7", bar:"#64748b"};
+		if(v <= 12) return {text:v + "%", pct:v, color:"#b7cad8", bar:"linear-gradient(90deg,#64748b,#94a3b8)"};
+		if(v <= 25) return {text:v + "%", pct:v, color:"#fbbf24", bar:"linear-gradient(90deg,#f59e0b,#fbbf24)"};
+		return {text:v + "%", pct:v, color:"#f87171", bar:"linear-gradient(90deg,#ef4444,#f87171)"};
+	}
+	function smartReasonHuman(key, enabled){
+		if(enabled === 0 || key === "disabled")
+			return {label:text("\u53ea\u8bfb\u76d1\u6d4b", "Read-only"), tone:"muted", sub:text("\u4ec5\u91c7\u96c6\u6307\u6807 \u00b7 \u4e0d\u81ea\u52a8\u5207\u6362", "Telemetry only \u00b7 No steering")};
+		const table = {
+			ready:{label:text("\u8fd0\u884c\u5c31\u7eea", "Active ready"), tone:"ok", sub:text("\u6761\u4ef6\u6ee1\u8db3 \u00b7 \u52a8\u6001\u76d1\u6d4b\u4e2d", "Qualified \u00b7 Monitoring")},
+			low_traffic:{label:text("\u5c31\u7eea\u5f85\u547d", "Ready \u00b7 Idle"), tone:"ok", sub:text("\u8282\u70b9\u53ef\u63a7 \u00b7 \u6ee1\u8f7d\u81ea\u52a8\u4ecb\u5165", "Eligible \u00b7 Auto-engages on load")},
+			warming:{label:text("\u6837\u672c\u9884\u70ed", "Warming up"), tone:"info", sub:text("\u6b63\u5728\u79ef\u7d2f\u521d\u59cb\u56de\u7a0b\u6837\u672c", "Collecting baseline samples")},
+			cooldown:{label:text("\u51b7\u5374\u89c2\u5bdf", "Cooling down"), tone:"info", sub:text("\u5207\u6362\u540e\u4fdd\u62a4\u671f \u00b7 \u907f\u514d\u6296\u52a8", "Post-steer guard window")},
+			pending:{label:text("\u540c\u6b65\u4e2d", "Applying"), tone:"info", sub:text("\u7b49\u5f85\u5bf9\u7aef\u8282\u70b9\u786e\u8ba4\u6620\u5c04", "Awaiting peer confirmation")},
+			readback:{label:text("\u6838\u5bf9\u6620\u5c04", "Verifying map"), tone:"info", sub:text("\u7b49\u5f85\u9a71\u52a8\u8bfb\u56de TID \u6620\u5c04", "Awaiting driver readback")},
+			partial_active:{label:text("\u6682\u505c\u8c03\u5ea6", "Paused"), tone:"warn", sub:text("\u4ec5\u90e8\u5206\u94fe\u8def\u6d3b\u52a8 \u00b7 \u81ea\u52a8\u4fdd\u62a4", "Partial links \u00b7 Steering paused")},
+			latency:{label:text("\u65f6\u5ef6\u4fdd\u62a4", "Latency guard"), tone:"warn", sub:text("\u68c0\u6d4b\u5230\u65f6\u5ef6\u62ac\u5347 \u00b7 \u5df2\u4fdd\u62a4", "Elevated RTT \u00b7 Guard engaged")},
+			unstable:{label:text("\u94fe\u8def\u6ce2\u52a8", "Link unstable"), tone:"warn", sub:text("\u5c04\u9891\u8d28\u91cf\u6ce2\u52a8 \u00b7 \u6682\u7f13\u5207\u6362", "RF jitter \u00b7 Holding map")},
+			stale:{label:text("\u6837\u672c\u8fc7\u671f", "Stale sample"), tone:"warn", sub:text("\u7b49\u5f85\u8282\u70b9\u4e0a\u62a5\u65b0\u9065\u6d4b", "Awaiting fresh telemetry")}
+		};
+		if(typeof key === "string" && Object.prototype.hasOwnProperty.call(table, key)) return table[key];
+		const detail = reason(key);
+		return {label:text("\u6838\u9a8c\u53d7\u9650", "Limited"), tone:"warn", sub:detail};
+	}
+	function shapingHuman(qInfo, online){
+		if(!online || !qInfo || !qInfo.selected.length)
+			return {val:text("\u672a\u5c31\u7eea", "Inactive"), unit:"", sub:text("\u6682\u65e0\u4e0b\u884c\u961f\u5217\u5feb\u7167", "No queue snapshot"), tone:"muted"};
+		if(!qInfo.match){
+			return {val:text("\u4ec5\u8282\u70b9\u63a2\u6d4b", "Node only"), unit:"", sub:text("\u672a\u5339\u914d\u5230\u72ec\u7acb\u65e0\u7ebf\u51fa\u53e3", "No eligible wireless port"), tone:"muted"};
+		}
+		const activePort = qInfo.selected.find(p => integer(p.rate_kbit, 10000000) && p.rate_kbit > 0);
+		const q = activePort || qInfo.q;
+		if(activePort){
+			const m = activePort.rate_kbit / 1000;
+			const val = m >= 100 ? Math.round(m).toLocaleString("en-US") : (Number.isInteger(m) ? String(m) : m.toFixed(1));
+			const covStr = integer(activePort.cov30, 999) && integer(activePort.cov_n) && activePort.cov_n >= 2
+				? text("\u8986\u76d6 ", "Cov ") + (activePort.cov30 === 999 ? "\u2265" : "") + activePort.cov30 + "%"
+				: text("\u6821\u9a8c\u8986\u76d6", "Checking cov");
+			const phaseSub = activePort.state === "regulating"
+				? text("\u4e3b\u52a8\u6574\u5f62\u4e2d", "Shaping active")
+				: (activePort.state === "probing" ? text("\u8bd5\u63a2\u9650\u901f\u4e2d", "Trial shaping") : text("\u9650\u901f\u751f\u6548", "Rate active"));
+			return {val, unit:"Mbps", sub:phaseSub + " \u00b7 " + covStr, tone:"info"};
+		}
+		if(q.coexist === 0 || q.coexist === 4)
+			return {val:text("\u961f\u5217\u64a4\u56de", "Withdrawn"), unit:"", sub:text("\u8986\u76d6\u5f02\u5e38\u6216\u5b58\u5728\u961f\u5217\u51b2\u7a81", "Coverage anomaly or conflict"), tone:"warn"};
+		if(q.state === "missing-rtt")
+			return {val:text("\u65e0 RTT \u6837\u672c", "No RTT"), unit:"", sub:text("\u6682\u672a\u4ecb\u5165\u6574\u5f62", "Shaping paused"), tone:"warn"};
+		if(q.state === "observing" && q.coexist === 1)
+			return {val:text("\u7a7a\u95f2\u65c1\u8def", "Fastpath"), unit:"", sub:text("\u786c\u4ef6\u5feb\u8f6c \u00b7 \u62e5\u585e\u81ea\u52a8\u4ecb\u5165", "HW accel \u00b7 Auto on congestion"), tone:"ok"};
+		if(q.state === "cooldown")
+			return {val:text("\u51b7\u5374\u65c1\u8def", "Cooldown"), unit:"", sub:text("\u5df2\u6062\u590d\u786c\u4ef6\u5feb\u8f6c", "HW fastpath restored"), tone:"muted"};
+		if(q.state === "warming" || q.state === "sibling-probe")
+			return {val:text("\u89c2\u5bdf\u9884\u70ed", "Warming"), unit:"", sub:text("\u6b63\u5728\u5efa\u7acb\u540c\u7ec4\u57fa\u7ebf", "Building group baseline"), tone:"muted"};
+		return {val:text("\u89c2\u5bdf\u4e2d", "Observing"), unit:"", sub:text("\u786c\u4ef6\u5feb\u8f6c\u672a\u9650\u901f", "HW fastpath active"), tone:"ok"};
+	}
+
 	function parseMask(bits){
 		let n = null;
 		if(typeof bits === "number"){
@@ -1455,14 +1795,14 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 	}
 	function maskLabel(bits, node, hintCount){
 		const n = parseMask(bits);
-		if(n === null) return "—";
+		if(n === null) return "\u2014";
 		const hex = "0x" + n.toString(16).padStart(2, "0");
 		const ids = [];
 		for(let i = 0; i < 16; i++){
 			if(n & (1 << i)) ids.push(i);
 		}
 		const cnt = integer(hintCount, 16) && hintCount === ids.length ? hintCount : ids.length;
-		if(!cnt) return hex + " (" + text("0链", "0 links") + ")";
+		if(!cnt) return hex + " (" + text("0\u94fe", "0 links") + ")";
 		const fallback = {0:"6G", 1:"5G", 2:"2.4G"};
 		const bandMap = {};
 		if(node && Array.isArray(node.links)){
@@ -1474,50 +1814,46 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		}
 		const labels = ids.map(i => Object.prototype.hasOwnProperty.call(bandMap, i) ? bandMap[i] :
 			(Object.prototype.hasOwnProperty.call(fallback, i) ? fallback[i] : "L" + i));
-		return hex + " (" + text(cnt + "链", cnt === 1 ? "1 link" : cnt + " links") + ": " + labels.join("+") + ")";
+		return hex + " (" + text(cnt + "\u94fe", cnt === 1 ? "1 link" : cnt + " links") + ": " + labels.join("+") + ")";
 	}
 	const rssiColor = dbm => dbm === null ? "#9fb2be" : dbm < -80 ? "#f28b82" : dbm <= -70 ? "#f6bd6b" : "#6ee7a8";
-	function mode(mcs,nss,gi){
-		return [integer(mcs,15) ? mcs : "—", integer(nss,4) && nss ? nss : "—",
-			[400,800,1600,3200].includes(gi) ? (gi / 1000) + " μs" : "—"].join(" / ");
-	}
 	function unicast(bytes,ms){
-		if(!integer(bytes) || !integer(ms,30000) || ms < 250) return "—";
+		if(!integer(bytes) || !integer(ms,30000) || ms < 250) return "\u2014";
 		const value = bytes * 8 / ms / 1000;
 		return value > 0 && value < 0.000001 ? "<0.000001" : String(Number(value.toFixed(value < 0.01 ? 6 : 3)));
 	}
 	const queueReasons = {
-		mlo:text("MLO 身份或位图未核实","Unverified MLO identity or map"),fdb:text("桥转发表未确认","Unverified bridge entry"),
-		wds:text("WDS 归属未确认","Unverified WDS"),shared:text("共享或不明出口","Shared or unknown port"),
-		ambiguous:text("重复归属或端口不足","Ambiguous port or capacity"),warming:reasons.warming,
-		idle:text("发送负载低","Low TX load"),reverse:text("反向流量为主","Reverse traffic dominates"),
-		learning:text("样本不足","Insufficient samples"),unstable:text("速率不稳","Unstable rate"),
-		evidence:text("本端证据不足","Insufficient local evidence"),latency:text("无持续时延升高","No sustained delay"),
-		"missing-rtt":text("无新 RTT","No current RTT"),queue:text("队列冲突或不可核实","Queue unavailable or in use"),
-		interface:text("出口已改变","Interface changed"),invalid:text("计数或时间异常","Invalid counters or time"),
-		coverage:text("覆盖不足或异常","Inconsistent byte coverage"),excess:text("越限或丢弃过多","Excess traffic or drops"),
-		shift:text("同组流量下降，已撤回","Group demand fell, withdrawn"),guard:text("重试或尾时延保护","Retry or tail delay guard"),
-		sibling:text("同组测试中","Group trial"),trial:text("验证收益","Testing benefit"),
-		"no-gain":text("收益不足，已撤回","Withdrawn, no gain"),slack:text("需求下降","Demand fell"),
-		cooldown:reasons.cooldown,hold:text("维持","Holding"),increase:text("提速验证","Testing increase"),
-		rollback:text("提速回退","Rolled back"),decrease:text("降速","Reducing rate")
+		mlo:text("MLO \u8eab\u4efd\u6216\u4f4d\u56fe\u672a\u6838\u5b9e","Unverified MLO identity or map"),fdb:text("\u6865\u8f6c\u53d1\u8868\u672a\u786e\u8ba4","Unverified bridge entry"),
+		wds:text("WDS \u5f52\u5c5e\u672a\u786e\u8ba4","Unverified WDS"),shared:text("\u5171\u4eab\u6216\u4e0d\u660e\u51fa\u53e3","Shared or unknown port"),
+		ambiguous:text("\u91cd\u590d\u5f52\u5c5e\u6216\u7aef\u53e3\u4e0d\u8db3","Ambiguous port or capacity"),warming:reasons.warming,
+		idle:text("\u53d1\u9001\u8d1f\u8f7d\u4f4e","Low TX load"),reverse:text("\u53cd\u5411\u6d41\u91cf\u4e3a\u4e3b","Reverse traffic dominates"),
+		learning:text("\u6837\u672c\u4e0d\u8db3","Insufficient samples"),unstable:text("\u901f\u7387\u4e0d\u7a33","Unstable rate"),
+		evidence:text("\u672c\u7aef\u8bc1\u636e\u4e0d\u8db3","Insufficient local evidence"),latency:text("\u65e0\u6301\u7eed\u65f6\u5ef6\u5347\u9ad8","No sustained delay"),
+		"missing-rtt":text("\u65e0\u65b0 RTT","No current RTT"),queue:text("\u961f\u5217\u51b2\u7a81\u6216\u4e0d\u53ef\u6838\u5b9e","Queue unavailable or in use"),
+		interface:text("\u51fa\u53e3\u5df2\u6539\u53d8","Interface changed"),invalid:text("\u8ba1\u6570\u6216\u65f6\u95f4\u5f02\u5e38","Invalid counters or time"),
+		coverage:text("\u8986\u76d6\u4e0d\u8db3\u6216\u5f02\u5e38","Inconsistent byte coverage"),excess:text("\u8d8a\u9650\u6216\u4e22\u5f03\u8fc7\u591a","Excess traffic or drops"),
+		shift:text("\u540c\u7ec4\u6d41\u91cf\u4e0b\u964d\uff0c\u5df2\u64a4\u56de","Group demand fell, withdrawn"),guard:text("\u91cd\u8bd5\u6216\u5c3e\u65f6\u5ef6\u4fdd\u62a4","Retry or tail delay guard"),
+		sibling:text("\u540c\u7ec4\u6d4b\u8bd5\u4e2d","Group trial"),trial:text("\u9a8c\u8bc1\u6536\u76ca","Testing benefit"),
+		"no-gain":text("\u6536\u76ca\u4e0d\u8db3\uff0c\u5df2\u64a4\u56de","Withdrawn, no gain"),slack:text("\u9700\u6c42\u4e0b\u964d","Demand fell"),
+		cooldown:reasons.cooldown,hold:text("\u7ef4\u6301","Holding"),increase:text("\u63d0\u901f\u9a8c\u8bc1","Testing increase"),
+		rollback:text("\u63d0\u901f\u56de\u9000","Rolled back"),decrease:text("\u964d\u901f","Reducing rate")
 	};
 	const queuePhases = {
-		observing:text("观察中","Observing"),probing:text("试探中","Trial"),
-		regulating:text("持续调速","Regulating"),warming:reasons.warming,cooldown:reasons.cooldown,
+		observing:text("\u89c2\u5bdf\u4e2d","Observing"),probing:text("\u8bd5\u63a2\u4e2d","Trial"),
+		regulating:text("\u6301\u7eed\u8c03\u901f","Regulating"),warming:reasons.warming,cooldown:reasons.cooldown,
 		"sibling-probe":queueReasons.sibling,"missing-rtt":queueReasons["missing-rtt"]
 	};
 	function verdictText(n){
-		return n === 1 ? text("单链","Single link") : n === 2 ? text("双链","Two links") :
-			n === 3 ? text("三链","Three links") : text("无法证实","Unproven");
+		return n === 1 ? text("\u5355\u94fe","Single link") : n === 2 ? text("\u53cc\u94fe","Two links") :
+			n === 3 ? text("\u4e09\u94fe","Three links") : text("\u65e0\u6cd5\u8bc1\u5b9e","Unproven");
 	}
 	function analyzeEvidence(node){
 		const maps = node.maps;
 		const sources = {
-			full:Array.isArray(node.links) && node.links.some(l=>l && l.msi==="sta") ? text("主位图与逐站核验","Primary map and STA proof") : text("整组一致","Full group"),
-			local:text("逐链核验后合并","Verified per link"),
-			partial:text("部分活动","Partially active"),
-			unknown:text("无法核实","Unverified")
+			full:Array.isArray(node.links) && node.links.some(l=>l && l.msi==="sta") ? text("\u4e3b\u4f4d\u56fe\u4e0e\u9010\u7ad9\u6838\u9a8c","Primary map and STA proof") : text("\u6574\u7ec4\u4e00\u81f4","Full group"),
+			local:text("\u9010\u94fe\u6838\u9a8c\u540e\u5408\u5e76","Verified per link"),
+			partial:text("\u90e8\u5206\u6d3b\u52a8","Partially active"),
+			unknown:text("\u65e0\u6cd5\u6838\u5b9e","Unverified")
 		};
 		const expected = node.expected, bits = node.effective_active;
 		// A primary MSI mask is an observation, not authorization. A
@@ -1546,13 +1882,13 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			integer(l.tx_bytes) && integer(l.rx_bytes));
 		const used = complete ? group.filter(l => l.tx_bytes > 0 || l.rx_bytes > 0).length : 0;
 		const scbText = node.scb === "ok" ? "OK" :
-			(valid && node.scb === "scb_zero" ? text("SCB 地址未回填（已由逐站核验）", "SCB address absent (STA-verified)") : reason(node.scb));
+			(valid && node.scb === "scb_zero" ? text("SCB \u5730\u5740\u672a\u56de\u586b\uff08\u5df2\u7531\u9010\u7ad9\u6838\u9a8c\uff09", "SCB address absent (STA-verified)") : reason(node.scb));
 		const sourceText = Object.prototype.hasOwnProperty.call(sources,maps) ? sources[maps] : unknown;
 		return {maps, expected, bits, assoc, raw, measured, memberIds, ids, unique, reported, valid, verified,
 			complete, used, count:verified ? ids.length : 0, scbText, sourceText};
 	}
 	function analyzeQueues(data, view){
-		const empty = {match:false, selected:[], ports:[], q:null, rtt:false, rttText:"—", p95Text:"—", samples:"—", shaping:"—"};
+		const empty = {match:false, selected:[], ports:[], q:null, rtt:false, rttUs:null, p95Us:null, rttText:"\u2014", p95Text:"\u2014", samples:"\u2014", shaping:"\u2014"};
 		if(!view.online || !data || !number(data.uptime)) return empty;
 		const rows = Array.isArray(data.queues) ? data.queues : [];
 		const key = view.mac.toLowerCase().replace(/:/g,"");
@@ -1568,24 +1904,26 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const selected = match ? ports : !ports.length && direct.length === 1 ? direct : [];
 		if(!selected.length) return {...empty, ports};
 		const q = selected[0];
-		const rtt = selected.every(p => p.rtt_us === q.rtt_us) && millis(q.rtt_us) !== "—";
-		const rttText = rtt ? millis(q.rtt_us) : "—";
-		const p95Text = rtt && integer(q.rtt_n,15) && q.rtt_n >= 5 ? millis(q.rtt_p95_us) : "—";
-		let shaping = "—";
+		const rtt = selected.every(p => p.rtt_us === q.rtt_us) && millis(q.rtt_us) !== "\u2014";
+		const rttUs = rtt ? q.rtt_us : null;
+		const p95Us = rtt && integer(q.rtt_n,15) && q.rtt_n >= 5 && millis(q.rtt_p95_us) !== "\u2014" ? q.rtt_p95_us : null;
+		const rttText = rtt ? millis(q.rtt_us) : "\u2014";
+		const p95Text = p95Us !== null ? millis(p95Us) : "\u2014";
+		let shaping = "\u2014";
 		if(match){
 			const activePort = selected.find(p => integer(p.rate_kbit,10000000) && p.rate_kbit > 0);
 			if(activePort){
-				const phase = typeof activePort.state === "string" && Object.prototype.hasOwnProperty.call(queuePhases,activePort.state) ? " · " + queuePhases[activePort.state] : "";
+				const phase = typeof activePort.state === "string" && Object.prototype.hasOwnProperty.call(queuePhases,activePort.state) ? " \u00b7 " + queuePhases[activePort.state] : "";
 				shaping = mbps(activePort.rate_kbit) + " Mbps" + phase;
 			} else if(typeof q.state === "string" && Object.prototype.hasOwnProperty.call(queuePhases,q.state)){
 				shaping = queuePhases[q.state];
 			} else if(q.rate_kbit === 0){
-				shaping = text("未挂载","Off");
+				shaping = text("\u672a\u6302\u8f7d","Off");
 			}
 		} else {
-			shaping = text("仅节点探测","Node only");
+			shaping = text("\u4ec5\u8282\u70b9\u63a2\u6d4b","Node only");
 		}
-		return {match, selected, ports, q, rtt, rttText, p95Text, samples:count(q.rtt_n), shaping};
+		return {match, selected, ports, q, rtt, rttUs, p95Us, rttText, p95Text, samples:count(q.rtt_n), shaping};
 	}
 	function buildContext(data, view){
 		const ok = !!(data && number(data.uptime));
@@ -1598,217 +1936,545 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		const node = matching.length === 1 ? matching[0] : null;
 		const ev = node ? analyzeEvidence(node) : null;
 		const qInfo = analyzeQueues(safe, view);
-		const smartRtt = node && elapsed <= 6 ? millis(node.rtt_us) : "—";
-		const smartP95 = node && elapsed <= 6 && smartRtt !== "—" && integer(node.rtt_n,15) && node.rtt_n >= 5 ? millis(node.rtt_tail_us) : "—";
+		const smartRttUs = node && elapsed <= 6 && millis(node.rtt_us) !== "\u2014" ? node.rtt_us : null;
+		const smartP95Us = smartRttUs !== null && integer(node.rtt_n,15) && node.rtt_n >= 5 && millis(node.rtt_tail_us) !== "\u2014" ? node.rtt_tail_us : null;
+		const smartRtt = smartRttUs !== null ? millis(smartRttUs) : "\u2014";
+		const smartP95 = smartP95Us !== null ? millis(smartP95Us) : "\u2014";
+		const bestRttUs = qInfo.rtt ? qInfo.rttUs : smartRttUs;
+		const bestP95Us = qInfo.rtt ? qInfo.p95Us : smartP95Us;
 		const bestRtt = qInfo.rtt ? qInfo.rttText : smartRtt;
 		const bestP95 = qInfo.rtt ? qInfo.p95Text : smartP95;
-		return {ok, data:safe, sample, elapsed, fresh, node, ev, qInfo, smartRtt, smartP95, bestRtt, bestP95};
+		return {ok, data:safe, sample, elapsed, fresh, node, ev, qInfo, smartRttUs, smartP95Us, smartRtt, smartP95, bestRttUs, bestP95Us, bestRtt, bestP95};
 	}
-	function renderQueueDetails(parent, ctx){
-		const box = add(parent, "", cardBox + ";margin-top:12px");
-		add(box, text("主路由下行队列", "Router downlink queues"), title + ";margin-bottom:6px");
-		const {match, selected, ports, q, rtt, rttText, p95Text, samples} = ctx.qInfo;
-		if(!selected.length){
-			add(box, ports.length ? text("出口身份未核实","Port identity unverified") : text("暂无新鲜的出口或节点探测","No fresh port or node measurement"), hint);
+
+	function renderHero(v, ctx){
+		const node = ctx.node, ev = ctx.ev;
+		const links = node && Array.isArray(node.links) ? node.links.slice(0,3).filter(l => l && typeof l === "object") : [];
+		const activeCount = ev ? ev.count : 0;
+		const activeBands = [];
+		if(node && ev && ev.ids.length){
+			const fb = {0:"6", 1:"5", 2:"2.4"};
+			ev.ids.forEach(id => {
+				const l = links.find(x => x.id === id);
+				const b = l ? bandName(l.band) : (fb[id] || "");
+				if(b && b !== "\u2014") activeBands.push(b + " GHz");
+			});
+		}
+		const hasActiveShaper = ctx.qInfo.match && ctx.qInfo.selected.some(p => integer(p.rate_kbit, 10000000) && p.rate_kbit > 0);
+		const healthyReasons = ["ready", "low_traffic", "disabled", "warming", "cooldown", "pending", "readback"];
+		const nodeReasonBad = !!(node && typeof node.reason === "string" && !healthyReasons.includes(node.reason));
+		const partialActive = !!(ev && ev.valid && integer(ev.assoc, 255) && integer(ev.bits, 255) && ev.assoc !== ev.bits);
+		const isDegraded = !!(v.online && node && ev && (activeCount < 2 || partialActive || nodeReasonBad));
+
+		let heroTone = "tone-muted";
+		let healthText = text("\u79bb\u7ebf", "Offline");
+		let healthTone = "muted";
+		let headline = text("Wi-Fi 7 MLO \u65e0\u7ebf\u56de\u7a0b", "Wi-Fi 7 MLO Backhaul");
+
+		if(v.online && node && ev){
+			const bStr = activeBands.join(" + ");
+			if(activeCount >= 3)
+				headline = bStr ? text("Wi-Fi 7 \u4e09\u9891 MLO \u805a\u5408\uff08" + bStr + "\uff09", "Wi-Fi 7 Tri-Band MLO (" + bStr + ")") : text("Wi-Fi 7 \u4e09\u9891 MLO \u805a\u5408", "Wi-Fi 7 Tri-Band MLO");
+			else if(activeCount === 2)
+				headline = bStr ? text("Wi-Fi 7 \u53cc\u9891 MLO \u805a\u5408\uff08" + bStr + "\uff09", "Wi-Fi 7 Dual-Band MLO (" + bStr + ")") : text("Wi-Fi 7 \u53cc\u9891 MLO \u805a\u5408", "Wi-Fi 7 Dual-Band MLO");
+			else if(activeCount === 1)
+				headline = bStr ? text("\u5355\u9891\u56de\u7a0b\u8fd0\u884c\uff08" + bStr + "\uff09", "Single-Link Backhaul (" + bStr + ")") : text("\u5355\u9891\u56de\u7a0b\u8fd0\u884c", "Single-Link Backhaul");
+			else
+				headline = text("MLO \u56de\u7a0b\u62d3\u6251\u5f85\u6838\u5b9e", "MLO Topology Unverified");
+
+			if(isDegraded){
+				heroTone = "tone-warn";
+				healthText = activeCount === 1 ? text("\u5355\u94fe\u964d\u7ea7", "Single-Link Degraded") : (activeCount === 0 ? text("\u62d3\u6251\u5f85\u6838\u5b9e", "Unverified") : text("\u94fe\u8def\u544a\u8b66", "Link Alert"));
+				healthTone = "warn";
+			} else if(hasActiveShaper){
+				heroTone = "tone-info";
+				healthText = text("\u9ad8\u8d1f\u8f7d \u00b7 \u4e3b\u52a8\u9632\u81a8\u80c0\u4e2d", "High Load \u00b7 Shaping Active");
+				healthTone = "info";
+			} else {
+				heroTone = "tone-ok";
+				healthText = text("\u8fd0\u884c\u5065\u5eb7", "Healthy");
+				healthTone = "ok";
+			}
+		} else if(v.online){
+			heroTone = "tone-warn";
+			healthText = ctx.sample && !ctx.fresh ? text("\u6837\u672c\u5df2\u8fc7\u671f", "Sample Stale") : text("\u7b49\u5f85\u56de\u7a0b\u6837\u672c", "Awaiting Sample");
+			healthTone = "warn";
+		}
+
+		v.modalHero.className = "bt10-hero " + heroTone;
+		v.heroHeadline.textContent = "";
+		const dotCls = heroTone === "tone-ok" ? "bt10-dot-ok" : heroTone === "tone-info" ? "bt10-dot-info" : heroTone === "tone-warn" ? "bt10-dot-warn" : "bt10-dot-muted";
+		const hMain = mk(v.heroHeadline, "bt10-hero-main", "", "span");
+		mk(hMain, "bt10-dot " + dotCls, "", "span");
+		mk(hMain, "bt10-hero-title", headline, "span");
+		modalPill(v.heroHeadline, healthText, healthTone);
+		if(v.online && node){
+			if(node.pending === 1){
+				modalPill(v.heroHeadline, text("\u7b49\u5f85\u786e\u8ba4", "Confirming"), "info");
+			} else if(integer(node.wait) && node.wait > 0){
+				modalPill(v.heroHeadline, text("\u51b7\u5374 " + node.wait + " \u5468\u671f", "Cooldown " + node.wait), "info");
+			}
+		}
+
+		// 4-Column KPI Metric Strip
+		v.heroKpiGrid.textContent = "";
+		const k1 = mk(v.heroKpiGrid, "bt10-kpi-cell");
+		mk(k1, "bt10-kpi-label", text("MLO \u805a\u5408\u72b6\u6001", "MLO Aggregation"));
+		const k1v = mk(k1, "bt10-kpi-val");
+		const aggTitle = !v.online ? "\u2014" : activeCount >= 3 ? text("\u4e09\u94fe\u5e76\u884c", "Tri-Link") : activeCount === 2 ? text("\u53cc\u94fe\u5e76\u884c", "Dual-Link") : activeCount === 1 ? text("\u5355\u94fe\u56de\u9000", "Single-Link") : text("\u5f85\u6838\u5b9e", "Pending");
+		mk(k1v, "", aggTitle, "span");
+		if(v.online && links.length){
+			const dots = mk(k1v, "bt10-band-dots", "", "span");
+			links.forEach(l => {
+				const on = ev && integer(ev.bits, 255) && integer(l.id, 7) && ((ev.bits >> l.id) & 1) === 1;
+				const tag = mk(dots, "bt10-band-tag " + bandTagClass(l.band), bandShort(l.band), "span");
+				tag.style.opacity = on ? "1" : "0.35";
+			});
+		}
+		const activeTrafficLinks = links.filter(l => integer(l.ms, 30000) && l.ms >= 250 && (((integer(l.tx_bytes) ? l.tx_bytes : 0) * 8 / l.ms) >= 25 || ((integer(l.rx_bytes) ? l.rx_bytes : 0) * 8 / l.ms) >= 25)).length;
+		const aggSub = !v.online ? text("\u79bb\u7ebf\u65e0\u94fe\u8def", "Offline") :
+			!node || !ev ? text("\u7b49\u5f85\u8282\u70b9\u6837\u672c", "Awaiting node") :
+			activeTrafficLinks > 0 ? text(activeTrafficLinks + " \u6761\u94fe\u8def\u6b63\u5728\u627f\u8f7d\u4e1a\u52a1\u6d41\u91cf", activeTrafficLinks + " link(s) carrying active flow") :
+			activeCount >= 3 ? text("\u4e09\u9891\u5173\u8054\u7a33\u56fa \u00b7 \u8f7b\u8f7d\u5f85\u547d", "Associated & active \u00b7 Idle ready") :
+			activeCount === 2 ? text("\u53cc\u9891\u5173\u8054\u7a33\u56fa \u00b7 \u8f7b\u8f7d\u5f85\u547d", "Associated & active \u00b7 Idle ready") :
+			activeCount === 1 ? text("\u4ec5\u90e8\u5206\u9891\u6bb5\u6d3b\u52a8 \u00b7 \u5efa\u8bae\u68c0\u67e5\u6446\u653e", "Partial band active \u00b7 Check placement") :
+			text("\u56de\u7a0b\u94fe\u8def\u5f85\u6838\u5b9e", "Backhaul topology pending");
+		mk(k1, "bt10-kpi-sub", aggSub);
+
+		const k2 = mk(v.heroKpiGrid, "bt10-kpi-cell");
+		mk(k2, "bt10-kpi-label", text("\u56de\u7a0b\u65f6\u5ef6 (RTT)", "Backhaul RTT"));
+		const rttShort = fmtMsShort(ctx.bestRttUs);
+		const p95Short = fmtMsShort(ctx.bestP95Us);
+		const k2v = mk(k2, "bt10-kpi-val");
+		mk(k2v, "", rttShort || "\u2014", "span");
+		if(rttShort) mk(k2v, "bt10-kpi-unit", "ms", "span");
+		const k2s = mk(k2, "bt10-kpi-sub");
+		const rttDotCls = !ctx.bestRttUs ? "bt10-dot-muted" : (ctx.bestRttUs <= 18000 ? "bt10-dot-ok" : "bt10-dot-warn");
+		const rttDot = mk(k2s, "bt10-dot " + rttDotCls, "", "span");
+		rttDot.style.cssText = "width:6px;height:6px;animation:none";
+		mk(k2s, "", p95Short ? "30s P95 " + p95Short + " ms" : text("\u7b49\u5f85 30s \u5206\u4f4d\u6837\u672c", "Awaiting 30s P95"), "span");
+
+		const shaping = shapingHuman(ctx.qInfo, v.online);
+		const k3 = mk(v.heroKpiGrid, "bt10-kpi-cell");
+		mk(k3, "bt10-kpi-label", text("\u4e0b\u884c\u9632\u81a8\u80c0\u6574\u5f62", "Downlink Shaping"));
+		const k3v = mk(k3, "bt10-kpi-val");
+		if(shaping.tone === "info") k3v.style.color = "#38bdf8";
+		else if(shaping.tone === "warn") k3v.style.color = "#fbbf24";
+		mk(k3v, "", shaping.val, "span");
+		if(shaping.unit) mk(k3v, "bt10-kpi-unit", shaping.unit, "span");
+		mk(k3, "bt10-kpi-sub", shaping.sub);
+
+		const smMeta = v.online && node && ctx.sample
+			? smartReasonHuman(node.reason, ctx.sample.enabled)
+			: {label:"\u2014", tone:"muted", sub:v.online ? text("\u7b49\u5f85\u8282\u70b9\u6570\u636e", "Awaiting node") : text("\u8282\u70b9\u5df2\u79bb\u7ebf", "Node offline")};
+		const k4 = mk(v.heroKpiGrid, "bt10-kpi-cell");
+		mk(k4, "bt10-kpi-label", text("\u667a\u80fd\u8c03\u5ea6\u72b6\u6001", "Steering State"));
+		const k4v = mk(k4, "bt10-kpi-val");
+		if(smMeta.tone === "warn") k4v.style.color = "#fbbf24";
+		else if(smMeta.tone === "muted") k4v.style.color = "#9eb3c2";
+		mk(k4v, "", smMeta.label, "span");
+		mk(k4, "bt10-kpi-sub", smMeta.sub);
+	}
+
+	function renderLinkCards(parent, ctx, view){
+		const links = view.online && ctx.node && Array.isArray(ctx.node.links)
+			? ctx.node.links.slice(0,3).filter(l => l && typeof l === "object")
+			: [];
+		if(!links.length){
+			const empty = mk(parent, "bt10-empty-links");
+			empty.appendChild(iconWifiOff());
+			const t1 = add(empty, view.online
+				? text("\u6682\u65e0\u6b64\u8282\u70b9\u7684\u53ef\u9760\u65e0\u7ebf\u56de\u7a0b\u94fe\u8def\u6570\u636e", "No reliable backhaul link data yet")
+				: text("\u8282\u70b9\u79bb\u7ebf\uff0c\u6682\u65e0\u6d3b\u8dc3\u5c04\u9891\u56de\u7a0b\u94fe\u8def", "Node offline \u00b7 No active RF backhaul links"),
+				"font-size:13.5px;font-weight:600;color:var(--text-secondary)");
+			t1.setAttribute("data-bt10-empty-title", "1");
+			add(empty, view.online
+				? text("\u8bf7\u7b49\u5f85 4 \u79d2\u540e\u81ea\u52a8\u8f6e\u8be2\u5237\u65b0\uff0c\u6216\u5c55\u5f00\u5e95\u90e8\u5de5\u7a0b\u8bca\u65ad\u67e5\u770b\u5e95\u5c42\u72b6\u6001\u3002", "Auto-refreshing every 4 s. Check diagnostics below for raw status.")
+				: text("\u8bf7\u68c0\u67e5\u5b50\u8282\u70b9\u4f9b\u7535\u4e0e\u6446\u653e\u8ddd\u79bb\u3002", "Verify node power and wireless placement."),
+				"font-size:12px");
 			return;
 		}
-		const qos = [text("已关闭","Disabled"),"Adaptive QoS",text("其他 QoS","Other QoS")];
-		if(integer(q.qos,2) && selected.every(p=>p.qos === q.qos))
-			row(box,text("WAN QoS 配置","WAN QoS setting"),qos[q.qos]);
-		row(box,text("RTT 来源","RTT path"),match ? text("同组节点探测","Group peer probe") : text("仅节点探测，无合格出口","Node only, no eligible port"));
-		row(box,text("当前 / 30 秒 P95 / 样本数","Current / 30 s P95 / samples"),[rttText,p95Text,samples].join(" / "));
-		selected.forEach(p => {
-			const entry = add(box, "", divider);
-			const label = match && typeof p.dev === "string" && /^[a-z0-9_.-]{1,15}$/i.test(p.dev) ? p.dev : text("出口判断","Eligibility");
-			row(entry,label,Object.prototype.hasOwnProperty.call(queueReasons,p.reason) ? queueReasons[p.reason] : unknown);
-			if(p.detail && reason(p.detail) !== unknown)
-				row(entry,text("核验详情","Eligibility detail"),reason(p.detail));
-			if(match && integer(p.coexist,4)){
-				if(typeof p.state === "string" && Object.prototype.hasOwnProperty.call(queuePhases,p.state))
-					row(entry,text("控制阶段","Control phase"),queuePhases[p.state]);
-				const states = [text("队列冲突或未核实","Queue conflict or unverified"),text("可用，未挂载","Eligible, not attached"),
-					text("已验证队列覆盖","Verified queue coverage"),text("已挂载，等待覆盖验证","Attached, checking coverage"),
-					text("覆盖异常，已撤回","Coverage failed, withdrawn")];
-				const valid = ["probing","regulating"].includes(p.state) && integer(p.rate_kbit,10000000) && p.rate_kbit > 0 &&
-					(p.direct === 0 || p.direct === undefined) && integer(p.dt_ms,6000) && p.dt_ms >= 500 && integer(p.tx_bytes) && p.tx_bytes > 0 && integer(p.q_bytes) &&
-					p.q_bytes*100 >= p.tx_bytes*80 && p.q_bytes*100 <= p.tx_bytes*125 && integer(p.cov_n) && p.cov_n >= 2 &&
-					integer(p.cov30,999) && p.cov30 >= 80 && p.cov30 <= 125;
-				const status = p.coexist === 2 && !valid ? text("覆盖待核实","Coverage unverified") : states[p.coexist];
-				row(entry,text("回程整形","Backhaul shaping"),status);
-				if(integer(p.cov_n) && p.cov_n && integer(p.cov30,999))
-					row(entry,text("近 30 秒覆盖 / 有效窗口","30 s coverage / windows"),pair((p.cov30 === 999 ? "≥" : "") + p.cov30 + "%",count(p.cov_n)));
-				if(integer(p.direct)) row(entry,text("HTB 旁路包增量","HTB direct packets Δ"),count(p.direct));
-				if(integer(p.share_pct,100)) row(entry,text("同组出口发送字节占比","Port share of group TX bytes"),percent(p.share_pct));
-				if(integer(p.filled,7) && p.filled) row(entry,text("独立补核的无线单元位图","Recovered radio mask"),mask(p.filled));
+		const isTri = links.length >= 3;
+		const colCls = isTri ? " cols-3" : (links.length === 1 ? " cols-1" : "");
+		const grid = mk(parent, "bt10-links-grid" + colCls);
+
+		links.forEach((link, idx) => {
+			const bName = bandName(link.band);
+			const role = link.id === 0 || (idx === 0 && link.band === 6)
+				? text("\u4e3b\u56de\u7a0b\u94fe", "Primary Link")
+				: (link.band === 2 ? text("\u4fdd\u5e95\u56de\u7a0b\u94fe", "Fallback Link") : text("\u8f85\u56de\u7a0b\u94fe", "Secondary Link"));
+			const hasActiveBits = integer(link.active, 255) && integer(link.id, 7);
+			const isActiveBit = hasActiveBits ? ((link.active >> link.id) & 1) === 1 : true;
+			const isVerified = link.verified === 1;
+			const isUnverified = link.verified === 0;
+			const linkBad = isUnverified || (isVerified && !isActiveBit) || link.reason === "unstable";
+
+			let badgeText = "\u2014", badgeTone = "muted";
+			if(isUnverified){
+				badgeText = isTri ? text("\u672a\u8bc1\u5b9e", "Unverified") : text("\u672a\u8bc1\u5b9e \u00b7 \u5f85\u6062\u590d", "Unverified");
+				badgeTone = "warn";
+			} else if(isVerified){
+				if(!isActiveBit){
+					badgeText = isTri ? text("\u5f85\u6fc0\u6d3b", "Standby") : text("\u5df2\u5173\u8054 \u00b7 \u5f85\u6fc0\u6d3b", "Standby");
+					badgeTone = "muted";
+				} else {
+					badgeText = isTri ? text("\u5df2\u6838\u5b9e", "Verified") : text("\u5df2\u6838\u5b9e \u00b7 \u6d3b\u52a8", "Verified \u00b7 Active");
+					badgeTone = "ok";
+				}
 			}
-			if(!match) return;
-			const usable = integer(p.dt_ms,10000) && p.dt_ms >= 500 && integer(p.tx_bytes);
-			const counted = usable && integer(p.q_bytes);
-			const covered = counted && p.tx_bytes > 0 && integer(p.coverage_pct,999);
-			const ratio = covered ? p.q_bytes * 100 / p.tx_bytes : null;
-			const coverage = !covered ? "—" : (p.coverage_pct === 999 ? "≥999%" : p.coverage_pct + "%") +
-				(ratio < 80 || ratio > 125 ? text("（超出 80–125%）"," (outside 80–125%)") : "");
-			row(entry,text("活动无线单元位图 / 限速","Active radio mask / shaper"),pair(mask(p.active_mask),
-				p.rate_kbit === 0 ? text("未挂载","Off") : integer(p.rate_kbit) ? mbps(p.rate_kbit) + " Mbps" : "—"));
-			row(entry,text("队列 / 接口 (Mbps) / 覆盖","Queue / port (Mbps) / coverage"),
-				usable ? [counted ? mbps(p.q_kbit) : "—",mbps(p.tx_kbit),coverage].join(" / ") : "—");
-			row(entry,text("队列 / 接口字节增量","Queue / port byte deltas"),
-				usable ? pair(count(p.q_bytes),count(p.tx_bytes)) : "—");
-			row(entry,text("队列积压 (B) / 丢弃 Δ","Backlog (B) / drops Δ"),counted ? pair(count(p.backlog),count(p.drops)) : "—");
-			row(entry,text("介质访问等待合计 Δ（跨链，非单帧）","Total medium wait Δ (across links, not per frame)"),
-				usable && integer(p.air_us,21000000) ? p.air_us + " μs" : "—");
-			row(entry,text("队列压力 / 空口繁忙","Queue pressure / busy air"),pair(state(p.local_busy),state(p.air_busy)));
-		});
-	}
-	function renderDriverDetails(parent, ctx, view){
-		const wrap = add(parent, "", cardBox + ";margin-top:12px;padding:10px 12px", "details");
-		wrap.setAttribute("data-bt10-section", "driver");
-		add(wrap, text("底层驱动核验与说明", "Driver verification & notes"), "cursor:pointer;font-weight:600;font-size:13px;color:#b8cdd8;user-select:none", "summary");
-		wrap.open = view.expanded.has("driver_verification");
-		wrap.ontoggle = () => {
-			if(wrap.isConnected) wrap.open ? view.expanded.add("driver_verification") : view.expanded.delete("driver_verification");
-		};
-		const inner = add(wrap, "", "margin-top:8px");
-		if(ctx.node && ctx.ev){
-			const node = ctx.node, ev = ctx.ev;
-			row(inner, text("归并方式 / SCB", "Map source / SCB"), pair(ev.sourceText, ev.scbText));
-			row(inner, text("本机链路位图", "Local link map"),
-				maskLabel(ev.expected, node, node.expected_count)).setAttribute("data-bt10-mask-row", "expected");
-			if(parseMask(ev.raw) !== null)
-				row(inner, text("主接口 MSI 关联报告", "Primary MSI association"),
-					maskLabel(ev.raw, node, node.reported_assoc_count)).setAttribute("data-bt10-mask-row", "reported_assoc");
-			row(inner, text("核实关联位图", "Verified assoc."),
-				maskLabel(node.effective_assoc, node, node.effective_assoc_count)).setAttribute("data-bt10-mask-row", "effective_assoc");
-			row(inner, text("核实活动位图", "Verified active"),
-				maskLabel(ev.bits, node, node.effective_active_count)).setAttribute("data-bt10-mask-row", "effective_active");
-			row(inner, text("关联 (MSI) / 活动 (SCB) 位图", "Associated (MSI) / active (SCB) maps"), pair(mask(node.assoc), mask(node.active)));
-			if(integer(node.scb_tries) && node.scb_tries){
-				row(inner, text("SCB 查询 / 精确匹配 / 未知对端", "SCB reads / exact / foreign"),
-					[node.scb_tries, node.scb_exact, node.scb_foreign].map(count).join(" / "));
-				row(inner, text("空地址 / 候选别名 / 本机", "Empty / candidate alias / local"),
-					[node.scb_zero, node.scb_alias, node.scb_local].map(count).join(" / "));
-				if(node.scb_io || node.scb_bad)
-					row(inner, text("读取失败 / 格式异常", "Read errors / malformed"), pair(count(node.scb_io), count(node.scb_bad)));
-			}
-			if(mac(node.reported_mld)) row(inner, text("原报告地址", "Reported address"), mac(node.reported_mld));
-			if(!ev.complete && integer(ev.expected,255) && ev.expected){
-				const basis = ev.valid ? ev.assoc : ev.reported ? ev.raw : ev.expected;
-				const local = ev.measured.filter(l => l && integer(l.id,7) && (basis & (1 << l.id)) &&
-					l.verified === 1 && ev.unique(l.id).length === 1);
-				const label = ev.valid ? text("已核实站点 / 关联链路","Verified stations / associated links") :
-					ev.reported ? text("已核实站点 / 报告链路","Verified stations / reported links") :
-					text("已核实站点 / 本机链路","Verified stations / local links");
-				row(inner, label, pair(local.length, ev.memberIds(basis).length));
-				const seen = local.filter(l => integer(l.ms,30000) && l.ms >= 250 && integer(l.tx_bytes) &&
-					integer(l.rx_bytes) && (l.tx_bytes || l.rx_bytes));
-				if(seen.length) row(inner, text("各自窗口内有单播的链路 ID","Link IDs with unicast in own windows"), seen.map(l => l.id).join(", "));
-			}
-		}
-		const channels = Array.isArray(ctx.data.channels) ? ctx.data.channels : [];
-		const channel = v => v === 0 || v === "0" ? text("自动", "Auto") : typeof v === "string" && v ? v.slice(0,24) : "—";
-		row(inner, text("配置信道 6 / 5 / 2.4 GHz", "Configured 6 / 5 / 2.4 GHz"), [0,1,2].map(i => channel(channels[i])).join(" · "));
-		const notes = add(inner, "", divider);
-		add(notes, text("下行从主路由发往节点，上行方向相反。PHY 为最近帧速率，单播速率按采样窗口计算。多条链路活动不代表同时传输。— 表示缺测。",
-			"Downlink runs from the router to the node. PHY uses recent frames, unicast uses the sample window. Active links need not transmit simultaneously. — means unavailable."), hint);
-		add(notes, text("下行重试率 = 重试次数 ÷（成功帧 + 耗尽帧 + 重试次数）。TID 位图反映映射许可，不代表流量占比。",
-			"Downlink retry rate = retries / (successes + exhausted + retries). TID maps show eligibility, not traffic shares."), hint + ";margin-top:4px");
-		if(view.mlo) add(notes, text("MLO 卡片以节点为收发视角。PHY 取最近一条站点记录，页面不累加多链。瞬时与平均流量分别需要 2 条和 10 条连续记录。",
-			"MLO PHY uses one station record from the node’s perspective. The page does not sum links. Current and average traffic need 2 and 10 consecutive records."), hint + ";margin-top:4px");
-		if(ctx.qInfo.match) add(notes, text("覆盖比较同一出口的队列和接口字节。出口份额不等于频段占比。WAN QoS 仅显示配置。",
-			"Coverage compares queue and port bytes. Port shares do not identify radio shares. WAN QoS shows configuration only."), hint + ";margin-top:4px");
-	}
-	function renderLinkCards(parent, ctx, view){
-		if(!ctx.node || !Array.isArray(ctx.node.links) || !ctx.node.links.length) return;
-		const node = ctx.node;
-		const wrap = add(parent, "", "margin-top:12px");
-		add(wrap, text("无线回程链路详情", "Wireless backhaul links"), title + ";margin-bottom:8px");
-		const grid = add(wrap, "", "display:grid;grid-template-columns:repeat(auto-fit,minmax(265px,1fr));gap:12px");
-		const lookups = {
-			assoc:text("关联名单","Association list"),auth:text("认证名单","Authenticated list"),
-			no_list:text("名单读取失败","List read failed"),no_match:text("无同组站点","No matching station"),
-			ambiguous:text("站点重复或身份异常","Conflicting stations"),
-			incomplete:text("名单或站点资料不完整","Incomplete list or STA data")
-		};
-		node.links.slice(0,3).forEach(link => {
-			if(!link || typeof link !== "object") return;
-			const band = bandName(link.band);
-			const signalDbm = signal(link.rssi);
-			const stats = ["scb","sta"].includes(link.stats_src) ? link.stats_src.toUpperCase() : "—";
-			const source = ["scb","sta","last"].includes(link.rssi_src) ? link.rssi_src.toUpperCase() : "—";
-			const card = add(grid, "", cardBox + ";display:flex;flex-direction:column;gap:8px;min-width:0");
+
+			const card = mk(grid, "bt10-link-card " + bandClass(link.band) + (linkBad ? " is-degraded" : ""), "", "article");
 			card.setAttribute("data-bt10-link-card", "1");
-			const head = add(card, "", "display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0");
+
+			const head = mk(card, "bt10-lc-head");
 			head.setAttribute("data-bt10-link-head", "1");
-			const headLabel = band + " GHz · " + text("链路 ", "Link ") + count(link.id) + " · wl" + count(link.unit) + " · BSS " + count(link.bss);
-			const headTitle = add(head, headLabel, "min-width:0;flex:1 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600;font-size:12.5px;color:#f1f6f9");
-			headTitle.setAttribute("title", headLabel);
-			const vTone = link.verified === 1 ? "ok" : link.verified === 0 ? "warn" : "muted";
-			const vPill = pill(head, link.verified === 1 ? text("已核实","Verified") : link.verified === 0 ? text("未证实","Unverified") : "—", vTone);
+			const ident = mk(head, "bt10-lc-identity");
+			mk(ident, "bt10-lc-band", bName + " GHz", "span");
+			mk(ident, "bt10-lc-role", role, "span");
+			const badges = mk(head, "bt10-lc-badges");
+			const chPart = integer(link.channel, 233) && link.channel ? "Ch " + link.channel : "";
+			const bwPart = [20,40,80,160,320].includes(link.bw) ? (isTri ? link.bw + "M" : link.bw + " MHz") : "";
+			const chBw = chPart && bwPart ? chPart + " \u00b7 " + bwPart : (chPart || bwPart || "\u2014");
+			mk(badges, "bt10-ch-badge", chBw, "span");
+			const vPill = modalPill(badges, badgeText, badgeTone);
 			vPill.setAttribute("data-bt10-verified-pill", "1");
 
-			const airBox = add(card, "", "background:rgba(15,23,29,.35);border-radius:6px;padding:8px 10px");
-			airBox.setAttribute("data-bt10-link-box", "1");
-			add(airBox, text("信号与空口", "Signal & Air"), subhead);
-			row(airBox, text("信道 / 工作频宽", "Channel / operating width"), pair(integer(link.channel,233) && link.channel ? link.channel : "—",
-				[20,40,80,160,320].includes(link.bw) ? link.bw + " MHz" : "—"));
-			row(airBox, "RSSI (" + source + ") / TXOP / " + text("邻网占用", "OBSS"),
-				[signalDbm === null ? "—" : signalDbm + " dBm", percent(link.txop), percent(link.obss)].join(" / "));
-			row(airBox, text("关联 / 活动（MSI）", "Associated / active (MSI)"), pair(linkState(link.assoc,link.id),linkState(link.active,link.id)));
-			row(airBox, text("链路状态", "Link status"), link.reason === undefined ? text("条件满足","Ready") : reason(link.reason));
-
-			const phyBox = add(card, "", "background:rgba(15,23,29,.35);border-radius:6px;padding:8px 10px");
-			add(phyBox, text("速率与调制", "PHY Rate & Modulation"), subhead);
-			row(phyBox, text("下行 / 上行 PHY (Mbps)", "Down / up PHY (Mbps)"), rates(link.tx_phy,link.rx_phy,true));
-			row(phyBox, text("下行 MCS / NSS / GI", "Down MCS / NSS / GI"), mode(link.tx_mcs,link.tx_nss,link.tx_gi));
-			row(phyBox, text("上行 MCS / NSS / GI", "Up MCS / NSS / GI"), mode(link.rx_mcs,link.rx_nss,link.rx_gi));
-
-			const qBox = add(card, "", "background:rgba(15,23,29,.35);border-radius:6px;padding:8px 10px");
-			add(qBox, text("窗口流量与质量", "Window Traffic & Quality"), subhead);
-			row(qBox, text("下行 / 上行单播 (Mbps)", "Down / up unicast (Mbps)"), pair(unicast(link.tx_bytes,link.ms),unicast(link.rx_bytes,link.ms)));
-			row(qBox, text("发送重试 / 发送耗尽", "TX retry / TX exhausted"), pair(percent(link.retry),percent(link.exhausted)));
-			if(integer(link.sample_ms,30000) && link.sample_ms && integer(link.sample_frames))
-				row(qBox,text("重试采样帧数 / 时长","Retry sample frames / span"),pair(count(link.sample_frames),link.sample_ms + " ms"));
-			row(qBox, text("短时一致度（满分 100） / 窗口数", "Consistency (0–100) / windows"), pair(
-				integer(link.stability,100) && integer(link.windows,3) && link.windows >= 2 ? link.stability : "—",
-				integer(link.windows,3) ? link.windows : "—"));
-			row(qBox, text("TID 下行 / 上行 / 请求", "TID down / up / requested"),
-				[mask(link.tid_dl === undefined ? link.tid : link.tid_dl),mask(link.tid_ul === undefined ? link.tid : link.tid_ul),mask(link.requested)].join(" / "));
-			if(link.tid_src === "peer") row(qBox,text("TID 读回来源","TID source"),text("对端映射","Peer map"));
-
-			const key = [mac(node.mld),count(link.unit),count(link.id),mac(link.sta)].join("/");
-			const extra = add(card, "", "margin-top:2px", "details");
-			add(extra, text("链路地址、位图与计数", "Addresses, bitmaps and counters"), "cursor:pointer;font-size:12px;color:#9fb2be", "summary");
-			extra.open = view.expanded.has(key);
-			extra.ontoggle = () => {
-				if(extra.isConnected) extra.open ? view.expanded.add(key) : view.expanded.delete(key);
+			const phyPanel = mk(card, "bt10-phy-panel");
+			phyPanel.setAttribute("data-bt10-link-box", "1");
+			const fmtMod = (mcs, nss, gi) => {
+				if(!integer(mcs, 15) && !(integer(nss, 4) && nss))
+					return linkBad ? text("\u7b49\u5f85\u94fe\u8def\u6062\u590d", "Awaiting recovery") : text("\u8f7b\u8f7d\u6309\u9700\u63a2\u6d4b", "Probed on demand");
+				return "MCS " + (integer(mcs, 15) ? mcs : "\u2014") + " \u00b7 " +
+					(integer(nss, 4) && nss ? nss + "\u00d7" + nss : "\u2014") + " \u00b7 " +
+					([400,800,1600,3200].includes(gi) ? (gi / 1000) + "\u03bcs" : "\u2014");
 			};
-			const msi = link.msi === "primary" ? text("主接口","Primary") : link.msi === "secondary" ?
-				text("辅助接口","Secondary") : link.msi === "sta" ? text("仅站点","STA only") : link.msi === "missing" ? text("缺失","Missing") : "—";
-			row(extra, "BSSID", mac(link.bssid) || "—");
-			row(extra, "STA", mac(link.sta) || "—");
-			row(extra, text("MSI 来源 / 站点独立核验","MSI source / STA verified"), pair(msi,
-				link.verified === 1 ? text("已核实","Yes") : link.verified === 0 ? text("未证实","Unverified") : "—"));
-			if(typeof link.lookup === "string" && Object.prototype.hasOwnProperty.call(lookups,link.lookup))
-				row(extra, text("辅助站点查询","Station lookup"), lookups[link.lookup]);
-			row(extra, text("MSI 关联 / 活动位图", "MSI associated / active maps"), pair(mask(link.assoc),mask(link.active)));
-			row(extra, text("统计窗口", "Sample window"), integer(link.ms) && link.ms ? link.ms + " ms" : "—");
-			row(extra, text("下行 / 上行字节增量", "Down / up bytes Δ"), pair(count(link.tx_bytes),count(link.rx_bytes)));
-			row(extra, text("下行 / 上行包增量", "Down / up packets Δ") + " (" + stats + ")", pair(count(link.tx_pkts),count(link.rx_pkts)));
-			if(integer(link.sample_ms,30000) && link.sample_ms)
-				row(extra, text("累计成功 / 耗尽 / 重试","Sample successes / exhausted / retries"),
-					[link.sample_successes,link.sample_drops,link.sample_retries].map(count).join(" / "));
-			row(extra, text("下行成功 / 耗尽 / 重试增量 (STA)", "Down successes / exhausted / retries Δ (STA)"),
-				[link.successes,link.drops,link.retries].map(count).join(" / "));
+
+			const dlCol = mk(phyPanel, "bt10-phy-col");
+			const dlDir = mk(dlCol, "bt10-phy-dir");
+			mk(dlDir, "bt10-dir-down", "\u2193", "span");
+			mk(dlDir, "", text("\u4e0b\u884c\u534f\u5546 PHY", "Downlink PHY"), "span");
+			const txPhy = fmtPhy(link.tx_phy);
+			if(txPhy){
+				const nEl = mk(dlCol, "bt10-phy-num");
+				mk(nEl, "", txPhy.num, "span");
+				mk(nEl, "bt10-phy-unit", txPhy.unit, "span");
+			} else {
+				mk(dlCol, "bt10-phy-num is-idle-val", text("\u65e0\u6d3b\u8dc3\u5e27", "No active PHY"));
+			}
+			mk(dlCol, "bt10-phy-mod", fmtMod(link.tx_mcs, link.tx_nss, link.tx_gi));
+
+			const ulCol = mk(phyPanel, "bt10-phy-col");
+			const ulDir = mk(ulCol, "bt10-phy-dir");
+			mk(ulDir, "bt10-dir-up", "\u2191", "span");
+			mk(ulDir, "", text("\u4e0a\u884c\u534f\u5546 PHY", "Uplink PHY"), "span");
+			const rxPhy = fmtPhy(link.rx_phy);
+			if(rxPhy){
+				const nEl = mk(ulCol, "bt10-phy-num");
+				mk(nEl, "", rxPhy.num, "span");
+				mk(nEl, "bt10-phy-unit", rxPhy.unit, "span");
+			} else {
+				mk(ulCol, "bt10-phy-num is-idle-val", text("\u5f85\u673a\u65e0\u5e27", "Idle \u00b7 Standby"));
+			}
+			mk(ulCol, "bt10-phy-mod", fmtMod(link.rx_mcs, link.rx_nss, link.rx_gi));
+
+			const rfBlock = mk(card, "bt10-rf-block");
+			const rssi = rssiMeta(signal(link.rssi));
+			const rssiRow = mk(rfBlock, "bt10-meter-row");
+			const rssiTop = mk(rssiRow, "bt10-meter-top");
+			mk(rssiTop, "bt10-meter-label", text("\u4fe1\u53f7\u5f3a\u5ea6 (RSSI)", "Signal Strength (RSSI)"), "span");
+			const rssiVal = mk(rssiTop, "bt10-meter-val", "", "span");
+			rssiVal.style.color = rssi.color;
+			mk(rssiVal, "", rssi.text, "span");
+			const rssiQual = mk(rssiVal, "bt10-meter-qual", rssi.qual, "span");
+			rssiQual.style.background = rssi.bg;
+			rssiQual.style.color = rssi.color;
+			const rssiTrack = mk(rssiRow, "bt10-bar-track");
+			const rssiFill = mk(rssiTrack, "bt10-bar-fill");
+			rssiFill.style.width = rssi.pct + "%";
+			rssiFill.style.background = rssi.bar;
+
+			const airSplit = mk(rfBlock, "bt10-air-split");
+			const txop = txopMeta(link.txop);
+			const txopRow = mk(airSplit, "bt10-meter-row");
+			const txopTop = mk(txopRow, "bt10-meter-top");
+			mk(txopTop, "bt10-meter-label", text("\u7a7a\u53e3\u5145\u88d5 (TXOP)", "Free Air (TXOP)"), "span");
+			const txopVal = mk(txopTop, "bt10-meter-val", txop.text, "span");
+			txopVal.style.color = txop.color;
+			txopVal.style.fontSize = "12.5px";
+			const txopTrack = mk(txopRow, "bt10-bar-track");
+			const txopFill = mk(txopTrack, "bt10-bar-fill");
+			txopFill.style.width = txop.pct + "%";
+			txopFill.style.background = txop.bar;
+
+			const obss = obssMeta(link.obss);
+			const obssRow = mk(airSplit, "bt10-meter-row");
+			const obssTop = mk(obssRow, "bt10-meter-top");
+			mk(obssTop, "bt10-meter-label", text("\u90bb\u7f51\u5e72\u6270 (OBSS)", "Neighbor (OBSS)"), "span");
+			const obssVal = mk(obssTop, "bt10-meter-val", obss.text, "span");
+			obssVal.style.color = obss.color;
+			obssVal.style.fontSize = "12.5px";
+			const obssTrack = mk(obssRow, "bt10-bar-track");
+			const obssFill = mk(obssTrack, "bt10-bar-fill");
+			obssFill.style.width = obss.pct + "%";
+			obssFill.style.background = obss.bar;
+
+			const foot = mk(card, "bt10-lc-foot");
+			const flow = fmtThroughputPair(link.tx_bytes, link.rx_bytes, link.ms);
+			const f1 = mk(foot, "bt10-foot-item");
+			mk(f1, "bt10-foot-label", text("\u7a97\u53e3\u5355\u64ad\u6d41\u91cf", "Window Unicast"), "span");
+			const f1v = mk(f1, "bt10-foot-val", flow.main, "span");
+			f1v.style.color = flow.idle ? "var(--text-secondary)" : "var(--text-primary)";
+			mk(f1, "bt10-foot-sub", flow.sub, "span");
+
+			let retryVal = text("\u65e0\u5f02\u5e38", "Clean");
+			let retrySub = integer(link.sample_frames)
+				? text("\u8f7b\u8f7d\u91c7\u6837 (" + link.sample_frames + " \u5e27)", "Light (" + link.sample_frames + " frames)")
+				: text("\u7b49\u5f85\u6837\u672c", "Awaiting sample");
+			let retryColor = "var(--ok-bright)";
+			if(integer(link.retry, 100) || integer(link.exhausted, 100)){
+				const r = integer(link.retry, 100) ? link.retry : 0;
+				const ex = integer(link.exhausted, 100) ? link.exhausted : 0;
+				retryVal = r + "% / " + ex + "%";
+				retrySub = (r >= 15 || ex >= 2)
+					? text("\u91cd\u4f20\u504f\u9ad8 \u00b7 \u5173\u6ce8\u5e72\u6270", "High retry \u00b7 Check RF")
+					: (r >= 6 || ex >= 1)
+						? text("\u8f7b\u5ea6\u91cd\u4f20 \u00b7 \u6301\u7eed\u76d1\u6d4b", "Moderate retries")
+						: text("\u91cd\u4f20 / \u8017\u5c3d\u6b63\u5e38", "Retry / Exh. OK");
+				retryColor = (r >= 15 || ex >= 2) ? "#f87171" : ((r >= 6 || ex >= 1) ? "#fbbf24" : "var(--text-primary)");
+			}
+			const f2 = mk(foot, "bt10-foot-item");
+			mk(f2, "bt10-foot-label", text("\u53d1\u9001\u91cd\u8bd5 / \u8017\u5c3d", "TX Retry / Exh."), "span");
+			const f2v = mk(f2, "bt10-foot-val", retryVal, "span");
+			f2v.style.color = retryColor;
+			mk(f2, "bt10-foot-sub", retrySub, "span");
+
+			let stabVal = text("\u91c7\u6837\u4e2d", "Sampling");
+			const wCnt = integer(link.windows, 3) ? link.windows : 0;
+			let stabSub = text(wCnt + " / 3 \u89c2\u5bdf\u7a97\u53e3", wCnt + " / 3 windows");
+			let stabColor = "var(--text-secondary)";
+			if(integer(link.stability, 100) && integer(link.windows, 3) && link.windows >= 2){
+				stabVal = link.stability + " / 100";
+				stabSub = link.stability >= 85
+					? text("\u94fe\u8def\u8868\u73b0\u7a33\u5b9a", "Stable consistency")
+					: (link.stability >= 65 ? text("\u77ed\u65f6\u7565\u6709\u6ce2\u52a8", "Minor variance") : text("\u94fe\u8def\u6ce2\u52a8\u660e\u663e", "Severe variance"));
+				stabColor = link.stability >= 85 ? "var(--ok-bright)" : (link.stability >= 65 ? "#fbbf24" : "#f87171");
+			}
+			const f3 = mk(foot, "bt10-foot-item");
+			mk(f3, "bt10-foot-label", text("\u77ed\u65f6\u4e00\u81f4\u5ea6", "Consistency"), "span");
+			const f3v = mk(f3, "bt10-foot-val", stabVal, "span");
+			f3v.style.color = stabColor;
+			mk(f3, "bt10-foot-sub", stabSub, "span");
 		});
 	}
+
+	function renderEngPanel(v, ctx){
+		if(!v.engPanel) return;
+		v.engPanel.textContent = "";
+		if(!ctx) return;
+		const tab = v.engTab || "identity";
+		const node = ctx.node, ev = ctx.ev;
+		const links = node && Array.isArray(node.links) ? node.links.slice(0,3).filter(l => l && typeof l === "object") : [];
+		const channels = Array.isArray(ctx.data.channels) ? ctx.data.channels : [];
+		const channelFmt = c => c === 0 || c === "0" ? text("\u81ea\u52a8", "Auto") : typeof c === "string" && c ? c.slice(0,24) : "\u2014";
+		const chCfg = [0,1,2].map(i => channelFmt(channels[i])).join(" \u00b7 ");
+
+		if(tab === "identity"){
+			const grid = mk(v.engPanel, "bt10-eng-grid");
+			const c1 = mk(grid, "bt10-eng-card");
+			mk(c1, "bt10-eng-card-title", text("MLO \u8eab\u4efd\u4e0e\u4f4d\u56fe\u6838\u9a8c", "MLO Identity & Bitmaps"));
+			kvRow(c1, text("\u8282\u70b9 MAC", "Node MAC"), v.mac);
+			if(node && ev){
+				kvRow(c1, text("\u5bf9\u7aef MLD MAC", "Peer MLD"), mac(node.mld) || "\u2014");
+				if(mac(node.reported_mld)) kvRow(c1, text("\u539f\u62a5\u544a\u5730\u5740", "Reported address"), mac(node.reported_mld));
+				kvRow(c1, text("\u5f52\u5e76\u65b9\u5f0f / SCB", "Map source / SCB"), pair(ev.sourceText, ev.scbText));
+				kvRow(c1, text("\u672c\u673a\u94fe\u8def\u4f4d\u56fe", "Local link map"),
+					maskLabel(ev.expected, node, node.expected_count)).setAttribute("data-bt10-mask-row", "expected");
+				if(parseMask(ev.raw) !== null)
+					kvRow(c1, text("\u4e3b\u63a5\u53e3 MSI \u5173\u8054\u62a5\u544a", "Primary MSI association"),
+						maskLabel(ev.raw, node, node.reported_assoc_count)).setAttribute("data-bt10-mask-row", "reported_assoc");
+				kvRow(c1, text("\u6838\u5b9e\u5173\u8054\u4f4d\u56fe", "Verified assoc."),
+					maskLabel(node.effective_assoc, node, node.effective_assoc_count)).setAttribute("data-bt10-mask-row", "effective_assoc");
+				kvRow(c1, text("\u6838\u5b9e\u6d3b\u52a8\u4f4d\u56fe", "Verified active"),
+					maskLabel(ev.bits, node, node.effective_active_count)).setAttribute("data-bt10-mask-row", "effective_active");
+				kvRow(c1, text("\u5173\u8054 (MSI) / \u6d3b\u52a8 (SCB) \u4f4d\u56fe", "Associated (MSI) / active (SCB) maps"), pair(mask(node.assoc), mask(node.active)));
+				const uniWin = ev.complete
+					? (ev.used ? verdictText(ev.used) : text("\u672a\u89c1\u589e\u91cf", "No increase"))
+					: (ev.count ? text("\u8f7b\u8f7d/\u90e8\u5206\u7f3a\u6d4b", "Idle / partial counters") : verdictText(0));
+				kvRow(c1, text("\u53ef\u6838\u5b9e\u6d3b\u52a8\u94fe / \u7a97\u53e3\u5355\u64ad\u589e\u91cf", "Verified active / unicast window"), pair(verdictText(ev.count), uniWin));
+				if(!ev.complete && integer(ev.expected,255) && ev.expected){
+					const basis = ev.valid ? ev.assoc : ev.reported ? ev.raw : ev.expected;
+					const local = ev.measured.filter(l => l && integer(l.id,7) && (basis & (1 << l.id)) &&
+						l.verified === 1 && ev.unique(l.id).length === 1);
+					const label = ev.valid ? text("\u5df2\u6838\u5b9e\u7ad9\u70b9 / \u5173\u8054\u94fe\u8def","Verified stations / associated links") :
+						ev.reported ? text("\u5df2\u6838\u5b9e\u7ad9\u70b9 / \u62a5\u544a\u94fe\u8def","Verified stations / reported links") :
+						text("\u5df2\u6838\u5b9e\u7ad9\u70b9 / \u672c\u673a\u94fe\u8def","Verified stations / local links");
+					kvRow(c1, label, pair(local.length, ev.memberIds(basis).length));
+					const seen = local.filter(l => integer(l.ms,30000) && l.ms >= 250 && integer(l.tx_bytes) &&
+						integer(l.rx_bytes) && (l.tx_bytes || l.rx_bytes));
+					if(seen.length) kvRow(c1, text("\u5404\u81ea\u7a97\u53e3\u5185\u6709\u5355\u64ad\u7684\u94fe\u8def ID","Link IDs with unicast in own windows"), seen.map(l => l.id).join(", "));
+				}
+			} else {
+				add(c1, !v.online ? text("\u8282\u70b9\u79bb\u7ebf\uff0c\u65e0 MLO \u4f4d\u56fe\u5feb\u7167", "Node offline, no MLO map snapshot") :
+					ctx.fresh ? text("\u6682\u65e0\u6b64\u8282\u70b9\u7684\u53ef\u9760\u94fe\u8def\u6570\u636e", "No reliable link data for this node") :
+					(ctx.sample ? text("\u56de\u7a0b\u6837\u672c\u5df2\u8fc7\u671f", "Backhaul sample stale") : text("\u7b49\u5f85\u56de\u7a0b\u6837\u672c\u2026", "Awaiting sample\u2026")), hint);
+			}
+
+			const c2 = mk(grid, "bt10-eng-card");
+			mk(c2, "bt10-eng-card-title", text("Smart Haul \u8c03\u5ea6\u4e0e\u9a71\u52a8\u7edf\u8ba1", "Smart Haul & Driver Counters"));
+			if(node && ctx.sample){
+				kvRow(c2, text("\u8c03\u5ea6\u542f\u7528 / \u8282\u70b9\u53ef\u63a7 / \u7b49\u5f85\u786e\u8ba4", "Enabled / control / pending"),
+					[state(ctx.sample.enabled), state(node.control), state(node.pending)].join(" / "));
+				const rawCode = typeof node.reason === "string" && /^[a-z0-9_-]{1,32}$/i.test(node.reason) ? node.reason : "";
+				kvRow(c2, text("\u539f\u59cb\u72b6\u6001\u7801 (reason)", "Raw reason code"),
+					rawCode ? reason(node.reason) + " (" + rawCode + ")" : reason(node.reason));
+				kvRow(c2, text("\u8fde\u7eed\u786e\u8ba4 / \u5269\u4f59\u51b7\u5374 (\u5468\u671f)", "Hits / cooldown (cycles)"), pair(count(node.hits), count(node.wait)));
+				if(integer(node.scb_tries) && node.scb_tries){
+					kvRow(c2, text("SCB \u67e5\u8be2 / \u7cbe\u786e\u5339\u914d / \u672a\u77e5\u5bf9\u7aef", "SCB reads / exact / foreign"),
+						[node.scb_tries, node.scb_exact, node.scb_foreign].map(count).join(" / "));
+					kvRow(c2, text("\u7a7a\u5730\u5740 / \u5019\u9009\u522b\u540d / \u672c\u673a", "Empty / candidate alias / local"),
+						[node.scb_zero, node.scb_alias, node.scb_local].map(count).join(" / "));
+					if(node.scb_io || node.scb_bad)
+						kvRow(c2, text("\u8bfb\u53d6\u5931\u8d25 / \u683c\u5f0f\u5f02\u5e38", "Read errors / malformed"), pair(count(node.scb_io), count(node.scb_bad)));
+				}
+				kvRow(c2, text("\u8c03\u5ea6\u6837\u672c RTT / 30s P95 (\u7cbe\u786e)", "Smart RTT / 30 s P95 (exact)"), pair(ctx.smartRtt, ctx.smartP95));
+			}
+			kvRow(c2, text("\u540c\u7ec4 RTT / 30s P95 (\u7cbe\u786e)", "Group RTT / 30 s P95 (exact)"), pair(ctx.bestRtt, ctx.bestP95));
+			kvRow(c2, text("\u914d\u7f6e\u4fe1\u9053 (6 / 5 / 2.4 GHz)", "Configured channels (6 / 5 / 2.4 GHz)"), chCfg);
+		} else if(tab === "links"){
+			const grid = mk(v.engPanel, "bt10-eng-grid");
+			const lookups = {
+				assoc:text("\u5173\u8054\u540d\u5355","Association list"),auth:text("\u8ba4\u8bc1\u540d\u5355","Authenticated list"),
+				no_list:text("\u540d\u5355\u8bfb\u53d6\u5931\u8d25","List read failed"),no_match:text("\u65e0\u540c\u7ec4\u7ad9\u70b9","No matching station"),
+				ambiguous:text("\u7ad9\u70b9\u91cd\u590d\u6216\u8eab\u4efd\u5f02\u5e38","Conflicting stations"),
+				incomplete:text("\u540d\u5355\u6216\u7ad9\u70b9\u8d44\u6599\u4e0d\u5b8c\u6574","Incomplete list or STA data")
+			};
+			if(!links.length){
+				const empty = mk(grid, "bt10-eng-card");
+				add(empty, text("\u65e0\u94fe\u8def\u539f\u59cb\u6570\u636e", "No raw link rows"), hint);
+				return;
+			}
+			links.forEach(l => {
+				const c = mk(grid, "bt10-eng-card");
+				mk(c, "bt10-eng-card-title", bandName(l.band) + " GHz \u00b7 Link " + count(l.id) + " \u00b7 wl" + count(l.unit) + " \u00b7 BSS " + count(l.bss));
+				const msi = l.msi === "primary" ? text("\u4e3b\u63a5\u53e3","Primary") : l.msi === "secondary" ?
+					text("\u8f85\u52a9\u63a5\u53e3","Secondary") : l.msi === "sta" ? text("\u4ec5\u7ad9\u70b9","STA only") : l.msi === "missing" ? text("\u7f3a\u5931","Missing") : "\u2014";
+				const stats = ["scb","sta"].includes(l.stats_src) ? l.stats_src.toUpperCase() : "\u2014";
+				const source = ["scb","sta","last"].includes(l.rssi_src) ? l.rssi_src.toUpperCase() : "\u2014";
+				kvRow(c, "BSSID / STA", pair(mac(l.bssid) || "\u2014", mac(l.sta) || "\u2014"));
+				kvRow(c, text("MSI \u6765\u6e90 / \u7ad9\u70b9\u72ec\u7acb\u6838\u9a8c", "MSI source / STA verified"), pair(msi,
+					l.verified === 1 ? text("\u5df2\u6838\u5b9e","Yes") : l.verified === 0 ? text("\u672a\u8bc1\u5b9e","Unverified") : "\u2014"));
+				if(typeof l.lookup === "string" && Object.prototype.hasOwnProperty.call(lookups, l.lookup))
+					kvRow(c, text("\u8f85\u52a9\u7ad9\u70b9\u67e5\u8be2", "Station lookup"), lookups[l.lookup]);
+				kvRow(c, text("\u94fe\u8def\u539f\u59cb\u72b6\u6001", "Link status"), l.reason === undefined ? text("\u6761\u4ef6\u6ee1\u8db3","Ready") : reason(l.reason));
+				kvRow(c, text("MSI \u5173\u8054 / \u6d3b\u52a8\u4f4d\u56fe", "MSI assoc / active"), pair(mask(l.assoc), mask(l.active)));
+				kvRow(c, text("TID \u4e0b\u884c / \u4e0a\u884c / \u8bf7\u6c42", "TID down / up / requested"),
+					[mask(l.tid_dl === undefined ? l.tid : l.tid_dl), mask(l.tid_ul === undefined ? l.tid : l.tid_ul), mask(l.requested)].join(" / "));
+				if(l.tid_src === "peer") kvRow(c, text("TID \u8bfb\u56de\u6765\u6e90", "TID source"), text("\u5bf9\u7aef\u6620\u5c04", "Peer map"));
+				kvRow(c, text("RSSI \u6765\u6e90 / \u7edf\u8ba1\u6765\u6e90 / \u7a97\u53e3", "RSSI src / stats / window"),
+					[source, stats, integer(l.ms) && l.ms ? l.ms + " ms" : "\u2014"].join(" / "));
+				kvRow(c, text("\u7cbe\u786e PHY \u4e0b\u884c / \u4e0a\u884c (Mbps)", "Exact PHY down / up (Mbps)"), rates(l.tx_phy, l.rx_phy, true));
+				kvRow(c, text("\u7cbe\u786e\u5355\u64ad \u4e0b\u884c / \u4e0a\u884c (Mbps)", "Exact unicast down / up (Mbps)"), pair(unicast(l.tx_bytes, l.ms), unicast(l.rx_bytes, l.ms)));
+				kvRow(c, text("\u4e0b\u884c / \u4e0a\u884c\u5b57\u8282\u589e\u91cf (\u0394)", "Down / up bytes \u0394"), pair(count(l.tx_bytes), count(l.rx_bytes)));
+				kvRow(c, text("\u4e0b\u884c / \u4e0a\u884c\u5305\u589e\u91cf (\u0394)", "Down / up packets \u0394") + " (" + stats + ")", pair(count(l.tx_pkts), count(l.rx_pkts)));
+				if(integer(l.sample_ms, 30000) && l.sample_ms){
+					if(integer(l.sample_frames))
+						kvRow(c, text("\u91cd\u8bd5\u91c7\u6837\u5e27\u6570 / \u65f6\u957f", "Retry sample frames / span"), pair(count(l.sample_frames), l.sample_ms + " ms"));
+					kvRow(c, text("\u7d2f\u8ba1\u6210\u529f / \u8017\u5c3d / \u91cd\u8bd5", "Sample successes / exhausted / retries"),
+						[l.sample_successes, l.sample_drops, l.sample_retries].map(count).join(" / "));
+				}
+				kvRow(c, text("\u4e0b\u884c\u6210\u529f / \u8017\u5c3d / \u91cd\u8bd5\u589e\u91cf (STA)", "Down successes / exhausted / retries \u0394 (STA)"),
+					[l.successes, l.drops, l.retries].map(count).join(" / "));
+				if(percent(l.ext_busy) !== "\u2014")
+					kvRow(c, text("\u5916\u90e8\u4fe1\u9053\u5360\u7528 (ext_busy)", "External busy (ext_busy)"), percent(l.ext_busy));
+			});
+		} else if(tab === "queues"){
+			const {match, selected, ports, q, rttText, p95Text, samples} = ctx.qInfo;
+			if(!v.online || !ctx.ok || !selected.length){
+				const empty = mk(v.engPanel, "bt10-eng-card");
+				add(empty, !v.online ? text("\u8282\u70b9\u79bb\u7ebf\uff0c\u6682\u65e0\u51fa\u53e3\u961f\u5217\u8bb0\u5f55\u3002", "Node offline, no egress queue records.") :
+					ports.length ? text("\u51fa\u53e3\u8eab\u4efd\u672a\u6838\u5b9e", "Port identity unverified") :
+					text("\u6682\u65e0\u65b0\u9c9c\u7684\u51fa\u53e3\u961f\u5217\u6216\u8282\u70b9\u63a2\u6d4b\u8bb0\u5f55\u3002", "No fresh egress queue or node probe row."), hint);
+				return;
+			}
+			const grid = mk(v.engPanel, "bt10-eng-grid");
+			const overview = mk(grid, "bt10-eng-card");
+			mk(overview, "bt10-eng-card-title", text("\u51fa\u53e3\u961f\u5217\u603b\u89c8\u4e0e RTT \u8def\u5f84", "Queue Overview & RTT Path"));
+			const qosNames = [text("\u5df2\u5173\u95ed","Disabled"), "Adaptive QoS", text("\u5176\u4ed6 QoS","Other QoS")];
+			if(integer(q.qos, 2) && selected.every(p => p.qos === q.qos))
+				kvRow(overview, text("WAN QoS \u914d\u7f6e", "WAN QoS setting"), qosNames[q.qos]);
+			kvRow(overview, text("RTT \u6765\u6e90", "RTT path"), match ? text("\u540c\u7ec4\u8282\u70b9\u63a2\u6d4b","Group peer probe") : text("\u4ec5\u8282\u70b9\u63a2\u6d4b\uff0c\u65e0\u5408\u683c\u51fa\u53e3","Node only, no eligible port"));
+			kvRow(overview, text("\u7cbe\u786e RTT / 30 \u79d2 P95 / \u6837\u672c\u6570", "Exact RTT / 30 s P95 / samples"), [rttText, p95Text, samples].join(" / "));
+
+			selected.forEach(p => {
+				const entry = mk(grid, "bt10-eng-card");
+				const devName = match && typeof p.dev === "string" && /^[a-z0-9_.-]{1,15}$/i.test(p.dev) ? p.dev : "";
+				mk(entry, "bt10-eng-card-title", devName ? text("\u51fa\u53e3\u961f\u5217 \u00b7 ", "Egress Queue \u00b7 ") + devName : text("\u51fa\u53e3\u5224\u65ad\u4e0e\u5171\u5b58\u6838\u9a8c", "Eligibility & Coexistence"));
+				kvRow(entry, devName || text("\u51fa\u53e3\u5224\u65ad","Eligibility"), Object.prototype.hasOwnProperty.call(queueReasons, p.reason) ? queueReasons[p.reason] : unknown);
+				if(p.detail && reason(p.detail) !== unknown)
+					kvRow(entry, text("\u6838\u9a8c\u8be6\u60c5","Eligibility detail"), reason(p.detail));
+				if(match && integer(p.coexist, 4)){
+					if(typeof p.state === "string" && Object.prototype.hasOwnProperty.call(queuePhases, p.state))
+						kvRow(entry, text("\u63a7\u5236\u9636\u6bb5","Control phase"), queuePhases[p.state]);
+					const states = [text("\u961f\u5217\u51b2\u7a81\u6216\u672a\u6838\u5b9e","Queue conflict or unverified"), text("\u53ef\u7528\uff0c\u672a\u6302\u8f7d","Eligible, not attached"),
+						text("\u5df2\u9a8c\u8bc1\u961f\u5217\u8986\u76d6","Verified queue coverage"), text("\u5df2\u6302\u8f7d\uff0c\u7b49\u5f85\u8986\u76d6\u9a8c\u8bc1","Attached, checking coverage"),
+						text("\u8986\u76d6\u5f02\u5e38\uff0c\u5df2\u64a4\u56de","Coverage failed, withdrawn")];
+					const valid = ["probing","regulating"].includes(p.state) && integer(p.rate_kbit,10000000) && p.rate_kbit > 0 &&
+						(p.direct === 0 || p.direct === undefined) && integer(p.dt_ms,6000) && p.dt_ms >= 500 && integer(p.tx_bytes) && p.tx_bytes > 0 && integer(p.q_bytes) &&
+						p.q_bytes*100 >= p.tx_bytes*80 && p.q_bytes*100 <= p.tx_bytes*125 && integer(p.cov_n) && p.cov_n >= 2 &&
+						integer(p.cov30,999) && p.cov30 >= 80 && p.cov30 <= 125;
+					const status = p.coexist === 2 && !valid ? text("\u8986\u76d6\u5f85\u6838\u5b9e","Coverage unverified") : states[p.coexist];
+					kvRow(entry, text("\u56de\u7a0b\u6574\u5f62","Backhaul shaping"), status);
+					if(integer(p.cov_n) && p.cov_n && integer(p.cov30,999))
+						kvRow(entry, text("\u8fd1 30 \u79d2\u8986\u76d6 / \u6709\u6548\u7a97\u53e3","30 s coverage / windows"), pair((p.cov30 === 999 ? "\u2265" : "") + p.cov30 + "%", count(p.cov_n)));
+					if(integer(p.direct)) kvRow(entry, text("HTB \u65c1\u8def\u5305\u589e\u91cf","HTB direct packets \u0394"), count(p.direct));
+					if(integer(p.share_pct,100)) kvRow(entry, text("\u540c\u7ec4\u51fa\u53e3\u53d1\u9001\u5b57\u8282\u5360\u6bd4","Port share of group TX bytes"), percent(p.share_pct));
+					if(integer(p.filled,7) && p.filled) kvRow(entry, text("\u72ec\u7acb\u8865\u6838\u7684\u65e0\u7ebf\u5355\u5143\u4f4d\u56fe","Recovered radio mask"), mask(p.filled));
+				}
+				if(!match) return;
+				const usable = integer(p.dt_ms,10000) && p.dt_ms >= 500 && integer(p.tx_bytes);
+				const counted = usable && integer(p.q_bytes);
+				const covered = counted && p.tx_bytes > 0 && integer(p.coverage_pct,999);
+				const ratio = covered ? p.q_bytes * 100 / p.tx_bytes : null;
+				const coverage = !covered ? "\u2014" : (p.coverage_pct === 999 ? "\u2265999%" : p.coverage_pct + "%") +
+					(ratio < 80 || ratio > 125 ? text("\uff08\u8d85\u51fa 80\u2013125%\uff09"," (outside 80\u2013125%)") : "");
+				kvRow(entry, text("\u6d3b\u52a8\u65e0\u7ebf\u5355\u5143\u4f4d\u56fe / \u9650\u901f","Active radio mask / shaper"), pair(mask(p.active_mask),
+					p.rate_kbit === 0 ? text("\u672a\u6302\u8f7d","Off") : integer(p.rate_kbit) ? mbps(p.rate_kbit) + " Mbps" : "\u2014"));
+				kvRow(entry, text("\u961f\u5217 / \u63a5\u53e3 (Mbps) / \u8986\u76d6","Queue / port (Mbps) / coverage"),
+					usable ? [counted ? mbps(p.q_kbit) : "\u2014", mbps(p.tx_kbit), coverage].join(" / ") : "\u2014");
+				kvRow(entry, text("\u961f\u5217 / \u63a5\u53e3\u5b57\u8282\u589e\u91cf","Queue / port byte deltas"),
+					usable ? pair(count(p.q_bytes), count(p.tx_bytes)) : "\u2014");
+				kvRow(entry, text("\u961f\u5217\u79ef\u538b (B) / \u4e22\u5f03 \u0394","Backlog (B) / drops \u0394"), counted ? pair(count(p.backlog), count(p.drops)) : "\u2014");
+				kvRow(entry, text("\u4ecb\u8d28\u8bbf\u95ee\u7b49\u5f85\u5408\u8ba1 \u0394\uff08\u8de8\u94fe\uff0c\u975e\u5355\u5e27\uff09","Total medium wait \u0394 (across links, not per frame)"),
+					usable && integer(p.air_us,21000000) ? p.air_us + " \u03bcs" : "\u2014");
+				kvRow(entry, text("\u961f\u5217\u538b\u529b / \u7a7a\u53e3\u7e41\u5fd9","Queue pressure / busy air"), pair(state(p.local_busy), state(p.air_busy)));
+			});
+		} else {
+			const card = mk(v.engPanel, "bt10-eng-card");
+			mk(card, "bt10-eng-card-title", text("\u6570\u636e\u53e3\u5f84\u4e0e\u6280\u672f\u8bf4\u660e", "Telemetry Definitions & Notes"));
+			const notes = mk(card, "bt10-notes");
+			add(notes, "\u2022 " + text("\u4e0b\u884c\u65b9\u5411\u6307\u4e3b\u8def\u7531\u53d1\u5f80\u8282\u70b9\uff0c\u4e0a\u884c\u65b9\u5411\u76f8\u53cd\u3002PHY \u4e3a\u6700\u8fd1\u6210\u529f\u5e27\u7684\u534f\u5546\u901f\u7387\uff0c\u5355\u64ad\u901f\u7387\u57fa\u4e8e\u91c7\u6837\u7a97\u53e3\u5b57\u8282\u589e\u91cf\u8ba1\u7b97\u3002\u591a\u6761\u94fe\u8def\u6d3b\u52a8\u4e0d\u4ee3\u8868\u540c\u65f6\u4f20\u8f93\u3002\u2014 \u8868\u793a\u7f3a\u6d4b\u3002",
+				"Downlink runs from CAP router to node. PHY uses recent frame rates; unicast uses window byte deltas. Active links need not transmit simultaneously. \u2014 means unavailable."));
+			add(notes, "\u2022 " + text("\u7a7a\u95f2\u65c1\u8def\uff08observing / coexist=1\uff09\u671f\u95f4\u786c\u4ef6\u5feb\u8f6c\uff08Archer/FlowCache/PKTFWD\uff09100% \u4fdd\u6301\u539f\u6837\uff0c\u4ec5\u5728\u68c0\u6d4b\u5230\u6301\u7eed\u4e0b\u884c\u62e5\u585e\u4e0e\u65f6\u5ef6\u62ac\u5347\u65f6\u6309\u9700\u4ecb\u5165\u6574\u5f62\u3002",
+				"During Fastpath bypass (observing), HW acceleration remains untouched and engages shaping only on sustained downlink congestion."));
+			add(notes, "\u2022 " + text("\u8f7b\u8f7d\u65e0\u5927\u6d41\u91cf\u4f20\u8f93\u65f6\uff0c\u9a71\u52a8\u4e0d\u4f1a\u9891\u7e41\u5237\u65b0\u4e0a\u884c\u6216\u91cd\u4f20\u6837\u672c\uff0c\u5c5e\u6b63\u5e38\u8282\u80fd\u5f85\u547d\u73b0\u8c61\uff0c\u5e76\u975e\u94fe\u8def\u6545\u969c\u3002",
+				"Under light load, drivers may omit idle uplink PHY or retry samples; this is normal standby behavior."));
+			add(notes, "\u2022 " + text("\u4e0b\u884c\u91cd\u8bd5\u7387 = \u91cd\u8bd5\u6b21\u6570 \u00f7\uff08\u6210\u529f\u5e27 + \u8017\u5c3d\u5e27 + \u91cd\u8bd5\u6b21\u6570\uff09\u3002TID \u4f4d\u56fe\u53cd\u6620\u6620\u5c04\u8bb8\u53ef\uff0c\u4e0d\u4ee3\u8868\u5b9e\u9645\u6d41\u91cf\u5360\u6bd4\u3002",
+				"Downlink retry rate = retries / (successes + exhausted + retries). TID masks reflect eligibility, not traffic share."));
+			if(v.mlo) add(notes, "\u2022 " + text("MLO \u5361\u7247\u4ee5\u8282\u70b9\u4e3a\u6536\u53d1\u89c6\u89d2\u3002PHY \u53d6\u6700\u8fd1\u4e00\u6761\u7ad9\u70b9\u8bb0\u5f55\uff0c\u9875\u9762\u4e0d\u7d2f\u52a0\u591a\u94fe\u3002\u77ac\u65f6\u4e0e\u5e73\u5747\u6d41\u91cf\u5206\u522b\u9700\u8981 2 \u6761\u548c 10 \u6761\u8fde\u7eed\u8bb0\u5f55\u3002",
+				"MLO PHY uses one station record from the node's perspective. The page does not sum links. Current and average traffic need 2 and 10 consecutive records."));
+			if(ctx.qInfo.match) add(notes, "\u2022 " + text("\u8986\u76d6\u6bd4\u8f83\u540c\u4e00\u51fa\u53e3\u7684\u961f\u5217\u548c\u63a5\u53e3\u5b57\u8282\u3002\u51fa\u53e3\u4efd\u989d\u4e0d\u7b49\u4e8e\u9891\u6bb5\u5360\u6bd4\u3002WAN QoS \u4ec5\u663e\u793a\u914d\u7f6e\u3002",
+				"Coverage compares queue and port bytes. Port shares do not identify radio shares. WAN QoS shows configuration only."));
+		}
+	}
+
 	// The original diagnostic card addresses the upstream node and a single
 	// MSTA record. Keep its node-relative directions apart from the CAP counters.
 	function station(obj, node, path){
 		const v = active;
 		if(!v || !current(v) || v.mac !== mac(node.mac)) return;
 		const upstream = mac(path.mac), sta = mac(path.sta_mac);
-		if(v.mlo) obj.find("#backhaul_mac_title").text(text("上级节点 MAC", "Upstream MAC"));
-		obj.find("#backhaul_mac").text(upstream || "—");
+		if(v.mlo) obj.find("#backhaul_mac_title").text(text("\u4e0a\u7ea7\u8282\u70b9 MAC", "Upstream MAC"));
+		obj.find("#backhaul_mac").text(upstream || "\u2014");
 		obj.find(".conndiag_data").show();
 		const key = [upstream,sta,v.online].join("/");
 		const token = v.stationToken = {};
@@ -1818,12 +2484,12 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			const ok = result && String(result.error_status) === "200";
 			const numeric = n => typeof n === "string" && /^[0-9]+(\.[0-9]+)?(e[+-]?[0-9]+)?$/i.test(n) ? Number(n) : n;
 			v.stationNote.textContent = ok && integer(result.rows,10) && result.rows < 10 ?
-				text("站点连续记录不足，已取得 ", "Not enough consecutive station records, available ") + result.rows + " / 10" : "";
+				text("\u7ad9\u70b9\u8fde\u7eed\u8bb0\u5f55\u4e0d\u8db3\uff0c\u5df2\u53d6\u5f97 ", "Not enough consecutive station records, available ") + result.rows + " / 10" : "";
 			v.stationNote.style.display = v.stationNote.textContent ? "block" : "none";
 			["tx","rx"].forEach(dir => {
 				const field = dir === "tx" ? "rx" : "tx";
 				const phy = numeric(ok && result.phy && result.phy[field]);
-				obj.find("#phy_rate_" + dir).text(number(phy) && phy > 0 ? phy : "—");
+				obj.find("#phy_rate_" + dir).text(number(phy) && phy > 0 ? phy : "\u2014");
 				["cur","avg"].forEach(kind => {
 					const val = numeric(ok && result.data && result.data[(kind === "avg" ? "avg_" : "") + field]);
 					const el = obj.find("#data_rate_" + kind + "_" + dir);
@@ -1831,7 +2497,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 					const rate = !enough || !number(val) ? null : val >= 1000 ?
 						{rate:Number((val/1000).toFixed(3)),unit:"Mbps"} :
 						{rate:val > 0 && val < 0.001 ? "<0.001" : Number(val.toFixed(3)),unit:"Kbps"};
-					el.text(rate ? rate.rate : "—");
+					el.text(rate ? rate.rate : "\u2014");
 					el.next(".transmit_unit").text(rate ? rate.unit : "");
 				});
 			});
@@ -1843,227 +2509,39 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		v.station = $.ajax({url:"/get_diag_sta_traffic.cgi", type:"GET", cache:false, data:{node_mac:upstream,sta_mac:sta}, dataType:"json", timeout:4000,
 			success:show,error:(_,status) => { if(status !== "abort") show(null); }});
 	}
-	// The two pings run independently. Only compare complete, equal-length
-	// histories. Number from zero to match the BusyBox sequence numbers.
-	function seqRuns(indices){
-		const runs = [];
-		let longest = 0;
-		for(let k=0;k<indices.length;k++){
-			const start = indices[k];
-			let end = start;
-			while(k+1 < indices.length && indices[k+1] === end + 1){ k++; end = indices[k]; }
-			runs.push(start === end ? String(start) : start + "\u2013" + end);
-			longest = Math.max(longest, end - start + 1);
-		}
-		return {runs, longest};
-	}
-	function losses(p, skippedSet){
-		if(!integer(p.sent,120) || !p.sent || !integer(p.received,p.sent) ||
-			!Array.isArray(p.history) || p.history.length !== p.sent ||
-			p.history.some(v => v !== null && !number(v)) ||
-			p.history.filter(number).length !== p.received) return null;
-		const list = [];
-		for(let i=0;i<p.sent;i++){
-			if(p.history[i] !== null || (skippedSet && skippedSet.has(i))) continue;
-			list.push(i);
-		}
-		const {runs, longest} = seqRuns(list);
-		return {list, longest, runs};
-	}
-	function gaps(box,lost){
-		if(!lost || !lost.list.length) return;
-		row(box,text("缺失序号（从 0 起）","Missing seq (zero-based)"),lost.runs.join(", "));
-		row(box,text("缺失段数 / 最长连续缺失","Loss runs / longest"),pair(lost.runs.length,lost.longest));
-	}
-	// Keep the pair denominator separate from loss and power-save counts.
-	function accessTail(box,p,a,skippedSet,skipCount){
-		const sorted = a.history.filter(number).sort((x,y)=>x-y);
-		const p99 = sorted[Math.ceil(sorted.length*0.99)-1];
-		row(box,text("接入 P99 / 峰值","Access P99 / peak"),pair(fmt(p99," ms"),fmt(sorted[sorted.length-1]," ms")));
-		const spikes = [0,0,0], slow = [];
-		for(let i=0;i<a.sent;i++){
-			const c = a.history[i], n = p.history[i];
-			if(c === null || n === null) continue;
-			if(c > 50){ spikes[n > 50 ? 2 : 0]++; slow.push(i); }
-			else if(n > 50) spikes[1]++;
-		}
-		row(box,text("超过 50 ms · 仅终端 / 仅节点 / 双方","Over 50 ms · client only / node only / both"),spikes.join(" / "));
-		if(slow.length) row(box,text("终端慢包序号（两路均应答，从 0 起）","Slow client seq (paired, zero-based)"),slow.join(", "));
-		if(!Array.isArray(a.ps_history) || a.ps_history.length !== a.sent || a.ps_history.some(v=>v!==null && !flag(v))) return;
-		// Check aggregate counts against the per-sequence flags before displaying them.
-		const rows = [a.ps_off,a.ps_on];
-		if(!rows.every((g,i)=>{
-			const subset = a.history.filter((v,j)=>a.ps_history[j]===i);
-			return g && g.sent === subset.length && g.received === subset.filter(number).length &&
-				g.over50 === subset.filter(v=>v!==null && v>50).length;
-		})) return;
-		if(integer(a.ps_max_us,30000000) && a.ps_max_us > 0) row(box,text("\u72b6\u6001\u53d6\u6837\u81f3\u53d1\u9001\u6700\u957f\u95f4\u9694","Max sample-to-send gap"),a.ps_max_us/1000 + " ms");
-		rows.forEach((g,i)=>{
-			row(box,(i ? text("省电开","PS on") : text("省电关","PS off")) + text(" · 应答 / 发送 / 超过 50 ms"," · replies / sent / over 50 ms"),
-				[g.received,g.sent,g.over50].join(" / "));
-		});
-		row(box,text("省电开 / 关 P95","PS on / off P95"),pair(...[a.ps_on,a.ps_off].map(g=>g.received>=20 ? millis(g.p95_us) : "—")));
-		const skipN = integer(skipCount,a.sent) ? skipCount : 0;
-		const unknownPs = Math.max(0, a.ps_history.filter((v,j)=>v===null && !(skippedSet && skippedSet.has(j))).length -
-			Math.max(0, skipN - (skippedSet ? skippedSet.size : 0)));
-		row(box,text("\u53d1\u5305\u524d\u72b6\u6001\u672a\u77e5\u7684\u6b21\u6570","Unknown pre-send status"),count(unknownPs));
-		add(box,text("按发包前的省电标志分组，至少 20 个应答才显示各组 P95。分组差异不能证明慢包成因。","Grouped by pre-send PS flag. P95 needs 20 replies per group. Association does not establish cause."),hint);
-	}
-	function access(panel,p){
-		const lost = p.running ? null : losses(p);
-		gaps(panel,lost);
-		add(panel,text("短测从主路由到节点。分位数仅统计应答，时延差仅比较连续应答。","Router to node. Percentiles exclude losses. RTT variation uses consecutive replies only."),hint);
-		const a = p.access;
-		if(!a) return;
-		const box = add(panel,"",divider);
-		add(box,text("同期接入 · 主路由到发起短测的直连无线终端","Access · router to the directly connected Wi-Fi device that started the test"),subhead);
-		const why = {unavailable:text("无可用终端","No eligible client"),unverified:text("未核实直连身份","Direct client unverified"),
-			running:text("采样中","Sampling"),done:text("完成","Complete"),error:text("测试未完成","Test error"),
-			changed:text("关联变化，停止比较","Association changed, comparison unavailable")};
-		row(box,text("接入状态","Access status"),Object.prototype.hasOwnProperty.call(why,a.reason) ? why[a.reason] : unknown);
-		if(a.reason === "error" && integer(a.sent,120) && a.sent > 0 && a.tx_sent === 0 && a.skipped === a.sent){
-			const errSkipped = new Set();
-			if(Array.isArray(a.skipped_seq)){
-				a.skipped_seq.forEach(idx => {
-					if(Number.isInteger(idx) && idx >= 0 && idx < a.sent && (!Array.isArray(a.history) || a.history[idx] === null))
-						errSkipped.add(idx);
-				});
-			}
-			const errRuns = errSkipped.size === a.skipped ? seqRuns(Array.from(errSkipped).sort((x,y)=>x-y)).runs : [];
-			row(box,text("\u672c\u673a\u6297\u5c16\u5cf0\u8df3\u62cd","Local spike-guard skips"),
-				errRuns.length ? a.skipped + " (" + errRuns.join(", ") + ")" : String(a.skipped));
-			add(box,text("\u672c\u673a\u672a\u53d1\u51fa\u63a5\u5165\u63a2\u6d4b\u5305\uff0c\u65e0\u6cd5\u6bd4\u8f83\u3002","No client probes transmitted; cannot compare."),hint);
-			return;
-		}
-		if(!["running","done"].includes(a.reason)) return;
-		const dbm = signal(a.rssi_dbm);
-		row(box,text("频段 / 信号","Band / RSSI"),pair(integer(a.unit,2) ? ["6","5","2.4"][a.unit] + " GHz" : "—",
-			dbm === null ? "—" : dbm + " dBm"));
-		if(integer(a.bss,15) && integer(a.unit,2)){
-			row(box,text("接入接口 / AP 端 WMM / APSD","Access BSS / AP WMM / APSD"),
-				["wl"+a.unit+(a.bss ? "."+a.bss : ""),state(a.ap_wmm),state(a.ap_apsd)].join(" / "));
-			row(box,text("信标间隔 / DTIM","Beacon interval / DTIM"),pair(
-				integer(a.bi_tu,65535) && a.bi_tu ? a.bi_tu + " TU" : "—",integer(a.dtim,255) && a.dtim ? a.dtim : "—"));
-		}
-		row(box,text("末次省电 / 出现次数 / 采样数","Last PS / flagged / samples"),[state(a.ps),count(a.ps_samples),count(a.samples)].join(" / "));
-		row(box,text("终端 APSD","Client APSD") + " · BE / BK / VI / VO",integer(a.apsd,15) ? [0,1,2,3].map(i=>state((a.apsd>>i)&1)).join(" / ") : "—");
-		if(integer(a.roam_count,120) && a.roam_count > 0)
-			row(box,text("\u671f\u95f4\u6f2b\u6e38\u6b21\u6570","Roams during test"),count(a.roam_count));
-		if(a.reason !== "done") return;
-		if(!integer(a.sent,120) || !a.sent || !Array.isArray(a.history) || a.history.length !== a.sent) return;
-		const hasSkipSplit = integer(a.tx_sent,a.sent) && integer(a.skipped,a.sent) && a.tx_sent + a.skipped === a.sent;
-		const effSent = hasSkipSplit ? a.tx_sent : a.sent;
-		const skipCount = hasSkipSplit ? a.skipped : 0;
-		if(!integer(a.received,effSent)) return;
-		const skippedSet = new Set();
-		if(skipCount > 0 && Array.isArray(a.skipped_seq)){
-			a.skipped_seq.forEach(idx => {
-				if(Number.isInteger(idx) && idx >= 0 && idx < a.history.length && a.history[idx] === null)
-					skippedSet.add(idx);
-			});
-			if(skippedSet.size > skipCount) skippedSet.clear();
-		}
-		const zeroRealLoss = skipCount > 0 && a.received === effSent;
-		const exactLossSlots = !skipCount || skippedSet.size === skipCount || zeroRealLoss;
-		const other = losses(a, skippedSet);
-		if(!other) return;
-		const realLoss = zeroRealLoss ? {list:[], longest:0, runs:[]} : (exactLossSlots ? other : null);
-		row(box,text("\u63a5\u5165\u5e94\u7b54 / \u53d1\u9001 / P95","Access received / sent / P95"),[a.received,effSent,a.received && integer(a.p95_us) ? a.p95_us/1000 + " ms" : "\u2014"].join(" / "));
-		if(skipCount > 0){
-			const skipRuns = skippedSet.size === skipCount ? seqRuns(Array.from(skippedSet).sort((x,y)=>x-y)).runs : [];
-			row(box,text("\u672c\u673a\u6297\u5c16\u5cf0\u8df3\u62cd","Local spike-guard skips"),
-				skipRuns.length ? skipCount + " (" + skipRuns.join(", ") + ")" : String(skipCount));
-		}
-		gaps(box,realLoss);
-		if(!effSent){
-			add(box,text("\u672c\u673a\u672a\u53d1\u51fa\u63a5\u5165\u63a2\u6d4b\u5305\uff0c\u65e0\u6cd5\u6bd4\u8f83\u3002","No client probes transmitted; cannot compare."),hint);
-			return;
-		}
-		if(!a.received){
-			add(box,text("终端可能不响应 ICMP，无法比较。","The client may ignore ICMP. Comparison unavailable."),hint);
-			return;
-		}
-		if(p.error || !lost || !p.received || p.sent !== 120 || p.sent !== a.sent || !integer(p.start_uptime) || p.start_uptime > p.uptime) return;
-		accessTail(box,p,a,skippedSet,skipCount);
-		if(!realLoss) return;
-		const shared = lost.list.filter(i => realLoss.list.includes(i));
-		if(!shared.length && !lost.list.length && !realLoss.list.length) return;
-		row(box,text("两路均缺失 / 仅节点 / 仅终端","Missing on both / node only / client only"),
-			[shared.length,lost.list.length-shared.length,realLoss.list.length-shared.length].join(" / "));
-		add(box,text("按相同序号近似对齐，无法据此确定丢包原因。","Sequence numbers align approximately. Overlap cannot identify a cause."),hint);
-	}
-	function diagnostics(view, data, ok){
-		const pane = view.measure;
-		pane.textContent = "";
-		const p = data.probe;
-		const elapsed = age(data.uptime, p);
-		const busy = p && p.running === 1 && elapsed !== null && elapsed <= 10;
-		if(view.waitUntil && Date.now() >= view.waitUntil){
-			view.testMsg.textContent = text("短测未确认，请稍后重试", "Test unconfirmed. Try again later.");
-			view.waitUntil = 0;
-		}
-		if(busy && mac(p.mac) === view.mac){
-			view.waitUntil = 0;
-			view.testMsg.textContent = "";
-		}
-		view.run.disabled = !ok || !view.online || !!busy || Date.now() < view.waitUntil;
-		view.run.textContent = busy ? text("短测进行中", "Test running") : text("开始 120 秒短测", "Run 120 s test");
-		if(view.waitUntil || !p || mac(p.mac) !== view.mac) return;
-		if(!flag(p.running) || elapsed === null || elapsed > (p.running ? 10 : 900)){
-			add(pane, text("短测数据已过期", "Test data stale"), hint);
-			return;
-		}
-		if(p.error === 1){
-			add(pane, text("短测未完整结束，结果不可用", "Incomplete test. Results unavailable."), hint);
-			return;
-		}
-		const counts = number(p.sent) && number(p.received) && p.sent > 0 && p.received <= p.sent;
-		row(pane, p.running ? text("正在采样", "Sampling") : text("上次短测", "Last test"), elapsed + text(" 秒前", " s ago"));
-		// BusyBox only reports the actual transmitted count in its final summary.
-		if(p.running) row(pane, text("已接收", "Replies so far"), fmt(p.received));
-		else row(pane, text("接收 / 发送 · 丢包", "Received / sent · loss"), fmt(p.received) + " / " + fmt(p.sent) +
-			" · " + (counts ? (100 * (p.sent - p.received) / p.sent).toFixed(1) + "%" : "—"));
-		trend(pane, p.history);
-		row(pane, text("节点 ","Node ") + "P95 / P99 / " + text("相邻时延差均值", "Mean RTT variation"), [p.p95,p.p99,p.jitter].map(v => fmt(v," ms")).join(" / "));
-		access(pane,p);
-		row(pane, "CPU / softnet drops Δ / squeeze Δ", [percent(p.cpu),fmt(p.softdrops),fmt(p.squeeze)].join(" / "));
-		if(Array.isArray(p.squeeze_cpu) && p.squeeze_cpu.length){
-			row(pane,text("各核 squeeze Δ","Per-CPU squeeze Δ"),
-				p.squeeze_cpu.slice(0,4).map((n,i) => "CPU" + i + " " + count(n)).join(" / "));
-			add(pane,text("全系统软中断统计，不能直接归因于无线。","System-wide processing counters cannot isolate Wi-Fi effects."),hint);
-		}
-		row(pane, text("加速模块（非命中率）", "Acceleration module (presence only)"),
-			flag(p.accel) ? (p.accel ? text("存在", "Present") : text("未检测到", "Absent")) : unknown);
-	}
+
 	function renderSummary(v, ctx){
 		v.body.textContent = "";
-		v.freshBadge.textContent = !v.online ? text("离线","Offline") :
-			!ctx.ok ? text("重试中","Retrying") :
-			ctx.fresh ? ctx.elapsed + text(" 秒前"," s ago") :
-			(ctx.sample ? text("已过期","Stale") : unknown);
-		if(!ctx.ok) add(v.body, text("读取失败，正在重试", "Unavailable, retrying"), hint + ";margin-bottom:4px");
+		v.freshBadge.textContent = !v.online ? text("\u79bb\u7ebf","Offline") :
+			!ctx.ok ? text("\u91cd\u8bd5\u4e2d","Retrying") :
+			ctx.fresh ? ctx.elapsed + text(" \u79d2\u524d"," s ago") :
+			(ctx.sample ? text("\u5df2\u8fc7\u671f","Stale") : unknown);
+		if(!ctx.ok) add(v.body, text("\u8bfb\u53d6\u5931\u8d25\uff0c\u6b63\u5728\u91cd\u8bd5", "Unavailable, retrying"), hint + ";margin-bottom:4px");
 		if(!v.online){
 			const strip = add(v.body, "", "display:flex;flex-wrap:wrap;gap:6px;margin-top:4px");
-			pill(strip, text("节点离线", "Node offline"), "muted");
+			sidePill(strip, text("\u8282\u70b9\u79bb\u7ebf", "Node offline"), "muted");
 			return;
 		}
 		const strip = add(v.body, "", "display:flex;flex-wrap:wrap;gap:6px;margin-top:4px");
 		if(ctx.node && ctx.ev){
 			const cnt = ctx.ev.count;
-			pill(strip, cnt ? verdictText(cnt) + " MLO" : text("MLO 未核实","MLO unproven"), cnt >= 2 ? "ok" : "warn");
+			sidePill(strip, cnt ? verdictText(cnt) + " MLO" : text("MLO \u672a\u6838\u5b9e","MLO unproven"), cnt >= 2 ? "ok" : "warn");
 		} else if(ctx.fresh){
-			pill(strip, text("暂无链路数据","No link data"), "warn");
+			sidePill(strip, text("\u6682\u65e0\u94fe\u8def\u6570\u636e","No link data"), "warn");
 		} else if(ctx.ok){
-			pill(strip, ctx.sample ? text("样本已过期","Stale") : unknown, "warn");
+			sidePill(strip, ctx.sample ? text("\u6837\u672c\u5df2\u8fc7\u671f","Stale") : unknown, "warn");
 		}
 		if(flag(v.configured))
-			pill(strip, v.configured ? text("调度开","Steering on") : text("只读","Read-only"), v.configured ? "info" : "muted");
-		if(ctx.node && typeof ctx.node.reason === "string" && ctx.node.reason !== "ready")
-			pill(strip, reason(ctx.node.reason), ctx.node.reason === "disabled" ? "muted" : "warn");
+			sidePill(strip, v.configured ? text("\u8c03\u5ea6\u5f00","Steering on") : text("\u53ea\u8bfb","Read-only"), v.configured ? "info" : "muted");
+		if(ctx.node && typeof ctx.node.reason === "string" && ctx.node.reason !== "ready"){
+			const sm = smartReasonHuman(ctx.node.reason, ctx.sample ? ctx.sample.enabled : undefined);
+			const pillText = ["low_traffic","disabled","warming","cooldown","pending","readback"].includes(ctx.node.reason) ? sm.label : reason(ctx.node.reason);
+			sidePill(strip, pillText, sm.tone);
+		}
 
 		const qStrip = add(v.body, "", "margin-top:6px;padding:6px 8px;background:rgba(15,23,29,.42);border:1px solid rgba(128,144,153,.24);border-radius:6px;display:flex;flex-direction:column;gap:3px;font-size:12px");
 		const qRow1 = add(qStrip, "", "display:flex;justify-content:space-between;align-items:baseline;gap:8px");
-		add(qRow1, text("回程整形", "Shaping"), "color:#9fb2be;flex:0 0 auto");
+		add(qRow1, text("\u56de\u7a0b\u6574\u5f62", "Shaping"), "color:#9fb2be;flex:0 0 auto");
 		add(qRow1, ctx.qInfo.shaping, "font-weight:600;color:#e8f0f4;font-variant-numeric:tabular-nums;text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap");
 		const qRow2 = add(qStrip, "", "display:flex;justify-content:space-between;align-items:baseline;gap:8px");
 		add(qRow2, "RTT / P95", "color:#9fb2be;flex:0 0 auto");
@@ -2082,104 +2560,110 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 				add(left, bandName(link.band) + " GHz", "font-weight:700;color:#7bd4ee;flex:0 0 auto;min-width:44px;white-space:nowrap");
 				const ch = integer(link.channel,233) && link.channel ? "CH " + link.channel : "";
 				const bw = [20,40,80,160,320].includes(link.bw) ? link.bw + "M" : "";
-				add(left, ch && bw ? ch + " · " + bw : (ch || bw || "—"), "color:#9fb2be;font-size:11.5px;font-variant-numeric:tabular-nums;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap");
+				add(left, ch && bw ? ch + " \u00b7 " + bw : (ch || bw || "\u2014"), "color:#9fb2be;font-size:11.5px;font-variant-numeric:tabular-nums;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap");
 				const dbm = signal(link.rssi);
-				add(topRow, dbm === null ? "—" : dbm + " dBm", "font-weight:600;flex:0 0 auto;white-space:nowrap;font-variant-numeric:tabular-nums;color:" + rssiColor(dbm));
+				add(topRow, dbm === null ? "\u2014" : dbm + " dBm", "font-weight:600;flex:0 0 auto;white-space:nowrap;font-variant-numeric:tabular-nums;color:" + rssiColor(dbm));
 
 				const botRow = add(item, "", "display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:nowrap;min-height:18px;line-height:1.35;font-size:11.5px");
 				botRow.setAttribute("data-bt10-band-bot", "1");
-				add(botRow, text("PHY 速率", "PHY rate"), "color:#8fa4b0;flex:0 0 auto;white-space:nowrap");
+				add(botRow, text("PHY \u901f\u7387", "PHY rate"), "color:#8fa4b0;flex:0 0 auto;white-space:nowrap");
 				const hasPhy = (integer(link.tx_phy) && link.tx_phy > 0) || (integer(link.rx_phy) && link.rx_phy > 0);
 				if(hasPhy){
 					add(botRow, rates(link.tx_phy,link.rx_phy,true) + " Mbps", "color:#dce7ee;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right;min-width:0");
 				} else if(link.verified === 0){
-					const unv = pill(botRow, text("未证实","Unverified"), "warn");
+					const unv = sidePill(botRow, text("\u672a\u8bc1\u5b9e","Unverified"), "warn");
 					unv.style.padding = "0 7px";
 					unv.style.fontSize = "10.5px";
 					unv.style.lineHeight = "1.45";
 				} else {
-					add(botRow, "—", "color:#9fb2be;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right");
+					add(botRow, "\u2014", "color:#9fb2be;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right");
 				}
 			});
 		} else if(ctx.fresh){
-			add(v.body, text("暂无此节点的可靠链路数据", "No reliable link data for this node"), hint + ";margin-top:6px");
+			add(v.body, text("\u6682\u65e0\u6b64\u8282\u70b9\u7684\u53ef\u9760\u94fe\u8def\u6570\u636e", "No reliable link data for this node"), hint + ";margin-top:6px");
 		}
 	}
+
 	function renderModal(v, ctx){
+		v.lastCtx = ctx;
 		const savedScroll = v.modalBody.scrollTop || 0;
-		v.modalFresh.textContent = !v.online ? text("节点离线","Node offline") :
-			!ctx.ok ? text("读取失败，正在重试","Unavailable, retrying") :
-			ctx.fresh ? text("样本 ","Sample ") + ctx.elapsed + text(" 秒前"," s ago") :
-			(ctx.sample ? text("样本已过期","Sample stale") : unknown);
+
+		v.modalFresh.textContent = "";
+		if(!v.online){
+			mk(v.modalFresh, "bt10-dot bt10-dot-muted", "", "span");
+			mk(v.modalFresh, "", text("\u8282\u70b9\u79bb\u7ebf", "Node offline"), "span");
+		} else if(!ctx.ok){
+			mk(v.modalFresh, "bt10-dot bt10-dot-warn", "", "span");
+			mk(v.modalFresh, "", text("\u8bfb\u53d6\u5931\u8d25 \u00b7 \u91cd\u8bd5\u4e2d", "Retrying\u2026"), "span");
+		} else if(ctx.fresh){
+			mk(v.modalFresh, "bt10-dot bt10-dot-ok", "", "span");
+			mk(v.modalFresh, "", text("\u5b9e\u65f6 \u00b7 " + ctx.elapsed + " \u79d2\u524d", "Live \u00b7 " + ctx.elapsed + "s ago"), "span");
+		} else if(ctx.sample){
+			mk(v.modalFresh, "bt10-dot bt10-dot-warn", "", "span");
+			mk(v.modalFresh, "", text("\u6837\u672c\u5df2\u8fc7\u671f", "Sample stale"), "span");
+		} else {
+			mk(v.modalFresh, "bt10-dot bt10-dot-muted", "", "span");
+			mk(v.modalFresh, "", unknown, "span");
+		}
+
+		if(Date.now() >= (v.copiedUntil || 0)) v.macCopyText.textContent = v.mac;
+
 		v.modalAlert.textContent = "";
-		if(!ctx.ok) add(v.modalAlert, text("读取失败，正在重试", "Unavailable, retrying"), "padding:8px 12px;margin-bottom:10px;border-radius:6px;background:rgba(227,147,57,.15);border:1px solid rgba(227,147,57,.4);color:#f6bd6b;font-size:12px");
-		if(!v.online) add(v.modalAlert, text("节点离线", "Node offline"), "padding:8px 12px;margin-bottom:10px;border-radius:6px;background:rgba(148,163,184,.15);border:1px solid rgba(148,163,184,.35);color:#cbd5e1;font-size:12px");
-
-		v.modalIdentity.textContent = "";
-		add(v.modalIdentity, text("MLO 链路与身份", "MLO Identity & Links"), subhead);
-		row(v.modalIdentity, text("节点 MAC", "Node MAC"), v.mac);
-		if(ctx.node && ctx.ev){
-			const node = ctx.node, ev = ctx.ev;
-			row(v.modalIdentity, text("对端 MLD", "Peer MLD"), mac(node.mld) || "—");
-			row(v.modalIdentity, text("可核实活动链", "Verified active links"), verdictText(ev.count));
-			row(v.modalIdentity, text("核实关联 / 活动位图", "Verified assoc. / active"),
-				pair(mask(node.effective_assoc !== undefined ? node.effective_assoc : node.assoc),
-					mask(node.effective_active !== undefined ? node.effective_active : node.active)));
-			row(v.modalIdentity, text("本窗口单播有增量", "Links carrying unicast this window"),
-				ev.complete && !ev.used ? text("未见增量","No increase") : verdictText(ev.used));
-		} else if(v.online){
-			add(v.modalIdentity, ctx.fresh ? text("暂无此节点的可靠链路数据", "No reliable link data for this node") :
-				(ctx.sample ? text("回程样本已过期", "Backhaul sample stale") : text("等待回程样本…", "Awaiting sample…")), hint);
+		if(!v.online){
+			v.modalAlert.style.display = "block";
+			const b = mk(v.modalAlert, "bt10-alert bt10-alert-muted");
+			b.appendChild(iconAlert());
+			mk(b, "", text("\u8be5 AiMesh \u8282\u70b9\u5f53\u524d\u5904\u4e8e\u79bb\u7ebf\u72b6\u6001\uff0c\u5b9e\u65f6\u56de\u7a0b\u94fe\u8def\u6682\u4e0d\u53ef\u7528\u3002\u91cd\u65b0\u4e0a\u7ebf\u540e\u9875\u9762\u5c06\u6bcf 4 \u79d2\u81ea\u52a8\u6062\u590d\u540c\u6b65\u3002", "This AiMesh node is currently offline. Live backhaul telemetry will resume automatically once back online."), "span");
+		} else if(!ctx.ok){
+			v.modalAlert.style.display = "block";
+			const b = mk(v.modalAlert, "bt10-alert bt10-alert-warn");
+			b.appendChild(iconAlert());
+			mk(b, "", text("\u8bfb\u53d6\u56de\u7a0b\u9065\u6d4b\u5931\u8d25\uff0c\u6b63\u5728\u81ea\u52a8\u91cd\u8bd5\u2026", "Failed to read backhaul telemetry, retrying\u2026"), "span");
+		} else {
+			v.modalAlert.style.display = "none";
 		}
 
-		v.modalPerf.textContent = "";
-		add(v.modalPerf, text("下行整形与同组时延", "Shaping & Peer RTT"), subhead);
-		row(v.modalPerf, text("回程整形", "Backhaul shaping"), ctx.qInfo.shaping);
-		row(v.modalPerf, text("同组 RTT / 30 秒 P95", "Group RTT / 30 s P95"), pair(ctx.bestRtt, ctx.bestP95));
-		if(ctx.node) row(v.modalPerf, text("调度样本 · 同组 RTT / 30 秒 P95", "Steering sample · group RTT / 30 s P95"),
-			pair(ctx.smartRtt, ctx.smartP95));
-		row(v.modalPerf, text("回程样本", "Backhaul sample"), ctx.fresh ? ctx.elapsed + text(" 秒前", " s ago") :
-			(ctx.sample ? text("已过期", "Stale") : unknown));
-
-		v.modalControlInfo.textContent = "";
-		if(ctx.node && ctx.sample){
-			row(v.modalControlInfo, text("调度启用 / 节点可控 / 等待确认", "Steering / control eligible / pending"),
-				[state(ctx.sample.enabled), state(ctx.node.control), state(ctx.node.pending)].join(" / "));
-			row(v.modalControlInfo, text("调度状态", "Steering status"), reason(ctx.node.reason));
-			row(v.modalControlInfo, text("连续确认 / 剩余冷却（周期）", "Confirmations / cooldown left (cycles)"),
-				pair(count(ctx.node.hits), count(ctx.node.wait)));
-		}
+		renderHero(v, ctx);
 
 		v.modalBands.textContent = "";
 		renderLinkCards(v.modalBands, ctx, v);
 
-		v.modalQueue.textContent = "";
-		if(ctx.ok && v.online) renderQueueDetails(v.modalQueue, ctx);
+		v.engDrawer.open = v.drawerOpen;
+		renderEngPanel(v, ctx);
 
-		v.modalDriver.textContent = "";
-		renderDriverDetails(v.modalDriver, ctx, v);
-
-		diagnostics(v, ctx.data, ctx.ok);
 		v.modalBody.scrollTop = savedScroll;
 	}
+
 	function updateControls(v, data){
 		v.configured = typeof data.configured === "boolean" ? Number(data.configured) : data.configured;
 		if(v.wanted !== undefined){
 			if(v.configured === v.wanted){
-				v.notice.textContent = text("配置已确认", "Setting confirmed");
+				v.notice.textContent = text("\u914d\u7f6e\u5df2\u786e\u8ba4", "Setting confirmed");
+				v.notice.style.display = "";
 				v.wanted = undefined;
-			}
-			else if(Date.now() > v.deadline){
-				v.notice.textContent = text("未确认更改，请复查当前设置", "Change unconfirmed. Check the setting.");
+				v.noticeUntil = Date.now() + 2200;
+			} else if(Date.now() > v.deadline){
+				v.notice.textContent = text("\u672a\u786e\u8ba4\u66f4\u6539\uff0c\u8bf7\u590d\u67e5\u5f53\u524d\u8bbe\u7f6e", "Change unconfirmed. Check the setting.");
+				v.notice.style.display = "";
 				v.wanted = undefined;
+				v.noticeUntil = 0;
 			}
+		} else if(v.noticeUntil && Date.now() >= v.noticeUntil){
+			v.notice.textContent = "";
+			v.notice.style.display = "none";
+			v.noticeUntil = 0;
 		}
-		v.switcher.disabled = !flag(v.configured) || v.wanted !== undefined;
-		v.switcher.textContent = v.configured === 1 ? text("全局切换为只读", "Make all nodes read-only") :
-			text("全局启用调度", "Enable steering for all nodes");
-		v.mode.textContent = text("全局 Smart Haul · ", "Global Smart Haul · ") +
-			(!flag(v.configured) ? unknown : v.configured ? text("已启用调度", "Steering enabled") : text("只读", "Read-only"));
+		const disabled = !flag(v.configured) || v.wanted !== undefined;
+		v.btnAuto.disabled = disabled;
+		v.btnReadonly.disabled = disabled;
+		const isAuto = v.configured === 1;
+		const isRo = v.configured === 0;
+		v.btnAuto.className = "bt10-capsule-btn mode-auto" + (isAuto ? " active" : "");
+		v.btnReadonly.className = "bt10-capsule-btn mode-readonly" + (isRo ? " active" : "");
+		v.btnAuto.setAttribute("aria-pressed", isAuto ? "true" : "false");
+		v.btnReadonly.setAttribute("aria-pressed", isRo ? "true" : "false");
 	}
+
 	function render(view, data){
 		view.lastData = data;
 		const ctx = buildContext(data, view);
@@ -2187,13 +2671,14 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		renderSummary(view, ctx);
 		renderModal(view, ctx);
 	}
+
 	function syncDiagLinks(v){
 		const href = "/Main_WirelessDiag_Content.asp?noWrapper#node=" + encodeURIComponent(v.mac);
 		if(v.online){
 			if(!v.diagLink.parentNode) v.actions.appendChild(v.diagLink);
 			v.diagLink.href = href;
 			v.actions.style.gridTemplateColumns = "repeat(2,minmax(0,1fr))";
-			if(!v.modalDiagLink.parentNode) v.modalProbeActions.appendChild(v.modalDiagLink);
+			if(!v.modalDiagLink.parentNode) v.modalHeaderRight.insertBefore(v.modalDiagLink, v.modalClose);
 			v.modalDiagLink.href = href;
 		} else {
 			if(v.diagLink.parentNode) v.diagLink.remove();
@@ -2201,6 +2686,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 			if(v.modalDiagLink.parentNode) v.modalDiagLink.remove();
 		}
 	}
+
 	function closeModal(v){
 		if(!v || !v.modalOpen) return;
 		v.modalOpen = false;
@@ -2233,6 +2719,7 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		active = null;
 		if(!v){ unlockBodyScroll(); return; }
 		clearTimeout(v.timer);
+		if(v.copyTimer){ clearTimeout(v.copyTimer); v.copyTimer = 0; }
 		if(v.request) v.request.abort();
 		if(v.station) v.station.abort();
 		closeModal(v);
@@ -2264,6 +2751,27 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		v.request = $.ajax({url:"/bt10_backhaul.cgi", type:"GET", dataType:"json", cache:false, timeout:4000,
 			success:finish, error:() => finish(null)});
 	}
+	function copyText(str){
+		try {
+			if(typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText){
+				const p = navigator.clipboard.writeText(str);
+				if(p && typeof p.catch === "function") p.catch(() => {});
+				return;
+			}
+		} catch(_){}
+		try {
+			if(document.createElement && document.body && document.execCommand){
+				const ta = document.createElement("textarea");
+				ta.value = str;
+				ta.style.cssText = "position:fixed;opacity:0;pointer-events:none;left:-9999px";
+				document.body.appendChild(ta);
+				if(ta.select) ta.select();
+				document.execCommand("copy");
+				ta.remove();
+			}
+		} catch(_){}
+	}
+
 	function select(category){
 		const selected = mac(current_click_mac);
 		const node = category === "network" && selected && selected !== mac(cap_mac) &&
@@ -2290,111 +2798,187 @@ window.bt10Backhaul = typeof based_modelid !== "undefined" && based_modelid === 
 		card.setAttribute("data-bt10-card", "1");
 		card.style.cssText = "box-sizing:border-box;padding:10px 11px;margin-bottom:8px;line-height:1.5;font-size:13px;overflow-wrap:anywhere;text-align:left;border-radius:6px";
 		host.insertBefore(card,host.querySelector(".backhaul_content"));
-		const v = active = {mac:selected, card, mlo, expanded:new Set(), online:isOnline, waitUntil:0, modalOpen:false, modalKeyHandler:null};
+		const v = active = {
+			mac:selected, card, mlo, drawerOpen:false, engTab:"identity", online:isOnline,
+			copiedUntil:0, copyTimer:0, noticeUntil:0,
+			modalOpen:false, modalKeyHandler:null
+		};
 		const btnBase = "border-radius:6px;border:1px solid #4e879c;padding:6px 12px;cursor:pointer;font:inherit;font-size:12px;font-weight:600;background:rgba(41,154,183,.14);color:#e6f3f8;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;line-height:1.3;white-space:nowrap;box-sizing:border-box";
 		const btnPrimary = "border-radius:6px;border:1px solid #29a3d0;padding:6px 12px;cursor:pointer;font:inherit;font-size:12px;font-weight:600;background:#0082b4;color:#ffffff;display:inline-flex;align-items:center;justify-content:center;line-height:1.3;white-space:nowrap;box-sizing:border-box";
 		const sideBtnExtra = ";padding:6px 6px;width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;font-size:11.5px";
 
 		const head = add(card, "", "display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px");
-		add(head, text("无线回程监控", "Wireless backhaul"), title);
-		v.freshBadge = add(head, text("读取中…", "Loading…"), "font-size:11px;color:#9fb2be;font-variant-numeric:tabular-nums", "span");
-		v.body = add(card, text("正在读取…", "Loading…"));
+		add(head, text("\u65e0\u7ebf\u56de\u7a0b\u76d1\u63a7", "Wireless backhaul"), title);
+		v.freshBadge = add(head, text("\u8bfb\u53d6\u4e2d\u2026", "Loading\u2026"), "font-size:11px;color:#9fb2be;font-variant-numeric:tabular-nums", "span");
+		v.body = add(card, text("\u6b63\u5728\u8bfb\u53d6\u2026", "Loading\u2026"));
 		v.stationNote = add(card, "", hint + ";margin-top:6px;display:none");
 		v.actions = add(card, "", "margin-top:8px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%;align-items:stretch");
-		v.openDetails = add(v.actions, text("查看回程详情", "Backhaul Details"), btnPrimary + sideBtnExtra, "button");
+		v.openDetails = add(v.actions, text("\u67e5\u770b\u56de\u7a0b\u8be6\u60c5", "Backhaul Details"), btnPrimary + sideBtnExtra, "button");
 		v.openDetails.className = "bt10-btn bt10-btn-primary";
 		v.openDetails.type = "button";
 		v.openDetails.onclick = () => openModal(v);
 		v.diagLink = document.createElement("a");
 		v.diagLink.className = "bt10-btn bt10-btn-secondary";
-		v.diagLink.textContent = text("无线诊断导出", "Diagnostics");
+		v.diagLink.textContent = text("\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa", "Diagnostics");
 		v.diagLink.style.cssText = btnBase + sideBtnExtra;
 
 		// Build persistent centered dark modal (mounted to body only when opened).
 		v.modalOverlay = document.createElement("div");
 		v.modalOverlay.setAttribute("data-bt10-modal", "1");
-		v.modalOverlay.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(9,14,18,.78);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;overscroll-behavior:contain";
 		v.modalOverlay.onclick = ev => { if(!ev || ev.target === v.modalOverlay) closeModal(v); };
 
-		v.modalDialog = add(v.modalOverlay, "", "width:min(1020px,94vw);max-height:88vh;background:#1c252c;color:#e6eef2;border:1px solid #3c505b;border-radius:10px;box-shadow:0 18px 48px rgba(0,0,0,.55);display:flex;flex-direction:column;overflow:hidden;font-size:13px;line-height:1.55;text-align:left;box-sizing:border-box");
+		v.modalDialog = mk(v.modalOverlay, "bt10-dialog");
 		v.modalDialog.setAttribute("role", "dialog");
 		v.modalDialog.setAttribute("aria-modal", "true");
 		v.modalDialog.setAttribute("aria-labelledby", "bt10-bh-modal-title");
 		v.modalDialog.onclick = ev => { if(ev && ev.stopPropagation) ev.stopPropagation(); };
 
-		const mHead = add(v.modalDialog, "", "flex:0 0 auto;padding:12px 16px;background:#233039;border-bottom:1px solid #384b56;display:flex;align-items:center;justify-content:space-between;gap:12px");
-		const mTitleWrap = add(mHead, "", "display:flex;align-items:center;flex-wrap:wrap;gap:8px");
-		const mTitle = add(mTitleWrap, text("无线回程详情", "Wireless Backhaul Details"), "font-weight:700;font-size:15px;color:#f3f8fb", "span");
+		const mHead = mk(v.modalDialog, "bt10-header");
+		const mLeft = mk(mHead, "bt10-header-left");
+		const mTitleRow = mk(mLeft, "bt10-title-row", "", "span");
+		const mIcon = mk(mTitleRow, "bt10-title-icon", "", "span");
+		mIcon.setAttribute("aria-hidden", "true");
+		mIcon.appendChild(iconWifi());
+		const mTitle = mk(mTitleRow, "bt10-title", text("\u65e0\u7ebf\u56de\u7a0b\u8be6\u60c5", "Wireless Backhaul Details"), "span");
 		mTitle.id = "bt10-bh-modal-title";
-		pill(mTitleWrap, v.mac, "info");
-		v.modalFresh = pill(mTitleWrap, text("读取中…", "Loading…"), "muted");
-		v.modalClose = add(mHead, "×", "border:1px solid rgba(148,163,184,.35);background:transparent;color:#d6e3ea;border-radius:6px;width:30px;height:30px;font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;box-sizing:border-box", "button");
-		v.modalClose.className = "bt10-close-btn";
+
+		v.macCopyBtn = mk(mLeft, "bt10-mac-chip", "", "button");
+		v.macCopyBtn.type = "button";
+		v.macCopyBtn.setAttribute("data-bt10-mac-copy", "1");
+		v.macCopyBtn.setAttribute("title", text("\u70b9\u51fb\u590d\u5236\u8282\u70b9 MAC", "Click to copy node MAC"));
+		v.macCopyText = mk(v.macCopyBtn, "", v.mac, "span");
+		v.macCopyBtn.appendChild(iconCopy());
+		v.macCopyBtn.onclick = () => {
+			if(!current(v)) return;
+			copyText(v.mac);
+			v.copiedUntil = Date.now() + 1200;
+			v.macCopyText.textContent = text("\u5df2\u590d\u5236 ", "Copied ") + v.mac;
+			if(v.copyTimer) clearTimeout(v.copyTimer);
+			v.copyTimer = setTimeout(() => {
+				v.copyTimer = 0;
+				if(current(v) && v.macCopyText) v.macCopyText.textContent = v.mac;
+			}, 1200);
+		};
+
+		v.modalFresh = mk(mLeft, "bt10-fresh-chip", "", "span");
+		v.modalFresh.setAttribute("data-bt10-fresh", "1");
+		mk(v.modalFresh, "bt10-dot bt10-dot-muted", "", "span");
+		mk(v.modalFresh, "", text("\u8bfb\u53d6\u4e2d\u2026", "Loading\u2026"), "span");
+
+		v.modalHeaderRight = mk(mHead, "bt10-header-right");
+		v.modalDiagLink = document.createElement("a");
+		v.modalDiagLink.className = "bt10-ghost-link";
+		v.modalDiagLink.setAttribute("data-bt10-diag-link", "1");
+		v.modalDiagLink.setAttribute("aria-label", text("\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa", "Diagnostics"));
+		v.modalDiagLink.setAttribute("title", text("\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa", "Diagnostics"));
+		v.modalDiagLink.appendChild(iconDownload());
+		mk(v.modalDiagLink, "", text("\u65e0\u7ebf\u8bca\u65ad\u5bfc\u51fa", "Diagnostics"), "span");
+
+		v.modalClose = mk(v.modalHeaderRight, "bt10-close-btn", "\u00d7", "button");
 		v.modalClose.type = "button";
-		v.modalClose.setAttribute("aria-label", text("关闭", "Close"));
+		v.modalClose.setAttribute("aria-label", text("\u5173\u95ed", "Close"));
 		v.modalClose.onclick = () => closeModal(v);
 
-		v.modalBody = add(v.modalDialog, "", "flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;padding:14px 16px;box-sizing:border-box");
-		v.modalAlert = add(v.modalBody, "");
+		v.modalBody = mk(v.modalDialog, "bt10-body");
+		v.modalBody.setAttribute("data-bt10-modal-body", "1");
+		v.modalAlert = mk(v.modalBody, "");
+		v.modalAlert.style.display = "none";
 
-		const topGrid = add(v.modalBody, "", "display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px");
-		v.modalIdentity = add(topGrid, "", cardBox);
-		v.modalPerf = add(topGrid, "", cardBox);
-		const controlCard = add(topGrid, "", cardBox);
-		v.mode = add(controlCard, "Smart Haul", subhead);
-		v.modalControlInfo = add(controlCard, "");
-		v.switcher = add(controlCard, text("读取设置", "Reading setting"), btnBase + ";margin-top:8px", "button");
-		v.switcher.className = "bt10-btn bt10-btn-secondary";
-		v.switcher.type = "button";
-		v.switcher.disabled = true;
-		v.notice = add(controlCard, "", hint + ";margin-top:4px");
+		v.modalHero = mk(v.modalBody, "bt10-hero tone-muted", "", "section");
+		v.modalHero.setAttribute("data-bt10-hero", "1");
+		const heroTop = mk(v.modalHero, "bt10-hero-top");
+		v.heroHeadline = mk(heroTop, "bt10-hero-headline");
+		const shWrap = mk(heroTop, "bt10-sh-wrap");
+		const shMeta = mk(shWrap, "bt10-sh-meta");
+		const shLabel = mk(shMeta, "bt10-sh-label", "Smart Haul " + text("\u5168\u5c40\u6a21\u5f0f", "Global"), "span");
+		shLabel.setAttribute("title", text("\u5168\u5c40\u5f00\u5173\uff1a\u5207\u6362\u5c06\u4f5c\u7528\u4e8e\u6240\u6709 AiMesh \u8282\u70b9", "Global setting: applies to all AiMesh nodes"));
+		v.notice = mk(shMeta, "bt10-sh-notice", "", "span");
+		v.notice.style.display = "none";
+		const capsule = mk(shWrap, "bt10-capsule");
+		capsule.setAttribute("role", "group");
+		capsule.setAttribute("aria-label", "Smart Haul");
+		v.btnAuto = mk(capsule, "bt10-capsule-btn mode-auto", text("\u81ea\u52a8\u8c03\u5ea6", "Auto Steer"), "button");
+		v.btnAuto.type = "button";
+		v.btnAuto.disabled = true;
+		v.btnAuto.setAttribute("data-bt10-sh-mode", "auto");
+		v.btnAuto.setAttribute("aria-pressed", "false");
+		v.btnReadonly = mk(capsule, "bt10-capsule-btn mode-readonly", text("\u53ea\u8bfb\u89c2\u5bdf", "Read-Only"), "button");
+		v.btnReadonly.type = "button";
+		v.btnReadonly.disabled = true;
+		v.btnReadonly.setAttribute("data-bt10-sh-mode", "readonly");
+		v.btnReadonly.setAttribute("aria-pressed", "false");
+		v.heroKpiGrid = mk(v.modalHero, "bt10-kpi-grid");
 
-		v.modalBands = add(v.modalBody, "");
-		v.modalQueue = add(v.modalBody, "");
+		function switchMode(target){
+			if(!current(v) || !flag(v.configured) || v.wanted !== undefined || v.configured === target) return;
+			v.btnAuto.disabled = true;
+			v.btnReadonly.disabled = true;
+			v.wanted = target;
+			v.deadline = Date.now() + 10000;
+			v.noticeUntil = 0;
+			v.notice.textContent = text("\u6b63\u5728\u6838\u5bf9\u5168\u5c40\u8bbe\u7f6e\u2026", "Verifying global setting\u2026");
+			v.notice.style.display = "";
+			try {
+				httpApi.nvramSet({action_mode:"apply", smarthaul_enable:String(v.wanted)}, function(){
+					if(current(v)) poll(v);
+				});
+			} catch(_){
+				v.wanted = undefined;
+				v.btnAuto.disabled = false;
+				v.btnReadonly.disabled = false;
+				v.notice.textContent = text("\u4e0b\u53d1\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5", "Apply failed, try again");
+			}
+		}
+		v.btnAuto.onclick = () => switchMode(1);
+		v.btnReadonly.onclick = () => switchMode(0);
 
-		const probeCard = add(v.modalBody, "", cardBox + ";margin-top:12px");
-		const probeHead = add(probeCard, "", "display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px");
-		add(probeHead, text("120 秒回程与接入短测", "120 s Backhaul & Access Test"), title);
-		v.modalProbeActions = add(probeHead, "", "display:flex;flex-wrap:wrap;gap:8px;align-items:center");
-		v.run = add(v.modalProbeActions, text("开始 120 秒短测", "Run 120 s test"), btnPrimary, "button");
-		v.run.className = "bt10-btn bt10-btn-primary";
-		v.run.type = "button";
-		v.run.disabled = true;
-		v.modalDiagLink = document.createElement("a");
-		v.modalDiagLink.className = "bt10-btn bt10-btn-secondary";
-		v.modalDiagLink.textContent = text("无线诊断导出", "Wireless Diagnostics");
-		v.modalDiagLink.style.cssText = btnBase;
-		v.testMsg = add(probeCard, "", hint + ";margin-bottom:4px");
-		v.measure = add(probeCard, "");
+		v.modalBands = mk(v.modalBody, "", "", "section");
+		v.modalBands.setAttribute("data-bt10-links-slot", "1");
 
-		v.modalDriver = add(v.modalBody, "");
+		v.engDrawer = mk(v.modalBody, "bt10-drawer", "", "details");
+		v.engDrawer.setAttribute("data-bt10-section", "driver");
+		const drawerSum = mk(v.engDrawer, "", "", "summary");
+		const sumLeft = mk(drawerSum, "bt10-drawer-sum-left", "", "span");
+		const chev = mk(sumLeft, "bt10-chevron", "", "span");
+		chev.setAttribute("aria-hidden", "true");
+		chev.appendChild(iconChevron());
+		mk(sumLeft, "", text("\u5e95\u5c42\u534f\u8bae\u4e0e\u5de5\u7a0b\u8bca\u65ad\u53c2\u6570", "Protocol & Engineering Diagnostics"), "span");
+		mk(drawerSum, "bt10-drawer-sum-tags", text("\u8282\u70b9\u8eab\u4efd \u00b7 \u4f4d\u56fe\u6838\u9a8c \u00b7 \u961f\u5217\u7ec6\u8282 \u00b7 BSSID / STA / TID / \u539f\u59cb\u8ba1\u6570", "MLD \u00b7 Bitmaps \u00b7 Queues \u00b7 BSSID / STA / TID / Counters"), "span");
+		v.engDrawer.ontoggle = () => {
+			if(v.engDrawer.isConnected) v.drawerOpen = !!v.engDrawer.open;
+		};
+
+		const drawerContent = mk(v.engDrawer, "bt10-drawer-content");
+		const tabsBar = mk(drawerContent, "bt10-eng-tabs");
+		tabsBar.setAttribute("role", "tablist");
+		v.engTabBtns = {};
+		[
+			["identity", text("MLO \u8eab\u4efd\u4e0e\u4f4d\u56fe", "Identity & Bitmaps")],
+			["links", text("\u9010\u94fe\u534f\u8bae\u4e0e\u8ba1\u6570", "Per-Link Counters")],
+			["queues", text("\u4e0b\u884c\u961f\u5217\u8be6\u60c5", "Downlink Queue")],
+			["notes", text("\u6307\u6807\u53e3\u5f84\u8bf4\u660e", "Field Notes")]
+		].forEach(([key, lbl]) => {
+			const btn = mk(tabsBar, "bt10-eng-tab" + (key === v.engTab ? " active" : ""), lbl, "button");
+			btn.type = "button";
+			btn.setAttribute("role", "tab");
+			btn.setAttribute("data-bt10-tab", key);
+			btn.setAttribute("aria-selected", key === v.engTab ? "true" : "false");
+			btn.onclick = () => {
+				if(!current(v)) return;
+				v.engTab = key;
+				Object.keys(v.engTabBtns).forEach(k => {
+					const activeTab = k === key;
+					v.engTabBtns[k].className = "bt10-eng-tab" + (activeTab ? " active" : "");
+					v.engTabBtns[k].setAttribute("aria-selected", activeTab ? "true" : "false");
+				});
+				renderEngPanel(v, v.lastCtx);
+			};
+			v.engTabBtns[key] = btn;
+		});
+		v.engPanel = mk(drawerContent, "");
+		v.engPanel.setAttribute("data-bt10-eng-panel", "1");
 
 		syncDiagLinks(v);
-		v.run.onclick = function(){
-			if(!current(v) || !v.online || this.disabled) return;
-			v.waitUntil = Date.now() + 12000;
-			this.disabled = true;
-			v.testMsg.textContent = text("正在请求短测…", "Requesting test…");
-			function done(result){
-				if(!current(v)) return;
-				const ok = result && result.ok === true;
-				v.testMsg.textContent = ok ? text("已提交，等待采样", "Submitted, awaiting samples") : text("短测未确认，请稍后重试", "Test unconfirmed. Try again later.");
-				if(!ok) v.waitUntil = 0;
-				poll(v);
-			}
-			$.ajax({url:"/bt10_probe.cgi",type:"POST",dataType:"json",data:{node:v.mac},timeout:5000,
-				success:done,error:() => done(null)});
-		};
-		v.switcher.onclick = function(){
-			if(!current(v) || this.disabled || !flag(v.configured)) return;
-			this.disabled = true;
-			v.wanted = 1 - v.configured;
-			v.deadline = Date.now() + 10000;
-			v.notice.textContent = text("正在核对全局设置…", "Verifying global setting…");
-			httpApi.nvramSet({action_mode:"apply", smarthaul_enable:String(v.wanted)}, function(){
-				if(current(v)) poll(v);
-			});
-		};
 		poll(v);
 	}
 	return {quality,select,close,station,maskLabel};

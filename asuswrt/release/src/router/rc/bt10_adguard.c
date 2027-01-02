@@ -8,7 +8,9 @@
 #include "../adguardhome/credentials.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -130,11 +132,186 @@ static int listeners(char *out, size_t size)
 }
 
 static int current_listeners(const char *hosts, int proxy);
+#include <dirent.h>
+#include <fcntl.h>
+#include <strings.h>
 #include "../singbox/wan_dns.h"
 #ifndef BT10_WAN_DNS_FILE
 #define BT10_WAN_DNS_FILE "/tmp/resolv.dnsmasq"
 #endif
 #define WAN_DNS_STAMP WORK "/wan_dns"
+#define IPSET_STAMP WORK "/ipset_stamp"
+#define WAIT_COUNT WORK "/wait-count"
+#ifndef SB_IPSET_CONF
+#define SB_IPSET_CONF "/var/run/bt10-singbox/ipset.conf"
+#endif
+#define BT10_IPSET_CONF_MAX 131072
+#ifndef BT10_PROC_ROOT
+#define BT10_PROC_ROOT "/proc"
+#endif
+#ifndef BT10_PROC_NET_UDP
+#define BT10_PROC_NET_UDP BT10_PROC_ROOT "/net/udp"
+#endif
+#ifndef BT10_AGH_WAIT_MS
+#define BT10_AGH_WAIT_MS 12000ULL
+#endif
+#ifndef BT10_AGH_PXDOM_WAIT_MS
+#define BT10_AGH_PXDOM_WAIT_MS 15000ULL
+#endif
+#ifndef BT10_AGH_WATCHDOG_GRACE
+#define BT10_AGH_WATCHDOG_GRACE 3
+#endif
+#if !defined(__RC_H__) && !defined(bt10_singbox_pxdom_active)
+static int bt10_singbox_pxdom_active(void) { return 0; }
+#endif
+#if !defined(__RC_H__) && !defined(bt10_singbox_pxdom_clear_degraded)
+static void bt10_singbox_pxdom_clear_degraded(void) {}
+#endif
+#if !defined(__RC_H__) && !defined(bt10_singbox_fallback_tproxy_if_pxdom)
+static void bt10_singbox_fallback_tproxy_if_pxdom(void) {}
+#endif
+
+#ifndef bt10_adguard_dns_listening
+static int bt10_agh_pid_has_socket(const char *pid_str, unsigned long inode)
+{
+	char dir[256], path[300];
+	struct dirent *e;
+	struct stat st;
+	DIR *dp;
+	int found = 0;
+
+	if (snprintf(dir, sizeof(dir), "%s/%s/fd", BT10_PROC_ROOT, pid_str) >= (int)sizeof(dir))
+		return 0;
+	dp = opendir(dir);
+	if (!dp)
+		return 0;
+	while ((e = readdir(dp)) != NULL) {
+		if (e->d_name[0] < '0' || e->d_name[0] > '9')
+			continue;
+		if (snprintf(path, sizeof(path), "%s/%.20s", dir, e->d_name) >= (int)sizeof(path))
+			continue;
+		if (!stat(path, &st) && S_ISSOCK(st.st_mode) && (unsigned long)st.st_ino == inode) {
+			found = 1;
+			break;
+		}
+	}
+	closedir(dp);
+	return found;
+}
+
+static int bt10_agh_owns_socket(unsigned long inode)
+{
+	DIR *dp;
+	struct dirent *e;
+	int found = 0;
+
+	if (inode == 0UL)
+		return 0;
+	dp = opendir(BT10_PROC_ROOT);
+	if (!dp)
+		return 0;
+	while ((e = readdir(dp)) != NULL) {
+		char path[256], comm[32];
+		FILE *fp;
+		size_t len;
+
+		if (e->d_name[0] < '1' || e->d_name[0] > '9' ||
+		    strspn(e->d_name, "0123456789") != strlen(e->d_name))
+			continue;
+		if (snprintf(path, sizeof(path), "%s/%s/comm", BT10_PROC_ROOT, e->d_name) >= (int)sizeof(path))
+			continue;
+		fp = fopen(path, "r");
+		if (!fp)
+			continue;
+		if (fgets(comm, sizeof(comm), fp)) {
+			len = strlen(comm);
+			while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r'))
+				comm[--len] = '\0';
+			if (!strcmp(comm, "AdGuardHome") && bt10_agh_pid_has_socket(e->d_name, inode))
+				found = 1;
+		}
+		fclose(fp);
+		if (found)
+			break;
+	}
+	closedir(dp);
+	return found;
+}
+
+int bt10_adguard_dns_listening(void)
+{
+	FILE *fp = fopen(BT10_PROC_NET_UDP, "r");
+	char line[512], addr[33];
+	unsigned port = 0, st = 0;
+	unsigned long inode = 0;
+	int found = 0;
+
+	if (!fp)
+		return 0;
+	while (fgets(line, sizeof(line), fp)) {
+		if (sscanf(line, "%*u: %32[0-9a-fA-F]:%x %*s %x %*s %*s %*s %*s %*s %lu",
+		           addr, &port, &st, &inode) == 4 &&
+		    port == 53U && st == 7U && inode > 0UL &&
+		    !strcasecmp(addr, "0100007F") &&
+		    bt10_agh_owns_socket(inode)) {
+			found = 1;
+			break;
+		}
+	}
+	fclose(fp);
+	return found;
+}
+#endif
+
+static int current_ipset_stamp(int proxy, char *out, size_t size)
+{
+	struct stat st;
+	unsigned char buf[1024];
+	uint64_t fnv = 14695981039346656037ULL;
+	ssize_t n, total = 0;
+	int fd;
+
+	if (out && size)
+		snprintf(out, size, "-");
+	if (!proxy || !bt10_singbox_pxdom_active())
+		return 0;
+	fd = open(SB_IPSET_CONF, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_size <= 0 || st.st_size > BT10_IPSET_CONF_MAX || (st.st_mode & 0077) != 0) {
+		close(fd);
+		return 0;
+	}
+	for (;;) {
+		ssize_t i;
+		n = read(fd, buf, sizeof(buf));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		total += n;
+		if (total > BT10_IPSET_CONF_MAX) {
+			close(fd);
+			return 0;
+		}
+		for (i = 0; i < n; ++i) {
+			fnv ^= (uint64_t)buf[i];
+			fnv *= 1099511628211ULL;
+		}
+	}
+	close(fd);
+	if (n < 0 || total != (ssize_t)st.st_size)
+		return 0;
+	if (out && size) {
+		snprintf(out, size, "1:%llu:%lld:%lld:%016llx",
+		         (unsigned long long)st.st_ino,
+		         (long long)st.st_mtime,
+		         (long long)st.st_size,
+		         (unsigned long long)fnv);
+	}
+	return 1;
+}
 
 static void current_wan_dns_str(const char *hosts, int proxy, char *out, size_t size)
 {
@@ -186,6 +363,25 @@ static int current_listeners(const char *hosts, int proxy)
 				match = 0;
 			free(want);
 		}
+	} else if (match && proxy) {
+		char *want = malloc(256);
+		if (!want) {
+			match = 0;
+		} else {
+			char *have = want + 128;
+			int pxdom = bt10_singbox_pxdom_active();
+			int active = current_ipset_stamp(1, want, 128);
+			int hlen = f_read_string(IPSET_STAMP, have, 128);
+			if (pxdom && !active) {
+				match = 0;
+			} else if (active) {
+				if (hlen <= 0 || strcmp(have, want) != 0)
+					match = 0;
+			} else if (hlen > 0 && strcmp(have, "-") != 0) {
+				match = 0;
+			}
+			free(want);
+		}
 	}
 	free(old);
 	return match;
@@ -199,8 +395,9 @@ static void note_clock_sync(void)
 		f_write_string(WORK "/clock-ready", "1", 0, 0600);
 }
 
-static int prepare_config_with_wan(const char *hosts, int proxy,
-                                   char *wan_stamp, size_t wan_stamp_size)
+static int prepare_config_full(const char *hosts, int proxy,
+                               char *wan_stamp, size_t wan_stamp_size,
+                               char *ipset_stamp, size_t ipset_stamp_size)
 {
 	static const char key[] = "  bind_hosts: [127.0.0.1]";
 	struct {
@@ -210,6 +407,7 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 		char hash[61];
 		char account[96];
 		char old[96];
+		char ipset_local[128];
 		struct bt10_wan_dns_ctx wan_ctx;
 		struct bt10_wan_dns_list wan_list;
 	} *w = NULL;
@@ -219,10 +417,13 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 	FILE *fp = NULL;
 	int len, ok = 1, in_dns = 0, in_ecs = 0;
 	int saw_opt = 0, saw_mode = 0, saw_ecs = 0, saw_ecs_custom = 0;
+	int use_ipset = 0, wrote_ipset = 0;
 	int last_had_nl = 1, rc = -1;
 
 	if (wan_stamp && wan_stamp_size)
 		snprintf(wan_stamp, wan_stamp_size, "-");
+	if (ipset_stamp && ipset_stamp_size)
+		snprintf(ipset_stamp, ipset_stamp_size, "-");
 	if ((mkdir(WORK, 0700) && errno != EEXIST) || lstat(WORK, &st) ||
 	    !S_ISDIR(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0077))
 		return -1;
@@ -230,6 +431,16 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 	w = calloc(1, sizeof(*w));
 	if (!w)
 		return -1;
+	{
+		int pxdom_active = (proxy && bt10_singbox_pxdom_active());
+		use_ipset = current_ipset_stamp(proxy, w->ipset_local, sizeof(w->ipset_local));
+		/* Fail closed if pxdom is active in kernel/SB_STATE but ipset.conf is
+		 * missing, unreadable, empty, or oversized so caller triggers full TPROXY. */
+		if (pxdom_active && !use_ipset)
+			goto out;
+	}
+	if (ipset_stamp && ipset_stamp_size)
+		snprintf(ipset_stamp, ipset_stamp_size, "%s", w->ipset_local);
 	/* Read credentials into heap buffer w->record with identical checks to
 	 * agh_credentials_read() so start_bt10_adguard stays well under 512B stack
 	 * with zero indexed stack stores. */
@@ -337,9 +548,9 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 				in_dns = 1;
 			} else {
 				if (in_dns) {
-					if (!last_had_nl && (!saw_opt || !saw_mode || !saw_ecs) && fputc('\n', fp) == EOF)
+					if (!last_had_nl && (!saw_opt || !saw_mode || !saw_ecs || (use_ipset && !wrote_ipset)) && fputc('\n', fp) == EOF)
 						ok = 0;
-					if (ok && !saw_mode && fputs("  upstream_mode: parallel\n", fp) == EOF)
+					if (ok && !saw_mode && fputs(proxy ? "  upstream_mode: load_balance\n" : "  upstream_mode: parallel\n", fp) == EOF)
 						ok = 0;
 					if (ok && !saw_opt && fputs("  cache_optimistic: true\n", fp) == EOF)
 						ok = 0;
@@ -348,7 +559,10 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 					            ? "  edns_client_subnet:\n    enabled: false\n    use_custom: false\n"
 					            : "  edns_client_subnet:\n    enabled: true\n") < 0)
 						ok = 0;
-					saw_mode = saw_opt = saw_ecs = 1;
+					if (ok && use_ipset && !wrote_ipset &&
+					    fprintf(fp, "  ipset_file: %s\n", SB_IPSET_CONF) < 0)
+						ok = 0;
+					saw_mode = saw_opt = saw_ecs = wrote_ipset = 1;
 				}
 				in_dns = 0;
 			}
@@ -394,10 +608,15 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 				           (has_nl && fputc('\n', fp) == EOF)))
 					ok = 0;
 			} else if (in_dns && llen >= 16 && strncmp(p, "  upstream_mode:", 16) == 0) {
-				if (fputs("  upstream_mode: parallel", fp) == EOF ||
+				if (fputs(proxy ? "  upstream_mode: load_balance" : "  upstream_mode: parallel", fp) == EOF ||
 				    (has_nl && fputc('\n', fp) == EOF))
 					ok = 0;
 				saw_mode = 1;
+			} else if (in_dns && llen >= 13 && strncmp(p, "  ipset_file:", 13) == 0) {
+				/* Managed dynamically at end of dns: section only when pxdom is active. */
+				last_had_nl = 1;
+				p = nl ? (nl + 1) : (p + llen);
+				continue;
 			} else if (in_dns && llen >= 21 && strncmp(p, "  edns_client_subnet:", 21) == 0) {
 				in_ecs = 1;
 				saw_ecs = 1;
@@ -460,9 +679,9 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 		last_had_nl = 1;
 	}
 	if (ok && in_dns) {
-		if (!last_had_nl && (!saw_opt || !saw_mode || !saw_ecs) && fputc('\n', fp) == EOF)
+		if (!last_had_nl && (!saw_opt || !saw_mode || !saw_ecs || (use_ipset && !wrote_ipset)) && fputc('\n', fp) == EOF)
 			ok = 0;
-		if (ok && !saw_mode && fputs("  upstream_mode: parallel\n", fp) == EOF)
+		if (ok && !saw_mode && fputs(proxy ? "  upstream_mode: load_balance\n" : "  upstream_mode: parallel\n", fp) == EOF)
 			ok = 0;
 		if (ok && !saw_opt && fputs("  cache_optimistic: true\n", fp) == EOF)
 			ok = 0;
@@ -470,6 +689,9 @@ static int prepare_config_with_wan(const char *hosts, int proxy,
 		    fprintf(fp, proxy
 		            ? "  edns_client_subnet:\n    enabled: false\n    use_custom: false\n"
 		            : "  edns_client_subnet:\n    enabled: true\n") < 0)
+			ok = 0;
+		if (ok && use_ipset && !wrote_ipset &&
+		    fprintf(fp, "  ipset_file: %s\n", SB_IPSET_CONF) < 0)
 			ok = 0;
 	}
 	if (!ok || ferror(fp) || fflush(fp) != 0)
@@ -491,15 +713,23 @@ out:
 	return rc;
 }
 
+static int prepare_config_with_wan(const char *hosts, int proxy,
+                                   char *wan_stamp, size_t wan_stamp_size)
+{
+	return prepare_config_full(hosts, proxy, wan_stamp, wan_stamp_size, NULL, 0);
+}
+
 static int __attribute__((unused)) prepare_config(const char *hosts, int proxy)
 {
-	return prepare_config_with_wan(hosts, proxy, NULL, 0);
+	return prepare_config_full(hosts, proxy, NULL, 0, NULL, 0);
 }
 
 void stop_bt10_adguard(void)
 {
 	unlink(BINDINGS);
 	unlink(WAN_DNS_STAMP);
+	unlink(IPSET_STAMP);
+	unlink(WAIT_COUNT);
 	if (pids("AdGuardHome"))
 		killall_tk("AdGuardHome");
 }
@@ -537,6 +767,21 @@ int bt10_adguard_exec(void)
 	    setenv("GOMAXPROCS", "2", 1) ||
 	    setenv("GOMEMLIMIT", "192MiB", 1))
 		return 1;
+#ifdef __linux__
+	{
+		/* Pin AdGuardHome to CPU0 + CPU2 (0x5), orthogonal to sing-box CPU1 + CPU3 (0xA). */
+		cpu_set_t mask;
+		CPU_ZERO(&mask);
+		CPU_SET(0, &mask);
+		CPU_SET(2, &mask);
+		(void)sched_setaffinity(0, sizeof(mask), &mask);
+	}
+#endif
+	{
+		struct rlimit rl = { 4096, 4096 };
+		(void)setrlimit(RLIMIT_NOFILE, &rl);
+	}
+	(void)setpriority(PRIO_PROCESS, 0, 2);
 	if (setgid(BT10_AGH_GID) == 0)
 		execl("/usr/sbin/AdGuardHome", "AdGuardHome", "-c", CONFIG, "-w", WORK,
 		      "--no-check-update", (char *)NULL);
@@ -548,8 +793,9 @@ void start_bt10_adguard(void)
 {
 	static char *argv[] = { "/sbin/rc", "--bt10-adguard", NULL };
 	pid_t pid = 0;
-	char *state = NULL, *hosts, *wan_stamp = NULL;
-	int proxy, iter, alive = 0;
+	char *state = NULL, *hosts, *wan_stamp = NULL, *ipset_stamp = NULL;
+	const char *fail_reason = "setup error";
+	int proxy, pxdom, iter, alive = 0;
 	uint64_t deadline;
 
 	if (!bt10_adguard_enabled())
@@ -559,31 +805,39 @@ void start_bt10_adguard(void)
 	 * upstream sockets. Wait for all owned loopback forwards. */
 	if (proxy<0 || (proxy && !bt10_singbox_dns_ready())) {
 		stop_bt10_adguard();
+		bt10_singbox_fallback_tproxy_if_pxdom();
 		return;
 	}
-	state = malloc(4097 + 192);
+	state = malloc(4097 + 192 + 128);
 	if (!state)
 		goto error;
 	hosts = state + 1;
 	wan_stamp = state + 4097;
+	ipset_stamp = state + 4097 + 192;
 	state[0]=proxy ? 'P' : 'D';
 	if (listeners(hosts, 4096) < 0)
 		goto error;
-	if (pids("AdGuardHome") && current_listeners(hosts,proxy)) {
+	if (pids("AdGuardHome") && bt10_adguard_dns_listening() && current_listeners(hosts,proxy)) {
 		free(state);
+		unlink(WAIT_COUNT);
+		if (proxy && bt10_singbox_pxdom_active())
+			bt10_singbox_pxdom_clear_degraded();
 		return;
 	}
 	stop_bt10_adguard();
-	if (prepare_config_with_wan(hosts, proxy, wan_stamp, 192) || proxy!=sb_dns_mode() ||
+	pxdom = (proxy && bt10_singbox_pxdom_active());
+	if (prepare_config_full(hosts, proxy, wan_stamp, 192, ipset_stamp, 128) || proxy!=sb_dns_mode() ||
 	    rename(CONFIG ".new", CONFIG) ||
 	    f_write_string(BINDINGS, state, 0, 0600) < 0 ||
 	    f_write_string(WAN_DNS_STAMP, wan_stamp, 0, 0600) < 0 ||
+	    f_write_string(IPSET_STAMP, ipset_stamp, 0, 0600) < 0 ||
 	    _eval(argv, NULL, 0, &pid))
 		goto error;
-	/* Bounded 2.0s monotonic wait for launcher exec -> AdGuardHome. */
-	deadline = bt10_mono_ms() + 2000ULL;
-	for (iter = 0; iter < 500; ++iter) {
-		if (pids("AdGuardHome")) {
+	/* Bounded monotonic wait for launcher exec -> AdGuardHome -> 127.0.0.1:53
+	 * listening (guarantees newIpsetHandler() completed without async crash). */
+	deadline = bt10_mono_ms() + (pxdom ? BT10_AGH_PXDOM_WAIT_MS : BT10_AGH_WAIT_MS);
+	for (iter = 0; iter < 2000; ++iter) {
+		if (pids("AdGuardHome") && bt10_adguard_dns_listening()) {
 			alive = 1;
 			break;
 		}
@@ -595,10 +849,11 @@ void start_bt10_adguard(void)
 			} while (wr < 0 && errno == EINTR);
 			if (wr == pid || (wr < 0 && errno == ECHILD)) {
 				pid = 0;
-				if (pids("AdGuardHome")) {
+				if (pids("AdGuardHome") && bt10_adguard_dns_listening()) {
 					alive = 1;
 					break;
 				}
+				fail_reason = "child exited before listening on 127.0.0.1:53";
 				goto error;
 			}
 		}
@@ -606,9 +861,10 @@ void start_bt10_adguard(void)
 			break;
 		bt10_sleep_ms(20);
 	}
-	if (!alive && pids("AdGuardHome"))
+	if (!alive && pids("AdGuardHome") && bt10_adguard_dns_listening())
 		alive = 1;
 	if (!alive) {
+		fail_reason = "timeout waiting for 127.0.0.1:53";
 		if (pid > 1) {
 			pid_t wr;
 			do {
@@ -617,6 +873,7 @@ void start_bt10_adguard(void)
 			} while (wr < 0 && errno == EINTR);
 			if (wr == pid || (wr < 0 && errno == ECHILD)) {
 				pid = 0;
+				fail_reason = "child exited before listening on 127.0.0.1:53";
 			} else if (wr == 0) {
 				uint64_t grace_deadline;
 				kill(pid, SIGTERM);
@@ -653,12 +910,16 @@ void start_bt10_adguard(void)
 		goto error;
 	}
 	free(state);
+	unlink(WAIT_COUNT);
+	if (proxy && pxdom && bt10_singbox_pxdom_active())
+		bt10_singbox_pxdom_clear_degraded();
 	return;
 error:
 	unlink(CONFIG ".new");
 	free(state);
 	stop_bt10_adguard();
-	syslog(LOG_ERR, "AdGuard Home failed to start. DNS remains local.");
+	bt10_singbox_fallback_tproxy_if_pxdom();
+	syslog(LOG_ERR, "AdGuard Home failed to start (%s). DNS remains local.", fail_reason);
 }
 
 static int bt10_dns_rc_busy(void)
@@ -668,25 +929,47 @@ static int bt10_dns_rc_busy(void)
 	return svc && *svc &&
 	       (strstr(svc, "singbox") != NULL ||
 	        strstr(svc, "sbcore") != NULL ||
-	        strstr(svc, "adguardhome") != NULL);
+	        strstr(svc, "adguardhome") != NULL ||
+	        strstr(svc, "dnsmasq") != NULL);
 }
 
-/* The watchdog also notices IPv6 prefix or guest network changes. */
+/* The watchdog also notices IPv6 prefix or guest network changes.
+ * Never mutate iptables/ipset/SB_STATE from watchdog; delegate to PID 1. */
 void check_bt10_adguard(void)
 {
 	char *hosts;
 	if (!bt10_adguard_enabled() || f_exists("/tmp/reboot")) return;
 	if (bt10_dns_rc_busy()) return;
 	int proxy=sb_dns_mode(), live=pids("AdGuardHome");
+	int listening=live && bt10_adguard_dns_listening();
 	if (live) note_clock_sync();
 	if (proxy<0 || (proxy && !bt10_singbox_dns_ready())) {
-		if (live) notify_rc("start_adguardhome"); /* Recheck at dispatch. */
+		unlink(WAIT_COUNT);
+		if (live || bt10_singbox_pxdom_active())
+			notify_rc("start_adguardhome"); /* Recheck & fallback in PID 1. */
 		return;
 	}
-	if (!live) {
+	if (!listening) {
+		if (live) {
+			char wbuf[16];
+			int count = 0;
+			if (f_read_string(WAIT_COUNT, wbuf, sizeof(wbuf)) > 0) {
+				int v = atoi(wbuf);
+				if (v > 0 && v < 100)
+					count = v;
+			}
+			count++;
+			if (count <= BT10_AGH_WATCHDOG_GRACE) {
+				snprintf(wbuf, sizeof(wbuf), "%d", count);
+				(void)f_write_string(WAIT_COUNT, wbuf, 0, 0600);
+				return;
+			}
+		}
+		unlink(WAIT_COUNT);
 		notify_rc("start_adguardhome");
 		return;
 	}
+	unlink(WAIT_COUNT);
 	hosts = malloc(4096);
 	if (!hosts)
 		return;

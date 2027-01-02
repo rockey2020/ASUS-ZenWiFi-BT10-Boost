@@ -4,7 +4,7 @@
 
 ## 默认配置与升级
 
-`asus-2026.23` 默认锁定 **纯净双链 `6 GHz（320 MHz PSC）+ 5 GHz（160 MHz）` Wi-Fi 7 MLO 回程**，并默认开启两个独立回程开关：主路由的 `smarthaul_enable=1` 控制 MLO 业务调度，每台设备上的 `bt10_bh_qos=1` 控制本机无线回程发送队列的双向自适应整形。旧键 `smart_haul_enable` 不决定调度状态。
+`asus-2027.1` 默认锁定 **纯净双链 `6 GHz（320 MHz PSC）+ 5 GHz（160 MHz）` Wi-Fi 7 MLO 回程**，并默认开启两个独立回程开关：主路由的 `smarthaul_enable=1` 控制 MLO 业务调度，每台设备上的 `bt10_bh_qos=1` 控制本机无线回程发送队列的双向自适应整形。旧键 `smart_haul_enable` 不决定调度状态。
 
 - **双链 MLO 与防影子 `wds2.0.1`。** [MLO 机型配置](../asuswrt/release/src/router/shared/wlif_utils_ax.c)默认将 BT10 设为 `wl_mlo_config="0 1 -1 -1"`（`wl0` 6 GHz + `wl1` 5 GHz 专跑 MLO 回程，`mlo_bh_band=18`、`mld0_numlinks=2`），`wl2` 2.4 GHz（20 MHz）专供客户端与 IoT，不参与 MLO 回程。保留配置升级时，`bt10_converge_mlo_config()` 自动将旧三链 `"0 1 2 -1"` 收敛为双链并清理 `wl2_mld_unit` 与 `mlo_aap2`。
 - **RE 内存态回程策略收敛。** 在子节点（`re_mode=1`）上，`bt10_converge_bh_sta_policy()` 在启动和无线重配的 10 处调用点（`rc/` 9 处 + `shared/wlif_utils_ax.c` 1 处）以纯内存态运行（不调用 `nvram_commit()`）：将 `wl2` 的 `sta_priority` `used` 位置 `0`、从 `dpsr_wpasupp_ifnames` 剔除 `wl2` 并设 `wl2_ap_scan=0`，根除闭源回程服务在 2.4 GHz 上拉起影子非 MLO `wds2.0.1` 的现象，也随之消除由影子接口触发的 `dhd_pktfwd` 无效单元日志（冻结驱动源码 `dhd_pktfwd.c` 保持零改动）。
@@ -12,17 +12,17 @@
 
 **请升级每一跳的两端，并先升子节点（RE）再升主路由（CAP）。** 节点负责向上级发送的上行，主路由或中继节点负责向直连子节点发送的下行。只升级一端时，另一端沿用旧固件行为。
 
-| 升级到 `asus-2026.23` 的方式 | MLO 回程与无线配置 | 主路由调度 / 各设备自动整形 |
+| 升级到 `asus-2027.1` 的方式 | MLO 回程与无线配置 | 主路由调度 / 各设备自动整形 |
 | --- | --- | --- |
 | 新装或恢复出厂 | 默认 `6G + 5G` 纯净双链与全频段低延迟无线参数 | 均开启 |
-| 从 `asus-2026.5` 至 `asus-2026.10` 保留配置 | 自动收敛为 `6G + 5G` 双链（除非设 `bt10_mlo_2g_bh=1`）；首次执行 `bt10_wireless_profile="2026.20"` 一次性无线收敛 | 保留已有开关（缺失时补为开启） |
+| 从 `asus-2026.5` 至 `asus-2026.25` 保留配置 | 自动收敛为 `6G + 5G` 双链（除非设 `bt10_mlo_2g_bh=1`）；首次执行 `bt10_wireless_profile="2026.20"` 一次性无线收敛 | 保留已有开关（缺失时补为开启） |
 | 从 `asus-2026.4` 或更早版本保留配置 | 同上；若升级后 Smart Haul 仍为只读，在 **AiMesh → 选择节点 → 网络 → 无线回程监控** 选 **全局启用调度** | 缺失时补为开启，已有自定义开关保留 |
 
 保留配置升级不重写原有固定信道、带宽和全局 QoS。收集诊断无需开启调度或整形开关，关闭后相关运行数据会标记缺失或停用。
 
 ### 接入侧变化
 
-`asus-2026.23` 对三频接入参数采用统一的通用全兼容低延迟基线（由 `bt10_converge_wireless_profile()` 在 `start_lan()` 首次 `wlconf` 前一次性收敛，写入版本标记 `bt10_wireless_profile="2026.20"`，之后不再覆写用户手动修改）：
+`asus-2027.1` 对三频接入参数采用统一的通用全兼容低延迟基线（由 `bt10_converge_wireless_profile()` 在 `start_lan()` 首次 `wlconf` 前一次性收敛，写入版本标记 `bt10_wireless_profile="2026.20"`，之后不再覆写用户手动修改）：
 
 | 频段 | 默认参数 | 说明 |
 | --- | --- | --- |
@@ -48,29 +48,30 @@
 
 此外，出厂默认配置（[shared/defaults.c](../asuswrt/release/src/router/shared/defaults.c)）为 `6/5 GHz` 设定 `wl0_acs_ci_scan_timer=20` 与 `wl1_acs_ci_scan_timer=20`（不经 `bt10_acsd_guard()` 运行期覆写）。
 
-### 4 核无冲突亲和与加权 CFS 调度
+### 4 核硬隔离亲和与加权 CFS 调度
 
-BT10 采用 4 核 BCM6766。`wlinc.sh` 与 `rc/lan.c` 建立固定无冲突核隔离与加权调度策略，避免以太网、单频射频中断与高负载实时线程互相抢占或触发内核 `sched_rt` 限流：
+BT10 采用 4 核 BCM6766。`wlinc.sh`、`rc/lan.c`、`rc/bt10_singbox.c`、`rc/bt10_server.h` 与 `rc/bt10_adguard.c` 建立固定无冲突硬隔离核分布与加权 CFS 调度策略，避免以太网、单频射频中断与高负载代理/DNS 进程互相抢占或触发内核 `sched_rt` 限流：
 
-| CPU 核心 | 绑定职责 |
+| CPU 核心 | 绑定职责与用户态隔离 |
 | --- | --- |
-| `CPU0` | 以太网（ENET）、`xbow_*_stq` 与系统控制，**0 个 Wi-Fi IRQ** |
-| `CPU1` | `wl0`（6 GHz）与 `crossbow_socket[0]` |
-| `CPU2` | `wl1`（5 GHz）、`crossbow_socket[1]` 与 `xbow_wlan_1_fwq`（不溢出至 CPU1；`sing-box` 进程通过掩码 `0xB` 避开此核） |
-| `CPU3` | `wl2`（2.4 GHz）与 `crossbow_socket[2..4]` |
+| `CPU0` | 以太网（ENET）、`xbow_*_stq`、系统控制与 `AdGuardHome`（掩码 `0x5`），**0 个 Wi-Fi IRQ**，客户端/服务端 `sing-box` 严格禁入 |
+| `CPU1` | `wl0`（6 GHz）、`crossbow_socket[0]` 与客户端 `sing-box`（掩码 `0xA`） |
+| `CPU2` | `wl1`（5 GHz）、`crossbow_socket[1]`、`xbow_wlan_1_fwq` 与 `AdGuardHome`（掩码 `0x5`；不溢出至 CPU1；客户端/服务端 `sing-box` 严格避开此核） |
+| `CPU3` | `wl2`（2.4 GHz）、`crossbow_socket[2..4]`、客户端 `sing-box`（掩码 `0xA`）与回家服务端 `sing-box`（掩码 `0x8`） |
 
-- **6 档 `SCHED_OTHER` 加权 CFS。** 冻结源码 `rc/init.c` 在启动阶段仍会执行 `rtpolicy auto ALL`；`rc/services.c`（`start_services()` 顶部）、`rc/lan.c` 的 5 个钩子与 `start_bt10_singbox()` 随后立即调用 `bt10_tune_rt_threads()`（结合 `wlinc.sh` 的 `bt10_set_cfs_nice`），将白名单关键线程与 BT10 转发/轮询守护进程统一收敛为加权 CFS（严禁触碰 `migration/*`、`irq/*`、`button`、`bcmsw_recycle`、`AdGuardHome` 与 `dhd*_dpc`），消除高吞吐下的 `RT throttling`：
+- **6 档 `SCHED_OTHER` 加权 CFS。** 冻结源码 `rc/init.c` 在启动阶段仍会执行 `rtpolicy auto ALL`；`rc/services.c`（`start_services()` 顶部）、`rc/lan.c` 的 5 个钩子与 `start_bt10_singbox()` 随后立即调用 `bt10_tune_rt_threads()`（结合 `wlinc.sh` 的 `bt10_set_cfs_nice`），将白名单关键线程与用户态代理进程收敛为加权 CFS（严禁触碰 `migration/*`、`irq/*`、`button`、`bcmsw_recycle`、`AdGuardHome`、`dhd*_dpc`、`bt10-bhd` 与 `smarthaul`），消除高吞吐下的 `RT throttling` 与控制面饥饿：
   - `nice -15`：`ksoftirqd/*`、`skb_free_task`
   - `nice -14`：`bcmsw_rx`
   - `nice -12`：`wl*-kthrd`、`xbow_wlan_*_fwq`、`xbow_gdx_fwq`、`bcm_tcp_task`、`sw_gso_*`
-  - `nice -10`：`wl*-scheduler`、`xbow_wlan_*_stq`、`xbow_gdx_stq`、`bpm_monitor`、`dhd_rxf`、`dhd*_rxf`、`sing-box`（客户端在 `sb_launch()` 启动时即设 `nice -10`，`rc/lan.c` 的 `bt10_tune_rt_threads()` 按进程名 `comm == "sing-box"` 统一设 `nice -10`，运行中的回家服务端 `sing-box` 在调度收敛时亦会同步生效；仅 CFS，永不提为 RT，严格低于软中断与无线主线程）
+  - `nice -10`：`wl*-scheduler`、`xbow_wlan_*_stq`、`xbow_gdx_stq`、`bpm_monitor`、`dhd_rxf`、`dhd*_rxf`
   - `nice -5`：`wl*-avs`、`mcpd`
-  - `nice +5`：后台轮询与统计守护进程 `bt10-bhd`、`smarthaul`（`bt10-bhd` 启动时亦自设 `setpriority(PRIO_PROCESS, 0, 5)`）
-- **网络栈队列、软中断预算与低时延 sysctl。** 全接口强制 `rps_cpus=0` 避免跨核 IPI 抖动；保持 `sched_rt_period_us=1000000`、`sched_rt_runtime_us=950000`；`netdev_budget=600`、`netdev_budget_usecs=4000`、`netdev_max_backlog=4096`；保持内核/驱动原生 `txqlen=1000` 与 `default_qdisc=fq`。CAP 与 RE 双端在 `start_lan()` 中由 `bt10_tier0_tune_lowjitter()` 写入 7 项低时延参数（`tcp_autocorking=0`、`tcp_notsent_lowat=131072`、`tcp_slow_start_after_idle=0`、`tcp_thin_linear_timeouts=1`、`rmem_max=2097152`、`wmem_max=2097152`、`rmem_default=1048576`）。
+  - `nice +2`：`sing-box`（客户端 `sb_launch()` 与服务端 `srv_launch()` 启动自设 `nice +2`，`bt10_tune_rt_threads()` 同步收敛 `comm == "sing-box"` 为 `nice +2`，严格低于内核、无线与标准 `nice 0` 控制面守护进程）；`AdGuardHome` 在 `bt10_adguard_exec()` 启动时自设 `nice +2`（`0x5` / `GOMAXPROCS=2` / `GOMEMLIMIT=192MiB` / `RLIMIT_NOFILE=4096`）
+  - 标准 `nice 0`：`bt10-bhd`、`smarthaul` 及系统常规控制面进程（不再降级为 `nice +5`）
+- **网络栈队列、软中断预算与低时延 sysctl。** 全接口强制 `rps_cpus=0` 避免跨核 IPI 抖动；保持 `sched_rt_period_us=1000000`、`sched_rt_runtime_us=950000`；`netdev_budget=600`、`netdev_budget_usecs=4000`、`netdev_max_backlog=4096`；保持内核/驱动原生 `txqlen=1000` 与 `default_qdisc=fq`。CAP 与 RE 双端在 `start_lan()` 中由 `bt10_tier0_tune_lowjitter()` 写入 8 项低时延参数（`tcp_notsent_lowat=131072`、`tcp_slow_start_after_idle=0`、`tcp_thin_linear_timeouts=1`、`tcp_mtu_probing=1`、`rmem_max=wmem_max=4194304`、`tcp_rmem="4096 131072 4194304"`、`tcp_wmem="4096 65536 4194304"`；不覆写 `rmem_default`、`tcp_autocorking` 或 `tcp_fastopen`）。
 
 ## 业务覆盖和故障恢复
 
-主路由的 [Smart Haul](../asuswrt/release/src/router/rc/smarthaul.c) 使用单线程事件循环处理 AiMesh 节点事件和周期采样（CFS `nice +5`），空闲状态（连续 3 轮双向吞吐低于 `2,000 kbit/s`）下自动进入 **24 秒** `wl_ioctl` 智能退避以降低射频驱动锁竞争。不开启主动调度时，加入节点不会触发新限制。调度仅作用于已验证的 MLO 无线回程。
+主路由的 [Smart Haul](../asuswrt/release/src/router/rc/smarthaul.c) 使用单线程事件循环处理 AiMesh 节点事件和周期采样（标准 `nice 0`），空闲状态（连续 3 轮双向吞吐低于 `2,000 kbit/s`）下自动进入 **24 秒** `wl_ioctl` 智能退避以降低射频驱动锁竞争。不开启主动调度时，加入节点不会触发新限制。调度仅作用于已验证的 MLO 无线回程。
 
 - 调度器与整形器共用[同一套 MLO 身份检查](../asuswrt/release/src/router/rc/bt10_mlo.h)，严格区分本地记录位置、无线单元、BSS 与 Link ID，依据物理接口与本机 MLD 交叉核实，普通客户端不会按信号强度或关联列表顺序被误选为节点。
 - 首次 SCB 读回正确对端时直接使用；其余情况在同组接口上复查 MLD 并核实站点地址。若返回本机、外部地址或活动位图互相冲突，即使另一次查询成功，也拒绝控制。
@@ -80,16 +81,21 @@ BT10 采用 4 核 BCM6766。`wlinc.sh` 与 `rc/lan.c` 建立固定无冲突核�
 
 ## 在管理页定位问题
 
-在主路由打开 **AiMesh → 选择节点 → 网络 → 无线回程监控**，页面由 [aimesh_topology.html](../asuswrt/release/src/router/www/aimesh/aimesh_topology.html)（由 `AiMesh.asp` 动态载入）渲染紧凑摘要卡片，并提供 **查看回程详情（Backhaul Details）** 独立弹窗（支持 `ESC` 关闭且不破坏页面滚动条），可一键跳转至 `/Main_WirelessDiag_Content.asp?noWrapper#node=<MAC>` 预选当前节点。
+在主路由打开 **AiMesh → 选择节点 → 网络 → 无线回程监控**，页面由 [aimesh_topology.html](../asuswrt/release/src/router/www/aimesh/aimesh_topology.html)（由 `AiMesh.asp` 动态载入）渲染紧凑摘要卡片，并提供新版商业级三层无滚动条 **查看回程详情（Backhaul Details）** 独立弹窗（桌面折叠态实测 `980 × 598`，零内部滚动条，支持 `ESC` 关闭且不破坏页面滚动条）：
 
-**区分关联与活动链路**　“主接口 MSI 关联报告”是驱动原始报告，“本机链路 / 核实关联 / 核实活动”依次表示本机 Link ID、已与该节点建立关联的链路及当前活动链路。在默认纯净双链下，正常应显示 `6G + 5G` 对应 `assoc=0x03` / `active=0x03`（`0x07` 仅在手动开启三链逃生开关时出现）。弹窗逐频段卡片明确标注 `6G` / `5G` / `2.4G` 频段、Link ID、BSS、上下行 TID、RSSI、信道与带宽、MCS/NSS/GI 及采样窗口单播增量。`no_scb` 表示未取得组级统计，仍可显示独立核实的逐链站表；缺测显示 `—`，不按零处理。
+- **第一层（顶栏与 MLO 健康总览）**：展示节点名、状态标签、右上角 **无线诊断导出** 快捷入口（跳转至 `/Main_WirelessDiag_Content.asp?noWrapper#node=<MAC>` 预选当前节点）、Smart Haul 开关与 4 项核心 KPI，彻底消除旧版“无法证实/业务样本不足”等误导性假故障文案。
+- **第二层（双/三频并排进度条卡片）**：并排展示 `6G` / `5G` / `2.4G` 逐链信号强度、信道与带宽、PHY 协商速率（MCS/NSS/GI）、空口占用及采样窗口单播增量。
+- **第三层（底部可折叠 4-Tab 底层协议与工程诊断参数抽屉）**：默认折叠以保持清爽视野，展开后分为 **MLO 身份与位图**、**逐链协议与计数**、**下行队列详情**、**指标口径说明** 四个页签，100% 保留完整排障字段并在 4 秒轮询期间保持展开与页签状态。
+- **去重 120 秒短测入口**：`asus-2027.1` 已移除弹窗底部与 **无线诊断** 页重复的 120 秒短测栏（弹窗期间 `0` 次 `/bt10_probe.cgi` 请求）；需要执行 120 秒接入与回程同步短测时，请点击弹窗右上角或侧边栏 **无线诊断导出** 进入 **网络工具 → 无线诊断** 统一运行。
 
-**当前 RTT 与 120 秒同步短测**　后台约每 2 秒探测一次，显示当前值与近 30 秒线性插值 P95（至少 5 个有效样本）。按 **开始 120 秒短测** 后，主路由向同私有 IPv4 子网内的所选节点发 120 次 1 Hz ICMP（[bt10-probe](../asuswrt/release/src/router/rc/bt10_probe.c) 使用异步 ping 并以 `fork()+pipe2` 子进程隔离 STA ioctl，避免驱动 D-state 阻塞发包节拍）；若在直连主路由的无线终端发起，会同步向该终端发包并记录省电状态切换次数（`ps_transition`）、有效取样最长耗时（`ps_max_us`，UI 显示为“状态取样至发送最长间隔”，有效显示值域 `[1, 30000000]` μs）以及仅终端、仅节点、双方均超 50 ms 的统计。短测记录超过 15 分钟标为过期。
+**区分关联与活动链路**　在工程抽屉的“MLO 身份与位图”中，“主接口 MSI 关联报告”是驱动原始报告，“本机链路 / 核实关联 / 核实活动”依次表示本机 Link ID、已与该节点建立关联的链路及当前活动链路。在默认纯净双链下，正常应显示 `6G + 5G` 对应 `assoc=0x03` / `active=0x03`（`0x07` 仅在手动开启三链逃生开关时出现）。`no_scb` 表示未取得组级统计，仍可显示独立核实的逐链站表；缺测显示 `—`，不按零处理。
+
+**当前 RTT 与 120 秒同步短测**　后台约每 2 秒探测一次，显示当前值与近 30 秒线性插值 P95（至少 5 个有效样本）。在 **网络工具 → 无线诊断** 执行 120 秒短测时，主路由向同私有 IPv4 子网内的所选节点发 120 次 1 Hz ICMP（[bt10-probe](../asuswrt/release/src/router/rc/bt10_probe.c) 使用异步 ping 并以 `fork()+pipe2` 子进程隔离 STA ioctl，避免驱动 D-state 阻塞发包节拍）；若在直连主路由的无线终端发起，会同步向该终端发包并记录省电状态切换次数（`ps_transition`）、有效取样最长耗时（`ps_max_us`，有效显示值域 `[1, 30000000]` μs）以及仅终端、仅节点、双方均超 50 ms 的统计。短测记录超过 15 分钟标为过期。
 
 | 现象 | 怎样核对 |
 | --- | --- |
 | 核实关联与活动均为 `0x03`（`6G + 5G`） | 纯净双链正常态。检查 `RE_STANDBY` 是否呈干净的 `excluded_non_mlo`、两链单播增量与队列覆盖 |
-| 核实关联 `0x03`，已核实站点仅 `1/2` | 查看“辅助站点查询”及 `RE_MSI`，区分名单读取失败、无同组站点或资料不全 |
+| 核实关联 `0x03`，已核实站点仅 `1/2` | 查看工程抽屉“辅助站点查询”及 `RE_MSI`，区分名单读取失败、无同组站点或资料不全 |
 | 仅节点探测，无合格出口 | 此时只有 RTT 观测，下行整形未介入。检查站点、WDS 与桥转发表状态；若显示“可用，未挂载”，说明当前空闲或未达到拥塞门槛 |
 | 终端 P95 显著高于节点 P95 | 对照“仅终端”超 50 ms 次数、`ps_transition` 与 `ps_on`/`ps_off` 分组 P95；直连主路由终端访问本机网关不走回程，切勿将两条路径分位数相减 |
 | 看到弱信号、高重试或耗尽 | 对照逐链 RSSI、TXOP、同频占用与两端发送增量，先改善摆位再比较较窄带宽 |
@@ -108,7 +114,7 @@ BT10 采用 4 核 BCM6766。`wlinc.sh` 与 `rc/lan.c` 建立固定无冲突核�
 
 #### 双端采集条件
 
-主路由（CAP）和目标节点（RE）均需运行 `asus-2026.23`（或支持双端诊断的同协议版本），位于同一私有 IPv4 局域网且 AiMesh 配对有效。节点仅绑定主网桥 `br0` 监听 TCP `47963`，拒绝非主路由源 IP，使用 `TLS 1.3`（`TLS_AES_128_GCM_SHA256`、`bt10-report-v1`、`SSL_OP_NO_TICKET`、HMAC-SHA256 每节点派生外部 PSK）认证。无需端口转发或手工配置密钥。
+主路由（CAP）和目标节点（RE）均需运行 `asus-2027.1`（或支持双端诊断的同协议版本），位于同一私有 IPv4 局域网且 AiMesh 配对有效。节点仅绑定主网桥 `br0` 监听 TCP `47963`，拒绝非主路由源 IP，使用 `TLS 1.3`（`TLS_AES_128_GCM_SHA256`、`bt10-report-v1`、`SSL_OP_NO_TICKET`、HMAC-SHA256 每节点派生外部 PSK）认证。无需端口转发或手工配置密钥。
 
 先看报告中的 `PEER` 行，再看 `source=RE`：
 
@@ -131,7 +137,7 @@ BT10 采用 4 核 BCM6766。`wlinc.sh` 与 `rc/lan.c` 建立固定无冲突核�
 | `ACCEL`、`PKTFWD` | 硬件加速模块状态；`PKTFWD` 采用 PAN 安全推断（仅基于 `access(F_OK)`、NVRAM 与 `.accel` 状态文件，严禁 `read(/proc/pktfwd_*/enable)` 触发 Broadcom 驱动崩溃） |
 | `RADIO_RT`、`ACS_RT`、`CONFIG`、`AP`、`CCA` | 三频无线运行参数（OFDMA/MU-MIMO/TxBF/TWT/APSD/DTIM/帧突发）、`acsd2` 实时保护项（`acs_boot_only` 等）、信道、噪声与空口占用（`txop_pct`/`obss_pct`） |
 | `NETDEV_BUDGET`、`IRQ_CPUS`、`IRQ` | `netdev_budget`/`usecs`/`max_backlog` 与每核中断分布，核验 CPU0 零 Wi-Fi IRQ 与三频 IRQ 分核 |
-| `SCHED_RT`、`WLPID_RT`、`RT_THREAD`、`RT_THREAD_SUMMARY` | `sched_rt_period_us`/`runtime_us`、16 个核心 BCM6766 无线/转发线程及全部关键线程的策略/nice/CPU 核，核验加权 CFS（含 `sing-box` `-10`、`bt10-bhd`/`smarthaul` `+5`）与零 RT 限流 |
+| `SCHED_RT`、`WLPID_RT`、`RT_THREAD`、`RT_THREAD_SUMMARY` | `sched_rt_period_us`/`runtime_us`、16 个核心 BCM6766 无线/转发线程及全部关键线程的策略/nice/CPU 核，核验加权 CFS（含 `sing-box` `+2`、`AdGuardHome` `+2`、`bt10-bhd`/`smarthaul` `0`）与零 RT 限流 |
 | `IFACE_RT`、`NETDEV`、`CPU`/`CPU_DELTA`、`SOFTNET`/`SOFTNET_DELTA` | 接口 `txqlen`、`rps_cpus`、root/leaf qdisc、接口字节/错误计数、各核 CPU 忙碌率、softnet 丢包与 `squeeze` 增量 |
 | `PAIRED_TEST`、`access`、`ACCESS` | 主路由保存的 120 秒节点与直连无线终端同步短测（含 `ps_transition`、`ps_max_us`、`ps_on`/`ps_off` 分组 `over50` 与 P95）；`ACCESS` 为导出时核实的直连终端 |
 | `CLIENTS`、`CLIENTS_DELTA` | 各频段已关联客户端列表与轮间流量、重试及速率增量 |
@@ -149,7 +155,7 @@ BT10 采用 4 核 BCM6766。`wlinc.sh` 与 `rc/lan.c` 建立固定无冲突核�
 
 ## 双向自适应整形
 
-[启动脚本](../tools/bt10-backhaul-qos.sh)在服务、局域网或无线重启时启动 [bt10-bhd](../asuswrt/release/src/router/rc/bt10_bhd.c)（以 CFS `nice +5` 运行，不与数据面转发和无线中断争抢 CPU）。正常周期约 2 秒；在空闲状态（连续 3 轮双向吞吐低于 `512 kbit/s`）下自动进入 **18 秒** `wl_ioctl` 智能退避，并监听内核 `RTMGRP_LINK` 事件实现链路变动零延迟唤醒。
+[启动脚本](../tools/bt10-backhaul-qos.sh)在服务、局域网或无线重启时启动 [bt10-bhd](../asuswrt/release/src/router/rc/bt10_bhd.c)（标准 `nice 0`，不降级为 `+5`）。正常周期约 2 秒；在空闲状态（连续 3 轮双向吞吐低于 `512 kbit/s`）下自动进入 **18 秒** `wl_ioctl` 智能退避，并监听内核 `RTMGRP_LINK` 事件实现链路变动零延迟唤醒。
 
 ### Mode B 按需介入与 PAN-safe 机制
 
@@ -170,7 +176,7 @@ BT10 采用 4 核 BCM6766。`wlinc.sh` 与 `rc/lan.c` 建立固定无冲突核�
 主路由可同时启用 Adaptive QoS、Bandwidth Limiter、Sing Box 透明代理与回程自适应整形（四态正交共存）：
 
 - [队列模块](../asuswrt/release/src/router/rc/bt10_bh_queue.c)通过 `NETLINK_ROUTE` 检查目标出口，仅操作自己登记的 `b720:` / `b720:1` / `b721:`，绝不覆盖外部已有队列或修改 WAN DPI 规则。
-- [Bandwidth Limiter](../asuswrt/release/src/router/rc/qos.c) 仅占用掩码 `0x07E0`（bit 10..5）与 4 条私链 `BT10_QOS_LIM` / `BT10_QOS_LIM_POST` / `BT10_QOS_EBT_PRE` / `BT10_QOS_EBT_POST`，永不清空全局 `ebtables -t nat`；Sing Box 正交占用 bit 16（`0x00010000` 实时 UDP 代理出站）、bit 17（`0x00020000` `wan_direct`）与 bit 18（`0x00040000` TPROXY 与 `CONNMARK` 快路径，路由表 `17890`），与 Adaptive QoS（bit 2..0）及 Multi-WAN（bit 31..20）互不干扰。
+- [Bandwidth Limiter](../asuswrt/release/src/router/rc/qos.c) 仅占用掩码 `0x07E0`（bit 10..5）与 4 条私链 `BT10_QOS_LIM` / `BT10_QOS_LIM_POST` / `BT10_QOS_EBT_PRE` / `BT10_QOS_EBT_POST`，永不清空全局 `ebtables -t nat`；Sing Box 仅操作 `skb->mark`（零 `ct->mark` / 零 `CONNMARK`，与 Trend Micro `tdts_udb.ko` 独占的 `ct->mark[31:3]` 及 `skb->mark[2:0]` 完全正交），正交占用 bit 16（`0x00010000` 原生 UDP 首跳代理出站）、bit 17（`0x00020000` `wan_direct`）与 bit 18（`0x00040000` per-packet TPROXY 策略路由，路由表 `17890`），与 Adaptive QoS（bit 2..0）及 Multi-WAN（bit 31..20）互不干扰。
 
 ### 无线发送压力与调速恢复
 
@@ -205,7 +211,7 @@ tc -s qdisc show dev "${IFACE:?}"
 tc -s class show dev "$IFACE"
 ```
 
-在需要停用的设备上执行 `bt10-backhaul-qos stop` 可暂停至下次启动，执行 `bt10-backhaul-qos auto --resume` 恢复；如需跨重启关闭：
+在需要停用的设备上执行 `bt10-backhaul-qos stop` 可暂停至下次启动，执行 `nohup bt10-backhaul-qos auto --resume >/dev/null 2>&1 &` 在后台恢复（该命令默认前台执行 `exec bt10-bhd run`）；如需跨重启关闭：
 
 ```sh
 bt10-backhaul-qos stop

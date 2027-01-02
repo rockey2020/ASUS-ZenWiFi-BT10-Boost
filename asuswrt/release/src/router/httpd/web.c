@@ -28688,10 +28688,17 @@ static void sb_input(char *url, FILE *stream, int len, char *boundary)
 	char *body = NULL;
 	pid_t service_pid = 0;
 	int notify;
+	(void)boundary;
 	free(sb_reply);
 	sb_reply = NULL;
 	if (!is_routing_enabled() || nvram_match("re_mode","1")) {
 		sb_reply = strdup("{\"ok\":false,\"error\":\"Router mode required\"}");
+		return;
+	}
+	if (url && !strcmp(url, "singbox.cgi?action=core_upload")) {
+		sb_reply = sb_core_upload(stream, len, nvram_safe_get("lan_ipaddr"),
+		                          f_read(SB_STATE, &service_pid, sizeof(service_pid)) == sizeof(service_pid) &&
+		                          sb_process(service_pid, SB_CONFIG));
 		return;
 	}
 	if (len) {

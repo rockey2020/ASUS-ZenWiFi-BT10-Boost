@@ -20,13 +20,30 @@ import (
 var bt10Dir = os.Getenv("BT10_AGH_DIR")
 var bt10Proxy = os.Getenv("BT10_AGH_PROXY") == "1"
 
-const bt10DNSVer = 202620
+const bt10DNSVer202620 = 202620
+const bt10DNSVer = 202625
+const bt10ProxyCacheMaxTTL uint32 = 86400
+
+// bt10ClampProxyCacheTTL enforces the < 90000s pxdom ipset timeout invariant
+// while proxy mode is active: cache_ttl_max is clamped into [1, 86400] and
+// cache_ttl_min is kept <= cache_ttl_max so startup never triggers .bad.
+func bt10ClampProxyCacheTTL(d *configmgr.DNSConfig) {
+	if !bt10Proxy || d == nil {
+		return
+	}
+	if d.CacheMaxTTL == 0 || d.CacheMaxTTL > bt10ProxyCacheMaxTTL {
+		d.CacheMaxTTL = bt10ProxyCacheMaxTTL
+	}
+	if d.CacheMinTTL > d.CacheMaxTTL {
+		d.CacheMinTTL = d.CacheMaxTTL
+	}
+}
 
 // Do not persist bridge addresses, credentials or the loopback DoH stamps.
 // Preserve direct-mode preferences even if the user edits filters in proxy mode.
 var bt10Direct = []string{"upstream_dns", "bootstrap_dns", "fallback_dns",
 	"local_ptr_upstreams", "use_private_ptr_resolvers", "use_http3_upstreams",
-	"edns_client_subnet"}
+	"edns_client_subnet", "upstream_mode"}
 var bt10SavedDirect = make(map[string]any)
 var bt10TemplateUpstreams []string
 
@@ -79,6 +96,21 @@ func bt10DocVersion(doc map[string]any) int {
 	}
 }
 
+func bt10Int64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case uint64:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	default:
+		return 0, false
+	}
+}
+
 // One-time migration for legacy pre-2026.20 JFFS settings.yaml snapshots:
 // clear stale factory defaults so the 2026.20 template's parallel mode,
 // optimistic cache, direct-mode ECS and dynamic WAN ISP DNS take effect once,
@@ -91,12 +123,12 @@ func bt10MigrateDNS(p, direct map[string]any) {
 	if opt, ok := dns["cache_optimistic"].(bool); ok && !opt {
 		delete(dns, "cache_optimistic")
 	}
-	if mode, ok := dns["upstream_mode"].(string); ok && (mode == "" || mode == "load_balance") {
-		delete(dns, "upstream_mode")
-	}
 	target := dns
 	if bt10Proxy {
 		target = direct
+	}
+	if mode, ok := target["upstream_mode"].(string); ok && (mode == "" || mode == "load_balance") {
+		delete(target, "upstream_mode")
 	}
 	if ecs, ok := target["edns_client_subnet"].(map[string]any); ok {
 		enabled, _ := ecs["enabled"].(bool)
@@ -108,6 +140,47 @@ func bt10MigrateDNS(p, direct map[string]any) {
 	if ups, ok := bt10StringSlice(target["upstream_dns"]); ok &&
 		bt10SameStrings(ups, bt10LegacyFactoryUpstreams) {
 		delete(target, "upstream_dns")
+	}
+}
+
+// One-time migration for pre-2026.25 JFFS snapshots: upgrade exact legacy
+// factory defaults (4 MiB cache, 10s upstream timeout, 0/0 TTL bounds, 7d
+// querylog) while strictly preserving any manual user overrides.
+func bt10MigrateDNS202625(p, tplDoc map[string]any) {
+	if dns, ok := p["dns"].(map[string]any); ok {
+		if sz, ok := bt10Int64(dns["cache_size"]); ok && sz == 4194304 {
+			delete(dns, "cache_size")
+		}
+		if to, ok := dns["upstream_timeout"].(string); ok && (to == "" || to == "10s") {
+			delete(dns, "upstream_timeout")
+		}
+		// Only migrate TTL bounds when BOTH min and max remain at legacy 0,
+		// preventing a manual cache_ttl_max (e.g. 30) from triggering min > max.
+		// Populate from template rather than deleting so bt10Select's required-key
+		// check keeps passing both in proxy mode and on subsequent reboots.
+		minV, hasMin := bt10Int64(dns["cache_ttl_min"])
+		maxV, hasMax := bt10Int64(dns["cache_ttl_max"])
+		if (!hasMin || minV == 0) && (!hasMax || maxV == 0) {
+			var tplDNS map[string]any
+			if tplDoc != nil {
+				tplDNS, _ = tplDoc["dns"].(map[string]any)
+			}
+			if tplDNS != nil && tplDNS["cache_ttl_min"] != nil {
+				dns["cache_ttl_min"] = tplDNS["cache_ttl_min"]
+			} else {
+				dns["cache_ttl_min"] = 0
+			}
+			if tplDNS != nil && tplDNS["cache_ttl_max"] != nil {
+				dns["cache_ttl_max"] = tplDNS["cache_ttl_max"]
+			} else {
+				dns["cache_ttl_max"] = 86400
+			}
+		}
+	}
+	if ql, ok := p["querylog"].(map[string]any); ok {
+		if ivl, ok := ql["interval"].(string); ok && (ivl == "7d" || ivl == "168h") {
+			delete(ql, "interval")
+		}
 	}
 }
 
@@ -203,14 +276,20 @@ func bt10Apply(data, template []byte) ([]byte, bool, error) {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, false, err
 	}
-	migrated := bt10DocVersion(doc) < bt10DNSVer
+	docVer := bt10DocVersion(doc)
+	migrated := docVer < bt10DNSVer
 	direct := make(map[string]any)
 	p, err := bt10Select(doc, direct, false)
 	if err != nil {
 		return nil, false, err
 	}
-	if migrated {
+	if docVer < bt10DNSVer202620 {
 		bt10MigrateDNS(p, direct)
+	}
+	if docVer < bt10DNSVer {
+		var tplDoc map[string]any
+		_ = yaml.Unmarshal(template, &tplDoc)
+		bt10MigrateDNS202625(p, tplDoc)
 	}
 	buf, err := yaml.Marshal(p)
 	if err != nil {
@@ -231,6 +310,7 @@ func bt10Apply(data, template []byte) ([]byte, bool, error) {
 	for _, client := range candidate.Clients.Persistent {
 		client.Upstreams = nil
 	}
+	bt10ClampProxyCacheTTL(&candidate.DNS)
 
 	// Reapply direct-mode preferences to the snapshot only. Never copy the
 	// running proxy stamps, users, bind addresses or DHCP settings to flash.
@@ -272,6 +352,11 @@ var bt10ReadOnly bool
 
 // Called after decoding the fresh rc template, before AGH validates it.
 func bt10Load(l *slog.Logger) error {
+	defer func() {
+		if config != nil {
+			bt10ClampProxyCacheTTL(&config.DNS)
+		}
+	}()
 	if bt10Dir == "" {
 		return nil
 	}

@@ -302,7 +302,9 @@ def main(work, original):
         time.sleep(.2)
         assert not rc('check', RC_SERVICE='restart_singbox')
         assert not rc('check', RC_SERVICE='start_sbcore')
-        assert rc('check', RC_SERVICE='start_adguardhome') == 'start_singbox'
+        assert not rc('check', RC_SERVICE='start_adguardhome')
+        assert not rc('check', RC_SERVICE='restart_dnsmasq')
+        assert rc('check', RC_SERVICE='restart_httpd') == 'start_singbox'
         assert rc('check') == 'start_singbox'
         rc('start')
         assert rc('pid') != pid and rc('pid')

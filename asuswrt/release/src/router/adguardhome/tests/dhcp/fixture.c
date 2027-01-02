@@ -112,6 +112,7 @@ static char *nvram_safe_get(const char *key)
 #include "generated.inc"
 
 int bt10_sync_wan_dns_file(int notify) { (void)notify; return 0; }
+void bt10_singbox_fallback_tproxy_if_pxdom(void) {}
 void start_bt10_adguard(void) { started = 1; }
 void stop_bt10_adguard(void) { started = 0; }
 

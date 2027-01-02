@@ -28,6 +28,39 @@ def test(root, binary):
     def check(out, ok=True, **extra):
         return request("check", ok, outbound=out, **extra, **service)
 
+    def harden_mux(node):
+        copy = json.loads(json.dumps(node))
+        mux = copy.get("multiplex")
+        if isinstance(mux, dict) and mux.get("enabled") is True:
+            mc = mux.get("max_connections")
+            ms = mux.get("max_streams")
+            if not (isinstance(mc, int) and not isinstance(mc, bool) and mc > 0) and not (
+                isinstance(ms, int) and not isinstance(ms, bool) and ms > 0
+            ):
+                mux.pop("max_streams", None)
+                mux["max_connections"] = 4
+                mins = mux.get("min_streams")
+                if not (isinstance(mins, int) and not isinstance(mins, bool) and mins > 0):
+                    mux["min_streams"] = 4
+        return copy
+
+    def is_native_udp_hop(node):
+        typ = node.get("type")
+        if typ in ("hysteria2", "hysteria", "tuic", "wireguard"):
+            return True
+        if typ == "shadowsocks":
+            mux = node.get("multiplex")
+            if isinstance(mux, dict) and mux.get("enabled") is True:
+                return False
+            if node.get("plugin") or node.get("transport"):
+                return False
+            net = node.get("network")
+            return net is None or net == "udp" or (isinstance(net, list) and "udp" in net)
+        if typ in ("vless", "vmess", "trojan"):
+            tr = node.get("transport")
+            return isinstance(tr, dict) and tr.get("type") == "quic"
+        return False
+
     def render(out, via=None):
         pair = dict(outbound=out)
         if via:
@@ -37,29 +70,58 @@ def test(root, binary):
         sp.run([cli, "render"], check=True)
         sp.run([binary, "check", "-c", runtime], check=True)
         config = json.loads(runtime.read_bytes())
-        expected = [dict(out, tag="proxy", domain_resolver="entry")]
+        expected = [dict(harden_mux(out), tag="proxy", domain_resolver="entry")]
         if via:
             expected[0]["detour"] = "relay"
-            expected.append(dict(via, tag="relay", domain_resolver="entry"))
+            expected.append(dict(harden_mux(via), tag="relay", domain_resolver="entry"))
         net = out.get("network")
         supports_udp = out.get("type") != "http" and (
             net is None or net == "udp" or (isinstance(net, list) and "udp" in net)
         )
         if supports_udp:
-            udp_out = {k: v for k, v in out.items() if k != "multiplex"}
+            udp_out = {k: v for k, v in json.loads(json.dumps(out)).items() if k != "multiplex"}
+            src_mux = out.get("multiplex")
+            if isinstance(src_mux, dict) and src_mux.get("enabled") is True:
+                udp_out["multiplex"] = {
+                    "enabled": True,
+                    "protocol": src_mux.get("protocol") or "h2mux",
+                    "max_connections": 4,
+                    "min_streams": 1,
+                    "padding": bool(src_mux.get("padding")) if isinstance(src_mux.get("padding"), bool) else False,
+                }
             udp_out["tag"] = "proxy-udp"
             udp_out["domain_resolver"] = "entry"
             if via:
                 udp_out["detour"] = "relay-udp"
-                udp_via = {k: v for k, v in via.items() if k != "multiplex"}
+                udp_via = {k: v for k, v in json.loads(json.dumps(via)).items() if k != "multiplex"}
                 udp_via["tag"] = "relay-udp"
                 udp_via["domain_resolver"] = "entry"
-                udp_via["routing_mark"] = 65536
+                if is_native_udp_hop(udp_via):
+                    udp_via["routing_mark"] = 65536
                 expected.extend([udp_out, udp_via])
             else:
-                udp_out["routing_mark"] = 65536
+                if is_native_udp_hop(udp_out):
+                    udp_out["routing_mark"] = 65536
                 expected.append(udp_out)
-        assert config["outbounds"] == expected
+        out_mux = isinstance(out.get("multiplex"), dict) and out["multiplex"].get("enabled") is True
+        via_mux = bool(via and isinstance(via.get("multiplex"), dict) and via["multiplex"].get("enabled") is True)
+        if out_mux or via_mux:
+            dns_out = {k: v for k, v in json.loads(json.dumps(out)).items() if k != "multiplex"}
+            dns_out["tag"] = "proxy-dns"
+            dns_out["domain_resolver"] = "entry"
+            if via:
+                if via_mux:
+                    dns_out["detour"] = "relay-dns"
+                    dns_via = {k: v for k, v in json.loads(json.dumps(via)).items() if k not in ("multiplex", "routing_mark")}
+                    dns_via["tag"] = "relay-dns"
+                    dns_via["domain_resolver"] = "entry"
+                    expected.extend([dns_out, dns_via])
+                else:
+                    dns_out["detour"] = "relay"
+                    expected.append(dns_out)
+            else:
+                expected.append(dns_out)
+        assert config["outbounds"] == expected, (config["outbounds"], expected)
         assert config["dns"]["final"] == "adguard" and len(config["dns"]["servers"]) == 2
         assert request("share", target="outbound")["node"] == out
         if via:

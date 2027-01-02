@@ -325,6 +325,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [x["tag"] for x in rendered["outbounds"]].count("direct")==1
     matching=rendered["route"]["rules"]
     assert matching[0]["inbound"]==["doh-0","doh-1","doh-2","doh-3"]
+    assert matching[0]["outbound"]=="proxy"  # non-mux node reuses proxy
+    assert not any(x["tag"]=="proxy-dns" for x in rendered["outbounds"])
     assert [r["action"] for r in matching[1:5]]==["reject","resolve","reject","reject"]
     if any(x["type"]=="tproxy" for x in rendered["inbounds"]):
         assert matching[5] == dict(inbound="tproxy", network="tcp", action="sniff", sniffer=["http","tls"], timeout="100ms")

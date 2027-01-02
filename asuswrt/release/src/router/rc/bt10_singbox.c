@@ -39,14 +39,13 @@
 #ifndef SB_IPSET_BIN
 #define SB_IPSET_BIN "/usr/sbin/ipset"
 #endif
-#ifndef SB_CONNTRACK_BIN
-#define SB_CONNTRACK_BIN "/usr/sbin/conntrack"
-#endif
 #define SB_READY_CACHE_SEC 60
 #define SB_SET_D4 "bt10_sb_direct4"
 #define SB_SET_D6 "bt10_sb_direct6"
 #define SB_SET_P4 "bt10_sb_proxy4"
 #define SB_SET_P6 "bt10_sb_proxy6"
+#define SB_SET_PXDOM4 "bt10_sb_pxdom4"
+#define SB_SET_PXDOM6 "bt10_sb_pxdom6"
 #define SB_SET_D4_TMP "bt10_sb_d4_tmp"
 #define SB_SET_D6_TMP "bt10_sb_d6_tmp"
 #define SB_SET_P4_TMP "bt10_sb_p4_tmp"
@@ -55,6 +54,18 @@
 #define SB_IPSET_D6 2
 #define SB_IPSET_P4 4
 #define SB_IPSET_P6 8
+#define SB_IPSET_PXDOM4 16
+#define SB_IPSET_PXDOM6 32
+#define SB_PXDOM_TIMEOUT 90000
+#define SB_PXDOM_HASHSIZE 4096
+#define SB_PXDOM_MAXELEM 65536
+#define SB_PXDOM_MAX_DOMAINS 256
+#define SB_IPSET_ACTIVE SB_RUNTIME "/ipset.conf.active"
+#define SB_PXDOM_DEGRADED SB_RUNTIME "/pxdom_degraded"
+#define SB_PXDOM_MAX_FAILS 3U
+#define SB_PXDOM_RETRY1_SEC 60L
+#define SB_PXDOM_RETRY2_SEC 300L
+#define SB_PXDOM_DEFER_SEC 60L
 #define SB_SRS_MAX_COMPRESSED (12U * 1024U * 1024U)
 #define SB_SRS_MAX_EXPANDED   (16U * 1024U * 1024U)
 #define SB_SRS_MAX_RULES      4096U
@@ -194,16 +205,16 @@ static void sb_devices(FILE *fp, const struct sb_instance *s, const char *chain,
 
 /* Source must arrive on the primary bridge. Skip local addresses (including
  * global IPv6 prefixes), specials, DNS/DoT/DoQ, DHCP(v6) and IPsec control.
- * After local/control exemptions and MAC exclusions, established proxied
- * flows hit the CONNMARK bit 18 fast-path directly into TPROXY :17890
- * (never -m socket --transparent for UDP!). */
+ * Never read or write ct->mark (disjoint from tdts_udb.ko); use per-packet
+ * skb->mark bit 18 exclusively via TPROXY --tproxy-mark (and never -m socket
+ * --transparent for UDP). */
 static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const char *ip, const char *mask)
 {
 	static const char *const bypass[] = {
 		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
 		"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
 		"192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
-		"198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", NULL
+		"198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", NULL
 	};
 	int i;
 
@@ -218,41 +229,114 @@ static void sb_intercept(FILE *fp, const struct sb_instance *s, int v6, const ch
 	} else {
 		fprintf(fp, "-A " SB_TP " ! -s %s/%s -j RETURN\n", ip, mask);
 		fprintf(fp, "-A " SB_TP " -d %s/%s -j RETURN\n", ip, mask);
-		fprintf(fp, "-A " SB_TP " -m addrtype --dst-type LOCAL -j RETURN\n");
+		fprintf(fp, "-A " SB_TP " -m addrtype --dst-type LOCAL,BROADCAST,MULTICAST -j RETURN\n");
 		for (i = 0; bypass[i]; ++i)
 			fprintf(fp, "-A " SB_TP " -d %s -j RETURN\n", bypass[i]);
 	}
 	fprintf(fp, "-A " SB_TP " -p tcp -m multiport --dports 53,853 -j RETURN\n");
 	fprintf(fp, "-A " SB_TP " -p udp -m multiport --dports 53,67,68,500,546,547,853,4500 -j RETURN\n");
 	sb_devices(fp, s, SB_TP, "RETURN");
-	fprintf(fp, "-A " SB_TP " -p udp -m connmark --mark " SB_MARK
-	        " -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
-	fprintf(fp, "-A " SB_TP " -p tcp -m connmark --mark " SB_MARK
-	        " -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
-	/* Proxy ipset rules MUST precede direct ipset RETURN for strict precedence. */
+	/* Proxy ipset rules (static + AGH dynamic pxdom) MUST precede direct ipset RETURN for strict precedence. */
 	if (v6 ? (s->ipset_flags & SB_IPSET_P6) : (s->ipset_flags & SB_IPSET_P4)) {
 		const char *pset = v6 ? SB_SET_P6 : SB_SET_P4;
-		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p tcp -j CONNMARK --set-mark " SB_MARK "\n", pset);
 		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
 		        pset, SB_TRANSPARENT_PORT);
-		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p udp -j CONNMARK --set-mark " SB_MARK "\n", pset);
 		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
 		        pset, SB_TRANSPARENT_PORT);
+	}
+	if (v6 ? (s->ipset_flags & SB_IPSET_PXDOM6) : (s->ipset_flags & SB_IPSET_PXDOM4)) {
+		const char *xset = v6 ? SB_SET_PXDOM6 : SB_SET_PXDOM4;
+		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
+		        xset, SB_TRANSPARENT_PORT);
+		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n",
+		        xset, SB_TRANSPARENT_PORT);
 	}
 	if (v6 ? (s->ipset_flags & SB_IPSET_D6) : (s->ipset_flags & SB_IPSET_D4)) {
 		const char *dset = v6 ? SB_SET_D6 : SB_SET_D4;
 		fprintf(fp, "-A " SB_TP " -m set --match-set %s dst -j RETURN\n", dset);
 	}
-	fprintf(fp, "-A " SB_TP " -p tcp -j CONNMARK --set-mark " SB_MARK "\n");
 	fprintf(fp, "-A " SB_TP " -p tcp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
-	fprintf(fp, "-A " SB_TP " -p udp -j CONNMARK --set-mark " SB_MARK "\n");
 	fprintf(fp, "-A " SB_TP " -p udp -j TPROXY --on-port %d --tproxy-mark " SB_MARK "\n", SB_TRANSPARENT_PORT);
 }
 
-/* WAN egress (sch_fq q->internal 0:7, bounded <=600B @ 400pps burst 64) and
- * LAN/Wi-Fi downlink (DSCP CS4 -> AC_VI, immune to tdts mark wipe, bounded
- * <=512B @ 250pps burst 64, excluding DNS/QUIC-443/mDNS/SSDP) priority chains. */
-static void sb_qos_rules(FILE *fp, int v6)
+static void sb_emit_out_v4_lan_guard(FILE *fp, const struct sb_instance *s)
+{
+	uint32_t ip_h = ntohl(s->ip.s_addr);
+	uint32_t mask_h = ntohl(s->mask.s_addr);
+	char net_str[INET_ADDRSTRLEN];
+
+	if (mask_h && !(~mask_h & (~mask_h + 1U))) {
+		struct in_addr net_a = { .s_addr = htonl(ip_h & mask_h) };
+		int pfx = __builtin_popcount(mask_h);
+		if (pfx >= 1 && pfx <= 32 && inet_ntop(AF_INET, &net_a, net_str, sizeof(net_str))) {
+			fprintf(fp, "-A " SB_OUT " -s %s/%d -j RETURN\n", net_str, pfx);
+			return;
+		}
+	}
+	if (ip_h && inet_ntop(AF_INET, &s->ip, net_str, sizeof(net_str))) {
+		fprintf(fp, "-A " SB_OUT " -s %s/32 -j RETURN\n", net_str);
+		return;
+	}
+	{
+		struct in_addr nv_ip, nv_mask;
+		if (inet_pton(AF_INET, nvram_safe_get("lan_ipaddr"), &nv_ip) == 1) {
+			if (inet_pton(AF_INET, nvram_safe_get("lan_netmask"), &nv_mask) == 1) {
+				uint32_t nm = ntohl(nv_mask.s_addr);
+				if (nm && !(~nm & (~nm + 1U))) {
+					struct in_addr na = { .s_addr = htonl(ntohl(nv_ip.s_addr) & nm) };
+					int pfx = __builtin_popcount(nm);
+					if (pfx >= 1 && pfx <= 32 && inet_ntop(AF_INET, &na, net_str, sizeof(net_str))) {
+						fprintf(fp, "-A " SB_OUT " -s %s/%d -j RETURN\n", net_str, pfx);
+						return;
+					}
+				}
+			}
+			if (inet_ntop(AF_INET, &nv_ip, net_str, sizeof(net_str)))
+				fprintf(fp, "-A " SB_OUT " -s %s/32 -j RETURN\n", net_str);
+		}
+	}
+}
+
+static void sb_emit_out_v6_pfx_fallback(FILE *fp, const char *raw)
+{
+	char addr_buf[INET6_ADDRSTRLEN], norm[INET6_ADDRSTRLEN];
+	struct in6_addr a6;
+	const char *slash;
+	const char *plen_s;
+	char *end = NULL;
+	long plen;
+
+	if (!raw || !*raw)
+		return;
+	slash = strchr(raw, '/');
+	if (slash) {
+		size_t alen = (size_t)(slash - raw);
+		if (alen == 0 || alen >= sizeof(addr_buf))
+			return;
+		memcpy(addr_buf, raw, alen);
+		addr_buf[alen] = '\0';
+		plen_s = slash + 1;
+	} else {
+		if (strlen(raw) >= sizeof(addr_buf))
+			return;
+		strcpy(addr_buf, raw);
+		plen_s = nvram_safe_get("ipv6_prefix_length");
+	}
+	if (!plen_s || !*plen_s || inet_pton(AF_INET6, addr_buf, &a6) != 1)
+		return;
+	plen = strtol(plen_s, &end, 10);
+	if (!end || *end != '\0' || plen < 1 || plen > 128)
+		return;
+	if (inet_ntop(AF_INET6, &a6, norm, sizeof(norm)))
+		fprintf(fp, "-A " SB_OUT " -s %s/%ld -j RETURN\n", norm, plen);
+}
+
+/* WAN egress (sch_fq q->internal 0:7 for native-UDP first hops only, bounded
+ * <=600B @ 400pps burst 64) and LAN/Wi-Fi downlink (mangle POSTROUTING -o br0,
+ * zero ip_route_me_harder() OUTPUT re-routing, DSCP CS4 -> AC_VI, excluding
+ * local/LAN/private sources and DNS/QUIC-443/mDNS/SSDP, bounded <=512B @
+ * 250pps burst 64 per dstip) priority chains. */
+static void sb_qos_rules(FILE *fp, const struct sb_instance *s, int v6)
 {
 	const char *suf = v6 ? "6" : "4";
 	fprintf(fp, "-A " SB_QOS " -o lo -j RETURN\n");
@@ -261,6 +345,37 @@ static void sb_qos_rules(FILE *fp, int v6)
 	        " -m length --length 0:600 -m hashlimit --hashlimit 400/sec"
 	        " --hashlimit-burst 64 --hashlimit-mode srcip --hashlimit-name sb_rt%s"
 	        " -j CLASSIFY --set-class 0:7\n", suf);
+	fprintf(fp, "-A " SB_OUT " ! -p udp -j RETURN\n");
+	if (v6) {
+		int i, emitted = 0;
+		fprintf(fp, "-A " SB_OUT " -s ::1/128 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s fe80::/10 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s fc00::/7 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s ff00::/8 -j RETURN\n");
+		for (i = 0; i < s->count && i < SB_MAX_PREFIX; i++) {
+			if (s->prefix[i][0]) {
+				fprintf(fp, "-A " SB_OUT " -s %s -j RETURN\n", s->prefix[i]);
+				emitted = 1;
+			}
+		}
+		if (!emitted) {
+			const char *p = nvram_safe_get("lan6_prefix");
+			if (!p || !*p)
+				p = nvram_safe_get("ipv6_prefix");
+			sb_emit_out_v6_pfx_fallback(fp, p);
+		}
+	} else {
+		sb_emit_out_v4_lan_guard(fp, s);
+		fprintf(fp, "-A " SB_OUT " -s 127.0.0.0/8 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s 169.254.0.0/16 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s 10.0.0.0/8 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s 172.16.0.0/12 -j RETURN\n");
+		fprintf(fp, "-A " SB_OUT " -s 192.168.0.0/16 -j RETURN\n");
+	}
+	if (v6 ? (s->ipset_flags & SB_IPSET_D6) : (s->ipset_flags & SB_IPSET_D4)) {
+		fprintf(fp, "-A " SB_OUT " -m set --match-set %s src -j RETURN\n",
+		        v6 ? SB_SET_D6 : SB_SET_D4);
+	}
 	fprintf(fp, "-A " SB_OUT " -p udp -m multiport --sports 53,443,5353,1900 -j RETURN\n");
 	fprintf(fp, "-A " SB_OUT " -p udp -m length --length 0:512 -m hashlimit --hashlimit 250/sec"
 	        " --hashlimit-burst 64 --hashlimit-mode dstip --hashlimit-name sb_lan_rt%s"
@@ -276,6 +391,10 @@ static void sb_clear_qos(int v6)
 	eval(cmd, "-t", "mangle", "-F", SB_QOS);
 	eval(cmd, "-t", "mangle", "-X", SB_QOS);
 	n = 0;
+	while (n++ < 4 && eval(cmd, "-t", "mangle", "-D", "POSTROUTING", "-o", "br0", "-j", SB_OUT) == 0)
+		;
+	/* Defensively remove any legacy mangle OUTPUT jump from earlier firmware. */
+	n = 0;
 	while (n++ < 4 && eval(cmd, "-t", "mangle", "-D", "OUTPUT", "-o", "br0", "-j", SB_OUT) == 0)
 		;
 	eval(cmd, "-t", "mangle", "-F", SB_OUT);
@@ -286,20 +405,23 @@ static int sb_apply_qos(const struct sb_instance *s, int v6)
 {
 	char *cmd = v6 ? "ip6tables" : "iptables";
 	FILE *fp;
-	int ret;
+	int ret, n = 0;
 
 	if (!(s->mode & SB_TRANSPARENT))
 		return 0;
 	if (v6 && !s->v6)
 		return 0;
+	/* Defensively strip any residual legacy OUTPUT jump before mounting POSTROUTING. */
+	while (n++ < 4 && eval(cmd, "-t", "mangle", "-D", "OUTPUT", "-o", "br0", "-j", SB_OUT) == 0)
+		;
 	if (!(fp = fopen(SB_RULES, "w")))
 		return -1;
 	fprintf(fp, "*mangle\n:" SB_QOS " - [0:0]\n:" SB_OUT " - [0:0]\n");
-	sb_qos_rules(fp, v6);
+	sb_qos_rules(fp, s, v6);
 	if (eval(cmd, "-t", "mangle", "-C", "POSTROUTING", "-j", SB_QOS))
 		fprintf(fp, "-A POSTROUTING -j " SB_QOS "\n");
-	if (eval(cmd, "-t", "mangle", "-C", "OUTPUT", "-o", "br0", "-j", SB_OUT))
-		fprintf(fp, "-A OUTPUT -o br0 -j " SB_OUT "\n");
+	if (eval(cmd, "-t", "mangle", "-C", "POSTROUTING", "-o", "br0", "-j", SB_OUT))
+		fprintf(fp, "-A POSTROUTING -o br0 -j " SB_OUT "\n");
 	fprintf(fp, "COMMIT\n");
 	ret = ferror(fp);
 	if (fclose(fp) || ret)
@@ -310,19 +432,6 @@ static int sb_apply_qos(const struct sb_instance *s, int v6)
 	if (ret)
 		sb_clear_qos(v6);
 	return ret;
-}
-
-/* Atomically clear ONLY bit 18 (0x00040000) from existing conntrack entries on
- * proxy start/reload/stop so active UDP flows re-evaluate updated MAC/CIDR rules
- * without touching QoS, Bandwidth Limiter, or Multi-WAN bits. */
-static void sb_clear_connmark(int v6)
-{
-	if (access(SB_CONNTRACK_BIN, X_OK) != 0)
-		return;
-	if (v6)
-		eval(SB_CONNTRACK_BIN, "-f", "ipv6", "-U", "--mark", "0/0x00040000");
-	else
-		eval(SB_CONNTRACK_BIN, "-U", "--mark", "0/0x00040000");
 }
 
 /* TPROXY retains the original destination. Never accept direct connections
@@ -846,19 +955,52 @@ out:
 	return rc;
 }
 
-static void sb_ipset_destroy_all(void)
+static void sb_ipset_destroy_pxdom(void)
+{
+	unlink(SB_IPSET_CONF);
+	unlink(SB_IPSET_ACTIVE);
+	if (access(SB_IPSET_BIN, X_OK) != 0)
+		return;
+	eval(SB_IPSET_BIN, "destroy", (char *)SB_SET_PXDOM4);
+	eval(SB_IPSET_BIN, "destroy", (char *)SB_SET_PXDOM6);
+}
+
+static void sb_ipset_prune_unused_pxdom(int ipset_flags)
+{
+	if (access(SB_IPSET_BIN, X_OK) != 0)
+		return;
+	if (!(ipset_flags & SB_IPSET_PXDOM4))
+		eval(SB_IPSET_BIN, "destroy", (char *)SB_SET_PXDOM4);
+	if (!(ipset_flags & SB_IPSET_PXDOM6))
+		eval(SB_IPSET_BIN, "destroy", (char *)SB_SET_PXDOM6);
+}
+
+static void sb_ipset_destroy_ex(int keep_pxdom)
 {
 	static const char *const sets[] = {
 		SB_SET_D4, SB_SET_D6, SB_SET_P4, SB_SET_P6,
+		SB_SET_PXDOM4, SB_SET_PXDOM6,
 		SB_SET_D4_TMP, SB_SET_D6_TMP, SB_SET_P4_TMP, SB_SET_P6_TMP,
 		NULL
 	};
 	int i;
 
+	unlink(SB_IPSET_CONF);
+	if (!keep_pxdom)
+		unlink(SB_IPSET_ACTIVE);
 	if (access(SB_IPSET_BIN, X_OK) != 0)
 		return;
-	for (i = 0; sets[i]; i++)
+	for (i = 0; sets[i]; i++) {
+		if (keep_pxdom &&
+		    (!strcmp(sets[i], SB_SET_PXDOM4) || !strcmp(sets[i], SB_SET_PXDOM6)))
+			continue;
 		eval(SB_IPSET_BIN, "destroy", (char *)sets[i]);
+	}
+}
+
+static void sb_ipset_destroy_all(void)
+{
+	sb_ipset_destroy_ex(0);
 }
 
 struct sb_ipset_session {
@@ -866,6 +1008,8 @@ struct sb_ipset_session {
 	FILE *fp;
 	int allow_v6;
 	int cur_proxy;
+	int create_pxdom;
+	int preserve_pxdom;
 	unsigned cnt_d4, cnt_d6, cnt_p4, cnt_p6;
 	uint8_t half_d4, half_d6, half_p4, half_p6;
 	sigset_t old_mask;
@@ -1105,6 +1249,20 @@ static int sb_ipset_commit(struct sb_ipset_session *sess, int commit)
 				        "create " SB_SET_P6 " hash:net family inet6 hashsize 4096 maxelem 524288 -exist\n"
 				        "swap " SB_SET_P6_TMP " " SB_SET_P6 "\n");
 			}
+			if (sess->create_pxdom) {
+				fprintf(sess->fp,
+				        "create " SB_SET_PXDOM4 " hash:ip family inet hashsize %d maxelem %d timeout %d forceadd -exist\n",
+				        SB_PXDOM_HASHSIZE, SB_PXDOM_MAXELEM, SB_PXDOM_TIMEOUT);
+				if (!sess->preserve_pxdom)
+					fprintf(sess->fp, "flush " SB_SET_PXDOM4 "\n");
+				if (sess->allow_v6) {
+					fprintf(sess->fp,
+					        "create " SB_SET_PXDOM6 " hash:ip family inet6 hashsize %d maxelem %d timeout %d forceadd -exist\n",
+					        SB_PXDOM_HASHSIZE, SB_PXDOM_MAXELEM, SB_PXDOM_TIMEOUT);
+					if (!sess->preserve_pxdom)
+						fprintf(sess->fp, "flush " SB_SET_PXDOM6 "\n");
+				}
+			}
 		}
 		fprintf(sess->fp,
 		        "destroy " SB_SET_D4_TMP "\n"
@@ -1255,15 +1413,104 @@ static int sb_json_is_port_443(struct json_object *v)
 	return 0;
 }
 
+/* Normalize and validate a custom proxy domain for AdGuard Home ipset_file.
+ * Lowercase, strip a single trailing '.', reject empty, leading/trailing '.',
+ * '..', '/', ',', whitespace, control chars, or non-ASCII bytes. */
+static int sb_norm_pxdom(const char *raw, char *out, size_t size)
+{
+	size_t len, i;
+
+	if (!raw || !*raw)
+		return 0;
+	len = strlen(raw);
+	if (len > 1 && raw[len - 1] == '.')
+		len--;
+	if (len == 0 || len > 253 || len >= size)
+		return 0;
+	if (raw[0] == '.' || raw[len - 1] == '.')
+		return 0;
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)raw[i];
+		if (c >= 'A' && c <= 'Z')
+			c = (unsigned char)(c - 'A' + 'a');
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		      c == '.' || c == '-' || c == '_'))
+			return 0;
+		if (c == '.' && i > 0 && out[i - 1] == '.')
+			return 0;
+		out[i] = (char)c;
+	}
+	out[len] = '\0';
+	return 1;
+}
+
+static int sb_json_pxdom_list_valid(struct json_object *v)
+{
+	char norm[256];
+	int i, n;
+
+	if (!v)
+		return 0;
+	if (json_object_is_type(v, json_type_string))
+		return sb_norm_pxdom(json_object_get_string(v), norm, sizeof(norm));
+	if (json_object_is_type(v, json_type_array)) {
+		n = (int)json_object_array_length(v);
+		if (n <= 0)
+			return 0;
+		for (i = 0; i < n; i++) {
+			struct json_object *el = json_object_array_get_idx(v, i);
+			if (!el || !json_object_is_type(el, json_type_string) ||
+			    !sb_norm_pxdom(json_object_get_string(el), norm, sizeof(norm)))
+				return 0;
+		}
+		return 1;
+	}
+	return 0;
+}
+
+/* Strict whitelist check: returns 1 iff rule applies to TPROXY, targets a
+ * non-direct outbound, and matches purely by domain_suffix or domain with
+ * valid normalized domain values (expressible by AdGuard Home ipset_file). */
+static int sb_rule_is_pxdom_tproxy(struct json_object *rule)
+{
+	const char *outbound;
+	int has_dom = 0;
+
+	if (!rule || !json_object_is_type(rule, json_type_object))
+		return 0;
+	if (!sb_rule_applies_tproxy(rule))
+		return 0;
+	outbound = sb_jstr(rule, "outbound");
+	if (!outbound || !*outbound || !strcmp(outbound, "direct"))
+		return 0;
+	json_object_object_foreach(rule, k, v) {
+		if (!strcmp(k, "outbound") || !strcmp(k, "inbound")) {
+			continue;
+		} else if (!strcmp(k, "action")) {
+			if (!v || !json_object_is_type(v, json_type_string) ||
+			    strcmp(json_object_get_string(v), "route") != 0)
+				return 0;
+		} else if (!strcmp(k, "domain_suffix") || !strcmp(k, "domain")) {
+			if (has_dom || !sb_json_pxdom_list_valid(v))
+				return 0;
+			has_dom = 1;
+		} else {
+			return 0;
+		}
+	}
+	return has_dom;
+}
+
 /* Recognizes policy-equivalent non-direct UDP split rules generated by
  * config.c for the shadow "<tag>-udp" outbound:
  *   1) Pure-IP twin: {ip_cidr|rule_set, network:"udp", [port:[443]], outbound:proxy*}
- *   2) Tail fallback: {network:"udp", [port:[443]], outbound:proxy*}
- * Returns 1 if valid, setting *has_ip_sel accordingly. */
-static int sb_rule_is_udp_split_tproxy(struct json_object *rule, int *has_ip_sel)
+ *   2) Domain twin:  {domain_suffix|domain, network:"udp", [port:[443]], outbound:proxy*}
+ *   3) Tail fallback: {network:"udp", [port:[443]], outbound:proxy*}
+ * Returns 1 if valid, setting *has_ip_sel and *has_dom_sel accordingly. */
+static int sb_rule_is_udp_split_tproxy(struct json_object *rule, int *has_ip_sel, int *has_dom_sel)
 {
 	const char *outbound;
-	int has_net_udp = 0, has_cidr = 0, has_rs = 0;
+	int has_net_udp = 0, has_cidr = 0, has_rs = 0, has_dom = 0;
 
 	if (!rule || !json_object_is_type(rule, json_type_object))
 		return 0;
@@ -1291,14 +1538,20 @@ static int sb_rule_is_udp_split_tproxy(struct json_object *rule, int *has_ip_sel
 			has_cidr = 1;
 		} else if (!strcmp(k, "rule_set")) {
 			has_rs = 1;
+		} else if (!strcmp(k, "domain_suffix") || !strcmp(k, "domain")) {
+			if (has_dom || !sb_json_pxdom_list_valid(v))
+				return 0;
+			has_dom = 1;
 		} else {
 			return 0;
 		}
 	}
-	if (!has_net_udp || (has_cidr && has_rs))
+	if (!has_net_udp || (has_cidr + has_rs + has_dom) > 1)
 		return 0;
 	if (has_ip_sel)
 		*has_ip_sel = (has_cidr || has_rs);
+	if (has_dom_sel)
+		*has_dom_sel = has_dom;
 	return 1;
 }
 
@@ -1329,6 +1582,76 @@ static int sb_has_matching_pure_ip_proxy(struct json_object *rules, struct json_
 	return 0;
 }
 
+static int sb_has_matching_pxdom_proxy(struct json_object *rules, struct json_object *split_rule)
+{
+	struct json_object *want_ds = sb_jget(split_rule, "domain_suffix");
+	struct json_object *want_d = sb_jget(split_rule, "domain");
+	const char *want_s = want_ds ? json_object_to_json_string_ext(want_ds, JSON_C_TO_STRING_PLAIN)
+	                             : (want_d ? json_object_to_json_string_ext(want_d, JSON_C_TO_STRING_PLAIN) : NULL);
+	int i, n;
+
+	if (!want_s)
+		return 0;
+	n = (int)json_object_array_length(rules);
+	for (i = 0; i < n; i++) {
+		struct json_object *r = json_object_array_get_idx(rules, i);
+		struct json_object *cand;
+		if (!sb_rule_is_pxdom_tproxy(r))
+			continue;
+		cand = want_ds ? sb_jget(r, "domain_suffix") : sb_jget(r, "domain");
+		if (cand && !strcmp(json_object_to_json_string_ext(cand, JSON_C_TO_STRING_PLAIN), want_s))
+			return 1;
+	}
+	return 0;
+}
+
+/* Strictly whitelist only the 3 fixed base_config[] reject rules generated by
+ * singbox/config.c (DNS/DoT ports, ip_is_private, RFC special-use CIDRs).
+ * Any other action:"reject" rule fails closed to full TPROXY. */
+static int sb_rule_is_base_reject(struct json_object *rule)
+{
+	static const char *const base_cidrs[] = {
+		"0.0.0.0/8", "127.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16",
+		"192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24",
+		"203.0.113.0/24", "224.0.0.0/3", "::/128", "::1/128",
+		"fe80::/10", "ff00::/8", NULL
+	};
+	struct json_object *v;
+	const char *act;
+
+	if (!rule || !json_object_is_type(rule, json_type_object) ||
+	    json_object_object_length(rule) != 2)
+		return 0;
+	act = sb_jstr(rule, "action");
+	if (!act || strcmp(act, "reject") != 0)
+		return 0;
+	if ((v = sb_jget(rule, "ip_is_private")) != NULL)
+		return json_object_is_type(v, json_type_boolean) && json_object_get_boolean(v);
+	if ((v = sb_jget(rule, "port")) != NULL) {
+		struct json_object *e0, *e1;
+		if (!json_object_is_type(v, json_type_array) || json_object_array_length(v) != 2)
+			return 0;
+		e0 = json_object_array_get_idx(v, 0);
+		e1 = json_object_array_get_idx(v, 1);
+		return e0 && e1 &&
+		       json_object_is_type(e0, json_type_int) && json_object_get_int(e0) == 53 &&
+		       json_object_is_type(e1, json_type_int) && json_object_get_int(e1) == 853;
+	}
+	if ((v = sb_jget(rule, "ip_cidr")) != NULL) {
+		int i;
+		if (!json_object_is_type(v, json_type_array) || json_object_array_length(v) != 14)
+			return 0;
+		for (i = 0; i < 14; i++) {
+			struct json_object *el = json_object_array_get_idx(v, i);
+			if (!el || !json_object_is_type(el, json_type_string) ||
+			    strcmp(json_object_get_string(el), base_cidrs[i]) != 0)
+				return 0;
+		}
+		return 1;
+	}
+	return 0;
+}
+
 /* Validate whether a rendered sing-box config is eligible for 100% policy-
  * equivalent kernel ipset direct bypass. Returns 1 if eligible, 0 otherwise. */
 static int sb_config_allows_bypass(struct json_object *cfg)
@@ -1336,7 +1659,7 @@ static int sb_config_allows_bypass(struct json_object *cfg)
 	struct json_object *route = sb_jget(cfg, "route");
 	struct json_object *rsets = sb_jget(route, "rule_set");
 	struct json_object *rules = sb_jget(route, "rules");
-	int i, n, direct_sources = 0, seen_tail_udp_split = 0;
+	int i, n, direct_sources = 0, pxdom_sources = 0, seen_tail_udp_split = 0;
 
 	/* Global proxy mode has no route.rule_set array: never bypass in kernel. */
 	if (!rsets || !json_object_is_type(rsets, json_type_array) ||
@@ -1348,16 +1671,20 @@ static int sb_config_allows_bypass(struct json_object *cfg)
 	for (i = 0; i < n; i++) {
 		struct json_object *rule = json_object_array_get_idx(rules, i);
 		const char *action, *outbound;
-		int is_direct, has_ip_sel = 0;
+		int is_direct, has_ip_sel = 0, has_dom_sel = 0;
 
 		if (!rule || !json_object_is_type(rule, json_type_object))
 			return 0;
 		if (!sb_rule_applies_tproxy(rule))
 			continue;
 		action = sb_jstr(rule, "action");
-		if (action && (!strcmp(action, "resolve") || !strcmp(action, "sniff") ||
-		               !strcmp(action, "reject")))
+		if (action && (!strcmp(action, "resolve") || !strcmp(action, "sniff")))
 			continue;
+		if (action && !strcmp(action, "reject")) {
+			if (!sb_rule_is_base_reject(rule))
+				return 0;
+			continue;
+		}
 		if (action && strcmp(action, "route") != 0)
 			return 0;
 		outbound = sb_jstr(rule, "outbound");
@@ -1371,21 +1698,32 @@ static int sb_config_allows_bypass(struct json_object *cfg)
 				direct_sources++;
 			continue;
 		}
-		if (!is_direct && sb_rule_is_udp_split_tproxy(rule, &has_ip_sel)) {
+		if (!is_direct && sb_rule_is_pxdom_tproxy(rule)) {
+			if (seen_tail_udp_split)
+				return 0;
+			pxdom_sources++;
+			continue;
+		}
+		if (!is_direct && sb_rule_is_udp_split_tproxy(rule, &has_ip_sel, &has_dom_sel)) {
 			if (has_ip_sel) {
 				if (!sb_has_matching_pure_ip_proxy(rules, rule))
+					return 0;
+			} else if (has_dom_sel) {
+				if (!sb_has_matching_pxdom_proxy(rules, rule))
 					return 0;
 			} else {
 				seen_tail_udp_split = 1;
 			}
 			continue;
 		}
-		/* Any other non-pure-IP rule (domain, port, protocol, invert, etc.)
-		 * targeting a non-direct outbound disables kernel bypass so
-		 * user-space sing-box evaluates the exact policy. */
+		/* Any other non-pure-IP rule (domain_keyword, domain_regex, port,
+		 * protocol, invert, etc.) targeting a non-direct outbound disables
+		 * kernel bypass so user-space sing-box evaluates the exact policy. */
 		if (!is_direct)
 			return 0;
 	}
+	if (pxdom_sources > 0 && !bt10_adguard_enabled())
+		return 0;
 	return direct_sources > 0;
 }
 
@@ -1487,24 +1825,203 @@ static struct json_object *sb_load_json_file(const char *path)
 	return obj;
 }
 
-static void sb_ipset_prepare(struct sb_instance *s)
+static int sb_pxdom_add_unique(char (*list)[256], int *cnt, const char *raw)
+{
+	char norm[256];
+	int i;
+
+	if (!sb_norm_pxdom(raw, norm, sizeof(norm)))
+		return -1;
+	for (i = 0; i < *cnt; i++) {
+		if (!strcmp(list[i], norm))
+			return 0;
+	}
+	if (*cnt >= SB_PXDOM_MAX_DOMAINS)
+		return -1;
+	strcpy(list[(*cnt)++], norm);
+	return 0;
+}
+
+static int sb_collect_pxdom_rule(char (*list)[256], int *cnt, struct json_object *rule)
+{
+	struct json_object *v = sb_jget(rule, "domain_suffix");
+	int i, n;
+
+	if (!v)
+		v = sb_jget(rule, "domain");
+	if (!v)
+		return -1;
+	if (json_object_is_type(v, json_type_string))
+		return sb_pxdom_add_unique(list, cnt, json_object_get_string(v));
+	if (json_object_is_type(v, json_type_array)) {
+		n = (int)json_object_array_length(v);
+		if (n <= 0)
+			return -1;
+		for (i = 0; i < n; i++) {
+			struct json_object *el = json_object_array_get_idx(v, i);
+			if (!el || !json_object_is_type(el, json_type_string) ||
+			    sb_pxdom_add_unique(list, cnt, json_object_get_string(el)) != 0)
+				return -1;
+		}
+		return 0;
+	}
+	return -1;
+}
+
+static int sb_write_ipset_conf(char (*list)[256], int cnt, int allow_v6)
+{
+	const char *tmp = SB_IPSET_CONF ".tmp";
+	int fd, i, ok = 1;
+	FILE *fp;
+
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -1;
+	fp = fdopen(fd, "w");
+	if (!fp) {
+		close(fd);
+		unlink(tmp);
+		return -1;
+	}
+	for (i = 0; i < cnt && ok; i++) {
+		if (allow_v6) {
+			if (fprintf(fp, "%s/" SB_SET_PXDOM4 "," SB_SET_PXDOM6 "\n", list[i]) < 0)
+				ok = 0;
+		} else {
+			if (fprintf(fp, "%s/" SB_SET_PXDOM4 "\n", list[i]) < 0)
+				ok = 0;
+		}
+	}
+	if (!ok || ferror(fp) || fflush(fp) != 0 || fsync(fileno(fp)) != 0 ||
+	    fchmod(fileno(fp), 0600) != 0)
+		ok = 0;
+	if (fclose(fp) != 0)
+		ok = 0;
+	if (!ok || rename(tmp, SB_IPSET_CONF) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static int sb_write_ipset_active(char (*list)[256], int cnt)
+{
+	const char *tmp = SB_IPSET_ACTIVE ".tmp";
+	int fd, i, ok = 1;
+	FILE *fp;
+
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -1;
+	fp = fdopen(fd, "w");
+	if (!fp) {
+		close(fd);
+		unlink(tmp);
+		return -1;
+	}
+	for (i = 0; i < cnt && ok; i++) {
+		if (fprintf(fp, "%s\n", list[i]) < 0)
+			ok = 0;
+	}
+	if (!ok || ferror(fp) || fflush(fp) != 0 || fsync(fileno(fp)) != 0 ||
+	    fchmod(fileno(fp), 0600) != 0)
+		ok = 0;
+	if (fclose(fp) != 0)
+		ok = 0;
+	if (!ok || rename(tmp, SB_IPSET_ACTIVE) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+static int sb_pxdom_old_is_subset(const char *path, char (*new_list)[256], int new_cnt)
+{
+	struct stat st;
+	FILE *fp;
+	char line[272], norm[256];
+	int fd, old_cnt = 0;
+
+	if (!path || new_cnt <= 0)
+		return 0;
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_size <= 0 || st.st_size > 131072 || (st.st_mode & 0077) != 0) {
+		close(fd);
+		return 0;
+	}
+	fp = fdopen(fd, "r");
+	if (!fp) {
+		close(fd);
+		return 0;
+	}
+	while (fgets(line, sizeof(line), fp)) {
+		size_t len = strlen(line);
+		int i, found = 0;
+		if (len == 0 || (len == sizeof(line) - 1 && line[len - 1] != '\n')) {
+			fclose(fp);
+			return 0;
+		}
+		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+			line[--len] = '\0';
+		if (!sb_norm_pxdom(line, norm, sizeof(norm))) {
+			fclose(fp);
+			return 0;
+		}
+		old_cnt++;
+		if (old_cnt > SB_PXDOM_MAX_DOMAINS) {
+			fclose(fp);
+			return 0;
+		}
+		for (i = 0; i < new_cnt; i++) {
+			if (!strcmp(new_list[i], norm)) {
+				found = 1;
+				break;
+			}
+		}
+		if (!found) {
+			fclose(fp);
+			return 0;
+		}
+	}
+	if (ferror(fp)) {
+		fclose(fp);
+		return 0;
+	}
+	fclose(fp);
+	return old_cnt > 0;
+}
+
+static void sb_ipset_prepare_ex(struct sb_instance *s, int keep_pxdom)
 {
 	struct json_object *cfg = NULL, *route, *rsets, *rules;
 	struct sb_ipset_session *sess = NULL;
-	int i, n, ok = 0;
+	char (*pxdoms)[256] = NULL;
+	int i, n, ok = 0, pxdom_cnt = 0;
 
 	s->ipset_flags = 0;
-	if (!(s->mode & SB_TRANSPARENT) || access(SB_IPSET_BIN, X_OK) != 0)
+	if (!(s->mode & SB_TRANSPARENT) || access(SB_IPSET_BIN, X_OK) != 0) {
+		sb_ipset_destroy_pxdom();
 		return;
+	}
 	cfg = sb_load_json_file(SB_CONFIG);
-	if (!cfg || !sb_config_allows_bypass(cfg))
+	if (!cfg || !sb_config_allows_bypass(cfg)) {
+		sb_ipset_destroy_pxdom();
 		goto done;
+	}
 	route = sb_jget(cfg, "route");
 	rsets = sb_jget(route, "rule_set");
 	rules = sb_jget(route, "rules");
+	pxdoms = calloc(SB_PXDOM_MAX_DOMAINS, sizeof(*pxdoms));
 	sess = calloc(1, sizeof(*sess));
-	if (!sess || sb_ipset_start(sess, s->v6) != 0)
+	if (!pxdoms || !sess || sb_ipset_start(sess, s->v6) != 0) {
+		sb_ipset_destroy_pxdom();
 		goto done;
+	}
 
 	ok = 1;
 	n = (int)json_object_array_length(rules);
@@ -1512,6 +2029,11 @@ static void sb_ipset_prepare(struct sb_instance *s)
 		struct json_object *rule = json_object_array_get_idx(rules, i);
 		const char *outbound;
 
+		if (sb_rule_is_pxdom_tproxy(rule)) {
+			if (sb_collect_pxdom_rule(pxdoms, &pxdom_cnt, rule) != 0)
+				ok = 0;
+			continue;
+		}
 		if (!sb_rule_is_pure_ip_tproxy(rule))
 			continue;
 		outbound = sb_jstr(rule, "outbound");
@@ -1519,8 +2041,27 @@ static void sb_ipset_prepare(struct sb_instance *s)
 		if (sb_stream_rule_item(sess, rsets, rule) != 0)
 			ok = 0;
 	}
+	if (pxdom_cnt > 0 && !bt10_adguard_enabled())
+		ok = 0;
+	sess->create_pxdom = (pxdom_cnt > 0);
+	sess->preserve_pxdom = (keep_pxdom && pxdom_cnt > 0 &&
+	                        sb_pxdom_old_is_subset(SB_IPSET_ACTIVE, pxdoms, pxdom_cnt));
 	if (ok && (sess->cnt_d4 > 0 || (s->v6 && sess->cnt_d6 > 0)) &&
 	    sb_ipset_commit(sess, 1) == 0) {
+		if (pxdom_cnt > 0) {
+			if (sb_write_ipset_conf(pxdoms, pxdom_cnt, s->v6) != 0 ||
+			    sb_write_ipset_active(pxdoms, pxdom_cnt) != 0) {
+				sb_ipset_destroy_all();
+				s->ipset_flags = 0;
+				goto done;
+			}
+			s->ipset_flags |= SB_IPSET_PXDOM4;
+			if (s->v6)
+				s->ipset_flags |= SB_IPSET_PXDOM6;
+		} else {
+			unlink(SB_IPSET_CONF);
+			unlink(SB_IPSET_ACTIVE);
+		}
 		if (sess->cnt_d4) s->ipset_flags |= SB_IPSET_D4;
 		if (s->v6 && sess->cnt_d6) s->ipset_flags |= SB_IPSET_D6;
 		if (sess->cnt_p4) s->ipset_flags |= SB_IPSET_P4;
@@ -1531,9 +2072,15 @@ static void sb_ipset_prepare(struct sb_instance *s)
 		s->ipset_flags = 0;
 	}
 done:
+	free(pxdoms);
 	free(sess);
 	if (cfg)
 		json_object_put(cfg);
+}
+
+static void __attribute__((unused)) sb_ipset_prepare(struct sb_instance *s)
+{
+	sb_ipset_prepare_ex(s, access(SB_IPSET_ACTIVE, F_OK) == 0);
 }
 
 static int sb_launch(char *const argv[], pid_t *out_pid)
@@ -1565,25 +2112,25 @@ static int sb_launch(char *const argv[], pid_t *out_pid)
 		for (fd = 3; fd < 1024; fd++)
 			close(fd);
 	}
-	(void)setpriority(PRIO_PROCESS, 0, -10);
+	(void)setpriority(PRIO_PROCESS, 0, 2);
 #ifdef __linux__
 	{
-		/* Pin to CPU0 + CPU1 + CPU3 (0xB), isolating from 5GHz heavy core CPU2. */
+		/* Pin to CPU1 + CPU3 (0xA), isolating from CPU0 (system/control)
+		 * and CPU2 (5GHz heavy core). */
 		cpu_set_t mask;
 		CPU_ZERO(&mask);
-		CPU_SET(0, &mask);
 		CPU_SET(1, &mask);
 		CPU_SET(3, &mask);
 		(void)sched_setaffinity(0, sizeof(mask), &mask);
 	}
 #endif
 	{
-		struct rlimit rl = { 16384, 16384 };
+		struct rlimit rl = { 4096, 4096 };
 		(void)setrlimit(RLIMIT_NOFILE, &rl);
 	}
-	setenv("GOMAXPROCS", "3", 1);
-	setenv("GOGC", "200", 1);
-	setenv("GOMEMLIMIT", "192MiB", 1);
+	setenv("GOMAXPROCS", "2", 1);
+	setenv("GOGC", "100", 1);
+	setenv("GOMEMLIMIT", "256MiB", 1);
 	execv(argv[0], argv);
 	_exit(127);
 }
@@ -1604,18 +2151,26 @@ static int sb_rule(int v6, char *action)
 	            "iif", "br0", "fwmark", SB_MARK, "table", SB_TABLE);
 }
 
-static int sb_enable(struct sb_instance *s)
+static int sb_enable_opts(struct sb_instance *s, int keep_pxdom, int skip_pxdom)
 {
 	int v6;
-	if (!(s->mode & SB_TRANSPARENT))
+	if (!(s->mode & SB_TRANSPARENT)) {
+		if (keep_pxdom)
+			sb_ipset_destroy_pxdom();
 		return 0;
-	sb_ipset_prepare(s);
+	}
+	if (skip_pxdom) {
+		/* Circuit breaker latched: force 100% full TPROXY (zero bypass, no SB_IPSET_CONF). */
+		s->ipset_flags = 0;
+		sb_ipset_destroy_all();
+	} else {
+		sb_ipset_prepare_ex(s, keep_pxdom);
+	}
 	modprobe("xt_TPROXY");
 	modprobe("xt_length");
 	modprobe("xt_hashlimit");
 	s->qos_applied = 0;
 	for (v6 = 0; v6 <= s->v6; v6++) {
-		sb_clear_connmark(v6);
 		if (sb_route(v6, "add"))
 			return -1;
 		if (sb_rule(v6, "add")) {
@@ -1628,24 +2183,40 @@ static int sb_enable(struct sb_instance *s)
 		if (!sb_apply_qos(s, v6))
 			s->qos_applied |= 1 << v6;
 	}
+	/* Destroy any unused pxdom sets only after BT10_SB_TP no longer references them. */
+	sb_ipset_prune_unused_pxdom(s->ipset_flags);
 	return 0;
 }
 
-static void sb_clear(const struct sb_instance *s)
+static int __attribute__((unused)) sb_enable_ex(struct sb_instance *s, int keep_pxdom)
+{
+	return sb_enable_opts(s, keep_pxdom, 0);
+}
+
+static int __attribute__((unused)) sb_enable(struct sb_instance *s)
+{
+	return sb_enable_ex(s, 0);
+}
+
+static void sb_clear_ex(const struct sb_instance *s, int keep_pxdom)
 {
 	int v6;
 	for (v6 = 0; v6 <= !!(s->mode & SB_TRANSPARENT); v6++) {
 		char *cmd = v6 ? "ip6tables" : "iptables";
+		int n;
 		if (s->routes & (1 << v6)) {
-			eval(cmd, "-t", "mangle", "-D", "PREROUTING", "-i", "br0", "-j", SB_TP);
+			n = 0;
+			while (n++ < 4 && eval(cmd, "-t", "mangle", "-D", "PREROUTING", "-i", "br0", "-j", SB_TP) == 0)
+				;
 			eval(cmd, "-t", "mangle", "-F", SB_TP);
 			eval(cmd, "-t", "mangle", "-X", SB_TP);
 			sb_clear_qos(v6);
-			sb_clear_connmark(v6);
 			sb_rule(v6, "del");
 			sb_route(v6, "del");
 		}
-		eval(cmd, "-D", "INPUT", "-j", SB_IN);
+		n = 0;
+		while (n++ < 4 && eval(cmd, "-D", "INPUT", "-j", SB_IN) == 0)
+			;
 		eval(cmd, "-F", SB_IN);
 		eval(cmd, "-X", SB_IN);
 		if (!v6 && (s->mode & SB_MIXED) && s->bypass.count) {
@@ -1654,7 +2225,12 @@ static void sb_clear(const struct sb_instance *s)
 		}
 	}
 	if (s->routes || s->ipset_flags)
-		sb_ipset_destroy_all();
+		sb_ipset_destroy_ex(keep_pxdom);
+}
+
+static void __attribute__((unused)) sb_clear(const struct sb_instance *s)
+{
+	sb_clear_ex(s, 0);
 }
 
 /* add_multi_routes can flush the policy database after start_firewall.
@@ -1713,7 +2289,7 @@ static int sb_healthy(const struct sb_instance *s)
 		if ((s->qos_applied & (1 << v6)) &&
 		    (eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", "POSTROUTING",
 		          "-j", SB_QOS) ||
-		     eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", "OUTPUT",
+		     eval(v6 ? "ip6tables" : "iptables", "-t", "mangle", "-C", "POSTROUTING",
 		          "-o", "br0", "-j", SB_OUT)))
 			return 0;
 		fp = popen(v6 ? "/usr/sbin/ip -6 route show table " SB_TABLE :
@@ -1757,11 +2333,6 @@ void bt10_singbox_reapply(const char *path)
 	if (!sb_read(&s) || !sb_process(s.pid, SB_CONFIG))
 		goto done;
 	if (routes) {
-		if (s.mode & SB_TRANSPARENT) {
-			sb_clear_connmark(0);
-			if (s.v6)
-				sb_clear_connmark(1);
-		}
 		if ((s.routes & 1) && !sb_policy(0) && sb_rule(0, "add"))
 			f_write_string(SB_RETRY, "1", 0, 0600);
 		goto done;
@@ -1779,12 +2350,10 @@ void bt10_singbox_reapply(const char *path)
 			modprobe("xt_length");
 			modprobe("xt_hashlimit");
 			if (all || m4) {
-				sb_clear_connmark(0);
 				if (sb_apply_qos(&s, 0))
 					qos_err = 1;
 			}
 			if ((all || m6) && s.v6) {
-				sb_clear_connmark(1);
 				if (sb_apply_qos(&s, 1))
 					qos_err = 1;
 			}
@@ -1856,8 +2425,17 @@ static struct {
 
 static time_t sb_mono_sec(void)
 {
+#ifdef BT10_UNIT_TEST
+	const char *env = getenv("BT10_TEST_MONO_SEC");
+	if (env && *env) {
+		char *end = NULL;
+		long long v = strtoll(env, &end, 10);
+		if (end && *end == '\0' && v >= 0)
+			return (time_t)v;
+	}
+#endif
 	struct timespec ts;
-	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec > 0)
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0)
 		return ts.tv_sec;
 	return 0;
 }
@@ -1929,6 +2507,194 @@ int bt10_singbox_dns_ready(void)
 	return sb_read(&s) && sb_ready(&s);
 }
 
+int bt10_singbox_pxdom_active(void)
+{
+	struct sb_instance s;
+	return sb_read(&s) && (s.ipset_flags & SB_IPSET_PXDOM4) != 0;
+}
+
+int bt10_singbox_pxdom_degraded(void)
+{
+	return f_exists(SB_PXDOM_DEGRADED);
+}
+
+#if !defined(__RC_H__) && !defined(BT10_HAVE_AGH_DNS_LISTENING)
+static int __attribute__((unused)) bt10_adguard_dns_listening(void) { return 0; }
+#endif
+
+static int sb_caller_is_pid1(void)
+{
+	if (getpid() == 1)
+		return 1;
+#ifdef BT10_UNIT_TEST
+	{
+		const char *allow = getenv("BT10_TEST_ALLOW_NON_PID1");
+		if (allow && !strcmp(allow, "1"))
+			return 1;
+	}
+#endif
+	return 0;
+}
+
+struct sb_pxdom_deg {
+	char stamp[17];
+	unsigned int fail_count;
+	long long next_retry;
+};
+
+static int __attribute__((noinline)) sb_config_stamp(char out[17])
+{
+	unsigned char buf[512];
+	struct stat st;
+	uint64_t fnv = 14695981039346656037ULL;
+	ssize_t n, total = 0;
+	int fd;
+
+	if (!out)
+		return -1;
+	out[0] = '\0';
+	fd = open(SB_CONFIG, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 262144) {
+		close(fd);
+		return -1;
+	}
+	for (;;) {
+		ssize_t i;
+		n = read(fd, buf, sizeof(buf));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		total += n;
+		if (total > 262144) {
+			close(fd);
+			return -1;
+		}
+		for (i = 0; i < n; ++i) {
+			fnv ^= (uint64_t)buf[i];
+			fnv *= 1099511628211ULL;
+		}
+	}
+	close(fd);
+	if (n < 0 || total != (ssize_t)st.st_size)
+		return -1;
+	snprintf(out, 17, "%016llx", (unsigned long long)fnv);
+	return 0;
+}
+
+static int sb_pxdom_deg_read(struct sb_pxdom_deg *d)
+{
+	char buf[96], stamp[17];
+	unsigned int fails = 0;
+	long long next_retry = 0;
+	ssize_t n;
+	int fd, i;
+
+	if (!d)
+		return 0;
+	memset(d, 0, sizeof(*d));
+	fd = open(SB_PXDOM_DEGRADED, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return 0;
+	do {
+		n = read(fd, buf, sizeof(buf) - 1);
+	} while (n < 0 && errno == EINTR);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = '\0';
+	if (sscanf(buf, "%16s %u %lld", stamp, &fails, &next_retry) != 3)
+		return 0;
+	if (strlen(stamp) != 16 || fails == 0 || next_retry < 0)
+		return 0;
+	for (i = 0; i < 16; ++i) {
+		char c = stamp[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+			return 0;
+	}
+	memcpy(d->stamp, stamp, 17);
+	d->fail_count = fails;
+	d->next_retry = next_retry;
+	return 1;
+}
+
+static int sb_pxdom_deg_write(const char *stamp, unsigned int fail_count,
+                              long long next_retry, const char *tmp_suffix)
+{
+	char tmp[sizeof(SB_PXDOM_DEGRADED) + 16];
+	char line[64];
+	int fd, len;
+	ssize_t w;
+
+	if (!stamp || strlen(stamp) != 16 || next_retry < 0)
+		return -1;
+	snprintf(tmp, sizeof(tmp), "%s%s", SB_PXDOM_DEGRADED, tmp_suffix ? tmp_suffix : ".tmp");
+	len = snprintf(line, sizeof(line), "%s %u %lld\n", stamp, fail_count, next_retry);
+	if (len <= 0 || len >= (int)sizeof(line))
+		return -1;
+	unlink(tmp);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -1;
+	do {
+		w = write(fd, line, (size_t)len);
+	} while (w < 0 && errno == EINTR);
+	if (w != (ssize_t)len || fchmod(fd, 0600) != 0) {
+		close(fd);
+		unlink(tmp);
+		return -1;
+	}
+	if (close(fd) != 0 || rename(tmp, SB_PXDOM_DEGRADED) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
+
+void bt10_singbox_pxdom_clear_degraded(void)
+{
+	struct sb_instance *s;
+	int lock;
+
+	if (!sb_caller_is_pid1())
+		return;
+	if (!f_exists(SB_PXDOM_DEGRADED))
+		return;
+	lock = file_lock(SB_LOCK);
+	if (lock < 0)
+		return;
+	s = calloc(1, sizeof(*s));
+	if (s && sb_read(s) && sb_process(s->pid, SB_CONFIG) &&
+	    (s->ipset_flags & SB_IPSET_PXDOM4) && bt10_adguard_dns_listening())
+		unlink(SB_PXDOM_DEGRADED);
+	free(s);
+	file_unlock(lock);
+}
+
+static int sb_pxdom_degraded_try_retry(void)
+{
+	struct sb_pxdom_deg deg;
+	long long now_mono;
+
+	if (!f_exists(SB_PXDOM_DEGRADED))
+		return 0;
+	if (!sb_pxdom_deg_read(&deg))
+		return 0;
+	if (deg.fail_count >= SB_PXDOM_MAX_FAILS || deg.next_retry <= 0)
+		return 0;
+	now_mono = (long long)sb_mono_sec();
+	if (now_mono < deg.next_retry)
+		return 0;
+	if (!bt10_adguard_dns_listening())
+		return 0;
+	if (sb_pxdom_deg_write(deg.stamp, deg.fail_count,
+	                       now_mono + SB_PXDOM_DEFER_SEC, ".wd") != 0)
+		return 0;
+	return 1;
+}
+
 static void sb_terminate(pid_t pid, const char *config)
 {
 	int i;
@@ -1943,18 +2709,109 @@ static void sb_terminate(pid_t pid, const char *config)
 
 #include "bt10_server.h"
 
-static void sb_stop(void)
+static void sb_stop_ex(int keep_pxdom)
 {
 	struct sb_instance s;
 	sb_ready_cache_invalidate();
 	if (sb_read(&s)) {
 		unlink(SB_STATE);
 		sb_terminate(s.pid, SB_CONFIG);
-		sb_clear(&s);
+		sb_clear_ex(&s, keep_pxdom);
 	}
 	unlink(SB_RETRY);
 	unlink(SB_FAILED);
 	unlink(SB_CONFIG);
+	unlink(SB_IPSET_CONF);
+	if (!keep_pxdom)
+		unlink(SB_IPSET_ACTIVE);
+}
+
+static void sb_stop(void)
+{
+	sb_stop_ex(0);
+	unlink(SB_PXDOM_DEGRADED);
+}
+
+void bt10_singbox_fallback_tproxy_if_pxdom(void)
+{
+	struct sb_instance *s;
+	int lock;
+
+	/* Strict PID 1 single-writer invariant; non-PID-1 daemons must notify rc. */
+	if (!sb_caller_is_pid1())
+		return;
+	lock = file_lock(SB_LOCK);
+	if (lock < 0)
+		return;
+	s = calloc(1, sizeof(*s));
+	if (!s) {
+		file_unlock(lock);
+		return;
+	}
+	if (!sb_read(s) || !sb_process(s->pid, SB_CONFIG)) {
+		sb_ipset_destroy_pxdom();
+		unlink(SB_PXDOM_DEGRADED);
+		free(s);
+		file_unlock(lock);
+		return;
+	}
+	if (!bt10_adguard_enabled()) {
+		sb_stop();
+		free(s);
+		file_unlock(lock);
+		return;
+	}
+	/* Re-verify under SB_LOCK that pxdom is still active and AGH is truly not listening. */
+	if ((s->ipset_flags & (SB_IPSET_PXDOM4 | SB_IPSET_PXDOM6)) &&
+	    !bt10_adguard_dns_listening()) {
+		struct sb_pxdom_deg prev;
+		char cur_stamp[17];
+		unsigned int fail_count = 1U;
+		long long now_mono, next_retry;
+		int apply_err = 0;
+
+		if (sb_config_stamp(cur_stamp) != 0)
+			strcpy(cur_stamp, "0000000000000000");
+		if (sb_pxdom_deg_read(&prev) && !strcmp(prev.stamp, cur_stamp)) {
+			fail_count = (prev.fail_count < SB_PXDOM_MAX_FAILS)
+			             ? (prev.fail_count + 1U) : SB_PXDOM_MAX_FAILS;
+		}
+		now_mono = (long long)sb_mono_sec();
+		if (now_mono < 0)
+			now_mono = 0;
+		if (fail_count == 1U)
+			next_retry = now_mono + SB_PXDOM_RETRY1_SEC;
+		else if (fail_count == 2U)
+			next_retry = now_mono + SB_PXDOM_RETRY2_SEC;
+		else
+			next_retry = 0;
+
+		s->ipset_flags = 0;
+		sb_ready_cache_invalidate();
+		if (s->mode & SB_TRANSPARENT) {
+			if (sb_apply(s, 0, 1))
+				apply_err = 1;
+			if (s->v6 && sb_apply(s, 1, 1))
+				apply_err = 1;
+			if (sb_apply_qos(s, 0))
+				apply_err = 1;
+			if (s->v6 && sb_apply_qos(s, 1))
+				apply_err = 1;
+		}
+		sb_ipset_destroy_all();
+		if (f_write(SB_STATE ".next", s, sizeof(*s), FW_SILENT, 0600) == sizeof(*s))
+			rename(SB_STATE ".next", SB_STATE);
+		else
+			unlink(SB_STATE ".next");
+		sb_pxdom_deg_write(cur_stamp, fail_count, next_retry, ".tmp");
+		if (apply_err)
+			f_write_string(SB_RETRY, "1", 0, 0600);
+		syslog(LOG_ERR,
+		       "BT10: AdGuard Home stopped while pxdom active; fell back to full TPROXY (fail=%u)",
+		       fail_count);
+	}
+	free(s);
+	file_unlock(lock);
 }
 
 void stop_bt10_singbox(void)
@@ -1977,9 +2834,11 @@ void start_bt10_singbox(void)
 #endif
 	char *argv[] = { SB_BINARY, "run", "-c", SB_CONFIG, NULL };
 	char ip[INET_ADDRSTRLEN];
+	char cur_stamp[17];
+	struct sb_pxdom_deg deg;
 	struct sb_instance *pair = calloc(2, sizeof(*pair));
 	struct sb_instance *s, *old;
-	int i, lock;
+	int i, lock, keep_pxdom = 0, skip_pxdom = 0;
 
 	if (!pair)
 		return;
@@ -1995,12 +2854,40 @@ void start_bt10_singbox(void)
 		sb_stop();
 		goto done;
 	}
-	if (sb_read(old) && sb_same(old, s) && sb_ready_scan(old) && !f_exists(SB_RETRY))
-		goto done;
+	if (sb_read(old)) {
+		if (sb_same(old, s) && sb_ready_scan(old) && !f_exists(SB_RETRY)) {
+			if (!f_exists(SB_PXDOM_DEGRADED))
+				goto done;
+			/* Latched circuit breaker already running in ipset_flags==0 full TPROXY:
+			 * avoid pointless restarts while config stamp is unchanged. */
+			if (sb_pxdom_deg_read(&deg) && deg.fail_count >= SB_PXDOM_MAX_FAILS &&
+			    old->ipset_flags == 0 &&
+			    sb_config_stamp(cur_stamp) == 0 && !strcmp(deg.stamp, cur_stamp))
+				goto done;
+		}
+		keep_pxdom = (old->ipset_flags & SB_IPSET_PXDOM4) != 0;
+	}
 	stop_bt10_adguard();
-	sb_stop();
-	if (!inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)) || sb_render(ip) ||
-	    sb_apply(s, 0, 0) || sb_apply(s, 1, 0) || sb_launch(argv, &s->pid))
+	sb_stop_ex(keep_pxdom);
+	if (!inet_ntop(AF_INET, &s->ip, ip, sizeof(ip)) || sb_render(ip))
+		goto error;
+	if (sb_pxdom_deg_read(&deg)) {
+		if (sb_config_stamp(cur_stamp) != 0 || strcmp(deg.stamp, cur_stamp) != 0) {
+			/* Configuration changed (e.g. custom proxy domains edited): reset FSM. */
+			unlink(SB_PXDOM_DEGRADED);
+			skip_pxdom = 0;
+		} else if (deg.fail_count >= SB_PXDOM_MAX_FAILS) {
+			/* Circuit breaker latched after 2 failed retries: force full TPROXY. */
+			skip_pxdom = 1;
+			keep_pxdom = 0;
+		} else {
+			/* Self-heal retry: keep SB_PXDOM_DEGRADED until start_bt10_adguard succeeds. */
+			skip_pxdom = 0;
+		}
+	} else if (f_exists(SB_PXDOM_DEGRADED)) {
+		unlink(SB_PXDOM_DEGRADED);
+	}
+	if (sb_apply(s, 0, 0) || sb_apply(s, 1, 0) || sb_launch(argv, &s->pid))
 		goto error;
 	/* Cold boots can contend with ASUS services for several seconds. */
 	for (i = 0; i < 100 && !sb_ready_scan(s); ++i) {
@@ -2012,16 +2899,19 @@ void start_bt10_singbox(void)
 			break;
 		usleep(50000);
 	}
-	if (!sb_ready_scan(s) || sb_enable(s) ||
+	if (!sb_ready_scan(s) || sb_enable_opts(s, keep_pxdom, skip_pxdom) ||
 	    f_write(SB_STATE ".next", s, sizeof(*s), FW_SILENT, 0600) != sizeof(*s) ||
 	    rename(SB_STATE ".next", SB_STATE))
 		goto error;
+	if (!skip_pxdom && !(s->ipset_flags & SB_IPSET_PXDOM4) && f_exists(SB_PXDOM_DEGRADED))
+		unlink(SB_PXDOM_DEGRADED);
 	bt10_tune_rt_threads();
 	goto done;
 
 error:
 	sb_terminate(s->pid, SB_CONFIG);
-	sb_clear(s);
+	sb_clear_ex(s, 0);
+	sb_ipset_destroy_pxdom();
 	unlink(SB_STATE ".next");
 	unlink(SB_CONFIG);
 	f_write_string(SB_FAILED, "1", 0, 0600);
@@ -2030,6 +2920,12 @@ done:
 	file_unlock(lock);
 	free(pair);
 	start_bt10_adguard();
+}
+
+void restart_bt10_singbox(void)
+{
+	f_write_string(SB_RETRY, "1", 0, 0600);
+	start_bt10_singbox();
 }
 
 #ifdef SB_MANAGED_CORE
@@ -2042,7 +2938,9 @@ static int bt10_sb_rc_busy(void)
 
 	return svc && *svc &&
 	       (strstr(svc, "singbox") != NULL ||
-	        strstr(svc, "sbcore") != NULL);
+	        strstr(svc, "sbcore") != NULL ||
+	        strstr(svc, "adguardhome") != NULL ||
+	        strstr(svc, "dnsmasq") != NULL);
 }
 
 void check_bt10_singbox(void)
@@ -2080,18 +2978,23 @@ void check_bt10_singbox(void)
 			notify_rc("stop_singbox");
 		retry_after = 0;
 	} else if (running && sb_same(want, live) && sb_ready(live) && !f_exists(SB_RETRY)) {
-		retry_after = 0;
-		if (want->geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want->feeds[0]!=0);
-		if (((live->mode & SB_TRANSPARENT) || live->bypass.count) && now >= next_probe) {
-			if (!sb_healthy(live)) {
-				next_probe = now + 30;
-				if (f_write_string(SB_RETRY, "1", 0, 0600) > 0)
-					notify_rc("start_singbox");
-				else
-					notify_rc("restart_singbox");
-				retry_after = now + 30;
-			} else {
-				next_probe = now + 120;
+		if (sb_pxdom_degraded_try_retry()) {
+			retry_after = 0;
+			notify_rc("start_singbox");
+		} else {
+			retry_after = 0;
+			if (want->geo_version && nvram_match("ntp_ready","1")) sb_geo_schedule(want->feeds[0]!=0);
+			if (((live->mode & SB_TRANSPARENT) || live->bypass.count) && now >= next_probe) {
+				if (!sb_healthy(live)) {
+					next_probe = now + 30;
+					if (f_write_string(SB_RETRY, "1", 0, 0600) > 0)
+						notify_rc("start_singbox");
+					else
+						notify_rc("restart_singbox");
+					retry_after = now + 30;
+				} else {
+					next_probe = now + 120;
+				}
 			}
 		}
 	} else if (now >= retry_after) {
