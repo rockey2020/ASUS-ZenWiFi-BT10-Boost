@@ -1,0 +1,9 @@
+{
+  "version": "1.14.13",
+  "build": 1,
+  "size": 8551920,
+  "sha256": "14b4b9b4a8a78660f5a2ba0f093e6aafee24e84daa9ad4806f826d329b7947ff",
+  "program_sha256": "d1e9ae9fa2b69a71e9db1ad224b26583b2bce71120c47d38d6293bc086f648fa",
+  "arch": "linux-armv7",
+  "format": "xz"
+}
